@@ -1,0 +1,33 @@
+# T114 conformance evidence
+
+Run from the integrated checkout with Node.js and Git. The three inputs are
+the reviewed #108 release proof, the historical checkout containing the files
+listed in that proof, and the checkout that produced the T113 runtime receipt.
+
+```sh
+node scripts/verify-t114.mjs "$release_proof" "$release_checkout" "$t113_checkout"
+node scripts/validate-ticket-evidence.mjs T114 target/production/T114/receipt.json
+```
+
+T114 validates the checked-in matrix structure and verifies every owner
+artifact named by the reviewed proof. The generated versioned matrix gives
+each row its profile and platform coordinates, historical owner and target
+artifacts, terminal assertion, and the official fixture or oracle where the
+claim has an official JavaScript reference. Native and portable contract
+cases record their expected contract trace. Out-of-profile rows carry no
+target pass.
+
+The T054, T092, and T101 entries cite the historical gate reviews and
+fingerprint the gate artifacts from their exact Git revisions. T054 also
+cross-checks the reviewed exact matrix against the release proof. These
+entries report historical execution. The T113 entry checks the completed
+runtime receipt, exact checkout tree, prerequisite receipts, and all 20
+structured stress outcomes. The two evidence sources retain their respective
+tree identities. Git must have the historical objects available locally.
+
+Each invocation writes evidence in a fresh directory under
+`target/production/T114/`. Success publishes the plan-owned receipt and
+references the generated matrix. Failure publishes a rejected receipt and
+preserves a run-local `failure.json` identifying the phase and terminal state.
+The plan validator recomputes the matrix from the evidence inputs before
+accepting a passing receipt.

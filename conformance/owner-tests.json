@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "owners": [
+    { "id": "d14-build", "requirementIds": ["D14"], "sourcePath": "docs/conformance.md", "verifierPath": "scripts/verify-d14-conformance.mjs", "assertionIds": ["native-msrv", "prototype-msrv", "build-cache", "crate-package"] },
+    { "id": "exact-js-r5", "requirementIds": ["R5", "D00", "D01", "D02", "D03", "D04", "D05", "D06", "D08", "D09", "D12", "D14", "P2"], "sourcePath": "crates/cordis-js-exact-prototype/artifacts/exact-conformance-matrix.json", "verifierPath": "crates/cordis-js-exact-prototype/scripts/validate-exact-conformance.mjs", "assertionIds": ["expanded-r5-row-target-tests"] },
+    { "id": "native-contract", "requirementIds": ["D00", "D01", "D02", "D03", "D04", "D05", "D06", "D12", "D14", "P1"], "sourcePath": "docs/v3-public-interface.md", "verifierPath": "ci/gates.sh", "assertionIds": ["generation_handles::restart_stales_every_old_handle_and_dispose_stales_the_replacement", "portable_service::core_selects_exact_portable_occurrence_before_invoking_callback", "effect_group::reverse_start_concurrent_join_starts_all_then_waits_for_every_child", "event_occurrences::remove_before_snapshot_claim_skips_but_claim_before_remove_finishes_owned_work"] },
+    { "id": "native-distribution", "requirementIds": ["D13"], "sourcePath": "crates/cordis/tests/facade.rs", "verifierPath": "scripts/verify-d13-conformance.mjs", "assertionIds": ["native_plugin_resolves_through_a_statically_typed_factory", "assertNativeLibraries", "assertNativeElf"] },
+    { "id": "mixed-package-plan", "requirementIds": ["D07"], "sourcePath": "crates/cordis-js-exact-prototype/src/d07.rs", "verifierPath": "scripts/verify-d07-conformance.mjs", "assertionIds": ["d07::mixed_pinned_plan"] },
+    { "id": "wasm-stage", "requirementIds": ["D00", "D01", "D02", "D03", "D04", "D05", "D06", "D10", "D11", "D12", "D14", "P3"], "sourcePath": "docs/prototypes/t092-wasm-stage-gate.md", "verifierPath": "scripts/verify-wasm-stage.sh", "assertionIds": ["component_lifecycle::rust_component_uses_real_fiber_barrier_fresh_stores_and_lifo_cleanup", "trusted_profile_t090::hard_interrupt_reclaims_only_the_target_generation", "wasi_host_passthrough::trusted_wasi_imports_prepare_without_a_cordis_authorization_layer"] },
+    { "id": "interop-stage", "requirementIds": ["P4"], "sourcePath": "docs/prototypes/t101-interoperability-stage-gate.md", "verifierPath": "scripts/verify-p4-conformance.mjs", "assertionIds": ["d7_load_plan_t106"] },
+    { "id": "fault-stage", "requirementIds": ["P5"], "sourcePath": "docs/prototypes/t107-p5.md", "verifierPath": "scripts/verify-t107.mjs", "assertionIds": ["t107-cases.json#319-fixed-tests"] }
+  ]
+}

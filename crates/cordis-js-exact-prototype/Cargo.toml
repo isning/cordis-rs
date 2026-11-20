@@ -1,0 +1,136 @@
+[package]
+name = "cordis-js-exact-prototype"
+description = "Disposable deno_core compatibility-domain proof for issue 104"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+dsh-host = []
+bun-catalog = ["dsh-host", "cordis-executor/embedded-bun"]
+test-support = []
+
+[dependencies]
+anyhow = "1"
+cordis-core = { workspace = true, features = ["experimental-foreign"] }
+cordis-executor = { path = "../cordis-executor", features = ["experimental-foreign"] }
+cordis-loader = { workspace = true, features = ["internal-api"] }
+deno_core = "0.413.0"
+deno_error = "0.7.1"
+futures = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sourcemap = "9.3.2"
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "signal", "time"] }
+
+cordis-package = { workspace = true }
+deno_crypto = "0.274.0"
+deno_fetch = "0.284.0"
+deno_net = "0.252.0"
+deno_node = "0.198.0"
+deno_fs = "0.170.0"
+deno_resolver = { version = "0.91.0", features = ["deno_ast"] }
+deno_media_type = "0.4.0"
+deno_runtime = { version = "0.268.0", features = ["transpile"] }
+node_resolver = "0.98.0"
+deno_permissions = "0.119.0"
+deno_web = "0.291.0"
+deno_webidl = "0.260.0"
+getrandom = "0.3"
+libc = "0.2"
+sha2 = "0.10"
+sys_traits = { version = "0.1.29", features = ["libc", "real"] }
+
+[dev-dependencies]
+sha1 = "0.10"
+tokio = { workspace = true, features = ["time"] }
+
+[[test]]
+name = "portable_v8"
+required-features = ["test-support"]
+
+[[test]]
+name = "portable_v8_provider"
+required-features = ["test-support"]
+
+[[test]]
+name = "portable_event_v8"
+required-features = ["test-support"]
+
+[[test]]
+name = "t129_v8_park_lifecycle"
+required-features = ["test-support"]
+
+[[test]]
+name = "t094_rust_provider_v8_consumer"
+required-features = ["test-support"]
+
+[[test]]
+name = "t095_v8_provider_rust_consumer"
+required-features = ["test-support"]
+
+[build-dependencies]
+deno_napi = "=0.191.0"
+deno_v8 = { version = "=0.5.0", features = ["v8"] }
+
+[[bin]]
+name = "cordis-rs-node-host"
+path = "src/bin/cordis-rs-node-host.rs"
+required-features = ["dsh-host"]
+
+[[bin]]
+name = "cordis-rs-dsh-host"
+path = "src/bin/cordis-rs-dsh-host.rs"
+required-features = ["dsh-host"]
+
+[[test]]
+name = "dsh_complete_graph_t064"
+required-features = ["dsh-host"]
+
+[[test]]
+name = "dsh_static_client_t067"
+required-features = ["dsh-host"]
+
+[[test]]
+name = "http_t060"
+required-features = ["test-support"]
+
+[[test]]
+name = "dsh_first_plugin_t063"
+required-features = ["dsh-host"]
+
+[[test]]
+name = "dsh_client_boot_t066"
+required-features = ["dsh-host"]
+
+[[test]]
+name = "environment_t055"
+required-features = ["test-support"]
+
+[[test]]
+name = "package_graph_t056"
+required-features = ["test-support"]
+
+[[test]]
+name = "crypto_t057"
+required-features = ["test-support"]
+
+[[test]]
+name = "filesystem_t058"
+required-features = ["test-support"]
+
+[[test]]
+name = "node_t059"
+required-features = ["test-support"]
+
+[lints]
+workspace = true
+
+[[test]]
+name = "t116_performance"
+required-features = ["test-support"]

@@ -1,0 +1,24 @@
+error: cannot construct `PluginRequest<'_>` with struct literal syntax due to private fields
+ --> tests/ui-resolver/fail/request_constructor.rs:3:13
+  |
+3 |     let _ = PluginRequest { resolve_key: "x", config: &serde_json::Value::Null, inject: &[] };
+  |             ^^^^^^^^^^^^^   ----------------  --------------------------------  ----------- private field
+  |                             |                 |
+  |                             |                 private field
+  |                             private field
+  |
+  = note: ...and other private field `config_present` that was not provided
+help: you might have meant to use an associated function to build this type
+  |
+3 -     let _ = PluginRequest { resolve_key: "x", config: &serde_json::Value::Null, inject: &[] };
+3 +     let _ = PluginRequest::new(_, _, _);
+  |
+3 -     let _ = PluginRequest { resolve_key: "x", config: &serde_json::Value::Null, inject: &[] };
+3 +     let _ = PluginRequest::new_optional(_, _, _);
+  |
+3 -     let _ = PluginRequest { resolve_key: "x", config: &serde_json::Value::Null, inject: &[] };
+3 +     let _ = PluginRequest::from_parts(_, _, _);
+  |
+3 -     let _ = PluginRequest { resolve_key: "x", config: &serde_json::Value::Null, inject: &[] };
+3 +     let _ = PluginRequest::from_entry(_);
+  |

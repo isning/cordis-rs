@@ -1,0 +1,23 @@
+{
+  "build_command": "corepack pnpm@11.28.5 run build:lib:host",
+  "dsh_commit": "fcc0ad462172522aaf5c93a7b2e01f6b9f0b0159",
+  "dsh_version": "0.2.2-rc.1",
+  "build_files_sha256": {
+    "packages/attachment/attachment/lib/index.js": "5940e4809c334f2bd7feedf3962126a6f04c4e36512c165d121fc5322afd3a15",
+    "packages/core/scope/lib/index.js": "2829df71d76e08941457d4dd173eac60783e55354921137c8b75e8b5c0d2ecca",
+    "packages/core/session/lib/index.js": "dd30a9604d8031292f371f60f3c269c5d7e2518663fba17591eb19c908a28e8a",
+    "packages/interaction/commands/lib/index.js": "88909a0915e4e3b2148c72a912987c3e29ba025b5dea589a0f4543040dc34750",
+    "packages/typert/protocol/lib/index.js": "8d48ddbb4bbc62585ce5a4d3a7f53b39f55581b5320c1cae681766edd15ff8af",
+    "packages/util/crypto/lib/index.js": "640b26c8e5a1156c6c8e8749a22f805c9c0e34444778eb4ee9529be3e88ec862"
+  },
+  "source_files_sha256": {
+    "packages/attachment/attachment/package.json": "0beee0ca4584d8dba00a76cca69b9b3b7de651139c7472de5a6ca0ce66e3bae4",
+    "packages/core/scope/package.json": "d1fae17dd3f31be92c5244bb4a667325b17e4b0462f4b9d0f42421490c1c2dbb",
+    "packages/core/session/package.json": "8fbd7934cb82516c4e9d0187f4205b47bdbc0cf27acd3f8319a2f6d5fcd42f6b",
+    "packages/interaction/commands/package.json": "ed007b960bef2cac728b61f25f073f8f13287094799a7436c18d5977761d5bb9",
+    "packages/typert/protocol/package.json": "a3e53cede097b48a56e37af042463d3071b1427d5ae09756795d172401daeb93",
+    "packages/util/crypto/package.json": "a8ecf7b6e7e13edc2887305ec5af4c3bff7e505a22f328135b9b9b6348533713"
+  },
+  "host_plugin": "@deepseek-ai/dsh-commands",
+  "profile": "WebT059"
+}

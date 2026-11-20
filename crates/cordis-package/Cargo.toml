@@ -1,0 +1,28 @@
+[package]
+name = "cordis-package"
+description = "Existing JavaScript package and ESM graph preparation for Cordis executors"
+keywords = ["cordis", "javascript", "package-json", "plugin"]
+categories = ["config", "development-tools"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+cordis-core = { workspace = true }
+cordis-loader = { workspace = true, features = ["internal-api"] }
+oxc_allocator = { workspace = true }
+oxc_module_lexer = { workspace = true }
+oxc_parser = { workspace = true }
+oxc_span = { workspace = true }
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "profile": "cordis-js-4rc13-exact",
+  "publishable": false,
+  "moduleDomain": {
+    "backend": "deno_core@0.413.0/V8",
+    "cache": "one deno_core module map per compatibility domain",
+    "staticEsm": "differential-pass",
+    "cyclicImport": "differential-pass",
+    "topLevelAwait": "differential-pass",
+    "dynamicImport": "differential-pass-for-admitted-file-url",
+    "nonAdmittedDynamicImport": "explicit-minimal-profile-TypeError",
+    "singletonIdentity": "differential-pass",
+    "bareCordis": "differential-pass-host-facade",
+    "bareLoader": "not-implemented",
+    "exportNormalization": "not-executed",
+    "sourceMaps": "not-executed",
+    "guestErrorShape": "not-executed"
+  },
+  "environments": {
+    "minimalEcmascript": {
+      "installed": true,
+      "status": "partial",
+      "provided": [
+        "Object",
+        "Symbol",
+        "Promise",
+        "Proxy",
+        "ES modules"
+      ]
+    },
+    "node": {
+      "installed": false,
+      "status": "not-admitted",
+      "classification": "missing Node APIs are environment-profile gaps, not Cordis semantic mismatches"
+    },
+    "web": {
+      "installed": false,
+      "status": "not-admitted",
+      "classification": "missing Web APIs are environment-profile gaps, not Cordis semantic mismatches"
+    }
+  }
+}

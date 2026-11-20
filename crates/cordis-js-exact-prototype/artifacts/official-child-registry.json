@@ -1,0 +1,120 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "8e02cc3571f17ae8284ae16dd4136f8a908ddf09a547675b470c5b622722da92",
+  "trace": {
+    "beforeAwait": {
+      "firstState": 1,
+      "secondState": 1,
+      "dependencyState": 1,
+      "registrySize": 2,
+      "sharedRuntimePresent": true,
+      "sharedRuntimeIdentity": true,
+      "sharedFiberIdentity": true,
+      "injectedRuntimePresent": true,
+      "injectedFiberIdentity": true
+    },
+    "active": {
+      "distinctFibers": true,
+      "wrapperPrototypeIdentity": true,
+      "contextFiberIdentity": true,
+      "rootIdentity": true,
+      "names": [
+        "shared",
+        "shared",
+        "injected"
+      ],
+      "states": [
+        2,
+        2,
+        2
+      ],
+      "uidsDistinct": true,
+      "configsExact": true
+    },
+    "afterFirst": {
+      "firstState": 4,
+      "firstUid": null,
+      "registrySize": 2,
+      "sharedRuntimeSame": true,
+      "sharedFibers": 1,
+      "sharedRemainingIdentity": true
+    },
+    "terminal": {
+      "states": [
+        4,
+        4,
+        4
+      ],
+      "uids": [
+        null,
+        null,
+        null
+      ],
+      "registrySize": 0,
+      "sharedAbsent": true,
+      "injectedAbsent": true,
+      "oldRuntimeFibers": [
+        0,
+        0
+      ],
+      "oldFiberNames": [
+        "shared",
+        "shared",
+        "injected"
+      ]
+    },
+    "invalid": {
+      "name": "Error",
+      "message": "invalid component, expect function or object with an \"apply\" method, received object"
+    },
+    "order": [
+      "use:first:before",
+      "use:first:after",
+      "use:second:after",
+      "inject:after",
+      "apply:shared:first",
+      "apply:shared:second",
+      "apply:injected",
+      "await:settled",
+      "dispose:first:settled",
+      "dispose:remaining:settled"
+    ]
+  },
+  "failureTrace": {
+    "before": {
+      "state": 1,
+      "uidPresent": true,
+      "registrySize": 1,
+      "runtimePresent": true,
+      "fiberIdentity": true
+    },
+    "error": {
+      "name": "Error",
+      "message": "child apply failed"
+    },
+    "failed": {
+      "state": 3,
+      "uidPresent": true,
+      "registrySize": 1,
+      "runtimePresent": true,
+      "fiberIdentity": true
+    },
+    "terminal": {
+      "state": 4,
+      "uid": null,
+      "registrySize": 0,
+      "runtimeAbsent": true,
+      "oldRuntimeFibers": 0,
+      "oldFiberName": "failing"
+    },
+    "order": [
+      "apply:failing",
+      "await:rejected",
+      "dispose:settled"
+    ]
+  }
+}

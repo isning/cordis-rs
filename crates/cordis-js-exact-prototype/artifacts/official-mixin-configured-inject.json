@@ -1,0 +1,979 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "8e8bb9f82ce2a43d4df96f230cc55bd114d8ac36eecadaa8de42024015bfcb00",
+  "officialKernelSha256": "c09e3471a0d5381d4dd2f540cd1f7b95f7cee4b72dea593e9dc28acd4ded0811",
+  "pendingBeforeRequired": true,
+  "checkpoints": [
+    {
+      "role": "mixin",
+      "phase": "activate",
+      "generation": 1,
+      "observations": {
+        "context": true,
+        "configuredInject": {
+          "nullPrototype": true,
+          "keys": []
+        },
+        "registration": {
+          "type": "function",
+          "thenType": "function",
+          "effectLabel": "ctx.mixin(\"fixture.mixin-source\")",
+          "effectChildLabels": [
+            "ctx.accessor(\"mixedEcho\")",
+            "ctx.accessor(\"mixedMarker\")",
+            "ctx.accessor(\"mixedWritable\")"
+          ]
+        },
+        "mixinProperties": [
+          true,
+          true,
+          true
+        ]
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done"
+      ]
+    },
+    {
+      "role": "provider",
+      "phase": "activate",
+      "generation": 1,
+      "observations": {
+        "context": true,
+        "requiredIdentity": true,
+        "sourceIdentity": true
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide"
+      ]
+    },
+    {
+      "role": "consumer",
+      "phase": "activate",
+      "generation": 1,
+      "observations": {
+        "context": true,
+        "configuredInject": {
+          "nullPrototype": true,
+          "keys": [
+            "fixture.required-service",
+            "fixture.mixin-source"
+          ],
+          "requiredIdentity": true,
+          "sourceIdentity": true,
+          "optionalDeclared": false
+        },
+        "required": {
+          "identity": true,
+          "accessorIdentity": true,
+          "markerIdentity": true
+        },
+        "optional": {
+          "present": false,
+          "identity": true,
+          "repeatedAccessorIdentity": true
+        },
+        "mixin": {
+          "methodType": "function",
+          "freshBoundIdentity": true,
+          "receiverIdentity": true,
+          "args": [
+            "consumer",
+            1
+          ],
+          "markerIdentity": true,
+          "assignedValue": "assigned.1",
+          "assignedIdentity": true,
+          "inOperator": [
+            true,
+            true,
+            true
+          ],
+          "temporaryAbsent": true
+        }
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done"
+      ]
+    },
+    {
+      "role": "array-consumer",
+      "phase": "activate",
+      "generation": 1,
+      "observations": {
+        "context": true,
+        "configuredInject": {
+          "nullPrototype": true,
+          "keys": [
+            "fixture.required-service",
+            "fixture.mixin-source"
+          ],
+          "requiredNull": true,
+          "sourceNull": true,
+          "optionalDeclared": false
+        },
+        "requiredIdentity": true,
+        "sourceIdentity": true
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done"
+      ]
+    },
+    {
+      "role": "array-consumer",
+      "phase": "dispose",
+      "generation": 1,
+      "observations": {
+        "argumentCount": 0,
+        "receiverUndefined": true
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done"
+      ]
+    },
+    {
+      "role": "optional",
+      "phase": "activate",
+      "generation": 1,
+      "observations": {
+        "context": true,
+        "identity": true
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done",
+        "optional.1:apply:start",
+        "optional.1:provide"
+      ]
+    },
+    {
+      "role": "consumer",
+      "phase": "dispose",
+      "generation": 1,
+      "observations": {
+        "argumentCount": 0,
+        "receiverUndefined": true
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done",
+        "optional.1:apply:start",
+        "optional.1:provide",
+        "consumer.1:cleanup:start",
+        "consumer.1:cleanup:done"
+      ]
+    },
+    {
+      "role": "consumer",
+      "phase": "activate",
+      "generation": 2,
+      "observations": {
+        "context": true,
+        "configuredInject": {
+          "nullPrototype": true,
+          "keys": [
+            "fixture.required-service",
+            "fixture.mixin-source"
+          ],
+          "requiredIdentity": true,
+          "sourceIdentity": true,
+          "optionalDeclared": false
+        },
+        "required": {
+          "identity": true,
+          "accessorIdentity": true,
+          "markerIdentity": true
+        },
+        "optional": {
+          "present": true,
+          "identity": true,
+          "repeatedAccessorIdentity": true
+        },
+        "mixin": {
+          "methodType": "function",
+          "freshBoundIdentity": true,
+          "receiverIdentity": true,
+          "args": [
+            "consumer",
+            2
+          ],
+          "markerIdentity": true,
+          "assignedValue": "assigned.2",
+          "assignedIdentity": true,
+          "inOperator": [
+            true,
+            true,
+            true
+          ],
+          "temporaryAbsent": true
+        }
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done",
+        "optional.1:apply:start",
+        "optional.1:provide",
+        "consumer.1:cleanup:start",
+        "consumer.1:cleanup:done",
+        "consumer.2:apply:start",
+        "consumer.2:apply:done"
+      ]
+    },
+    {
+      "role": "mixin",
+      "phase": "dispose",
+      "generation": 1,
+      "observations": {
+        "argumentCount": 0,
+        "receiverUndefined": true
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done",
+        "optional.1:apply:start",
+        "optional.1:provide",
+        "consumer.1:cleanup:start",
+        "consumer.1:cleanup:done",
+        "consumer.2:apply:start",
+        "consumer.2:apply:done",
+        "mixin.1:cleanup:start",
+        "mixin.1:cleanup:done"
+      ]
+    },
+    {
+      "role": "consumer",
+      "phase": "dispose",
+      "generation": 2,
+      "observations": {
+        "argumentCount": 0,
+        "receiverUndefined": true
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done",
+        "optional.1:apply:start",
+        "optional.1:provide",
+        "consumer.1:cleanup:start",
+        "consumer.1:cleanup:done",
+        "consumer.2:apply:start",
+        "consumer.2:apply:done",
+        "mixin.1:cleanup:start",
+        "mixin.1:cleanup:done",
+        "consumer.2:cleanup:start",
+        "consumer.2:cleanup:done"
+      ]
+    },
+    {
+      "role": "consumer",
+      "phase": "failure",
+      "generation": 3,
+      "observations": {
+        "configuredIdentity": true
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done",
+        "optional.1:apply:start",
+        "optional.1:provide",
+        "consumer.1:cleanup:start",
+        "consumer.1:cleanup:done",
+        "consumer.2:apply:start",
+        "consumer.2:apply:done",
+        "mixin.1:cleanup:start",
+        "mixin.1:cleanup:done",
+        "consumer.2:cleanup:start",
+        "consumer.2:cleanup:done",
+        "consumer.3:apply:start",
+        "consumer.3:apply:throw"
+      ],
+      "error": {
+        "name": "Error",
+        "message": "cannot get property \"mixedEcho\" without inject",
+        "errorPrototype": true,
+        "typeErrorPrototype": false
+      }
+    },
+    {
+      "role": "mixin",
+      "phase": "activate",
+      "generation": 2,
+      "observations": {
+        "context": true,
+        "configuredInject": {
+          "nullPrototype": true,
+          "keys": []
+        },
+        "registration": {
+          "type": "function",
+          "thenType": "function",
+          "effectLabel": "ctx.mixin(\"fixture.mixin-source\")",
+          "effectChildLabels": [
+            "ctx.accessor(\"mixedEcho\")",
+            "ctx.accessor(\"mixedMarker\")",
+            "ctx.accessor(\"mixedWritable\")"
+          ]
+        },
+        "mixinProperties": [
+          true,
+          true,
+          true
+        ]
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done",
+        "optional.1:apply:start",
+        "optional.1:provide",
+        "consumer.1:cleanup:start",
+        "consumer.1:cleanup:done",
+        "consumer.2:apply:start",
+        "consumer.2:apply:done",
+        "mixin.1:cleanup:start",
+        "mixin.1:cleanup:done",
+        "consumer.2:cleanup:start",
+        "consumer.2:cleanup:done",
+        "consumer.3:apply:start",
+        "consumer.3:apply:throw",
+        "mixin.2:apply:start",
+        "mixin.2:apply:done"
+      ]
+    },
+    {
+      "role": "consumer",
+      "phase": "activate",
+      "generation": 4,
+      "observations": {
+        "context": true,
+        "configuredInject": {
+          "nullPrototype": true,
+          "keys": [
+            "fixture.required-service",
+            "fixture.mixin-source"
+          ],
+          "requiredIdentity": true,
+          "sourceIdentity": true,
+          "optionalDeclared": false
+        },
+        "required": {
+          "identity": true,
+          "accessorIdentity": true,
+          "markerIdentity": true
+        },
+        "optional": {
+          "present": true,
+          "identity": true,
+          "repeatedAccessorIdentity": true
+        },
+        "mixin": {
+          "methodType": "function",
+          "freshBoundIdentity": true,
+          "receiverIdentity": true,
+          "args": [
+            "consumer",
+            4
+          ],
+          "markerIdentity": true,
+          "assignedValue": "assigned.4",
+          "assignedIdentity": true,
+          "inOperator": [
+            true,
+            true,
+            true
+          ],
+          "temporaryAbsent": true
+        }
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done",
+        "optional.1:apply:start",
+        "optional.1:provide",
+        "consumer.1:cleanup:start",
+        "consumer.1:cleanup:done",
+        "consumer.2:apply:start",
+        "consumer.2:apply:done",
+        "mixin.1:cleanup:start",
+        "mixin.1:cleanup:done",
+        "consumer.2:cleanup:start",
+        "consumer.2:cleanup:done",
+        "consumer.3:apply:start",
+        "consumer.3:apply:throw",
+        "mixin.2:apply:start",
+        "mixin.2:apply:done",
+        "consumer.4:apply:start",
+        "consumer.4:apply:done"
+      ]
+    },
+    {
+      "role": "consumer",
+      "phase": "dispose",
+      "generation": 4,
+      "observations": {
+        "argumentCount": 0,
+        "receiverUndefined": true
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done",
+        "optional.1:apply:start",
+        "optional.1:provide",
+        "consumer.1:cleanup:start",
+        "consumer.1:cleanup:done",
+        "consumer.2:apply:start",
+        "consumer.2:apply:done",
+        "mixin.1:cleanup:start",
+        "mixin.1:cleanup:done",
+        "consumer.2:cleanup:start",
+        "consumer.2:cleanup:done",
+        "consumer.3:apply:start",
+        "consumer.3:apply:throw",
+        "mixin.2:apply:start",
+        "mixin.2:apply:done",
+        "consumer.4:apply:start",
+        "consumer.4:apply:done",
+        "consumer.4:cleanup:start",
+        "consumer.4:cleanup:done"
+      ]
+    },
+    {
+      "role": "optional",
+      "phase": "dispose",
+      "generation": 1,
+      "observations": {
+        "argumentCount": 0,
+        "receiverUndefined": true
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done",
+        "optional.1:apply:start",
+        "optional.1:provide",
+        "consumer.1:cleanup:start",
+        "consumer.1:cleanup:done",
+        "consumer.2:apply:start",
+        "consumer.2:apply:done",
+        "mixin.1:cleanup:start",
+        "mixin.1:cleanup:done",
+        "consumer.2:cleanup:start",
+        "consumer.2:cleanup:done",
+        "consumer.3:apply:start",
+        "consumer.3:apply:throw",
+        "mixin.2:apply:start",
+        "mixin.2:apply:done",
+        "consumer.4:apply:start",
+        "consumer.4:apply:done",
+        "consumer.4:cleanup:start",
+        "consumer.4:cleanup:done",
+        "optional.1:cleanup:start",
+        "optional.1:cleanup:done"
+      ]
+    },
+    {
+      "role": "provider",
+      "phase": "dispose",
+      "generation": 1,
+      "observations": {
+        "argumentCount": 0,
+        "receiverUndefined": true
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done",
+        "optional.1:apply:start",
+        "optional.1:provide",
+        "consumer.1:cleanup:start",
+        "consumer.1:cleanup:done",
+        "consumer.2:apply:start",
+        "consumer.2:apply:done",
+        "mixin.1:cleanup:start",
+        "mixin.1:cleanup:done",
+        "consumer.2:cleanup:start",
+        "consumer.2:cleanup:done",
+        "consumer.3:apply:start",
+        "consumer.3:apply:throw",
+        "mixin.2:apply:start",
+        "mixin.2:apply:done",
+        "consumer.4:apply:start",
+        "consumer.4:apply:done",
+        "consumer.4:cleanup:start",
+        "consumer.4:cleanup:done",
+        "optional.1:cleanup:start",
+        "optional.1:cleanup:done",
+        "provider.1:cleanup:start",
+        "provider.1:cleanup:done"
+      ]
+    },
+    {
+      "role": "mixin",
+      "phase": "dispose",
+      "generation": 2,
+      "observations": {
+        "argumentCount": 0,
+        "receiverUndefined": true
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done",
+        "optional.1:apply:start",
+        "optional.1:provide",
+        "consumer.1:cleanup:start",
+        "consumer.1:cleanup:done",
+        "consumer.2:apply:start",
+        "consumer.2:apply:done",
+        "mixin.1:cleanup:start",
+        "mixin.1:cleanup:done",
+        "consumer.2:cleanup:start",
+        "consumer.2:cleanup:done",
+        "consumer.3:apply:start",
+        "consumer.3:apply:throw",
+        "mixin.2:apply:start",
+        "mixin.2:apply:done",
+        "consumer.4:apply:start",
+        "consumer.4:apply:done",
+        "consumer.4:cleanup:start",
+        "consumer.4:cleanup:done",
+        "optional.1:cleanup:start",
+        "optional.1:cleanup:done",
+        "provider.1:cleanup:start",
+        "provider.1:cleanup:done",
+        "mixin.2:cleanup:start",
+        "mixin.2:cleanup:done"
+      ]
+    },
+    {
+      "role": "manual-mixin",
+      "phase": "activate",
+      "generation": 1,
+      "observations": {
+        "before": [
+          true,
+          true,
+          true
+        ],
+        "afterFirst": [
+          false,
+          false,
+          false
+        ],
+        "afterSecond": [
+          false,
+          false,
+          false
+        ],
+        "firstUndefined": true,
+        "secondUndefined": true
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done",
+        "optional.1:apply:start",
+        "optional.1:provide",
+        "consumer.1:cleanup:start",
+        "consumer.1:cleanup:done",
+        "consumer.2:apply:start",
+        "consumer.2:apply:done",
+        "mixin.1:cleanup:start",
+        "mixin.1:cleanup:done",
+        "consumer.2:cleanup:start",
+        "consumer.2:cleanup:done",
+        "consumer.3:apply:start",
+        "consumer.3:apply:throw",
+        "mixin.2:apply:start",
+        "mixin.2:apply:done",
+        "consumer.4:apply:start",
+        "consumer.4:apply:done",
+        "consumer.4:cleanup:start",
+        "consumer.4:cleanup:done",
+        "optional.1:cleanup:start",
+        "optional.1:cleanup:done",
+        "provider.1:cleanup:start",
+        "provider.1:cleanup:done",
+        "mixin.2:cleanup:start",
+        "mixin.2:cleanup:done",
+        "manual-mixin.1:apply:start",
+        "manual-mixin.1:apply:done"
+      ]
+    },
+    {
+      "role": "mixin",
+      "phase": "activate",
+      "generation": 3,
+      "observations": {
+        "context": true,
+        "configuredInject": {
+          "nullPrototype": true,
+          "keys": []
+        },
+        "registration": {
+          "type": "function",
+          "thenType": "function",
+          "effectLabel": "ctx.mixin(\"fixture.mixin-source\")",
+          "effectChildLabels": [
+            "ctx.accessor(\"mixedEcho\")",
+            "ctx.accessor(\"mixedMarker\")",
+            "ctx.accessor(\"mixedWritable\")"
+          ]
+        },
+        "mixinProperties": [
+          true,
+          true,
+          true
+        ]
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done",
+        "optional.1:apply:start",
+        "optional.1:provide",
+        "consumer.1:cleanup:start",
+        "consumer.1:cleanup:done",
+        "consumer.2:apply:start",
+        "consumer.2:apply:done",
+        "mixin.1:cleanup:start",
+        "mixin.1:cleanup:done",
+        "consumer.2:cleanup:start",
+        "consumer.2:cleanup:done",
+        "consumer.3:apply:start",
+        "consumer.3:apply:throw",
+        "mixin.2:apply:start",
+        "mixin.2:apply:done",
+        "consumer.4:apply:start",
+        "consumer.4:apply:done",
+        "consumer.4:cleanup:start",
+        "consumer.4:cleanup:done",
+        "optional.1:cleanup:start",
+        "optional.1:cleanup:done",
+        "provider.1:cleanup:start",
+        "provider.1:cleanup:done",
+        "mixin.2:cleanup:start",
+        "mixin.2:cleanup:done",
+        "manual-mixin.1:apply:start",
+        "manual-mixin.1:apply:done",
+        "mixin.3:apply:start",
+        "mixin.3:apply:done"
+      ]
+    },
+    {
+      "role": "mixin",
+      "phase": "dispose",
+      "generation": 3,
+      "observations": {
+        "argumentCount": 0,
+        "receiverUndefined": true
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done",
+        "optional.1:apply:start",
+        "optional.1:provide",
+        "consumer.1:cleanup:start",
+        "consumer.1:cleanup:done",
+        "consumer.2:apply:start",
+        "consumer.2:apply:done",
+        "mixin.1:cleanup:start",
+        "mixin.1:cleanup:done",
+        "consumer.2:cleanup:start",
+        "consumer.2:cleanup:done",
+        "consumer.3:apply:start",
+        "consumer.3:apply:throw",
+        "mixin.2:apply:start",
+        "mixin.2:apply:done",
+        "consumer.4:apply:start",
+        "consumer.4:apply:done",
+        "consumer.4:cleanup:start",
+        "consumer.4:cleanup:done",
+        "optional.1:cleanup:start",
+        "optional.1:cleanup:done",
+        "provider.1:cleanup:start",
+        "provider.1:cleanup:done",
+        "mixin.2:cleanup:start",
+        "mixin.2:cleanup:done",
+        "manual-mixin.1:apply:start",
+        "manual-mixin.1:apply:done",
+        "mixin.3:apply:start",
+        "mixin.3:apply:done",
+        "mixin.3:cleanup:start",
+        "mixin.3:cleanup:done"
+      ]
+    },
+    {
+      "role": "manual-mixin",
+      "phase": "dispose",
+      "generation": 1,
+      "observations": {
+        "argumentCount": 0,
+        "receiverUndefined": true
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done",
+        "optional.1:apply:start",
+        "optional.1:provide",
+        "consumer.1:cleanup:start",
+        "consumer.1:cleanup:done",
+        "consumer.2:apply:start",
+        "consumer.2:apply:done",
+        "mixin.1:cleanup:start",
+        "mixin.1:cleanup:done",
+        "consumer.2:cleanup:start",
+        "consumer.2:cleanup:done",
+        "consumer.3:apply:start",
+        "consumer.3:apply:throw",
+        "mixin.2:apply:start",
+        "mixin.2:apply:done",
+        "consumer.4:apply:start",
+        "consumer.4:apply:done",
+        "consumer.4:cleanup:start",
+        "consumer.4:cleanup:done",
+        "optional.1:cleanup:start",
+        "optional.1:cleanup:done",
+        "provider.1:cleanup:start",
+        "provider.1:cleanup:done",
+        "mixin.2:cleanup:start",
+        "mixin.2:cleanup:done",
+        "manual-mixin.1:apply:start",
+        "manual-mixin.1:apply:done",
+        "mixin.3:apply:start",
+        "mixin.3:apply:done",
+        "mixin.3:cleanup:start",
+        "mixin.3:cleanup:done",
+        "manual-mixin.1:cleanup:start",
+        "manual-mixin.1:cleanup:done"
+      ]
+    },
+    {
+      "role": "mixin",
+      "phase": "failure",
+      "generation": 4,
+      "observations": {
+        "context": true,
+        "mixinProperties": [
+          true,
+          true,
+          true
+        ]
+      },
+      "order": [
+        "mixin.1:apply:start",
+        "mixin.1:apply:done",
+        "provider.1:apply:start",
+        "provider.1:provide",
+        "consumer.1:apply:start",
+        "consumer.1:apply:done",
+        "array-consumer.1:apply:start",
+        "array-consumer.1:apply:done",
+        "array-consumer.1:cleanup:start",
+        "array-consumer.1:cleanup:done",
+        "optional.1:apply:start",
+        "optional.1:provide",
+        "consumer.1:cleanup:start",
+        "consumer.1:cleanup:done",
+        "consumer.2:apply:start",
+        "consumer.2:apply:done",
+        "mixin.1:cleanup:start",
+        "mixin.1:cleanup:done",
+        "consumer.2:cleanup:start",
+        "consumer.2:cleanup:done",
+        "consumer.3:apply:start",
+        "consumer.3:apply:throw",
+        "mixin.2:apply:start",
+        "mixin.2:apply:done",
+        "consumer.4:apply:start",
+        "consumer.4:apply:done",
+        "consumer.4:cleanup:start",
+        "consumer.4:cleanup:done",
+        "optional.1:cleanup:start",
+        "optional.1:cleanup:done",
+        "provider.1:cleanup:start",
+        "provider.1:cleanup:done",
+        "mixin.2:cleanup:start",
+        "mixin.2:cleanup:done",
+        "manual-mixin.1:apply:start",
+        "manual-mixin.1:apply:done",
+        "mixin.3:apply:start",
+        "mixin.3:apply:done",
+        "mixin.3:cleanup:start",
+        "mixin.3:cleanup:done",
+        "manual-mixin.1:cleanup:start",
+        "manual-mixin.1:cleanup:done",
+        "mixin.4:apply:start",
+        "mixin.4:apply:throw"
+      ]
+    }
+  ],
+  "failure": {
+    "name": "Error",
+    "message": "cannot get property \"mixedEcho\" without inject",
+    "errorPrototype": true,
+    "typeErrorPrototype": false
+  },
+  "mixinConflictFailure": {
+    "name": "Error",
+    "message": "property \"mixedEcho\" is already declared as accessor",
+    "errorPrototype": true,
+    "typeErrorPrototype": false
+  },
+  "mixinActivationFailure": {
+    "name": "TypeError",
+    "message": "controlled mixin activation failure",
+    "errorPrototype": false,
+    "typeErrorPrototype": true
+  }
+}

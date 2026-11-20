@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "exclusions": [
+    { "id": "node-profile-unclaimed", "requirementIds": ["R5"], "profileIds": ["js-node"], "platformIds": [], "reasonCode": "environment-profile-unclaimed", "authorityRefs": ["issue-108"], "evidenceRefs": ["exact-conformance-matrix:100-out-of-profile"], "revisitTrigger": "a Node profile is claimed" },
+    { "id": "web-profile-unclaimed", "requirementIds": ["R5"], "profileIds": ["js-web"], "platformIds": [], "reasonCode": "environment-profile-unclaimed", "authorityRefs": ["issue-108"], "evidenceRefs": ["exact-conformance-matrix:no-web-rows"], "revisitTrigger": "a Web profile is claimed" },
+    { "id": "quickjs-profile-unclaimed", "requirementIds": ["P2"], "profileIds": ["quickjs-experimental"], "platformIds": [], "reasonCode": "backend-not-promoted", "authorityRefs": ["issue-108"], "evidenceRefs": [], "revisitTrigger": "QuickJS obtains a complete owner-test inventory" },
+    { "id": "wasip2-no-subprocess-interface", "requirementIds": ["P3"], "profileIds": ["wasm-trusted"], "platformIds": [], "reasonCode": "standard-interface-absent", "authorityRefs": ["docs/prototypes/t101-interoperability-stage-gate.md"], "evidenceRefs": ["official-WASIp2-world"], "revisitTrigger": "official WASIp2 defines a subprocess host interface" }
+  ]
+}

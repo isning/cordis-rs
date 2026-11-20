@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "e20c55dfb972a203c0dca4cab9cf210df407f8b24791834a332eadc7c90683db",
+  "officialKernelSha256": "c09e3471a0d5381d4dd2f540cd1f7b95f7cee4b72dea593e9dc28acd4ded0811",
+  "hostFacadeSha256": "3059fb57cc5e36388563434624bf856d5a0dae932f8287a4a956a53813eb7968",
+  "success": {
+    "namespaceIdentity": true,
+    "namespacePrototypeNull": true,
+    "namespaceTag": "Module",
+    "contextIdentity": true,
+    "symbolsIdentity": true,
+    "admittedSymbols": true,
+    "rustProjectedRoot": true,
+    "order": [
+      "static-import",
+      "dynamic-import-1",
+      "dynamic-import-2"
+    ]
+  },
+  "failure": {
+    "phase": "activate",
+    "terminal": "instance-closed-domain-running",
+    "name": "TypeError",
+    "message": "controlled virtual cordis failure"
+  }
+}

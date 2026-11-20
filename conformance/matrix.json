@@ -1,0 +1,5516 @@
+{
+  "schemaVersion": 1,
+  "matrixVersion": "2026-11-18.1",
+  "authorityInputs": [
+    {
+      "id": "conformance:requirements.json",
+      "path": "conformance/requirements.json",
+      "sha256": "b5130e2fd7f9387faa0a6f6fefbbae4f3cfa5a44b3539148885c570814d546c5"
+    },
+    {
+      "id": "conformance:profiles.json",
+      "path": "conformance/profiles.json",
+      "sha256": "613856f48f77de73e9371b68072ba52fe35afd48461df4050bbf2210eb99ed76"
+    },
+    {
+      "id": "conformance:platforms.json",
+      "path": "conformance/platforms.json",
+      "sha256": "8db2c0b08c2a6fd01b18b477c5d9d58c39e25f8f7c55969a8b02a5cd8aa74cb1"
+    },
+    {
+      "id": "conformance:exclusions.json",
+      "path": "conformance/exclusions.json",
+      "sha256": "8c6768449539d920d771700d912d06eb65ad47bdb18ab34d10f9897a22d1f8b7"
+    },
+    {
+      "id": "conformance:owner-tests.json",
+      "path": "conformance/owner-tests.json",
+      "sha256": "217412b3cda3ef98f061e6af8fcc955c9439d8307d10b1f580345e17258842b1"
+    },
+    {
+      "id": "conformance:negative-cases.json",
+      "path": "conformance/negative-cases.json",
+      "sha256": "c8b5e4f6635ed1f242df121d514abfb295ebffb64474260a646261bb47aae87d"
+    },
+    {
+      "id": "conformance:performance.json",
+      "path": "conformance/performance.json",
+      "sha256": "2634ca5c13b0d143682d01603c1c926fcc45697055ce5c7d169fc4061a9c6f4b"
+    },
+    {
+      "id": "conformance:semantic-cases.json",
+      "path": "conformance/semantic-cases.json",
+      "sha256": "2a425439890818e0ebe062ea077e318ea4c24594372d1b0da1411a27014f63b0"
+    },
+    {
+      "id": "crates:cordis-js-exact-prototype:artifacts:exact-conformance-matrix.json",
+      "path": "crates/cordis-js-exact-prototype/artifacts/exact-conformance-matrix.json",
+      "sha256": "9de12e0228fd83b3f38156dadce9da66426f9526426a4611cded9cba7eb9f83f"
+    }
+  ],
+  "profiles": [
+    "js-minimal-exact",
+    "js-node",
+    "js-web",
+    "js-dsh-web-t059",
+    "quickjs-experimental",
+    "wasm-trusted",
+    "native-rust"
+  ],
+  "platforms": [
+    "linux-x86_64-canonical"
+  ],
+  "requirements": [
+    "D00",
+    "D01",
+    "D02",
+    "D03",
+    "D04",
+    "D05",
+    "D06",
+    "D07",
+    "D08",
+    "D09",
+    "D10",
+    "D11",
+    "D12",
+    "D13",
+    "D14",
+    "R5",
+    "P1",
+    "P2",
+    "P3",
+    "P4",
+    "P5"
+  ],
+  "cases": [
+    {
+      "id": "R5/R001",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R001",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R002",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R002",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R003",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R003",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R004",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R004",
+      "targetTestIds": [
+        "unchanged-r5-full-public"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R005",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R005",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R006",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R006",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R007",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R007",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R008",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R008",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R009",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R009",
+      "targetTestIds": [
+        "unchanged-r5-full-public"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R010",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R010",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R011",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R011",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R012",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R012",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R013",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R013",
+      "targetTestIds": [
+        "unchanged-r5-full-public"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R014",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R014",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R015",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R015",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R016",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R016",
+      "targetTestIds": [
+        "unchanged-r5-full-public"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R017",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R017",
+      "targetTestIds": [
+        "unchanged-r5-full-public"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R018",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R018",
+      "targetTestIds": [
+        "unchanged-r5-full-public"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R019",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R019",
+      "targetTestIds": [
+        "unchanged-r5-full-public"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R020",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R020",
+      "targetTestIds": [
+        "unchanged-r5-full-public"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R021",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R021",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R022",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R022",
+      "targetTestIds": [
+        "unchanged-r5-full-public"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R023",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R023",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R024",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R024",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R025",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R025",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R026",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R026",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R027",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R027",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R028",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R028",
+      "targetTestIds": [
+        "unchanged-r5-full-public"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R029",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R029",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R030",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R030",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R031",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R031",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R032",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R032",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R033",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R033",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R034",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R034",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R035",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R035",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R036",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R036",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R037",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R037",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R038",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R038",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R039",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R039",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R040",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R040",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R041",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R041",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R042",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R042",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R043",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R043",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R044",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R044",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R045",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R045",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R046",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R046",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R047",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R047",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R048",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R048",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R049",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R049",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R050",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R050",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R051",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R051",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R052",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R052",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R053",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R053",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R054",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R054",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R055",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R055",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R056",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R056",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R057",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R057",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R058",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R058",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R059",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R059",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R060",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R060",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R061",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R061",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R062",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R062",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R063",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R063",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R064",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R064",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R065",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R065",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R066",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R066",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R067",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R067",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R068",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R068",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R069",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R069",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R070",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R070",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R071",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R071",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R072",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R072",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R073",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R073",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R074",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R074",
+      "targetTestIds": [
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "not-applicable-type-only",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R075",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R075",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R076",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R076",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R077",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R077",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R078",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R078",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R079",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R079",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R080",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R080",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R081",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R081",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R082",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R082",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R083",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R083",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R084",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R084",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R085",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R085",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R086",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R086",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R087",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R087",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R088",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R088",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R089",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R089",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R090",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R090",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R091",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R091",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R092",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R092",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R093",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R093",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R094",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R094",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R095",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R095",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R096",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R096",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R097",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R097",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R098",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R098",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R099",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R099",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R100",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R100",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R101",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R101",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R102",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R102",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R103",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R103",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R104",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R104",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R105",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R105",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R106",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R106",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R107",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R107",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R108",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R108",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R109",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R109",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R110",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R110",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R111",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R111",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R112",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R112",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R113",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R113",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R114",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R114",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R115",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R115",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R116",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R116",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R117",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R117",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R118",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R118",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R119",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R119",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R120",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R120",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R121",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R121",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R122",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R122",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R123",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R123",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R124",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R124",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R125",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R125",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R126",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R126",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R127",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R127",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R128",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R128",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R129",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R129",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R130",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R130",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R131",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R131",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R132",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R132",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R133",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R133",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R134",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R134",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R135",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R135",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R136",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R136",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R137",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R137",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R138",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R138",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R139",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R139",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R140",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R140",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R141",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R141",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R142",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R142",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R146",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R146",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R147",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R147",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R148",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R148",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R149",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R149",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R150",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R150",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R151",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R151",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R152",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R152",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R153",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R153",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R154",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R154",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R155",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R155",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R156",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R156",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R157",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R157",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R158",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R158",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R159",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R159",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R160",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R160",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R161",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R161",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R162",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R162",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R163",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R163",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R164",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R164",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R165",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R165",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R166",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R166",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R167",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R167",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R168",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R168",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R169",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R169",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R170",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R170",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R171",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R171",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R172",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R172",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R173",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R173",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R174",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R174",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R175",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R175",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R176",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R176",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R177",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R177",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R178",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R178",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R179",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R179",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R180",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R180",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R181",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R181",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "type-contract-differential"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R182",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R182",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R183",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R183",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R184",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R184",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R185",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R185",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R186",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R186",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R187",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R187",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R188",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R188",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R189",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R189",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R190",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R190",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R191",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R191",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R192",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R192",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R193",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R193",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R194",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R194",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R195",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R195",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R196",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R196",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R197",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R197",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R198",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R198",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R199",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R199",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R200",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R200",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R201",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R201",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R202",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R202",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R203",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R203",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R204",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R204",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R205",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R205",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R206",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R206",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R208",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R208",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R209",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R209",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R210",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R210",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R211",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R211",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R212",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R212",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R213",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R213",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R214",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R214",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R215",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R215",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R216",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R216",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R217",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R217",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R220",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R220",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R221",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R221",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R222",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R222",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R223",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R223",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R224",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R224",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R225",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R225",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R226",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R226",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R227",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R227",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R228",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R228",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R229",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R229",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R230",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R230",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R231",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R231",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R232",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R232",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R233",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R233",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R234",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R234",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R235",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R235",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R236",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R236",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R237",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R237",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R238",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R238",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R239",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R239",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R240",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R240",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R241",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R241",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R242",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R242",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R243",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R243",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R244",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R244",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R245",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R245",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R246",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R246",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R247",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R247",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R248",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R248",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R249",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R249",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R250",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R250",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R251",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R251",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R252",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R252",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R253",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R253",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R254",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R254",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R255",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R255",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R256",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R256",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R257",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R257",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R259",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R259",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R260",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R260",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R261",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R261",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R262",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R262",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R263",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R263",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R264",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R264",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R265",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R265",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R266",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R266",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R267",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R267",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R268",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R268",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R269",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R269",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R270",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R270",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R271",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R271",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R272",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R272",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R273",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R273",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R274",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R274",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R275",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R275",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R276",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R276",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R277",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R277",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R278",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R278",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R279",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R279",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R280",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R280",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R281",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R281",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R282",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R282",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R283",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R283",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R284",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R284",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R285",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R285",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R286",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R286",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R287",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R287",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R288",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R288",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R289",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R289",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R290",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R290",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R291",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R291",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R292",
+      "requirementId": "R5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R292",
+      "targetTestIds": [
+        "unchanged-r5-full-public",
+        "specialty-suite-t036-t053",
+        "loader-public-behavior"
+      ],
+      "terminalAssertion": "pass-zero",
+      "status": "pass",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R293",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R293",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R294",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R294",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R295",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R295",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R296",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R296",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R297",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R297",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R298",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R298",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R299",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R299",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "R5/R300",
+      "requirementId": "R5",
+      "profileId": "js-node",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "out-of-profile",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "sourceRowId": "R300",
+      "targetTestIds": [],
+      "terminalAssertion": "out-of-profile",
+      "status": "out-of-profile",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D00/native",
+      "requirementId": "D00",
+      "profileId": "native-rust",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "native-contract",
+      "evidenceKind": "rust-contract",
+      "targetTestIds": [
+        "foreign_registry_replacement_is_runtime_local_and_stales_the_old_generation"
+      ],
+      "expectedTrace": "one Runtime-local registry and exact generation replacement",
+      "terminalAssertion": "old generation stale; replacement remains authoritative",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D00/js",
+      "requirementId": "D00",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "targetTestIds": [
+        "explicit_contexts_are_distinct_core_runtimes_until_the_guest_generation_closes"
+      ],
+      "expectedTrace": "explicit Context construction creates distinct real Runtime roots",
+      "terminalAssertion": "all Rust-owned roots reclaimed",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D00/wasm",
+      "requirementId": "D00",
+      "profileId": "wasm-trusted",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "wasm-stage",
+      "evidenceKind": "portable-contract",
+      "targetTestIds": [
+        "rust_component_uses_real_fiber_barrier_fresh_stores_and_lifo_cleanup"
+      ],
+      "expectedTrace": "Component participates in one Core-owned lifecycle",
+      "terminalAssertion": "Store and Fiber resources zero",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D01/native",
+      "requirementId": "D01",
+      "profileId": "native-rust",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "native-contract",
+      "evidenceKind": "rust-contract",
+      "targetTestIds": [
+        "t105_provider_drift_rejects_old_settlement"
+      ],
+      "expectedTrace": "semantic endpoint without private topology",
+      "terminalAssertion": "callback occurrence joins provider generation",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D01/js",
+      "requirementId": "D01",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "targetTestIds": [
+        "bare_cordis_uses_one_host_facade_and_preserves_official_namespace_identity"
+      ],
+      "expectedTrace": "public host facade projects Core semantics",
+      "terminalAssertion": "domain resources zero",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D01/wasm",
+      "requirementId": "D01",
+      "profileId": "wasm-trusted",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "wasm-stage",
+      "evidenceKind": "portable-contract",
+      "targetTestIds": [
+        "one_catalog_load_plan_owns_all_nine_generated_capability_cells"
+      ],
+      "expectedTrace": "generated semantic capabilities only",
+      "terminalAssertion": "all generated capability resources retired",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D02/native",
+      "requirementId": "D02",
+      "profileId": "native-rust",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "native-contract",
+      "evidenceKind": "rust-contract",
+      "targetTestIds": [
+        "restart_stales_every_old_handle_and_dispose_stales_the_replacement"
+      ],
+      "expectedTrace": "executor generation follows Fiber restart/dispose",
+      "terminalAssertion": "exact stale handles",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D02/js",
+      "requirementId": "D02",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "targetTestIds": [
+        "module_identity_failure_retains_the_exact_phase_and_terminal_state"
+      ],
+      "expectedTrace": "V8 failure is a Fiber lifecycle failure",
+      "terminalAssertion": "instance closed; domain remains owned",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D02/wasm",
+      "requirementId": "D02",
+      "profileId": "wasm-trusted",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "wasm-stage",
+      "evidenceKind": "portable-contract",
+      "targetTestIds": [
+        "cancelled_activation_reclaims_its_store_and_does_not_poison_peer"
+      ],
+      "expectedTrace": "cancellation converges through Fiber lifecycle",
+      "terminalAssertion": "target Store zero; peer healthy",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D03/native",
+      "requirementId": "D03",
+      "profileId": "native-rust",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "native-contract",
+      "evidenceKind": "portable-contract",
+      "targetTestIds": [
+        "provider_disposal_cancels_and_joins_an_admitted_callback"
+      ],
+      "expectedTrace": "Core exact occurrence owns invocation",
+      "terminalAssertion": "provider barrier joins callback",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D03/js",
+      "requirementId": "D03",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "targetTestIds": [
+        "withdrawal_parks_the_consumer_and_replacement_uses_a_fresh_occurrence_and_generation"
+      ],
+      "expectedTrace": "withdrawal and replacement use fresh exact occurrence",
+      "terminalAssertion": "old reference never rebinds",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D03/wasm",
+      "requirementId": "D03",
+      "profileId": "wasm-trusted",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "wasm-stage",
+      "evidenceKind": "portable-contract",
+      "targetTestIds": [
+        "all_nine_cells_share_one_catalog_plan_runtime_and_semantic_assertion_set"
+      ],
+      "expectedTrace": "portable Service permutations use one ServiceStore",
+      "terminalAssertion": "all provider occurrences withdrawn",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D04/native",
+      "requirementId": "D04",
+      "profileId": "native-rust",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "native-contract",
+      "evidenceKind": "rust-contract",
+      "targetTestIds": [
+        "update_advances_the_generation_without_changing_fiber_identity"
+      ],
+      "expectedTrace": "exact generation authority advances on update",
+      "terminalAssertion": "old authority stale",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D04/js",
+      "requirementId": "D04",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "targetTestIds": [
+        "unchanged_context_and_module_fixtures_match_the_official_oracle"
+      ],
+      "expectedTrace": "Context axes match official oracle",
+      "terminalAssertion": "domain handles released",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D04/wasm",
+      "requirementId": "D04",
+      "profileId": "wasm-trusted",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "wasm-stage",
+      "evidenceKind": "portable-contract",
+      "targetTestIds": [
+        "two_stores_share_one_executor_without_blocking_each_other"
+      ],
+      "expectedTrace": "Wasm calls retained authority before using the replacement generation",
+      "terminalAssertion": "retired generation authority rejected; replacement succeeds",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D05/native",
+      "requirementId": "D05",
+      "profileId": "native-rust",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "native-contract",
+      "evidenceKind": "rust-contract",
+      "targetTestIds": [
+        "remove_before_snapshot_claim_skips_but_claim_before_remove_finishes_owned_work"
+      ],
+      "expectedTrace": "EventStore arbitrates selection and exact claim",
+      "terminalAssertion": "one owned callback completion",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D05/js",
+      "requirementId": "D05",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "targetTestIds": [
+        "emit_parallel_and_serial_match_the_official_runtime_and_close_every_resource"
+      ],
+      "expectedTrace": "official Event ordering and return behavior",
+      "terminalAssertion": "dispatch and actor resources zero",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D05/wasm",
+      "requirementId": "D05",
+      "profileId": "wasm-trusted",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "wasm-stage",
+      "evidenceKind": "portable-contract",
+      "targetTestIds": [
+        "actor_bridges_real_core_services_query_and_waterfall"
+      ],
+      "expectedTrace": "Component dispatch enters authoritative EventStore",
+      "terminalAssertion": "listeners and Store retired",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D06/native",
+      "requirementId": "D06",
+      "profileId": "native-rust",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "native-contract",
+      "evidenceKind": "rust-contract",
+      "targetTestIds": [
+        "reverse_start_concurrent_join_starts_all_then_waits_for_every_child"
+      ],
+      "expectedTrace": "selected EffectGroup strategy attempts all children",
+      "terminalAssertion": "group terminal barrier complete",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D06/js",
+      "requirementId": "D06",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "targetTestIds": [
+        "every_child_lifecycle_uses_core_owned_cleanup_and_matches_official"
+      ],
+      "expectedTrace": "official reverse-start concurrent-join cleanup",
+      "terminalAssertion": "all child failures retained; resources zero",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D06/wasm",
+      "requirementId": "D06",
+      "profileId": "wasm-trusted",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "wasm-stage",
+      "evidenceKind": "portable-contract",
+      "targetTestIds": [
+        "rust_component_uses_real_fiber_barrier_fresh_stores_and_lifo_cleanup"
+      ],
+      "expectedTrace": "Component cleanup uses generation Effect journal",
+      "terminalAssertion": "LIFO cleanup and zero ledger",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D07/native",
+      "requirementId": "D07",
+      "profileId": "native-rust",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "mixed-package-plan",
+      "evidenceKind": "runtime-trace",
+      "targetTestIds": [
+        "mixed_pinned_plan"
+      ],
+      "expectedTrace": "one LoadPlan resolves catalog targets",
+      "terminalAssertion": "exact row retirement and zero pre-drop ledger",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D07/js",
+      "requirementId": "D07",
+      "profileId": "js-dsh-web-t059",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "mixed-package-plan",
+      "evidenceKind": "runtime-trace",
+      "targetTestIds": [
+        "mixed_pinned_plan"
+      ],
+      "expectedTrace": "unchanged package metadata and graph resolution",
+      "terminalAssertion": "exact row retirement and zero pre-drop ledger",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D08/js",
+      "requirementId": "D08",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "targetTestIds": [
+        "exactPassed"
+      ],
+      "expectedTrace": "293 mandatory public rows retain exact/out-of-profile disposition",
+      "terminalAssertion": "included rows exact with zero ledgers",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D09/js",
+      "requirementId": "D09",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "targetTestIds": [
+        "restart_uses_a_fresh_generation_lease_without_replacing_module_identity"
+      ],
+      "expectedTrace": "domain lease preserves module identity across restart",
+      "terminalAssertion": "old generation lease retired",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D10/wasm",
+      "requirementId": "D10",
+      "profileId": "wasm-trusted",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "wasm-stage",
+      "evidenceKind": "portable-contract",
+      "targetTestIds": [
+        "rust_component_uses_real_fiber_barrier_fresh_stores_and_lifo_cleanup"
+      ],
+      "expectedTrace": "fresh Store and instance per generation",
+      "terminalAssertion": "old Store zero before replacement completes",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D11/wasm",
+      "requirementId": "D11",
+      "profileId": "wasm-trusted",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "wasm-stage",
+      "evidenceKind": "portable-contract",
+      "targetTestIds": [
+        "trusted_wasi_imports_prepare_without_a_cordis_authorization_layer"
+      ],
+      "expectedTrace": "trusted host passthrough without Cordis policy",
+      "terminalAssertion": "generation ownership still enforced",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D12/native",
+      "requirementId": "D12",
+      "profileId": "native-rust",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "native-contract",
+      "evidenceKind": "rust-contract",
+      "targetTestIds": [
+        "stale_consumer_generation_is_refused_before_callback_admission"
+      ],
+      "expectedTrace": "typed semantic error before callback",
+      "terminalAssertion": "zero callback side effects",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D12/js",
+      "requirementId": "D12",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "targetTestIds": [
+        "public_error_descriptors_identity_and_containment_match_official"
+      ],
+      "expectedTrace": "official error prototype, message and descriptors",
+      "terminalAssertion": "guest failure contained",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D12/wasm",
+      "requirementId": "D12",
+      "profileId": "wasm-trusted",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "wasm-stage",
+      "evidenceKind": "portable-contract",
+      "targetTestIds": [
+        "guest_error_and_trap_do_not_poison_another_component_on_the_engine"
+      ],
+      "expectedTrace": "natural guest error and trap diagnostics",
+      "terminalAssertion": "failed Store zero; peer healthy",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D13/native",
+      "requirementId": "D13",
+      "profileId": "native-rust",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "native-distribution",
+      "evidenceKind": "compile-contract",
+      "targetTestIds": [
+        "native_plugin_resolves_through_a_statically_typed_factory"
+      ],
+      "expectedTrace": "four native release Rust libraries and a passing typed factory in the facade executable",
+      "terminalAssertion": "facade ELF has only platform dependencies, no plugin loader references, and no dynamic exports",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D14/native",
+      "requirementId": "D14",
+      "profileId": "native-rust",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "native-contract",
+      "evidenceKind": "compile-contract",
+      "targetTestIds": [
+        "channel ="
+      ],
+      "expectedTrace": "Rust toolchain coordinate independent",
+      "terminalAssertion": "coordinate recorded",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D14/js",
+      "requirementId": "D14",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "targetTestIds": [
+        "4.0.0-rc.13"
+      ],
+      "expectedTrace": "semantic and environment profiles recorded separately",
+      "terminalAssertion": "coordinate recorded",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D14/wasm",
+      "requirementId": "D14",
+      "profileId": "wasm-trusted",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "wasm-stage",
+      "evidenceKind": "portable-contract",
+      "targetTestIds": [
+        "cordis:plugin/plugin@0.1.0"
+      ],
+      "expectedTrace": "WIT and engine coordinates recorded separately",
+      "terminalAssertion": "coordinate recorded",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D14/native-msrv",
+      "requirementId": "D14",
+      "profileId": "native-rust",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "d14-build",
+      "evidenceKind": "build-contract",
+      "targetTestIds": [
+        "native-msrv"
+      ],
+      "expectedTrace": "Rust 1.88.0 locked all-target check for the native crate set with experimental-foreign",
+      "terminalAssertion": "Cargo check succeeds",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D14/prototype-msrv",
+      "requirementId": "D14",
+      "profileId": "wasm-trusted",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "d14-build",
+      "evidenceKind": "build-contract",
+      "targetTestIds": [
+        "prototype-msrv"
+      ],
+      "expectedTrace": "Rust 1.97.0 locked workspace all-target check with dsh-host",
+      "terminalAssertion": "Cargo check succeeds",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D14/build-cache",
+      "requirementId": "D14",
+      "profileId": "js-dsh-web-t059",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "d14-build",
+      "evidenceKind": "build-contract",
+      "targetTestIds": [
+        "build-cache"
+      ],
+      "expectedTrace": "Canonical Linux x86_64 locked workspace all-target check with dsh-host",
+      "terminalAssertion": "Two cold checks complete and the warm hit preserves the second run output hashes",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/D14/crate-package",
+      "requirementId": "D14",
+      "profileId": "native-rust",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "d14-build",
+      "evidenceKind": "build-contract",
+      "targetTestIds": [
+        "crate-package"
+      ],
+      "expectedTrace": "Canonical Cargo packages and verifies the four release crates",
+      "terminalAssertion": "Four verified .crate archives are hashed",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/P1/native",
+      "requirementId": "P1",
+      "profileId": "native-rust",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "native-contract",
+      "evidenceKind": "rust-contract",
+      "targetTestIds": [
+        "core_terminal_claim_is_the_only_foreign_dispose_decision"
+      ],
+      "expectedTrace": "FakeExecutor uses Core lifecycle claims",
+      "terminalAssertion": "single terminal claimant",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/P2/js",
+      "requirementId": "P2",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "exact-js-r5",
+      "evidenceKind": "official-js",
+      "targetTestIds": [
+        "unchanged_context_and_module_fixtures_match_the_official_oracle"
+      ],
+      "expectedTrace": "unchanged fixture matches official trace",
+      "terminalAssertion": "domain ledger zero",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/P3/wasm",
+      "requirementId": "P3",
+      "profileId": "wasm-trusted",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "wasm-stage",
+      "evidenceKind": "portable-contract",
+      "targetTestIds": [
+        "rust_component_uses_real_fiber_barrier_fresh_stores_and_lifo_cleanup"
+      ],
+      "expectedTrace": "real Component follows Core lifecycle",
+      "terminalAssertion": "Store/instance/resources zero",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/P4/native",
+      "requirementId": "P4",
+      "profileId": "native-rust",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "interop-stage",
+      "evidenceKind": "portable-contract",
+      "targetTestIds": [
+        "d7_load_plan_t106"
+      ],
+      "expectedTrace": "native provider/consumer cells use portable contract",
+      "terminalAssertion": "occurrences withdrawn and resources zero",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/P4/js",
+      "requirementId": "P4",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "interop-stage",
+      "evidenceKind": "portable-contract",
+      "targetTestIds": [
+        "d7_load_plan_t106"
+      ],
+      "expectedTrace": "JavaScript provider/consumer cells use generated adapter",
+      "terminalAssertion": "actor and portable resources zero",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/P4/wasm",
+      "requirementId": "P4",
+      "profileId": "wasm-trusted",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "interop-stage",
+      "evidenceKind": "portable-contract",
+      "targetTestIds": [
+        "d7_load_plan_t106"
+      ],
+      "expectedTrace": "Wasm provider/consumer cells use generated WIT adapter",
+      "terminalAssertion": "Store and portable resources zero",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/P5/native",
+      "requirementId": "P5",
+      "profileId": "native-rust",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "fault-stage",
+      "evidenceKind": "prototype-receipt",
+      "targetTestIds": [
+        "sequential_lifo_waits_for_each_child_and_attempts_every_failure"
+      ],
+      "expectedTrace": "deterministic fault/race barrier exercises native cleanup",
+      "terminalAssertion": "terminal barrier and zero ledger",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/P5/js",
+      "requirementId": "P5",
+      "profileId": "js-minimal-exact",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "fault-stage",
+      "evidenceKind": "prototype-receipt",
+      "targetTestIds": [
+        "every_child_lifecycle_uses_core_owned_cleanup_and_matches_official"
+      ],
+      "expectedTrace": "deterministic V8 cleanup and lifecycle suite",
+      "terminalAssertion": "actor/domain zero or retired",
+      "status": "mapped-unverified",
+      "mandatory": true
+    },
+    {
+      "id": "requirement/P5/wasm",
+      "requirementId": "P5",
+      "profileId": "wasm-trusted",
+      "platformId": "linux-x86_64-canonical",
+      "applicability": "applicable",
+      "ownerId": "fault-stage",
+      "evidenceKind": "prototype-receipt",
+      "targetTestIds": [
+        "guest_error_and_trap_do_not_poison_another_component_on_the_engine"
+      ],
+      "expectedTrace": "deterministic Component fault isolation",
+      "terminalAssertion": "target Store zero; peer healthy",
+      "status": "mapped-unverified",
+      "mandatory": true
+    }
+  ],
+  "exclusions": [
+    "node-profile-unclaimed",
+    "web-profile-unclaimed",
+    "quickjs-profile-unclaimed",
+    "wasip2-no-subprocess-interface"
+  ]
+}

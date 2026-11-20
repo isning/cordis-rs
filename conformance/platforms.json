@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "platforms": [
+    {
+      "id": "linux-x86_64-canonical",
+      "os": "linux",
+      "architecture": "x86_64",
+      "targetTriple": "x86_64-unknown-linux-gnu",
+      "rustToolchain": "rust-toolchain.toml",
+      "msrv": "D14 native 1.88.0, prototype compile floor 1.97.0",
+      "features": ["profile-owned"],
+      "buildMode": "debug-test and D14 locked all-target check",
+      "packagingLane": "D14 native Cargo release crates"
+    }
+  ]
+}

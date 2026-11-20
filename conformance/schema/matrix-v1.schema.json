@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cordis.rs/conformance/matrix-v1.schema.json",
+  "title": "Cordis multi-language conformance matrix",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "matrixVersion", "authorityInputs", "profiles", "platforms", "requirements", "cases", "exclusions"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "matrixVersion": { "type": "string", "minLength": 1 },
+    "authorityInputs": { "type": "array", "items": { "$ref": "#/$defs/input" }, "minItems": 1 },
+    "profiles": { "type": "array", "items": { "type": "string" }, "minItems": 1, "uniqueItems": true },
+    "platforms": { "type": "array", "items": { "type": "string" }, "minItems": 1, "uniqueItems": true },
+    "requirements": { "type": "array", "items": { "type": "string" }, "minItems": 1, "uniqueItems": true },
+    "cases": { "type": "array", "items": { "$ref": "#/$defs/case" }, "minItems": 1 },
+    "exclusions": { "type": "array", "items": { "type": "string" }, "uniqueItems": true }
+  },
+  "$defs": {
+    "input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "path", "sha256"],
+      "properties": {
+        "id": { "type": "string" },
+        "path": { "type": "string" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "requirementId", "profileId", "platformId", "applicability", "ownerId", "evidenceKind", "status", "mandatory"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "requirementId": { "type": "string" },
+        "profileId": { "type": "string" },
+        "platformId": { "type": "string" },
+        "applicability": { "enum": ["applicable", "out-of-profile"] },
+        "ownerId": { "type": "string" },
+        "evidenceKind": { "enum": ["official-js", "rust-contract", "portable-contract", "compile-contract", "prototype-receipt"] },
+        "sourceRowId": { "type": "string" },
+        "targetTestIds": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "expectedTrace": { "type": "string" },
+        "terminalAssertion": { "type": "string" },
+        "exclusionId": { "type": "string" },
+        "status": { "enum": ["pass", "mapped-unverified", "out-of-profile", "gap"] },
+        "mandatory": { "type": "boolean" }
+      }
+    }
+  }
+}
