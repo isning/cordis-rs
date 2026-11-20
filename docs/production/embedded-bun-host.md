@@ -122,3 +122,22 @@ join and the complete Core projection ledger for each process. Timing is in
 the separate `.timing.json` files, including model service time and the
 non-model duration through the final response and through history visibility.
 The history check uses a 50 ms polling interval.
+
+### Interpreting the replay
+
+The Linux x86-64 release replay exercised the pinned DSH Web profile with
+Settings, Session streaming, a read tool call, and same-profile restart.
+It does not establish compatibility for every Bun or Node API.
+
+Compare multiple runs with the same fixture, model behavior, and machine
+load. Use `nonModelThroughFinalModelMs` to subtract dummy model service
+time and end the measurement before history polling. Use
+`firstModelArrivalMs` to locate latency before the first request reaches
+the model server. `observedNonModelMs` includes the history visibility check
+and can vary with the polling interval.
+
+The measured Bun replays showed substantial variation before the first
+model request. Returning Fiber state as an integer removes JSON
+serialization from that bridge operation. The paired replay did not show
+a repeatable end-to-end improvement or establish a Bun speed advantage
+over Deno/V8 or the official Node launcher.
