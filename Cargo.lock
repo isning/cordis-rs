@@ -1153,10 +1153,10 @@ version = "0.6.1"
 dependencies = [
  "cordis-core",
  "cordis-loader",
- "oxc_allocator",
+ "oxc_allocator 0.38.0",
  "oxc_module_lexer",
  "oxc_parser",
- "oxc_span",
+ "oxc_span 0.54.0",
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
@@ -4416,6 +4416,7 @@ version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
+ "allocator-api2",
  "foldhash 0.1.5",
 ]
 
@@ -6206,6 +6207,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxc_allocator"
+version = "0.54.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b18e24923867bc335264d0ee98b60263dabd50ff19983d781f6a5ce0ca964429"
+dependencies = [
+ "allocator-api2",
+ "bumpalo",
+ "hashbrown 0.15.5",
+ "rustc-hash 2.1.3",
+ "simdutf8",
+]
+
+[[package]]
 name = "oxc_ast"
 version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6215,11 +6229,11 @@ dependencies = [
  "cow-utils",
  "num-bigint",
  "num-traits",
- "oxc_allocator",
- "oxc_ast_macros",
- "oxc_estree",
+ "oxc_allocator 0.38.0",
+ "oxc_ast_macros 0.38.0",
+ "oxc_estree 0.38.0",
  "oxc_regular_expression",
- "oxc_span",
+ "oxc_span 0.38.0",
  "oxc_syntax",
 ]
 
@@ -6228,6 +6242,17 @@ name = "oxc_ast_macros"
 version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ef533198801374faad66d3ffa6f9f7b333f4e05d8f1c6a6c11211974655cfd6"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "oxc_ast_macros"
+version = "0.54.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ade1cdc274922b8246436c8722afb70d07bf18d4b126354a21cbca1796dab041"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6253,7 +6278,7 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "oxc_ast",
- "oxc_span",
+ "oxc_span 0.38.0",
  "oxc_syntax",
 ]
 
@@ -6262,6 +6287,12 @@ name = "oxc_estree"
 version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f58834a7016eae5f5f8491d094fdb6410275df1574be1cc8f9ef6bc7d58f328b"
+
+[[package]]
+name = "oxc_estree"
+version = "0.54.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4dbd7bb1b12e006fd02c7d61a1aece96e4c6336c9b9e8d568ad5f6dfd4c315c2"
 
 [[package]]
 name = "oxc_index"
@@ -6277,7 +6308,7 @@ checksum = "994eb4197346f24270a3714b8864c459c9d8d10b63a5556ed07046d47539a608"
 dependencies = [
  "oxc_ast",
  "oxc_ecmascript",
- "oxc_span",
+ "oxc_span 0.38.0",
 ]
 
 [[package]]
@@ -6292,11 +6323,11 @@ dependencies = [
  "memchr",
  "num-bigint",
  "num-traits",
- "oxc_allocator",
+ "oxc_allocator 0.38.0",
  "oxc_ast",
  "oxc_diagnostics",
  "oxc_regular_expression",
- "oxc_span",
+ "oxc_span 0.38.0",
  "oxc_syntax",
  "rustc-hash 2.1.3",
  "seq-macro",
@@ -6308,11 +6339,11 @@ version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "068b0588d755c111916a6d73679497bffc5c2eb870b560806ba2273399ba31ca"
 dependencies = [
- "oxc_allocator",
- "oxc_ast_macros",
+ "oxc_allocator 0.38.0",
+ "oxc_ast_macros 0.38.0",
  "oxc_diagnostics",
- "oxc_estree",
- "oxc_span",
+ "oxc_estree 0.38.0",
+ "oxc_span 0.38.0",
  "phf 0.11.3",
  "rustc-hash 2.1.3",
  "unicode-id-start",
@@ -6326,9 +6357,22 @@ checksum = "d72caf27921cc5eabe03b4b67f5e2c11ee68d633e94cde1f5007fb703d12b656"
 dependencies = [
  "compact_str 0.8.2",
  "oxc-miette",
- "oxc_allocator",
- "oxc_ast_macros",
- "oxc_estree",
+ "oxc_allocator 0.38.0",
+ "oxc_ast_macros 0.38.0",
+ "oxc_estree 0.38.0",
+]
+
+[[package]]
+name = "oxc_span"
+version = "0.54.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "704d1f7229aafcd1291dacd1d39927cd9fd77ac3c05e6edca32e25f52329dcd5"
+dependencies = [
+ "compact_str 0.8.2",
+ "oxc-miette",
+ "oxc_allocator 0.54.0",
+ "oxc_ast_macros 0.54.0",
+ "oxc_estree 0.54.0",
 ]
 
 [[package]]
@@ -6341,11 +6385,11 @@ dependencies = [
  "bitflags 2.13.2",
  "dashmap 6.2.1",
  "nonmax",
- "oxc_allocator",
- "oxc_ast_macros",
- "oxc_estree",
+ "oxc_allocator 0.38.0",
+ "oxc_ast_macros 0.38.0",
+ "oxc_estree 0.38.0",
  "oxc_index",
- "oxc_span",
+ "oxc_span 0.38.0",
  "phf 0.11.3",
  "rustc-hash 2.1.3",
  "ryu-js",
