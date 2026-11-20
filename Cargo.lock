@@ -1119,7 +1119,7 @@ dependencies = [
  "deno_web",
  "deno_webidl",
  "futures",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "libc",
  "node_resolver",
  "parking_lot",

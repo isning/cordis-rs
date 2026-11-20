@@ -41,7 +41,7 @@ node_resolver = "0.98.0"
 deno_permissions = "0.119.0"
 deno_web = "0.291.0"
 deno_webidl = "0.260.0"
-getrandom = "0.3"
+getrandom = "0.4"
 libc = "0.2"
 sha2 = "0.10"
 sys_traits = { version = "0.1.29", features = ["libc", "real"] }
