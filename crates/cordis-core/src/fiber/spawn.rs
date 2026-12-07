@@ -40,7 +40,6 @@ use std::sync::atomic::Ordering;
 
 use crate::context::Context;
 use crate::plugin::PreparedPlugin;
-use crate::registry::PluginKey;
 
 use super::{Fiber, FiberHandle, inertia::InitialOutcome};
 
@@ -173,6 +172,9 @@ pub enum SpawnError {
     /// Pre-commit: nothing was allocated.
     #[error("the spawning context's fiber generation is closed to new fibers")]
     InactiveContext,
+    /// The executor domain was already retired before this Fiber could join it.
+    #[error("the plugin executor domain is already retired")]
+    RuntimeDomainRetired,
     /// The first apply returned an error or panicked. The failed
     /// generation's complete LIFO rollback ran, and the attempted Fiber
     /// was disposed and unlinked before this error returned.
@@ -234,7 +236,159 @@ pub(crate) async fn spawn_prepared(
     ctx: &Context,
     prepared: PreparedPlugin,
 ) -> std::result::Result<FiberHandle, SpawnError> {
-    spawn_prepared_inner(ctx, prepared, true).await
+    match spawn_prepared_inner(ctx, prepared, true, false).await? {
+        RetainedSpawnOutcome::Ready(handle) => Ok(handle),
+        RetainedSpawnOutcome::Failed { .. } => {
+            unreachable!("native spawn never retains an initial failure")
+        }
+    }
+}
+
+/// Internal exact-profile result that can keep an initial Failed Fiber
+/// Registry-resident until the guest-visible disposer runs.
+#[doc(hidden)]
+#[cfg_attr(
+    not(feature = "internal-api"),
+    allow(
+        dead_code,
+        reason = "native creation rolls back failures before returning"
+    )
+)]
+pub enum RetainedSpawnOutcome {
+    /// The child reached live quiescence.
+    Ready(FiberHandle),
+    /// The first apply failed and the real Failed Fiber remains resident.
+    Failed {
+        /// Real core-owned Failed Fiber.
+        handle: FiberHandle,
+        /// Framework-normalized apply failure.
+        failure: PluginFailure,
+    },
+}
+
+/// Internal exact-profile admission retaining an initial Failed Fiber.
+#[doc(hidden)]
+#[cfg(feature = "internal-api")]
+pub async fn spawn_prepared_retaining_initial_failure(
+    ctx: &Context,
+    prepared: PreparedPlugin,
+) -> std::result::Result<RetainedSpawnOutcome, SpawnError> {
+    spawn_prepared_inner(ctx, prepared, true, true).await
+}
+
+/// Admit one exact-profile Fiber and let Core drive its initial settlement.
+///
+/// The caller drives the synchronous Registry-attach commit. After that commit,
+/// the unpolled settlement is submitted to Core's completion runtime. The
+/// admitted handle is returned only after that owner has taken the first poll;
+/// the same pinned future remains there through completion. Dropping the
+/// admission future before its first poll has no effect, while dropping it
+/// after attach cannot cancel or migrate settlement.
+#[doc(hidden)]
+#[cfg(feature = "internal-api")]
+pub async fn admit_prepared_retaining_initial_failure(
+    ctx: &Context,
+    prepared: PreparedPlugin,
+) -> std::result::Result<FiberHandle, SpawnError> {
+    let committed = commit_prepared(prepared, SpawnOrigin::Current(ctx))?;
+    admit_committed(ctx, committed).await
+}
+
+#[cfg(feature = "internal-api")]
+async fn admit_committed(
+    ctx: &Context,
+    committed: CommittedSpawn,
+) -> Result<FiberHandle, SpawnError> {
+    let handle = committed.handle.clone();
+    let report = crate::framework_task::PanicReport {
+        logger: ctx.logger(),
+        operation: "fiber initial settlement",
+        context: format!("fiber={:?}", committed.fiber.name),
+    };
+    let (admitted, admission) = tokio::sync::oneshot::channel();
+    crate::effect::spawn_completion(async move {
+        let mut settlement = Box::pin(settle_committed(committed, true));
+        let first_poll = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+            futures::future::poll_fn(|cx| std::task::Poll::Ready(settlement.as_mut().poll(cx))),
+        ))
+        .await;
+        match first_poll {
+            Ok(std::task::Poll::Ready(outcome)) => {
+                let _ = outcome;
+                let _ = admitted.send(Ok(()));
+            }
+            Ok(std::task::Poll::Pending) => {
+                let _ = admitted.send(Ok(()));
+                let _ = crate::framework_task::report_panic(
+                    report.logger,
+                    report.operation,
+                    report.context,
+                    settlement,
+                )
+                .await;
+            }
+            Err(payload) => {
+                report.report(&payload);
+                if let Err(Err(payload)) = admitted.send(Err(payload)) {
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        }
+    });
+    match admission.await {
+        Ok(Ok(())) => {}
+        Ok(Err(payload)) => std::panic::resume_unwind(payload),
+        Err(_) => panic!("framework settlement ended before admission ownership was established"),
+    }
+    Ok(handle)
+}
+
+#[cfg(feature = "experimental-foreign")]
+impl crate::context::ForeignContextCapability {
+    /// Commit admission through the captured generation and derived realm view.
+    #[doc(hidden)]
+    pub async fn admit_child(
+        &self,
+        prepared: PreparedPlugin,
+        realms: Vec<(String, crate::ServiceRealm)>,
+        owner: &crate::effect_group::EffectGroup,
+    ) -> Result<FiberHandle, SpawnError> {
+        let (context, generation) = self
+            .semantic_context()
+            .map_err(|_| SpawnError::InactiveContext)?;
+        let origin = context
+            .with_service_realms(realms)
+            .map_err(|_| SpawnError::InactiveContext)?;
+        let committed = commit_prepared(
+            prepared,
+            SpawnOrigin::Foreign {
+                context: &origin,
+                generation,
+                group: Some(owner),
+            },
+        )?;
+        admit_committed(&origin, committed).await
+    }
+
+    /// Spawn and settle one child through the captured generation.
+    #[doc(hidden)]
+    pub async fn spawn_child(
+        &self,
+        prepared: PreparedPlugin,
+    ) -> Result<RetainedSpawnOutcome, SpawnError> {
+        let (context, generation) = self
+            .semantic_context()
+            .map_err(|_| SpawnError::InactiveContext)?;
+        let committed = commit_prepared(
+            prepared,
+            SpawnOrigin::Foreign {
+                context: &context,
+                generation,
+                group: None,
+            },
+        )?;
+        settle_committed(committed, true).await
+    }
 }
 
 /// Replay a captured era creation recipe. The captured spawn-origin Context
@@ -245,18 +399,59 @@ pub(super) async fn spawn_prepared_era_successor(
     ctx: &Context,
     prepared: PreparedPlugin,
 ) -> std::result::Result<FiberHandle, SpawnError> {
-    spawn_prepared_inner(ctx, prepared, false).await
+    match spawn_prepared_inner(ctx, prepared, false, false).await? {
+        RetainedSpawnOutcome::Ready(handle) => Ok(handle),
+        RetainedSpawnOutcome::Failed { .. } => {
+            unreachable!("era successor never retains an initial failure")
+        }
+    }
 }
 
 async fn spawn_prepared_inner(
     ctx: &Context,
     prepared: PreparedPlugin,
     require_origin_open: bool,
-) -> std::result::Result<FiberHandle, SpawnError> {
-    // Ordinary consumer spawn is gated by the calling Context's current
-    // generation. Era replay is different: the captured origin is provenance
-    // plus view axes, never lifecycle ownership of the replacement.
-    if require_origin_open {
+    retain_initial_failure: bool,
+) -> std::result::Result<RetainedSpawnOutcome, SpawnError> {
+    let origin = if require_origin_open {
+        SpawnOrigin::Current(ctx)
+    } else {
+        SpawnOrigin::EraReplay(ctx)
+    };
+    let committed = commit_prepared(prepared, origin)?;
+    settle_committed(committed, retain_initial_failure).await
+}
+
+struct CommittedSpawn {
+    fiber: Arc<Fiber>,
+    handle: FiberHandle,
+    root: Arc<crate::context::Root>,
+    guard: CreationGuard,
+    #[cfg(test)]
+    contract: std::any::TypeId,
+}
+
+enum SpawnOrigin<'a> {
+    Current(&'a Context),
+    EraReplay(&'a Context),
+    #[cfg(feature = "experimental-foreign")]
+    Foreign {
+        context: &'a Context,
+        generation: super::GenerationId,
+        group: Option<&'a crate::effect_group::EffectGroup>,
+    },
+}
+
+fn commit_prepared(
+    prepared: PreparedPlugin,
+    origin: SpawnOrigin<'_>,
+) -> Result<CommittedSpawn, SpawnError> {
+    let ctx = match &origin {
+        SpawnOrigin::Current(context) | SpawnOrigin::EraReplay(context) => *context,
+        #[cfg(feature = "experimental-foreign")]
+        SpawnOrigin::Foreign { context, .. } => *context,
+    };
+    if matches!(origin, SpawnOrigin::Current(_)) {
         ctx.fiber()
             .assert_can_register()
             .map_err(|_| SpawnError::InactiveContext)?;
@@ -266,17 +461,34 @@ async fn spawn_prepared_inner(
         name,
         inject,
         contract,
+        registry_key,
+        runtime_domain_shutdown,
     } = prepared;
-    let plugin_key = PluginKey::Typed(contract);
+    let plugin_key = registry_key;
+    #[cfg(not(test))]
+    let _ = contract;
     let root = &ctx.root;
     let dependency_edges = inject
         .entries()
-        .map(|entry| {
-            crate::fiber::DependencyEdge::new(entry.name.clone(), ctx.isolate_key(&entry.name))
+        .map(|entry| match &entry.executor_local_contract {
+            Some(contract) => crate::fiber::DependencyEdge::executor_local(
+                entry.name.clone(),
+                ctx.isolate_key(&entry.name),
+                contract.clone(),
+            ),
+            None => {
+                crate::fiber::DependencyEdge::new(entry.name.clone(), ctx.isolate_key(&entry.name))
+            }
         })
         .collect::<Vec<_>>();
 
     let fiber = Fiber::new_with_edges(name.clone(), dependency_edges);
+    if let Some(domain) = runtime_domain_shutdown {
+        let member = domain
+            .acquire_member()
+            .ok_or(SpawnError::RuntimeDomainRetired)?;
+        fiber.install_runtime_domain_member(domain, member);
+    }
     // the spawn transaction's window: from allocation until handoff (or a
     // teardown), only the initial pass may run the first apply
     fiber.creation_pending.store(true, Ordering::SeqCst);
@@ -285,8 +497,41 @@ async fn spawn_prepared_inner(
     // either disposes this fiber or leaves it visible, never detached.
     // This is the commit point: from here the creation guard owns the
     // fiber's cleanup if the caller abandons the spawn.
+    let fiber_handle = FiberHandle::new(fiber.clone());
+    let gate = match &origin {
+        SpawnOrigin::Current(_) => {
+            let gate = ctx.fiber().service_mutation_gate.lock();
+            ctx.fiber()
+                .assert_can_register()
+                .map_err(|_| SpawnError::InactiveContext)?;
+            Some(gate)
+        }
+        #[cfg(feature = "experimental-foreign")]
+        SpawnOrigin::Foreign {
+            generation, group, ..
+        } => {
+            let gate = ctx.fiber().service_mutation_gate.lock();
+            if !ctx.fiber().admits_generation_while_gated(generation) {
+                return Err(SpawnError::InactiveContext);
+            }
+            if let Some(group) = group {
+                group
+                    .register_child_while_gated(ctx.fiber(), generation, &fiber_handle)
+                    .map_err(|_| SpawnError::InactiveContext)?;
+            } else {
+                ctx.fiber()
+                    .disposables
+                    .lock()
+                    .push(crate::effect::normalized_async_cleanup(
+                        crate::__internal::foreign_child_cleanup(&fiber_handle),
+                    ));
+            }
+            Some(gate)
+        }
+        SpawnOrigin::EraReplay(_) => None,
+    };
     root.registry.attach_fiber(plugin_key, fiber.clone());
-    let mut guard = CreationGuard::armed(fiber.clone());
+    let guard = CreationGuard::armed(fiber.clone());
 
     // resolve declared injects against this scope now — later audits and
     // SemanticTarget reconstruction must not depend on the spawning context
@@ -321,18 +566,40 @@ async fn spawn_prepared_inner(
     // visible to fan-out acceleration. Correctness does not depend on this
     // projection: an unavailable projection falls back to resident Fiber edges.
     root.deps.register(&fiber);
+    drop(gate);
     root.observations
         .publish(crate::observation::RuntimeObservation::FiberResidency {
             change: crate::observation::ResidencyChange::Admitted,
             fiber: crate::observation::fiber_snapshot(root, &fiber),
         });
 
-    let fiber_handle = FiberHandle::new(fiber.clone());
+    Ok(CommittedSpawn {
+        fiber,
+        handle: fiber_handle,
+        root: root.clone(),
+        guard,
+        #[cfg(test)]
+        contract,
+    })
+}
+
+async fn settle_committed(
+    committed: CommittedSpawn,
+    retain_initial_failure: bool,
+) -> Result<RetainedSpawnOutcome, SpawnError> {
+    let CommittedSpawn {
+        fiber,
+        handle: fiber_handle,
+        root,
+        mut guard,
+        #[cfg(test)]
+        contract,
+    } = committed;
     // claim + initial settle + release live with the rest of the inertia
     // protocol (see InertiaSlot::initial_spawn_pass for why the claim is
     // a CAS and what a lost claim waits out); the pass returns only once
     // the fiber is live quiescent, cleaned, or invalidated.
-    match fiber.initial_settle(root).await {
+    match fiber.initial_settle(&root, retain_initial_failure).await {
         InitialOutcome::Active | InitialOutcome::Pending => {
             // handoff recheck: the fiber was live quiescent when the pass
             // released the slot, but a framework invalidation's dispose
@@ -353,7 +620,7 @@ async fn spawn_prepared_inner(
                 #[cfg(test)]
                 probe_handoff(HandoffPhase::AfterRecheck, contract).await;
                 guard.disarm();
-                Ok(fiber_handle)
+                Ok(RetainedSpawnOutcome::Ready(fiber_handle))
             } else {
                 fiber.force_unlink();
                 guard.disarm();
@@ -361,8 +628,15 @@ async fn spawn_prepared_inner(
             }
         }
         InitialOutcome::Failed(failure) => {
-            // the pass already ran the complete teardown — drain, death
-            // mark, edge unregister, unlink — so nothing rides the guard
+            if retain_initial_failure {
+                fiber.creation_pending.store(false, Ordering::SeqCst);
+                guard.disarm();
+                return Ok(RetainedSpawnOutcome::Failed {
+                    handle: fiber_handle,
+                    failure,
+                });
+            }
+            // The native pass already ran complete teardown and unlink.
             guard.disarm();
             Err(SpawnError::InitialApply(failure))
         }

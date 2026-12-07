@@ -137,6 +137,14 @@ stale-cleanup safety, mutation/removal, and dependency assignment; it is
 not another Service identity.
 _Avoid_: Service, provider Fiber
 
+**mixin projection**
+One Runtime-local, generation-owned mapping from a Context property to a
+property of a named source Service. Core owns registration visibility and
+exact cleanup; resolving the source still uses the caller's ordinary Service
+realm and occurrence rules. A foreign executor may retain only an opaque
+registration claim and immutable source/key metadata.
+_Avoid_: JavaScript mixin registry, shadow dependency, Service alias
+
 **SemanticTarget**
 The semantic value a Fiber settles and converges against: committed
 effective apply input plus every exact dependency slot, each assigned

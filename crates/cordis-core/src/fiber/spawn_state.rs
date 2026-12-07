@@ -133,6 +133,7 @@ impl SpawnState {
         let stored = self.stored.lock();
         match &stored.as_ref()?.plugin_key {
             PluginKey::Typed(contract) => Some(*contract),
+            PluginKey::Foreign(contract, _) => Some(*contract),
             PluginKey::Anonymous(_) => None,
         }
     }
@@ -156,6 +157,46 @@ impl SpawnState {
             .ok_or_else(invalid_plugin)?
             .effective_input = EffectiveApplyInput(Arc::new(()));
         Ok(superseded)
+    }
+
+    pub(super) fn replace_foreign_registry_identity(
+        &self,
+        identity: crate::plugin::ForeignRegistryIdentity,
+    ) -> std::result::Result<PluginKey, SpawnStateError> {
+        let mut stored = self.stored.lock();
+        let state = stored.as_mut().ok_or_else(invalid_plugin)?;
+        let contract = match state.plugin_key {
+            PluginKey::Foreign(contract, _) => contract,
+            PluginKey::Typed(_) | PluginKey::Anonymous(_) => return Err(SpawnStateError),
+        };
+        let key = PluginKey::Foreign(contract, identity);
+        state.plugin_key = key;
+        Ok(key)
+    }
+
+    pub(super) fn replace_executor_local_requirements(
+        &self,
+        inject: InjectSpec,
+    ) -> Arc<[super::DependencyEdge]> {
+        let mut stored = self.stored.lock();
+        let state = stored
+            .as_mut()
+            .expect("replacement has installed spawn state");
+        let edges = inject
+            .entries()
+            .map(|entry| {
+                super::DependencyEdge::executor_local(
+                    entry.name.clone(),
+                    state.scope.isolate_key(&entry.name),
+                    entry
+                        .executor_local_contract
+                        .clone()
+                        .expect("executor-local requirement"),
+                )
+            })
+            .collect::<Vec<_>>();
+        state.inject = inject;
+        edges.into()
     }
 
     /// Derive the fiber-owned context when this is a spawned fiber.
@@ -275,9 +316,11 @@ mod tests {
             plugin,
             name,
             inject,
-            contract,
+            contract: _,
+            registry_key,
+            runtime_domain_shutdown: _,
         } = PreparedPlugin::from_input(Noop, value);
-        let plugin_key = PluginKey::Typed(contract);
+        let plugin_key = registry_key;
         state
             .install(plugin, name, inject, ctx.clone(), plugin_key, ctx.clone())
             .unwrap();
@@ -329,17 +372,12 @@ mod tests {
             plugin,
             name,
             inject,
-            contract,
+            contract: _,
+            registry_key,
+            runtime_domain_shutdown: _,
         } = PreparedPlugin::from_input(Recorder { seen: seen.clone() }, 3);
         state
-            .install(
-                plugin,
-                name,
-                inject,
-                ctx.clone(),
-                PluginKey::Typed(contract),
-                ctx.clone(),
-            )
+            .install(plugin, name, inject, ctx.clone(), registry_key, ctx.clone())
             .unwrap();
 
         state
@@ -379,17 +417,12 @@ mod tests {
             plugin,
             name,
             inject,
-            contract,
+            contract: _,
+            registry_key,
+            runtime_domain_shutdown: _,
         } = PreparedPlugin::from_input(Noop, 4);
         let err = state
-            .install(
-                plugin,
-                name,
-                inject,
-                ctx.clone(),
-                PluginKey::Typed(contract),
-                ctx.clone(),
-            )
+            .install(plugin, name, inject, ctx.clone(), registry_key, ctx.clone())
             .unwrap_err();
         assert_eq!(err, SpawnStateError);
     }

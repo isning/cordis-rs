@@ -31,6 +31,7 @@ use crate::fiber::Fiber;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 /// A boxed, owned, sendable future — the erased currency of listener and
@@ -40,19 +41,148 @@ use std::sync::{Arc, Weak};
 /// Public semantic operations expose their concrete `impl Future` forms instead.
 pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
+type CleanupAction = Box<dyn FnOnce() -> BoxFuture<Result<(), EffectFailure>> + Send>;
+
 /// One stored cleanup obligation: a one-shot closure whose execution
 /// resolves to its already-normalized failure, if any. Async cleanup starts
 /// on Cordis's completion runtime so runtime-bound futures are never first
 /// polled on an executor that may later disappear; synchronous bookkeeping
 /// stays on the owning lifecycle executor to preserve commit ordering.
 pub(crate) struct Cleanup {
-    run: Box<dyn FnOnce() -> BoxFuture<Result<(), EffectFailure>> + Send>,
+    run: Option<CleanupAction>,
     async_cleanup: bool,
+    completion: Arc<CleanupCompletion>,
+    complete_on_drop: bool,
 }
 
 impl Cleanup {
     pub(crate) fn async_cleanup(&self) -> bool {
         self.async_cleanup
+    }
+
+    pub(crate) fn completion_receipt(&self) -> EffectCleanupReceipt {
+        EffectCleanupReceipt {
+            completion: self.completion.clone(),
+        }
+    }
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if self.complete_on_drop {
+            self.completion.complete();
+        }
+    }
+}
+
+/// One contained cleanup outcome returned to its framework owner. Finishing
+/// this value publishes the retained cleanup-return acknowledgement. Drop is
+/// a cancellation-safe fallback and publishes the same acknowledgement once.
+pub(crate) struct ExecutedCleanup {
+    outcome: Option<Option<EffectFailure>>,
+    completion: Arc<CleanupCompletion>,
+}
+
+impl ExecutedCleanup {
+    pub(crate) async fn finish(mut self) -> Option<EffectFailure> {
+        #[cfg(test)]
+        let completion_hook = { self.completion.before_complete.lock().clone() };
+        #[cfg(test)]
+        if let Some(hook) = completion_hook {
+            hook.reached.notify_one();
+            hook.proceed.notified().await;
+        }
+        self.completion.complete();
+        self.outcome.take().expect("cleanup outcome finishes once")
+    }
+}
+
+impl Drop for ExecutedCleanup {
+    fn drop(&mut self) {
+        self.completion.complete();
+    }
+}
+
+struct CleanupCompletion {
+    completed: AtomicBool,
+    retained: tokio::sync::watch::Sender<bool>,
+    #[cfg(feature = "experimental-foreign")]
+    on_complete: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_complete: parking_lot::Mutex<Option<Arc<EffectTestCompletionHook>>>,
+}
+
+impl CleanupCompletion {
+    fn new() -> Arc<Self> {
+        let (retained, _) = tokio::sync::watch::channel(false);
+        Arc::new(Self {
+            completed: AtomicBool::new(false),
+            retained,
+            #[cfg(feature = "experimental-foreign")]
+            on_complete: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            before_complete: parking_lot::Mutex::new(None),
+        })
+    }
+
+    fn complete(&self) {
+        if !self.completed.swap(true, Ordering::AcqRel) {
+            self.retained.send_replace(true);
+            #[cfg(feature = "experimental-foreign")]
+            {
+                let callback = self.on_complete.lock().take();
+                if let Some(callback) = callback {
+                    callback();
+                }
+            }
+        }
+    }
+}
+
+/// Read-only acknowledgement that one Effect cleanup occurrence has returned
+/// to its framework owner or has been retired without execution.
+#[derive(Clone)]
+pub struct EffectCleanupReceipt {
+    completion: Arc<CleanupCompletion>,
+}
+
+#[cfg(test)]
+pub(crate) struct EffectTestCompletionHook {
+    pub(crate) reached: tokio::sync::Notify,
+    pub(crate) proceed: tokio::sync::Notify,
+}
+
+impl EffectCleanupReceipt {
+    /// Wait for the retained exactly-once cleanup-return acknowledgement.
+    pub async fn wait(self) {
+        let mut receiver = self.completion.retained.subscribe();
+        if *receiver.borrow_and_update() {
+            return;
+        }
+        while receiver.changed().await.is_ok() {
+            if *receiver.borrow_and_update() {
+                return;
+            }
+        }
+    }
+
+    // Only Core-owned bookkeeping may be attached. Completion can run from
+    // Drop, so the callback must stay synchronous and off the cleanup locks.
+    #[cfg(feature = "experimental-foreign")]
+    pub(crate) fn on_complete(&self, callback: impl FnOnce() + Send + 'static) {
+        let mut slot = self.completion.on_complete.lock();
+        if self.completion.completed.load(Ordering::Acquire) {
+            drop(slot);
+            callback();
+        } else {
+            assert!(slot.is_none(), "one completion observer per cleanup");
+            *slot = Some(Box::new(callback));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_test_completion_hook(&self, hook: Arc<EffectTestCompletionHook>) {
+        self.completion.before_complete.lock().replace(hook);
     }
 }
 
@@ -63,13 +193,15 @@ where
     F: FnOnce() + Send + 'static,
 {
     Cleanup {
-        run: Box::new(move || {
+        run: Some(Box::new(move || {
             Box::pin(async move {
                 f();
                 Ok(())
             })
-        }),
+        })),
         async_cleanup: false,
+        completion: CleanupCompletion::new(),
+        complete_on_drop: true,
     }
 }
 
@@ -81,13 +213,15 @@ where
     F: FnOnce() -> BoxFuture<()> + Send + 'static,
 {
     Cleanup {
-        run: Box::new(move || {
+        run: Some(Box::new(move || {
             Box::pin(async move {
                 f().await;
                 Ok(())
             })
-        }),
+        })),
         async_cleanup: true,
+        completion: CleanupCompletion::new(),
+        complete_on_drop: true,
     }
 }
 
@@ -99,12 +233,36 @@ where
 /// A returned error arrives already normalized by [`CleanupResult`]; a
 /// panic is caught here and normalized into the same [`EffectFailure`].
 /// Either way the occurrence is consumed: nothing restores it.
-pub(crate) async fn execute_cleanup(cleanup: Cleanup) -> Option<EffectFailure> {
-    let run = cleanup.run;
-    match crate::contained::catch_contained(async move { run().await }).await {
+pub(crate) async fn execute_cleanup(mut cleanup: Cleanup) -> ExecutedCleanup {
+    let run = cleanup.run.take().expect("cleanup executes at most once");
+    let outcome = match crate::contained::catch_contained(async move { run().await }).await {
         Ok(Ok(())) => None,
         Ok(Err(failure)) => Some(failure),
         Err(payload) => Some(EffectFailure::panicked(payload)),
+    };
+    cleanup.complete_on_drop = false;
+    ExecutedCleanup {
+        outcome: Some(outcome),
+        completion: cleanup.completion.clone(),
+    }
+}
+
+/// Build one async cleanup using the same sealed result normalization as an
+/// ordinary Context effect. Experimental core-owned groups reuse this adapter
+/// instead of defining a second error or panic boundary.
+pub(crate) fn normalized_async_cleanup<F, Fut, R>(cleanup: F) -> Cleanup
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = R> + Send,
+    R: CleanupResult,
+{
+    Cleanup {
+        run: Some(Box::new(move || {
+            Box::pin(async move { cleanup().await.into_outcome(sealed::OutcomeToken) })
+        })),
+        async_cleanup: true,
+        completion: CleanupCompletion::new(),
+        complete_on_drop: true,
     }
 }
 
@@ -161,6 +319,25 @@ impl DisposableList {
     /// executes inside the critical section.
     pub(crate) fn remove(&mut self, token: DisposableToken) -> Option<Cleanup> {
         self.map.remove(&token.0)
+    }
+
+    #[cfg(feature = "experimental-foreign")]
+    pub(crate) fn contains(&self, token: DisposableToken) -> bool {
+        self.map.contains_key(&token.0)
+    }
+
+    /// Atomically transfer one owned cleanup to its caller while retaining a
+    /// replacement obligation under the same generation token.
+    #[cfg(feature = "experimental-foreign")]
+    pub(crate) fn replace(
+        &mut self,
+        token: DisposableToken,
+        replacement: Cleanup,
+    ) -> Result<Cleanup, Cleanup> {
+        let Some(cleanup) = self.map.get_mut(&token.0) else {
+            return Err(replacement);
+        };
+        Ok(std::mem::replace(cleanup, replacement))
     }
 
     /// Snapshot of every still-owned token, in commit order — the drain's
@@ -222,6 +399,7 @@ pub enum EffectFailureKind {
 /// plus owned diagnostic text. Opaque on purpose — no public constructor,
 /// no original error object, no downcast: the failure is reported and
 /// matched by kind, never re-thrown or inspected by type.
+#[derive(PartialEq, Eq)]
 pub struct EffectFailure {
     kind: EffectFailureKind,
     diagnostic: String,
@@ -323,9 +501,14 @@ pub enum TaskRegistrationError {
 pub struct EffectRegistration {
     token: DisposableToken,
     owner: Weak<Fiber>,
+    completion: EffectCleanupReceipt,
 }
 
 impl EffectRegistration {
+    /// Read-only retained acknowledgement for this exact cleanup occurrence.
+    pub fn completion_receipt(&self) -> EffectCleanupReceipt {
+        self.completion.clone()
+    }
     /// Release this cleanup occurrence **without running it**. `true` when
     /// the claim was won here; `false` when the generation drain (or an
     /// earlier claim) already owns or consumed the occurrence.
@@ -378,7 +561,7 @@ impl EffectRegistration {
         let logger = fiber.fiber_ctx().map(|ctx| ctx.logger());
         let (tx, rx) = tokio::sync::oneshot::channel();
         let work = crate::fiber::with_settle_attribution(attribution, async move {
-            let outcome = execute_cleanup(cleanup).await;
+            let outcome = execute_cleanup(cleanup).await.finish().await;
             if let Err(outcome) = tx.send(outcome)
                 && let Some(failure) = outcome
             {
@@ -427,12 +610,7 @@ impl Context {
         Fut: Future<Output = R> + Send,
         R: CleanupResult,
     {
-        self.register_cleanup(Cleanup {
-            run: Box::new(move || {
-                Box::pin(async move { cleanup().await.into_outcome(sealed::OutcomeToken) })
-            }),
-            async_cleanup: true,
-        })
+        self.register_cleanup(normalized_async_cleanup(cleanup))
     }
 
     /// Register a **synchronous** cleanup as one obligation of this
@@ -456,10 +634,12 @@ impl Context {
         R: CleanupResult,
     {
         self.register_cleanup(Cleanup {
-            run: Box::new(move || {
+            run: Some(Box::new(move || {
                 Box::pin(async move { cleanup().into_outcome(sealed::OutcomeToken) })
-            }),
+            })),
             async_cleanup: false,
+            completion: CleanupCompletion::new(),
+            complete_on_drop: true,
         })
     }
 
@@ -474,12 +654,83 @@ impl Context {
         // a plain effect publishes nothing but its cleanup obligation, so
         // the gated seam can only refuse on admission — map it onto the
         // operation's one variant
+        let completion = cleanup.completion_receipt();
         let token = crate::gated::push_gated(self.fiber(), cleanup, &mut crate::gated::NoPublish)
             .map_err(|_| EffectRegistrationError::InactiveContext)?;
         Ok(EffectRegistration {
             token,
             owner: Arc::downgrade(self.fiber()),
+            completion,
         })
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub(crate) fn register_cleanup_generation(
+        &self,
+        generation: &crate::fiber::GenerationId,
+        cleanup: Cleanup,
+    ) -> std::result::Result<EffectRegistration, EffectRegistrationError> {
+        let completion = cleanup.completion_receipt();
+        let token = crate::gated::push_gated_generation(
+            self.fiber(),
+            generation,
+            cleanup,
+            &mut crate::gated::NoPublish,
+        )
+        .map_err(|_| EffectRegistrationError::InactiveContext)?;
+        Ok(EffectRegistration {
+            token,
+            owner: Arc::downgrade(self.fiber()),
+            completion,
+        })
+    }
+}
+
+#[cfg(feature = "internal-api")]
+impl crate::context::ForeignContextCapability {
+    /// Register an asynchronous cleanup on this exact foreign generation.
+    #[doc(hidden)]
+    pub fn effect<F, Fut, R>(
+        &self,
+        cleanup: F,
+    ) -> std::result::Result<
+        std::result::Result<EffectRegistration, EffectRegistrationError>,
+        crate::context::StaleForeignGeneration,
+    >
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = R> + Send,
+        R: CleanupResult,
+    {
+        let (context, generation) = self.semantic_context()?;
+        Ok(context.register_cleanup_generation(&generation, normalized_async_cleanup(cleanup)))
+    }
+
+    /// Register a synchronous cleanup on this exact foreign generation.
+    #[doc(hidden)]
+    pub fn effect_sync<F, R>(
+        &self,
+        cleanup: F,
+    ) -> std::result::Result<
+        std::result::Result<EffectRegistration, EffectRegistrationError>,
+        crate::context::StaleForeignGeneration,
+    >
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: CleanupResult,
+    {
+        let (context, generation) = self.semantic_context()?;
+        Ok(context.register_cleanup_generation(
+            &generation,
+            Cleanup {
+                run: Some(Box::new(move || {
+                    Box::pin(async move { cleanup().into_outcome(sealed::OutcomeToken) })
+                })),
+                async_cleanup: false,
+                completion: CleanupCompletion::new(),
+                complete_on_drop: true,
+            },
+        ))
     }
 }
 
@@ -586,11 +837,21 @@ pub(crate) struct CallerDriven {
     stage: CallerDrivenStage,
 }
 
+type PanicObserved = std::sync::Arc<dyn Fn(&Box<dyn std::any::Any + Send>) + Send + Sync + 'static>;
+type OrphanedPanic = std::sync::Arc<
+    dyn Fn(Box<dyn std::any::Any + Send>, Option<crate::framework_task::PanicReport>)
+        + Send
+        + Sync
+        + 'static,
+>;
+
 enum CallerDrivenStage {
     /// Not handed off yet. `transfer_on_drop` is cleared by an unwinding poll.
     Inline {
         work: OwnerFuture,
         report: Option<crate::framework_task::PanicReport>,
+        panic_observed: Option<PanicObserved>,
+        orphaned_panic: Option<OrphanedPanic>,
         transfer_on_drop: bool,
     },
     /// Handed off at its first `Pending`; the caller awaits the relayed outcome.
@@ -610,6 +871,29 @@ impl CallerDriven {
                     work,
                 )),
                 report,
+                panic_observed: None,
+                orphaned_panic: None,
+                transfer_on_drop: true,
+            },
+        }
+    }
+
+    #[cfg(feature = "internal-api")]
+    fn new_observed(
+        report: Option<crate::framework_task::PanicReport>,
+        panic_observed: PanicObserved,
+        orphaned_panic: OrphanedPanic,
+        work: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
+        Self {
+            stage: CallerDrivenStage::Inline {
+                work: Box::pin(crate::fiber::with_settle_attribution(
+                    Default::default(),
+                    work,
+                )),
+                report,
+                panic_observed: Some(panic_observed),
+                orphaned_panic: Some(orphaned_panic),
                 transfer_on_drop: true,
             },
         }
@@ -621,13 +905,24 @@ impl CallerDriven {
 fn hand_off(
     work: OwnerFuture,
     report: Option<crate::framework_task::PanicReport>,
+    panic_observed: Option<PanicObserved>,
+    orphaned_panic: Option<OrphanedPanic>,
 ) -> tokio::sync::oneshot::Receiver<OwnerOutcome> {
     use futures::FutureExt;
 
     let (relay, outcome) = tokio::sync::oneshot::channel();
     detach(async move {
         let result = std::panic::AssertUnwindSafe(work).catch_unwind().await;
+        if let Err(payload) = &result
+            && let Some(observe) = panic_observed
+        {
+            observe(payload);
+        }
         if let Err(Err(payload)) = relay.send(result) {
+            if let Some(orphaned) = orphaned_panic {
+                orphaned(payload, report);
+                return;
+            }
             if let Some(report) = report {
                 report.report(&payload);
             }
@@ -649,16 +944,39 @@ impl Future for CallerDriven {
         } = &mut this.stage
         {
             *transfer_on_drop = false;
-            if work.as_mut().poll(cx).is_ready() {
+            let polled =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.as_mut().poll(cx)));
+            if let Err(payload) = polled {
+                if let CallerDrivenStage::Inline {
+                    panic_observed: Some(observe),
+                    ..
+                } = &this.stage
+                {
+                    observe(&payload);
+                }
+                this.stage = CallerDrivenStage::Finished;
+                std::panic::resume_unwind(payload);
+            }
+            if polled.expect("the panic branch returned above").is_ready() {
                 this.stage = CallerDrivenStage::Finished;
                 return std::task::Poll::Ready(());
             }
-            let CallerDrivenStage::Inline { work, report, .. } =
-                std::mem::replace(&mut this.stage, CallerDrivenStage::Finished)
+            let CallerDrivenStage::Inline {
+                work,
+                report,
+                panic_observed,
+                orphaned_panic,
+                ..
+            } = std::mem::replace(&mut this.stage, CallerDrivenStage::Finished)
             else {
                 unreachable!("the inline stage was matched above");
             };
-            this.stage = CallerDrivenStage::HandedOff(hand_off(work, report));
+            this.stage = CallerDrivenStage::HandedOff(hand_off(
+                work,
+                report,
+                panic_observed,
+                orphaned_panic,
+            ));
         }
         let CallerDrivenStage::HandedOff(outcome) = &mut this.stage else {
             return std::task::Poll::Ready(());
@@ -688,8 +1006,192 @@ impl Drop for CallerDriven {
     }
 }
 
+/// Coalesce observers onto one canonical `CallerDriven` boolean owner.
+#[cfg(feature = "internal-api")]
+pub struct CoalescedCallerDrivenBool {
+    started: std::sync::atomic::AtomicBool,
+    state: std::sync::Arc<CoalescedBoolState>,
+}
+
+#[derive(Default)]
+#[cfg(feature = "internal-api")]
+struct CoalescedBoolState {
+    inner: parking_lot::Mutex<CoalescedBoolInner>,
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+#[cfg(feature = "internal-api")]
+struct CoalescedBoolInner {
+    observers: usize,
+    terminal: Option<Result<bool, String>>,
+    failure_delivered: bool,
+    orphan: Option<(
+        Box<dyn std::any::Any + Send>,
+        Option<crate::framework_task::PanicReport>,
+    )>,
+}
+
+#[cfg(feature = "internal-api")]
+impl Default for CoalescedCallerDrivenBool {
+    fn default() -> Self {
+        Self {
+            started: std::sync::atomic::AtomicBool::new(false),
+            state: Default::default(),
+        }
+    }
+}
+
+#[cfg(feature = "internal-api")]
+impl CoalescedCallerDrivenBool {
+    /// Whether one caller has committed the canonical owner.
+    pub fn started(&self) -> bool {
+        self.started.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Count currently registered coalesced observers.
+    #[doc(hidden)]
+    pub fn observer_count(&self) -> usize {
+        self.state.inner.lock().observers
+    }
+
+    /// Commit `work` through canonical CallerDriven, or observe its outcome.
+    pub async fn run_or_observe(
+        &self,
+        work: Option<impl Future<Output = bool> + Send + 'static>,
+    ) -> bool {
+        self.run_or_observe_with_report(None, work).await
+    }
+
+    /// Commit or observe with a Runtime-owned foreign-generation panic report.
+    pub async fn run_or_observe_foreign(
+        &self,
+        capability: &crate::context::ForeignContextCapability,
+        operation: &'static str,
+        context: String,
+        work: Option<impl Future<Output = bool> + Send + 'static>,
+    ) -> bool {
+        self.run_or_observe_with_report(capability.panic_report(operation, context), work)
+            .await
+    }
+
+    async fn run_or_observe_with_report(
+        &self,
+        report: Option<crate::framework_task::PanicReport>,
+        work: Option<impl Future<Output = bool> + Send + 'static>,
+    ) -> bool {
+        if self
+            .started
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            let state = self.state.clone();
+            let observed = self.state.clone();
+            let orphaned = self.state.clone();
+            let work = work.expect("the committing coalesced owner supplies work");
+            CallerDriven::new_observed(
+                report,
+                std::sync::Arc::new(move |payload| {
+                    let mut inner = observed.inner.lock();
+                    inner.terminal = Some(Err(crate::contained::payload_text(payload)));
+                    drop(inner);
+                    observed.changed.notify_waiters();
+                }),
+                std::sync::Arc::new(move |payload, report| {
+                    let mut inner = orphaned.inner.lock();
+                    if inner.failure_delivered {
+                        return;
+                    }
+                    if inner.observers == 0 {
+                        drop(inner);
+                        match report {
+                            Some(report) => report.report(&payload),
+                            None => std::panic::resume_unwind(payload),
+                        }
+                    } else {
+                        inner.orphan = Some((payload, report));
+                    }
+                }),
+                async move {
+                    let result = work.await;
+                    state.inner.lock().terminal = Some(Ok(result));
+                    state.changed.notify_waiters();
+                },
+            )
+            .await;
+            return self.observe_terminal(false).await;
+        }
+        self.observe_terminal(true).await
+    }
+
+    async fn observe_terminal(&self, register: bool) -> bool {
+        let mut observer = CoalescedBoolObserver {
+            state: self.state.clone(),
+            registered: register,
+            delivered: false,
+        };
+        if register {
+            self.state.inner.lock().observers += 1;
+        }
+        loop {
+            let changed = self.state.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let terminal = self.state.inner.lock().terminal.clone();
+            if let Some(terminal) = terminal {
+                observer.delivered = true;
+                return match terminal {
+                    Ok(value) => value,
+                    Err(diagnostic) => std::panic::panic_any(format!(
+                        "coalesced caller-driven owner failed: {diagnostic}"
+                    )),
+                };
+            }
+            changed.await;
+        }
+    }
+}
+
+#[cfg(feature = "internal-api")]
+struct CoalescedBoolObserver {
+    state: std::sync::Arc<CoalescedBoolState>,
+    registered: bool,
+    delivered: bool,
+}
+
+#[cfg(feature = "internal-api")]
+impl Drop for CoalescedBoolObserver {
+    fn drop(&mut self) {
+        if !self.registered {
+            return;
+        }
+        let mut inner = self.state.inner.lock();
+        inner.observers -= 1;
+        if self.delivered {
+            inner.failure_delivered = true;
+            inner.orphan = None;
+            return;
+        }
+        let orphan = (inner.observers == 0)
+            .then(|| inner.orphan.take())
+            .flatten();
+        drop(inner);
+        if let Some((payload, report)) = orphan {
+            match report {
+                Some(report) => report.report(&payload),
+                None => std::panic::resume_unwind(payload),
+            }
+        }
+    }
+}
+
 /// Detach Cordis-owned runtime-agnostic lifecycle work from caller polling:
-/// its caller is gone, or it is a [`CallerDriven`] owner past its first `Pending`.
+/// its caller is gone, or it is a `CallerDriven` owner past its first `Pending`.
 /// On a multi-thread runtime it stays on that executor to preserve scheduling
 /// semantics; if that runtime shuts down while the task is pending, the same
 /// pinned future moves to the shared completion runtime. Off-runtime and
@@ -726,9 +1228,14 @@ pub(crate) fn detach_cleanup(work: impl Future<Output = ()> + Send + 'static) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CallerDriven, DetachedWork, DisposableList, EffectFailureKind, sync_cleanup};
+    use super::{
+        CallerDriven, DetachedWork, DisposableList, EffectFailureKind, EffectTestCompletionHook,
+        execute_cleanup, normalized_async_cleanup, sync_cleanup,
+    };
     use std::future::Future;
     use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     struct PollPanic(std::sync::mpsc::Sender<()>);
 
@@ -771,6 +1278,72 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    async fn assert_receipt_waits_for_outer_return(
+        cleanup: super::Cleanup,
+        expected: Option<EffectFailureKind>,
+    ) {
+        let receipt = cleanup.completion_receipt();
+        let hook = Arc::new(EffectTestCompletionHook {
+            reached: tokio::sync::Notify::new(),
+            proceed: tokio::sync::Notify::new(),
+        });
+        receipt.install_test_completion_hook(hook.clone());
+        let waiter = tokio::spawn(receipt.clone().wait());
+        let execution = tokio::spawn(async move { execute_cleanup(cleanup).await.finish().await });
+
+        hook.reached.notified().await;
+        assert!(
+            !receipt.completion.completed.load(Ordering::Acquire),
+            "the read-only receipt must remain pending until execute_cleanup returns"
+        );
+        assert!(!waiter.is_finished());
+        hook.proceed.notify_one();
+
+        let outcome = execution.await.unwrap();
+        assert_eq!(outcome.as_ref().map(|failure| failure.kind()), expected);
+        waiter.await.unwrap();
+        // Completion is retained and idempotent: later and concurrent waiters
+        // observe the same one terminal acknowledgement without owning cleanup.
+        receipt.wait().await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_receipt_publishes_once_after_success_returns() {
+        assert_receipt_waits_for_outer_return(normalized_async_cleanup(|| async {}), None).await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_receipt_publishes_once_after_error_returns() {
+        assert_receipt_waits_for_outer_return(
+            normalized_async_cleanup(|| async {
+                Err::<(), _>(std::io::Error::other("effect receipt error probe"))
+            }),
+            Some(EffectFailureKind::ReturnedError),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_receipt_publishes_once_after_panic_is_contained() {
+        assert_receipt_waits_for_outer_return(
+            normalized_async_cleanup(|| async {
+                panic!("effect receipt panic probe");
+                #[allow(unreachable_code)]
+                ()
+            }),
+            Some(EffectFailureKind::Panic),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unexecuted_claim_retires_its_receipt() {
+        let cleanup = sync_cleanup(|| panic!("unexecuted cleanup must not run"));
+        let receipt = cleanup.completion_receipt();
+        drop(cleanup);
+        receipt.wait().await;
     }
 
     /// The synchronous prefix runs in the caller's poll; after the owner's
@@ -866,6 +1439,205 @@ mod tests {
         assert_eq!(
             records[0].text(),
             "cordis: framework task probe owner panicked (caller gone): orphaned owner probe"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "internal-api")]
+    async fn coalesced_caller_driven_preserves_canonical_string_panic() {
+        let owner = std::sync::Arc::new(super::CoalescedCallerDrivenBool::default());
+        let (release, pending) = tokio::sync::oneshot::channel::<()>();
+        let first_owner = owner.clone();
+        let first = tokio::spawn(async move {
+            first_owner
+                .run_or_observe(Some(async move {
+                    let _ = pending.await;
+                    std::panic::panic_any("shared string panic".to_owned());
+                }))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !owner.started() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let second_owner = owner.clone();
+        let second = tokio::spawn(async move {
+            second_owner
+                .run_or_observe(Some(std::future::pending::<bool>()))
+                .await
+        });
+        release.send(()).unwrap();
+        let canonical = tokio::time::timeout(std::time::Duration::from_secs(2), first)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            canonical.into_panic().downcast_ref::<String>(),
+            Some(&"shared string panic".to_owned())
+        );
+        let observer = tokio::time::timeout(std::time::Duration::from_secs(2), second)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            observer
+                .into_panic()
+                .downcast_ref::<String>()
+                .map(String::as_str),
+            Some("coalesced caller-driven owner failed: shared string panic")
+        );
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct NonStringOwnerPanic(u64);
+
+    struct OrphanDropPayload(Option<tokio::sync::oneshot::Sender<u64>>);
+
+    impl Drop for OrphanDropPayload {
+        fn drop(&mut self) {
+            if let Some(sender) = self.0.take() {
+                let _ = sender.send(73);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "internal-api")]
+    async fn coalesced_caller_driven_preserves_original_non_string_panic() {
+        let owner = super::CoalescedCallerDrivenBool::default();
+        let failure = tokio::spawn(async move {
+            owner
+                .run_or_observe(Some(async {
+                    tokio::task::yield_now().await;
+                    std::panic::panic_any(NonStringOwnerPanic(42));
+                }))
+                .await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            failure.into_panic().downcast_ref::<NonStringOwnerPanic>(),
+            Some(&NonStringOwnerPanic(42))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "internal-api")]
+    async fn coalesced_caller_driven_reports_orphan_after_every_waiter_cancels() {
+        use crate::logger::{BufferExporter, Level, Logger, LoggerService};
+
+        let service = LoggerService::new();
+        let buffer = std::sync::Arc::new(BufferExporter::new(16, Level::Debug).unwrap());
+        let id = service.reserve_exporter();
+        service.insert_reserved(id, buffer.clone());
+        let report = crate::framework_task::PanicReport {
+            logger: Logger::new_for_test(std::sync::Arc::new(service)),
+            operation: "shared probe owner",
+            context: "all callers gone".to_owned(),
+        };
+        let owner = std::sync::Arc::new(super::CoalescedCallerDrivenBool::default());
+        let (release, pending) = tokio::sync::oneshot::channel::<()>();
+        let caller_owner = owner.clone();
+        let caller = tokio::spawn(async move {
+            caller_owner
+                .run_or_observe_with_report(
+                    Some(report),
+                    Some(async move {
+                        let _ = pending.await;
+                        panic!("orphaned shared owner");
+                    }),
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !owner.started() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let second_owner = owner.clone();
+        let second = tokio::spawn(async move {
+            second_owner
+                .run_or_observe(Some(std::future::pending::<bool>()))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while owner.observer_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both callers subscribe before cancellation");
+        caller.abort();
+        second.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(second.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while buffer.snapshot().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Core reports an owner panic after all waiters cancel");
+        assert_eq!(buffer.snapshot().len(), 1);
+        assert!(
+            buffer.snapshot()[0]
+                .text()
+                .contains("orphaned shared owner")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "internal-api")]
+    async fn coalesced_owner_without_reporter_resumes_original_orphan_panic() {
+        let owner = std::sync::Arc::new(super::CoalescedCallerDrivenBool::default());
+        let (release, pending) = tokio::sync::oneshot::channel::<()>();
+        let (dropped, dropped_rx) = tokio::sync::oneshot::channel();
+        let canonical_owner = owner.clone();
+        let canonical = tokio::spawn(async move {
+            canonical_owner
+                .run_or_observe(Some(async move {
+                    let _ = pending.await;
+                    std::panic::panic_any(OrphanDropPayload(Some(dropped)));
+                }))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !owner.started() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let observer_owner = owner.clone();
+        let observer = tokio::spawn(async move {
+            observer_owner
+                .run_or_observe(Some(std::future::pending::<bool>()))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while owner.observer_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        canonical.abort();
+        observer.abort();
+        assert!(canonical.await.unwrap_err().is_cancelled());
+        assert!(observer.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), dropped_rx)
+                .await
+                .expect("the original orphan payload is resumed and dropped")
+                .unwrap(),
+            73
         );
     }
 

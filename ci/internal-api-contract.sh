@@ -26,17 +26,32 @@ publish = false
 cordis-core = { path = "$repo_root/crates/cordis-core" }
 EOF
 cat >"$workdir/default-core/src/main.rs" <<'EOF'
+use cordis_core::service::{ExecutorLocalContract, ServiceName};
+
 fn main() {
     let _ = cordis_core::__internal::generation_cleanup_admitted;
+    let _ = cordis_core::InjectSpec::none().require_executor_local((), ());
 }
 EOF
 if CARGO_TARGET_DIR="$target_dir" cargo check --quiet --manifest-path "$workdir/default-core/Cargo.toml" >"$workdir/default-core.log" 2>&1; then
-  echo "internal-api-contract: default cordis-core unexpectedly exposed __internal" >&2
+echo "internal-api-contract: default cordis-core unexpectedly exposed __internal" >&2
   exit 1
 fi
 grep -q '__internal' "$workdir/default-core.log" || {
   cat "$workdir/default-core.log" >&2
   echo "internal-api-contract: default-core failure was unrelated to __internal" >&2
+  exit 1
+}
+
+for denied in ExecutorLocalContract ServiceName; do
+  grep -Eq "(unresolved imports?|private).*$denied|$denied.*private" "$workdir/default-core.log" || {
+    cat "$workdir/default-core.log" >&2
+    echo "internal-api-contract: default core unexpectedly exposed $denied" >&2
+    exit 1
+  }
+done
+grep -q 'no method named `require_executor_local`' "$workdir/default-core.log" || {
+  cat "$workdir/default-core.log" >&2
   exit 1
 }
 
@@ -71,12 +86,19 @@ publish = false
 
 [dependencies]
 cordis-rs = { path = "$repo_root/crates/cordis" }
+cordis-core = { path = "$repo_root/crates/cordis-core", features = ["experimental-foreign"] }
 cordis-timer = { path = "$repo_root/crates/cordis-timer" }
 cordis-loader = { path = "$repo_root/crates/cordis-loader" }
 EOF
 cat >"$workdir/facade-boundary/src/main.rs" <<'EOF'
+use cordis::event::PortableEventContract;
+use cordis::service::ExecutorLocalContract;
+use cordis::service::WeakServiceRealm;
+use cordis::lifecycle::{DependencyDiagnosis, TerminalCleanupFailure};
+
 fn main() {
     let _ = cordis::__internal::generation_cleanup_admitted;
+    let _: () = cordis::InjectSpec::none().require_executor_local((), ());
 }
 EOF
 if CARGO_TARGET_DIR="$target_dir" cargo check --quiet --manifest-path "$workdir/facade-boundary/Cargo.toml" >"$workdir/facade-boundary.log" 2>&1; then
@@ -86,6 +108,19 @@ fi
 grep -q '__internal' "$workdir/facade-boundary.log" || {
   cat "$workdir/facade-boundary.log" >&2
   echo "internal-api-contract: facade failure was unrelated to __internal" >&2
+  exit 1
+}
+
+for denied in ExecutorLocalContract PortableEventContract WeakServiceRealm DependencyDiagnosis TerminalCleanupFailure; do
+  grep -Eq "unresolved import(s)? .*::$denied|no \`$denied\` in " "$workdir/facade-boundary.log" || {
+    cat "$workdir/facade-boundary.log" >&2
+    echo "internal-api-contract: facade unexpectedly exposed $denied" >&2
+    exit 1
+  }
+done
+
+grep -Eq 'require_executor_local.*private|no method named `require_executor_local`' "$workdir/facade-boundary.log" || {
+  cat "$workdir/facade-boundary.log" >&2
   exit 1
 }
 

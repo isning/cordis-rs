@@ -55,3 +55,34 @@ fn application_facade_exports_the_documented_root_surface() {
     fn pin_plugin_bound<P: Plugin>() {}
     pin_plugin_bound::<NeverPlugin>();
 }
+
+#[test]
+fn native_plugin_resolves_through_a_statically_typed_factory() {
+    struct NativePlugin(String);
+    struct NativeInput(usize);
+
+    impl Plugin for NativePlugin {
+        type Config = u8;
+        type Input = NativeInput;
+        type PrepareError = std::convert::Infallible;
+        type ApplyError = std::convert::Infallible;
+
+        fn prepare(&self, config: u8) -> Result<NativeInput, Self::PrepareError> {
+            Ok(NativeInput(self.0.len() + usize::from(config)))
+        }
+
+        async fn apply(&self, _: Context, _: &NativeInput) -> Result<(), Self::ApplyError> {
+            Ok(())
+        }
+    }
+
+    fn factory(name: String) -> NativePlugin {
+        NativePlugin(name)
+    }
+
+    let resolve: fn(String) -> NativePlugin = factory;
+    let plugin = resolve("native".into());
+    let input: NativeInput = plugin.prepare(7).unwrap();
+    assert_eq!(input.0, 13);
+    let _: PreparedPlugin = PreparedPlugin::from_input(plugin, input);
+}

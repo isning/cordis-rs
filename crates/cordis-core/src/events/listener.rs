@@ -124,6 +124,16 @@ pub struct ListenerRegistration {
 }
 
 impl ListenerRegistration {
+    /// Return the opaque correlation identity for this exact occurrence.
+    ///
+    /// This grants no removal or invocation authority. It is exposed only to
+    /// experimental sibling adapters that must preserve Core's original
+    /// occurrence identity across a foreign ABI.
+    #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+    pub fn correlation_id(&self) -> ListenerRegistrationId {
+        self.id.clone()
+    }
+
     /// Unregister this exact occurrence if it has not already been consumed or cleaned up.
     ///
     /// Removal controls only future invocation claims. Work that already won its claim

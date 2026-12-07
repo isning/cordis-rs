@@ -82,6 +82,8 @@ fn listener_role(value: ListenerRole) -> &'static str {
         ListenerRole::Responder => "Responder",
         ListenerRole::Mapper => "Mapper",
         ListenerRole::Around => "Around",
+        #[cfg(feature = "experimental-foreign")]
+        ListenerRole::Dynamic => "Dynamic",
     }
 }
 
@@ -114,6 +116,8 @@ fn runtime_observation_has_exactly_five_record_categories() {
     let record = RuntimeObservation::DispatchCompleted {
         operation: EventOperation::Emit,
         event: "inventory",
+        #[cfg(feature = "experimental-foreign")]
+        runtime_event: "vocabulary/runtime-event".to_owned(),
         routing: ObservationRouting::Unscoped,
         outcome: DispatchOutcomeKind::Completed,
     };
@@ -132,6 +136,7 @@ fn event_vocabularies_keep_their_inventories() {
         .map(event_operation),
         ["Emit", "EmitParallel", "Query", "Waterfall"]
     );
+    #[cfg(not(feature = "experimental-foreign"))]
     assert_eq!(
         [
             ListenerRole::Observer,
@@ -141,6 +146,18 @@ fn event_vocabularies_keep_their_inventories() {
         ]
         .map(listener_role),
         ["Observer", "Responder", "Mapper", "Around"]
+    );
+    #[cfg(feature = "experimental-foreign")]
+    assert_eq!(
+        [
+            ListenerRole::Observer,
+            ListenerRole::Responder,
+            ListenerRole::Mapper,
+            ListenerRole::Around,
+            ListenerRole::Dynamic,
+        ]
+        .map(listener_role),
+        ["Observer", "Responder", "Mapper", "Around", "Dynamic"]
     );
     assert_eq!(
         [

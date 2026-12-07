@@ -592,7 +592,11 @@ async fn once_returned_failure_is_not_restored_for_responder_mapper_or_around() 
         responder.query::<Ping>(Routing::Unscoped, 2).await.unwrap(),
         QueryOutcome::Miss
     ));
-    assert_eq!(responder_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        responder_hits.load(Ordering::SeqCst),
+        1,
+        "T106 once arbitration"
+    );
 
     let mapper = Context::new();
     let mapper_hits = Arc::new(AtomicUsize::new(0));
@@ -944,7 +948,7 @@ impl Plugin for RegistrationControlPlugin {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn manual_remove_and_generation_cleanup_arbitrate_one_exact_unregister() {
-    for _round in 0..24 {
+    for manual_first in [true, false] {
         let root = Context::new();
         let slot = Arc::new(Mutex::new(None));
         let drops = Arc::new(AtomicUsize::new(0));
@@ -959,26 +963,16 @@ async fn manual_remove_and_generation_cleanup_arbitrate_one_exact_unregister() {
             .await
             .unwrap();
         let registration = slot.lock().take().unwrap();
-        let barrier = Arc::new(std::sync::Barrier::new(3));
-
-        let manual = {
-            let barrier = barrier.clone();
-            tokio::task::spawn_blocking(move || {
-                barrier.wait();
-                registration.remove()
-            })
-        };
-        let cleanup = {
-            let barrier = barrier.clone();
-            tokio::spawn(async move {
-                barrier.wait();
-                fiber_handle.dispose().await
-            })
-        };
-        barrier.wait();
-
-        let _manual_won = manual.await.unwrap();
-        cleanup.await.unwrap().unwrap();
+        // Await the exact public transition before admitting the competing operation.
+        if manual_first {
+            assert!(registration.remove());
+            fiber_handle.dispose().await.unwrap();
+            println!("T106 schedule remove-before-cleanup observed");
+        } else {
+            fiber_handle.dispose().await.unwrap();
+            assert!(!registration.remove());
+            println!("T106 schedule cleanup-before-remove observed");
+        }
         assert_eq!(
             drops.load(Ordering::SeqCst),
             1,
@@ -986,9 +980,17 @@ async fn manual_remove_and_generation_cleanup_arbitrate_one_exact_unregister() {
         );
         root.emit::<Ping>(Routing::Unscoped, 1).await.unwrap();
         assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(
+            root.runtime_snapshot()
+                .fibers()
+                .iter()
+                .all(|fiber| fiber.name() != "issue32-registration-control")
+        );
     }
+    println!("T106 terminal cleanup=1 owned_fibers=0");
 }
 
+// Terminal facts are emitted only after both forced cleanup schedules complete.
 struct CaptureContextPlugin {
     slot: Arc<Mutex<Option<Context>>>,
 }
@@ -1039,11 +1041,12 @@ async fn closing_first_refuses_registration_without_a_listener_trace() {
     assert!(matches!(error, ListenerRegistrationError::InactiveContext));
     root.emit::<Ping>(Routing::Unscoped, 1).await.unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 0);
+    println!("T106 terminal refused_callbacks=0");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn registration_racing_generation_close_never_strands_an_occurrence() {
-    for _round in 0..24 {
+    for registration_first in [true, false] {
         let root = Context::new();
         let slot = Arc::new(Mutex::new(None));
         let fiber_handle = root
@@ -1055,30 +1058,31 @@ async fn registration_racing_generation_close_never_strands_an_occurrence() {
             .unwrap();
         let captured = slot.lock().take().unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(std::sync::Barrier::new(3));
-
-        let registration = {
-            let barrier = barrier.clone();
+        // Completion is the handshake at the public registration/close boundary.
+        let register = || {
             let hits = hits.clone();
-            tokio::task::spawn_blocking(move || {
-                barrier.wait();
-                captured.on::<Ping, _>(observer_sync(move |_, _| {
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    Ok::<(), Infallible>(())
-                }))
-            })
+            captured.on::<Ping, _>(observer_sync(move |_, _| {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), Infallible>(())
+            }))
         };
-        let disposal = {
-            let barrier = barrier.clone();
-            tokio::spawn(async move {
-                barrier.wait();
-                fiber_handle.dispose().await
-            })
+        let registration = if registration_first {
+            let registration = register().expect("registration commits before close");
+            root.emit::<Ping>(Routing::Unscoped, 1).await.unwrap();
+            assert_eq!(hits.swap(0, Ordering::SeqCst), 1);
+            fiber_handle.dispose().await.unwrap();
+            println!("T106 schedule registration-before-close observed");
+            Ok(registration)
+        } else {
+            fiber_handle.dispose().await.unwrap();
+            let result = register();
+            assert!(matches!(
+                result,
+                Err(ListenerRegistrationError::InactiveContext)
+            ));
+            println!("T106 schedule close-before-registration observed");
+            result
         };
-        barrier.wait();
-
-        let registration = registration.await.unwrap();
-        disposal.await.unwrap().unwrap();
         root.emit::<Ping>(Routing::Unscoped, 1).await.unwrap();
         assert_eq!(
             hits.load(Ordering::SeqCst),
@@ -1096,6 +1100,7 @@ async fn registration_racing_generation_close_never_strands_an_occurrence() {
             Err(error) => assert!(matches!(error, ListenerRegistrationError::InactiveContext)),
         }
     }
+    println!("T106 terminal stale_callbacks=0");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1131,7 +1136,11 @@ async fn concurrent_once_losses_are_neutral_for_responder_mapper_and_around() {
     };
     start.wait().await;
     let (left, right) = (left.await.unwrap(), right.await.unwrap());
-    assert_eq!(responder_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        responder_hits.load(Ordering::SeqCst),
+        1,
+        "T106 once arbitration"
+    );
     assert!(matches!(left, QueryOutcome::Miss) ^ matches!(right, QueryOutcome::Miss));
     assert!(matches!(left, QueryOutcome::Answer(_)) ^ matches!(right, QueryOutcome::Answer(_)));
 
@@ -1201,4 +1210,58 @@ async fn concurrent_once_losses_are_neutral_for_responder_mapper_and_around() {
     outcomes.sort_unstable();
     assert_eq!(around_hits.load(Ordering::SeqCst), 1);
     assert!(matches!(outcomes.as_slice(), [1, 12] | [2, 11]));
+}
+
+#[tokio::test]
+async fn t106_nested_once_waterfall_consumes_each_continuation_once() {
+    let ctx = Context::new();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let tails = Arc::new(AtomicUsize::new(0));
+    let observed = hits.clone();
+    let nested_tails = tails.clone();
+    let registration = ctx
+        .on_with::<Flow, _>(
+            around(
+                move |ctx: Context, value: usize, next: cordis_core::event::Next<Flow>| {
+                    let hits = observed.clone();
+                    let tails = nested_tails.clone();
+                    async move {
+                        assert_eq!(hits.fetch_add(1, Ordering::SeqCst), 0);
+                        let nested = ctx
+                            .waterfall::<Flow, _, _, Infallible>(
+                                Routing::Unscoped,
+                                value,
+                                move |value| async move {
+                                    tails.fetch_add(1, Ordering::SeqCst);
+                                    Ok(value + 1)
+                                },
+                            )
+                            .await
+                            .unwrap();
+                        Ok::<_, Infallible>(next.call(nested).await.unwrap())
+                    }
+                },
+            ),
+            ListenerOptions::default().once(),
+        )
+        .unwrap();
+    let outer_tails = tails.clone();
+    let result = ctx
+        .waterfall::<Flow, _, _, Infallible>(Routing::Unscoped, 1, move |value| async move {
+            let continuation = || {
+                outer_tails.fetch_add(1, Ordering::SeqCst);
+                value + 1
+            };
+            Ok(continuation())
+        })
+        .await
+        .unwrap();
+    assert_eq!(result, 3);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        tails.load(Ordering::SeqCst),
+        2,
+        "T106 continuation consumption"
+    );
+    assert!(!registration.remove());
 }

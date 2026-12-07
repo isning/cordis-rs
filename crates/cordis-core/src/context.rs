@@ -22,10 +22,18 @@
 
 use crate::events::EventStore;
 use crate::fiber::Fiber;
+#[cfg(feature = "internal-api")]
+use crate::fiber::{FiberState, GenerationId};
 use crate::registry::Registry;
 use crate::service::ServiceStore;
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "experimental-foreign")]
+use std::error::Error;
+#[cfg(feature = "experimental-foreign")]
+use std::future::Future;
 use std::sync::Arc;
+#[cfg(feature = "internal-api")]
+use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Private storage key behind an opaque [`crate::ServiceRealm`].
@@ -65,6 +73,9 @@ impl SnCounters {
 
 /// Per-runtime state shared by every context handle of one runtime.
 pub(crate) struct Root {
+    /// Serializes complete-roster terminal reservation with ordinary Fiber
+    /// terminal/replacement claims. It is never held across user code or await.
+    pub(crate) harness_terminal_gate: parking_lot::Mutex<()>,
     /// The runtime-wide hook storage (mirrors upstream `EventsService`).
     pub(crate) events: Arc<EventStore>,
     pub(crate) observations: Arc<crate::observation::ObservationHub>,
@@ -76,6 +87,10 @@ pub(crate) struct Root {
     pub(crate) deps: crate::deps::DependencyIndex,
     /// Service slots SemanticTargets are reconstructed from.
     pub(crate) services: ServiceStore,
+    #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+    pub(crate) capabilities: Arc<crate::capability::PortableCapabilityLedger>,
+    #[cfg(feature = "internal-api")]
+    pub(crate) mixins: crate::mixin::MixinStore,
     /// The runtime-wide logging state: sequence counters and the
     /// exporter list every [`Context::logger`](crate::Context::logger)
     /// channel feeds (mirrors upstream `LoggerService`).
@@ -147,6 +162,661 @@ pub struct Context {
     pub(crate) intercept: Option<Arc<InterceptLayer>>,
 }
 
+/// Opaque core-owned projection of one foreign Context generation.
+///
+/// The capability retains the Runtime and the three immutable Context axes,
+/// but only a weak reference to its exact Fiber allocation and an unforgeable
+/// generation identity. Published sibling crates can validate it through the
+/// internal seam; they cannot recover a native [`Context`], Root, or Store.
+#[doc(hidden)]
+#[derive(Clone)]
+#[cfg(feature = "internal-api")]
+pub struct ForeignContextCapability(Arc<ForeignContextState>);
+
+/// One exact-generation snapshot used for a portable Event registration attempt.
+#[doc(hidden)]
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+pub struct PortableEventRegistrationAttempt {
+    context: Context,
+    generation: GenerationId,
+}
+
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+impl PortableEventRegistrationAttempt {
+    /// Attempt one query-listener commit against the captured generation.
+    #[doc(hidden)]
+    pub fn on_query(
+        self,
+        contract: crate::event::PortableEventContract,
+        endpoint: Arc<dyn crate::event::PortableQueryEndpoint>,
+        options: crate::event::ListenerOptions,
+    ) -> Result<crate::event::ListenerRegistration, crate::event::ListenerRegistrationError> {
+        self.context
+            .on_portable_query_in_generation(contract, endpoint, options, &self.generation)
+    }
+
+    /// Attempt one observer-listener commit against the captured generation.
+    #[doc(hidden)]
+    pub fn on_observer(
+        self,
+        contract: crate::event::PortableEventContract,
+        endpoint: Arc<dyn crate::event::PortableQueryEndpoint>,
+        options: crate::event::ListenerOptions,
+    ) -> Result<crate::event::ListenerRegistration, crate::event::ListenerRegistrationError> {
+        self.context.on_portable_observer_in_generation(
+            contract,
+            endpoint,
+            options,
+            &self.generation,
+        )
+    }
+
+    /// Attempt one mapper-listener commit against the captured generation.
+    #[doc(hidden)]
+    pub fn on_mapper(
+        self,
+        contract: crate::event::PortableEventContract,
+        endpoint: Arc<dyn crate::event::PortableQueryEndpoint>,
+        options: crate::event::ListenerOptions,
+    ) -> Result<crate::event::ListenerRegistration, crate::event::ListenerRegistrationError> {
+        self.context
+            .on_portable_mapper_in_generation(contract, endpoint, options, &self.generation)
+    }
+
+    /// Attempt one Around-listener commit against the captured generation.
+    #[doc(hidden)]
+    pub fn on_around(
+        self,
+        contract: crate::event::PortableEventContract,
+        endpoint: Arc<dyn crate::event::PortableAroundEndpoint>,
+        options: crate::event::ListenerOptions,
+    ) -> Result<crate::event::ListenerRegistration, crate::event::ListenerRegistrationError> {
+        self.context
+            .on_portable_around_in_generation(contract, endpoint, options, &self.generation)
+    }
+}
+
+#[cfg(feature = "internal-api")]
+struct ForeignContextState {
+    _root: Arc<Root>,
+    fiber: Weak<Fiber>,
+    generation: GenerationId,
+    _isolate: Option<Arc<IsolateLayer>>,
+    _scope: Option<Arc<ScopeNode>>,
+    _intercept: Option<Arc<InterceptLayer>>,
+}
+
+/// The exact generation carried by a foreign Context is no longer admitted.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "internal-api")]
+pub struct StaleForeignGeneration;
+
+/// Read-only metadata projected from the exact core-owned Fiber generation.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(feature = "internal-api")]
+pub struct ForeignFiberProjection {
+    name: String,
+    state: FiberState,
+    fiber_id: crate::FiberId,
+    root_fiber_id: crate::FiberId,
+}
+
+#[cfg(feature = "internal-api")]
+impl ForeignFiberProjection {
+    /// Display name resolved from the real core Fiber.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Current lifecycle state published by the real core Fiber.
+    pub fn state(&self) -> FiberState {
+        self.state
+    }
+
+    /// Correlation-only identity of the selected real Fiber.
+    pub fn fiber_id(&self) -> &crate::FiberId {
+        &self.fiber_id
+    }
+
+    /// Correlation-only identity of this Context's Runtime root Fiber.
+    ///
+    /// Executors may use it to preserve one guest-side root projection per
+    /// core Runtime. It grants no lookup or lifecycle authority.
+    pub fn root_fiber_id(&self) -> &crate::FiberId {
+        &self.root_fiber_id
+    }
+}
+
+#[cfg(feature = "internal-api")]
+impl ForeignContextCapability {
+    pub(crate) async fn wait_generation_closing(&self) {
+        let Some(fiber) = self.0.fiber.upgrade() else {
+            return;
+        };
+        crate::FiberHandle::new(fiber)
+            .wait_foreign_generation_closing(&self.0.generation)
+            .await;
+    }
+
+    pub(crate) fn panic_report(
+        &self,
+        operation: &'static str,
+        context: String,
+    ) -> Option<crate::framework_task::PanicReport> {
+        let (semantic, _) = self.semantic_context().ok()?;
+        Some(crate::framework_task::PanicReport {
+            logger: semantic
+                .root
+                .logger
+                .logger_for_fiber(&semantic.fiber().name),
+            operation,
+            context,
+        })
+    }
+    pub(crate) fn capture(context: &Context) -> Result<Self, StaleForeignGeneration> {
+        let generation = context
+            .fiber
+            .capture_generation()
+            .map_err(|_| StaleForeignGeneration)?;
+        Ok(Self(Arc::new(ForeignContextState {
+            _root: context.root.clone(),
+            fiber: Arc::downgrade(&context.fiber),
+            generation,
+            _isolate: context.isolate.clone(),
+            _scope: context.scope.clone(),
+            _intercept: context.intercept.clone(),
+        })))
+    }
+
+    /// Bind the one executor-owned portable execution domain before guest use.
+    #[cfg(feature = "experimental-foreign")]
+    pub fn bind_portable_execution_domain(
+        &self,
+        domain: crate::service::PortableExecutionDomain,
+    ) -> bool {
+        self.0
+            .fiber
+            .upgrade()
+            .is_some_and(|fiber| fiber.bind_portable_execution_domain(&self.0.generation, domain))
+    }
+
+    /// Initialize native execution or verify an existing reentrant binding.
+    #[cfg(feature = "experimental-foreign")]
+    #[doc(hidden)]
+    pub fn ensure_reentrant_execution_domain(
+        &self,
+    ) -> Result<(), crate::capability::PortableCapabilityError> {
+        if self.ensure_portable_execution_domain()?.is_reentrant() {
+            Ok(())
+        } else {
+            Err(crate::capability::PortableCapabilityError::ExecutionDomainBindingConflict)
+        }
+    }
+
+    /// Initialize a native default for an unbound generation, preserving any executor binding.
+    #[cfg(feature = "experimental-foreign")]
+    #[doc(hidden)]
+    pub fn ensure_portable_execution_domain(
+        &self,
+    ) -> Result<crate::service::PortableExecutionDomain, crate::capability::PortableCapabilityError>
+    {
+        self.0
+            .fiber
+            .upgrade()
+            .ok_or(crate::capability::PortableCapabilityError::StaleGeneration)?
+            .ensure_portable_execution_domain(&self.0.generation)
+            .map_err(|_| crate::capability::PortableCapabilityError::StaleGeneration)
+    }
+
+    #[cfg(feature = "experimental-foreign")]
+    pub(crate) fn portable_execution_domain(
+        &self,
+    ) -> Result<crate::service::PortableExecutionDomain, crate::service::PortableServiceError> {
+        self.0
+            .fiber
+            .upgrade()
+            .ok_or(crate::service::PortableServiceError::StaleGeneration)?
+            .portable_execution_domain(&self.0.generation)
+            .map_err(|_| crate::service::PortableServiceError::StaleGeneration)?
+            .ok_or(crate::service::PortableServiceError::ExecutionDomainUnbound)
+    }
+
+    /// Check whether this exact Fiber generation still admits foreign use.
+    ///
+    /// This is a point-in-time preflight, not an authority reservation. A
+    /// later complete semantic operation must accept this capability and
+    /// revalidate it at that operation's own commit boundary.
+    pub fn validate(&self) -> Result<(), StaleForeignGeneration> {
+        let fiber = self.0.fiber.upgrade().ok_or(StaleForeignGeneration)?;
+        fiber
+            .admits_generation(&self.0.generation)
+            .then_some(())
+            .ok_or(StaleForeignGeneration)
+    }
+
+    pub(crate) fn semantic_context(
+        &self,
+    ) -> Result<(Context, GenerationId), StaleForeignGeneration> {
+        let (fiber, generation) = self.generation_parts()?;
+        Ok((
+            Context {
+                root: self.0._root.clone(),
+                fiber,
+                isolate: self.0._isolate.clone(),
+                scope: self.0._scope.clone(),
+                intercept: self.0._intercept.clone(),
+            },
+            generation,
+        ))
+    }
+
+    pub(crate) fn generation_parts(
+        &self,
+    ) -> Result<(Arc<Fiber>, GenerationId), StaleForeignGeneration> {
+        let fiber = self.0.fiber.upgrade().ok_or(StaleForeignGeneration)?;
+        if !fiber.admits_generation(&self.0.generation) {
+            return Err(StaleForeignGeneration);
+        }
+        Ok((fiber, self.0.generation.clone()))
+    }
+
+    /// Register a listener through this exact generation and Context axes.
+    #[doc(hidden)]
+    pub fn on<E, L>(
+        &self,
+        listener: L,
+    ) -> Result<
+        Result<crate::event::ListenerRegistration, crate::event::ListenerRegistrationError>,
+        StaleForeignGeneration,
+    >
+    where
+        E: crate::event::Event,
+        L: crate::event::Listener<E>,
+    {
+        let (context, generation) = self.semantic_context()?;
+        Ok(context.on_in_generation::<E, L>(listener, &generation))
+    }
+
+    /// Query the authoritative EventStore through this exact generation.
+    #[doc(hidden)]
+    pub async fn query<E>(
+        &self,
+        routing: crate::event::Routing,
+        args: E::Args,
+    ) -> Result<
+        Result<crate::event::QueryOutcome<E::Output>, crate::event::DispatchError>,
+        StaleForeignGeneration,
+    >
+    where
+        E: crate::event::Event,
+        E::Args: Clone,
+    {
+        let (context, generation) = self.semantic_context()?;
+        context
+            .query_in_generation::<E>(
+                crate::events::EventName::from_static(E::NAME),
+                routing,
+                args,
+                &generation,
+            )
+            .await
+    }
+
+    /// Run an identity-tailed waterfall through the authoritative EventStore.
+    #[doc(hidden)]
+    pub async fn waterfall_identity<E>(
+        &self,
+        routing: crate::event::Routing,
+        args: E::Args,
+    ) -> Result<Result<E::Output, crate::event::DispatchError>, StaleForeignGeneration>
+    where
+        E: crate::event::Event,
+        E::Args: Send + 'static,
+        E::Output: From<E::Args>,
+    {
+        let (context, generation) = self.semantic_context()?;
+        context
+            .waterfall_in_generation::<E, _, _, std::convert::Infallible>(
+                crate::events::EventName::from_static(E::NAME),
+                routing,
+                args,
+                |packet| async move { Ok(packet.into()) },
+                &generation,
+            )
+            .await
+    }
+
+    /// Dispose and join only the exact generation captured by this capability.
+    #[doc(hidden)]
+    pub async fn dispose_generation(&self) -> Result<(), StaleForeignGeneration> {
+        let fiber = self.0.fiber.upgrade().ok_or(StaleForeignGeneration)?;
+        fiber
+            .dispose_foreign_generation(&self.0.generation)
+            .await
+            .map_err(|()| StaleForeignGeneration)
+    }
+
+    /// Register an operation-polymorphic listener through this exact generation.
+    #[cfg(feature = "experimental-foreign")]
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn on_dynamic_named<E, P, PFut, PErr, A, AFut, AErr>(
+        &self,
+        event: String,
+        plain: P,
+        around: A,
+        options: crate::event::ListenerOptions,
+    ) -> Result<
+        Result<crate::event::ListenerRegistration, crate::event::ListenerRegistrationError>,
+        StaleForeignGeneration,
+    >
+    where
+        E: crate::event::Event + 'static,
+        P: Fn(Context, E::Args) -> PFut + Send + Sync + 'static,
+        PFut: Future<Output = Result<Option<E::Output>, PErr>> + Send + 'static,
+        PErr: Error + 'static,
+        A: Fn(Context, E::Args, crate::event::Next<E>) -> AFut + Send + Sync + 'static,
+        AFut: Future<Output = Result<E::Output, AErr>> + Send + 'static,
+        AErr: Error + 'static,
+    {
+        let (context, generation) = self.semantic_context()?;
+        Ok(
+            context.on_dynamic_named_in_generation::<E, _, _, _, _, _, _>(
+                event,
+                plain,
+                around,
+                options,
+                &generation,
+            ),
+        )
+    }
+
+    /// Read one live listener position and its list identity for foreign receiver routing.
+    #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+    #[doc(hidden)]
+    pub fn named_emit_candidate<E: crate::event::Event>(
+        &self,
+        event: String,
+        epoch: Option<u32>,
+        index: usize,
+    ) -> Result<Option<(u32, usize, crate::event::ListenerRegistrationId)>, StaleForeignGeneration>
+    {
+        let (context, generation) = self.semantic_context()?;
+        context.named_emit_candidate::<E>(event, epoch, index, &generation)
+    }
+
+    /// Test whether one exact listener is still registered for a named Event.
+    #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+    #[doc(hidden)]
+    pub fn named_listener_is_registered<E: crate::event::Event>(
+        &self,
+        event: String,
+        listener: &crate::event::ListenerRegistrationId,
+    ) -> Result<bool, StaleForeignGeneration> {
+        let (context, generation) = self.semantic_context()?;
+        context.named_listener_is_registered::<E>(event, listener, &generation)
+    }
+
+    /// Deliver a runtime-named notification through this exact generation.
+    #[cfg(feature = "experimental-foreign")]
+    #[doc(hidden)]
+    pub async fn emit_named<E>(
+        &self,
+        event: String,
+        args: E::Args,
+    ) -> Result<Result<(), crate::event::DispatchError>, StaleForeignGeneration>
+    where
+        E: crate::event::Event,
+        E::Args: Clone,
+    {
+        self.emit_named_filtered::<E>(event, args, None).await
+    }
+
+    /// Deliver a notification in the order selected by foreign receiver routing.
+    #[cfg(feature = "experimental-foreign")]
+    #[doc(hidden)]
+    pub async fn emit_named_filtered<E>(
+        &self,
+        event: String,
+        args: E::Args,
+        selected: Option<&[crate::event::ListenerRegistrationId]>,
+    ) -> Result<Result<(), crate::event::DispatchError>, StaleForeignGeneration>
+    where
+        E: crate::event::Event,
+        E::Args: Clone,
+    {
+        let (context, generation) = self.semantic_context()?;
+        context
+            .emit_named_in_generation::<E>(event, args, selected, &generation)
+            .await
+    }
+
+    /// Query one runtime-named Event through this exact generation.
+    #[cfg(feature = "experimental-foreign")]
+    #[doc(hidden)]
+    pub async fn query_named<E>(
+        &self,
+        event: String,
+        routing: crate::event::Routing,
+        args: E::Args,
+    ) -> Result<
+        Result<crate::event::QueryOutcome<E::Output>, crate::event::DispatchError>,
+        StaleForeignGeneration,
+    >
+    where
+        E: crate::event::Event,
+        E::Args: Clone,
+    {
+        let (context, generation) = self.semantic_context()?;
+        context
+            .query_in_generation::<E>(
+                crate::events::EventName::foreign::<E>(event),
+                routing,
+                args,
+                &generation,
+            )
+            .await
+    }
+
+    /// Run one runtime-named waterfall through this exact generation.
+    #[cfg(feature = "experimental-foreign")]
+    #[doc(hidden)]
+    pub async fn waterfall_named<E, F, Fut, Err>(
+        &self,
+        event: String,
+        routing: crate::event::Routing,
+        args: E::Args,
+        tail: F,
+    ) -> Result<Result<E::Output, crate::event::DispatchError>, StaleForeignGeneration>
+    where
+        E: crate::event::Event,
+        F: FnOnce(E::Args) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<E::Output, Err>> + Send + 'static,
+        Err: Error + 'static,
+    {
+        let (context, generation) = self.semantic_context()?;
+        context
+            .waterfall_in_generation::<E, F, Fut, Err>(
+                crate::events::EventName::foreign::<E>(event),
+                routing,
+                args,
+                tail,
+                &generation,
+            )
+            .await
+    }
+
+    /// Project this exact generation's Event scope for routed dispatch.
+    #[cfg(feature = "experimental-foreign")]
+    #[doc(hidden)]
+    pub fn event_scope(&self) -> Result<crate::event::Scope, StaleForeignGeneration> {
+        let (context, _) = self.semantic_context()?;
+        Ok(context.scope())
+    }
+
+    /// Register one generated portable query listener in this exact generation.
+    #[cfg(feature = "experimental-foreign")]
+    #[doc(hidden)]
+    pub fn on_portable_query(
+        &self,
+        contract: crate::event::PortableEventContract,
+        endpoint: Arc<dyn crate::event::PortableQueryEndpoint>,
+        options: crate::event::ListenerOptions,
+    ) -> Result<
+        Result<crate::event::ListenerRegistration, crate::event::ListenerRegistrationError>,
+        StaleForeignGeneration,
+    > {
+        Ok(self
+            .portable_event_registration_attempt()?
+            .on_query(contract, endpoint, options))
+    }
+
+    /// Register one generated portable observer listener in this exact generation.
+    #[cfg(feature = "experimental-foreign")]
+    #[doc(hidden)]
+    pub fn on_portable_observer(
+        &self,
+        contract: crate::event::PortableEventContract,
+        endpoint: Arc<dyn crate::event::PortableQueryEndpoint>,
+        options: crate::event::ListenerOptions,
+    ) -> Result<
+        Result<crate::event::ListenerRegistration, crate::event::ListenerRegistrationError>,
+        StaleForeignGeneration,
+    > {
+        Ok(self
+            .portable_event_registration_attempt()?
+            .on_observer(contract, endpoint, options))
+    }
+
+    /// Register one generated portable mapper listener in this exact generation.
+    #[cfg(feature = "experimental-foreign")]
+    #[doc(hidden)]
+    pub fn on_portable_mapper(
+        &self,
+        contract: crate::event::PortableEventContract,
+        endpoint: Arc<dyn crate::event::PortableQueryEndpoint>,
+        options: crate::event::ListenerOptions,
+    ) -> Result<
+        Result<crate::event::ListenerRegistration, crate::event::ListenerRegistrationError>,
+        StaleForeignGeneration,
+    > {
+        Ok(self
+            .portable_event_registration_attempt()?
+            .on_mapper(contract, endpoint, options))
+    }
+
+    /// Capture one exact-generation portable Event registration snapshot.
+    #[cfg(feature = "experimental-foreign")]
+    #[doc(hidden)]
+    pub fn portable_event_registration_attempt(
+        &self,
+    ) -> Result<PortableEventRegistrationAttempt, StaleForeignGeneration> {
+        let (context, generation) = self.semantic_context()?;
+        Ok(PortableEventRegistrationAttempt {
+            context,
+            generation,
+        })
+    }
+
+    /// Register one generated portable Around listener in this exact generation.
+    #[cfg(feature = "experimental-foreign")]
+    #[doc(hidden)]
+    pub fn on_portable_around(
+        &self,
+        contract: crate::event::PortableEventContract,
+        endpoint: Arc<dyn crate::event::PortableAroundEndpoint>,
+        options: crate::event::ListenerOptions,
+    ) -> Result<
+        Result<crate::event::ListenerRegistration, crate::event::ListenerRegistrationError>,
+        StaleForeignGeneration,
+    > {
+        Ok(self
+            .portable_event_registration_attempt()?
+            .on_around(contract, endpoint, options))
+    }
+
+    /// Query one generated portable Event in this exact generation.
+    #[cfg(feature = "experimental-foreign")]
+    #[doc(hidden)]
+    pub async fn query_portable(
+        &self,
+        contract: crate::event::PortableEventContract,
+        routing: crate::event::Routing,
+        args: crate::service::ValuePacket,
+    ) -> Result<
+        Result<
+            crate::event::QueryOutcome<crate::service::ValuePacket>,
+            crate::event::DispatchError,
+        >,
+        StaleForeignGeneration,
+    > {
+        let (context, generation) = self.semantic_context()?;
+        context
+            .query_portable_in_generation(contract, routing, args, &generation)
+            .await
+    }
+
+    /// Run one generated portable waterfall in this exact generation.
+    #[cfg(feature = "experimental-foreign")]
+    #[doc(hidden)]
+    pub async fn waterfall_portable<F, Fut>(
+        &self,
+        contract: crate::event::PortableEventContract,
+        routing: crate::event::Routing,
+        args: crate::service::ValuePacket,
+        tail: F,
+    ) -> Result<
+        Result<crate::service::ValuePacket, crate::event::DispatchError>,
+        StaleForeignGeneration,
+    >
+    where
+        F: FnOnce(crate::service::ValuePacket) -> Fut + Send + 'static,
+        Fut: Future<
+                Output = Result<crate::service::ValuePacket, crate::event::PortableAroundFailure>,
+            > + Send
+            + 'static,
+    {
+        let (context, generation) = self.semantic_context()?;
+        context
+            .waterfall_portable_in_generation(contract, routing, args, tail, &generation)
+            .await
+    }
+
+    /// Snapshot non-authoritative metadata from the exact admitted generation.
+    pub fn fiber_projection(&self) -> Result<ForeignFiberProjection, StaleForeignGeneration> {
+        let (fiber, _) = self.generation_parts()?;
+        Ok(ForeignFiberProjection {
+            name: fiber.name.clone(),
+            state: fiber.state(),
+            fiber_id: fiber.id().clone(),
+            root_fiber_id: self.0._root.root_fiber.id().clone(),
+        })
+    }
+
+    pub(crate) fn service_parts(
+        &self,
+        name: &str,
+    ) -> Result<(Arc<Root>, Arc<Fiber>, GenerationId, RealmKey), StaleForeignGeneration> {
+        let (fiber, generation) = self.generation_parts()?;
+        let key = self
+            .0
+            ._isolate
+            .as_deref()
+            .and_then(|layer| layer.lookup(name))
+            .unwrap_or(RealmKey::DEFAULT);
+        Ok((self.0._root.clone(), fiber, generation, key))
+    }
+
+    pub(crate) fn runtime_parts(
+        &self,
+    ) -> Result<(Arc<Root>, Arc<Fiber>, GenerationId), StaleForeignGeneration> {
+        let (fiber, generation) = self.generation_parts()?;
+        Ok((self.0._root.clone(), fiber, generation))
+    }
+}
+
 impl Context {
     /// Select `fiber` as the current Fiber while preserving all three semantic
     /// axes exactly. Effects, listeners, and services registered through the
@@ -177,12 +847,17 @@ impl Context {
         let sn = SnCounters::default();
         let root_fiber = Fiber::root();
         let root = Arc::new(Root {
+            harness_terminal_gate: parking_lot::Mutex::new(()),
             events: Arc::new(EventStore::new()),
             observations: Arc::new(crate::observation::ObservationHub::default()),
             updates: Arc::new(crate::update::UpdateStore::new()),
             registry: Registry::new(),
             deps: crate::deps::DependencyIndex::new(),
             services: ServiceStore::new(),
+            #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+            capabilities: Arc::new(crate::capability::PortableCapabilityLedger::default()),
+            #[cfg(feature = "internal-api")]
+            mixins: crate::mixin::MixinStore::new(),
             logger: Arc::new(crate::logger::LoggerService::new()),
             realm_membership: Arc::new(crate::service::RealmMembership::new()),
             scope_membership: Arc::new(ScopeMembership),
@@ -349,7 +1024,7 @@ impl Context {
     #[must_use = "a derived context that is dropped has no effect"]
     pub fn with_isolated_service(&self, name: &str) -> Self {
         let mut map = HashMap::new();
-        map.insert(name.to_owned(), self.root.sn.next_realm_key());
+        map.insert(name.to_owned(), self.new_service_realm());
         self.derive_isolate(map)
     }
 
@@ -394,16 +1069,12 @@ impl Context {
             }
         }
 
-        let map = pairs
-            .into_iter()
-            .map(|(name, realm)| (name, realm.key()))
-            .collect();
-        Ok(self.derive_isolate(map))
+        Ok(self.derive_isolate(pairs.into_iter().collect()))
     }
 
     /// Shared derive tail for isolate-family derivations: advance only the
     /// isolate position while preserving current Fiber, Scope, and intercept.
-    fn derive_isolate(&self, map: HashMap<String, RealmKey>) -> Self {
+    fn derive_isolate(&self, map: HashMap<String, crate::ServiceRealm>) -> Self {
         Self {
             root: self.root.clone(),
             fiber: self.fiber.clone(),
@@ -567,7 +1238,7 @@ impl ScopeNode {
 /// no Scope, lifecycle, authorization, or Service-provider fallback meaning.
 #[derive(Debug)]
 pub(crate) struct IsolateLayer {
-    map: HashMap<String, RealmKey>,
+    map: HashMap<String, crate::ServiceRealm>,
     outer: Option<Arc<IsolateLayer>>,
 }
 
@@ -577,7 +1248,7 @@ impl IsolateLayer {
         let mut node = Some(self);
         while let Some(current) = node {
             if let Some(id) = current.map.get(key) {
-                return Some(*id);
+                return Some(id.key());
             }
             node = current.outer.as_deref();
         }

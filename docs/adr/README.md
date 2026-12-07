@@ -1,7 +1,7 @@
 # ADR index and historical labels
 
 The normative Cordis v3 architecture ADR set is **0028 through 0039, plus
-0041**. Read it through
+0041 and 0043**. Read it through
 [`docs/v3-architecture.md`](../v3-architecture.md#decision-index), which is the
 architecture entry point and owns the current decision index.
 
@@ -19,6 +19,20 @@ records why every public enum is declared Open or Closed, why error-variant
 fields are frozen, which auto traits the public interface promises, and why
 listener-adapter bounds are governed like signatures. It does not extend the
 architecture decision index either.
+
+[ADR 0043](0043-portable-services-are-core-occurrences.md) adds the
+language-neutral portable Service endpoint while preserving the existing
+ServiceStore and lifecycle authority.
+
+[ADR 0045](0045-portable-capabilities-are-generation-owned-occurrences.md)
+defines the experimental Core occurrence required for move-only portable
+resources, provider-owned futures, and explicit-credit streams. The three
+generated executor adapters and cross-language matrix pass; the seam remains
+experimental pending combined Rust-owned DSH acceptance.
+
+[ADR 0046](0046-harness-shutdown-is-a-core-terminal-transaction.md) accepts the
+Core-owned terminal transaction over one Loader-delivered roster. It adds no
+Fiber parenthood or Runtime-wide shutdown.
 
 Source comments may also mention **ADR 0001 through ADR 0027**. Those numbers
 are historical provenance labels from the pre-promotion v3 research repository;

@@ -26,19 +26,29 @@
 
 mod context;
 pub mod effect;
+#[cfg(feature = "experimental-foreign")]
+pub mod effect_group;
 mod events;
 mod fiber;
 pub mod logger;
+#[cfg(feature = "internal-api")]
+mod mixin;
 pub mod observation;
 pub mod plugin;
 mod registry;
 pub mod service;
+#[cfg(feature = "experimental-foreign")]
+pub mod sync_dispatch;
 
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+mod capability;
 mod contained;
 mod deadline;
 mod deps;
 mod framework_task;
 mod gated;
+#[cfg(feature = "internal-api")]
+mod harness;
 mod update;
 
 #[cfg(test)]
@@ -55,8 +65,238 @@ mod vocabulary_inventory;
 #[cfg(feature = "internal-api")]
 #[doc(hidden)]
 pub mod __internal {
+
+    pub use crate::fiber::{DependencyDiagnosis, TerminalCleanupFailure};
+
+    /// Dispose the current graph and collect failures across a preparatory drain.
+    pub async fn dispose_fiber_graph_with_outcomes_after(
+        context: &crate::Context,
+        prepare: impl std::future::Future<Output = ()>,
+    ) -> Result<
+        Vec<(crate::FiberId, Vec<TerminalCleanupFailure>)>,
+        crate::lifecycle::LifecycleRecursion,
+    > {
+        context
+            .dispose_fiber_graph_with_outcomes_after(prepare)
+            .await
+    }
+
+    /// Project exact dependency diagnostics for an executor adapter.
+    pub fn pending_dependency_diagnostics(handle: &crate::FiberHandle) -> Vec<DependencyDiagnosis> {
+        handle.pending_dependency_diagnostics()
+    }
+
+    /// Read the terminal Effect journal after disposal.
+    pub fn terminal_cleanup_failures(handle: &crate::FiberHandle) -> Vec<TerminalCleanupFailure> {
+        handle.terminal_cleanup_failures()
+    }
+
+    pub use crate::service::realm_projection::WeakServiceRealm;
+
+    /// Create a cleanup that can join a resident child without retaining a
+    /// disposed child's spawn Context in its parent's Effect journal.
+    pub fn foreign_child_cleanup(
+        child: &crate::FiberHandle,
+    ) -> impl FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + 'static
+    {
+        let child = std::sync::Arc::downgrade(&child.fiber);
+        move || {
+            Box::pin(async move {
+                if let Some(fiber) = child.upgrade() {
+                    let _ = crate::FiberHandle { fiber }.dispose().await;
+                }
+            })
+        }
+    }
+
+    /// Borrow the lifetime of an exact Service realm without extending it.
+    pub fn downgrade_service_realm(realm: &crate::ServiceRealm) -> WeakServiceRealm {
+        realm.downgrade()
+    }
+
+    pub use crate::fiber::admit_prepared_retaining_initial_failure;
+
+    /// Observe the lifecycle publication sequence of one Fiber for graph settlement.
+    #[doc(hidden)]
+    pub fn state_publication_sequence(handle: &crate::FiberHandle) -> u64 {
+        handle.state_publication_sequence()
+    }
+
+    /// Count committed explicit restarts on one exact Fiber.
+    #[doc(hidden)]
+    pub fn explicit_restart_count(handle: &crate::FiberHandle) -> u64 {
+        handle
+            .fiber
+            .explicit_restart_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "experimental-foreign")]
+    pub use crate::capability::{
+        PortableAdmittedCall, PortableCallEnvelope, PortableCallRecovery,
+        PortableCapabilityBorrowClaim, PortableCapabilityCleanup, PortableCapabilityEndpoint,
+        PortableCapabilityEnvelope, PortableCapabilityEnvelopeAttachFailure,
+        PortableCapabilityEnvelopeTakeFailure, PortableCapabilityError, PortableCapabilityFuture,
+        PortableCapabilityIntoEnvelopeFailure, PortableCapabilityOccurrenceId,
+        PortableCapabilityOwned, PortableCapabilityRef, PortableCapabilitySnapshot,
+        PortableCapabilityTransfer, PortableCapabilityTransferFailure, PortableStartedOperation,
+        PortableStreamReceiver, PortableStreamReceiverTransfer, PortableStreamSender,
+        PortableStreamSenderTransfer, PortableTerminalClaim, PortableTerminalOutcome,
+        PortableTerminalReceipt,
+    };
+    #[cfg(feature = "experimental-foreign")]
+    pub use crate::context::PortableEventRegistrationAttempt;
+    pub use crate::context::{
+        ForeignContextCapability, ForeignFiberProjection, StaleForeignGeneration,
+    };
+    pub use crate::effect::CoalescedCallerDrivenBool;
+
+    /// Start executor-owned cleanup on the framework completion runtime.
+    #[cfg(feature = "experimental-foreign")]
+    pub fn detach_executor_cleanup(work: impl std::future::Future<Output = ()> + Send + 'static) {
+        crate::effect::detach_cleanup(work);
+    }
+    pub use crate::fiber::{RetainedSpawnOutcome, spawn_prepared_retaining_initial_failure};
     use crate::logger::Logger;
-    use crate::{Context, FiberHandle};
+    pub use crate::mixin::{ForeignMixinError, ForeignMixinProjection, ForeignMixinRegistration};
+    pub use crate::plugin::ForeignRegistryIdentity;
+    #[cfg(feature = "experimental-foreign")]
+    pub use crate::service::PortableCallReservation;
+    #[cfg(feature = "experimental-foreign")]
+    pub use crate::service::{PortableExecutionDomain, portable_endpoint};
+    use crate::{Context, FiberHandle, FiberId, FiberState, Plugin, PreparedChange};
+    /// Allocate one opaque Registry grouping identity for a foreign callback.
+    pub fn fresh_foreign_registry_identity() -> ForeignRegistryIdentity {
+        crate::plugin::fresh_foreign_registry_identity()
+    }
+
+    /// Read one foreign Registry allocation in its authoritative insertion order.
+    pub fn foreign_registry_fiber_ids<P: Plugin>(
+        ctx: &Context,
+        identity: ForeignRegistryIdentity,
+    ) -> Vec<FiberId> {
+        ctx.root
+            .registry
+            .snapshot_group(crate::registry::PluginKey::Foreign(
+                std::any::TypeId::of::<P>(),
+                identity,
+            ))
+            .into_iter()
+            .map(|fiber| fiber.id().clone())
+            .collect()
+    }
+
+    /// Resolve one foreign callback identity through this Runtime's alias graph.
+    pub fn resolve_foreign_registry_identity(
+        ctx: &Context,
+        identity: ForeignRegistryIdentity,
+    ) -> ForeignRegistryIdentity {
+        ctx.root.registry.resolve_foreign_identity(identity)
+    }
+
+    /// Replace one Runtime-local foreign callback alias and return the exact
+    /// source allocation that must be migrated.
+    pub fn replace_foreign_registry_alias(
+        ctx: &Context,
+        source: ForeignRegistryIdentity,
+        target: ForeignRegistryIdentity,
+    ) -> ForeignRegistryIdentity {
+        ctx.root.registry.replace_foreign_identity(source, target)
+    }
+
+    /// Report whether this Runtime's alias graph still retains an identity.
+    pub fn foreign_registry_identity_referenced(
+        ctx: &Context,
+        identity: ForeignRegistryIdentity,
+    ) -> bool {
+        ctx.root.registry.foreign_identity_referenced(identity)
+    }
+
+    /// Atomically move one foreign Fiber into another callback allocation and
+    /// replace its current generation through core's lifecycle owner.
+    pub async fn replace_foreign_registry_identity(
+        handle: &FiberHandle,
+        change: PreparedChange,
+        identity: ForeignRegistryIdentity,
+    ) -> Result<FiberState, crate::lifecycle::UpdateError> {
+        handle
+            .replace_foreign_registry_identity(change, identity, None)
+            .await
+    }
+
+    /// Add one exact executor-local dependency to a native injection specification.
+    pub fn require_executor_local(
+        spec: crate::InjectSpec,
+        name: crate::service::ServiceName,
+        contract: crate::service::ExecutorLocalContract,
+    ) -> crate::InjectSpec {
+        spec.require_executor_local(name, contract)
+    }
+
+    /// Replace a foreign allocation together with its executor-local requirements.
+    pub async fn replace_foreign_registry_with_requirements(
+        handle: &FiberHandle,
+        change: PreparedChange,
+        identity: ForeignRegistryIdentity,
+        requirements: Vec<(
+            crate::service::ServiceName,
+            crate::service::ExecutorLocalContract,
+        )>,
+    ) -> Result<FiberState, crate::lifecycle::UpdateError> {
+        let inject = requirements
+            .into_iter()
+            .fold(crate::InjectSpec::none(), |spec, (name, contract)| {
+                spec.require_executor_local(name, contract)
+            });
+        handle
+            .replace_foreign_registry_identity(change, identity, Some(inject))
+            .await
+    }
+
+    /// Commit one deferred terminal claim without waiting on the Fiber whose
+    /// current foreign callback may be making this request.
+    pub fn request_foreign_dispose(handle: &FiberHandle) -> bool {
+        handle.request_foreign_dispose()
+    }
+
+    /// Observe the real Fiber's synchronous terminal claim. This is a query,
+    /// never a second disposal authority.
+    pub fn foreign_dispose_claimed(handle: &FiberHandle) -> bool {
+        handle.foreign_dispose_claimed()
+    }
+
+    /// Report completion of the exact terminal cleanup and Registry barrier.
+    pub fn foreign_dispose_complete(handle: &FiberHandle) -> bool {
+        handle.foreign_dispose_complete()
+    }
+
+    pub async fn wait_foreign_dispose_claimed(handle: &FiberHandle) {
+        handle.wait_foreign_dispose_claimed().await;
+    }
+
+    pub async fn wait_foreign_generation_closing(capability: &ForeignContextCapability) {
+        capability.wait_generation_closing().await;
+    }
+
+    /// Await the full cleanup, Disposed publication, and Registry unlink for a
+    /// previously committed foreign terminal claim.
+    pub async fn wait_foreign_dispose(handle: &FiberHandle) {
+        handle.wait_foreign_dispose().await;
+    }
+
+    /// Recover a lifecycle handle at the native executor adapter boundary.
+    /// Adapters expose only narrower guest operations backed by this handle.
+    pub fn foreign_context_fiber_handle(ctx: &Context) -> FiberHandle {
+        FiberHandle::new(ctx.fiber.clone())
+    }
+
+    /// Capture one opaque foreign Context capability for the exact generation
+    /// selected by `ctx`.
+    pub fn capture_foreign_context(
+        ctx: &Context,
+    ) -> Result<ForeignContextCapability, StaleForeignGeneration> {
+        ForeignContextCapability::capture(ctx)
+    }
 
     /// Probe whether the selected Context generation currently admits cleanup.
     ///
@@ -72,6 +312,23 @@ pub mod __internal {
     /// `current_thread` runtime or off-runtime it starts on the completion runtime.
     pub fn detach_completion(work: impl std::future::Future<Output = ()> + Send + 'static) {
         crate::effect::detach(work);
+    }
+
+    /// Drive committed sibling work independently of caller polling while
+    /// relaying an owner panic to the caller that still awaits it.
+    pub async fn caller_driven_completion<T: Send + 'static>(
+        work: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> T {
+        let output = std::sync::Arc::new(parking_lot::Mutex::new(None));
+        let published = output.clone();
+        crate::effect::CallerDriven::new(None, async move {
+            *published.lock() = Some(work.await);
+        })
+        .await;
+        output
+            .lock()
+            .take()
+            .expect("caller-driven work returned without publishing output")
     }
 
     /// Finish one Loader rollback member, containing its potentially-last
@@ -108,10 +365,26 @@ pub mod event {
         QueryOutcome, Routing, Scope, StatefulCallback, around, mapper, mapper_sync, observer,
         observer_sync, responder, responder_sync, with_state,
     };
+    #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+    pub use crate::events::{
+        PortableAroundEndpoint, PortableAroundFailure, PortableAroundFuture, PortableEventContract,
+        PortableEventContractError, PortableEventFailure, PortableNext, PortableNextError,
+        PortableQueryEndpoint, PortableQueryFailure, PortableQueryFuture,
+    };
 }
 
 pub use event::{Event, QueryOutcome, Routing, Scope};
 pub use fiber::{FiberHandle, FiberId, FiberState, UpdateOutcome};
+#[cfg(feature = "internal-api")]
+#[doc(hidden)]
+pub use harness::{
+    HarnessCleanupFailure, HarnessDomainOutcome, HarnessDomainReceipt, HarnessGenerationIdentity,
+    HarnessMember, HarnessMemberReceipt, HarnessShutdown, HarnessShutdownReceipt,
+    HarnessTerminalClaim,
+};
 pub use logger::{Level, Logger};
 pub use plugin::{InjectSpec, Plugin, PreparedChange, PreparedPlugin};
+#[cfg(feature = "internal-api")]
+#[doc(hidden)]
+pub use plugin::{RuntimeDomainIdentity, RuntimeDomainRetirement, RuntimeDomainShutdown};
 pub use service::{ConfigurableService, Service, ServiceRealm};
