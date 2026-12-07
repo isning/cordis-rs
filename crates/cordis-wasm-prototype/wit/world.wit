@@ -1,0 +1,332 @@
+package cordis:plugin@0.1.0;
+
+interface types {
+  type callback-id = u32;
+  type contract-id = u32;
+
+  variant value-node {
+    unit,
+    boolean(bool),
+    signed(s64),
+    unsigned(u64),
+    float64(f64),
+    text(string),
+    bytes(list<u8>),
+    sequence(list<u32>),
+    fields(list<tuple<string, u32>>),
+    case-value(tuple<string, option<u32>>),
+    attachment(u32),
+  }
+
+  enum attachment-ownership { borrowed, owned }
+  record attachment-entry { handle: u32, ownership: attachment-ownership }
+  record value-packet {
+    root: u32,
+    nodes: list<value-node>,
+    resources: list<attachment-entry>,
+  }
+
+  record portable-contract {
+    namespace: string,
+    package-name: string,
+    interface-name: string,
+    exact-version: string,
+    schema-sha256: string,
+  }
+  record service-declaration {
+    id: contract-id,
+    name: string,
+    contract: portable-contract,
+  }
+  record event-declaration {
+    id: contract-id,
+    name: string,
+    args: portable-contract,
+    output: portable-contract,
+  }
+  record plugin-descriptor {
+    id: string,
+    world-coordinate: string,
+    value-schema: string,
+    services: list<service-declaration>,
+    events: list<event-declaration>,
+    effect-contracts: list<contract-id>,
+  }
+
+  enum event-listener-kind { responder, mapper }
+  enum close-reason { dispose, rollback, cancel, trap }
+  record guest-error { code: string, message: string }
+}
+
+interface context {
+  resource context {
+    generation: func() -> u64;
+  }
+}
+
+interface service {
+  use types.{contract-id, value-packet};
+  use context.{context};
+  provide: func(ctx: borrow<context>, contract: contract-id, packet: value-packet) -> result<_, string>;
+  consume: func(ctx: borrow<context>, contract: contract-id) -> result<value-packet, string>;
+}
+
+// Generated portable ABI semantic SHA-256: 7f9799946cb12b9ee4f83b1760d4675619963c5785a8cb5835c14917446cbbbc
+interface portable-service {
+  use types.{callback-id, value-packet};
+  use context.{context};
+  use portable-capability.{capability-owner, capability-reference, capability-stream-sender, capability-stream-receiver};
+
+  record contract {
+    namespace: string,
+    package-name: string,
+    interface-name: string,
+    exact-version: string,
+    schema-sha256: list<u8>,
+  }
+
+  record provider-failure {
+    code: string,
+    message: string,
+  }
+
+  variant error {
+    unavailable(string),
+    contract-mismatch(string),
+    stale-generation(string),
+    stale-occurrence(string),
+    malformed-packet(string),
+    provider-failure(provider-failure),
+    provider-panicked(string),
+    duplicate-publication(string),
+    execution-domain-unbound(string),
+    execution-domain-reentry-unsupported(string),
+    adapter-error(string),
+  }
+
+  resource service-reference {
+    invoke: func(request: value-packet) -> result<value-packet, error>;
+    invoke-call: func(request: value-packet, owners: list<own<capability-owner>>, borrows: list<borrow<capability-reference>>, senders: list<own<capability-stream-sender>>, receivers: list<own<capability-stream-receiver>>) -> call-result;
+  }
+
+  variant call-result {
+    success(value-packet),
+    refused(tuple<error, list<own<capability-owner>>, list<own<capability-stream-sender>>, list<own<capability-stream-receiver>>>),
+  }
+
+  resolve: func(ctx: borrow<context>, service: string, contract: contract) -> result<own<service-reference>, error>;
+
+  provide: func(ctx: borrow<context>, service: string, contract: contract, callback: callback-id) -> result<_, error>;
+}
+
+interface portable-capability {
+  use types.{callback-id, value-packet};
+  use context.{context};
+
+  record contract {
+    namespace: string,
+    package-name: string,
+    interface-name: string,
+    exact-version: string,
+    schema-sha256: list<u8>,
+  }
+
+  record provider-failure {
+    code: string,
+    message: string,
+  }
+
+  variant error {
+    contract-mismatch(string),
+    stale-generation(string),
+    stale-owner-generation(string),
+    stale-destination-generation(string),
+    stale-occurrence(string),
+    duplicate-owned-claim(string),
+    missing-owned-claim(string),
+    foreign-runtime(string),
+    malformed-packet(string),
+    provider-failure(provider-failure),
+    provider-panicked(string),
+    stream-closed(string),
+    credit-overflow(string),
+    identity-exhausted(string),
+    transfer-exhausted(string),
+    cleanup(string),
+    execution-domain-unbound(string),
+    execution-domain-reentry-unsupported(string),
+    adapter-error(string),
+  }
+
+  resource capability-owner {
+    borrow-reference: func() -> result<own<capability-reference>, error>;
+    release: func() -> result<_, error>;
+  }
+
+  resource capability-reference {
+    start: func(request: value-packet) -> result<own<capability-operation>, error>;
+    open-stream: func(initial-credit: u32) -> result<tuple<own<capability-stream-sender>, own<capability-stream-receiver>>, error>;
+  }
+
+  resource capability-operation {
+    await-result: func() -> result<value-packet, error>;
+    cancel: func() -> result<_, error>;
+  }
+
+  resource capability-stream-sender {
+    send: func(item: value-packet) -> result<_, error>;
+  }
+
+  resource capability-stream-receiver {
+    receive: func() -> result<option<value-packet>, error>;
+    grant: func(credit: u32) -> result<_, error>;
+    close: func() -> result<_, error>;
+  }
+
+  issue: func(ctx: borrow<context>, contract: contract, callback: callback-id) -> result<own<capability-owner>, error>;
+}
+
+interface portable-event {
+  use types.{callback-id, guest-error, value-packet};
+  use context.{context};
+  use portable-service.{contract};
+
+  record event-contract {
+    name: string,
+    args: contract,
+    output: contract,
+  }
+
+  variant query-outcome {
+    unanswered,
+    answer(value-packet),
+  }
+
+  enum invocation-kind { returned-error, panic }
+
+  resource invocation-receipt;
+
+  consume-invocation-receipt: func(receipt: own<invocation-receipt>) -> u32;
+
+  record invocation-failure {
+    kind: invocation-kind,
+    diagnostic: string,
+    code: option<string>,
+    message: option<string>,
+    occurrence: option<own<invocation-receipt>>,
+  }
+
+  record codec-failure {
+    code: string,
+    message: string,
+  }
+
+  variant continuation-error {
+    already-used,
+    invalid-packet(string),
+    invocation-failure(invocation-failure),
+    codec-failure(codec-failure),
+    adapter-error(string),
+  }
+
+  variant around-error {
+    guest(guest-error),
+    continuation(continuation-error),
+  }
+
+  resource continuation {
+    call: func(args: value-packet) -> result<value-packet, continuation-error>;
+  }
+
+  variant waterfall-outcome {
+    success(value-packet),
+    failure(guest-error),
+    panic(string),
+  }
+
+  resource waterfall-suspension {
+    resume: func(outcome: waterfall-outcome) -> result<value-packet, error>;
+  }
+
+  variant listener-registration-error {
+    already-removed,
+    stale-generation,
+  }
+
+  resource listener-registration {
+    remove: func() -> result<_, listener-registration-error>;
+  }
+
+  record waterfall-tail {
+    suspension: own<waterfall-suspension>,
+    args: value-packet,
+  }
+
+  variant error {
+    contract-mismatch(string),
+    stale-generation(string),
+    invalid-packet(string),
+    invocation-failure(invocation-failure),
+    codec-failure(codec-failure),
+    already-used,
+    adapter-error(string),
+  }
+
+  query: func(ctx: borrow<context>, contract: event-contract, args: value-packet) -> result<query-outcome, error>;
+
+  start-waterfall: func(ctx: borrow<context>, contract: event-contract, args: value-packet) -> result<waterfall-tail, error>;
+
+  register-query: func(ctx: borrow<context>, contract: event-contract, callback: callback-id) -> result<own<listener-registration>, error>;
+
+  register-around: func(ctx: borrow<context>, contract: event-contract, callback: callback-id) -> result<own<listener-registration>, error>;
+}
+
+interface event {
+  use types.{callback-id, contract-id, event-listener-kind, value-packet};
+  use context.{context};
+  register: func(ctx: borrow<context>, kind: event-listener-kind, contract: contract-id, callback: callback-id) -> result<u32, string>;
+  dispatch: func(ctx: borrow<context>, contract: contract-id, packet: value-packet) -> result<value-packet, string>;
+}
+
+interface effect {
+  use types.{callback-id, contract-id};
+  use context.{context};
+  register: func(ctx: borrow<context>, contract: contract-id, callback: callback-id) -> result<u32, string>;
+}
+
+interface guest-plugin {
+  use types.{callback-id, close-reason, guest-error, plugin-descriptor, value-packet};
+  use context.{context};
+  use portable-capability.{capability-owner, capability-reference, capability-stream-sender, capability-stream-receiver};
+  use portable-event.{around-error, continuation};
+  resource plugin-instance {
+    invoke: func(callback: callback-id, call: value-packet) -> result<value-packet, guest-error>;
+    invoke-capability: func(
+      callback: callback-id,
+      call: value-packet,
+      owners: list<own<capability-owner>>,
+      borrows: list<own<capability-reference>>,
+      senders: list<own<capability-stream-sender>>,
+      receivers: list<own<capability-stream-receiver>>,
+    ) -> result<value-packet, guest-error>;
+    invoke-around: func(
+      callback: callback-id,
+      call: value-packet,
+      next: own<continuation>,
+    ) -> result<value-packet, around-error>;
+    close: func(reason: close-reason) -> result<_, guest-error>;
+  }
+  descriptor: func() -> plugin-descriptor;
+  activate: func(ctx: own<context>, config: value-packet) -> result<own<plugin-instance>, guest-error>;
+}
+
+world plugin {
+  import context;
+  import service;
+  import portable-service;
+  import portable-capability;
+  import portable-event;
+  import event;
+  import effect;
+  export guest-plugin;
+}

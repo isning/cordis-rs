@@ -6,6 +6,7 @@ members = [
     "crates/cordis-executor",
     "crates/cordis-timer",
     "crates/cordis-loader",
+    "crates/cordis-wasm-prototype",
     "crates/cordis-package",
     "crates/cordis-js-exact-prototype",
     "examples/common",

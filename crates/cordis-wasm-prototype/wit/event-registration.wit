@@ -1,0 +1,16 @@
+package cordis:plugin@0.1.0;
+
+interface portable-event-registration {
+  use types.{callback-id};
+  use context.{context};
+  use portable-event.{event-contract, error, listener-registration};
+
+  register-observer: func(ctx: borrow<context>, contract: event-contract, callback: callback-id) -> result<own<listener-registration>, error>;
+
+  register-mapper: func(ctx: borrow<context>, contract: event-contract, callback: callback-id) -> result<own<listener-registration>, error>;
+}
+
+world plugin-with-event-registration {
+  include plugin;
+  import portable-event-registration;
+}

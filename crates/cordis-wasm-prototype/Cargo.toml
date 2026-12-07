@@ -1,0 +1,58 @@
+[package]
+name = "cordis-wasm-prototype"
+description = "Disposable issue-105 Wasmtime Component lifecycle prototype"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+test-support = []
+
+[dependencies]
+cordis-executor = { path = "../cordis-executor", features = ["experimental-foreign"] }
+cordis-core.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+cordis-js-exact-prototype = { path = "../cordis-js-exact-prototype", features = ["test-support"] }
+cordis-loader.workspace = true
+cordis-package.workspace = true
+examples-common.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "portable_wasm"
+required-features = ["test-support"]
+
+[[test]]
+name = "portable_event_wasm"
+required-features = ["test-support"]
+
+[[test]]
+name = "portable_matrix_t106"
+required-features = ["test-support"]
+
+[[test]]
+name = "t096_rust_wasm_bidirectional"
+required-features = ["test-support"]
+
+[[test]]
+name = "t097_v8_wasm_bidirectional"
+required-features = ["test-support"]
+
+[[test]]
+name = "d7_load_plan_t106"
+harness = false
+required-features = ["test-support"]
