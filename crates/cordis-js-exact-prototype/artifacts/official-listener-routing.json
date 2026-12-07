@@ -1,0 +1,113 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "00d41ceb6ced1a0302b4c7b7b309551e50817c5b2502efa4f37374696653bf22",
+  "trace": {
+    "order": {
+      "trace": [
+        "once",
+        "prepend-b",
+        "prepend-a",
+        "append",
+        "prepend-b",
+        "prepend-a",
+        "append"
+      ],
+      "identities": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "thisValues": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "disposerResults": {
+        "distinct": true,
+        "onceConsumedUndefined": true,
+        "appendFirstUndefined": true,
+        "appendSecondUndefined": true,
+        "prependAUndefined": true,
+        "prependBUndefined": true
+      }
+    },
+    "once": {
+      "nestedTrace": [
+        "once:start",
+        "repeat",
+        "once:end",
+        "repeat"
+      ],
+      "nestedIdentities": [
+        true,
+        true,
+        true
+      ],
+      "nestedConsumedUndefined": true,
+      "throwHits": 1,
+      "thrown": {
+        "name": "TypeError",
+        "message": "once throw",
+        "errorPrototype": true
+      },
+      "throwConsumedUndefined": true,
+      "rejectionHits": 1,
+      "rejected": {
+        "name": "AggregateError",
+        "message": "one or more listeners of event \"t042/listener-routing\" failed",
+        "errorPrototype": true,
+        "aggregatePrototype": true,
+        "errors": [
+          {
+            "name": "RangeError",
+            "message": "once rejection",
+            "errorPrototype": true
+          }
+        ]
+      },
+      "rejectionConsumedUndefined": true,
+      "concurrentTrace": [
+        "start:true",
+        "finish"
+      ],
+      "concurrentStatuses": [
+        "fulfilled",
+        "fulfilled"
+      ]
+    },
+    "routing": [
+      "child-route:root:child",
+      "child-route:parent:child",
+      "child-route:child:child",
+      "child-route:global:child",
+      "root-route:root:root",
+      "root-route:global:root",
+      "sibling-route:root:sibling",
+      "sibling-route:sibling:sibling",
+      "sibling-route:global:sibling",
+      "unscoped:root:null",
+      "unscoped:parent:null",
+      "unscoped:child:null",
+      "unscoped:sibling:null",
+      "unscoped:descendant:null",
+      "unscoped:global:null"
+    ]
+  },
+  "terminalFailure": {
+    "name": "SyntaxError",
+    "message": "once activation failed",
+    "errorPrototype": true
+  }
+}

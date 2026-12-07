@@ -13,6 +13,13 @@ function calls: plugins can appear and disappear, services can become available
 or unavailable, configuration can change, and runtime resources must still be
 cleaned up deterministically.
 
+## DSH Host backends
+
+On Linux, build the Rust-owned DSH foreground Host with `dsh-host` for
+Deno/V8 or `bun-catalog` for embedded Bun. Both use the prepared official
+DSH checkout. See the [build and replay guide](docs/production/embedded-bun-host.md)
+for the pinned inputs, deployment layout, and verification scope.
+
 ## Install
 
 For applications, keep the historical package and import identity:

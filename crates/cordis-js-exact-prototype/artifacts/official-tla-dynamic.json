@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "engine": "node-v8",
+  "environmentProfile": "minimal",
+  "sourceSha256": "6da43600beb7b72c7fd267662b9d8262341d31ea5106a1ddbe2f23fe0d82b370",
+  "allowed": {
+    "value": "tla-settled",
+    "singletonIdentity": true,
+    "order": [
+      "module-start",
+      "tla-settled",
+      "run-start",
+      "dynamic-settled"
+    ]
+  },
+  "failure": {
+    "phase": "activate",
+    "terminal": "instance-closed-domain-running",
+    "name": "TypeError",
+    "message": "environment profile \"minimal\" does not provide module \"node:fs\""
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "stages": [
+    {
+      "id": "specialty-suite-t036-t053",
+      "command": "cargo test --locked -p cordis-js-exact-prototype -- --test-threads=1",
+      "targets": ["around_next_differential", "bail_waterfall_differential", "child_registry", "child_self_dispose", "child_update_replace", "component_shapes", "config_standard_schema", "context_construction", "context_differential", "context_proxy", "error_shapes_differential", "event_errors_differential", "event_modes_differential", "function_plugin", "iterator_effects_differential", "lifecycle_cleanup_differential", "listener_routing_differential", "mixin_configured_inject", "nested_mutation_differential", "promise_effects_differential", "service_object_identity", "service_value_shapes", "service_withdrawal_replacement", "source_map_diagnostics", "v8_actor_lifecycle", "v8_domain_lease", "virtual_cordis_module"],
+      "coverage": "T036-T053 identity, races, cleanup, events, effects, config, modules, errors, and source maps"
+    },
+    {
+      "id": "unchanged-r5-full-public",
+      "command": "cargo test --locked -p cordis-js-exact-prototype -- --test-threads=1",
+      "targets": ["surface", "context", "components", "services", "events", "effects", "config-errors", "loader", "modules", "utilities", "logger"],
+      "coverage": "byte-pinned unchanged R5 scenario differential and authoritative zero ledger"
+    },
+    {
+      "id": "loader-public-behavior",
+      "command": "cargo test --locked -p cordis-js-exact-prototype -- --test-threads=1",
+      "targets": ["R034", "R035", "R036", "R037", "R038", "R039", "R040", "R041", "R042", "R043", "R044", "R045", "R046", "R047", "R048", "R273", "R274", "R275", "R276", "R277", "R278", "R279", "R280", "R281", "R282", "R283", "R284", "R285", "R286", "R287", "R288", "R289", "R290", "R291", "R292"],
+      "fixtureSha256": "3cb99eb0ea38eca5f5ffb73d677ba0065c309b770a86bd97033184f590f391de",
+      "oracleSha256": "a2cab393b1d3b527f3d0c281b7e7c5320b9ab3bd7ae4eafe72dcd3e1cdc65079",
+      "coverage": "evaluate/interpolate/format/swap/validation, Realm identities/lifecycle, and loader error discrimination"
+    },
+    {
+      "id": "type-contract-differential",
+      "command": "crates/cordis-js-exact-prototype/verify.sh types",
+      "targets": ["official TypeScript declaration", "target TypeScript declaration"],
+      "coverage": "strict NodeNext compile-time differential against runtime-corresponding exports"
+    }
+  ]
+}

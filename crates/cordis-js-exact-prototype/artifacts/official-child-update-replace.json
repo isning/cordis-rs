@@ -1,0 +1,198 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "ba046856aac6dad973c336a8ab14f3f153acba07a4b21a553fafb69e840d64a9",
+  "trace": {
+    "initial": {
+      "registrySize": 2,
+      "sourceUid": 2,
+      "sourceState": 2,
+      "sourceContextIdentity": true,
+      "sourceRuntimeIdentity": true,
+      "targetRuntimeIdentity": true
+    },
+    "restarted": {
+      "sameFiber": true,
+      "sameUid": true,
+      "sameContext": true,
+      "sameRuntime": true,
+      "state": 2,
+      "configExact": true
+    },
+    "failedRestart": {
+      "error": {
+        "name": "Error",
+        "message": "source failed: source-initial"
+      },
+      "sameUid": true,
+      "sameRuntime": true,
+      "state": 3
+    },
+    "failedRestartAgain": {
+      "error": {
+        "name": "Error",
+        "message": "source failed: source-initial"
+      },
+      "didNotReapply": true,
+      "sameUid": true,
+      "state": 3
+    },
+    "updated": {
+      "updateThenable": true,
+      "sameFiber": true,
+      "sameUid": true,
+      "sameContext": true,
+      "sameRuntime": true,
+      "configExact": true,
+      "state": 2
+    },
+    "failedUpdate": {
+      "error": {
+        "name": "Error",
+        "message": "source failed: source-update-fail"
+      },
+      "configExact": true,
+      "sameUid": true,
+      "state": 3
+    },
+    "concurrentUpdate": {
+      "configExact": true,
+      "state": 2,
+      "skippedSuperseded": true,
+      "appliedLatest": true
+    },
+    "replacementImmediate": {
+      "returnedIdentity": true,
+      "sourceAlias": true,
+      "sourceRuntimeEmpty": true,
+      "targetOrder": true
+    },
+    "replacementSettled": {
+      "sameFiber": true,
+      "sameUid": true,
+      "sameContext": true,
+      "runtimeIdentity": true,
+      "configExact": true,
+      "state": 2,
+      "registrySize": 1
+    },
+    "forwarding": {
+      "futureUseRunsTarget": true,
+      "forwardedRuntime": true,
+      "targetOrder": true,
+      "otherRuntimeRunsSource": true,
+      "otherRuntimeIsolated": true
+    },
+    "emptySourceForwarding": {
+      "replaceReturnsEmpty": true,
+      "futureUseRunsTarget": true,
+      "runtimeIdentity": true,
+      "sourceAlias": true
+    },
+    "failedReplacement": {
+      "returnedOrder": true,
+      "runtimeOrder": true,
+      "errors": [
+        {
+          "name": "Error",
+          "message": "replacement failed: target-existing"
+        },
+        {
+          "name": "Error",
+          "message": "replacement failed: source-latest"
+        },
+        {
+          "name": "Error",
+          "message": "replacement failed: source-forwarded"
+        }
+      ],
+      "states": [
+        3,
+        3,
+        3
+      ],
+      "sourceUidStable": true
+    },
+    "recoveredReplacement": {
+      "returnedOrder": true,
+      "runtimeOrder": true,
+      "sourceAlias": true,
+      "targetAlias": true,
+      "states": [
+        2,
+        2,
+        2
+      ],
+      "sourceUidStable": true
+    },
+    "switchedBack": {
+      "returnedOrder": true,
+      "sourceOwnRuntime": true,
+      "aliasesResolveWithoutCycle": true,
+      "states": [
+        2,
+        2,
+        2
+      ]
+    },
+    "postCleanupForwarding": {
+      "runsCurrentSource": true,
+      "sourceAlias": true,
+      "runtimeIdentity": true
+    },
+    "terminal": {
+      "states": [
+        4,
+        4,
+        4,
+        4,
+        4
+      ],
+      "uids": [
+        null,
+        null,
+        null,
+        null,
+        null
+      ],
+      "registrySize": 0,
+      "runtimeFibers": 0,
+      "restartError": {
+        "name": "Error",
+        "message": "cannot create effect on inactive context"
+      },
+      "updateError": {
+        "name": "Error",
+        "message": "cannot create effect on inactive context"
+      }
+    },
+    "order": [
+      "apply:target:target-existing",
+      "apply:source:source-initial",
+      "apply:source:source-initial",
+      "apply:source:source-initial",
+      "apply:source:source-initial",
+      "apply:source:source-updated",
+      "apply:source:source-update-fail",
+      "apply:source:source-recovered",
+      "apply:source:source-latest",
+      "apply:target:source-latest",
+      "apply:target:source-forwarded",
+      "apply:source:other-runtime-source",
+      "apply:empty-target:empty-forwarded",
+      "apply:broken:target-existing",
+      "apply:broken:source-latest",
+      "apply:broken:source-forwarded",
+      "apply:recovered:target-existing",
+      "apply:recovered:source-latest",
+      "apply:recovered:source-forwarded",
+      "apply:source:target-existing",
+      "apply:source:source-latest",
+      "apply:source:source-forwarded",
+      "apply:source:post-cleanup-forwarded"
+    ]
+  }
+}

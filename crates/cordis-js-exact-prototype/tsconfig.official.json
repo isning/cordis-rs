@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "noEmit": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "baseUrl": ".",
+    "paths": {
+      "cordis": ["../../../../r5/cordis/packages/core/lib/index.d.ts"],
+      "@cordisjs/loader": ["../../../../r5/cordis/packages/loader/lib/index.d.ts"]
+    }
+  },
+  "files": ["fixtures/type-contract.ts"]
+}

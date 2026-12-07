@@ -1,0 +1,759 @@
+//! Portable Event admission and invocation receipts.
+
+use super::super::*;
+
+/// Dispatch one generated JavaScript query through Core's authoritative EventStore.
+#[op2]
+#[serde]
+pub(crate) async fn op_context_portable_event_query(
+    state: Rc<RefCell<OpState>>,
+    #[bigint] instance: u64,
+    #[serde] descriptor: PortableEventContractProjection,
+    #[serde] packet: PortablePacketProjection,
+) -> Result<PortableEventQueryProjection, deno_error::JsErrorBox> {
+    let context = {
+        let state = state.borrow();
+        let domain = state.borrow::<DomainState>();
+        let Some(context) = domain
+            .foreign_contexts
+            .get(&instance)
+            .map(|record| record.context.clone())
+        else {
+            return Ok(PortableEventQueryProjection::Error {
+                error: PortableEventErrorProjection::stale(),
+            });
+        };
+        context
+    };
+    let contract = descriptor.into_core()?;
+    let packet = ValuePacket::try_from(packet)?;
+    match context
+        .query_portable(contract, Routing::Unscoped, packet)
+        .await
+    {
+        Ok(QueryOutcome::Miss) => Ok(PortableEventQueryProjection::Miss),
+        Ok(QueryOutcome::Answer(packet)) => Ok(PortableEventQueryProjection::Answer {
+            packet: PortablePacketProjection::try_from(packet)?,
+        }),
+        Err(error) => {
+            let registration = match &error {
+                PortableEventDispatchError::Dispatch(DispatchError::Invocation(failure)) => {
+                    failure.registration_id().cloned()
+                }
+                _ => None,
+            };
+            let mut projection: PortableEventErrorProjection = error.into();
+            if let Some(registration) = registration {
+                let mut state = state.borrow_mut();
+                let domain = state.borrow_mut::<DomainState>();
+                projection.receipt = Some(retain_event_failure_receipt(
+                    domain,
+                    instance,
+                    registration,
+                )?);
+            }
+            Ok(PortableEventQueryProjection::Error { error: projection })
+        }
+    }
+}
+
+/// Suspend one generated JavaScript waterfall at its invocation-owned guest tail.
+#[op2]
+#[serde]
+pub(crate) async fn op_context_portable_event_waterfall_start(
+    state: Rc<RefCell<OpState>>,
+    #[bigint] instance: u64,
+    #[serde] descriptor: PortableEventContractProjection,
+    #[serde] packet: PortablePacketProjection,
+) -> Result<PortableEventWaterfallProjection, deno_error::JsErrorBox> {
+    let context = {
+        let state = state.borrow();
+        let domain = state.borrow::<DomainState>();
+        let Some(context) = domain
+            .foreign_contexts
+            .get(&instance)
+            .map(|record| record.context.clone())
+        else {
+            return Ok(PortableEventWaterfallProjection::Error {
+                error: PortableEventErrorProjection::stale(),
+            });
+        };
+        context
+    };
+    let suspension = context
+        .suspend_portable_waterfall(
+            descriptor.into_core()?,
+            Routing::Unscoped,
+            ValuePacket::try_from(packet)?,
+        )
+        .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
+    match suspension.drive().await {
+        Ok(ForeignPortableWaterfallProgress::Tail(tail)) => {
+            let packet = PortablePacketProjection::try_from(tail.args().clone())?;
+            let suspension = {
+                let mut state = state.borrow_mut();
+                let domain = state.borrow_mut::<DomainState>();
+                domain.next_portable_event_waterfall = domain
+                    .next_portable_event_waterfall
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        deno_error::JsErrorBox::generic("portable waterfall identity overflow")
+                    })?;
+                let id = domain.next_portable_event_waterfall;
+                assert!(
+                    domain
+                        .portable_event_waterfalls
+                        .insert(id, (instance, tail))
+                        .is_none()
+                );
+                id
+            };
+            Ok(PortableEventWaterfallProjection::Tail { suspension, packet })
+        }
+        Ok(ForeignPortableWaterfallProgress::Complete(packet)) => {
+            Ok(PortableEventWaterfallProjection::Complete {
+                packet: PortablePacketProjection::try_from(packet)?,
+            })
+        }
+        Err(error) => Ok(PortableEventWaterfallProjection::Error {
+            error: error.into(),
+        }),
+    }
+}
+
+/// Resume one exact suspended JavaScript waterfall after its generated tail ran.
+#[op2]
+#[serde]
+pub(crate) async fn op_context_portable_event_waterfall_resume(
+    state: Rc<RefCell<OpState>>,
+    suspension: u32,
+    #[serde] outcome: PortableWaterfallTailOutcomeProjection,
+) -> Result<PortableEventWaterfallProjection, deno_error::JsErrorBox> {
+    let tail = {
+        let mut state = state.borrow_mut();
+        let tail = state
+            .borrow_mut::<DomainState>()
+            .portable_event_waterfalls
+            .remove(&suspension);
+        let Some(tail) = tail else {
+            return Ok(PortableEventWaterfallProjection::Error {
+                error: PortableEventErrorProjection {
+                    kind: "adapter",
+                    message: "portable waterfall suspension is stale or already resumed".into(),
+                    code: Some("portable/already-used".into()),
+                    diagnostic: "opaque waterfall suspension was already consumed".into(),
+                    receipt: None,
+                },
+            });
+        };
+        tail
+    };
+    let outcome = match outcome {
+        PortableWaterfallTailOutcomeProjection::Ok { packet } => Ok(ValuePacket::try_from(packet)?),
+        PortableWaterfallTailOutcomeProjection::Error { code, message } => {
+            Err(PortableEventFailure { code, message })
+        }
+        PortableWaterfallTailOutcomeProjection::Next { receipt } => {
+            let failure = {
+                let mut state = state.borrow_mut();
+                state
+                    .borrow_mut::<DomainState>()
+                    .portable_event_next_failures
+                    .remove(&receipt)
+                    .ok_or_else(|| {
+                        deno_error::JsErrorBox::type_error(
+                            "stale portable Event Next failure receipt",
+                        )
+                    })?
+            };
+            return match failure {
+                PortableAroundFailure::Invocation(failure) => {
+                    match tail.1.resume_invocation(failure).await {
+                        Ok(packet) => Ok(PortableEventWaterfallProjection::Complete {
+                            packet: PortablePacketProjection::try_from(packet)?,
+                        }),
+                        Err(error) => Ok(PortableEventWaterfallProjection::Error {
+                            error: project_waterfall_error(&state, tail.0, error)?,
+                        }),
+                    }
+                }
+                PortableAroundFailure::Domain(domain) => match tail.1.resume(Err(domain)).await {
+                    Ok(packet) => Ok(PortableEventWaterfallProjection::Complete {
+                        packet: PortablePacketProjection::try_from(packet)?,
+                    }),
+                    Err(error) => Ok(PortableEventWaterfallProjection::Error {
+                        error: project_waterfall_error(&state, tail.0, error)?,
+                    }),
+                },
+                PortableAroundFailure::RuntimePanic(diagnostic) => {
+                    match tail.1.resume_panic(diagnostic).await {
+                        Ok(packet) => Ok(PortableEventWaterfallProjection::Complete {
+                            packet: PortablePacketProjection::try_from(packet)?,
+                        }),
+                        Err(error) => Ok(PortableEventWaterfallProjection::Error {
+                            error: project_waterfall_error(&state, tail.0, error)?,
+                        }),
+                    }
+                }
+                PortableAroundFailure::ExecutorLifecycle(diagnostic) => {
+                    match tail.1.resume_panic(diagnostic).await {
+                        Ok(packet) => Ok(PortableEventWaterfallProjection::Complete {
+                            packet: PortablePacketProjection::try_from(packet)?,
+                        }),
+                        Err(error) => Ok(PortableEventWaterfallProjection::Error {
+                            error: project_waterfall_error(&state, tail.0, error)?,
+                        }),
+                    }
+                }
+            };
+        }
+        PortableWaterfallTailOutcomeProjection::Panic { diagnostic } => {
+            return match tail.1.resume_panic(diagnostic).await {
+                Ok(packet) => Ok(PortableEventWaterfallProjection::Complete {
+                    packet: PortablePacketProjection::try_from(packet)?,
+                }),
+                Err(error) => Ok(PortableEventWaterfallProjection::Error {
+                    error: project_waterfall_error(&state, tail.0, error)?,
+                }),
+            };
+        }
+    };
+    match tail.1.resume(outcome).await {
+        Ok(packet) => Ok(PortableEventWaterfallProjection::Complete {
+            packet: PortablePacketProjection::try_from(packet)?,
+        }),
+        Err(error) => Ok(PortableEventWaterfallProjection::Error {
+            error: project_waterfall_error(&state, tail.0, error)?,
+        }),
+    }
+}
+
+#[op2(fast)]
+pub(crate) fn op_context_portable_event_consume_failure_receipt(
+    state: &mut OpState,
+    #[bigint] instance: u64,
+    receipt: u32,
+) -> bool {
+    let domain = state.borrow_mut::<DomainState>();
+    let Some((owner, identity)) = domain.event_failure_receipts.remove(&receipt) else {
+        return false;
+    };
+    if owner != instance {
+        domain
+            .event_failure_receipts
+            .insert(receipt, (owner, identity));
+        return false;
+    }
+    domain.last_consumed_event_failure_receipt = Some((receipt, identity));
+    true
+}
+
+fn register_portable_event_callback(
+    state: &mut DomainState,
+    instance: u64,
+    descriptor: PortableEventContractProjection,
+    callback: v8::Global<v8::Function>,
+    kind: PortableEventCallbackKind,
+) -> Result<PortableEventRegistrationProjection, deno_error::JsErrorBox> {
+    let context = state
+        .foreign_contexts
+        .get(&instance)
+        .map(|record| record.context.clone())
+        .ok_or_else(|| deno_error::JsErrorBox::type_error("stale foreign Context"))?;
+    let commands = match state
+        .effect_generations
+        .get(&instance)
+        .map(|generation| &generation.target)
+    {
+        Some(EffectDispatchTarget::Actor { commands, .. }) => commands.clone(),
+        _ => {
+            return Err(deno_error::JsErrorBox::type_error(
+                "portable JavaScript Event listeners require the V8 actor",
+            ));
+        }
+    };
+    #[cfg(feature = "test-support")]
+    let commands = if state
+        .portable_event_unavailable_instances
+        .contains(&instance)
+    {
+        let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
+        drop(receiver);
+        commands
+    } else {
+        commands
+    };
+    let contract = descriptor.into_core()?;
+    let actor_callback_active = state
+        .portable_event_actor_callback_active
+        .clone()
+        .ok_or_else(|| deno_error::JsErrorBox::generic("V8 Event actor state is absent"))?;
+    let registration_handle = state
+        .next_portable_event_registration
+        .checked_add(1)
+        .ok_or_else(|| {
+            deno_error::JsErrorBox::generic("portable Event registration handle overflow")
+        })?;
+    state.next_portable_event_callback = state
+        .next_portable_event_callback
+        .checked_add(1)
+        .ok_or_else(|| {
+            deno_error::JsErrorBox::generic("portable Event callback handle overflow")
+        })?;
+    let callback_id = state.next_portable_event_callback;
+    let previous = state.portable_event_callbacks.insert(
+        callback_id,
+        PortableEventCallbackRecord {
+            instance,
+            callback,
+            registration: None,
+        },
+    );
+    assert!(
+        previous.is_none(),
+        "portable Event callback handle collision"
+    );
+    let registration = match kind {
+        PortableEventCallbackKind::Query => context.on_portable_query(
+            contract,
+            Arc::new(V8PortableEventQueryEndpoint {
+                instance,
+                callback: callback_id,
+                commands,
+                actor_callback_active,
+            }),
+            ListenerOptions::default(),
+        ),
+        PortableEventCallbackKind::Observer => context.on_portable_observer(
+            contract,
+            Arc::new(V8PortableEventQueryEndpoint {
+                instance,
+                callback: callback_id,
+                commands,
+                actor_callback_active,
+            }),
+            ListenerOptions::default(),
+        ),
+        PortableEventCallbackKind::Mapper => context.on_portable_mapper(
+            contract,
+            Arc::new(V8PortableEventQueryEndpoint {
+                instance,
+                callback: callback_id,
+                commands,
+                actor_callback_active,
+            }),
+            ListenerOptions::default(),
+        ),
+        PortableEventCallbackKind::Around => context.on_portable_around(
+            contract,
+            Arc::new(V8PortableEventAroundEndpoint {
+                instance,
+                callback: callback_id,
+                commands,
+                actor_callback_active,
+            }),
+            ListenerOptions::default(),
+        ),
+    };
+    match registration {
+        Ok(registration) => {
+            state.next_portable_event_registration = registration_handle;
+            state
+                .portable_event_callbacks
+                .get_mut(&callback_id)
+                .expect("portable Event callback record")
+                .registration = Some(registration.correlation_id());
+            let previous = state.portable_event_registrations.insert(
+                registration_handle,
+                PortableEventRegistrationRecord {
+                    instance,
+                    callback: callback_id,
+                    registration: Some(registration),
+                },
+            );
+            assert!(
+                previous.is_none(),
+                "portable Event registration handle collision"
+            );
+            Ok(PortableEventRegistrationProjection::Ok {
+                registration: registration_handle,
+            })
+        }
+        Err(error) => {
+            state.portable_event_callbacks.remove(&callback_id);
+            let projection = match error {
+                ForeignEventRegistrationError::StaleGeneration
+                | ForeignEventRegistrationError::Registration(
+                    ListenerRegistrationError::InactiveContext,
+                ) => PortableEventErrorProjection::stale(),
+                ForeignEventRegistrationError::Registration(
+                    ListenerRegistrationError::EventContractMismatch { event },
+                ) => PortableEventErrorProjection {
+                    kind: "contractMismatch",
+                    message: format!(
+                        "event `{event}` is already bound to an incompatible contract"
+                    ),
+                    code: None,
+                    diagnostic: format!(
+                        "event `{event}` is already bound to an incompatible contract"
+                    ),
+                    receipt: None,
+                },
+                ForeignEventRegistrationError::Registration(
+                    ListenerRegistrationError::RuntimeEventContractMismatch { event },
+                ) => PortableEventErrorProjection {
+                    kind: "contractMismatch",
+                    message: format!(
+                        "event `{event}` is already bound to an incompatible contract"
+                    ),
+                    code: None,
+                    diagnostic: format!(
+                        "event `{event}` is already bound to an incompatible contract"
+                    ),
+                    receipt: None,
+                },
+                other => PortableEventErrorProjection {
+                    kind: "registration",
+                    message: other.to_string(),
+                    code: None,
+                    diagnostic: other.to_string(),
+                    receipt: None,
+                },
+            };
+            Ok(PortableEventRegistrationProjection::Error { error: projection })
+        }
+    }
+}
+
+#[op2]
+#[string]
+pub(crate) fn op_context_portable_event_registration_remove(
+    state: &mut OpState,
+    #[bigint] instance: u64,
+    registration: u32,
+) -> String {
+    let domain = state.borrow_mut::<DomainState>();
+    let Some(record) = domain.portable_event_registrations.get_mut(&registration) else {
+        return "staleRegistration".into();
+    };
+    if record.instance != instance || !domain.foreign_contexts.contains_key(&instance) {
+        return "staleRegistration".into();
+    }
+    let callback = record.callback;
+    let Some(control) = record.registration.take() else {
+        return "alreadyRemoved".into();
+    };
+    let removed = control.remove();
+    domain.portable_event_callbacks.remove(&callback);
+    if removed {
+        "removed".into()
+    } else {
+        "staleRegistration".into()
+    }
+}
+
+#[op2]
+#[serde]
+pub(crate) fn op_context_portable_event_on_query(
+    state: &mut OpState,
+    #[bigint] instance: u64,
+    #[serde] descriptor: PortableEventContractProjection,
+    #[scoped] callback: v8::Global<v8::Function>,
+) -> Result<PortableEventRegistrationProjection, deno_error::JsErrorBox> {
+    register_portable_event_callback(
+        state.borrow_mut::<DomainState>(),
+        instance,
+        descriptor,
+        callback,
+        PortableEventCallbackKind::Query,
+    )
+}
+
+#[op2]
+#[serde]
+pub(crate) fn op_context_portable_event_on_observer(
+    state: &mut OpState,
+    #[bigint] instance: u64,
+    #[serde] descriptor: PortableEventContractProjection,
+    #[scoped] callback: v8::Global<v8::Function>,
+) -> Result<PortableEventRegistrationProjection, deno_error::JsErrorBox> {
+    register_portable_event_callback(
+        state.borrow_mut::<DomainState>(),
+        instance,
+        descriptor,
+        callback,
+        PortableEventCallbackKind::Observer,
+    )
+}
+
+#[op2]
+#[serde]
+pub(crate) fn op_context_portable_event_on_mapper(
+    state: &mut OpState,
+    #[bigint] instance: u64,
+    #[serde] descriptor: PortableEventContractProjection,
+    #[scoped] callback: v8::Global<v8::Function>,
+) -> Result<PortableEventRegistrationProjection, deno_error::JsErrorBox> {
+    register_portable_event_callback(
+        state.borrow_mut::<DomainState>(),
+        instance,
+        descriptor,
+        callback,
+        PortableEventCallbackKind::Mapper,
+    )
+}
+
+#[op2]
+#[serde]
+pub(crate) fn op_context_portable_event_on_around(
+    state: &mut OpState,
+    #[bigint] instance: u64,
+    #[serde] descriptor: PortableEventContractProjection,
+    #[scoped] callback: v8::Global<v8::Function>,
+) -> Result<PortableEventRegistrationProjection, deno_error::JsErrorBox> {
+    register_portable_event_callback(
+        state.borrow_mut::<DomainState>(),
+        instance,
+        descriptor,
+        callback,
+        PortableEventCallbackKind::Around,
+    )
+}
+
+/// Publish one generated JavaScript callback through Core's authoritative
+/// portable Service occurrence. The actor command is only the executor
+/// adapter; Core remains the publication and callback-lifecycle authority.
+#[op2]
+pub(crate) fn op_context_portable_event_dispatcher_set(
+    state: &mut OpState,
+    #[scoped] dispatcher: v8::Global<v8::Function>,
+) {
+    let previous = state
+        .borrow_mut::<DomainState>()
+        .portable_event_dispatcher
+        .replace(dispatcher);
+    assert!(
+        previous.is_none(),
+        "portable Event dispatcher installed twice"
+    );
+}
+
+#[op2]
+#[serde]
+pub(crate) fn op_context_portable_event_take(
+    state: &mut OpState,
+) -> Result<PortableEventInvocationProjection, deno_error::JsErrorBox> {
+    let domain = state.borrow_mut::<DomainState>();
+    let invocation = domain
+        .portable_event_invocation
+        .take()
+        .ok_or_else(|| deno_error::JsErrorBox::type_error("portable Event invocation is absent"))?;
+    domain.portable_event_active_invocation = Some(invocation.invocation);
+    Ok(invocation)
+}
+
+#[op2]
+pub(crate) fn op_context_portable_event_callback(
+    state: &mut OpState,
+    callback: u32,
+) -> Result<v8::Global<v8::Function>, deno_error::JsErrorBox> {
+    let domain = state.borrow_mut::<DomainState>();
+    domain.portable_event_active_callback = Some(callback);
+    domain
+        .portable_event_callbacks
+        .get(&callback)
+        .map(|callback| callback.callback.clone())
+        .ok_or_else(|| deno_error::JsErrorBox::type_error("stale portable Event callback handle"))
+}
+
+#[op2(fast)]
+pub(crate) fn op_context_portable_event_checkpoint(state: &mut OpState) -> bool {
+    let domain = state.borrow::<DomainState>();
+    let Some(callback) = domain.portable_event_active_callback else {
+        return false;
+    };
+    let Some(instance) = domain
+        .portable_event_callbacks
+        .get(&callback)
+        .map(|callback| callback.instance)
+    else {
+        return false;
+    };
+    let Some(checkpoint) = domain.portable_event_checkpoints.get(&instance) else {
+        return false;
+    };
+    checkpoint.mark_entered();
+    true
+}
+
+#[op2(fast)]
+#[cfg(feature = "test-support")]
+pub(crate) fn op_context_portable_pending_provider_checkpoint(
+    state: &mut OpState,
+    #[bigint] instance: u64,
+) {
+    state.borrow::<DomainState>().portable_event_checkpoints[&instance].mark_entered();
+}
+
+#[op2(fast)]
+#[cfg(feature = "test-support")]
+pub(crate) fn op_context_portable_waterfall_checkpoint(
+    state: &mut OpState,
+    #[bigint] instance: u64,
+) -> bool {
+    let domain = state.borrow::<DomainState>();
+    let Some(checkpoint) = domain.portable_event_checkpoints.get(&instance) else {
+        return false;
+    };
+    if let Some(invocations) = &domain.portable_invocations {
+        invocations.snapshot.lock().live_portable_event_waterfalls =
+            domain.portable_event_waterfalls.len();
+    }
+    checkpoint.block_actor();
+    true
+}
+
+#[op2(fast)]
+#[cfg(feature = "test-support")]
+pub(crate) fn op_t109_guest_checkpoint(state: &mut OpState) -> bool {
+    let domain = state.borrow::<DomainState>();
+    let Some(checkpoint) = &domain.t109_guest_checkpoint else {
+        return false;
+    };
+    checkpoint.mark_entered();
+    true
+}
+
+#[op2]
+#[serde]
+pub(crate) fn op_context_portable_event_finish(
+    state: &mut OpState,
+    invocation: u32,
+    #[serde] outcome: PortableEventCallbackOutcomeProjection,
+) -> Result<(), deno_error::JsErrorBox> {
+    let domain = state.borrow_mut::<DomainState>();
+    if domain.portable_event_active_invocation != Some(invocation) {
+        return Ok(());
+    }
+    if domain.portable_event_outcome.is_some() {
+        return Err(deno_error::JsErrorBox::generic(
+            "portable Event invocation completed twice",
+        ));
+    }
+    let outcome = match outcome {
+        PortableEventCallbackOutcomeProjection::Miss => PortableEventCallbackOutcome::Miss,
+        PortableEventCallbackOutcomeProjection::Ok { packet } => {
+            PortableEventCallbackOutcome::Ok(ValuePacket::try_from(packet)?)
+        }
+        PortableEventCallbackOutcomeProjection::Error { code, message } => {
+            PortableEventCallbackOutcome::Domain(PortableEventFailure { code, message })
+        }
+        PortableEventCallbackOutcomeProjection::Panic { diagnostic } => {
+            PortableEventCallbackOutcome::RuntimePanic(diagnostic)
+        }
+        PortableEventCallbackOutcomeProjection::Next { receipt } => {
+            let failure = domain
+                .portable_event_next_failures
+                .remove(&receipt)
+                .ok_or_else(|| {
+                    deno_error::JsErrorBox::type_error("stale portable Event Next failure receipt")
+                })?;
+            PortableEventCallbackOutcome::Next(failure)
+        }
+    };
+    domain.portable_event_outcome = Some(outcome);
+    Ok(())
+}
+
+#[op2]
+#[serde]
+pub(crate) async fn op_context_portable_event_next(
+    state: Rc<RefCell<OpState>>,
+    next: u32,
+    #[serde] packet: PortablePacketProjection,
+) -> Result<PortableEventNextProjection, deno_error::JsErrorBox> {
+    let capability = {
+        let state = state.borrow();
+        state
+            .borrow::<DomainState>()
+            .portable_event_next
+            .get(&next)
+            .cloned()
+            .ok_or_else(|| deno_error::JsErrorBox::type_error("stale portable Event Next handle"))?
+    };
+    let packet = ValuePacket::try_from(packet)?;
+    match capability.call(packet).await {
+        Ok(packet) => Ok(PortableEventNextProjection::Ok {
+            packet: PortablePacketProjection::try_from(packet)?,
+        }),
+        Err(PortableNextError::AlreadyUsed) => Ok(PortableEventNextProjection::Error {
+            error: PortableEventErrorProjection {
+                kind: "nextAlreadyUsed",
+                message: "portable Event continuation was already used".into(),
+                code: None,
+                diagnostic: "portable Event continuation was already used".into(),
+                receipt: None,
+            },
+            receipt: None,
+        }),
+        Err(PortableNextError::InvalidPacket(error)) => Ok(PortableEventNextProjection::Error {
+            error: PortableEventErrorProjection {
+                kind: "invalidPacket",
+                message: error.to_string(),
+                code: None,
+                diagnostic: error.to_string(),
+                receipt: None,
+            },
+            receipt: None,
+        }),
+        Err(PortableNextError::Invocation(failure)) => {
+            let projection = if let Some(domain) = failure.portable_failure() {
+                PortableEventErrorProjection {
+                    kind: "listenerDomain",
+                    message: domain.message.clone(),
+                    code: Some(domain.code.clone()),
+                    diagnostic: failure.diagnostic().into(),
+                    receipt: None,
+                }
+            } else {
+                PortableEventErrorProjection {
+                    kind: "downstreamInvocation",
+                    message: failure.to_string(),
+                    code: None,
+                    diagnostic: failure.diagnostic().into(),
+                    receipt: None,
+                }
+            };
+            let receipt = {
+                let mut state = state.borrow_mut();
+                let domain = state.borrow_mut::<DomainState>();
+                domain.next_portable_event_next_failure = domain
+                    .next_portable_event_next_failure
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        deno_error::JsErrorBox::generic("Next failure receipt overflow")
+                    })?;
+                let receipt = domain.next_portable_event_next_failure;
+                let previous = domain
+                    .portable_event_next_failures
+                    .insert(receipt, PortableAroundFailure::Invocation(failure));
+                assert!(previous.is_none(), "Next failure receipt collision");
+                receipt
+            };
+            Ok(PortableEventNextProjection::Error {
+                error: projection,
+                receipt: Some(receipt),
+            })
+        }
+        Err(error) => Ok(PortableEventNextProjection::Error {
+            error: PortableEventErrorProjection {
+                kind: "next",
+                message: error.to_string(),
+                code: None,
+                diagnostic: error.to_string(),
+                receipt: None,
+            },
+            receipt: None,
+        }),
+    }
+}

@@ -1,0 +1,73 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureIntegrity": {
+    "scenarios/context.mjs": {
+      "expected": "676058a02f83e9715190e1aba389b9572606e30513b7fad6cf0c9183b80d9f73",
+      "local": "676058a02f83e9715190e1aba389b9572606e30513b7fad6cf0c9183b80d9f73",
+      "oracle": "676058a02f83e9715190e1aba389b9572606e30513b7fad6cf0c9183b80d9f73",
+      "byteIdentical": true
+    },
+    "scenarios/modules.mjs": {
+      "expected": "a0a636a2b58d17274990fe9901ec29a4b8f401fb44259f109e5565d742ce280a",
+      "local": "a0a636a2b58d17274990fe9901ec29a4b8f401fb44259f109e5565d742ce280a",
+      "oracle": "a0a636a2b58d17274990fe9901ec29a4b8f401fb44259f109e5565d742ce280a",
+      "byteIdentical": true
+    },
+    "modules/cycle-a.mjs": {
+      "expected": "2a8981789663dd2878ee6eded10894b74a2a98110d447a1bf0905fe1b7cfb206",
+      "local": "2a8981789663dd2878ee6eded10894b74a2a98110d447a1bf0905fe1b7cfb206",
+      "oracle": "2a8981789663dd2878ee6eded10894b74a2a98110d447a1bf0905fe1b7cfb206",
+      "byteIdentical": true
+    },
+    "modules/cycle-b.mjs": {
+      "expected": "e66f7020b74b51eb9f8c5b3ae5435adfd7299777b4f1428acf542a87c3588ddf",
+      "local": "e66f7020b74b51eb9f8c5b3ae5435adfd7299777b4f1428acf542a87c3588ddf",
+      "oracle": "e66f7020b74b51eb9f8c5b3ae5435adfd7299777b4f1428acf542a87c3588ddf",
+      "byteIdentical": true
+    },
+    "modules/singleton.mjs": {
+      "expected": "4ce3747330393007a2bfcd3bb2c4d7f398be6c120200fd7016ff7c62e9eca3a6",
+      "local": "4ce3747330393007a2bfcd3bb2c4d7f398be6c120200fd7016ff7c62e9eca3a6",
+      "oracle": "4ce3747330393007a2bfcd3bb2c4d7f398be6c120200fd7016ff7c62e9eca3a6",
+      "byteIdentical": true
+    },
+    "modules/tla.mjs": {
+      "expected": "7f7e6f387feeb00c18569cd7d0d078da2fa9db79aa4f4862a568b78e32bebdee",
+      "local": "7f7e6f387feeb00c18569cd7d0d078da2fa9db79aa4f4862a568b78e32bebdee",
+      "oracle": "7f7e6f387feeb00c18569cd7d0d078da2fa9db79aa4f4862a568b78e32bebdee",
+      "byteIdentical": true
+    }
+  },
+  "trace": {
+    "context": {
+      "isContext": true,
+      "rejectsPlainObject": true,
+      "rootIdentity": true,
+      "rootsIndependent": true,
+      "rootFiberUid": 0,
+      "staticSymbols": {
+        "root": true,
+        "effect": true,
+        "filter": true,
+        "isolate": true,
+        "intercept": true
+      },
+      "exportedSymbolsMatch": true,
+      "extendPrototype": true,
+      "extendMetadata": true,
+      "isolateOwnLabel": true,
+      "isolatePrototype": true,
+      "interceptOwnConfig": true,
+      "interceptPrototype": true
+    },
+    "modules": {
+      "singletonIdentity": true,
+      "cycle": "a:b:a",
+      "tla": "tla-ready"
+    }
+  }
+}
