@@ -21,15 +21,15 @@ env:
 
 jobs:
   msrv:
-    name: MSRV (Rust 1.88)
+    name: MSRV (Rust 1.97)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust
         with:
-          toolchain: 1.88.0
-      - run: cargo check --locked --workspace --all-targets
+          toolchain: 1.97.0
+      - run: cargo check --locked --workspace --all-targets --features cordis-js-exact-prototype/dsh-host
 
   audit:
     name: Dependency audit and policy
@@ -109,6 +109,7 @@ jobs:
       - run: ci/readme-version-contract.sh
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo check --locked -p cordis-js-exact-prototype --no-default-features --features bun-catalog --all-targets
       - run: ci/harness-vocab-scan.sh
       - run: cargo doc --locked --workspace --no-deps
         env:
