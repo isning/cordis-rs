@@ -1,0 +1,146 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "1ed06017e3fef74446685488d95156a22cb86130795c91028d5ec54e18defaa2",
+  "trace": {
+    "emit": {
+      "trace": [
+        "first:throw",
+        "caught"
+      ],
+      "sameIdentity": true,
+      "error": {
+        "name": "SyntaxError",
+        "message": "emit synchronous failure",
+        "errorPrototype": true
+      }
+    },
+    "parallel": {
+      "promiseIdentity": true,
+      "immediate": [
+        "first:throw",
+        "second:start",
+        "third:start"
+      ],
+      "trace": [
+        "first:throw",
+        "second:start",
+        "third:start",
+        "second:reject",
+        "third:finish",
+        "caught"
+      ],
+      "aggregateIdentity": true,
+      "error": {
+        "name": "AggregateError",
+        "message": "one or more listeners of event \"t040/event-modes\" failed",
+        "errorPrototype": true
+      },
+      "orderedIdentities": true,
+      "errors": [
+        {
+          "name": "TypeError",
+          "message": "parallel synchronous failure",
+          "errorPrototype": true
+        },
+        {
+          "name": "RangeError",
+          "message": "parallel asynchronous failure",
+          "errorPrototype": true
+        }
+      ]
+    },
+    "serial": {
+      "promiseIdentity": true,
+      "immediate": [
+        "first:start"
+      ],
+      "trace": [
+        "first:start",
+        "first:false",
+        "second:start",
+        "second:reject",
+        "caught"
+      ],
+      "sameIdentity": true,
+      "error": {
+        "name": "URIError",
+        "message": "serial asynchronous failure",
+        "errorPrototype": true
+      }
+    },
+    "bail": {
+      "trace": [
+        "first:throw",
+        "caught"
+      ],
+      "sameIdentity": true,
+      "error": {
+        "name": "ReferenceError",
+        "message": "bail synchronous failure",
+        "errorPrototype": true
+      }
+    },
+    "waterfallSync": {
+      "trace": [
+        "outer:start",
+        "inner:throw",
+        "outer:caught",
+        "caught"
+      ],
+      "innerIdentity": true,
+      "sameIdentity": true,
+      "error": {
+        "name": "EvalError",
+        "message": "waterfall synchronous failure",
+        "errorPrototype": true
+      }
+    },
+    "waterfallAsync": {
+      "promiseIdentity": true,
+      "immediate": [
+        "listener:start"
+      ],
+      "trace": [
+        "listener:start",
+        "listener:reject",
+        "caught"
+      ],
+      "sameIdentity": true,
+      "aggregateIdentity": true,
+      "error": {
+        "name": "AggregateError",
+        "message": "waterfall asynchronous failure",
+        "errorPrototype": true
+      },
+      "errors": [
+        {
+          "name": "TypeError",
+          "message": "waterfall cause one",
+          "errorPrototype": true
+        },
+        {
+          "name": "RangeError",
+          "message": "waterfall cause two",
+          "errorPrototype": true
+        }
+      ]
+    }
+  },
+  "terminalFailure": {
+    "name": "AggregateError",
+    "message": "one or more listeners of event \"t040/event-modes\" failed",
+    "errorPrototype": true,
+    "aggregatePrototype": true,
+    "errors": [
+      {
+        "name": "TypeError",
+        "message": "unhandled event rejection",
+        "errorPrototype": true
+      }
+    ]
+  }
+}

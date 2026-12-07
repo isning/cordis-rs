@@ -13,6 +13,13 @@ function calls: plugins can appear and disappear, services can become available
 or unavailable, configuration can change, and runtime resources must still be
 cleaned up deterministically.
 
+## DSH Host backends
+
+On Linux, build the Rust-owned DSH foreground Host with `dsh-host` for
+Deno/V8 or `bun-catalog` for embedded Bun. Both use the prepared official
+DSH checkout. See the [build and replay guide](docs/production/embedded-bun-host.md)
+for the pinned inputs, deployment layout, and verification scope.
+
 ## Install
 
 For applications, keep the historical package and import identity:
@@ -42,7 +49,7 @@ cordis-timer = "0.6"
 cordis-loader = "0.6"
 ```
 
-Cordis v3 requires Rust **1.88** or newer and uses Rust 2024 Edition.
+Cordis v3 requires Rust **1.97** or newer and uses Rust 2024 Edition.
 
 When upgrading from semantic `0.5` / facade `0.10`, update core, timer and loader
 requirements together to `0.6` and the facade to `0.11`. The facade re-exports
@@ -390,7 +397,7 @@ independent instead of letting one hidden tree control all three.
 
 The v3 semantic crates began at `0.1.0` and now publish on the `0.6.x` line; the
 historical application package entered v3 at `cordis-rs 0.7.0` and now publishes
-on `0.11.x`. The workspace uses Rust 2024 Edition with MSRV 1.88.
+on `0.11.x`. The workspace uses Rust 2024 Edition with MSRV 1.97.
 As a pre-1.0 project, the public API may still evolve before 1.0, but after the
 declared API freeze candidate (`64aa6de`, #222) a deliberate break restarts the
 stabilization requirement; 1.0 still requires a stabilization release without a

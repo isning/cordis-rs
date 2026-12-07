@@ -1,0 +1,444 @@
+diff --git a/scripts/build/flags.ts b/scripts/build/flags.ts
+index 5b322de84f54d1c1ae8be5dfd2b5cf958227b831..8ce74c6db5685895ee666334672a671c644274b0 100644
+--- a/scripts/build/flags.ts
++++ b/scripts/build/flags.ts
+@@ -318 +318 @@ export const globalFlags: Flag[] = [
+-    flag: ["-g3", "-gz=zstd"],
++    flag: ["-g3"],
+@@ -323 +323 @@ export const globalFlags: Flag[] = [
+-    flag: ["-g", "-gz=zstd"],
++    flag: ["-g"],
+@@ -728 +728 @@ export const bunOnlyFlags: Flag[] = [
+-    flag: ["-fno-pic", "-fno-pie"],
++    flag: "-fPIC",
+@@ -730 +730 @@ export const bunOnlyFlags: Flag[] = [
+-    desc: "No position-independent code (we're a final executable)",
++    desc: "Build position-independent objects for the Cordis embedding probe",
+diff --git a/scripts/build/rust.ts b/scripts/build/rust.ts
+index a18d3bae54f8d555f8529e2de0178c036c63588d..a9afaf70e8f6cc51a5848bfdd37d6e9df68a368e 100644
+--- a/scripts/build/rust.ts
++++ b/scripts/build/rust.ts
+@@ -310,12 +309,0 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
+-  // Match the C/C++ side's `-fno-pic` / `-Wl,-no-pie` (flags.ts:929,1001) on
+-  // the targets where bun links as a position-dependent ET_EXEC. With the
+-  // default `pic`, every Rust `&'static [T]` / `&'static str` / vtable is a
+-  // GOT-relative reference and the constant ends up in `.data.rel.ro` (RW
+-  // segment, eagerly faulted) instead of `.rodata`; the Rust crates alone
+-  // contributes ~561 KiB of `.data.rel.ro` that the Zig binary placed in
+-  // shareable read-only pages. `static` lets rustc emit absolute references
+-  // and the constants land in `.rodata`. This is a *target* RUSTFLAG: with
+-  // `--target` set, cargo does NOT apply it to host artifacts (proc-macro
+-  // dylibs / build scripts), so those still build PIC. Darwin (Mach-O is
+-  // always PIC), Android (bionic loader requires PIE — flags.ts:934), and
+-  // Windows (COFF has its own model) are excluded.
+@@ -323 +311 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
+-    rustflags.push("-Crelocation-model=static");
++    rustflags.push("-Crelocation-model=pic");
+diff --git a/scripts/build/source.ts b/scripts/build/source.ts
+index ee3163e9f42e06ee85d770d654a37b1d5da50913..f6acba4902eb3ff99aa96040f44e17831997b28e 100644
+--- a/scripts/build/source.ts
++++ b/scripts/build/source.ts
+@@ -1250 +1250 @@ function emitNestedCmake(
+-  if (spec.pic || cfg.abi === "android") {
++  if (spec.pic || cfg.unix) {
+@@ -1255 +1255 @@ function emitNestedCmake(
+-    if (spec.pic) args.push(`-DCMAKE_POSITION_INDEPENDENT_CODE=ON`);
++    if (spec.pic || cfg.unix) args.push(`-DCMAKE_POSITION_INDEPENDENT_CODE=ON`);
+@@ -1554 +1554 @@ function emitDirect(
+-  if (spec.pic || cfg.abi === "android") {
++  if (spec.pic || cfg.unix) {
+diff --git a/src/js/node/tty.ts b/src/js/node/tty.ts
+index cad1915116f711b64adfebaee4d777f04395cbc7..b04575092530bc1f15b4b6df23cd5d09fe8525bc 100644
+--- a/src/js/node/tty.ts
++++ b/src/js/node/tty.ts
+@@ -20,0 +21,2 @@ const kRawModeState = Symbol("rawModeState");
++const ttyReadStreamFd = $newRustFunction("node_fs_binding.rs", "ttyReadStreamFd", 2);
++
+@@ -25 +27,26 @@ function ReadStream(fd): void {
+-  fs.ReadStream.$apply(this, ["", { fd }]);
++  const isTTY = isatty(fd);
++  const owned = isTTY && ttyReadStreamFd(fd, false);
++  if (owned === null) throw new Error("TTY descriptor already owned");
++  if (owned) {
++    const { read } = require("node:fs");
++    fs.ReadStream.$apply(this, ["", {
++      fd,
++      fs: {
++        read,
++        close(descriptor, callback) {
++          try {
++            if (descriptor !== fd || !ttyReadStreamFd(fd, true)) {
++              callback(new Error("TTY descriptor ownership lost"));
++              return;
++            }
++          } catch (error) {
++            callback(error);
++            return;
++          }
++          callback(null);
++        },
++      },
++    }]);
++  } else {
++    fs.ReadStream.$apply(this, ["", { fd }]);
++  }
+@@ -27,2 +54 @@ function ReadStream(fd): void {
+-  // Only set isTTY to true if the fd is actually a TTY
+-  this.isTTY = isatty(fd);
++  this.isTTY = isTTY;
+diff --git a/src/jsc/rare_data.rs b/src/jsc/rare_data.rs
+index 9cb834e56697260fe0a0a2b7511ba78693670ccb..c4c5fc4239843527419d5339b9d0f01966117604 100644
+--- a/src/jsc/rare_data.rs
++++ b/src/jsc/rare_data.rs
+@@ -849,0 +850,15 @@ impl RareData {
++    /// Release a native ownership hook before its resource is closed normally.
++    pub fn take_cleanup_hook_after_teardown_wait(
++        &mut self,
++        ctx: *mut c_void,
++        func: CleanupHookFunction,
++    ) -> bool {
++        let Some(index) = self.cleanup_hooks_after_teardown_wait.iter().position(|hook| {
++            hook.ctx == ctx && core::ptr::fn_addr_eq(hook.func, func)
++        }) else {
++            return false;
++        };
++        self.cleanup_hooks_after_teardown_wait.remove(index);
++        true
++    }
++
+diff --git a/src/runtime/bin_entry/mod.rs b/src/runtime/bin_entry/mod.rs
+index 2169092d76da0dc372e5956335a51fbc0393e98f..286e4493eb4c1f73ce77e448f30c0430afbf5d83 100644
+--- a/src/runtime/bin_entry/mod.rs
++++ b/src/runtime/bin_entry/mod.rs
+@@ -263,0 +264,251 @@ fn use_mimalloc_in_dependencies() {
++
++/// Initialize one Bun VM on its dedicated host thread.
++#[unsafe(no_mangle)]
++pub(crate) unsafe extern "C" fn cordis_bun_domain_open(
++    argc: c_int,
++    argv: *const *const c_char,
++) -> c_int {
++    use bun_jsc::virtual_machine::{InitOptions, VirtualMachine};
++    use std::sync::Once;
++
++    static INIT: Once = Once::new();
++    if argc < 1 || argv.is_null() || VirtualMachine::get_or_null().is_some() {
++        return 2;
++    }
++
++    INIT.call_once(|| {
++        // The caller keeps this block alive until process exit.
++        unsafe { bun_core::init_argv(argc, argv) };
++        use_mimalloc_in_dependencies();
++        output::stdio::init();
++        // Runtime components such as HTTP consult the process-global options
++        // even when no CLI was dispatched. Publish Bun's default context once.
++        let log = Box::leak(Box::new(bun_ast::Log::default()));
++        crate::cli::command::write_context_no_parse(log);
++        bun_jsc::initialize(Default::default());
++    });
++
++    output::Source::configure_thread();
++    StackCheck::configure_thread();
++    bun_ast::initialize_store();
++    let Ok(pointer) = VirtualMachine::init(InitOptions {
++        is_main_thread: false,
++        ..Default::default()
++    }) else {
++        return 3;
++    };
++
++    let vm = unsafe { &mut *pointer };
++    // Worker shutdown consumes the lock together with the JSC VM.
++    std::mem::forget(vm.global().vm().get_api_lock());
++    vm.transpiler.configure_linker();
++    0
++}
++
++/// Import an absolute module path in the current thread's live VM.
++#[unsafe(no_mangle)]
++pub(crate) unsafe extern "C" fn cordis_bun_domain_import(path: *const c_char) -> c_int {
++    use bun_jsc::js_promise::Status;
++    use bun_jsc::virtual_machine::VirtualMachine;
++
++    let Some(pointer) = VirtualMachine::get_or_null() else { return 2 };
++    if path.is_null() {
++        return 2;
++    }
++    let path = unsafe { std::ffi::CStr::from_ptr(path) }.to_bytes();
++    if !path.starts_with(b"/") {
++        return 2;
++    }
++
++    let vm = unsafe { &mut *pointer };
++    let key = bun_core::String::from_bytes(path);
++    let promise = match bun_jsc::JSModuleLoader::import_ptr(vm.global, &key) {
++        Ok(promise) => promise.as_ptr(),
++        Err(error) => {
++            if let Ok(rejected) = bun_jsc::JSPromise::rejected_promise_with_caught_exception(
++                vm.global(), error,
++            ) {
++                rejected.set_handled();
++            }
++            return 4;
++        }
++    };
++    vm.set_pending_internal_promise(Some(promise));
++    unsafe { &mut *promise }.set_handled();
++    let settled = vm.wait_for_promise(bun_jsc::AnyPromise::Internal(promise));
++    let status = unsafe { &*promise }.status();
++    vm.set_pending_internal_promise(None);
++    if settled.is_ok() && status == Status::Fulfilled { 0 } else { 4 }
++}
++
++/// Retire the current thread's VM. The host must join the thread afterwards.
++#[unsafe(no_mangle)]
++pub(crate) extern "C" fn cordis_bun_domain_close() -> c_int {
++    use bun_jsc::virtual_machine::VirtualMachine;
++
++    let Some(pointer) = VirtualMachine::get_or_null() else { return 2 };
++    c_int::from(unsafe { VirtualMachine::exit_and_free(pointer) })
++}
++
++/// Backward-compatible one-shot control for the same-process probe.
++#[unsafe(no_mangle)]
++pub(crate) unsafe extern "C" fn cordis_bun_probe_module(
++    argc: c_int,
++    argv: *const *const c_char,
++    path: *const c_char,
++) -> c_int {
++    let opened = unsafe { cordis_bun_domain_open(argc, argv) };
++    if opened != 0 {
++        return opened;
++    }
++    let status = unsafe { cordis_bun_domain_import(path) };
++    let exit = cordis_bun_domain_close();
++    if status == 0 { exit } else { status }
++}
++
++/// Clone the current VM's Bun-owned cross-thread lifetime handle.
++#[unsafe(no_mangle)]
++pub(crate) extern "C" fn cordis_bun_domain_interrupt_token() -> *mut core::ffi::c_void {
++    use bun_jsc::virtual_machine::VirtualMachine;
++
++    VirtualMachine::get_or_null().map_or(core::ptr::null_mut(), |vm| {
++        Box::into_raw(Box::new(unsafe { &*vm }.handle())).cast()
++    })
++}
++
++/// Request interruption at a VM safepoint. May run off the VM thread.
++#[unsafe(no_mangle)]
++pub(crate) unsafe extern "C" fn cordis_bun_domain_interrupt(token: *const core::ffi::c_void) {
++    if let Some(handle) = unsafe { token.cast::<bun_jsc::VmHandle>().as_ref() } {
++        handle.request_termination();
++    }
++}
++
++/// Release an interrupt token after all calls using it have completed.
++#[unsafe(no_mangle)]
++pub(crate) unsafe extern "C" fn cordis_bun_domain_release_token(token: *mut core::ffi::c_void) {
++    if !token.is_null() {
++        drop(unsafe { Box::from_raw(token.cast::<bun_jsc::VmHandle>()) });
++    }
++}
++
++/// Drive one turn of the event loop, parking until Bun I/O, a timer, or a
++/// cross-thread wake is ready. Called only by the thread that owns the VM.
++#[unsafe(no_mangle)]
++pub(crate) extern "C" fn cordis_bun_domain_wait() -> c_int {
++    use bun_jsc::virtual_machine::VirtualMachine;
++
++    let Some(pointer) = VirtualMachine::get_or_null() else { return 2 };
++    let vm = unsafe { &mut *pointer };
++    if !vm.script_allowed() {
++        return 4;
++    }
++    vm.event_loop_shared().ref_keep_alive();
++    vm.tick();
++    if vm.script_allowed() {
++        vm.auto_tick();
++    }
++    vm.event_loop_shared().unref_keep_alive();
++    if vm.script_allowed() { 0 } else { 4 }
++}
++
++/// Wake the owning VM's native loop after publishing a host command.
++#[unsafe(no_mangle)]
++pub(crate) unsafe extern "C" fn cordis_bun_domain_wake(token: *const core::ffi::c_void) {
++    if let Some(handle) = unsafe { token.cast::<bun_jsc::VmHandle>().as_ref() } {
++        handle.wake();
++    }
++}
++
++/// Invoke a registered JS command on the VM thread and settle its result.
++/// The dispatcher name and result storage are borrowed only for this call.
++#[unsafe(no_mangle)]
++pub(crate) unsafe extern "C" fn cordis_bun_domain_call_i32(
++    name: *const c_char,
++    argument: i32,
++    output: *mut i32,
++) -> c_int {
++    unsafe { dispatch_i32(name, argument, None, output) }
++}
++
++/// Invoke a registered JS command with a projection ID and a UTF-8 payload.
++#[unsafe(no_mangle)]
++pub(crate) unsafe extern "C" fn cordis_bun_domain_call_payload(
++    name: *const c_char,
++    argument: i32,
++    payload: *const u8,
++    length: usize,
++    output: *mut i32,
++) -> c_int {
++    if payload.is_null() || length > isize::MAX as usize {
++        return 2;
++    }
++    let bytes = unsafe { std::slice::from_raw_parts(payload, length) };
++    let Ok(payload) = std::str::from_utf8(bytes) else { return 2 };
++    unsafe { dispatch_i32(name, argument, Some(payload), output) }
++}
++
++unsafe fn dispatch_i32(
++    name: *const c_char,
++    argument: i32,
++    payload: Option<&str>,
++    output: *mut i32,
++) -> c_int {
++    use bun_jsc::bun_string_jsc::StringJsc;
++    use bun_jsc::virtual_machine::VirtualMachine;
++    use bun_jsc::{AnyPromise, JSValue, PromiseStatus};
++
++    let Some(pointer) = VirtualMachine::get_or_null() else { return 2 };
++    if name.is_null() || output.is_null() {
++        return 2;
++    }
++    let vm = unsafe { &mut *pointer };
++    if !vm.script_allowed() {
++        return 4;
++    }
++    let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
++    let global = vm.global();
++    let mut arguments = [JSValue::js_number_from_int32(argument), JSValue::UNDEFINED];
++    let count = if let Some(payload) = payload {
++        let Ok(value) = bun_core::String::from_bytes(payload.as_bytes()).to_js(global) else {
++            let _ = global.try_take_exception();
++            return 4;
++        };
++        arguments[1] = value;
++        2
++    } else {
++        1
++    };
++    let _payload_root = arguments[1].protected();
++    let result = global.to_js_value().get_function(global, name).and_then(|function| {
++        match function {
++            Some(function) => function.call_with_global_this(global, &arguments[..count]).map(Some),
++            None => Ok(None),
++        }
++    });
++    let mut result = match result {
++        Ok(Some(value)) => value,
++        Ok(None) => return 2,
++        Err(_) => {
++            let _ = global.try_take_exception();
++            return 4;
++        }
++    };
++    if let Some(promise) = result.as_promise() {
++        let _protected = result.protected();
++        unsafe { &mut *promise }.set_handled();
++        if vm.wait_for_promise(AnyPromise::Normal(promise)).is_err()
++            || unsafe { &*promise }.status() != PromiseStatus::Fulfilled
++        {
++            return 4;
++        }
++        result = unsafe { &mut *promise }.result(global.vm());
++    }
++    let Some(number) = result.get_number() else { return 6 };
++    let value = number as i32;
++    if f64::from(value) != number {
++        return 6;
++    }
++    unsafe { output.write(value) };
++    0
++}
+diff --git a/src/runtime/cli/mod.rs b/src/runtime/cli/mod.rs
+index 9be3a69cffba3c1268e5d8de784bacc29f2fcaf0..43cdfd27064e57aa39f5b008ff7e372753317082 100644
+--- a/src/runtime/cli/mod.rs
++++ b/src/runtime/cli/mod.rs
+@@ -939 +939 @@ pub(crate) mod command {
+-    fn write_context_no_parse(log: &mut bun_ast::Log) -> &'static mut ContextData {
++    pub(crate) fn write_context_no_parse(log: &mut bun_ast::Log) -> &'static mut ContextData {
+diff --git a/src/runtime/napi/napi_body.rs b/src/runtime/napi/napi_body.rs
+index 73ba691b61651ab9733dcb93e51e9f5b696aba77..267a44b93d69bc01411f38a8dda1da576c18e2a9 100644
+--- a/src/runtime/napi/napi_body.rs
++++ b/src/runtime/napi/napi_body.rs
+@@ -2919,0 +2920,12 @@ impl ThreadSafeFunction {
++        let vm = global_object.bun_vm();
++        let terminating = !vm.script_allowed()
++            || global_object.vm().execution_forbidden()
++            || global_object.has_pending_termination_exception();
++        if terminating || !vm.is_context_live(self.context) {
++            // A TSFN addon owns the dequeued payload even when JS is no
++            // longer reachable. Return it with a null environment, as in
++            // the closing-queue path, instead of invoking N-API with a
++            // termination exception already pending.
++            self.hand_back(std::iter::once(task));
++            return if terminating { Err(bun_jsc::JsError::Terminated) } else { Ok(()) };
++        }
+@@ -2966 +2978 @@ impl ThreadSafeFunction {
+-    fn hand_back(&self, items: Vec<*mut c_void>) {
++    fn hand_back(&self, items: impl IntoIterator<Item = *mut c_void>) {
+diff --git a/src/runtime/node/node_fs_binding.rs b/src/runtime/node/node_fs_binding.rs
+index 5696b42e8d77e91a9d13516ccb6f692a122842f0..376ba40a8de416d7ad0eae63515c2adc909ce1a8 100644
+--- a/src/runtime/node/node_fs_binding.rs
++++ b/src/runtime/node/node_fs_binding.rs
+@@ -5,0 +6,2 @@ use bun_jsc::{CallFrame, JSGlobalObject, JSPromise, JSValue, JsCell, JsResult, S
++#[cfg(target_os = "linux")]
++use bun_sys::FdExt;
+@@ -13,0 +16,45 @@ use crate::node::fs::{
++#[cfg(target_os = "linux")]
++extern "C" fn close_read_stream_fd_on_teardown(data: *mut core::ffi::c_void) {
++    let fd = bun_sys::Fd::from_native(data.addr() as i32);
++    let _ = fd.close_allowing_standard_io(None);
++}
++
++// Default TTY ReadStreams take ownership of their input. Register the native
++// close after the I/O wait so it still runs with the guest script forbidden.
++#[bun_jsc::host_fn]
++pub(crate) fn tty_read_stream_fd(global: &JSGlobalObject, frame: &CallFrame) -> JsResult<JSValue> {
++    #[cfg(target_os = "linux")]
++    {
++        let [fd, close] = frame.arguments_as_array::<2>();
++        if fd.is_int32() && fd.as_int32() > 2 {
++            let token = core::ptr::without_provenance_mut(fd.as_int32() as usize);
++            let rare = global.bun_vm().as_mut().rare_data();
++            let registered = rare.take_cleanup_hook_after_teardown_wait(
++                token,
++                close_read_stream_fd_on_teardown,
++            );
++            if close == JSValue::TRUE {
++                if !registered {
++                    return Ok(JSValue::FALSE);
++                }
++                let fd = bun_sys::Fd::from_native(fd.as_int32());
++                if let Some(error) = fd.close_allowing_standard_io(None) {
++                    return Err(global.throw_value(error.to_js(global)));
++                }
++                return Ok(JSValue::TRUE);
++            }
++            rare.push_cleanup_hook_after_teardown_wait(
++                global,
++                token,
++                close_read_stream_fd_on_teardown,
++            );
++            if registered {
++                return Ok(JSValue::NULL);
++            }
++            return Ok(JSValue::TRUE);
++        }
++    }
++    let _ = (global, frame);
++    Ok(JSValue::FALSE)
++}
++

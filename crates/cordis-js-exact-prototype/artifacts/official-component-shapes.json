@@ -1,0 +1,514 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "f9c87dbcd0e239c3e8b1f3d2324145e9dc4362b1e45545a51b2659f5f9ebaacc",
+  "pluginNames": {
+    "function": "functionPlugin",
+    "constructor": "ConstructorPlugin",
+    "object": "objectPlugin"
+  },
+  "checkpoints": {
+    "function": [
+      {
+        "kind": "activate",
+        "shape": "function",
+        "generation": 1,
+        "observations": {
+          "argumentCount": 2,
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "fiberContextIdentity": true,
+          "fiberName": "functionPlugin",
+          "fiberState": 1,
+          "configIdentity": true,
+          "configTokenIdentity": true,
+          "configMode": "success",
+          "receiverUndefined": true,
+          "newTargetUndefined": true
+        },
+        "order": [
+          "function:apply:1:start",
+          "function:apply:1:sync"
+        ]
+      },
+      {
+        "kind": "dispose",
+        "shape": "function",
+        "generation": 1,
+        "observations": {
+          "argumentCount": 2,
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "fiberContextIdentity": true,
+          "fiberName": "functionPlugin",
+          "fiberState": 1,
+          "configIdentity": true,
+          "configTokenIdentity": true,
+          "configMode": "success",
+          "receiverUndefined": true,
+          "newTargetUndefined": true
+        },
+        "order": [
+          "function:apply:1:start",
+          "function:apply:1:sync",
+          "function:cleanup:1:start",
+          "function:cleanup:1:settled"
+        ],
+        "cleanup": {
+          "argumentCount": 0,
+          "receiverUndefined": true,
+          "newTargetUndefined": true
+        }
+      },
+      {
+        "kind": "activate",
+        "shape": "function",
+        "generation": 2,
+        "observations": {
+          "argumentCount": 2,
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "fiberContextIdentity": true,
+          "fiberName": "functionPlugin",
+          "fiberState": 1,
+          "configIdentity": true,
+          "configTokenIdentity": true,
+          "configMode": "success",
+          "receiverUndefined": true,
+          "newTargetUndefined": true
+        },
+        "order": [
+          "function:apply:1:start",
+          "function:apply:1:sync",
+          "function:cleanup:1:start",
+          "function:cleanup:1:settled",
+          "function:apply:2:start",
+          "function:apply:2:pending",
+          "function:apply:2:settled"
+        ]
+      },
+      {
+        "kind": "dispose",
+        "shape": "function",
+        "generation": 2,
+        "observations": {
+          "argumentCount": 2,
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "fiberContextIdentity": true,
+          "fiberName": "functionPlugin",
+          "fiberState": 1,
+          "configIdentity": true,
+          "configTokenIdentity": true,
+          "configMode": "success",
+          "receiverUndefined": true,
+          "newTargetUndefined": true
+        },
+        "order": [
+          "function:apply:1:start",
+          "function:apply:1:sync",
+          "function:cleanup:1:start",
+          "function:cleanup:1:settled",
+          "function:apply:2:start",
+          "function:apply:2:pending",
+          "function:apply:2:settled",
+          "function:cleanup:2:start",
+          "function:cleanup:2:settled"
+        ],
+        "cleanup": {
+          "argumentCount": 0,
+          "receiverUndefined": true,
+          "newTargetUndefined": true
+        }
+      },
+      {
+        "kind": "failure",
+        "shape": "function",
+        "generation": 3,
+        "observations": {
+          "argumentCount": 2,
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "fiberContextIdentity": true,
+          "fiberName": "functionPlugin",
+          "fiberState": 1,
+          "configIdentity": true,
+          "configTokenIdentity": true,
+          "configMode": "failure",
+          "receiverUndefined": true,
+          "newTargetUndefined": true
+        },
+        "order": [
+          "function:apply:1:start",
+          "function:apply:1:sync",
+          "function:cleanup:1:start",
+          "function:cleanup:1:settled",
+          "function:apply:2:start",
+          "function:apply:2:pending",
+          "function:apply:2:settled",
+          "function:cleanup:2:start",
+          "function:cleanup:2:settled",
+          "function:apply:3:start",
+          "function:apply:3:reject"
+        ]
+      }
+    ],
+    "constructor": [
+      {
+        "kind": "activate",
+        "shape": "constructor",
+        "generation": 1,
+        "observations": {
+          "argumentCount": 2,
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "fiberContextIdentity": true,
+          "fiberName": "ConstructorPlugin",
+          "fiberState": 1,
+          "configIdentity": true,
+          "configTokenIdentity": true,
+          "configMode": "success",
+          "receiverIsAllocatedInstance": true,
+          "newTargetIdentity": true,
+          "constructorResult": {
+            "replacedAllocatedInstance": true,
+            "receiverIdentity": true,
+            "argumentCount": 0,
+            "newTargetUndefined": true
+          }
+        },
+        "order": [
+          "constructor:construct:1:start",
+          "constructor:init:1:start",
+          "constructor:apply:1:sync"
+        ]
+      },
+      {
+        "kind": "dispose",
+        "shape": "constructor",
+        "generation": 1,
+        "observations": {
+          "argumentCount": 2,
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "fiberContextIdentity": true,
+          "fiberName": "ConstructorPlugin",
+          "fiberState": 1,
+          "configIdentity": true,
+          "configTokenIdentity": true,
+          "configMode": "success",
+          "receiverIsAllocatedInstance": true,
+          "newTargetIdentity": true,
+          "constructorResult": {
+            "replacedAllocatedInstance": true,
+            "receiverIdentity": true,
+            "argumentCount": 0,
+            "newTargetUndefined": true
+          }
+        },
+        "order": [
+          "constructor:construct:1:start",
+          "constructor:init:1:start",
+          "constructor:apply:1:sync",
+          "constructor:cleanup:1:start",
+          "constructor:cleanup:1:settled"
+        ],
+        "cleanup": {
+          "argumentCount": 0,
+          "receiverUndefined": true,
+          "newTargetUndefined": true
+        }
+      },
+      {
+        "kind": "activate",
+        "shape": "constructor",
+        "generation": 2,
+        "observations": {
+          "argumentCount": 2,
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "fiberContextIdentity": true,
+          "fiberName": "ConstructorPlugin",
+          "fiberState": 1,
+          "configIdentity": true,
+          "configTokenIdentity": true,
+          "configMode": "success",
+          "receiverIsAllocatedInstance": true,
+          "newTargetIdentity": true,
+          "constructorResult": {
+            "replacedAllocatedInstance": true,
+            "receiverIdentity": true,
+            "argumentCount": 0,
+            "newTargetUndefined": true
+          }
+        },
+        "order": [
+          "constructor:construct:1:start",
+          "constructor:init:1:start",
+          "constructor:apply:1:sync",
+          "constructor:cleanup:1:start",
+          "constructor:cleanup:1:settled",
+          "constructor:construct:2:start",
+          "constructor:init:2:start",
+          "constructor:apply:2:pending",
+          "constructor:apply:2:settled"
+        ]
+      },
+      {
+        "kind": "dispose",
+        "shape": "constructor",
+        "generation": 2,
+        "observations": {
+          "argumentCount": 2,
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "fiberContextIdentity": true,
+          "fiberName": "ConstructorPlugin",
+          "fiberState": 1,
+          "configIdentity": true,
+          "configTokenIdentity": true,
+          "configMode": "success",
+          "receiverIsAllocatedInstance": true,
+          "newTargetIdentity": true,
+          "constructorResult": {
+            "replacedAllocatedInstance": true,
+            "receiverIdentity": true,
+            "argumentCount": 0,
+            "newTargetUndefined": true
+          }
+        },
+        "order": [
+          "constructor:construct:1:start",
+          "constructor:init:1:start",
+          "constructor:apply:1:sync",
+          "constructor:cleanup:1:start",
+          "constructor:cleanup:1:settled",
+          "constructor:construct:2:start",
+          "constructor:init:2:start",
+          "constructor:apply:2:pending",
+          "constructor:apply:2:settled",
+          "constructor:cleanup:2:start",
+          "constructor:cleanup:2:settled"
+        ],
+        "cleanup": {
+          "argumentCount": 0,
+          "receiverUndefined": true,
+          "newTargetUndefined": true
+        }
+      },
+      {
+        "kind": "failure",
+        "shape": "constructor",
+        "generation": 3,
+        "observations": {
+          "argumentCount": 2,
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "fiberContextIdentity": true,
+          "fiberName": "ConstructorPlugin",
+          "fiberState": 1,
+          "configIdentity": true,
+          "configTokenIdentity": true,
+          "configMode": "failure",
+          "receiverIsAllocatedInstance": true,
+          "newTargetIdentity": true,
+          "constructorResult": {
+            "replacedAllocatedInstance": true,
+            "receiverIdentity": true,
+            "argumentCount": 0,
+            "newTargetUndefined": true
+          }
+        },
+        "order": [
+          "constructor:construct:1:start",
+          "constructor:init:1:start",
+          "constructor:apply:1:sync",
+          "constructor:cleanup:1:start",
+          "constructor:cleanup:1:settled",
+          "constructor:construct:2:start",
+          "constructor:init:2:start",
+          "constructor:apply:2:pending",
+          "constructor:apply:2:settled",
+          "constructor:cleanup:2:start",
+          "constructor:cleanup:2:settled",
+          "constructor:construct:3:start",
+          "constructor:init:3:start",
+          "constructor:apply:3:reject"
+        ]
+      }
+    ],
+    "object": [
+      {
+        "kind": "activate",
+        "shape": "object",
+        "generation": 1,
+        "observations": {
+          "argumentCount": 2,
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "fiberContextIdentity": true,
+          "fiberName": "objectPlugin",
+          "fiberState": 1,
+          "configIdentity": true,
+          "configTokenIdentity": true,
+          "configMode": "success",
+          "receiverUndefined": true,
+          "receiverIsComponent": false,
+          "newTargetUndefined": true
+        },
+        "order": [
+          "object:apply:1:start",
+          "object:apply:1:sync"
+        ]
+      },
+      {
+        "kind": "dispose",
+        "shape": "object",
+        "generation": 1,
+        "observations": {
+          "argumentCount": 2,
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "fiberContextIdentity": true,
+          "fiberName": "objectPlugin",
+          "fiberState": 1,
+          "configIdentity": true,
+          "configTokenIdentity": true,
+          "configMode": "success",
+          "receiverUndefined": true,
+          "receiverIsComponent": false,
+          "newTargetUndefined": true
+        },
+        "order": [
+          "object:apply:1:start",
+          "object:apply:1:sync",
+          "object:cleanup:1:start",
+          "object:cleanup:1:settled"
+        ],
+        "cleanup": {
+          "argumentCount": 0,
+          "receiverUndefined": true,
+          "newTargetUndefined": true
+        }
+      },
+      {
+        "kind": "activate",
+        "shape": "object",
+        "generation": 2,
+        "observations": {
+          "argumentCount": 2,
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "fiberContextIdentity": true,
+          "fiberName": "objectPlugin",
+          "fiberState": 1,
+          "configIdentity": true,
+          "configTokenIdentity": true,
+          "configMode": "success",
+          "receiverUndefined": true,
+          "receiverIsComponent": false,
+          "newTargetUndefined": true
+        },
+        "order": [
+          "object:apply:1:start",
+          "object:apply:1:sync",
+          "object:cleanup:1:start",
+          "object:cleanup:1:settled",
+          "object:apply:2:start",
+          "object:apply:2:pending",
+          "object:apply:2:settled"
+        ]
+      },
+      {
+        "kind": "dispose",
+        "shape": "object",
+        "generation": 2,
+        "observations": {
+          "argumentCount": 2,
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "fiberContextIdentity": true,
+          "fiberName": "objectPlugin",
+          "fiberState": 1,
+          "configIdentity": true,
+          "configTokenIdentity": true,
+          "configMode": "success",
+          "receiverUndefined": true,
+          "receiverIsComponent": false,
+          "newTargetUndefined": true
+        },
+        "order": [
+          "object:apply:1:start",
+          "object:apply:1:sync",
+          "object:cleanup:1:start",
+          "object:cleanup:1:settled",
+          "object:apply:2:start",
+          "object:apply:2:pending",
+          "object:apply:2:settled",
+          "object:cleanup:2:start",
+          "object:cleanup:2:settled"
+        ],
+        "cleanup": {
+          "argumentCount": 0,
+          "receiverUndefined": true,
+          "newTargetUndefined": true
+        }
+      },
+      {
+        "kind": "failure",
+        "shape": "object",
+        "generation": 3,
+        "observations": {
+          "argumentCount": 2,
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "fiberContextIdentity": true,
+          "fiberName": "objectPlugin",
+          "fiberState": 1,
+          "configIdentity": true,
+          "configTokenIdentity": true,
+          "configMode": "failure",
+          "receiverUndefined": true,
+          "receiverIsComponent": false,
+          "newTargetUndefined": true
+        },
+        "order": [
+          "object:apply:1:start",
+          "object:apply:1:sync",
+          "object:cleanup:1:start",
+          "object:cleanup:1:settled",
+          "object:apply:2:start",
+          "object:apply:2:pending",
+          "object:apply:2:settled",
+          "object:cleanup:2:start",
+          "object:cleanup:2:settled",
+          "object:apply:3:start",
+          "object:apply:3:reject"
+        ]
+      }
+    ]
+  },
+  "failures": {
+    "function": {
+      "phase": "activate",
+      "terminal": "instance-closed-domain-running",
+      "name": "TypeError",
+      "message": "controlled function plugin failure"
+    },
+    "constructor": {
+      "phase": "activate",
+      "terminal": "instance-closed-domain-running",
+      "name": "TypeError",
+      "message": "controlled constructor plugin failure"
+    },
+    "object": {
+      "phase": "activate",
+      "terminal": "instance-closed-domain-running",
+      "name": "TypeError",
+      "message": "controlled object plugin failure"
+    }
+  }
+}

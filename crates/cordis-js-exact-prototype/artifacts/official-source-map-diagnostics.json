@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "31572583ab50f519c4b765a75b602a6ddeab416c16116ebede63230dbf53fcf8",
+  "trace": {
+    "mapped": {
+      "name": "Error",
+      "message": "mapped async rejection",
+      "sameIdentity": true,
+      "samePrototype": true,
+      "sameCause": true,
+      "sameStack": true,
+      "sameDescriptors": true,
+      "stackNamesGeneratedSource": true
+    },
+    "missing": {
+      "name": "Error",
+      "message": "missing source map",
+      "sameIdentity": true,
+      "samePrototype": true,
+      "sameCause": true,
+      "sameStack": true,
+      "sameDescriptors": true,
+      "stackNamesGeneratedSource": true
+    },
+    "malformed": {
+      "name": "Error",
+      "message": "malformed source map",
+      "sameIdentity": true,
+      "samePrototype": true,
+      "sameCause": true,
+      "sameStack": true,
+      "sameDescriptors": true,
+      "stackNamesGeneratedSource": true
+    }
+  }
+}

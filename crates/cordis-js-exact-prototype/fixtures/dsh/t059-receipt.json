@@ -1,0 +1,29 @@
+{
+  "dsh_commit": "fcc0ad462172522aaf5c93a7b2e01f6b9f0b0159",
+  "evidence_sha256": "299a4f69c1a094de39e8e37a8bb72aacfcf7014669f29f111d3206bec4a0ab5a",
+  "hard_interrupt": {
+    "live_instances": 0,
+    "live_isolate_handles": 0,
+    "module_evaluated_before_interrupt": true,
+    "terminal": "interrupted",
+    "unjoined_actor_threads": 0
+  },
+  "host_plugin": "@deepseek-ai/dsh-commands",
+  "host_plugin_manifest_sha256": "ed007b960bef2cac728b61f25f073f8f13287094799a7436c18d5977761d5bb9",
+  "host_plugin_source_sha256": "88909a0915e4e3b2148c72a912987c3e29ba025b5dea589a0f4543040dc34750",
+  "normal_lifecycle": {
+    "applied": true,
+    "disposed": true,
+    "evaluated": true,
+    "live_instances": 0,
+    "live_isolate_handles": 0,
+    "prepared": true,
+    "restarted": true,
+    "service_published": true,
+    "service_withdrawn": true,
+    "terminal": "closed",
+    "unjoined_actor_threads": 0
+  },
+  "profile": "WebT059",
+  "result": "pass"
+}

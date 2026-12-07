@@ -40,3 +40,7 @@ pub use portable_native::{
     NativePortableStartedOperation, NativePortableStreamReceiver, NativePortableStreamSender,
     NativePortableTerminalReceipt,
 };
+
+/// Experimental same-process Bun actor.
+#[cfg(all(feature = "embedded-bun", target_os = "linux"))]
+pub mod embedded_bun;

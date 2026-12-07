@@ -1,0 +1,303 @@
+[package]
+name = "cordis-js-exact-prototype"
+description = "Cordis JavaScript compatibility host for Deno/V8 and embedded Bun"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+autobins = false
+autotests = false
+
+[features]
+default = ["v8"]
+v8 = [
+    "dep:deno_core",
+    "dep:deno_crypto",
+    "dep:deno_error",
+    "dep:deno_fetch",
+    "dep:deno_fs",
+    "dep:deno_media_type",
+    "dep:deno_napi",
+    "dep:deno_net",
+    "dep:deno_node",
+    "dep:deno_permissions",
+    "dep:deno_resolver",
+    "dep:deno_runtime",
+    "dep:deno_v8",
+    "dep:deno_web",
+    "dep:deno_webidl",
+    "dep:node_resolver",
+    "dep:sourcemap",
+    "dep:sys_traits",
+]
+# Both backend features can coexist in the library. The DSH binary selects
+# V8 when both are enabled so its Node-API symbols have a single owner.
+foreground = []
+dsh-host = ["foreground", "v8"]
+bun-catalog = ["dep:deno_error", "foreground", "cordis-executor/embedded-bun"]
+test-support = []
+
+[dependencies]
+anyhow = "1"
+url = "2"
+cordis-core = { workspace = true, features = ["experimental-foreign"] }
+cordis-executor = { path = "../cordis-executor", features = ["experimental-foreign"] }
+cordis-loader = { workspace = true, features = ["internal-api"] }
+deno_core = { version = "0.413.0", optional = true }
+deno_error = { version = "0.7.1", optional = true }
+futures = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sourcemap = { version = "9.3.2", optional = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "signal", "time"] }
+
+cordis-package = { workspace = true }
+deno_crypto = { version = "0.274.0", optional = true }
+deno_fetch = { version = "0.284.0", optional = true }
+deno_net = { version = "0.252.0", optional = true }
+deno_node = { version = "0.198.0", optional = true }
+deno_fs = { version = "0.170.0", optional = true }
+deno_resolver = { version = "0.91.0", features = ["deno_ast"], optional = true }
+deno_media_type = { version = "0.4.0", optional = true }
+deno_runtime = { version = "0.268.0", features = ["transpile"], optional = true }
+node_resolver = { version = "0.98.0", optional = true }
+deno_permissions = { version = "0.119.0", optional = true }
+deno_web = { version = "0.291.0", optional = true }
+deno_webidl = { version = "0.260.0", optional = true }
+getrandom = "0.3"
+libc = "0.2"
+sha2 = "0.10"
+sys_traits = { version = "0.1.29", features = ["libc", "real"], optional = true }
+
+[dev-dependencies]
+sha1 = "0.10"
+tokio = { workspace = true, features = ["time"] }
+
+[[test]]
+name = "portable_v8"
+required-features = ["v8", "test-support"]
+
+[[test]]
+name = "portable_v8_provider"
+required-features = ["v8", "test-support"]
+
+[[test]]
+name = "portable_event_v8"
+required-features = ["v8", "test-support"]
+
+[[test]]
+name = "t129_v8_park_lifecycle"
+required-features = ["v8", "test-support"]
+
+[[test]]
+name = "t094_rust_provider_v8_consumer"
+required-features = ["v8", "test-support"]
+
+[[test]]
+name = "t095_v8_provider_rust_consumer"
+required-features = ["v8", "test-support"]
+
+[build-dependencies]
+deno_napi = { version = "=0.191.0", optional = true }
+deno_v8 = { version = "=0.5.0", features = ["v8"], optional = true }
+
+[[bin]]
+name = "cordis-rs-node-host"
+path = "src/bin/cordis-rs-node-host.rs"
+required-features = ["dsh-host", "v8"]
+
+[[bin]]
+name = "cordis-rs-dsh-host"
+path = "src/bin/cordis-rs-dsh-host.rs"
+required-features = ["foreground"]
+
+[[test]]
+name = "dsh_complete_graph_t064"
+required-features = ["dsh-host"]
+
+[[test]]
+name = "dsh_static_client_t067"
+required-features = ["dsh-host"]
+
+[[test]]
+name = "http_t060"
+required-features = ["v8", "test-support"]
+
+[[test]]
+name = "dsh_first_plugin_t063"
+required-features = ["dsh-host"]
+
+[[test]]
+name = "dsh_client_boot_t066"
+required-features = ["dsh-host"]
+
+[[test]]
+name = "environment_t055"
+required-features = ["v8", "test-support"]
+
+[[test]]
+name = "package_graph_t056"
+required-features = ["v8", "test-support"]
+
+[[test]]
+name = "crypto_t057"
+required-features = ["v8", "test-support"]
+
+[[test]]
+name = "filesystem_t058"
+required-features = ["v8", "test-support"]
+
+[[test]]
+name = "node_t059"
+required-features = ["v8", "test-support"]
+
+[lints]
+workspace = true
+
+[[test]]
+name = "t116_performance"
+required-features = ["v8", "test-support"]
+
+[[bin]]
+name = "cordis-js-exact-probe"
+required-features = ["v8"]
+
+[[bin]]
+name = "t056-closure-snapshot"
+required-features = ["v8"]
+
+[[bin]]
+name = "t057-closure-snapshot"
+required-features = ["v8"]
+
+[[bin]]
+name = "t058-closure-snapshot"
+required-features = ["v8"]
+
+[[test]]
+name = "around_next_differential"
+required-features = ["v8"]
+
+[[test]]
+name = "bail_waterfall_differential"
+required-features = ["v8"]
+
+[[test]]
+name = "child_registry"
+required-features = ["v8"]
+
+[[test]]
+name = "child_self_dispose"
+required-features = ["v8"]
+
+[[test]]
+name = "child_update_replace"
+required-features = ["v8"]
+
+[[test]]
+name = "component_shapes"
+required-features = ["v8"]
+
+[[test]]
+name = "config_standard_schema"
+required-features = ["v8"]
+
+[[test]]
+name = "context_construction"
+required-features = ["v8"]
+
+[[test]]
+name = "context_differential"
+required-features = ["v8"]
+
+[[test]]
+name = "context_proxy"
+required-features = ["v8"]
+
+[[test]]
+name = "error_shapes_differential"
+required-features = ["v8"]
+
+[[test]]
+name = "event_errors_differential"
+required-features = ["v8"]
+
+[[test]]
+name = "event_modes_differential"
+required-features = ["v8"]
+
+[[test]]
+name = "full_public_surface"
+required-features = ["v8"]
+
+[[test]]
+name = "function_plugin"
+required-features = ["v8"]
+
+[[test]]
+name = "iterator_effects_differential"
+required-features = ["v8"]
+
+[[test]]
+name = "lifecycle_cleanup_differential"
+required-features = ["v8"]
+
+[[test]]
+name = "listener_routing_differential"
+required-features = ["v8"]
+
+[[test]]
+name = "mixin_configured_inject"
+required-features = ["v8"]
+
+[[test]]
+name = "nested_mutation_differential"
+required-features = ["v8"]
+
+[[test]]
+name = "portable_capability_v8"
+required-features = ["v8"]
+
+[[test]]
+name = "promise_effects_differential"
+required-features = ["v8"]
+
+[[test]]
+name = "service_object_identity"
+required-features = ["v8"]
+
+[[test]]
+name = "service_reentry"
+required-features = ["v8"]
+
+[[test]]
+name = "service_value_shapes"
+required-features = ["v8"]
+
+[[test]]
+name = "service_withdrawal_replacement"
+required-features = ["v8"]
+
+[[test]]
+name = "source_map_diagnostics"
+required-features = ["v8"]
+
+[[test]]
+name = "v8_actor_lifecycle"
+required-features = ["v8"]
+
+[[test]]
+name = "v8_domain_lease"
+required-features = ["v8"]
+
+[[test]]
+name = "virtual_cordis_module"
+required-features = ["v8"]
+
+[[test]]
+name = "websocket_t061"
+required-features = ["v8"]
