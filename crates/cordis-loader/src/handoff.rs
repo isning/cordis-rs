@@ -5,10 +5,12 @@
 //! disposal obligation.
 
 use crate::outcome::{EntryOutcome, LoadOutcome};
+use cordis_core::RuntimeDomainShutdown;
 use cordis_core::logger::Logger;
 
 pub(crate) struct ResultHandoff {
     entries: Option<Vec<EntryOutcome>>,
+    runtime_domains: Vec<RuntimeDomainShutdown>,
     logger: Logger,
 }
 
@@ -16,8 +18,13 @@ impl ResultHandoff {
     pub(crate) fn with_capacity(capacity: usize, logger: Logger) -> Self {
         Self {
             entries: Some(Vec::with_capacity(capacity)),
+            runtime_domains: Vec::new(),
             logger,
         }
+    }
+
+    pub(crate) fn push_runtime_domain(&mut self, domain: RuntimeDomainShutdown) {
+        self.runtime_domains.push(domain);
     }
 
     pub(crate) fn push(&mut self, outcome: EntryOutcome) {
@@ -39,7 +46,7 @@ impl ResultHandoff {
             .entries
             .take()
             .expect("result handoff finishes exactly once");
-        LoadOutcome::new(entries)
+        LoadOutcome::new(entries, std::mem::take(&mut self.runtime_domains))
     }
 }
 

@@ -8,6 +8,8 @@
 //! Loader protocol layers.
 
 mod handoff;
+#[cfg(feature = "internal-api")]
+mod managed;
 #[cfg(test)]
 mod vocabulary_inventory;
 
@@ -18,6 +20,15 @@ pub mod plan;
 /// Synchronous target-specific resolution and typed JSON preparation.
 pub mod resolver;
 
-pub use outcome::LoadOutcome;
+#[cfg(feature = "internal-api")]
+pub use managed::{
+    ManagedEntry, ManagedLiveUpdate, ManagedLoad, ManagedMutationError, ManagedStartupEntry,
+    ManagedStartupState, RemovedEntry,
+};
+pub use outcome::{
+    LoadOutcome, ShutdownClaim, ShutdownCleanupFailure, ShutdownDomainIdentity,
+    ShutdownDomainOutcome, ShutdownDomainReceipt, ShutdownGeneration, ShutdownMemberReceipt,
+    ShutdownReceipt,
+};
 pub use plan::{EntryGroup, EntryId, LoadPlan, LoadPlanBuilder, PluginEntry};
 pub use resolver::PluginResolver;

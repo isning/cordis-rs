@@ -1090,6 +1090,27 @@ validated mapping cannot produce `RealmMappingError`. `is_ok` is true exactly
 when no `Failed` exists.
 Resolve key is repeatable metadata; there is no `by_resolve_key` lookup.
 
+`LoadOutcome::shutdown(self).await -> ShutdownReceipt` consumes the delivered
+roster. On the first poll, the framework takes ownership of the terminal
+transaction. Core closes admission for the whole roster before cleanup starts,
+then joins each Fiber in reverse Loader execution order and attempts all member
+cleanups before settling executor-domain retirement. `ShutdownReceipt` reports ordered per-entry
+`ShutdownMemberReceipt` rows (exact `EntryId`, `FiberId`, opaque generation
+identity, claim, final state,
+cleanup outcomes) and per-domain structured shutdown/error/panic outcomes.
+Per-domain outcomes may be `Retained { members }` when Fibers outside the
+consumed outcome still lease that exact executor domain; Loader and direct
+spawn participate in the same Core membership ledger. Retention records a
+shared retirement obligation: the final lease release starts and joins the one
+domain transaction even if no Harness remains. Concurrent callers join the same
+`ShuttingDown` completion, and its success, returned diagnostic, or contained
+panic remains the immutable result observed by later callers.
+Fiber terminal publication orders domain completion before `Disposed`. Era swap
+uses an explicit lease handoff and joins its release on every committed result,
+so neither a failed successor nor a destructor panic can detach retirement past
+the transaction result.
+This operation does not discover Registry residents or include the root Fiber.
+
 Load is partial, not transactional. Before final outcome handoff, Loader
 is responsible for either handing each already-delivered FiberHandle to the
 caller or disposing it when the result cannot be delivered; abandonment

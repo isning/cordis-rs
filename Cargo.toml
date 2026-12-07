@@ -6,6 +6,7 @@ members = [
     "crates/cordis-executor",
     "crates/cordis-timer",
     "crates/cordis-loader",
+    "crates/cordis-package",
     "examples/common",
     "examples/hello_plugin",
     "examples/gateway",
@@ -26,6 +27,7 @@ repository = "https://github.com/dshbox/cordis-rs"
 cordis-core = { path = "crates/cordis-core", version = "0.6.1" }
 cordis-timer = { path = "crates/cordis-timer", version = "0.6.1" }
 cordis-loader = { path = "crates/cordis-loader", version = "0.6.1" }
+cordis-package = { path = "crates/cordis-package", version = "0.6.1" }
 cordis-rs = { path = "crates/cordis", version = "0.11.1" }
 examples-common = { path = "examples/common" }
 # Core intentionally omits Tokio's `time` feature; time operations belong to
@@ -34,6 +36,10 @@ tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-t
 parking_lot = "0.12"
 thiserror = "2"
 futures = "0.3"
+oxc_allocator = "0.38.0"
+oxc_module_lexer = "0.38.0"
+oxc_parser = "0.38.0"
+oxc_span = "0.38.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
