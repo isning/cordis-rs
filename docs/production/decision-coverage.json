@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "decisions": [
+    { "id": "D00", "ownerTickets": ["T006"] },
+    { "id": "D01", "ownerTickets": ["T007"] },
+    { "id": "D02", "ownerTickets": ["T008"] },
+    { "id": "D03", "ownerTickets": ["T030"] },
+    { "id": "D04", "ownerTickets": ["T011"] },
+    { "id": "D05", "ownerTickets": ["T042"] },
+    { "id": "D06", "ownerTickets": ["T019"] },
+    { "id": "D07", "ownerTickets": ["T062"] },
+    { "id": "D08", "ownerTickets": ["T054"] },
+    { "id": "D09", "ownerTickets": ["T025"] },
+    { "id": "D10", "ownerTickets": ["T090"] },
+    { "id": "D11", "ownerTickets": ["T089"] },
+    { "id": "D12", "ownerTickets": ["T052"] },
+    { "id": "D13", "ownerTickets": ["T007"] },
+    { "id": "D14", "ownerTickets": ["T118"] },
+    { "id": "D15", "ownerTickets": ["T114"] },
+    { "id": "R5", "ownerTickets": ["T054"] },
+    { "id": "P1", "ownerTickets": ["T024"] },
+    { "id": "P2", "ownerTickets": ["T054"] },
+    { "id": "P3", "ownerTickets": ["T092"] },
+    { "id": "P4", "ownerTickets": ["T101"] },
+    { "id": "P5", "ownerTickets": ["T113"] }
+  ]
+}

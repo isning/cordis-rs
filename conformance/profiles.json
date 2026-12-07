@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "profiles": [
+    { "id": "js-minimal-exact", "status": "claimed", "backend": "v8", "semanticProfile": "cordis-4.0.0-rc.13", "environmentProfile": "minimal-ecmascript", "engineBuild": "recorded-by-receipt", "witAbi": null, "claimedPlatformIds": ["linux-x86_64-canonical"] },
+    { "id": "js-node", "status": "unclaimed", "backend": "v8", "semanticProfile": "cordis-4.0.0-rc.13", "environmentProfile": "node", "engineBuild": "recorded-by-receipt", "witAbi": null, "claimedPlatformIds": [] },
+    { "id": "js-web", "status": "unclaimed", "backend": "v8", "semanticProfile": "cordis-4.0.0-rc.13", "environmentProfile": "web", "engineBuild": "recorded-by-receipt", "witAbi": null, "claimedPlatformIds": [] },
+    { "id": "js-dsh-web-t059", "status": "prototype-evidenced", "backend": "v8", "semanticProfile": "cordis-4.0.0-rc.13", "environmentProfile": "node-backed-web-t059", "engineBuild": "recorded-by-receipt", "witAbi": null, "claimedPlatformIds": ["linux-x86_64-canonical"] },
+    { "id": "quickjs-experimental", "status": "experimental-unclaimed", "backend": "quickjs", "semanticProfile": "cordis-4.0.0-rc.13", "environmentProfile": "minimal-ecmascript", "engineBuild": "unresolved", "witAbi": null, "claimedPlatformIds": [] },
+    { "id": "wasm-trusted", "status": "prototype-evidenced", "backend": "wasmtime", "semanticProfile": "portable-contract-0.1.0", "environmentProfile": "trusted-wasip2", "engineBuild": "wasmtime-50.0.1", "witAbi": "cordis:plugin/plugin@0.1.0", "claimedPlatformIds": [] },
+    { "id": "native-rust", "status": "supported-contract", "backend": "native", "semanticProfile": "cordis-rs-v3", "environmentProfile": "host", "engineBuild": null, "witAbi": null, "claimedPlatformIds": ["linux-x86_64-canonical"] }
+  ]
+}

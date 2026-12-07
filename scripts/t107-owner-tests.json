@@ -1,0 +1,68 @@
+{
+  "t107_manual_dispose": [
+    "manual_claim_first",
+    "drain_claim_first"
+  ],
+  "effects": [
+    "sync_cleanup_disposes_via_registration",
+    "async_cleanup_disposes_via_registration",
+    "dispose_reports_returned_error_and_consumes_the_occurrence",
+    "dispose_reports_panic_and_consumes_the_occurrence",
+    "disarm_releases_without_running",
+    "stale_control_reports_false_after_the_drain_won",
+    "commit_transfers_the_obligation_to_the_generation",
+    "refusal_leaves_the_prepared_resource_with_the_caller",
+    "loading_and_active_generations_admit_cleanup",
+    "pending_fiber_refuses_new_cleanup",
+    "failed_fiber_refuses_new_cleanup",
+    "effect_cleanup_runs_on_unload_and_on_dispose",
+    "effect_sync_holds_lifo_position_against_async_effects",
+    "cross_resource_cleanup_holds_reverse_commit_positions",
+    "failing_and_panicking_cleanups_do_not_block_the_drain",
+    "rollback_cleanup_failure_never_replaces_the_apply_error",
+    "winning_dispose_completes_after_caller_cancellation",
+    "dispose_cancelled_before_the_claim_changes_nothing",
+    "winning_dispose_beats_an_in_flight_drain",
+    "winning_disarm_beats_an_in_flight_drain",
+    "registration_racing_dispose_never_strands_a_cleanup",
+    "dispose_off_runtime_completes_framework_owned",
+    "async_cleanup_timer_outlives_origin_runtime_shutdown",
+    "abandoned_dispose_failure_is_reported",
+    "registration_during_failed_rollback_is_refused",
+    "refused_cleanup_drops_outside_synchronization",
+    "disarmed_cleanup_drops_outside_synchronization",
+    "drained_cleanup_drops_outside_synchronization",
+    "result_conversion_runs_outside_synchronization",
+    "run_drain_joins_after_the_tasks_own_effects_lifo",
+    "run_drain_join_contains_a_panicking_task",
+    "run_off_the_runtime_refuses_and_starts_nothing",
+    "run_on_a_disposed_fiber_refuses_and_starts_nothing",
+    "run_task_stays_generation_owned_after_caller_cancellation",
+    "run_task_polling_and_output_destruction_stay_outside_framework_locks",
+    "drain_joining_a_task_whose_output_drop_reenters_completes"
+  ],
+  "registry_removal": [
+    "cancelling_typed_removal_before_detach_leaves_the_allocation_live",
+    "typed_removal_freezes_the_detached_allocation_and_repeated_absence_succeeds",
+    "detach_commits_removal_and_caller_cancellation_cannot_stop_the_frozen_drain",
+    "committed_removal_survives_runtime_shutdown",
+    "cleanup_failure_and_panic_do_not_stop_other_frozen_members",
+    "self_wait_recursion_is_refused_before_typed_group_detach",
+    "unrelated_settle_context_may_remove_another_typed_group"
+  ],
+  "effect_group": [
+    "sequential_lifo_waits_for_each_child_and_attempts_every_failure",
+    "owning_generation_disposal_drains_and_closes_the_group",
+    "reverse_start_concurrent_join_starts_all_then_waits_for_every_child",
+    "exact_child_claim_disarms_only_before_the_core_drain_claims_it",
+    "concurrent_and_repeated_close_share_one_terminal_drain"
+  ],
+  "held_caller_completion": [
+    "current_thread::committed_dispose_progresses_while_first_caller_future_is_held",
+    "current_thread::committed_group_removal_progresses_while_caller_future_is_held",
+    "current_thread::held_spawn_future_advances_creation_only_as_it_is_polled",
+    "multi_thread::committed_dispose_progresses_while_first_caller_future_is_held",
+    "multi_thread::committed_group_removal_progresses_while_caller_future_is_held",
+    "multi_thread::held_spawn_future_advances_creation_only_as_it_is_polled"
+  ]
+}

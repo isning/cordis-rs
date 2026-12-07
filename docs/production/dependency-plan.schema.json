@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cordis.rs/production/dependency-plan-v1.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "planVersion", "sourceDigests", "coordinates", "waves", "ownership", "publicApiGates", "tickets", "immutableEvidence", "globalStopConditions", "releaseArtifacts", "decisionCoverage", "rollback"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "planVersion": { "type": "string" },
+    "sourceDigests": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dependencySourceSha256", "decisionCoverageSha256"],
+      "properties": {
+        "dependencySourceSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "decisionCoverageSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "coordinates": { "type": "object" },
+    "waves": { "type": "array", "minItems": 1 },
+    "ownership": { "type": "object" },
+    "publicApiGates": { "type": "array", "minItems": 1 },
+    "tickets": { "type": "array", "minItems": 120, "maxItems": 120 },
+    "immutableEvidence": { "type": "array" },
+    "globalStopConditions": { "type": "array", "minItems": 1 },
+    "releaseArtifacts": { "type": "array", "minItems": 5 },
+    "decisionCoverage": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "ownerTickets"],
+        "properties": {
+          "id": { "type": "string" },
+          "ownerTickets": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "pattern": "^T[0-9]{3}$" }
+          }
+        }
+      }
+    },
+    "rollback": { "type": "string", "minLength": 1 }
+  }
+}

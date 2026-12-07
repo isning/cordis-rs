@@ -1,0 +1,1224 @@
+{
+  "schemaVersion": 1,
+  "planVersion": "2026-11-18.1",
+  "records": [
+    {
+      "ticket": "T001",
+      "status": "baseline-evidence-input",
+      "evidence": [],
+      "validationClasses": [
+        "inventory",
+        "oracle",
+        "provenance"
+      ]
+    },
+    {
+      "ticket": "T002",
+      "status": "baseline-evidence-input",
+      "evidence": [],
+      "validationClasses": [
+        "inventory",
+        "oracle",
+        "provenance"
+      ]
+    },
+    {
+      "ticket": "T003",
+      "status": "baseline-evidence-input",
+      "evidence": [],
+      "validationClasses": [
+        "inventory",
+        "oracle",
+        "provenance"
+      ]
+    },
+    {
+      "ticket": "T004",
+      "status": "baseline-evidence-input",
+      "evidence": [],
+      "validationClasses": [
+        "inventory",
+        "oracle",
+        "provenance"
+      ]
+    },
+    {
+      "ticket": "T005",
+      "status": "baseline-evidence-input",
+      "evidence": [],
+      "validationClasses": [
+        "inventory",
+        "oracle",
+        "provenance"
+      ]
+    },
+    {
+      "ticket": "T006",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T007",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T008",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T009",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T010",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T011",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T012",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T013",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T014",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T015",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T016",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T017",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T018",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T019",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T020",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T021",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T022",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T023",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T024",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unit-api",
+        "deterministic-lifecycle"
+      ]
+    },
+    {
+      "ticket": "T025",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T026",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T027",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T028",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T029",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T030",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T031",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T032",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T033",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T034",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T035",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T036",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T037",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T038",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T039",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T040",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T041",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T042",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T043",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T044",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T045",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T046",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T047",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T048",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T049",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T050",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T051",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T052",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T053",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T054",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [
+        "crates/cordis-js-exact-prototype/artifacts/exact-conformance-matrix.json"
+      ],
+      "validationClasses": [
+        "official-differential",
+        "real-v8",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T055",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T056",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T057",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T058",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T059",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T060",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T061",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T062",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T063",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T064",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T065",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T066",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T067",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T068",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T069",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T070",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T071",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T072",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T073",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T074",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T075",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T076",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T077",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T078",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T079",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T080",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T081",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T082",
+      "status": "stage-evidenced-promotion-pending",
+      "evidence": [
+        "docs/prototypes/t082-dsh-feature-stage-report.md",
+        "target/gates/T082 (historical 4/8 logs)"
+      ],
+      "validationClasses": [
+        "unchanged-dsh",
+        "package-graph",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T083",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "real-component",
+        "generated-artifact",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T084",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "real-component",
+        "generated-artifact",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T085",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "real-component",
+        "generated-artifact",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T086",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "real-component",
+        "generated-artifact",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T087",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "real-component",
+        "generated-artifact",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T088",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "real-component",
+        "generated-artifact",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T089",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "real-component",
+        "generated-artifact",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T090",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "real-component",
+        "generated-artifact",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T091",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "real-component",
+        "generated-artifact",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T092",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [
+        "docs/prototypes/t092-wasm-stage-gate.md"
+      ],
+      "validationClasses": [
+        "real-component",
+        "generated-artifact",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T093",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "cross-language",
+        "generated-artifact",
+        "ownership"
+      ]
+    },
+    {
+      "ticket": "T094",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "cross-language",
+        "generated-artifact",
+        "ownership"
+      ]
+    },
+    {
+      "ticket": "T095",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "cross-language",
+        "generated-artifact",
+        "ownership"
+      ]
+    },
+    {
+      "ticket": "T096",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "cross-language",
+        "generated-artifact",
+        "ownership"
+      ]
+    },
+    {
+      "ticket": "T097",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "cross-language",
+        "generated-artifact",
+        "ownership"
+      ]
+    },
+    {
+      "ticket": "T098",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "cross-language",
+        "generated-artifact",
+        "ownership"
+      ]
+    },
+    {
+      "ticket": "T099",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "cross-language",
+        "generated-artifact",
+        "ownership"
+      ]
+    },
+    {
+      "ticket": "T100",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [],
+      "validationClasses": [
+        "cross-language",
+        "generated-artifact",
+        "ownership"
+      ]
+    },
+    {
+      "ticket": "T101",
+      "status": "prototype-evidenced-production-review-pending",
+      "evidence": [
+        "docs/prototypes/t101-interoperability-stage-gate.md"
+      ],
+      "validationClasses": [
+        "cross-language",
+        "generated-artifact",
+        "ownership"
+      ]
+    },
+    {
+      "ticket": "T102",
+      "status": "planned",
+      "evidence": [
+        "docs/prototypes/t107-p5.md (reconciliation input only)"
+      ],
+      "validationClasses": [
+        "deterministic-race",
+        "fault-injection",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T103",
+      "status": "planned",
+      "evidence": [
+        "docs/prototypes/t107-p5.md (reconciliation input only)"
+      ],
+      "validationClasses": [
+        "deterministic-race",
+        "fault-injection",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T104",
+      "status": "planned",
+      "evidence": [
+        "docs/prototypes/t107-p5.md (reconciliation input only)"
+      ],
+      "validationClasses": [
+        "deterministic-race",
+        "fault-injection",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T105",
+      "status": "planned",
+      "evidence": [
+        "docs/prototypes/t107-p5.md (reconciliation input only)"
+      ],
+      "validationClasses": [
+        "deterministic-race",
+        "fault-injection",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T106",
+      "status": "planned",
+      "evidence": [
+        "docs/prototypes/t107-p5.md (reconciliation input only)"
+      ],
+      "validationClasses": [
+        "deterministic-race",
+        "fault-injection",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T107",
+      "status": "planned",
+      "evidence": [
+        "docs/prototypes/t107-p5.md (reconciliation input only)"
+      ],
+      "validationClasses": [
+        "deterministic-race",
+        "fault-injection",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T108",
+      "status": "planned",
+      "evidence": [
+        "docs/prototypes/t107-p5.md (reconciliation input only)"
+      ],
+      "validationClasses": [
+        "deterministic-race",
+        "fault-injection",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T109",
+      "status": "planned",
+      "evidence": [
+        "docs/prototypes/t107-p5.md (reconciliation input only)"
+      ],
+      "validationClasses": [
+        "deterministic-race",
+        "fault-injection",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T110",
+      "status": "planned",
+      "evidence": [
+        "docs/prototypes/t107-p5.md (reconciliation input only)"
+      ],
+      "validationClasses": [
+        "deterministic-race",
+        "fault-injection",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T111",
+      "status": "planned",
+      "evidence": [
+        "docs/prototypes/t107-p5.md (reconciliation input only)"
+      ],
+      "validationClasses": [
+        "deterministic-race",
+        "fault-injection",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T112",
+      "status": "planned",
+      "evidence": [
+        "docs/prototypes/t107-p5.md (reconciliation input only)"
+      ],
+      "validationClasses": [
+        "deterministic-race",
+        "fault-injection",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T113",
+      "status": "planned",
+      "evidence": [
+        "docs/prototypes/t107-p5.md (reconciliation input only)"
+      ],
+      "validationClasses": [
+        "deterministic-race",
+        "fault-injection",
+        "terminal-ledger"
+      ]
+    },
+    {
+      "ticket": "T114",
+      "status": "planned",
+      "evidence": [],
+      "validationClasses": [
+        "release-evidence"
+      ]
+    },
+    {
+      "ticket": "T115",
+      "status": "planned",
+      "evidence": [],
+      "validationClasses": [
+        "release-evidence"
+      ]
+    },
+    {
+      "ticket": "T116",
+      "status": "planned",
+      "evidence": [],
+      "validationClasses": [
+        "benchmark-only"
+      ]
+    },
+    {
+      "ticket": "T117",
+      "status": "planned",
+      "evidence": [],
+      "validationClasses": [
+        "release-evidence"
+      ]
+    },
+    {
+      "ticket": "T118",
+      "status": "planned",
+      "evidence": [],
+      "validationClasses": [
+        "release-evidence"
+      ]
+    },
+    {
+      "ticket": "T119",
+      "status": "planned",
+      "evidence": [],
+      "validationClasses": [
+        "release-evidence"
+      ]
+    },
+    {
+      "ticket": "T120",
+      "status": "planned",
+      "evidence": [],
+      "validationClasses": [
+        "release-evidence"
+      ]
+    }
+  ],
+  "historicalResults": [
+    {
+      "ticket": "T082",
+      "canonicalGate": {
+        "passed": 4,
+        "total": 8,
+        "status": "historical-non-green",
+        "rerunForbidden": true,
+        "failed": [
+          "clippy",
+          "test",
+          "doc",
+          "latest"
+        ],
+        "blocker": "no loadable libclang.so"
+      }
+    }
+  ]
+}

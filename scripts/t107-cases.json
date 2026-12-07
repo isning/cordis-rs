@@ -1,0 +1,656 @@
+[
+  {
+    "package": "cordis-core",
+    "target": "effect_group",
+    "source": "crates/cordis-core/tests/effect_group.rs",
+    "tests": [
+      "sequential_lifo_waits_for_each_child_and_attempts_every_failure",
+      "owning_generation_disposal_drains_and_closes_the_group",
+      "reverse_start_concurrent_join_starts_all_then_waits_for_every_child",
+      "exact_child_claim_disarms_only_before_the_core_drain_claims_it",
+      "concurrent_and_repeated_close_share_one_terminal_drain"
+    ]
+  },
+  {
+    "package": "cordis-core",
+    "target": "effects",
+    "source": "crates/cordis-core/tests/effects.rs",
+    "tests": [
+      "sync_cleanup_disposes_via_registration",
+      "async_cleanup_disposes_via_registration",
+      "dispose_reports_returned_error_and_consumes_the_occurrence",
+      "dispose_reports_panic_and_consumes_the_occurrence",
+      "disarm_releases_without_running",
+      "stale_control_reports_false_after_the_drain_won",
+      "commit_transfers_the_obligation_to_the_generation",
+      "refusal_leaves_the_prepared_resource_with_the_caller",
+      "loading_and_active_generations_admit_cleanup",
+      "pending_fiber_refuses_new_cleanup",
+      "failed_fiber_refuses_new_cleanup",
+      "effect_cleanup_runs_on_unload_and_on_dispose",
+      "effect_sync_holds_lifo_position_against_async_effects",
+      "cross_resource_cleanup_holds_reverse_commit_positions",
+      "failing_and_panicking_cleanups_do_not_block_the_drain",
+      "rollback_cleanup_failure_never_replaces_the_apply_error",
+      "winning_dispose_completes_after_caller_cancellation",
+      "dispose_cancelled_before_the_claim_changes_nothing",
+      "winning_dispose_beats_an_in_flight_drain",
+      "winning_disarm_beats_an_in_flight_drain",
+      "registration_racing_dispose_never_strands_a_cleanup",
+      "dispose_off_runtime_completes_framework_owned",
+      "async_cleanup_timer_outlives_origin_runtime_shutdown",
+      "abandoned_dispose_failure_is_reported",
+      "registration_during_failed_rollback_is_refused",
+      "refused_cleanup_drops_outside_synchronization",
+      "disarmed_cleanup_drops_outside_synchronization",
+      "drained_cleanup_drops_outside_synchronization",
+      "result_conversion_runs_outside_synchronization",
+      "run_drain_joins_after_the_tasks_own_effects_lifo",
+      "run_drain_join_contains_a_panicking_task",
+      "run_off_the_runtime_refuses_and_starts_nothing",
+      "run_on_a_disposed_fiber_refuses_and_starts_nothing",
+      "run_task_stays_generation_owned_after_caller_cancellation",
+      "run_task_polling_and_output_destruction_stay_outside_framework_locks",
+      "drain_joining_a_task_whose_output_drop_reenters_completes"
+    ]
+  },
+  {
+    "package": "cordis-core",
+    "target": "era_raced_publication",
+    "source": "crates/cordis-core/tests/era_raced_publication.rs",
+    "tests": [
+      "era_swap_waits_for_service_added_while_waiting_for_source_slot"
+    ]
+  },
+  {
+    "package": "cordis-core",
+    "target": "era_replacement",
+    "source": "crates/cordis-core/tests/era_replacement.rs",
+    "tests": [
+      "replacement_breaks_identity_while_update_and_restart_do_not",
+      "closed_source_refuses_without_respawn",
+      "successor_gets_sibling_scope_and_fresh_generation_resources_without_cascading_children",
+      "return_waits_for_dependents_to_converge_to_the_successors_current_publication",
+      "racing_replacements_claim_one_live_source_and_attempt_one_successor",
+      "mid_swap_dependent_is_included_by_the_fresh_final_query",
+      "source_settle_recursion_is_preflight_and_leaves_the_era_intact",
+      "old_terminal_cleanup_precedes_successor_apply",
+      "wrong_contract_refuses_before_source_claim",
+      "replacement_losing_to_committed_dispose_refuses_before_successor_allocation",
+      "successor_apply_failure_keeps_primary_cause_cleans_successor_and_waits_final_dependents",
+      "successor_apply_panic_remains_the_primary_incomplete_cause_after_cleanup",
+      "replacement_replays_a_closed_spawn_origins_view_without_false_successor_lost",
+      "entry_dependent_allocation_is_preflighted_before_source_claim",
+      "dependent_discovered_by_fresh_query_repeats_allocation_backstop",
+      "era_waits_for_inflight_dependency_convergence_before_source_claim",
+      "cancellation_while_waiting_for_source_claim_is_no_effect",
+      "later_dispose_waits_only_old_fiber_not_the_winners_successor",
+      "old_ready_waiter_completes_at_source_barrier_before_successor_handoff",
+      "cancellation_during_old_cleanup_cannot_stop_committed_replacement_completion",
+      "cancellation_during_successor_settle_cleans_the_undelivered_successor",
+      "cancellation_during_failed_successor_cleanup_cannot_interrupt_terminal_unlink",
+      "successful_handoff_waits_for_blocked_final_dependent_recheck",
+      "cancellation_during_final_dependent_recheck_finishes_no_handoff_convergence"
+    ]
+  },
+  {
+    "package": "cordis-core",
+    "target": "generation_ownership",
+    "source": "crates/cordis-core/tests/generation_ownership.rs",
+    "tests": [
+      "loading_active_and_permanent_root_admit_and_own_their_core_resources",
+      "pending_failed_closing_and_disposed_refuse_every_core_retained_family",
+      "every_core_family_publish_versus_close_has_only_refusal_or_owned_commit",
+      "cross_fiber_use_does_not_transfer_owner_restart_replaces_and_spawn_is_not_parenthood"
+    ]
+  },
+  {
+    "package": "cordis-core",
+    "target": "lifecycle_barriers",
+    "source": "crates/cordis-core/tests/lifecycle_barriers.rs",
+    "tests": [
+      "restart_preserves_identity_and_retries_a_same_target_failure",
+      "restart_contains_apply_panic_after_complete_rollback",
+      "restart_keeps_missing_requirements_pending_without_apply_and_closed_refuses",
+      "restart_and_dispose_refuse_self_waits_with_typed_operation_and_fiber_identity",
+      "cancelled_precommit_restart_waiter_does_not_replace_the_generation",
+      "committed_restart_survives_origin_runtime_shutdown",
+      "dependent_convergence_polls_user_future_only_on_completion_runtime",
+      "committed_restart_does_not_migrate_a_polled_user_future_between_runtimes",
+      "committed_update_does_not_migrate_a_polled_user_future_between_runtimes",
+      "committed_era_swap_does_not_migrate_a_polled_user_future_between_runtimes",
+      "committed_update_survives_origin_runtime_shutdown",
+      "committed_era_swap_survives_origin_runtime_shutdown",
+      "cancelled_precommit_dispose_waiter_leaves_the_fiber_live",
+      "cancelled_postcommit_restart_waiter_does_not_stop_the_restart",
+      "committed_restart_serializes_terminal_dispose_behind_its_barrier",
+      "restart_keeps_ownership_through_release_time_drift_until_latest_target_is_quiescent",
+      "committed_dispose_survives_origin_runtime_shutdown",
+      "concurrent_disposals_coalesce_through_cleanup_disposed_and_unlink_after_winner_cancellation",
+      "dropping_context_handles_never_runs_root_cleanup_and_surviving_runtime_keeps_it_claimable"
+    ]
+  },
+  {
+    "package": "cordis-core",
+    "target": "owner_panic_barriers",
+    "source": "crates/cordis-core/tests/owner_panic_barriers.rs",
+    "tests": [
+      "panicking_superseded_input_after_update_commit_does_not_strand_ready",
+      "panicking_superseded_input_during_era_swap_leaves_source_terminal",
+      "new_update_apply_waits_until_superseded_input_drop_finishes"
+    ]
+  },
+  {
+    "package": "cordis-core",
+    "target": "sync_dispatch",
+    "source": "crates/cordis-core/tests/sync_dispatch.rs",
+    "tests": [
+      "query_keeps_core_order_first_answer_and_once_claims",
+      "waterfall_keeps_the_core_owned_cursor_and_runs_callbacks_without_store_locks",
+      "suspension_is_refused_until_progress_then_completion_is_one_shot"
+    ]
+  },
+  {
+    "package": "cordis-core",
+    "target": "update_control",
+    "source": "crates/cordis-core/tests/update_control.rs",
+    "tests": [
+      "typed_mapper_transforms_before_one_commit",
+      "around_can_veto_without_reaching_private_tail",
+      "routing_is_target_scoped_and_global_widens_it",
+      "wrong_contract_is_precommit_and_typed",
+      "private_tail_is_provisional_until_outer_control_returns",
+      "outer_around_can_recover_downstream_failure_after_tail",
+      "close_during_awaited_control_reports_admission_lost",
+      "cancelling_postcommit_waiter_does_not_cancel_update_owner",
+      "committed_update_serializes_terminal_dispose_behind_its_barrier",
+      "committed_update_serializes_era_swap_until_update_quiescence",
+      "update_admission_follows_control_completion_not_call_order",
+      "postcommit_update_apply_panic_is_contained_and_keeps_the_new_input",
+      "postcommit_apply_failure_is_invisible_to_control_and_candidate_is_retained",
+      "cancelling_during_precommit_control_commits_nothing",
+      "era_swap_never_invokes_update_control",
+      "unrecovered_control_error_preserves_old_generation",
+      "same_fiber_update_recursion_is_refused_before_control",
+      "accepted_update_can_commit_to_stable_pending_without_apply",
+      "prepend_and_once_fix_typed_transformation_order",
+      "mapper_panic_is_contained_precommit_and_preserves_the_old_generation",
+      "mapper_failure_is_correlated_to_a_claimed_update_occurrence"
+    ]
+  },
+  {
+    "package": "cordis-core",
+    "target": "service_convergence_owner",
+    "source": "crates/cordis-core/tests/service_convergence_owner.rs",
+    "tests": [
+      "payload_drop_panic_cannot_orphan_service_convergence_owner",
+      "exporter_payload_drop_panic_cannot_orphan_cleanup_convergence_owner",
+      "exporter_object_drop_after_self_removal_cannot_orphan_convergence"
+    ]
+  },
+  {
+    "package": "cordis-js-exact-prototype",
+    "target": "v8_actor_lifecycle",
+    "source": "crates/cordis-js-exact-prototype/tests/v8_actor_lifecycle.rs",
+    "tests": [
+      "unchanged_fixture_runs_on_the_actor_and_closes_with_its_fiber",
+      "restart_replaces_the_instance_and_stales_every_old_generation_handle",
+      "cancellation_before_instance_delivery_reclaims_the_actor_allocation",
+      "cancellation_after_delivery_still_drains_the_actor_instance",
+      "shutdown_closes_admission_and_joins_an_activation_at_its_commit_boundary",
+      "shutdown_joins_a_replacement_generation_already_at_activation_commit",
+      "guest_exception_keeps_its_phase_and_does_not_poison_the_actor",
+      "hard_interrupt_retires_the_target_while_a_healthy_peer_still_runs",
+      "actor_crash_has_its_own_terminal_state_and_releases_the_isolate",
+      "one_catalog_binding_admits_the_v8_actor_through_the_existing_load_plan",
+      "distinct_entries_share_exact_esm_singletons_and_cycle_identity",
+      "module_identity_failure_retains_the_exact_phase_and_terminal_state",
+      "top_level_await_and_literal_dynamic_import_match_official_order",
+      "denied_environment_import_reports_profile_phase_and_terminal",
+      "t109_hard_interrupt_must_retire_the_poisoned_domain",
+      "p5_interrupt_retires_an_executing_sync_listener"
+    ]
+  },
+  {
+    "package": "cordis-js-exact-prototype",
+    "target": "v8_domain_lease",
+    "source": "crates/cordis-js-exact-prototype/tests/v8_domain_lease.rs",
+    "tests": [
+      "two_real_fibers_share_identity_and_only_the_last_lease_closes_the_domain",
+      "restart_uses_a_fresh_generation_lease_without_replacing_module_identity",
+      "failed_activation_and_both_cancellation_windows_release_only_their_generation_lease",
+      "wrong_domain_and_stale_owner_lease_fail_closed_without_engine_allocations"
+    ]
+  },
+  {
+    "package": "cordis-js-exact-prototype",
+    "target": "nested_mutation_differential",
+    "source": "crates/cordis-js-exact-prototype/tests/nested_mutation_differential.rs",
+    "tests": [
+      "nested_dispatch_and_listener_mutation_match_official_across_event_modes",
+      "mutation_failure_closes_the_instance_and_a_fresh_generation_recovers"
+    ]
+  },
+  {
+    "package": "cordis-js-exact-prototype",
+    "target": "listener_routing_differential",
+    "source": "crates/cordis-js-exact-prototype/tests/listener_routing_differential.rs",
+    "tests": [
+      "on_once_prepend_and_routing_match_official_and_close_every_resource",
+      "throwing_once_listener_fails_activation_at_the_guest_phase_without_poisoning_v8"
+    ]
+  },
+  {
+    "package": "cordis-js-exact-prototype",
+    "target": "bail_waterfall_differential",
+    "source": "crates/cordis-js-exact-prototype/tests/bail_waterfall_differential.rs",
+    "tests": [
+      "bail_uses_core_query_answer_and_miss_without_value_cloning",
+      "waterfall_uses_core_around_cursor_while_values_remain_v8_local",
+      "unhandled_waterfall_rejection_fails_activation_without_poisoning_the_domain"
+    ]
+  },
+  {
+    "package": "cordis-js-exact-prototype",
+    "target": "around_next_differential",
+    "source": "crates/cordis-js-exact-prototype/tests/around_next_differential.rs",
+    "tests": [
+      "unhandled_double_and_stale_next_fail_at_the_same_activation_phase",
+      "double_and_stale_next_match_official_without_guest_cursor_authority"
+    ]
+  },
+  {
+    "package": "cordis-js-exact-prototype",
+    "target": "lifecycle_cleanup_differential",
+    "source": "crates/cordis-js-exact-prototype/tests/lifecycle_cleanup_differential.rs",
+    "tests": [
+      "every_child_lifecycle_uses_core_owned_cleanup_and_matches_official"
+    ]
+  },
+  {
+    "package": "cordis-js-exact-prototype",
+    "target": "promise_effects_differential",
+    "source": "crates/cordis-js-exact-prototype/tests/promise_effects_differential.rs",
+    "tests": [
+      "official_disposer_and_promise_effect_trace_is_exact",
+      "cancellation_after_dispose_commit_still_finishes_guest_effects",
+      "closing_one_guest_keeps_a_peer_generation_and_its_effects_live",
+      "t109_disposer_interrupt_retires_poisoned_isolate_and_preserves_peer"
+    ]
+  },
+  {
+    "package": "cordis-js-exact-prototype",
+    "target": "child_registry",
+    "source": "crates/cordis-js-exact-prototype/tests/child_registry.rs",
+    "tests": [
+      "failed_child_apply_matches_the_official_failed_fiber_and_terminal_cleanup",
+      "use_and_inject_match_the_official_registry_trace_with_real_child_fibers"
+    ]
+  },
+  {
+    "package": "cordis-js-exact-prototype",
+    "target": "child_update_replace",
+    "source": "crates/cordis-js-exact-prototype/tests/child_update_replace.rs",
+    "tests": [
+      "update_restart_and_replace_match_official_identity_order_failure_and_recovery"
+    ]
+  },
+  {
+    "package": "cordis-js-exact-prototype",
+    "target": "portable_event_v8",
+    "source": "crates/cordis-js-exact-prototype/tests/portable_event_v8.rs",
+    "tests": [
+      "generated_v8_dispatcher_reaches_native_listener_through_core_event_store",
+      "generated_v8_waterfall_resumes_its_tail_with_the_around_transformed_packet",
+      "generated_v8_waterfall_consumer_hard_interrupt_reclaims_its_adapter_ledger",
+      "active_generated_v8_waterfall_caller_cancellation_drains_its_suspension",
+      "active_generated_v8_waterfall_restart_joins_the_suspended_generation",
+      "active_generated_v8_waterfall_dispose_joins_the_suspended_generation",
+      "active_generated_v8_waterfall_shutdown_joins_the_suspended_generation",
+      "active_generated_v8_waterfall_hard_interrupt_joins_the_suspended_generation",
+      "active_v8_query_actor_termination_keeps_panic_receipt_and_healthy_peer",
+      "unavailable_and_closed_v8_query_around_ports_keep_lifecycle_diagnostics_and_receipts",
+      "cancelling_interrupt_caller_does_not_cancel_the_claimed_generation_transaction",
+      "actor_panic_after_interrupt_claim_finishes_the_supervisor_without_reopening",
+      "shutdown_supersedes_a_committed_interrupt_without_reopening_admission",
+      "active_generated_v8_waterfall_second_resume_is_typed_already_used",
+      "generated_v8_waterfall_tail_failure_resumes_and_releases_the_suspension",
+      "v8_receives_structured_contract_domain_and_panic_failures",
+      "v8_projects_core_packet_and_missing_context_without_reclassification",
+      "generated_v8_listeners_use_core_query_waterfall_and_single_use_next",
+      "generated_v8_query_domain_and_plain_throw_keep_distinct_kinds_and_exact_receipts",
+      "v8_listener_control_is_stale_after_restart_and_replacement_is_distinct_and_usable",
+      "cancelling_an_in_flight_v8_listener_releases_the_actor_and_generation",
+      "cancelling_an_in_flight_v8_around_listener_releases_its_continuation",
+      "same_domain_v8_around_reentry_is_refused_instead_of_deadlocking",
+      "v8_around_preserves_the_original_downstream_invocation_failure"
+    ]
+  },
+  {
+    "package": "cordis-js-exact-prototype",
+    "target": "t129_v8_park_lifecycle",
+    "source": "crates/cordis-js-exact-prototype/tests/t129_v8_park_lifecycle.rs",
+    "tests": [
+      "restart_joins_parked_callback_and_replacement_remains_healthy",
+      "dispose_joins_parked_callback_and_new_source_replaces_stale_occurrence",
+      "hard_interrupt_retires_parked_actor_and_replacement_remains_healthy",
+      "shutdown_joins_parked_callback_before_actor_terminal_barrier",
+      "harness_shutdown_joins_real_parked_v8_callback_before_domain_shutdown",
+      "shared_v8_domain_retires_only_after_every_outcome_and_direct_member_end",
+      "cancelled_spawn_does_not_orphan_the_parked_callback",
+      "unrelated_read_waits_behind_parked_turn_without_cancelling_it",
+      "unrelated_close_waits_behind_parked_turn_without_cancelling_it"
+    ]
+  },
+  {
+    "package": "cordis-wasm-prototype",
+    "target": "component_lifecycle",
+    "source": "crates/cordis-wasm-prototype/tests/component_lifecycle.rs",
+    "tests": [
+      "fixed_wit_coordinates_generate_a_real_descriptor_owned_by_one_generation",
+      "descriptor_mismatch_fails_at_descriptor_phase_and_drops_every_resource",
+      "descriptor_operation_identity_and_shape_mismatch_fail_before_activation",
+      "rust_component_uses_real_fiber_barrier_fresh_stores_and_lifo_cleanup",
+      "malformed_native_packets_never_cross_service_or_event_guest_boundaries",
+      "c_component_uses_the_same_wit_and_cordis_lifecycle",
+      "actor_bridges_real_core_services_query_and_waterfall",
+      "active_component_callback_uses_its_retained_generation_context",
+      "hard_interrupt_revokes_a_retained_context_and_drains_its_active_callback",
+      "malformed_world_schema_and_component_are_refused_before_fiber",
+      "guest_error_and_trap_do_not_poison_another_component_on_the_engine",
+      "post_registration_guest_error_and_trap_roll_back_all_resources",
+      "cancelled_activation_reclaims_its_store_and_does_not_poison_peer",
+      "cancelled_close_and_disposer_error_reclaim_the_actor_runtime"
+    ]
+  },
+  {
+    "package": "cordis-wasm-prototype",
+    "target": "shared_engine_store",
+    "source": "crates/cordis-wasm-prototype/tests/shared_engine_store.rs",
+    "tests": [
+      "one_engine_runs_two_fresh_generation_stores_and_retires_each_exactly",
+      "restart_replaces_only_its_generation_and_stales_old_authority",
+      "prepared_definition_cannot_cross_engine_authority",
+      "trap_and_cancel_retire_only_their_store_on_a_shared_engine",
+      "t110_registered_trap_retires_store_once_and_peer_can_restart"
+    ]
+  },
+  {
+    "package": "cordis-wasm-prototype",
+    "target": "trusted_profile_t090",
+    "source": "crates/cordis-wasm-prototype/tests/trusted_profile_t090.rs",
+    "tests": [
+      "trusted_profile_configuration_has_no_policy_or_budget_inputs",
+      "hard_interrupt_reclaims_only_the_target_generation",
+      "hard_interrupt_joins_an_already_committed_terminal_barrier",
+      "workload_above_the_removed_packet_node_budget_succeeds",
+      "harness_shutdown_disposes_the_roster_and_reclaims_every_store"
+    ]
+  },
+  {
+    "package": "cordis-wasm-prototype",
+    "target": "portable_wasm",
+    "source": "crates/cordis-wasm-prototype/tests/portable_wasm.rs",
+    "isolated": true,
+    "tests": [
+      "wasm_source_callback_ledger_rejects_extra_or_wrong_entry",
+      "generated_capability_adapters_complete_all_nine_provider_consumer_cells",
+      "generated_wasm_stream_waiting_sender_joins_provider_disposal",
+      "harness_shutdown_joins_zero_credit_sender",
+      "harness_shutdown_joins_pending_source_control_receive_after_zero_credit_checkpoint",
+      "generated_wasm_stream_hard_interrupt_joins_waiting_sender_and_preserves_peer",
+      "generated_wasm_stream_restart_stales_old_sender_without_rebinding",
+      "generated_wasm_stream_controller_restart_and_interrupt_require_fresh_bootstrap",
+      "generated_rust_stream_controller_restart_and_interrupt_require_fresh_bootstrap",
+      "generated_v8_stream_controller_restart_and_interrupt_require_fresh_bootstrap",
+      "generated_wasm_stream_caller_cancel_releases_waiting_send",
+      "one_catalog_load_plan_owns_all_nine_generated_capability_cells",
+      "wasm_consumer_retains_one_exact_native_occurrence",
+      "generated_wasm_binding_matches_the_canonical_contract_digest",
+      "two_stores_share_one_executor_without_blocking_each_other",
+      "two_real_components_transfer_one_capability_between_stores",
+      "real_components_isolate_two_cross_store_zero_credit_streams",
+      "cross_store_stream_consumer_and_provider_cancellation_have_one_terminal_winner",
+      "real_wasm_operation_cancellation_and_provider_teardown_share_one_terminal_outcome",
+      "provider_restart_stales_retained_wasm_capability_representations_without_rebinding",
+      "provider_restart_stales_retained_wasm_stream_halves_without_rebinding",
+      "hard_interrupt_closes_generated_operation_state",
+      "hard_interrupt_owner_panic_wakes_every_waiter",
+      "hard_interrupt_owner_panic_reports_after_all_wasm_waiters_cancel",
+      "hard_interrupt_closes_generated_zero_credit_stream_state",
+      "store_drain_keeps_the_owner_accounted_until_blocked_cleanup_finishes",
+      "generated_wasm_cleanup_error_reaches_the_core_terminal_receipt",
+      "generated_wasm_cleanup_trap_reaches_the_core_terminal_receipt",
+      "refused_same_store_call_restores_the_component_owner",
+      "one_store_refuses_self_reentry_instead_of_deadlocking"
+    ]
+  },
+  {
+    "package": "cordis-wasm-prototype",
+    "target": "portable_event_wasm",
+    "source": "crates/cordis-wasm-prototype/tests/portable_event_wasm.rs",
+    "isolated": true,
+    "tests": [
+      "wasm_query_consumer_reaches_native_listener_through_core_event_store",
+      "wasm_waterfall_consumer_resumes_its_tail_with_the_around_transformed_packet",
+      "generated_wasm_waterfall_consumer_hard_interrupt_reclaims_its_adapter_ledger",
+      "active_generated_wasm_waterfall_caller_cancellation_drains_its_suspension",
+      "active_generated_wasm_waterfall_restart_joins_the_suspended_generation",
+      "active_generated_wasm_waterfall_dispose_joins_the_suspended_generation",
+      "active_generated_wasm_waterfall_hard_interrupt_joins_the_suspended_generation",
+      "active_generated_wasm_waterfall_shutdown_joins_the_suspended_generation",
+      "active_generated_wasm_waterfall_second_resume_is_typed_already_used",
+      "wasm_waterfall_tail_failure_resumes_and_releases_the_suspension",
+      "wasm_waterfall_tail_trap_settles_core_panic_and_releases_the_suspension",
+      "native_query_reaches_wasm_component_listener_through_core_event_store",
+      "wasm_around_listener_uses_core_next_once_and_releases_its_continuation",
+      "wasm_listener_capability_removes_exact_occurrence_and_repeated_remove_is_typed",
+      "wasm_retained_listener_is_stale_during_roster_shutdown_and_reaches_zero",
+      "stale_remove_withdraws_observation_before_the_store_drops",
+      "store_local_listener_representation_cannot_remove_a_peer_store_registration",
+      "wasm_around_preserves_downstream_domain_panic_and_generated_codec_failures",
+      "hard_interrupt_reclaims_an_in_flight_wasm_continuation_and_tail",
+      "caller_cancellation_reclaims_the_wasm_continuation_without_disposing_its_generation",
+      "wasm_registration_observation_tracks_only_the_live_generation",
+      "native_query_preserves_wasm_listener_domain_failure",
+      "wasm_listener_trap_retains_core_panic_classification",
+      "v8_query_reaches_wasm_component_listener_through_core_event_store",
+      "hard_interrupt_reclaims_an_in_flight_wasm_event_listener",
+      "wasm_generated_contract_mismatch_preserves_core_refusal",
+      "wasm_query_preserves_generated_listener_failure_identity",
+      "wasm_generated_codec_rejects_forbidden_output_with_exact_identity",
+      "cancelling_wasm_query_releases_event_work_and_store_generation"
+    ]
+  },
+  {
+    "package": "cordis-js-exact-prototype",
+    "target": "t094_rust_provider_v8_consumer",
+    "source": "crates/cordis-js-exact-prototype/tests/t094_rust_provider_v8_consumer.rs",
+    "tests": [
+      "cancelled_checkpoint_does_not_resume_portable_service_consumer",
+      "v8_consumer_cancellation_leaves_admitted_rust_work_owned_by_provider"
+    ]
+  },
+  {
+    "package": "cordis-wasm-prototype",
+    "target": "t097_v8_wasm_bidirectional",
+    "source": "crates/cordis-wasm-prototype/tests/t097_v8_wasm_bidirectional.rs",
+    "tests": [
+      "generated_v8_and_component_adapters_interoperate_both_directions",
+      "wasm_consumer_cancellation_leaves_admitted_v8_work_owned_by_provider",
+      "v8_consumer_cancellation_leaves_admitted_wasm_work_owned_by_provider"
+    ]
+  },
+  {
+    "package": "cordis-loader",
+    "target": "shutdown",
+    "source": "crates/cordis-loader/tests/shutdown.rs",
+    "tests": [
+      "shutdown_claims_the_complete_roster_before_the_first_member_drains",
+      "fiber_does_not_publish_disposed_before_domain_retirement_completes",
+      "real_load_outcome_shutdown_is_reverse_attempt_all_then_domains",
+      "domain_panic_is_contained_in_its_receipt_and_later_domains_still_shutdown",
+      "caller_cancellation_cannot_abandon_committed_harness_shutdown",
+      "shutdown_wins_concurrent_restart_and_dispose_and_joins_one_barrier"
+    ]
+  },
+  {
+    "package": "cordis-core",
+    "target": "fiber::spawn",
+    "source": "crates/cordis-core/src/fiber/spawn.rs",
+    "tests": [
+      "handoff_barrier_discriminates_invalidation_from_caller_cancellation"
+    ],
+    "library": true
+  },
+  {
+    "package": "cordis-core",
+    "target": "fiber::era",
+    "source": "crates/cordis-core/src/fiber/era.rs",
+    "tests": [
+      "failed_successor_joins_pending_domain_retirement_before_returning",
+      "racing_swaps_admit_exactly_one_successor_fiber",
+      "unconsumed_success_offer_cleans_the_offered_successor",
+      "only_framework_interruption_maps_to_successor_lost_at_the_creation_seam",
+      "entry_convergence_contains_a_disposed_dependent_last_arc",
+      "cancelled_swap_cleanup_contains_the_successor_input_destruction",
+      "undelivered_cleanup_converges_past_a_dependent_destructor_panic",
+      "final_convergence_contains_a_disposed_dependent_last_arc"
+    ],
+    "library": true
+  },
+  {
+    "package": "cordis-core",
+    "target": "capability",
+    "source": "crates/cordis-core/src/capability/tests.rs",
+    "tests": [
+      "serialized_capability_refuses_same_domain_before_callback_work",
+      "stale_serialized_generation_wins_over_reentry_for_start_and_stream",
+      "envelope_rejects_contract_mismatch_before_callback_work",
+      "envelope_rejects_duplicate_and_missing_owned_claims",
+      "envelope_failures_return_every_move_only_authority_intact",
+      "initial_envelope_rotation_refusal_returns_a_releasable_owner",
+      "envelope_rejects_malformed_unreachable_nodes_before_callback_work",
+      "staged_transfer_rejects_contract_mismatch_and_rolls_back_the_same_owner",
+      "staged_transfer_rejects_the_complete_malformed_graph_before_commit",
+      "repeated_operations_and_streams_return_to_exact_child_and_journal_baseline",
+      "portable_call_moves_one_stream_half_and_cross_generation_credit_unblocks_send",
+      "stream_close_and_provider_release_publish_one_terminal_outcome",
+      "one_stream_releases_exactly_one_of_two_ordered_sends_per_credit",
+      "cancelling_the_head_stream_waiter_promotes_the_exact_tail_item",
+      "exhausted_fresh_waiter_identity_leaves_stream_state_unchanged_and_reuses_a_slot",
+      "release_winning_between_precheck_and_child_admission_refuses_the_child",
+      "stream_bilateral_admission_refusal_retains_typed_zero_contender_terminal",
+      "terminal_readiness_observed_after_publication_cannot_lose_wakeup",
+      "terminal_finalizer_claim_has_exactly_one_winner",
+      "terminal_receipt_freezes_at_barrier_and_ignores_late_contenders",
+      "concurrent_terminal_publishers_freeze_one_interleaved_claim_snapshot",
+      "caller_cancel_and_release_join_the_same_blocked_operation_cleanup",
+      "stream_close_and_release_join_the_same_blocked_stream_cleanup",
+      "explicit_release_and_provider_cleanup_share_one_resource_barrier",
+      "release_drops_claimed_owner_cleanup_after_every_commit_guard",
+      "release_losing_final_commit_joins_the_occurrence_terminal_barrier",
+      "distinct_stale_owner_classification_survives_later_provider_close",
+      "abandoned_call_recovery_releases_every_staged_owner",
+      "call_recovery_preserves_ordered_transfer_and_borrow_claims",
+      "release_winner_survives_caller_cancellation_and_publishes_cleanup",
+      "successful_operation_cleanup_survives_invoker_cancellation",
+      "terminal_receipt_waits_for_cleanup_and_journal_replacement_release",
+      "receipt_waits_until_provider_owned_cleanup_returns_to_its_drain",
+      "resource_cleanup_error_publishes_once_and_unblocks_every_waiter",
+      "child_cleanup_panic_publishes_once_and_provider_waiter_finishes"
+    ],
+    "library": true
+  },
+  {
+    "package": "cordis-core",
+    "target": "race_barrier_harness",
+    "source": "crates/cordis-core/tests/race_barrier_harness.rs",
+    "tests": [
+      "prepare_losing_to_dispose_cannot_enter_lifecycle",
+      "cancelled_prepare_caller_never_admits_candidate",
+      "precommit_callback_losing_to_dispose_cannot_publish",
+      "committed_update_serializes_dispose_at_core_commit"
+    ]
+  },
+  {
+    "package": "cordis-core",
+    "target": "spawn",
+    "source": "crates/cordis-core/tests/spawn.rs",
+    "tests": [
+      "a_mutation_racing_the_initial_apply_is_converged_before_handoff"
+    ]
+  },
+  {
+    "package": "cordis-executor",
+    "target": "portable_service",
+    "source": "crates/cordis-executor/tests/portable_service.rs",
+    "tests": [
+      "t105_provider_drift_rejects_old_settlement"
+    ]
+  },
+  {
+    "package": "cordis-loader",
+    "target": "handoff",
+    "source": "crates/cordis-loader/tests/handoff.rs",
+    "tests": [
+      "abandonment_rolls_back_reverse_success_order_attempt_all_across_cleanup_failure_and_panic"
+    ]
+  },
+  {
+    "package": "cordis-core",
+    "target": "t108_cleanup_failures",
+    "source": "crates/cordis-core/tests/t108_cleanup_failures.rs",
+    "tests": [
+      "parked_error_panic_success_are_attempted_once",
+      "concurrent_cleanup_retains_a_child_deadline_failure"
+    ]
+  },
+  {
+    "package": "cordis-executor",
+    "target": "failure_rollback",
+    "source": "crates/cordis-executor/tests/failure_rollback.rs",
+    "tests": [
+      "instantiate_failure_returns_its_phase_and_leaves_no_resident_guest",
+      "activate_failure_closes_the_delivered_instance_once_and_unlinks_the_fiber"
+    ]
+  },
+  {
+    "package": "cordis-executor",
+    "target": "generation_handles",
+    "source": "crates/cordis-executor/tests/generation_handles.rs",
+    "tests": [
+      "restart_stales_every_old_handle_and_dispose_stales_the_replacement",
+      "update_advances_the_generation_without_changing_fiber_identity",
+      "core_terminal_claim_is_the_only_foreign_dispose_decision",
+      "cloned_generation_waiters_broadcast_replacement_and_disposal_claims",
+      "late_old_generation_subscriber_observes_completed_replacement",
+      "foreign_registry_replacement_is_runtime_local_and_stales_the_old_generation"
+    ]
+  },
+  {
+    "package": "cordis-executor",
+    "target": "late_service_cleanup",
+    "source": "crates/cordis-executor/tests/late_service_cleanup.rs",
+    "tests": [
+      "publication_after_foreign_activate_waits_for_consumer_cleanup_before_close"
+    ]
+  },
+  {
+    "package": "cordis-executor",
+    "target": "pre_delivery_cancellation",
+    "source": "crates/cordis-executor/tests/pre_delivery_cancellation.rs",
+    "tests": [
+      "cancellation_before_allocation_publishes_nothing_and_needs_no_close",
+      "cancellation_after_allocation_before_delivery_releases_exactly_once"
+    ]
+  },
+  {
+    "package": "cordis-executor",
+    "target": "post_delivery_cancellation",
+    "source": "crates/cordis-executor/tests/post_delivery_cancellation.rs",
+    "tests": [
+      "caller_cancellation_after_delivery_still_closes_once_and_unlinks"
+    ]
+  }
+]
