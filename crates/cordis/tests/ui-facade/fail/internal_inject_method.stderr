@@ -1,0 +1,14 @@
+error[E0624]: method `require_executor_local` is private
+ --> tests/ui-facade/fail/internal_inject_method.rs:2:40
+  |
+2 |       let _ = cordis::InjectSpec::none().require_executor_local((), ());
+  |                                          ^^^^^^^^^^^^^^^^^^^^^^ private method
+  |
+ ::: $WORKSPACE/crates/cordis-core/src/plugin.rs
+  |
+  | /     pub(crate) fn require_executor_local(
+  | |         mut self,
+  | |         name: crate::service::ServiceName,
+  | |         contract: crate::service::ExecutorLocalContract,
+  | |     ) -> Self {
+  | |_____________- private method defined here

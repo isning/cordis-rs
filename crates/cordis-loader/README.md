@@ -175,7 +175,7 @@ adapt source into typed prepared targets in a resolver, then consume the complet
 ## Compatibility and MSRV
 
 `cordis-loader` v3 began at `0.1.x`; the current `0.6.x` line depends on
-`cordis-core 0.6.x`, requires **Rust 1.88 or newer**, and uses Rust edition 2024.
+`cordis-core 0.6.x`, requires **Rust 1.97 or newer**, and uses Rust edition 2024.
 
 ## Documentation
 

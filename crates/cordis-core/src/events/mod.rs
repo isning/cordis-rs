@@ -19,7 +19,17 @@ pub use types::{
     InvocationFailureKind, ListenerRegistrationError, ListenerRegistrationId, ListenerRole,
     ParallelFailures, QueryOutcome, Routing,
 };
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+pub use types::{
+    PortableAroundEndpoint, PortableAroundFailure, PortableAroundFuture, PortableEventContract,
+    PortableEventContractError, PortableEventFailure, PortableNext, PortableNextError,
+    PortableQueryEndpoint, PortableQueryFailure, PortableQueryFuture,
+};
 
 pub(crate) use listener::{AroundAdapter, MapperAdapter};
 pub(crate) use store::EventStore;
+#[cfg(feature = "internal-api")]
+pub(crate) use types::EventName;
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+pub(crate) use types::PortablePacketEvent;
 pub(crate) use types::{fresh_listener_registration_id, panic_message};

@@ -27,6 +27,27 @@
 
 use crate::effect::Cleanup;
 use crate::fiber::Fiber;
+#[cfg(feature = "internal-api")]
+use crate::fiber::GenerationId;
+#[cfg(feature = "experimental-foreign")]
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub(crate) enum RegistrationGeneration {
+    Current,
+    #[cfg(feature = "internal-api")]
+    Exact(GenerationId),
+}
+
+impl RegistrationGeneration {
+    pub(crate) fn admits_while_gated(&self, fiber: &Fiber) -> bool {
+        match self {
+            Self::Current => fiber.assert_can_register().is_ok(),
+            #[cfg(feature = "internal-api")]
+            Self::Exact(generation) => fiber.admits_generation_while_gated(generation),
+        }
+    }
+}
 
 /// What a gated push publishes inside its critical section. Crate-only
 /// by visibility — the section stays free of user-implementable code
@@ -42,6 +63,38 @@ pub(crate) enum GatedPublishError {
     PublishRefused,
 }
 
+#[cfg(feature = "experimental-foreign")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BilateralGatedError {
+    ConsumerInactive,
+    ProviderInactive,
+    PublishRefused,
+}
+
+#[cfg(feature = "experimental-foreign")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransferGatedError {
+    CallerInactive,
+    SourceInactive,
+    DestinationInactive,
+    ProviderInactive,
+    SourceObligationLost,
+    PublishRefused,
+}
+
+#[cfg(feature = "experimental-foreign")]
+pub(crate) struct ExactGeneration<'a> {
+    pub(crate) fiber: &'a Arc<Fiber>,
+    pub(crate) generation: &'a GenerationId,
+}
+
+#[cfg(feature = "experimental-foreign")]
+pub(crate) struct TransferSource<'a> {
+    pub(crate) owner: ExactGeneration<'a>,
+    pub(crate) token: crate::effect::DisposableToken,
+    pub(crate) provider: ExactGeneration<'a>,
+}
+
 pub(crate) trait PublishStep {
     /// Make the resource visible. Runs between the under-lock liveness
     /// recheck and the cleanup push; `Err` aborts the whole
@@ -50,6 +103,10 @@ pub(crate) trait PublishStep {
     /// its payload) drops at the call site, outside every lock: the
     /// two-phase drop discipline by construction (ADR 0010).
     fn publish(&mut self) -> std::result::Result<(), PublishRefused>;
+
+    /// Record newly assigned owner tokens before releasing generation gates.
+    #[cfg(feature = "experimental-foreign")]
+    fn commit_owner_tokens(&mut self, _tokens: &[crate::effect::DisposableToken]) {}
 }
 
 /// Publish nothing — the plain effect-push step.
@@ -73,19 +130,20 @@ pub(crate) fn push_gated(
     cleanup: Cleanup,
     step: &mut impl PublishStep,
 ) -> std::result::Result<crate::effect::DisposableToken, GatedPublishError> {
-    fiber
-        .assert_can_register()
-        .map_err(|_| GatedPublishError::InactiveContext)?;
+    push_gated_for(fiber, RegistrationGeneration::Current, cleanup, step)
+}
+
+pub(crate) fn push_gated_for(
+    fiber: &Fiber,
+    generation: RegistrationGeneration,
+    cleanup: Cleanup,
+    step: &mut impl PublishStep,
+) -> std::result::Result<crate::effect::DisposableToken, GatedPublishError> {
+    let _gate = fiber.service_mutation_gate.lock();
     let mut list = fiber.disposables.lock();
-    // Re-check under the list lock. Dispose marks death
-    // BEFORE draining tokens, so a push that wins the lock before the
-    // mark is drained normally and one that lands after sees the dead
-    // mark here: a registered cleanup can never strand behind an
-    // already-taken drain snapshot. Closes the register-vs-dispose
-    // TOCTOU class for every registration path.
-    fiber
-        .assert_can_register()
-        .map_err(|_| GatedPublishError::InactiveContext)?;
+    if !generation.admits_while_gated(fiber) {
+        return Err(GatedPublishError::InactiveContext);
+    }
     // Publish before the cleanup push: a refused step (a live
     // duplicate, …) leaves no obligation behind — refusal means nothing
     // happened, and no call site has a rollback to forget. The refused
@@ -95,4 +153,393 @@ pub(crate) fn push_gated(
         .map_err(|_| GatedPublishError::PublishRefused)?;
     let token = list.push(cleanup);
     Ok(token)
+}
+
+/// The same atomic publication section, pinned to one previously captured
+/// generation instead of whichever generation is current when the call wins
+/// the journal lock. Foreign executor capabilities use this form so a stale
+/// guest can never publish into a replacement apply generation.
+#[cfg(feature = "internal-api")]
+pub(crate) fn push_gated_generation(
+    fiber: &Fiber,
+    generation: &GenerationId,
+    cleanup: Cleanup,
+    step: &mut impl PublishStep,
+) -> std::result::Result<crate::effect::DisposableToken, GatedPublishError> {
+    push_gated_for(
+        fiber,
+        RegistrationGeneration::Exact(generation.clone()),
+        cleanup,
+        step,
+    )
+}
+
+/// Atomically publish one resource together with its initial owner-generation
+/// obligation. The owner cleanup is pushed first so the resource cleanup runs
+/// first during the journal's LIFO drain.
+#[cfg(feature = "experimental-foreign")]
+pub(crate) fn push_gated_generation_pair(
+    fiber: &Fiber,
+    generation: &GenerationId,
+    owner_cleanup: Cleanup,
+    resource_cleanup: Cleanup,
+    step: &mut impl PublishStep,
+) -> std::result::Result<
+    (
+        crate::effect::DisposableToken,
+        crate::effect::DisposableToken,
+    ),
+    GatedPublishError,
+> {
+    #[cfg(test)]
+    let mutate_admission = fiber
+        .t111_mutate_admit_stale_generation
+        .load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(test))]
+    let mutate_admission = false;
+    let _gate = fiber.service_mutation_gate.lock();
+    let mut list = fiber.disposables.lock();
+    if !mutate_admission && !fiber.admits_generation_while_gated(generation) {
+        return Err(GatedPublishError::InactiveContext);
+    }
+    step.publish()
+        .map_err(|_| GatedPublishError::PublishRefused)?;
+    let owner = list.push(owner_cleanup);
+    let resource = list.push(resource_cleanup);
+    Ok((owner, resource))
+}
+
+#[cfg(feature = "experimental-foreign")]
+pub(crate) fn push_gated_bilateral_generation_classified(
+    consumer: &Arc<Fiber>,
+    consumer_generation: &GenerationId,
+    provider: &Arc<Fiber>,
+    provider_generation: &GenerationId,
+    cleanup: Cleanup,
+    step: &mut impl PublishStep,
+) -> std::result::Result<crate::effect::DisposableToken, BilateralGatedError> {
+    let mut owned = [];
+    publish_bilateral_cleanup(
+        consumer,
+        consumer_generation,
+        provider,
+        provider_generation,
+        cleanup,
+        &mut owned,
+        step,
+    )
+    .map(|(provider, [])| provider)
+}
+
+#[cfg(feature = "experimental-foreign")]
+pub(crate) fn publish_bilateral_cleanup<const N: usize>(
+    consumer: &Arc<Fiber>,
+    consumer_generation: &GenerationId,
+    provider: &Arc<Fiber>,
+    provider_generation: &GenerationId,
+    cleanup: Cleanup,
+    owned: &mut [Option<Cleanup>; N],
+    step: &mut impl PublishStep,
+) -> Result<
+    (
+        crate::effect::DisposableToken,
+        [crate::effect::DisposableToken; N],
+    ),
+    BilateralGatedError,
+> {
+    let same_fiber = Arc::ptr_eq(consumer, provider);
+    let consumer_first = Arc::as_ptr(consumer) < Arc::as_ptr(provider);
+    let first = if consumer_first { consumer } else { provider };
+    let second = if consumer_first { provider } else { consumer };
+    let _first_gate = first.service_mutation_gate.lock();
+    let _second_gate = (!same_fiber).then(|| second.service_mutation_gate.lock());
+
+    if !consumer.admits_generation_while_gated(consumer_generation) {
+        return Err(BilateralGatedError::ConsumerInactive);
+    }
+    if !provider.admits_generation_while_gated(provider_generation) {
+        return Err(BilateralGatedError::ProviderInactive);
+    }
+
+    if N == 0 {
+        let mut list = provider.disposables.lock();
+        step.publish()
+            .map_err(|_| BilateralGatedError::PublishRefused)?;
+        return Ok((list.push(cleanup), std::array::from_fn(|_| unreachable!())));
+    }
+    let mut first_list = first.disposables.lock();
+    let mut second_list = (!same_fiber).then(|| second.disposables.lock());
+    step.publish()
+        .map_err(|_| BilateralGatedError::PublishRefused)?;
+    let (provider_token, owner_tokens) = if let Some(second_list) = second_list.as_mut() {
+        let (owner, provider) = if consumer_first {
+            (&mut first_list, second_list)
+        } else {
+            (second_list, &mut first_list)
+        };
+        let provider_token = provider.push(cleanup);
+        let owner_tokens =
+            std::array::from_fn(|i| owner.push(owned[i].take().expect("owner cleanup")));
+        (provider_token, owner_tokens)
+    } else {
+        let provider_token = first_list.push(cleanup);
+        let owner_tokens =
+            std::array::from_fn(|i| first_list.push(owned[i].take().expect("owner cleanup")));
+        (provider_token, owner_tokens)
+    };
+    step.commit_owner_tokens(&owner_tokens);
+    Ok((provider_token, owner_tokens))
+}
+
+/// Commit one non-registering operation only while both exact generations are
+/// open. This shares the deterministic bilateral gate order but deliberately
+/// creates no cleanup occurrence; callers use it for one atomic operation on
+/// an already provider-owned occurrence.
+#[cfg(feature = "experimental-foreign")]
+pub(crate) fn publish_gated_bilateral_generation(
+    consumer: &Arc<Fiber>,
+    consumer_generation: &GenerationId,
+    provider: &Arc<Fiber>,
+    provider_generation: &GenerationId,
+    step: &mut impl PublishStep,
+) -> std::result::Result<(), BilateralGatedError> {
+    let same_fiber = Arc::ptr_eq(consumer, provider);
+    let consumer_first = Arc::as_ptr(consumer) < Arc::as_ptr(provider);
+    let first = if consumer_first { consumer } else { provider };
+    let second = if consumer_first { provider } else { consumer };
+    let _first_gate = first.service_mutation_gate.lock();
+    let _second_gate = (!same_fiber).then(|| second.service_mutation_gate.lock());
+
+    if !consumer.admits_generation_while_gated(consumer_generation) {
+        return Err(BilateralGatedError::ConsumerInactive);
+    }
+    if !provider.admits_generation_while_gated(provider_generation) {
+        return Err(BilateralGatedError::ProviderInactive);
+    }
+    step.publish()
+        .map_err(|_| BilateralGatedError::PublishRefused)
+}
+
+/// Claim one existing owner-journal obligation only after both exact
+/// generations and the semantic occurrence commit point agree. The returned
+/// cleanup is deliberately owned by the caller so its drop/execution happens
+/// after every gate, journal, and semantic-state guard has been released.
+#[cfg(feature = "experimental-foreign")]
+pub(crate) fn claim_gated_bilateral_generation(
+    owner: &Arc<Fiber>,
+    owner_generation: &GenerationId,
+    provider: &Arc<Fiber>,
+    provider_generation: &GenerationId,
+    token: crate::effect::DisposableToken,
+    step: &mut impl PublishStep,
+) -> std::result::Result<Cleanup, BilateralGatedError> {
+    let same_fiber = Arc::ptr_eq(owner, provider);
+    let owner_first = Arc::as_ptr(owner) < Arc::as_ptr(provider);
+    let first = if owner_first { owner } else { provider };
+    let second = if owner_first { provider } else { owner };
+    let _first_gate = first.service_mutation_gate.lock();
+    let _second_gate = (!same_fiber).then(|| second.service_mutation_gate.lock());
+
+    if !owner.admits_generation_while_gated(owner_generation) {
+        return Err(BilateralGatedError::ConsumerInactive);
+    }
+    if !provider.admits_generation_while_gated(provider_generation) {
+        return Err(BilateralGatedError::ProviderInactive);
+    }
+
+    let mut owner_journal = owner.disposables.lock();
+    if !owner_journal.contains(token) {
+        return Err(BilateralGatedError::PublishRefused);
+    }
+    step.publish()
+        .map_err(|_| BilateralGatedError::PublishRefused)?;
+    owner_journal
+        .remove(token)
+        .ok_or(BilateralGatedError::PublishRefused)
+}
+
+/// Move one exact cleanup obligation between owner generations while source,
+/// destination and provider generations are all admitted. The global order is
+/// generation gates by Fiber address, owner journals by Fiber address, then
+/// semantic occurrence state through `step`.
+#[cfg(feature = "experimental-foreign")]
+pub(crate) fn transfer_gated_trilateral_generation(
+    source: ExactGeneration<'_>,
+    source_token: crate::effect::DisposableToken,
+    destination: ExactGeneration<'_>,
+    provider: ExactGeneration<'_>,
+    step: &mut impl PublishStep,
+) -> std::result::Result<crate::effect::DisposableToken, TransferGatedError> {
+    let source_fiber = source.fiber;
+    let destination_fiber = destination.fiber;
+    let provider_fiber = provider.fiber;
+    let mut fibers = vec![source_fiber, destination_fiber, provider_fiber];
+    fibers.sort_by_key(|fiber| Arc::as_ptr(fiber));
+    fibers.dedup_by(|left, right| Arc::ptr_eq(left, right));
+    let _gates: Vec<_> = fibers
+        .iter()
+        .map(|fiber| fiber.service_mutation_gate.lock())
+        .collect();
+
+    if !source_fiber.admits_generation_while_gated(source.generation) {
+        return Err(TransferGatedError::SourceInactive);
+    }
+    if !destination_fiber.admits_generation_while_gated(destination.generation) {
+        return Err(TransferGatedError::DestinationInactive);
+    }
+    if !provider_fiber.admits_generation_while_gated(provider.generation) {
+        return Err(TransferGatedError::ProviderInactive);
+    }
+
+    if Arc::ptr_eq(source_fiber, destination_fiber) {
+        let list = source_fiber.disposables.lock();
+        if !list.contains(source_token) {
+            return Err(TransferGatedError::SourceObligationLost);
+        }
+        step.publish()
+            .map_err(|_| TransferGatedError::PublishRefused)?;
+        return Ok(source_token);
+    }
+
+    let source_first = Arc::as_ptr(source_fiber) < Arc::as_ptr(destination_fiber);
+    let first = if source_first {
+        source_fiber
+    } else {
+        destination_fiber
+    };
+    let second = if source_first {
+        destination_fiber
+    } else {
+        source_fiber
+    };
+    let mut first_list = first.disposables.lock();
+    let mut second_list = second.disposables.lock();
+    let (source_list, destination_list) = if source_first {
+        (&mut first_list, &mut second_list)
+    } else {
+        (&mut second_list, &mut first_list)
+    };
+    if !source_list.contains(source_token) {
+        return Err(TransferGatedError::SourceObligationLost);
+    }
+    step.publish()
+        .map_err(|_| TransferGatedError::PublishRefused)?;
+    let cleanup = source_list
+        .remove(source_token)
+        .expect("source obligation was checked under the same journal lock");
+    Ok(destination_list.push(cleanup))
+}
+
+/// Atomically admit one provider callback, move staged owned-transfer cleanup
+/// into the destination generation, retain borrowed ownership in its source
+/// journal, and publish callback cleanup into the provider generation. All
+/// exact generations, owner journals and the semantic publish step share one
+/// commit boundary; refusal changes none of them.
+#[cfg(feature = "experimental-foreign")]
+pub(crate) fn push_gated_portable_call(
+    consumer: ExactGeneration<'_>,
+    destination: ExactGeneration<'_>,
+    sources: &[TransferSource<'_>],
+    observers: &[ExactGeneration<'_>],
+    cleanup: Cleanup,
+    step: &mut impl PublishStep,
+) -> Result<
+    (
+        crate::effect::DisposableToken,
+        Vec<crate::effect::DisposableToken>,
+    ),
+    TransferGatedError,
+> {
+    let mut fibers = vec![consumer.fiber, destination.fiber];
+    for source in sources {
+        fibers.push(source.owner.fiber);
+        fibers.push(source.provider.fiber);
+    }
+    fibers.extend(observers.iter().map(|observer| observer.fiber));
+    fibers.sort_by_key(|fiber| Arc::as_ptr(fiber));
+    fibers.dedup_by(|left, right| Arc::ptr_eq(left, right));
+    let _gates: Vec<_> = fibers
+        .iter()
+        .map(|fiber| fiber.service_mutation_gate.lock())
+        .collect();
+
+    if !consumer
+        .fiber
+        .admits_generation_while_gated(consumer.generation)
+    {
+        return Err(TransferGatedError::CallerInactive);
+    }
+    if !destination
+        .fiber
+        .admits_generation_while_gated(destination.generation)
+    {
+        return Err(TransferGatedError::DestinationInactive);
+    }
+    for source in sources {
+        if !source
+            .owner
+            .fiber
+            .admits_generation_while_gated(source.owner.generation)
+        {
+            return Err(TransferGatedError::SourceInactive);
+        }
+        if !source
+            .provider
+            .fiber
+            .admits_generation_while_gated(source.provider.generation)
+        {
+            return Err(TransferGatedError::ProviderInactive);
+        }
+    }
+    for observer in observers {
+        if !observer
+            .fiber
+            .admits_generation_while_gated(observer.generation)
+        {
+            return Err(TransferGatedError::SourceInactive);
+        }
+    }
+
+    let mut journal_fibers = vec![destination.fiber];
+    journal_fibers.extend(sources.iter().map(|source| source.owner.fiber));
+    journal_fibers.sort_by_key(|fiber| Arc::as_ptr(fiber));
+    journal_fibers.dedup_by(|left, right| Arc::ptr_eq(left, right));
+    let mut journals: Vec<_> = journal_fibers
+        .iter()
+        .map(|fiber| fiber.disposables.lock())
+        .collect();
+    for source in sources {
+        let index = journal_fibers
+            .iter()
+            .position(|fiber| Arc::ptr_eq(fiber, source.owner.fiber))
+            .expect("source journal was included");
+        if !journals[index].contains(source.token) {
+            return Err(TransferGatedError::SourceObligationLost);
+        }
+    }
+    step.publish()
+        .map_err(|_| TransferGatedError::PublishRefused)?;
+
+    let destination_index = journal_fibers
+        .iter()
+        .position(|fiber| Arc::ptr_eq(fiber, destination.fiber))
+        .expect("destination journal was included");
+    let mut moved_tokens = Vec::with_capacity(sources.len());
+    for source in sources {
+        let source_index = journal_fibers
+            .iter()
+            .position(|fiber| Arc::ptr_eq(fiber, source.owner.fiber))
+            .expect("source journal was included");
+        if source_index == destination_index {
+            moved_tokens.push(source.token);
+        } else {
+            let obligation = journals[source_index]
+                .remove(source.token)
+                .expect("source obligation was checked under the same journal lock");
+            moved_tokens.push(journals[destination_index].push(obligation));
+        }
+    }
+    let callback = journals[destination_index].push(cleanup);
+    step.commit_owner_tokens(&moved_tokens);
+    Ok((callback, moved_tokens))
 }

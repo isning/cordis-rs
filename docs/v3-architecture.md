@@ -19,7 +19,7 @@ historical material.
 | [CONTEXT.md](../CONTEXT.md) | Canonical domain and protocol vocabulary | Normative glossary |
 | This document | Present-tense target composition, invariants, internal interactions, concurrency, and seams | Normative architecture |
 | [docs/v3-public-interface.md](v3-public-interface.md) | The exhaustive approved public surface and every caller-visible contract | Normative interface inventory |
-| ADRs 0028–0039 and 0041 (see the [decision index](#decision-index)) | The thirteen independent hard-to-reverse rules and their complete rationale | Normative decisions |
+| ADRs 0028–0039, 0041, 0043 and 0046 (see the [decision index](#decision-index)) | The fifteen independent hard-to-reverse rules and their complete rationale | Normative decisions |
 | [docs/v3-upstream-parity-ledger.md](v3-upstream-parity-ledger.md) | The relationship of every pinned-upstream fact to its v3 disposition, with direct evidence | Normative parity record |
 
 The separate [compatibility policy](compatibility-policy.md) owns release and
@@ -598,7 +598,8 @@ target, not an oversight:
 
 - no structured core lifecycle owner or FiberGroup, and no parent
   cascade: consumers compose delivered FiberHandles explicitly, including
-  reverse-spawn-order Harness teardown;
+  reverse-spawn-order Harness teardown outside the Core-owned transaction over
+  one explicitly delivered Loader roster;
 - no Runtime-wide shutdown;
 - no public Registry or storage-shaped observation;
 - no `List` and no generic acquire algebra;
@@ -641,7 +642,7 @@ the pinned upstream contains it.
 
 ## Decision index
 
-The thirteen independent hard-to-reverse decisions of the v3 architecture,
+The fifteen independent hard-to-reverse decisions of the v3 architecture,
 each in one accepted ADR, linked by title:
 
 1. [Fiber generations own cleanup; Runtime owns residency](adr/0028-fiber-generations-own-cleanup-runtime-owns-residency.md)
@@ -657,10 +658,12 @@ each in one accepted ADR, linked by title:
 11. [Plugin input names role; Prepared wrappers name stage](adr/0038-plugin-input-names-role-prepared-wrappers-name-stage.md)
 12. [Consumer Fiber control is a FiberHandle, not a Fork](adr/0039-consumer-fiber-control-is-a-fiber-handle.md)
 13. [User destructor panics are best-effort](adr/0041-user-destructor-panics-are-best-effort.md)
+14. [Portable Services are Core-owned callback occurrences](adr/0043-portable-services-are-core-occurrences.md)
+15. [Harness shutdown is a Core terminal transaction over a frozen delivered roster](adr/0046-harness-shutdown-is-a-core-terminal-transaction.md)
 
 Each ADR states its rule and rationale self-contained. Its
 non-normative lineage block is historical evidence only: deleting every
 lineage block, together with the optional migration document, leaves
 the required-reading closure above — glossary, this document, the
-interface inventory, these thirteen decisions, and the parity ledger —
+interface inventory, these fifteen decisions, and the parity ledger —
 complete, with no historical or current-implementation dependency.

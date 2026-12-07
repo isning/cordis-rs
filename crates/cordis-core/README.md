@@ -116,7 +116,7 @@ build on the same semantic contract.
 
 The v3 semantic crates began at `0.1.x` and now publish on `0.6.x`. The
 application-facing `cordis-rs` line entered v3 at `0.7.x` and now publishes on
-`0.11.x`. Cordis v3 requires **Rust 1.88 or newer** and uses
+`0.11.x`. Cordis v3 requires **Rust 1.97 or newer** and uses
 Rust edition 2024.
 
 Cordis is pre-1.0. Semantic compatibility is documented explicitly, but minor

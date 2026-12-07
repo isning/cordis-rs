@@ -7,12 +7,15 @@
 
 use crate::Context;
 use crate::effect::BoxFuture;
+use futures::FutureExt;
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::future::Future;
 use std::sync::Arc;
+#[cfg(feature = "internal-api")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A prepared, typed configuration layer retained for one Service contract.
 #[derive(Clone)]
@@ -43,6 +46,7 @@ impl ConfiguredLayer {
 pub(crate) struct InjectEntry {
     pub(crate) name: String,
     pub(crate) configured: Option<ConfiguredLayer>,
+    pub(crate) executor_local_contract: Option<crate::service::ExecutorLocalContract>,
 }
 
 /// An immutable, normalized set of required Services.
@@ -82,6 +86,27 @@ impl InjectSpec {
             InjectEntry {
                 name,
                 configured: None,
+                executor_local_contract: None,
+            },
+        );
+        self
+    }
+
+    /// Require one runtime-named executor-local Service with an exact
+    /// compatibility-domain contract.
+    #[cfg(feature = "internal-api")]
+    pub(crate) fn require_executor_local(
+        mut self,
+        name: crate::service::ServiceName,
+        contract: crate::service::ExecutorLocalContract,
+    ) -> Self {
+        let name = name.as_str().to_owned();
+        self.entries.insert(
+            name.clone(),
+            InjectEntry {
+                name,
+                configured: None,
+                executor_local_contract: Some(contract),
             },
         );
         self
@@ -95,6 +120,7 @@ impl InjectSpec {
             InjectEntry {
                 name,
                 configured: Some(ConfiguredLayer::new::<S, _>(layer)),
+                executor_local_contract: None,
             },
         );
         self
@@ -129,6 +155,14 @@ pub trait Plugin: Send + 'static {
     /// Return this Plugin's required-Service declarations.
     fn inject(&self) -> InjectSpec {
         InjectSpec::none()
+    }
+
+    /// Return the executor/domain shutdown transaction associated with this
+    /// Plugin occurrence, when one exists.
+    #[doc(hidden)]
+    #[cfg(feature = "internal-api")]
+    fn runtime_domain_shutdown(&self) -> Option<RuntimeDomainShutdown> {
+        None
     }
 
     /// Synchronously validate and prepare source configuration.
@@ -176,6 +210,11 @@ impl<P: Plugin + Sync> Plugin for Arc<P> {
         (**self).inject()
     }
 
+    #[cfg(feature = "internal-api")]
+    fn runtime_domain_shutdown(&self) -> Option<RuntimeDomainShutdown> {
+        (**self).runtime_domain_shutdown()
+    }
+
     fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
         (**self).prepare(config)
     }
@@ -215,6 +254,9 @@ pub(crate) trait SealedPlugin: Send + Sync {
         self: Arc<Self>,
         change: PreparedChange,
     ) -> Result<Arc<dyn SealedPlugin>, PreparedChange>;
+
+    #[cfg(feature = "internal-api")]
+    fn into_change(self: Arc<Self>) -> PreparedChange;
 }
 
 struct TypedPlugin<P: Plugin> {
@@ -321,6 +363,16 @@ impl<P: Plugin> SealedPlugin for TypedPlugin<P> {
             )),
         }
     }
+
+    #[cfg(feature = "internal-api")]
+    fn into_change(self: Arc<Self>) -> PreparedChange {
+        let (_, input) = self
+            .state
+            .lock()
+            .take()
+            .expect("a not-yet-admitted PreparedPlugin still owns its typed state");
+        PreparedChange::from_input::<P>(input)
+    }
 }
 
 /// A move-only seal associating one Plugin with one value of its declared Input contract.
@@ -334,6 +386,248 @@ pub struct PreparedPlugin {
     pub(crate) name: String,
     pub(crate) inject: InjectSpec,
     pub(crate) contract: TypeId,
+    pub(crate) registry_key: crate::registry::PluginKey,
+    pub(crate) runtime_domain_shutdown: Option<RuntimeDomainShutdown>,
+}
+
+/// One executor/domain shutdown transaction retained by Loader outcomes.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct RuntimeDomainShutdown {
+    identity: RuntimeDomainIdentity,
+    state: Arc<RuntimeDomainState>,
+}
+
+struct RuntimeDomainState {
+    membership: parking_lot::Mutex<RuntimeDomainMembership>,
+    shutdown: Arc<dyn Fn() -> BoxFuture<Result<(), String>> + Send + Sync>,
+    revision: tokio::sync::watch::Sender<u64>,
+}
+
+struct RuntimeDomainMembership {
+    members: usize,
+    retirement_requested: bool,
+    phase: RuntimeDomainPhase,
+}
+
+enum RuntimeDomainPhase {
+    Open,
+    ShuttingDown,
+    Closed(RuntimeDomainRetirement),
+}
+
+pub(crate) struct RuntimeDomainMemberLease {
+    state: Option<Arc<RuntimeDomainState>>,
+}
+
+impl Drop for RuntimeDomainMemberLease {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            state.release_member();
+        }
+    }
+}
+
+impl RuntimeDomainMemberLease {
+    pub(crate) async fn release(mut self) {
+        let Some(state) = self.state.take() else {
+            return;
+        };
+        if state.release_member() {
+            state.wait_closed().await;
+        }
+    }
+}
+
+/// Result of requesting retirement for one shared executor domain.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuntimeDomainRetirement {
+    /// This request retired the final member and shut the domain down.
+    Shutdown,
+    /// Fibers outside this roster still own the domain.
+    Retained { members: usize },
+    /// The domain callback returned its original diagnostic.
+    Failed { diagnostic: String },
+    /// The domain callback panicked; the panic was contained and retained.
+    Panicked { diagnostic: String },
+}
+
+impl RuntimeDomainState {
+    fn release_member(self: &Arc<Self>) -> bool {
+        let start = {
+            let mut membership = self.membership.lock();
+            membership.members = membership
+                .members
+                .checked_sub(1)
+                .expect("runtime domain member lease is released exactly once");
+            if membership.members == 0
+                && membership.retirement_requested
+                && matches!(membership.phase, RuntimeDomainPhase::Open)
+            {
+                membership.phase = RuntimeDomainPhase::ShuttingDown;
+                true
+            } else {
+                false
+            }
+        };
+        if start {
+            Self::start_shutdown(Arc::clone(self));
+        }
+        start
+    }
+
+    async fn wait_closed(&self) -> RuntimeDomainRetirement {
+        let mut revision = self.revision.subscribe();
+        loop {
+            if let RuntimeDomainPhase::Closed(outcome) = &self.membership.lock().phase {
+                return outcome.clone();
+            }
+            revision
+                .changed()
+                .await
+                .expect("runtime domain completion retains its watch sender");
+        }
+    }
+
+    fn start_shutdown(state: Arc<Self>) {
+        crate::effect::spawn_completion(async move {
+            let callback =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (state.shutdown)()));
+            let outcome = match callback {
+                Ok(callback) => match std::panic::AssertUnwindSafe(callback).catch_unwind().await {
+                    Ok(Ok(())) => RuntimeDomainRetirement::Shutdown,
+                    Ok(Err(diagnostic)) => RuntimeDomainRetirement::Failed { diagnostic },
+                    Err(payload) => RuntimeDomainRetirement::Panicked {
+                        diagnostic: crate::contained::consume_panic_payload(
+                            payload,
+                            "non-string panic payload",
+                        ),
+                    },
+                },
+                Err(payload) => RuntimeDomainRetirement::Panicked {
+                    diagnostic: crate::contained::consume_panic_payload(
+                        payload,
+                        "non-string panic payload",
+                    ),
+                },
+            };
+            state.membership.lock().phase = RuntimeDomainPhase::Closed(outcome);
+            let next = state.revision.borrow().checked_add(1).unwrap_or(u64::MAX);
+            state.revision.send_replace(next);
+        });
+    }
+}
+
+/// Opaque exact identity of one executor/runtime domain.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RuntimeDomainIdentity(usize);
+
+impl std::fmt::Debug for RuntimeDomainIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RuntimeDomainIdentity(..)")
+    }
+}
+
+impl std::fmt::Debug for RuntimeDomainShutdown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RuntimeDomainShutdown")
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RuntimeDomainShutdown {
+    #[doc(hidden)]
+    pub fn new(
+        shutdown: impl Fn() -> BoxFuture<Result<(), String>> + Send + Sync + 'static,
+    ) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_IDENTITY: AtomicUsize = AtomicUsize::new(0);
+        let identity = NEXT_IDENTITY
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("runtime domain identity space exhausted");
+        let (revision, _receiver) = tokio::sync::watch::channel(0);
+        Self {
+            identity: RuntimeDomainIdentity(identity),
+            state: Arc::new(RuntimeDomainState {
+                membership: parking_lot::Mutex::new(RuntimeDomainMembership {
+                    members: 0,
+                    retirement_requested: false,
+                    phase: RuntimeDomainPhase::Open,
+                }),
+                shutdown: Arc::new(shutdown),
+                revision,
+            }),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn identity(&self) -> RuntimeDomainIdentity {
+        self.identity
+    }
+
+    #[doc(hidden)]
+    pub(crate) fn acquire_member(&self) -> Option<RuntimeDomainMemberLease> {
+        let mut membership = self.state.membership.lock();
+        if !matches!(membership.phase, RuntimeDomainPhase::Open) {
+            return None;
+        }
+        membership.members += 1;
+        Some(RuntimeDomainMemberLease {
+            state: Some(Arc::clone(&self.state)),
+        })
+    }
+
+    #[doc(hidden)]
+    pub async fn shutdown(&self) -> RuntimeDomainRetirement {
+        let start = {
+            let mut membership = self.state.membership.lock();
+            membership.retirement_requested = true;
+            if membership.members != 0 {
+                return RuntimeDomainRetirement::Retained {
+                    members: membership.members,
+                };
+            }
+            match &membership.phase {
+                RuntimeDomainPhase::Open => {
+                    membership.phase = RuntimeDomainPhase::ShuttingDown;
+                    true
+                }
+                RuntimeDomainPhase::ShuttingDown => false,
+                RuntimeDomainPhase::Closed(outcome) => return outcome.clone(),
+            }
+        };
+        if start {
+            RuntimeDomainState::start_shutdown(Arc::clone(&self.state));
+        }
+        self.state.wait_closed().await
+    }
+}
+
+/// Core-issued identity for one foreign executor's semantic Plugin callback.
+///
+/// The identity selects a real Registry allocation; it grants no lookup or
+/// lifecycle authority and exposes no Registry representation.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ForeignRegistryIdentity(u64);
+
+#[cfg(feature = "internal-api")]
+pub(crate) fn fresh_foreign_registry_identity() -> ForeignRegistryIdentity {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut value = NEXT.load(Ordering::Relaxed);
+    loop {
+        let next = value
+            .checked_add(1)
+            .expect("foreign Registry identity overflow");
+        match NEXT.compare_exchange_weak(value, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return ForeignRegistryIdentity(value),
+            Err(observed) => value = observed,
+        }
+    }
 }
 
 impl PreparedPlugin {
@@ -341,20 +635,51 @@ impl PreparedPlugin {
     pub fn from_input<P: Plugin>(plugin: P, input: P::Input) -> Self {
         let name = plugin.name().into_owned();
         let inject = plugin.inject();
+        #[cfg(feature = "internal-api")]
+        let runtime_domain_shutdown = plugin.runtime_domain_shutdown();
+        #[cfg(not(feature = "internal-api"))]
+        let runtime_domain_shutdown = None;
+        let contract = TypeId::of::<P>();
         Self {
             plugin: Arc::new(TypedPlugin {
                 state: parking_lot::Mutex::new(Some((plugin, input))),
             }),
             name,
             inject,
-            contract: TypeId::of::<P>(),
+            contract,
+            registry_key: crate::registry::PluginKey::Typed(contract),
+            runtime_domain_shutdown,
         }
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "internal-api")]
+    pub fn runtime_domain_shutdown(&self) -> Option<RuntimeDomainShutdown> {
+        self.runtime_domain_shutdown.clone()
+    }
+
+    /// Select one core-issued foreign callback identity for Registry grouping.
+    #[doc(hidden)]
+    #[cfg(feature = "internal-api")]
+    pub fn with_foreign_registry_identity(mut self, identity: ForeignRegistryIdentity) -> Self {
+        self.registry_key = crate::registry::PluginKey::Foreign(self.contract, identity);
+        self
     }
 
     /// Apply a normalized Loader dependency overlay before lifecycle admission.
     pub fn with_inject_overlay(mut self, overlay: InjectSpec) -> Self {
         self.inject = self.inject.overlay(overlay);
         self
+    }
+
+    /// Convert a resolved but unadmitted occurrence into a Core update candidate.
+    ///
+    /// Loader uses this unsupported sibling seam to update the exact Fiber it
+    /// already owns instead of spawning a parallel lifecycle authority.
+    #[doc(hidden)]
+    #[cfg(feature = "internal-api")]
+    pub fn into_change(self) -> PreparedChange {
+        self.plugin.into_change()
     }
 }
 
@@ -481,6 +806,132 @@ mod critical_section_tests {
         assert!(
             bookkeeping_is_open,
             "a blocked user Drop must not retain the Plugin state critical section"
+        );
+    }
+}
+
+#[cfg(test)]
+mod runtime_domain_retirement_tests {
+    use super::{RuntimeDomainRetirement, RuntimeDomainShutdown};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn retained_retirement_is_completed_when_the_final_member_releases() {
+        let completed = Arc::new(Notify::new());
+        let completed_for_shutdown = Arc::clone(&completed);
+        let domain = RuntimeDomainShutdown::new(move || {
+            let completed = Arc::clone(&completed_for_shutdown);
+            Box::pin(async move {
+                completed.notify_waiters();
+                Ok(())
+            })
+        });
+        let member = domain.acquire_member().expect("open domain admits member");
+
+        assert_eq!(
+            domain.shutdown().await,
+            RuntimeDomainRetirement::Retained { members: 1 }
+        );
+        let completion = completed.notified();
+        drop(member);
+        completion.await;
+        assert_eq!(domain.shutdown().await, RuntimeDomainRetirement::Shutdown);
+    }
+
+    #[tokio::test]
+    async fn concurrent_retirement_callers_join_one_completion() {
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let domain = RuntimeDomainShutdown::new({
+            let entered = Arc::clone(&entered);
+            let resume = Arc::clone(&resume);
+            let calls = Arc::clone(&calls);
+            move || {
+                let entered = Arc::clone(&entered);
+                let resume = Arc::clone(&resume);
+                let calls = Arc::clone(&calls);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    entered.notify_one();
+                    resume.notified().await;
+                    Ok(())
+                })
+            }
+        });
+
+        let first = tokio::spawn({
+            let domain = domain.clone();
+            async move { domain.shutdown().await }
+        });
+        entered.notified().await;
+        let second = domain.shutdown();
+        tokio::pin!(second);
+        tokio::select! {
+            outcome = &mut second => panic!("joiner completed before the shared callback: {outcome:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(!first.is_finished());
+        resume.notify_one();
+
+        assert_eq!(first.await.unwrap(), RuntimeDomainRetirement::Shutdown);
+        assert_eq!(second.await, RuntimeDomainRetirement::Shutdown);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn panicking_payload_destructor_does_not_strand_domain_shutdown() {
+        struct PanicOnDrop;
+
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("domain panic payload destructor");
+            }
+        }
+
+        let domain =
+            RuntimeDomainShutdown::new(|| Box::pin(async { std::panic::panic_any(PanicOnDrop) }));
+        let expected = RuntimeDomainRetirement::Panicked {
+            diagnostic: "non-string panic payload; panic payload destructor panicked: domain panic payload destructor".to_owned(),
+        };
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), domain.shutdown())
+            .await
+            .expect("the domain publishes its terminal outcome");
+        assert_eq!(outcome, expected);
+        assert_eq!(domain.shutdown().await, expected);
+    }
+
+    #[tokio::test]
+    async fn failure_and_panic_are_retained_for_every_joiner() {
+        let failed =
+            RuntimeDomainShutdown::new(|| Box::pin(async { Err("domain failure".to_owned()) }));
+        assert_eq!(
+            failed.shutdown().await,
+            RuntimeDomainRetirement::Failed {
+                diagnostic: "domain failure".to_owned()
+            }
+        );
+        assert_eq!(
+            failed.shutdown().await,
+            RuntimeDomainRetirement::Failed {
+                diagnostic: "domain failure".to_owned()
+            }
+        );
+
+        let panicked = RuntimeDomainShutdown::new(|| Box::pin(async { panic!("domain panic") }));
+        assert_eq!(
+            panicked.shutdown().await,
+            RuntimeDomainRetirement::Panicked {
+                diagnostic: "domain panic".to_owned()
+            }
+        );
+        assert_eq!(
+            panicked.shutdown().await,
+            RuntimeDomainRetirement::Panicked {
+                diagnostic: "domain panic".to_owned()
+            }
         );
     }
 }

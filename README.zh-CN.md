@@ -37,7 +37,7 @@ cordis-timer = "0.6"
 cordis-loader = "0.6"
 ```
 
-v3 使用 Rust 2024 Edition，MSRV 为 **Rust 1.88**。
+v3 使用 Rust 2024 Edition，MSRV 为 **Rust 1.97**。
 
 从 semantic `0.5` / facade `0.10` 升级时，请将 core、timer、loader 的
 requirements 一起更新到 `0.6`，facade 更新到 `0.11`。facade re-export core

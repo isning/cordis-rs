@@ -200,7 +200,7 @@ async fn blocked_observers_run_in_parallel_without_delaying_source_and_keep_attr
 #[tokio::test]
 async fn failing_and_panicking_observers_do_not_veto_and_later_observers_are_attempted() {
     let ctx = Context::new();
-    let hits = Arc::new(AtomicUsize::new(0));
+    let (delivered, mut received) = tokio::sync::mpsc::unbounded_channel();
     ctx.observe_runtime(observer(|_: Context, _: RuntimeObservation| async {
         Err::<(), _>(std::io::Error::other("observer failure"))
     }))
@@ -211,23 +211,19 @@ async fn failing_and_panicking_observers_do_not_veto_and_later_observers_are_att
         Ok::<(), Infallible>(())
     }))
     .unwrap();
-    let h = hits.clone();
     ctx.observe_runtime(observer(move |_: Context, _: RuntimeObservation| {
-        let h = h.clone();
+        let delivered = delivered.clone();
         async move {
-            h.fetch_add(1, Ordering::SeqCst);
+            let _ = delivered.send(());
             Ok::<_, Infallible>(())
         }
     }))
     .unwrap();
     let fiber_handle = ctx.spawn(prepared(Plain)).await.unwrap();
-    for _ in 0..100 {
-        if hits.load(Ordering::SeqCst) > 0 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(hits.load(Ordering::SeqCst) > 0);
+    common::bounded(5_000, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
     fiber_handle.dispose().await.unwrap();
 }
 

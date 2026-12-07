@@ -162,11 +162,31 @@ impl FiberHandle {
             self.fiber.slot.abandon();
             return Err(EraSwapError::Closed);
         }
+        // Lifecycle and admission operations that need both locks take the
+        // generation gate before the cleanup journal. Taking it first closes
+        // new publication admission without inverting that shared order.
+        let roster_root = self.fiber.spawn_state.root();
+        let roster_gate = roster_root
+            .as_ref()
+            .map(|root| root.harness_terminal_gate.lock());
+        let generation_gate = self.fiber.service_mutation_gate.lock();
         // A gated provide holds this journal through slot publication. Holding
         // it across the edge snapshot and terminal claim either includes that
         // publication or closes its admission. Exact set/remove may run in
         // parallel, but neither can add an edge to this source.
         let journal = self.fiber.disposables.lock();
+        #[cfg(test)]
+        {
+            let probe = super::ERA_JOURNAL_PROBE
+                .lock()
+                .as_ref()
+                .filter(|probe| &probe.target == self.fiber.id())
+                .cloned();
+            if let Some(probe) = probe {
+                probe.reached.wait();
+                probe.resume.wait();
+            }
+        }
         let old_publication_edges = recipe.root.services.slots_owned_by(&self.fiber);
         // Retain the fallback Registry snapshot until after the journal is
         // released: its final Arc may own user-defined Drop behavior.
@@ -191,8 +211,10 @@ impl FiberHandle {
         // starts on the completion runtime because successor creation can poll
         // arbitrary Plugin apply work.
         let caller_attribution = super::settle_ctx::capture_attribution();
-        let already_disposing = self.fiber.claim_terminal();
+        let already_disposing = self.fiber.claim_terminal_while_gated();
         drop(journal);
+        drop(generation_gate);
+        drop(roster_gate);
         drop(retained_snapshot);
         entry_dependents.retain(|dependent| !std::ptr::eq(self.fiber.as_ref(), dependent.as_ref()));
         if already_disposing {
@@ -288,6 +310,14 @@ async fn run_committed_replacement(
     old_publication_edges: Vec<(String, RealmKey)>,
     entry_dependents: Vec<Arc<Fiber>>,
 ) -> std::result::Result<FiberHandle, EraOwnerFailure> {
+    let runtime_domain_shutdown = source.runtime_domain_shutdown();
+    // Keep shared executor-domain membership continuous across the terminal
+    // handoff. Without this bridge, the source can release the final lease
+    // before its successor acquires one, allowing an unrelated Harness to
+    // retire the still-in-use domain in that gap.
+    let mut runtime_domain_handoff = runtime_domain_shutdown
+        .as_ref()
+        .and_then(crate::plugin::RuntimeDomainShutdown::acquire_member);
     // The source claim already owns the lifecycle slot and closed every
     // generation gate through `disposing`. The Fiber lifecycle owner completes
     // the same full terminal barrier used by ordinary disposal.
@@ -306,8 +336,9 @@ async fn run_committed_replacement(
     } = recipe;
     let contract = match plugin_key {
         crate::registry::PluginKey::Typed(contract) => contract,
+        crate::registry::PluginKey::Foreign(contract, _) => contract,
         crate::registry::PluginKey::Anonymous(_) => {
-            unreachable!("era recipes are installed only for typed Plugin Fibers")
+            unreachable!("era recipes are installed only for prepared Plugin Fibers")
         }
     };
 
@@ -321,6 +352,7 @@ async fn run_committed_replacement(
         }),
         Err(payload) => {
             converge_final(&root, &old_publication_edges, &source, None).await;
+            release_runtime_domain_handoff(&mut runtime_domain_handoff).await;
             return Err(EraOwnerFailure::InputDropPanic(InputDropPanic {
                 payload: Some(payload),
                 logger: root.logger.logger_for_fiber(&source.name),
@@ -336,6 +368,8 @@ async fn run_committed_replacement(
             name,
             inject,
             contract,
+            registry_key: plugin_key,
+            runtime_domain_shutdown,
         },
     )
     .await
@@ -349,6 +383,7 @@ async fn run_committed_replacement(
             // query so an Incomplete result cannot outrun target changes that
             // landed while successor creation was in flight.
             converge_final(&root, &old_publication_edges, &source, None).await;
+            release_runtime_domain_handoff(&mut runtime_domain_handoff).await;
             return Err(EraOwnerFailure::Transaction(EraSwapError::Incomplete(
                 map_spawn_failure(error),
             )));
@@ -365,7 +400,16 @@ async fn run_committed_replacement(
         Some(&successor.fiber),
     )
     .await;
+    release_runtime_domain_handoff(&mut runtime_domain_handoff).await;
     Ok(successor)
+}
+
+async fn release_runtime_domain_handoff(
+    handoff: &mut Option<crate::plugin::RuntimeDomainMemberLease>,
+) {
+    if let Some(handoff) = handoff.take() {
+        handoff.release().await;
+    }
 }
 
 fn map_spawn_failure(error: SpawnError) -> EraSwapFailure {
@@ -374,6 +418,9 @@ fn map_spawn_failure(error: SpawnError) -> EraSwapFailure {
         SpawnError::Interrupted => EraSwapFailure::SuccessorLost,
         SpawnError::InactiveContext => {
             unreachable!("era successor replay does not gate on spawn-origin liveness")
+        }
+        SpawnError::RuntimeDomainRetired => {
+            unreachable!("a live source membership prevents executor-domain retirement")
         }
     }
 }
@@ -498,6 +545,8 @@ mod tests {
     use crate::fiber::{EraSwapError, EraSwapFailure, FiberState, SpawnError};
     use crate::logger::{BufferExporter, Level};
     use crate::{Context, InjectSpec, Plugin, PreparedChange, PreparedPlugin, Service};
+    #[cfg(feature = "internal-api")]
+    use crate::{RuntimeDomainRetirement, RuntimeDomainShutdown};
     use std::convert::Infallible;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -515,6 +564,86 @@ mod tests {
         async fn apply(&self, _: Context, _: &u8) -> Result<(), Infallible> {
             Ok(())
         }
+    }
+
+    #[cfg(feature = "internal-api")]
+    #[derive(Debug, thiserror::Error)]
+    #[error("successor apply failure")]
+    struct SuccessorApplyFailure;
+
+    #[cfg(feature = "internal-api")]
+    struct DomainEraProbe(RuntimeDomainShutdown);
+
+    #[cfg(feature = "internal-api")]
+    impl Plugin for DomainEraProbe {
+        type Config = ();
+        type Input = bool;
+        type PrepareError = Infallible;
+        type ApplyError = SuccessorApplyFailure;
+
+        fn runtime_domain_shutdown(&self) -> Option<RuntimeDomainShutdown> {
+            Some(self.0.clone())
+        }
+
+        fn prepare(&self, (): ()) -> Result<bool, Infallible> {
+            Ok(false)
+        }
+
+        async fn apply(&self, _: Context, fail: &bool) -> Result<(), Self::ApplyError> {
+            if *fail {
+                Err(SuccessorApplyFailure)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-api")]
+    #[tokio::test]
+    async fn failed_successor_joins_pending_domain_retirement_before_returning() {
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let domain = RuntimeDomainShutdown::new({
+            let entered = Arc::clone(&entered);
+            let resume = Arc::clone(&resume);
+            move || {
+                let entered = Arc::clone(&entered);
+                let resume = Arc::clone(&resume);
+                Box::pin(async move {
+                    entered.notify_one();
+                    resume.notified().await;
+                    Ok(())
+                })
+            }
+        });
+        let source = Context::new()
+            .spawn(PreparedPlugin::from_input(
+                DomainEraProbe(domain.clone()),
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            domain.shutdown().await,
+            RuntimeDomainRetirement::Retained { members: 1 }
+        );
+
+        let swapping = tokio::spawn({
+            let source = source.clone();
+            async move {
+                source
+                    .era_swap(PreparedChange::from_input::<DomainEraProbe>(true))
+                    .await
+            }
+        });
+        entered.notified().await;
+        assert!(!swapping.is_finished());
+        resume.notify_one();
+        assert!(matches!(
+            swapping.await.unwrap(),
+            Err(EraSwapError::Incomplete(EraSwapFailure::SuccessorApply(_)))
+        ));
+        assert_eq!(domain.shutdown().await, RuntimeDomainRetirement::Shutdown);
     }
 
     #[tokio::test]

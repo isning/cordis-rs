@@ -169,8 +169,11 @@ pub enum RuntimeObservation {
         change: ListenerChange,
         /// Opaque exact listener occurrence identity.
         listener: ListenerRegistrationId,
-        /// Semantic Event name.
+        /// Native Event contract name retained for the stable Rust API.
         event: &'static str,
+        /// Authoritative owned semantic Event name.
+        #[cfg(feature = "experimental-foreign")]
+        runtime_event: String,
         /// Semantic listener role.
         role: ListenerRole,
         /// Opaque registration Scope correlation identity.
@@ -183,8 +186,11 @@ pub enum RuntimeObservation {
     DispatchCompleted {
         /// Primitive dispatch operation.
         operation: EventOperation,
-        /// Semantic Event name.
+        /// Native Event contract name retained for the stable Rust API.
         event: &'static str,
+        /// Authoritative owned semantic Event name.
+        #[cfg(feature = "experimental-foreign")]
+        runtime_event: String,
         /// Correlation-only routing projection.
         routing: ObservationRouting,
         /// Semantic completion outcome.
@@ -706,6 +712,94 @@ mod tests {
         async fn apply(&self, _: Context, _: &()) -> Result<(), Self::ApplyError> {
             Ok(())
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum ObserverFailure {
+        None,
+        Error,
+        Panic,
+    }
+
+    async fn t112_lifecycle_publication_ledger(mode: ObserverFailure) -> Vec<String> {
+        use crate::event::observer;
+
+        let ctx = Context::new();
+        let mut entered = None;
+        if !matches!(mode, ObserverFailure::None) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let tx = Arc::new(parking_lot::Mutex::new(Some(tx)));
+            ctx.observe_runtime(observer(move |_, _| {
+                let tx = tx.clone();
+                async move {
+                    if let Some(tx) = tx.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    match mode {
+                        ObserverFailure::Error => {
+                            Err::<(), _>(std::io::Error::other("T112 observer error"))
+                        }
+                        ObserverFailure::Panic => panic!("T112 observer panic"),
+                        ObserverFailure::None => unreachable!(),
+                    }
+                }
+            }))
+            .unwrap();
+            entered = Some(rx);
+        }
+        // Listener registration is outside the source Fiber lifecycle ledger.
+        ctx.root.observations.take();
+        let fiber = ctx
+            .spawn(crate::PreparedPlugin::from_input(Plain, ()))
+            .await
+            .unwrap();
+        fiber.dispose().await.unwrap();
+        if let Some(entered) = entered {
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered)
+                .await
+                .expect("failing observer must actually enter")
+                .expect("observer entry sender must remain live");
+        }
+        assert!(
+            ctx.runtime_snapshot()
+                .fibers()
+                .iter()
+                .all(|record| record.role() != FiberRole::Ordinary),
+            "T112 source Fiber must leave residency"
+        );
+        ctx.root
+            .observations
+            .take()
+            .into_iter()
+            .filter_map(|record| match record {
+                RuntimeObservation::FiberResidency { change, fiber } => {
+                    Some(format!("residency:{change:?}:{:?}", fiber.state()))
+                }
+                RuntimeObservation::FiberState {
+                    previous, current, ..
+                } => Some(format!("state:{previous:?}->{current:?}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn t112_observer_failures_preserve_exact_lifecycle_publication_ledger() {
+        let baseline = t112_lifecycle_publication_ledger(ObserverFailure::None).await;
+        assert!(
+            !baseline.is_empty(),
+            "publication ledger must be discriminating"
+        );
+        assert_eq!(
+            t112_lifecycle_publication_ledger(ObserverFailure::Error).await,
+            baseline,
+            "observer errors cannot alter source lifecycle publications"
+        );
+        assert_eq!(
+            t112_lifecycle_publication_ledger(ObserverFailure::Panic).await,
+            baseline,
+            "observer panics cannot alter source lifecycle publications"
+        );
     }
 
     #[tokio::test]

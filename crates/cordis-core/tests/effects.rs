@@ -818,6 +818,21 @@ async fn rollback_cleanup_failure_never_replaces_the_apply_error() {
     let rb = rolled_back.clone();
     let ctx = Context::new();
     ctx.add_exporter(buffer.clone()).unwrap();
+    ctx.observe_runtime(cordis_core::event::observer(
+        |_: Context, _: cordis_core::observation::RuntimeObservation| async {
+            Err::<(), _>(std::io::Error::other("observer failure"))
+        },
+    ))
+    .unwrap();
+    ctx.observe_runtime(cordis_core::event::observer(
+        |_: Context, _: cordis_core::observation::RuntimeObservation| async {
+            panic!("observer panic");
+            #[allow(unreachable_code)]
+            Ok::<(), Infallible>(())
+        },
+    ))
+    .unwrap();
+
     let outcome = ctx
         .spawn(PreparedPlugin::from_input(
             Effectful(move |ctx: Context| {
@@ -1999,4 +2014,79 @@ async fn drain_joining_a_task_whose_output_drop_reenters_completes() {
     bounded(2000, dropped.notified())
         .await
         .expect("the output's Drop ran");
+}
+
+// T112: source classification and attempt-all cleanup are independent of
+// detached observation failures. Channels acknowledge actual callback entry.
+#[tokio::test]
+async fn t112_observer_failure_lifecycle_matrix() {
+    for observer_panics in [false, true] {
+        for source_fails in [false, true] {
+            for cleanup_panics in [false, true] {
+                let ctx = Context::new();
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                ctx.observe_runtime(cordis_core::event::observer(
+                    move |_: Context, _: cordis_core::observation::RuntimeObservation| {
+                        let tx = tx.clone();
+                        async move {
+                            let _ = tx.send(());
+                            assert!(!observer_panics, "T112 observer panic");
+                            Err::<(), _>(std::io::Error::other("T112 observer error"))
+                        }
+                    },
+                ))
+                .unwrap();
+                let attempts = Arc::new(AtomicUsize::new(0));
+                let counted = attempts.clone();
+                let ledger = Arc::new(Mutex::new(Vec::new()));
+                let cleanup_ledger = ledger.clone();
+                let outcome = ctx
+                    .spawn(PreparedPlugin::from_input(
+                        Effectful(move |ctx: Context| {
+                            for occurrence in 0..3 {
+                                let ledger = cleanup_ledger.clone();
+                                let counted = counted.clone();
+                                ctx.effect_sync(move || -> Result<(), std::io::Error> {
+                                    counted.fetch_add(1, Ordering::SeqCst);
+                                    ledger.lock().push(occurrence);
+                                    assert!(!cleanup_panics, "T112 cleanup panic");
+                                    Err(std::io::Error::other("T112 cleanup error"))
+                                })?;
+                            }
+                            if source_fails {
+                                Err("T112 source error".into())
+                            } else {
+                                Ok(())
+                            }
+                        }),
+                        (),
+                    ))
+                    .await;
+                assert_eq!(outcome.is_err(), source_fails, "source classification");
+                if let Ok(handle) = outcome {
+                    assert_eq!(handle.state(), FiberState::Active);
+                    assert!(ledger.lock().is_empty(), "cleanup cannot precede disposal");
+                    handle.dispose().await.unwrap();
+                    handle.dispose().await.unwrap();
+                    assert_eq!(handle.state(), FiberState::Disposed);
+                }
+                assert_eq!(
+                    *ledger.lock(),
+                    vec![2, 1, 0],
+                    "T112 exact reverse terminal cleanup ledger"
+                );
+                bounded(5_000, rx.recv()).await.unwrap().unwrap();
+                assert_eq!(
+                    attempts.load(Ordering::SeqCst),
+                    3,
+                    "each occurrence attempted once"
+                );
+                assert_eq!(
+                    ordinary_fiber_count(&ctx),
+                    0,
+                    "observation cannot retain lifecycle authority"
+                );
+            }
+        }
+    }
 }
