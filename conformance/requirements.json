@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "authority": {
+    "architecture": "https://github.com/isning/mygo-int/issues/83",
+    "matrixIssue": "https://github.com/isning/mygo-int/issues/108",
+    "parentSpec": "https://github.com/isning/mygo-int/issues/111"
+  },
+  "requirements": [
+    { "id": "D00", "source": "issue-84", "section": "single-kernel-runtime", "observable": "one Runtime owns lifecycle and semantic truth", "nearestRival": "executor shadow kernel", "level": "mandatory" },
+    { "id": "D01", "source": "issue-89", "section": "crate-public-seams", "observable": "foreign seams expose complete semantics without private topology", "nearestRival": "private row or lock access", "level": "mandatory" },
+    { "id": "D02", "source": "issue-90", "section": "plugin-executor", "observable": "foreign plugins are ordinary generation-owned Fibers", "nearestRival": "executor-owned lifecycle", "level": "mandatory" },
+    { "id": "D03", "source": "issue-91", "section": "service-contracts", "observable": "one ServiceStore owns exact occurrences and portable contracts", "nearestRival": "name-only or shadow service binding", "level": "mandatory" },
+    { "id": "D04", "source": "issue-92", "section": "context-scope-realm", "observable": "Context axes and generation authority remain exact", "nearestRival": "ambient or stale authority", "level": "mandatory" },
+    { "id": "D05", "source": "issue-93", "section": "events", "observable": "EventStore owns selection, ordering, claims and synchronous dispatch", "nearestRival": "executor dispatcher", "level": "mandatory" },
+    { "id": "D06", "source": "issue-94", "section": "effects-cleanup", "observable": "core owns cleanup claims and selected cleanup strategy", "nearestRival": "duplicate cleanup authority", "level": "mandatory" },
+    { "id": "D07", "source": "issue-95", "section": "loader-package", "observable": "one LoadPlan consumes unchanged package metadata and graphs", "nearestRival": "compatibility manifest or source transform", "level": "mandatory" },
+    { "id": "D08", "source": "issue-96", "section": "exact-js", "observable": "unchanged public JavaScript behavior matches the pinned oracle", "nearestRival": "subset demo", "level": "mandatory" },
+    { "id": "D09", "source": "issue-97", "section": "javascript-runtime", "observable": "domain identity and scheduling preserve official behavior", "nearestRival": "identity cloning or blocked actor", "level": "mandatory" },
+    { "id": "D10", "source": "issue-98", "section": "wasm-component", "observable": "each generation owns one Store and Component instance", "nearestRival": "Store reuse across generations", "level": "mandatory" },
+    { "id": "D11", "source": "issue-99", "section": "trust-boundary", "observable": "trusted profiles inherit host authority without Cordis policy layers", "nearestRival": "permission, grant, allowlist, budget, or controlled-filesystem layer", "level": "mandatory" },
+    { "id": "D12", "source": "issue-100", "section": "errors-diagnostics", "observable": "guest-visible errors remain exact while diagnostics correlate internally", "nearestRival": "flattened or rewritten error", "level": "mandatory" },
+    { "id": "D13", "source": "issue-101", "section": "native-distribution", "observable": "native plugins remain statically linked factories", "nearestRival": "unstable native dynamic ABI", "level": "mandatory" },
+    { "id": "D14", "source": "issue-102", "section": "version-build-packaging", "observable": "semantic, environment, engine and WIT coordinates remain independent of scoped MSRV, build, cache and crate packaging evidence", "nearestRival": "one ambiguous version claim", "level": "mandatory" },
+    { "id": "R5", "source": "issue-110", "section": "official-public-surface", "observable": "every mandatory public row has unchanged oracle and target evidence", "nearestRival": "aggregate demo", "level": "mandatory", "sourceSet": "exact-js-mandatory-rows" },
+    { "id": "P1", "source": "issue-103", "section": "foreign-lifecycle-seams", "observable": "fake executor proves lifecycle seams", "nearestRival": "engine-shaped core API", "level": "mandatory" },
+    { "id": "P2", "source": "issue-104", "section": "exact-js-domain", "observable": "V8 compatibility domain preserves official semantics", "nearestRival": "patched plugin", "level": "mandatory" },
+    { "id": "P3", "source": "issue-105", "section": "wasm-lifecycle", "observable": "real Components use generation lifecycle and retire resources", "nearestRival": "synthetic component simulation", "level": "mandatory" },
+    { "id": "P4", "source": "issue-106", "section": "portable-interoperability", "observable": "language pairs use Core-owned portable contracts", "nearestRival": "test-local bridge", "level": "mandatory" },
+    { "id": "P5", "source": "issue-107", "section": "faults-races", "observable": "fault and race cases reach exact terminal barriers", "nearestRival": "sleep-based happy path", "level": "mandatory" }
+  ],
+  "supersessions": [
+    {
+      "id": "trusted-host-no-cordis-policy",
+      "requirements": ["D11"],
+      "supersedes": ["permission", "grant", "allowlist", "configurable-budget", "controlled-filesystem", "policy-revocation"],
+      "retains": ["generation ownership", "stale authority rejection", "cancellation", "terminal cleanup"]
+    }
+  ]
+}

@@ -108,7 +108,7 @@ outcome types. Those semantics belong entirely to this crate.
 ## Compatibility and MSRV
 
 `cordis-timer` v3 began at `0.1.x`; the current `0.6.x` line depends on
-`cordis-core 0.6.x`, requires **Rust 1.88 or newer**, and uses Rust edition 2024.
+`cordis-core 0.6.x`, requires **Rust 1.97 or newer**, and uses Rust edition 2024.
 
 ## Documentation
 

@@ -48,7 +48,7 @@ promises explicit.
   This is bounded correctness evidence, not a mathematical proof or a claim of
   unbounded liveness.
 - [x] **Compiler and platform compatibility are explicit and continuously checked.**
-  The workspace declares MSRV Rust 1.88, pins a canonical development/UI toolchain,
+  The workspace declares MSRV Rust 1.97, pins a canonical development/UI toolchain,
   checks the MSRV and floating latest stable, and runs canonical tests on Linux,
   macOS, and Windows.
 - [x] **Release mechanics are exercised.** CI checks formatting, Clippy, docs,

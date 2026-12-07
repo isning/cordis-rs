@@ -1,0 +1,6 @@
+[
+  ["shared_engine_store", "t110_registered_trap_retires_store_once_and_peer_can_restart"],
+  ["trusted_profile_t090", "hard_interrupt_reclaims_only_the_target_generation"],
+  ["trusted_profile_t090", "hard_interrupt_joins_an_already_committed_terminal_barrier"],
+  ["component_lifecycle", "hard_interrupt_revokes_a_retained_context_and_drains_its_active_callback"]
+]
