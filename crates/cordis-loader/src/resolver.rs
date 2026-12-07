@@ -27,21 +27,58 @@ use crate::plan::{InjectEntry, PluginEntry};
 pub struct PluginRequest<'a> {
     resolve_key: &'a str,
     config: &'a Value,
+    #[cfg(feature = "internal-api")]
+    config_present: bool,
     inject: &'a [InjectEntry],
 }
 
 impl<'a> PluginRequest<'a> {
+    fn from_parts(resolve_key: &'a str, config: &'a Value, inject: &'a [InjectEntry]) -> Self {
+        Self {
+            resolve_key,
+            config,
+            #[cfg(feature = "internal-api")]
+            config_present: true,
+            inject,
+        }
+    }
+
+    /// Borrow one complete declarative occurrence source for preflight.
+    ///
+    /// This is the same value Loader constructs from a validated Plugin entry;
+    /// package catalogs may use it to produce immutable pre-lifecycle evidence
+    /// without admitting a Fiber or maintaining a second resolver path.
+    #[doc(hidden)]
+    #[cfg(feature = "internal-api")]
+    pub fn new(resolve_key: &'a str, config: &'a Value, inject: &'a [InjectEntry]) -> Self {
+        Self::from_parts(resolve_key, config, inject)
+    }
+
+    /// Construct a sibling-crate request while retaining whether the source
+    /// occurrence omitted `config` or explicitly supplied JSON `null`.
+    #[doc(hidden)]
+    #[cfg(feature = "internal-api")]
+    pub fn new_optional(
+        resolve_key: &'a str,
+        config: Option<&'a Value>,
+        inject: &'a [InjectEntry],
+    ) -> Self {
+        static ABSENT: Value = Value::Null;
+        Self {
+            resolve_key,
+            config: config.unwrap_or(&ABSENT),
+            config_present: config.is_some(),
+            inject,
+        }
+    }
+
     pub(crate) fn from_entry(entry: &'a PluginEntry) -> Self {
         let resolve_key = entry
             .key
             .as_deref()
             .or(entry.name.as_deref())
             .expect("validated Plugin entries always carry a resolve identity");
-        Self {
-            resolve_key,
-            config: &entry.config,
-            inject: &entry.inject,
-        }
+        Self::from_parts(resolve_key, &entry.config, &entry.inject)
     }
 
     /// The exact Loader resolution identity: `key`, falling back to `name`.
@@ -52,6 +89,13 @@ impl<'a> PluginRequest<'a> {
     /// The Plugin's raw declarative JSON, valid only at this Loader adapter seam.
     pub fn config(&self) -> &Value {
         self.config
+    }
+
+    /// Whether the serialized occurrence contained a `config` property.
+    #[doc(hidden)]
+    #[cfg(feature = "internal-api")]
+    pub fn config_is_present(&self) -> bool {
+        self.config_present
     }
 
     /// The entry's declarative dependency syntax for target-specific adaptation.

@@ -12,6 +12,7 @@
 //! occurrences and this module deliberately provides no resolve-key lookup.
 
 use cordis_core::FiberHandle;
+use cordis_core::RuntimeDomainShutdown;
 use cordis_core::lifecycle::SpawnError;
 
 use crate::plan::EntryId;
@@ -118,11 +119,18 @@ pub enum LoaderFailure {
 #[must_use = "LoadOutcome carries the caller's FiberHandle controls; inspect or retain it explicitly"]
 pub struct LoadOutcome {
     entries: Vec<EntryOutcome>,
+    runtime_domains: Vec<RuntimeDomainShutdown>,
 }
 
 impl LoadOutcome {
-    pub(crate) fn new(entries: Vec<EntryOutcome>) -> Self {
-        Self { entries }
+    pub(crate) fn new(
+        entries: Vec<EntryOutcome>,
+        runtime_domains: Vec<RuntimeDomainShutdown>,
+    ) -> Self {
+        Self {
+            entries,
+            runtime_domains,
+        }
     }
 
     /// Every execution outcome in deterministic Loader order.
@@ -150,4 +158,198 @@ impl LoadOutcome {
             .iter()
             .any(|entry| matches!(entry, EntryOutcome::Failed { .. }))
     }
+
+    /// End this delivered Loader graph in reverse execution order, then retire
+    /// every distinct executor domain that backed it.
+    ///
+    /// The transaction is framework-owned after this method is called: caller
+    /// cancellation cannot abandon terminal Fiber barriers or domain shutdown.
+    pub async fn shutdown(self) -> ShutdownReceipt {
+        let identities: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                EntryOutcome::Spawned {
+                    id, fiber_handle, ..
+                } => Some((id.clone(), fiber_handle.id())),
+                _ => None,
+            })
+            .collect();
+        let members = self
+            .entries
+            .into_iter()
+            .filter_map(|entry| match entry {
+                EntryOutcome::Spawned { fiber_handle, .. } => Some(fiber_handle),
+                _ => None,
+            })
+            .enumerate()
+            .map(|(key, fiber)| cordis_core::HarnessMember::new(key, fiber))
+            .collect();
+        let core = cordis_core::HarnessShutdown::new(members, self.runtime_domains)
+            .run()
+            .await;
+        ShutdownReceipt {
+            members: core
+                .members
+                .into_iter()
+                .map(|member| {
+                    let (entry, expected_fiber) = &identities[member.key];
+                    debug_assert_eq!(&member.fiber, expected_fiber);
+                    ShutdownMemberReceipt {
+                        entry: entry.clone(),
+                        fiber: member.fiber,
+                        generation: ShutdownGeneration(member.generation),
+                        claim: match member.claim {
+                            cordis_core::HarnessTerminalClaim::Won => ShutdownClaim::Won,
+                            cordis_core::HarnessTerminalClaim::Joined => ShutdownClaim::Joined,
+                        },
+                        final_state: member.final_state,
+                        cleanup: member
+                            .cleanup
+                            .into_iter()
+                            .map(|failure| ShutdownCleanupFailure {
+                                kind: failure.kind,
+                                diagnostic: failure.diagnostic,
+                            })
+                            .collect(),
+                    }
+                })
+                .collect(),
+            domains: core
+                .domains
+                .into_iter()
+                .map(|domain| ShutdownDomainReceipt {
+                    identity: ShutdownDomainIdentity(domain.identity),
+                    outcome: match domain.outcome {
+                        cordis_core::HarnessDomainOutcome::Shutdown => {
+                            ShutdownDomainOutcome::Shutdown
+                        }
+                        cordis_core::HarnessDomainOutcome::Retained { members } => {
+                            ShutdownDomainOutcome::Retained { members }
+                        }
+                        cordis_core::HarnessDomainOutcome::Failed { diagnostic } => {
+                            ShutdownDomainOutcome::Failed { diagnostic }
+                        }
+                        cordis_core::HarnessDomainOutcome::Panicked { diagnostic } => {
+                            ShutdownDomainOutcome::Panicked { diagnostic }
+                        }
+                    },
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Structured result of one Loader graph's Core-owned shutdown transaction.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShutdownReceipt {
+    /// Reverse-dependency terminal result for every exact Loader entry/Fiber.
+    pub members: Vec<ShutdownMemberReceipt>,
+    /// Attempt-all executor-domain retirement results.
+    pub domains: Vec<ShutdownDomainReceipt>,
+}
+
+/// Exact result for one declarative Loader entry and its Fiber generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShutdownMemberReceipt {
+    /// Exact declarative identity from the consumed `LoadOutcome`.
+    pub entry: EntryId,
+    /// Exact Fiber allocation identity.
+    pub fiber: cordis_core::FiberId,
+    /// Exact generation capability closed by the roster-wide claim commit.
+    pub generation: ShutdownGeneration,
+    /// Whether this transaction won or joined terminal ownership.
+    pub claim: ShutdownClaim,
+    /// State observed after the complete terminal barrier.
+    pub final_state: cordis_core::FiberState,
+    /// Original contained Effect failures from this member's terminal drain.
+    pub cleanup: Vec<ShutdownCleanupFailure>,
+}
+
+/// Opaque correlation identity of one closed generation.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ShutdownGeneration(cordis_core::HarnessGenerationIdentity);
+
+impl std::fmt::Debug for ShutdownGeneration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ShutdownGeneration(..)")
+    }
+}
+
+/// Opaque correlation identity of one executor domain.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShutdownDomainIdentity(cordis_core::RuntimeDomainIdentity);
+
+impl std::fmt::Debug for ShutdownDomainIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ShutdownDomainIdentity(..)")
+    }
+}
+
+#[cfg(feature = "internal-api")]
+impl From<cordis_core::HarnessGenerationIdentity> for ShutdownGeneration {
+    fn from(identity: cordis_core::HarnessGenerationIdentity) -> Self {
+        Self(identity)
+    }
+}
+
+#[cfg(feature = "internal-api")]
+impl From<cordis_core::RuntimeDomainIdentity> for ShutdownDomainIdentity {
+    fn from(identity: cordis_core::RuntimeDomainIdentity) -> Self {
+        Self(identity)
+    }
+}
+
+/// Whether the roster claimed terminal ownership or joined an earlier claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownClaim {
+    /// This shutdown claimed the generation.
+    Won,
+    /// Another lifecycle operation already owned terminal cleanup.
+    Joined,
+}
+
+/// One contained Effect failure observed during teardown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShutdownCleanupFailure {
+    /// Failure classification.
+    pub kind: cordis_core::effect::EffectFailureKind,
+    /// Original failure diagnostic.
+    pub diagnostic: String,
+}
+
+/// Result of attempting to retire one executor domain after member teardown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShutdownDomainReceipt {
+    /// Exact opaque domain identity.
+    pub identity: ShutdownDomainIdentity,
+    /// Retained terminal outcome or outstanding membership.
+    pub outcome: ShutdownDomainOutcome,
+}
+
+/// Outcome of one executor-domain retirement request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ShutdownDomainOutcome {
+    /// The executor completed domain shutdown.
+    Shutdown,
+    /// Members outside the consumed roster still lease this domain.
+    Retained {
+        /// Number of remaining leases.
+        members: usize,
+    },
+    /// The executor returned a shutdown failure.
+    Failed {
+        /// Original failure diagnostic.
+        diagnostic: String,
+    },
+    /// The executor panicked while shutting down.
+    Panicked {
+        /// Contained panic diagnostic.
+        diagnostic: String,
+    },
 }
