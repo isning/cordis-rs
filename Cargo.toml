@@ -6,6 +6,7 @@ members = [
     "crates/cordis-executor",
     "crates/cordis-timer",
     "crates/cordis-loader",
+    "crates/cordis-wasm-prototype",
     "crates/cordis-package",
     "crates/cordis-js-exact-prototype",
     "examples/common",
@@ -47,6 +48,8 @@ sha2 = "0.10"
 trybuild = "1"
 loom = "0.7.2"
 criterion = { version = "0.8.2", default-features = false, features = ["async_tokio", "cargo_bench_support"] }
+wasmtime = { version = "=50.0.1", default-features = false, features = ["async", "component-model", "cranelift", "runtime", "std"] }
+wasmtime-wasi = { version = "=50.0.1", default-features = false, features = ["p2"] }
 
 [workspace.lints.rust]
 missing_docs = { level = "warn" }
