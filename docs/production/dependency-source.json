@@ -1,0 +1,1839 @@
+{
+  "schemaVersion": 1,
+  "parentIssue": 111,
+  "records": [
+    {
+      "ticket": "T001",
+      "issue": 112,
+      "title": "T001 — 固定 DSH 内置插件清单",
+      "build": "固定 DSH pin、标准组合、包身份、Host/client 入口和哈希。",
+      "acceptance": [
+        "固定 DSH pin、标准组合、包身份、Host/client 入口和哈希。",
+        "证据可重复生成，并记录固定版本与内容身份；不修改被观测源码。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": []
+    },
+    {
+      "ticket": "T002",
+      "issue": 113,
+      "title": "T002 — 记录官方 DSH 启动轨迹",
+      "build": "记录插件准备、启动顺序、依赖等待、Active/Pending/失败和关闭轨迹。",
+      "acceptance": [
+        "记录插件准备、启动顺序、依赖等待、Active/Pending/失败和关闭轨迹。",
+        "证据可重复生成，并记录固定版本与内容身份；不修改被观测源码。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T001"
+      ]
+    },
+    {
+      "ticket": "T003",
+      "issue": 114,
+      "title": "T003 — 记录官方 DSH 业务轨迹",
+      "build": "固定设置、会话、prompt、流式回复、工具动作和重启的官方行为。",
+      "acceptance": [
+        "固定设置、会话、prompt、流式回复、工具动作和重启的官方行为。",
+        "证据可重复生成，并记录固定版本与内容身份；不修改被观测源码。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T002"
+      ]
+    },
+    {
+      "ticket": "T004",
+      "issue": 115,
+      "title": "T004 — 导入官方 Cordis 公共语义 oracle",
+      "build": "把公共 API 行、fixture 和环境分类变成版本化测试输入。",
+      "acceptance": [
+        "把公共 API 行、fixture 和环境分类变成版本化测试输入。",
+        "证据可重复生成，并记录固定版本与内容身份；不修改被观测源码。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": []
+    },
+    {
+      "ticket": "T005",
+      "issue": 116,
+      "title": "T005 — 基线门：验证 fixture 与源码完整性",
+      "build": "自动证明后续运行使用相同源码、包图、fixture 和版本坐标。",
+      "acceptance": [
+        "自动证明后续运行使用相同源码、包图、fixture 和版本坐标。",
+        "证据可重复生成，并记录固定版本与内容身份；不修改被观测源码。",
+        "本阶段所有子票的验收均通过，并产出阶段报告、偏差与停止条件。"
+      ],
+      "approvedDependencies": [
+        "T001",
+        "T002",
+        "T003",
+        "T004"
+      ]
+    },
+    {
+      "ticket": "T006",
+      "issue": 117,
+      "title": "T006 — 增加实验性 PluginExecutor 接缝",
+      "build": "core 可接收 foreign definition，同时现有 Rust Plugin API 保持不变。",
+      "acceptance": [
+        "core 可接收 foreign definition，同时现有 Rust Plugin API 保持不变。",
+        "现有 native Cordis-rs 行为保持全绿；core 不引入 V8、WIT 或产品包格式依赖。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": []
+    },
+    {
+      "ticket": "T007",
+      "issue": 118,
+      "title": "T007 — FakeExecutor 启动第一个真实 Fiber",
+      "build": "一个 fake guest 从 prepare 进入 Active 并可正常 dispose。",
+      "acceptance": [
+        "一个 fake guest 从 prepare 进入 Active 并可正常 dispose。",
+        "现有 native Cordis-rs 行为保持全绿；core 不引入 V8、WIT 或产品包格式依赖。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T006"
+      ]
+    },
+    {
+      "ticket": "T008",
+      "issue": 119,
+      "title": "T008 — FakeExecutor 验证 Pending 收敛",
+      "build": "Service 缺失进入 Pending，出现后 Active，撤销后回到 Pending。",
+      "acceptance": [
+        "Service 缺失进入 Pending，出现后 Active，撤销后回到 Pending。",
+        "现有 native Cordis-rs 行为保持全绿；core 不引入 V8、WIT 或产品包格式依赖。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T007"
+      ]
+    },
+    {
+      "ticket": "T009",
+      "issue": 120,
+      "title": "T009 — 验证 instantiate/apply 失败回滚",
+      "build": "任一失败都不留下 Fiber、Service、listener、task 或 instance。",
+      "acceptance": [
+        "任一失败都不留下 Fiber、Service、listener、task 或 instance。",
+        "现有 native Cordis-rs 行为保持全绿；core 不引入 V8、WIT 或产品包格式依赖。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T007"
+      ]
+    },
+    {
+      "ticket": "T010",
+      "issue": 121,
+      "title": "T010 — 验证 instance 交付前取消",
+      "build": "被取消的启动不会获得发布权，也不会遗留执行器资源。",
+      "acceptance": [
+        "被取消的启动不会获得发布权，也不会遗留执行器资源。",
+        "现有 native Cordis-rs 行为保持全绿；core 不引入 V8、WIT 或产品包格式依赖。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T009"
+      ]
+    },
+    {
+      "ticket": "T011",
+      "issue": 122,
+      "title": "T011 — 验证 instance 交付后取消",
+      "build": "调用方 future 丢弃后 framework 仍完成终态清理。",
+      "acceptance": [
+        "调用方 future 丢弃后 framework 仍完成终态清理。",
+        "现有 native Cordis-rs 行为保持全绿；core 不引入 V8、WIT 或产品包格式依赖。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T010"
+      ]
+    },
+    {
+      "ticket": "T012",
+      "issue": 123,
+      "title": "T012 — 验证 generation-bound handle",
+      "build": "restart 后旧 Context、Service、callback 和 resource handle 稳定报 stale。",
+      "acceptance": [
+        "restart 后旧 Context、Service、callback 和 resource handle 稳定报 stale。",
+        "现有 native Cordis-rs 行为保持全绿；core 不引入 V8、WIT 或产品包格式依赖。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T011"
+      ]
+    },
+    {
+      "ticket": "T013",
+      "issue": 124,
+      "title": "T013 — 增加 SequentialLifo EffectGroup",
+      "build": "严格逆序、逐个等待、attempt-all，并记录全部失败。",
+      "acceptance": [
+        "严格逆序、逐个等待、attempt-all，并记录全部失败。",
+        "现有 native Cordis-rs 行为保持全绿；core 不引入 V8、WIT 或产品包格式依赖。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T006"
+      ]
+    },
+    {
+      "ticket": "T014",
+      "issue": 125,
+      "title": "T014 — 增加 ReverseStartConcurrentJoin EffectGroup",
+      "build": "逆序启动所有 disposer、并发等待，终态屏障等待全部完成。",
+      "acceptance": [
+        "逆序启动所有 disposer、并发等待，终态屏障等待全部完成。",
+        "现有 native Cordis-rs 行为保持全绿；core 不引入 V8、WIT 或产品包格式依赖。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T013"
+      ]
+    },
+    {
+      "ticket": "T015",
+      "issue": 126,
+      "title": "T015 — 增加 SyncDispatchSession",
+      "build": "core 负责选择、顺序、once claim 和 cursor，guest 执行期间不持锁。",
+      "acceptance": [
+        "core 负责选择、顺序、once claim 和 cursor，guest 执行期间不持锁。",
+        "现有 native Cordis-rs 行为保持全绿；core 不引入 V8、WIT 或产品包格式依赖。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T006"
+      ]
+    },
+    {
+      "ticket": "T016",
+      "issue": 127,
+      "title": "T016 — 核心门：验证原生行为无回归",
+      "build": "原生 Plugin、Event 和 Loader 行为全绿，core 不依赖具体执行引擎。",
+      "acceptance": [
+        "原生 Plugin、Event 和 Loader 行为全绿，core 不依赖具体执行引擎。",
+        "现有 native Cordis-rs 行为保持全绿；core 不引入 V8、WIT 或产品包格式依赖。",
+        "本阶段所有子票的验收均通过，并产出阶段报告、偏差与停止条件。"
+      ],
+      "approvedDependencies": [
+        "T006",
+        "T007",
+        "T008",
+        "T009",
+        "T010",
+        "T011",
+        "T012",
+        "T013",
+        "T014",
+        "T015"
+      ]
+    },
+    {
+      "ticket": "T017",
+      "issue": 128,
+      "title": "T017 — 定义统一语义 trace 格式",
+      "build": "official、fake、V8 和 Wasm 使用同一状态与调用轨迹结构。",
+      "acceptance": [
+        "official、fake、V8 和 Wasm 使用同一状态与调用轨迹结构。",
+        "同一 fixture source 可由 official 与 target runner 使用；不添加兼容 wrapper 或源码变换。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T004",
+        "T007"
+      ]
+    },
+    {
+      "ticket": "T018",
+      "issue": 129,
+      "title": "T018 — 建立官方 Cordis oracle runner",
+      "build": "运行未修改 fixture 并输出规范化官方轨迹。",
+      "acceptance": [
+        "运行未修改 fixture 并输出规范化官方轨迹。",
+        "同一 fixture source 可由 official 与 target runner 使用；不添加兼容 wrapper 或源码变换。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T017"
+      ]
+    },
+    {
+      "ticket": "T019",
+      "issue": 130,
+      "title": "T019 — 建立 Cordis-rs target runner",
+      "build": "相同 fixture 可交给不同 executor 并输出同形轨迹。",
+      "acceptance": [
+        "相同 fixture 可交给不同 executor 并输出同形轨迹。",
+        "同一 fixture source 可由 official 与 target runner 使用；不添加兼容 wrapper 或源码变换。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T017"
+      ]
+    },
+    {
+      "ticket": "T020",
+      "issue": 131,
+      "title": "T020 — 增加终态资源 ledger",
+      "build": "Fiber、occurrence、callback、task、handle、domain 和 Store 可核对归零。",
+      "acceptance": [
+        "Fiber、occurrence、callback、task、handle、domain 和 Store 可核对归零。",
+        "同一 fixture source 可由 official 与 target runner 使用；不添加兼容 wrapper 或源码变换。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T017"
+      ]
+    },
+    {
+      "ticket": "T021",
+      "issue": 132,
+      "title": "T021 — 读取现有 JavaScript 包元数据",
+      "build": "直接解析现有 package、exports、入口和依赖，不新增 manifest。",
+      "acceptance": [
+        "直接解析现有 package、exports、入口和依赖，不新增 manifest。",
+        "同一 fixture source 可由 official 与 target runner 使用；不添加兼容 wrapper 或源码变换。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T004"
+      ]
+    },
+    {
+      "ticket": "T022",
+      "issue": 133,
+      "title": "T022 — 准备 ESM 模块图与内容摘要",
+      "build": "形成可缓存模块图，并保留循环、动态入口和内容身份。",
+      "acceptance": [
+        "形成可缓存模块图，并保留循环、动态入口和内容身份。",
+        "同一 fixture source 可由 official 与 target runner 使用；不添加兼容 wrapper 或源码变换。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T021"
+      ]
+    },
+    {
+      "ticket": "T023",
+      "issue": 134,
+      "title": "T023 — 把未修改包接入一个 LoadPlan",
+      "build": "Loader 可解析一个真实 JS 包并产生正常 outcome。",
+      "acceptance": [
+        "Loader 可解析一个真实 JS 包并产生正常 outcome。",
+        "同一 fixture source 可由 official 与 target runner 使用；不添加兼容 wrapper 或源码变换。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T019",
+        "T022"
+      ]
+    },
+    {
+      "ticket": "T024",
+      "issue": 135,
+      "title": "T024 — 包加载门：禁止源码转换和 wrapper",
+      "build": "自动验证插件源码、imports、exports 和配置声明未被修改。",
+      "acceptance": [
+        "自动验证插件源码、imports、exports 和配置声明未被修改。",
+        "同一 fixture source 可由 official 与 target runner 使用；不添加兼容 wrapper 或源码变换。",
+        "本阶段所有子票的验收均通过，并产出阶段报告、偏差与停止条件。"
+      ],
+      "approvedDependencies": [
+        "T005",
+        "T017",
+        "T018",
+        "T019",
+        "T020",
+        "T021",
+        "T022",
+        "T023"
+      ]
+    },
+    {
+      "ticket": "T025",
+      "issue": 136,
+      "title": "T025 — 建立 V8 actor 生命周期",
+      "build": "actor 可启动、执行任务、处理中断并终态关闭。",
+      "acceptance": [
+        "actor 可启动、执行任务、处理中断并终态关闭。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T016",
+        "T023"
+      ]
+    },
+    {
+      "ticket": "T026",
+      "issue": 137,
+      "title": "T026 — 建立 Compatibility Domain lease",
+      "build": "多个插件共享指定 module/object identity，最后一个 lease 释放后关闭。",
+      "acceptance": [
+        "多个插件共享指定 module/object identity，最后一个 lease 释放后关闭。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T025"
+      ]
+    },
+    {
+      "ticket": "T027",
+      "issue": 138,
+      "title": "T027 — 提供虚拟 cordis 公共模块",
+      "build": "bare cordis 指向 Host facade，不加载官方 JavaScript 内核。",
+      "acceptance": [
+        "bare cordis 指向 Host facade，不加载官方 JavaScript 内核。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T026"
+      ]
+    },
+    {
+      "ticket": "T028",
+      "issue": 139,
+      "title": "T028 — 运行 function plugin",
+      "build": "一个未修改 function plugin 成为真实 Cordis-rs Fiber。",
+      "acceptance": [
+        "一个未修改 function plugin 成为真实 Cordis-rs Fiber。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T027"
+      ]
+    },
+    {
+      "ticket": "T029",
+      "issue": 140,
+      "title": "T029 — 运行 constructor 和 apply plugin",
+      "build": "三种官方组件形态产生一致生命周期。",
+      "acceptance": [
+        "三种官方组件形态产生一致生命周期。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T028"
+      ]
+    },
+    {
+      "ticket": "T030",
+      "issue": 141,
+      "title": "T030 — 对齐 Context Proxy 行为",
+      "build": "Context get、set、has、receiver 和 shadow 与官方一致。",
+      "acceptance": [
+        "Context get、set、has、receiver 和 shadow 与官方一致。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T029"
+      ]
+    },
+    {
+      "ticket": "T031",
+      "issue": 142,
+      "title": "T031 — 对齐 Context 静态 Symbols 与 root",
+      "build": "Context.is、公开 Symbols 和 Context.root 行为一致。",
+      "acceptance": [
+        "Context.is、公开 Symbols 和 Context.root 行为一致。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T030"
+      ]
+    },
+    {
+      "ticket": "T032",
+      "issue": 143,
+      "title": "T032 — 实现真正的 JavaScript new Context",
+      "build": "每次显式构造产生新的真实 Cordis-rs Runtime 和 Root。",
+      "acceptance": [
+        "每次显式构造产生新的真实 Cordis-rs Runtime 和 Root。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T031"
+      ]
+    },
+    {
+      "ticket": "T033",
+      "issue": 144,
+      "title": "T033 — 对齐 child plugin 与 Registry 身份",
+      "build": "use、inject 和 child plugin 创建真实 child Fiber。",
+      "acceptance": [
+        "use、inject 和 child plugin 创建真实 child Fiber。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T029",
+        "T032"
+      ]
+    },
+    {
+      "ticket": "T034",
+      "issue": 145,
+      "title": "T034 — 对齐 update、restart 与 replace",
+      "build": "generation 前进、replacement 和旧句柄失效符合官方行为。",
+      "acceptance": [
+        "generation 前进、replacement 和旧句柄失效符合官方行为。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T033",
+        "T012"
+      ]
+    },
+    {
+      "ticket": "T035",
+      "issue": 146,
+      "title": "T035 — 对齐 self-dispose",
+      "build": "插件可从自身 callback 安全 dispose，且不会双重清理。",
+      "acceptance": [
+        "插件可从自身 callback 安全 dispose，且不会双重清理。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T034"
+      ]
+    },
+    {
+      "ticket": "T036",
+      "issue": 147,
+      "title": "T036 — 保留普通 JS Service 对象身份",
+      "build": "provider 和 consumer 看到同一 V8 对象并保持严格相等。",
+      "acceptance": [
+        "provider 和 consumer 看到同一 V8 对象并保持严格相等。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T030"
+      ]
+    },
+    {
+      "ticket": "T037",
+      "issue": 148,
+      "title": "T037 — 保留 callable、class 与 Symbol Service",
+      "build": "调用、prototype、instanceof 和 Symbol identity 不丢失。",
+      "acceptance": [
+        "调用、prototype、instanceof 和 Symbol identity 不丢失。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T036"
+      ]
+    },
+    {
+      "ticket": "T038",
+      "issue": 149,
+      "title": "T038 — 对齐 mixin 与 configured inject",
+      "build": "mixin、必选和可选依赖及配置注入符合官方行为。",
+      "acceptance": [
+        "mixin、必选和可选依赖及配置注入符合官方行为。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T037"
+      ]
+    },
+    {
+      "ticket": "T039",
+      "issue": 150,
+      "title": "T039 — 对齐 Service 撤销与重启",
+      "build": "consumer 重新 Pending，旧 occurrence 不绑定到新 provider。",
+      "acceptance": [
+        "consumer 重新 Pending，旧 occurrence 不绑定到新 provider。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T038",
+        "T012"
+      ]
+    },
+    {
+      "ticket": "T040",
+      "issue": 151,
+      "title": "T040 — 对齐 emit、parallel 与 serial",
+      "build": "返回值、Promise settlement、顺序和异常传播一致。",
+      "acceptance": [
+        "返回值、Promise settlement、顺序和异常传播一致。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T025",
+        "T015"
+      ]
+    },
+    {
+      "ticket": "T041",
+      "issue": 152,
+      "title": "T041 — 对齐 bail 与 waterfall",
+      "build": "同一个 SyncDispatchSession 正确处理 Answer、Miss 和 accumulator。",
+      "acceptance": [
+        "同一个 SyncDispatchSession 正确处理 Answer、Miss 和 accumulator。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T040"
+      ]
+    },
+    {
+      "ticket": "T042",
+      "issue": 153,
+      "title": "T042 — 对齐 on、once、prepend 与 routing",
+      "build": "listener 过滤、顺序和一次性 claim 与官方一致。",
+      "acceptance": [
+        "listener 过滤、顺序和一次性 claim 与官方一致。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T040"
+      ]
+    },
+    {
+      "ticket": "T043",
+      "issue": 154,
+      "title": "T043 — 对齐嵌套 dispatch 与 listener mutation",
+      "build": "callback 内新增、删除和再次 dispatch 不破坏 cursor。",
+      "acceptance": [
+        "callback 内新增、删除和再次 dispatch 不破坏 cursor。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T041",
+        "T042"
+      ]
+    },
+    {
+      "ticket": "T044",
+      "issue": 155,
+      "title": "T044 — 对齐 around 与 next 单次语义",
+      "build": "double-next 和 stale-next 在相同阶段失败。",
+      "acceptance": [
+        "double-next 和 stale-next 在相同阶段失败。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T043"
+      ]
+    },
+    {
+      "ticket": "T045",
+      "issue": 156,
+      "title": "T045 — 对齐 Event throw、rejection 与 AggregateError",
+      "build": "同步 throw、异步 rejection 和聚合失败形状一致。",
+      "acceptance": [
+        "同步 throw、异步 rejection 和聚合失败形状一致。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T043"
+      ]
+    },
+    {
+      "ticket": "T046",
+      "issue": 157,
+      "title": "T046 — 对齐 disposer 与 Promise Effect",
+      "build": "apply 返回 disposer 或 Promise 时产生官方清理轨迹。",
+      "acceptance": [
+        "apply 返回 disposer 或 Promise 时产生官方清理轨迹。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T029",
+        "T013",
+        "T014"
+      ]
+    },
+    {
+      "ticket": "T047",
+      "issue": 158,
+      "title": "T047 — 对齐 sync/async iterator Effect",
+      "build": "iterator 推进、取消和关闭语义与官方一致。",
+      "acceptance": [
+        "iterator 推进、取消和关闭语义与官方一致。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T046"
+      ]
+    },
+    {
+      "ticket": "T048",
+      "issue": 159,
+      "title": "T048 — 对齐 lifecycle cleanup",
+      "build": "update、restart、replace 和 dispose 都使用 core EffectGroup。",
+      "acceptance": [
+        "update、restart、replace 和 dispose 都使用 core EffectGroup。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T034",
+        "T035",
+        "T047"
+      ]
+    },
+    {
+      "ticket": "T049",
+      "issue": 160,
+      "title": "T049 — 对齐 Config 与 Standard Schema",
+      "build": "validation、default 和错误阶段与官方一致。",
+      "acceptance": [
+        "validation、default 和错误阶段与官方一致。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T029"
+      ]
+    },
+    {
+      "ticket": "T050",
+      "issue": 161,
+      "title": "T050 — 对齐 ESM cycle 与 singleton",
+      "build": "循环引用和共享 import 保留官方 module identity。",
+      "acceptance": [
+        "循环引用和共享 import 保留官方 module identity。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T022",
+        "T025"
+      ]
+    },
+    {
+      "ticket": "T051",
+      "issue": 162,
+      "title": "T051 — 对齐 top-level await 与 dynamic import",
+      "build": "允许路径正常结算，拒绝路径产生明确环境诊断。",
+      "acceptance": [
+        "允许路径正常结算，拒绝路径产生明确环境诊断。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T050"
+      ]
+    },
+    {
+      "ticket": "T052",
+      "issue": 163,
+      "title": "T052 — 对齐公开 Error prototype 与 rejection shape",
+      "build": "name、message、prototype、enumerability 和 rejection 一致。",
+      "acceptance": [
+        "name、message、prototype、enumerability 和 rejection 一致。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T045",
+        "T048",
+        "T049"
+      ]
+    },
+    {
+      "ticket": "T053",
+      "issue": 164,
+      "title": "T053 — 增加 source-map 诊断而不改 guest error",
+      "build": "Host 可定位源码，插件看到的 error 对象保持不变。",
+      "acceptance": [
+        "Host 可定位源码，插件看到的 error 对象保持不变。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T052"
+      ]
+    },
+    {
+      "ticket": "T054",
+      "issue": 165,
+      "title": "T054 — JS 精确兼容门：关闭 minimal profile",
+      "build": "公共兼容闭包的强制行全部通过，否则不声明 exact。",
+      "acceptance": [
+        "公共兼容闭包的强制行全部通过，否则不声明 exact。",
+        "官方 runtime 与 Cordis-rs 对该行为的值、身份、顺序、错误与终态轨迹一致，且不存在 shadow JavaScript authority。",
+        "本阶段所有子票的验收均通过，并产出阶段报告、偏差与停止条件。"
+      ],
+      "approvedDependencies": [
+        "T018",
+        "T019",
+        "T020",
+        "T024",
+        "T025",
+        "T026",
+        "T027",
+        "T028",
+        "T029",
+        "T030",
+        "T031",
+        "T032",
+        "T033",
+        "T034",
+        "T035",
+        "T036",
+        "T037",
+        "T038",
+        "T039",
+        "T040",
+        "T041",
+        "T042",
+        "T043",
+        "T044",
+        "T045",
+        "T046",
+        "T047",
+        "T048",
+        "T049",
+        "T050",
+        "T051",
+        "T052",
+        "T053"
+      ]
+    },
+    {
+      "ticket": "T055",
+      "issue": 166,
+      "title": "T055 — 提供 timers、microtask、URL 与 Abort 能力",
+      "build": "一个真实 DSH 插件可使用这些能力启动和关闭。",
+      "acceptance": [
+        "一个真实 DSH 插件可使用这些能力启动和关闭。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T054",
+        "T002"
+      ]
+    },
+    {
+      "ticket": "T056",
+      "issue": 167,
+      "title": "T056 — 提供 fetch、stream、Blob 与 FormData",
+      "build": "DSH 插件通过标准 Web 风格数据 API 完成一次真实调用。",
+      "acceptance": [
+        "DSH 插件通过标准 Web 风格数据 API 完成一次真实调用。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T055"
+      ]
+    },
+    {
+      "ticket": "T057",
+      "issue": 168,
+      "title": "T057 — 提供 crypto 与随机能力",
+      "build": "DSH 身份或摘要路径使用显式授权的 crypto 能力。",
+      "acceptance": [
+        "DSH 身份或摘要路径使用显式授权的 crypto 能力。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T055"
+      ]
+    },
+    {
+      "ticket": "T058",
+      "issue": 169,
+      "title": "T058 — 提供 filesystem 与 path 能力",
+      "build": "DSH 配置或资源插件通过 profile 访问受控文件路径。",
+      "acceptance": [
+        "DSH 配置或资源插件通过 profile 访问受控文件路径。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T055"
+      ]
+    },
+    {
+      "ticket": "T059",
+      "issue": 170,
+      "title": "T059 — 提供 process、env 与模块解析能力",
+      "build": "插件读取声明环境并加载现有 Node package，不改源码。",
+      "acceptance": [
+        "插件读取声明环境并加载现有 Node package，不改源码。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T058"
+      ]
+    },
+    {
+      "ticket": "T060",
+      "issue": 171,
+      "title": "T060 — 提供 HTTP server 能力",
+      "build": "Rust Host 中的原始 DSH WebServer 插件开始监听和响应。",
+      "acceptance": [
+        "Rust Host 中的原始 DSH WebServer 插件开始监听和响应。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T056",
+        "T059"
+      ]
+    },
+    {
+      "ticket": "T061",
+      "issue": 172,
+      "title": "T061 — 提供 WebSocket 与长连接能力",
+      "build": "原始 Connection 和 Event 路径建立并正常关闭。",
+      "acceptance": [
+        "原始 Connection 和 Event 路径建立并正常关闭。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T060"
+      ]
+    },
+    {
+      "ticket": "T062",
+      "issue": 173,
+      "title": "T062 — 准备完整 DSH 内置 package graph",
+      "build": "标准组合全部成为 prepared targets，无手工筛选。",
+      "acceptance": [
+        "标准组合全部成为 prepared targets，无手工筛选。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T001",
+        "T057",
+        "T058",
+        "T059",
+        "T060",
+        "T061"
+      ]
+    },
+    {
+      "ticket": "T063",
+      "issue": 174,
+      "title": "T063 — 启动第一个原始 DSH Host 插件",
+      "build": "未修改插件在 Rust-owned Runtime 中成为 Active。",
+      "acceptance": [
+        "未修改插件在 Rust-owned Runtime 中成为 Active。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T062"
+      ]
+    },
+    {
+      "ticket": "T064",
+      "issue": 175,
+      "title": "T064 — 收敛完整 DSH Host 依赖图",
+      "build": "所有插件达到可解释的 Active、Pending 或失败状态。",
+      "acceptance": [
+        "所有插件达到可解释的 Active、Pending 或失败状态。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T063"
+      ]
+    },
+    {
+      "ticket": "T065",
+      "issue": 176,
+      "title": "T065 — 加载完整内置 Host 组合",
+      "build": "标准内置组合没有因 Rust Host 被替换成测试 roster。",
+      "acceptance": [
+        "标准内置组合没有因 Rust Host 被替换成测试 roster。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T064"
+      ]
+    },
+    {
+      "ticket": "T066",
+      "issue": 177,
+      "title": "T066 — 提供 boot manifest 与 client graph",
+      "build": "官方客户端可获得原始启动清单和 client package 图。",
+      "acceptance": [
+        "官方客户端可获得原始启动清单和 client package 图。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T065"
+      ]
+    },
+    {
+      "ticket": "T067",
+      "issue": 178,
+      "title": "T067 — 服务官方静态 client bundles",
+      "build": "浏览器加载原始 DSH React 客户端，不重新实现 UI。",
+      "acceptance": [
+        "浏览器加载原始 DSH React 客户端，不重新实现 UI。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T066"
+      ]
+    },
+    {
+      "ticket": "T068",
+      "issue": 179,
+      "title": "T068 — 打通原始认证与 Connection",
+      "build": "浏览器凭据、Peer 和连接生命周期通过原始插件工作。",
+      "acceptance": [
+        "浏览器凭据、Peer 和连接生命周期通过原始插件工作。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T067"
+      ]
+    },
+    {
+      "ticket": "T069",
+      "issue": 180,
+      "title": "T069 — 打通 RPC Gateway",
+      "build": "一个真实只读 Remote 调用成功，错误保留原始形状。",
+      "acceptance": [
+        "一个真实只读 Remote 调用成功，错误保留原始形状。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T068"
+      ]
+    },
+    {
+      "ticket": "T070",
+      "issue": 181,
+      "title": "T070 — 打通事件流与重连",
+      "build": "浏览器收到真实事件，连接中断后按原语义恢复。",
+      "acceptance": [
+        "浏览器收到真实事件，连接中断后按原语义恢复。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T068"
+      ]
+    },
+    {
+      "ticket": "T071",
+      "issue": 182,
+      "title": "T071 — 打通 Settings describe/read",
+      "build": "官方 Settings UI 显示真实配置模型。",
+      "acceptance": [
+        "官方 Settings UI 显示真实配置模型。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T069"
+      ]
+    },
+    {
+      "ticket": "T072",
+      "issue": 183,
+      "title": "T072 — 打通 Settings mutate/validation",
+      "build": "官方 UI 写入、revision 冲突和验证错误均正确。",
+      "acceptance": [
+        "官方 UI 写入、revision 冲突和验证错误均正确。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T071"
+      ]
+    },
+    {
+      "ticket": "T073",
+      "issue": 184,
+      "title": "T073 — 验证配置持久化与 Host 重启",
+      "build": "重启 Rust Host 后配置恢复，旧 Runtime 不残留。",
+      "acceptance": [
+        "重启 Rust Host 后配置恢复，旧 Runtime 不残留。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T072"
+      ]
+    },
+    {
+      "ticket": "T074",
+      "issue": 185,
+      "title": "T074 — 打通 Session list/create/history",
+      "build": "官方 UI 完成会话创建、列表和历史显示。",
+      "acceptance": [
+        "官方 UI 完成会话创建、列表和历史显示。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T069",
+        "T070"
+      ]
+    },
+    {
+      "ticket": "T075",
+      "issue": 186,
+      "title": "T075 — 打通 prompt 与 receipt",
+      "build": "composer 提交一次消息并获得原始 requestId 和 receipt。",
+      "acceptance": [
+        "composer 提交一次消息并获得原始 requestId 和 receipt。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T074"
+      ]
+    },
+    {
+      "ticket": "T076",
+      "issue": 187,
+      "title": "T076 — 打通确定性流式模型回复",
+      "build": "mock 只替换外部模型，原始 Agent、Session 和 Event 全部参与。",
+      "acceptance": [
+        "mock 只替换外部模型，原始 Agent、Session 和 Event 全部参与。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T075"
+      ]
+    },
+    {
+      "ticket": "T077",
+      "issue": 188,
+      "title": "T077 — 打通 workspace 与文件读取",
+      "build": "官方 UI 浏览真实 workspace 文件并处理错误。",
+      "acceptance": [
+        "官方 UI 浏览真实 workspace 文件并处理错误。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T069"
+      ]
+    },
+    {
+      "ticket": "T078",
+      "issue": 189,
+      "title": "T078 — 打通文件上传与下载",
+      "build": "字节保持一致，失败不会产生假成功。",
+      "acceptance": [
+        "字节保持一致，失败不会产生假成功。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T077"
+      ]
+    },
+    {
+      "ticket": "T079",
+      "issue": 190,
+      "title": "T079 — 打通 terminal 与 shell",
+      "build": "原始 Terminal UI 执行受控 shell 交互并关闭 stream。",
+      "acceptance": [
+        "原始 Terminal UI 执行受控 shell 交互并关闭 stream。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T069",
+        "T070"
+      ]
+    },
+    {
+      "ticket": "T080",
+      "issue": 191,
+      "title": "T080 — 打通插件管理与懒加载 UI",
+      "build": "原始插件页和至少一个 lazy chunk 完整工作。",
+      "acceptance": [
+        "原始插件页和至少一个 lazy chunk 完整工作。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T067",
+        "T069"
+      ]
+    },
+    {
+      "ticket": "T081",
+      "issue": 192,
+      "title": "T081 — 打通工具、子代理与 interaction",
+      "build": "工具、子代理或审批事件通过原始服务显示和结算。",
+      "acceptance": [
+        "工具、子代理或审批事件通过原始服务显示和结算。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T074",
+        "T076"
+      ]
+    },
+    {
+      "ticket": "T082",
+      "issue": 193,
+      "title": "T082 — DSH 功能门：完整组合正常重启和关闭",
+      "build": "全部内置条目有记录，正常重启，最终资源归零。",
+      "acceptance": [
+        "全部内置条目有记录，正常重启，最终资源归零。",
+        "验收使用未修改的 DSH 内置插件；缺失环境能力通过显式 profile/adapter 暴露，不在插件中打补丁。",
+        "本阶段所有子票的验收均通过，并产出阶段报告、偏差与停止条件。"
+      ],
+      "approvedDependencies": [
+        "T055",
+        "T056",
+        "T057",
+        "T058",
+        "T059",
+        "T060",
+        "T061",
+        "T062",
+        "T063",
+        "T064",
+        "T065",
+        "T066",
+        "T067",
+        "T068",
+        "T069",
+        "T070",
+        "T071",
+        "T072",
+        "T073",
+        "T074",
+        "T075",
+        "T076",
+        "T077",
+        "T078",
+        "T079",
+        "T080",
+        "T081"
+      ]
+    },
+    {
+      "ticket": "T083",
+      "issue": 194,
+      "title": "T083 — 固定 WIT world 与版本坐标",
+      "build": "plugin descriptor、Context、Service、Event 和 Effect contract 可生成绑定。",
+      "acceptance": [
+        "plugin descriptor、Context、Service、Event 和 Effect contract 可生成绑定。",
+        "验收使用真实 Component 和 generation ownership；结束后 Store、instance、handle 与资源归零。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T016"
+      ]
+    },
+    {
+      "ticket": "T084",
+      "issue": 195,
+      "title": "T084 — 建立共享 Engine 和 generation Store",
+      "build": "每代 fresh Store 和 instance，Engine 可安全共享。",
+      "acceptance": [
+        "每代 fresh Store 和 instance，Engine 可安全共享。",
+        "验收使用真实 Component 和 generation ownership；结束后 Store、instance、handle 与资源归零。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T083"
+      ]
+    },
+    {
+      "ticket": "T085",
+      "issue": 196,
+      "title": "T085 — 运行第一个 Component plugin",
+      "build": "Component 经同一 Loader 成为真实 Fiber。",
+      "acceptance": [
+        "Component 经同一 Loader 成为真实 Fiber。",
+        "验收使用真实 Component 和 generation ownership；结束后 Store、instance、handle 与资源归零。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T084"
+      ]
+    },
+    {
+      "ticket": "T086",
+      "issue": 197,
+      "title": "T086 — 打通 Component Service consume/provide",
+      "build": "typed request/response 经过唯一 ServiceStore。",
+      "acceptance": [
+        "typed request/response 经过唯一 ServiceStore。",
+        "验收使用真实 Component 和 generation ownership；结束后 Store、instance、handle 与资源归零。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T085"
+      ]
+    },
+    {
+      "ticket": "T087",
+      "issue": 198,
+      "title": "T087 — 打通 Component Event callback/query",
+      "build": "observer、query 和 waterfall callback 使用同一 EventStore。",
+      "acceptance": [
+        "observer、query 和 waterfall callback 使用同一 EventStore。",
+        "验收使用真实 Component 和 generation ownership；结束后 Store、instance、handle 与资源归零。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T085",
+        "T015"
+      ]
+    },
+    {
+      "ticket": "T088",
+      "issue": 199,
+      "title": "T088 — 打通 Component Effect 与 resource cleanup",
+      "build": "guest disposer、resource 和 Store 按 generation 终态释放。",
+      "acceptance": [
+        "guest disposer、resource 和 Store 按 generation 终态释放。",
+        "验收使用真实 Component 和 generation ownership；结束后 Store、instance、handle 与资源归零。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T086",
+        "T087"
+      ]
+    },
+    {
+      "ticket": "T089",
+      "issue": 200,
+      "title": "T089 — 验证未授权 WASI 能力拒绝",
+      "build": "未声明 filesystem、network 和 clock 等能力在执行前失败。",
+      "acceptance": [
+        "未声明 filesystem、network 和 clock 等能力在执行前失败。",
+        "验收使用真实 Component 和 generation ownership；结束后 Store、instance、handle 与资源归零。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T085"
+      ]
+    },
+    {
+      "ticket": "T090",
+      "issue": 201,
+      "title": "T090 — 验证 memory、fuel、epoch 与 handle 预算",
+      "build": "每个预算均能独立触发稳定诊断。",
+      "acceptance": [
+        "每个预算均能独立触发稳定诊断。",
+        "验收使用真实 Component 和 generation ownership；结束后 Store、instance、handle 与资源归零。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T085"
+      ]
+    },
+    {
+      "ticket": "T091",
+      "issue": 202,
+      "title": "T091 — 验证第二种 guest language",
+      "build": "非 Rust Component 使用相同 WIT 与语义断言。",
+      "acceptance": [
+        "非 Rust Component 使用相同 WIT 与语义断言。",
+        "验收使用真实 Component 和 generation ownership；结束后 Store、instance、handle 与资源归零。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T086",
+        "T087",
+        "T088",
+        "T089",
+        "T090"
+      ]
+    },
+    {
+      "ticket": "T092",
+      "issue": 203,
+      "title": "T092 — Wasm 门：生命周期与资源归零",
+      "build": "trap、cancel 和 restart 后无 Store、instance 或 resource 泄漏。",
+      "acceptance": [
+        "trap、cancel 和 restart 后无 Store、instance 或 resource 泄漏。",
+        "验收使用真实 Component 和 generation ownership；结束后 Store、instance、handle 与资源归零。",
+        "本阶段所有子票的验收均通过，并产出阶段报告、偏差与停止条件。"
+      ],
+      "approvedDependencies": [
+        "T083",
+        "T084",
+        "T085",
+        "T086",
+        "T087",
+        "T088",
+        "T089",
+        "T090",
+        "T091"
+      ]
+    },
+    {
+      "ticket": "T093",
+      "issue": 204,
+      "title": "T093 — 固定 portable contract schema 与 codegen",
+      "build": "record、variant、bytes、error、resource、future 和 stream 可生成端点。",
+      "acceptance": [
+        "record、variant、bytes、error、resource、future 和 stream 可生成端点。",
+        "互操作使用显式 versioned contract，不使用隐式 JSON、name-only bridge 或跨引擎裸 handle。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T054",
+        "T092"
+      ]
+    },
+    {
+      "ticket": "T094",
+      "issue": 205,
+      "title": "T094 — 验证 Rust provider 到 JS consumer",
+      "build": "typed Service 与 Event 走唯一 owner，不使用隐式 bridge。",
+      "acceptance": [
+        "typed Service 与 Event 走唯一 owner，不使用隐式 bridge。",
+        "互操作使用显式 versioned contract，不使用隐式 JSON、name-only bridge 或跨引擎裸 handle。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T093"
+      ]
+    },
+    {
+      "ticket": "T095",
+      "issue": 206,
+      "title": "T095 — 验证 JS provider 到 Rust consumer",
+      "build": "显式 portable adapter 工作，同时 JS 本地对象保持 identity。",
+      "acceptance": [
+        "显式 portable adapter 工作，同时 JS 本地对象保持 identity。",
+        "互操作使用显式 versioned contract，不使用隐式 JSON、name-only bridge 或跨引擎裸 handle。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T093"
+      ]
+    },
+    {
+      "ticket": "T096",
+      "issue": 207,
+      "title": "T096 — 验证 Rust 与 Wasm 双向互操作",
+      "build": "双向 Service 和 Event 使用同一 contract assertion。",
+      "acceptance": [
+        "双向 Service 和 Event 使用同一 contract assertion。",
+        "互操作使用显式 versioned contract，不使用隐式 JSON、name-only bridge 或跨引擎裸 handle。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T093"
+      ]
+    },
+    {
+      "ticket": "T097",
+      "issue": 208,
+      "title": "T097 — 验证 JS 与 Wasm 双向互操作",
+      "build": "双向调用不泄露 V8 handle 或 Wasmtime Store。",
+      "acceptance": [
+        "双向调用不泄露 V8 handle 或 Wasmtime Store。",
+        "互操作使用显式 versioned contract，不使用隐式 JSON、name-only bridge 或跨引擎裸 handle。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T093"
+      ]
+    },
+    {
+      "ticket": "T098",
+      "issue": 209,
+      "title": "T098 — 验证 resource、future 与 stream 所有权",
+      "build": "transfer、cancel、close 和 stale reference 行为一致。",
+      "acceptance": [
+        "transfer、cancel、close 和 stale reference 行为一致。",
+        "互操作使用显式 versioned contract，不使用隐式 JSON、name-only bridge 或跨引擎裸 handle。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T094",
+        "T095",
+        "T096",
+        "T097"
+      ]
+    },
+    {
+      "ticket": "T099",
+      "issue": 210,
+      "title": "T099 — 验证 backpressure 与调用取消",
+      "build": "慢 consumer、取消和 provider withdrawal 不丢失终态。",
+      "acceptance": [
+        "慢 consumer、取消和 provider withdrawal 不丢失终态。",
+        "互操作使用显式 versioned contract，不使用隐式 JSON、name-only bridge 或跨引擎裸 handle。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T098"
+      ]
+    },
+    {
+      "ticket": "T100",
+      "issue": 211,
+      "title": "T100 — 验证 contract mismatch 与 generation stale",
+      "build": "mismatch 在值工作前失败，旧引用不会重绑定。",
+      "acceptance": [
+        "mismatch 在值工作前失败，旧引用不会重绑定。",
+        "互操作使用显式 versioned contract，不使用隐式 JSON、name-only bridge 或跨引擎裸 handle。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T094",
+        "T095",
+        "T096",
+        "T097",
+        "T098",
+        "T099"
+      ]
+    },
+    {
+      "ticket": "T101",
+      "issue": 212,
+      "title": "T101 — 互操作门：跑完全部语言排列",
+      "build": "每个 provider 和 consumer 组合共享同一断言并归零。",
+      "acceptance": [
+        "每个 provider 和 consumer 组合共享同一断言并归零。",
+        "互操作使用显式 versioned contract，不使用隐式 JSON、name-only bridge 或跨引擎裸 handle。",
+        "本阶段所有子票的验收均通过，并产出阶段报告、偏差与停止条件。"
+      ],
+      "approvedDependencies": [
+        "T093",
+        "T094",
+        "T095",
+        "T096",
+        "T097",
+        "T098",
+        "T099",
+        "T100"
+      ]
+    },
+    {
+      "ticket": "T102",
+      "issue": 213,
+      "title": "T102 — 建立确定性 race barrier harness",
+      "build": "不用 sleep 控制 prepare、commit、callback 和 cleanup 时点。",
+      "acceptance": [
+        "不用 sleep 控制 prepare、commit、callback 和 cleanup 时点。",
+        "测试使用确定性 barrier，不依赖 wall-clock sleep；结束后无 stale publication、双重清理或资源泄漏。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T082",
+        "T101"
+      ]
+    },
+    {
+      "ticket": "T103",
+      "issue": 214,
+      "title": "T103 — 验证 prepare/instantiate/apply 取消竞态",
+      "build": "每个取消点都达到唯一终态。",
+      "acceptance": [
+        "每个取消点都达到唯一终态。",
+        "测试使用确定性 barrier，不依赖 wall-clock sleep；结束后无 stale publication、双重清理或资源泄漏。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T102"
+      ]
+    },
+    {
+      "ticket": "T104",
+      "issue": 215,
+      "title": "T104 — 验证 update/restart/dispose/era 竞态",
+      "build": "旧 generation 无法晚发布。",
+      "acceptance": [
+        "旧 generation 无法晚发布。",
+        "测试使用确定性 barrier，不依赖 wall-clock sleep；结束后无 stale publication、双重清理或资源泄漏。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T102"
+      ]
+    },
+    {
+      "ticket": "T105",
+      "issue": 216,
+      "title": "T105 — 验证 provider drift 与调用结算竞态",
+      "build": "结果不会错误绑定到新 occurrence。",
+      "acceptance": [
+        "结果不会错误绑定到新 occurrence。",
+        "测试使用确定性 barrier，不依赖 wall-clock sleep；结束后无 stale publication、双重清理或资源泄漏。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T102"
+      ]
+    },
+    {
+      "ticket": "T106",
+      "issue": 217,
+      "title": "T106 — 验证 listener removal、once 与 reentry 竞态",
+      "build": "claim、cursor 和 nested dispatch 不重复消费。",
+      "acceptance": [
+        "claim、cursor 和 nested dispatch 不重复消费。",
+        "测试使用确定性 barrier，不依赖 wall-clock sleep；结束后无 stale publication、双重清理或资源泄漏。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T102"
+      ]
+    },
+    {
+      "ticket": "T107",
+      "issue": 218,
+      "title": "T107 — 验证 manual dispose 与 group drain 竞态",
+      "build": "disposer 最多执行一次。",
+      "acceptance": [
+        "disposer 最多执行一次。",
+        "测试使用确定性 barrier，不依赖 wall-clock sleep；结束后无 stale publication、双重清理或资源泄漏。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T102"
+      ]
+    },
+    {
+      "ticket": "T108",
+      "issue": 219,
+      "title": "T108 — 验证并发 cleanup failure 与 timeout",
+      "build": "所有 child 都被尝试，全部错误保留，终态屏障结束。",
+      "acceptance": [
+        "所有 child 都被尝试，全部错误保留，终态屏障结束。",
+        "测试使用确定性 barrier，不依赖 wall-clock sleep；结束后无 stale publication、双重清理或资源泄漏。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T102"
+      ]
+    },
+    {
+      "ticket": "T109",
+      "issue": 220,
+      "title": "T109 — 验证 JavaScript 无限循环与 isolate poisoning",
+      "build": "apply、callback 和 disposer 中断后 isolate 不复用。",
+      "acceptance": [
+        "apply、callback 和 disposer 中断后 isolate 不复用。",
+        "测试使用确定性 barrier，不依赖 wall-clock sleep；结束后无 stale publication、双重清理或资源泄漏。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T103"
+      ]
+    },
+    {
+      "ticket": "T110",
+      "issue": 221,
+      "title": "T110 — 验证 Wasm trap 与预算耗尽隔离",
+      "build": "一个 Store 失败不影响共享 Engine 的其他 Component。",
+      "acceptance": [
+        "一个 Store 失败不影响共享 Engine 的其他 Component。",
+        "测试使用确定性 barrier，不依赖 wall-clock sleep；结束后无 stale publication、双重清理或资源泄漏。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T103"
+      ]
+    },
+    {
+      "ticket": "T111",
+      "issue": 222,
+      "title": "T111 — 验证 policy revoke 与 authority stale",
+      "build": "revoke 后旧 generation 不能继续调用 Host。",
+      "acceptance": [
+        "revoke 后旧 generation 不能继续调用 Host。",
+        "测试使用确定性 barrier，不依赖 wall-clock sleep；结束后无 stale publication、双重清理或资源泄漏。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T102"
+      ]
+    },
+    {
+      "ticket": "T112",
+      "issue": 223,
+      "title": "T112 — 验证 observation failure 不影响运行",
+      "build": "观察者和诊断失败不会改变源生命周期。",
+      "acceptance": [
+        "观察者和诊断失败不会改变源生命周期。",
+        "测试使用确定性 barrier，不依赖 wall-clock sleep；结束后无 stale publication、双重清理或资源泄漏。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T102"
+      ]
+    },
+    {
+      "ticket": "T113",
+      "issue": 224,
+      "title": "T113 — 硬化门：所有执行器终态资源归零",
+      "build": "压力运行无双重清理、晚发布、死锁或 resident object。",
+      "acceptance": [
+        "压力运行无双重清理、晚发布、死锁或 resident object。",
+        "测试使用确定性 barrier，不依赖 wall-clock sleep；结束后无 stale publication、双重清理或资源泄漏。",
+        "本阶段所有子票的验收均通过，并产出阶段报告、偏差与停止条件。"
+      ],
+      "approvedDependencies": [
+        "T102",
+        "T103",
+        "T104",
+        "T105",
+        "T106",
+        "T107",
+        "T108",
+        "T109",
+        "T110",
+        "T111",
+        "T112"
+      ]
+    },
+    {
+      "ticket": "T114",
+      "issue": 225,
+      "title": "T114 — 自动生成版本化 conformance matrix",
+      "build": "每个声明指向 profile、平台、官方轨迹、目标轨迹和 owner test。",
+      "acceptance": [
+        "每个声明指向 profile、平台、官方轨迹、目标轨迹和 owner test。",
+        "所有声明可追溯到版本化证据；mandatory exact 行不能通过 waiver 标记为绿色。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T054",
+        "T092",
+        "T101",
+        "T113"
+      ]
+    },
+    {
+      "ticket": "T115",
+      "issue": 226,
+      "title": "T115 — 验证 MSRV、OS/arch 与构建缓存",
+      "build": "每个宣称平台具备可复现构建和明确缺口。",
+      "acceptance": [
+        "每个宣称平台具备可复现构建和明确缺口。",
+        "所有声明可追溯到版本化证据；mandatory exact 行不能通过 waiver 标记为绿色。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T114"
+      ]
+    },
+    {
+      "ticket": "T116",
+      "issue": 227,
+      "title": "T116 — 记录性能与资源基线",
+      "build": "记录 actor、Runtime、apply、bridge、RSS、中断和 cleanup 指标。",
+      "acceptance": [
+        "记录 actor、Runtime、apply、bridge、RSS、中断和 cleanup 指标。",
+        "所有声明可追溯到版本化证据；mandatory exact 行不能通过 waiver 标记为绿色。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T114"
+      ]
+    },
+    {
+      "ticket": "T117",
+      "issue": 228,
+      "title": "T117 — 完成 Rust DSH 全量差分验收",
+      "build": "官方 DSH 与 Rust DSH 跑相同流程，全部内置插件未修改且无跳过。",
+      "acceptance": [
+        "官方 DSH 与 Rust DSH 跑相同流程，全部内置插件未修改且无跳过。",
+        "所有声明可追溯到版本化证据；mandatory exact 行不能通过 waiver 标记为绿色。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T003",
+        "T005",
+        "T082",
+        "T113",
+        "T114",
+        "T115",
+        "T116"
+      ]
+    },
+    {
+      "ticket": "T118",
+      "issue": 229,
+      "title": "T118 — 生成兼容 manifest 与偏差报告",
+      "build": "固定 Cordis、环境、V8、WIT 和 DSH 坐标及全部偏差。",
+      "acceptance": [
+        "固定 Cordis、环境、V8、WIT 和 DSH 坐标及全部偏差。",
+        "所有声明可追溯到版本化证据；mandatory exact 行不能通过 waiver 标记为绿色。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T117"
+      ]
+    },
+    {
+      "ticket": "T119",
+      "issue": 230,
+      "title": "T119 — 生成可复现 Rust DSH artifact",
+      "build": "Rust-owned Host、原始插件图和官方 Web client 可复现构建。",
+      "acceptance": [
+        "Rust-owned Host、原始插件图和官方 Web client 可复现构建。",
+        "所有声明可追溯到版本化证据；mandatory exact 行不能通过 waiver 标记为绿色。",
+        "提供聚焦的自动化验证或可重复证据，并记录失败时的精确阶段和终态。"
+      ],
+      "approvedDependencies": [
+        "T117",
+        "T118"
+      ]
+    },
+    {
+      "ticket": "T120",
+      "issue": 231,
+      "title": "T120 — 发布门：安全、升级与维护交付",
+      "build": "明确 exact/restricted 边界、升级流程、停止条件和回滚方式。",
+      "acceptance": [
+        "明确 exact/restricted 边界、升级流程、停止条件和回滚方式。",
+        "所有声明可追溯到版本化证据；mandatory exact 行不能通过 waiver 标记为绿色。",
+        "本阶段所有子票的验收均通过，并产出阶段报告、偏差与停止条件。"
+      ],
+      "approvedDependencies": [
+        "T114",
+        "T115",
+        "T116",
+        "T117",
+        "T118",
+        "T119"
+      ]
+    }
+  ]
+}
