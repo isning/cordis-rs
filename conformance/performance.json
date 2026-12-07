@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "semanticGate": false,
+  "measurements": [
+    {
+      "ticket": "T116",
+      "issue": 227,
+      "releaseAcceptance": "pending-T114",
+      "scope": "linux-v8-prototype",
+      "command": "scripts/benchmark-t116.sh",
+      "rawEvidence": "target/production/T116/<run>/probe.log",
+      "contract": "docs/performance-benchmarking.md"
+    }
+  ],
+  "rule": "Performance and resource measurements are separate evidence and never satisfy semantic conformance cases."
+}

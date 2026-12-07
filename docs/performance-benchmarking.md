@@ -123,3 +123,50 @@ These numbers are a historical local reference, not a cross-machine target and n
 proof that Cordis is production ready. Future changes should compare against a fresh
 saved baseline on the same reference machine; this table records the first scale and
 noise profile so later benchmark redesigns can also explain discontinuities.
+
+## T116 V8 prototype evidence
+
+Release acceptance is pending T114. The benchmark exercises the local V8 actor
+prototype on Linux. Select Rust 1.98.1 and run:
+
+```sh
+scripts/benchmark-t116.sh target/production/T116/local-run 10
+```
+
+Use a clean checkout and a fresh output directory per run. The command builds
+the locked release profile with `test-support` and records the Git commit,
+source tree, compiler coordinates,
+build output, and the raw probe log. The wrapper status records the exit
+code and build or probe phase. Within the probe log, each operation emits
+a stage before starting. Fallible operations preserve the underlying error.
+Actor snapshots report the terminal state and measured retain counts where
+the endpoint is available. A timeout leaves the last observed stage and
+snapshots in the log.
+
+Each invocation runs one process-first sample followed by the requested
+number of same-process warm samples. Each sample starts fresh actors and
+creates a fresh host root. Warm samples share process-wide V8 initialization,
+allocator state, and filesystem caches. Process-first describes process
+initialization, with normal host caches. The benchmark runs serially with
+two host Tokio workers and one current-thread Tokio runtime per actor.
+
+| Field | Units | Timing boundary |
+| --- | --- | --- |
+| `actorStartNs` | ns | Actor thread startup through isolate ready acknowledgement |
+| `runtimeCreateNs` | ns | Host Cordis Runtime root construction via `Context::new()` |
+| `firstApplyNs` | ns | Prepared foreign plugin spawn through first Active Fiber handoff, including guest fixture module loading and evaluation |
+| `syncBridgeNs` | ns | Host-side synchronous Context derivation operations in the existing direct-isolate fixture probe |
+| `bridge.explicit_runtime_create_us` | µs | Host-side explicit guest `new Context()` Runtime allocations in that fixture |
+| `baselineRssKiB`, `actor.activeRssKiB`, `terminalRssKiB` | KiB | Process `VmRSS` before the sample, with the first actor and Fiber live, and after both actors and the direct isolate have retired |
+| `interruptRetirementNs` | ns | Host interrupt call through acknowledged retirement of a non-cooperative apply, after its guest checkpoint |
+| `fiberDisposeNs`, `actorShutdownNs` | ns | Fiber disposal and subsequent actor shutdown, timed independently |
+| `bridge.cleanup_us` | µs | Rust handle cleanup in the direct fixture probe |
+
+The direct bridge fixture runs after the first actor has shut down, so its
+isolate construction and bridge measurements follow process-wide V8
+initialization even in the process-first sample. Its legacy timing fields
+describe the direct fixture, and its nullable fields mark unavailable
+measurements. Async bridge latency, isolate-attributed memory, arbitrary JS
+object retention, and cross-profile comparisons remain outside this run.
+Process RSS includes allocator retention and the test harness. These samples
+carry no semantic conformance or release-acceptance credit.
