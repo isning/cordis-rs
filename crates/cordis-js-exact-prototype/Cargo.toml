@@ -74,7 +74,7 @@ sha2 = "0.10"
 sys_traits = { version = "0.1.29", features = ["libc", "real"], optional = true }
 
 [dev-dependencies]
-sha1 = "0.10"
+sha1 = "0.11"
 tokio = { workspace = true, features = ["time"] }
 
 [[test]]
