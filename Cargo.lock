@@ -1103,7 +1103,7 @@ dependencies = [
  "cordis-executor",
  "cordis-loader",
  "cordis-package",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_crypto",
  "deno_error",
  "deno_fetch",
@@ -1115,9 +1115,9 @@ dependencies = [
  "deno_permissions",
  "deno_resolver",
  "deno_runtime",
- "deno_v8",
+ "deno_v8 0.5.0",
  "deno_web",
- "deno_webidl",
+ "deno_webidl 0.261.0",
  "futures",
  "getrandom 0.3.4",
  "libc",
@@ -1912,7 +1912,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e1e9fe1dd1a9453199d5a3f63a4d0ad0eb38aba8d9c34276dcb9f0fc11a522e"
 dependencies = [
  "async-trait",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_permissions",
  "regex",
@@ -1929,7 +1929,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "futures",
  "http",
@@ -1980,7 +1980,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f774236a1d84f253faa4534415871abf5a313a3c552deb19feed596952b5533"
 dependencies = [
  "bytemuck",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_image",
  "deno_permissions",
@@ -2030,10 +2030,10 @@ dependencies = [
  "bytes",
  "cooked-waker",
  "deno_error",
- "deno_ops",
+ "deno_ops 0.289.0",
  "deno_path_util",
  "deno_unsync",
- "deno_v8",
+ "deno_v8 0.5.0",
  "futures",
  "indexmap",
  "inventory",
@@ -2044,7 +2044,48 @@ dependencies = [
  "pin-project",
  "serde",
  "serde_json",
- "serde_v8",
+ "serde_v8 0.322.0",
+ "smallvec",
+ "sourcemap",
+ "static_assertions",
+ "sys_traits",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "uuid",
+ "wasm_dep_analyzer",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "deno_core"
+version = "0.414.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d4e15856ece38597e21e95e1e4f76e078c01d9e9ea5f20f93c4cdfde8ae8812"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bit-set 0.8.0",
+ "bit-vec 0.8.0",
+ "boxed_error",
+ "bytes",
+ "cooked-waker",
+ "deno_error",
+ "deno_ops 0.290.0",
+ "deno_path_util",
+ "deno_unsync",
+ "deno_v8 0.6.0",
+ "futures",
+ "indexmap",
+ "inventory",
+ "libc",
+ "num-bigint",
+ "parking_lot",
+ "percent-encoding",
+ "pin-project",
+ "serde",
+ "serde_json",
+ "serde_v8 0.323.0",
  "smallvec",
  "sourcemap",
  "static_assertions",
@@ -2065,7 +2106,7 @@ checksum = "1860c415f34807a0a0724755ae97ce85913a05cc7b8eb47da18212c47de39274"
 dependencies = [
  "async-trait",
  "chrono",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_features",
  "once_cell",
@@ -2091,7 +2132,7 @@ dependencies = [
  "const-oid 0.9.6",
  "ctr",
  "curve25519-dalek",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_crypto_provider",
  "deno_error",
  "ecdsa",
@@ -2174,7 +2215,7 @@ version = "0.57.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af0a77c0b8c65f0adb9e8017a81dc549de9df514bb7ba6ce4d6645e465573b65"
 dependencies = [
- "deno_core",
+ "deno_core 0.413.0",
 ]
 
 [[package]]
@@ -2187,7 +2228,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "data-url",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_fs",
  "deno_io",
@@ -2224,7 +2265,7 @@ checksum = "b6e1c62ca642294fc0ca07c7a4b2916704501bf71e13595e25125df69089c7d2"
 dependencies = [
  "cranelift",
  "cranelift-native 0.117.2",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_permissions",
  "denort_helper",
@@ -2248,7 +2289,7 @@ checksum = "f502b5a662cdc5a9031482ea7c50d7a16c38a65d2053fe3d73c79bd8a9817487"
 dependencies = [
  "async-trait",
  "boxed_error",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_io",
  "deno_maybe_sync",
@@ -2312,7 +2353,7 @@ dependencies = [
  "base64 0.22.1",
  "brotli 6.0.0",
  "bytes",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_http_h1",
  "deno_net",
@@ -2358,7 +2399,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0096293b16d2c50d4ff49885ffbe8ff2f984487ad2c117c54e9d3e36f3e4f30f"
 dependencies = [
  "bytemuck",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "image",
  "lcms2",
@@ -2372,7 +2413,7 @@ version = "0.34.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "16efb96840c3eb008c223111df2f1496b75434acc22108120ff5267b035829e5"
 dependencies = [
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "fastwebsockets",
  "http",
@@ -2392,7 +2433,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f932d685fb9f8824ab8d001cd7a880966a996ee7f1f210089396080bf9fe7fbf"
 dependencies = [
  "async-trait",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_permissions",
  "deno_subprocess_windows",
@@ -2421,7 +2462,7 @@ dependencies = [
  "boxed_error",
  "bytes",
  "chrono",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_features",
  "deno_fetch",
@@ -2487,7 +2528,7 @@ version = "0.191.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b607a29bfb8a3c61c61b4710f69dc5a021daabdbd9d6d26bfa62592c4622548"
 dependencies = [
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_node",
  "deno_permissions",
@@ -2521,7 +2562,7 @@ version = "0.252.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9f25b320adf4f748464b6b6b42d81159df0ac4a9bc77b4c72af0c687e69e25"
 dependencies = [
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_features",
  "deno_permissions",
@@ -2558,7 +2599,7 @@ dependencies = [
  "bytes",
  "cc",
  "deno_ast",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_dotenv",
  "deno_error",
  "deno_fs",
@@ -2620,7 +2661,7 @@ dependencies = [
  "const-oid 0.9.6",
  "ctr",
  "data-encoding",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_crypto_provider",
  "deno_error",
  "der 0.7.10",
@@ -2674,7 +2715,7 @@ version = "0.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0526ace22d741272eb937027879ee5d92e94d6d0136477ee4dd7b69f5b889429"
 dependencies = [
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_permissions",
  "rusqlite",
@@ -2738,12 +2779,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "deno_ops"
+version = "0.290.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3d6b26bbb576cc7bb9576964a049541830fdfbcd2df981d852a4ba022d06c34"
+dependencies = [
+ "indexmap",
+ "proc-macro2",
+ "quote",
+ "stringcase",
+ "strum",
+ "strum_macros",
+ "syn 2.0.119",
+ "syn-match",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "deno_os"
 version = "0.77.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d89584470998c465163ead51e5127b4edd9a3bdcc181f69825e4f0280f4e0795"
 dependencies = [
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_path_util",
  "deno_permissions",
@@ -2824,7 +2882,7 @@ version = "0.75.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "74c55b2e36c7edbe0b90b9b7f9049f0d2f5aa318bde9637d1eb5767c2f309eaa"
 dependencies = [
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_fs",
  "deno_io",
@@ -2908,7 +2966,7 @@ dependencies = [
  "deno_bundle_runtime",
  "deno_cache",
  "deno_canvas",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_cron",
  "deno_crypto",
  "deno_error",
@@ -2937,7 +2995,7 @@ dependencies = [
  "deno_tls",
  "deno_web",
  "deno_webgpu",
- "deno_webidl",
+ "deno_webidl 0.260.0",
  "deno_websocket",
  "deno_webstorage",
  "ed25519-dalek",
@@ -3020,7 +3078,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69eaa149e1e638990ff7d8885559d76cf83437290a7bf06e6c408579c95d2954"
 dependencies = [
  "async-trait",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_net",
  "deno_signals",
@@ -3065,7 +3123,7 @@ version = "0.247.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a33b25abb86a9bd6cfaa9a5895a4607e14ccbb4da98ddd387804be6d40a334cd"
 dependencies = [
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_native_certs",
  "log",
@@ -3112,7 +3170,17 @@ version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3dfb3151dcae150420c2fe784928b0dbce8897c6d8bc4bac7b54a5565e06b288"
 dependencies = [
- "v8",
+ "v8 150.4.0",
+ "v8x",
+]
+
+[[package]]
+name = "deno_v8"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0198c60938e5d4ab69a4fb10089726c5a6a2bfd1160e92322ce400c95fac47c"
+dependencies = [
+ "v8 158.1.0",
  "v8x",
 ]
 
@@ -3126,7 +3194,7 @@ dependencies = [
  "brotli 6.0.0",
  "bytes",
  "cssparser",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "encoding_rs",
  "flate2",
@@ -3145,7 +3213,7 @@ version = "0.227.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf9522a15515b95cc5930fd6067dad7b8493ce23c779d6c4151c75a7863cb946"
 dependencies = [
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_image",
  "indexmap",
@@ -3164,7 +3232,16 @@ version = "0.260.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7de03e5cc0901f948592021dc9046b2c5ebe80956014eacd9198d2b05d55ec89"
 dependencies = [
- "deno_core",
+ "deno_core 0.413.0",
+]
+
+[[package]]
+name = "deno_webidl"
+version = "0.261.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "796c74c5676d6fc17dc8b8c0b963dd7a461f6613ab55ebdde48c117a7491bbba"
+dependencies = [
+ "deno_core 0.414.0",
 ]
 
 [[package]]
@@ -3174,7 +3251,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "364d3c2165bd1db60a0a5de1937b2020a92da2b58af3c15d9af7839220aa6745"
 dependencies = [
  "bytes",
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "deno_fetch",
  "deno_net",
@@ -3197,7 +3274,7 @@ version = "0.255.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1b962adf844324d1267fb841efa5d46fbee7dbc878542ae9916b00ea52b4697e"
 dependencies = [
- "deno_core",
+ "deno_core 0.413.0",
  "deno_error",
  "rusqlite",
  "thiserror 2.0.21",
@@ -7754,7 +7831,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6973c29f2c5cc313d6f5fbed7fbfc7e5c4064d6f3f8bb8ec09838a5a8176b809"
 dependencies = [
  "deno_error",
- "deno_v8",
+ "deno_v8 0.5.0",
+ "num-bigint",
+ "serde",
+ "smallvec",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "serde_v8"
+version = "0.323.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6349532f5adb72d8cac5d7b3dc8a894d8be494ca079bc174337189c227581cf7"
+dependencies = [
+ "deno_error",
+ "deno_v8 0.6.0",
  "num-bigint",
  "serde",
  "smallvec",
@@ -9312,6 +9403,23 @@ name = "v8"
 version = "150.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42a978ff11f15b24e5c05a7123cf2b68f41e763546699781a924ef4e2cf43a49"
+dependencies = [
+ "bindgen 0.72.1",
+ "bitflags 2.13.2",
+ "fslock",
+ "gzip-header",
+ "home",
+ "miniz_oxide 0.8.9",
+ "paste",
+ "temporal_capi",
+ "which 6.0.3",
+]
+
+[[package]]
+name = "v8"
+version = "158.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d75077d9df3edb43e4826380649c15c228af8f3d4b4fa1f9565341e8bff6d0f"
 dependencies = [
  "bindgen 0.72.1",
  "bitflags 2.13.2",

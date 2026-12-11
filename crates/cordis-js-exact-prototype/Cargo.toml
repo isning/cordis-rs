@@ -67,7 +67,7 @@ deno_runtime = { version = "0.268.0", features = ["transpile"], optional = true 
 node_resolver = { version = "0.98.0", optional = true }
 deno_permissions = { version = "0.119.0", optional = true }
 deno_web = { version = "0.291.0", optional = true }
-deno_webidl = { version = "0.260.0", optional = true }
+deno_webidl = { version = "0.261.0", optional = true }
 getrandom = "0.3"
 libc = "0.2"
 sha2 = "0.10"
