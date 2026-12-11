@@ -65,7 +65,7 @@ deno_resolver = { version = "0.91.0", features = ["deno_ast"], optional = true }
 deno_media_type = { version = "0.4.0", optional = true }
 deno_runtime = { version = "0.268.0", features = ["transpile"], optional = true }
 node_resolver = { version = "0.98.0", optional = true }
-deno_permissions = { version = "0.119.0", optional = true }
+deno_permissions = { version = "0.120.0", optional = true }
 deno_web = { version = "0.291.0", optional = true }
 deno_webidl = { version = "0.260.0", optional = true }
 getrandom = "0.3"
