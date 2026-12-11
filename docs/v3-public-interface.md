@@ -135,7 +135,7 @@ one canonical semantic module path:
 | `lifecycle` | `FiberHandle`, `FiberId`, `FiberState`, `FiberRole`, `UpdateOutcome`, `PluginFailure`, `PluginFailureKind`, `LifecycleRecursion`, `LifecycleOperation`, `SpawnError`, `ReadyError`, `RestartError`, `WaitStateError`, `UpdateError`, `EraSwapError`, `EraSwapFailure`, `UpdateListener`, `UpdateNext` |
 | `service` | `Service`, `ConfigurableService`, `ServiceRealm`, `ServicePublication`, `RealmMappingError`, `ServiceLookupError`, `ServicePublishError`, `ServiceControlError`, `ConfigResolutionError` |
 | `event` | `Event`, `Scope`, `Routing`, `QueryOutcome`, `Listener`, `ListenerOptions`, `ListenerRegistration`, `ListenerRegistrationId`, `Next`, `StatefulCallback`, `with_state`, `observer`, `observer_sync`, `responder`, `responder_sync`, `mapper`, `mapper_sync`, `around`, `ListenerRole`, `EventOperation`, `DispatchOutcomeKind`, `InvocationFailure`, `InvocationFailureKind`, `ParallelFailures`, `ListenerRegistrationError`, `DispatchError` |
-| `effect` | `CleanupResult`, `EffectRegistration`, `EffectRegistrationError`, `EffectFailure`, `EffectFailureKind`, `TaskRegistrationError` |
+| `effect` | `CleanupResult`, `EffectRegistration`, `EffectCleanupReceipt`, `EffectRegistrationError`, `EffectFailure`, `EffectFailureKind`, `TaskRegistrationError` |
 | `logger` | `Level`, `LogRecord`, `Logger`, `Exporter`, `ExporterRegistration`, `BufferExporter`, `BufferSizeZero` |
 | `observation` | `RuntimeSnapshot`, `FiberSnapshot`, `ServiceSnapshot`, `ServicePublicationId`, `ScopeId`, `ObservationRouting`, `RuntimeObservation`, `ResidencyChange`, `ListenerChange`, `RuntimeObserver` |
 
@@ -156,13 +156,15 @@ The facade has no further public paths:
 `cordis-loader` exposes exactly the semantic modules `plan`, `resolver`,
 and `outcome`. Its crate-root whitelist is `EntryId`, `PluginEntry`,
 `EntryGroup`, `LoadPlanBuilder`, `LoadPlan`, `PluginResolver`, and
-`LoadOutcome`.
+`LoadOutcome`, `ShutdownReceipt`, `ShutdownMemberReceipt`, `ShutdownClaim`,
+`ShutdownCleanupFailure`, `ShutdownGeneration`, `ShutdownDomainIdentity`,
+`ShutdownDomainOutcome`, and `ShutdownDomainReceipt`.
 
 | Loader module | Canonical specialist items |
 | --- | --- |
 | `plan` | `EntryId`, `PluginEntry`, `EntryGroup`, `InjectEntry`, `IsolateEntry`, `RealmPolicy`, `LoadPlanBuilder`, `LoadPlan`, `PlanError` |
 | `resolver` | `PluginResolver`, `PluginRequest`, `ResolverFailure`, `ResolverFailureKind`, `JsonPrepareError`, `prepare_plugin_json`, `prepare_service_json` |
-| `outcome` | `EntryOutcome`, `LoadOutcome`, `LoaderFailure` |
+| `outcome` | `EntryOutcome`, `LoadOutcome`, `LoaderFailure`, `ShutdownReceipt`, `ShutdownMemberReceipt`, `ShutdownClaim`, `ShutdownCleanupFailure`, `ShutdownGeneration`, `ShutdownDomainIdentity`, `ShutdownDomainOutcome`, `ShutdownDomainReceipt` |
 
 ### cordis-timer
 
@@ -402,6 +404,13 @@ cleanup remains the publication owner. Mutation authority follows the
 occurrence that created it and is never rediscovered from Context,
 Service name, or slot state.
 
+ADR 0043's portable Service vocabulary is an unsupported prototype available
+only through the non-default `experimental-foreign` feature and the unpublished
+executor sibling's internal seam. Its names, graph representation, signatures,
+openness and auto traits are deliberately excluded from this supported
+interface. Generated native, V8 and Wasm adapters now validate the contract;
+combined Rust-owned DSH acceptance remains the promotion condition.
+
 ## Fiber identity, lifecycle, and typed group removal
 
 `FiberState` has exactly the variants `Loading`, `Active`, `Pending`,
@@ -588,8 +597,14 @@ The complete supporting variants are
 `DispatchOutcomeKind::{Completed, Answered, Missed, Failed}`, and
 `ObservationRouting::{Unscoped, Scoped(ScopeId)}`. The fieldless supporting
 enums are `Debug + Clone + Copy + Eq`; `ObservationRouting` is
-`Debug + Clone + Eq`; `RuntimeObservation` and the snapshot
-records are `Debug + Clone`. `FiberRole::{Root, Ordinary}` is
+`Debug + Clone + Eq`; `RuntimeObservation` and the snapshot records are
+`Debug + Clone`. With `experimental-foreign`, listener and dispatch records
+also expose `runtime_event: String`, the authoritative owned semantic Event
+name. Native operations populate it from `E::NAME`; runtime-discovered
+operations use their owned name. The static `event` field remains the native
+Rust contract name. With that feature `ListenerRole` additionally contains the
+internal `Dynamic` variant for the operation-polymorphic foreign adapter.
+`FiberRole::{Root, Ordinary}` is
 `Debug + Clone + Copy + Eq` with no representation, ordering, display,
 or serialization contract.
 
@@ -694,6 +709,28 @@ implementations, `Listener::register`, `EventCarrier`, global carrier
 construction, a named around wrapper type, the old state wrappers, and
 all public store/claim machinery.
 
+ADR 0044's portable Event vocabulary is an unsupported prototype available
+only through the non-default `experimental-foreign` feature and the unpublished
+executor sibling's internal seam. It reuses this EventStore and these claim,
+routing, ordering, and lifecycle rules, but its names, packet vocabulary,
+signatures, openness, and auto traits are excluded from the supported interface
+even though generated native, V8, and Wasm adapters now validate the complete
+Query and Around provider/consumer matrices. T128 also satisfies the portable
+capability transport matrix. Promotion still requires the final combined
+Rust-owned DSH acceptance defined by ADR 0044.
+
+ADR 0045's portable capability vocabulary is likewise an unsupported sibling
+prototype reachable only when both `internal-api` and `experimental-foreign`
+are enabled. `ValuePacket` stays cloneable value-only data; capability-bearing
+generated contracts use a separate non-cloneable envelope with explicit Core
+claims. Pre-commit refusal may yield a move-only recovery that can be consumed
+into its packet and ordered transfers, borrows, and stream halves for exact
+adapter rollback. None of the
+occurrence, owner, borrow, recovery, future, stream, credit, ledger, or adapter
+types belongs to the supported interface or its enum/auto-trait inventory.
+Native, V8, and Wasm conformance is complete; combined Rust-owned DSH acceptance
+remains the promotion condition.
+
 ## Typed update control
 
 Update control is typed and precommit. Sealed, non-dispatchable
@@ -722,11 +759,17 @@ Registration and dispatch have separate phase errors:
 pub enum ListenerRegistrationError {
     InactiveContext,
     EventContractMismatch { event: &'static str },
+    #[cfg(feature = "experimental-foreign")]
+    RuntimeEventContractMismatch { event: String },
 }
 
 #[non_exhaustive]
 pub enum DispatchError {
     EventContractMismatch { event: &'static str },
+    #[cfg(feature = "experimental-foreign")]
+    RuntimeEventContractMismatch { event: String },
+    #[cfg(feature = "experimental-foreign")]
+    InvalidPortablePacket { diagnostic: String },
     ForeignScope,
     IncompatibleRole {
         operation: EventOperation,
@@ -736,6 +779,10 @@ pub enum DispatchError {
     Parallel(ParallelFailures),
 }
 ```
+
+The owned mismatch and packet variants exist only under the unsupported
+`experimental-foreign` seam; native typed errors retain the static Event-name
+contract.
 
 Preflight failures claim nothing. `InvocationFailure` is opaque: it
 exposes an optional `ListenerRegistrationId`, an
@@ -783,7 +830,14 @@ futures are `Send`. The sealed `CleanupResult` adapts `()` and
 ```text
 disarm(self)        -> bool
 dispose(self).await -> Result<bool, EffectFailure>
+completion_receipt(&self) -> EffectCleanupReceipt
 ```
+
+`EffectCleanupReceipt` is a cloneable, read-only retained acknowledgement.
+`wait(self).await` completes only after the cleanup has returned to its
+framework owner (including a contained error or panic), or after an unexecuted
+claimed entry has been retired. It exposes no Effect token, Fiber identity, or
+control operation, and retaining it cannot keep the cleanup occurrence alive.
 
 Manual control and the automatic generation drain compete for one exact
 claim. A winning dispose transfers completion to framework ownership,
@@ -1035,6 +1089,27 @@ execution realm is allocated from the caller Context's Runtime, so the private
 validated mapping cannot produce `RealmMappingError`. `is_ok` is true exactly
 when no `Failed` exists.
 Resolve key is repeatable metadata; there is no `by_resolve_key` lookup.
+
+`LoadOutcome::shutdown(self).await -> ShutdownReceipt` consumes the delivered
+roster. On the first poll, the framework takes ownership of the terminal
+transaction. Core closes admission for the whole roster before cleanup starts,
+then joins each Fiber in reverse Loader execution order and attempts all member
+cleanups before settling executor-domain retirement. `ShutdownReceipt` reports ordered per-entry
+`ShutdownMemberReceipt` rows (exact `EntryId`, `FiberId`, opaque generation
+identity, claim, final state,
+cleanup outcomes) and per-domain structured shutdown/error/panic outcomes.
+Per-domain outcomes may be `Retained { members }` when Fibers outside the
+consumed outcome still lease that exact executor domain; Loader and direct
+spawn participate in the same Core membership ledger. Retention records a
+shared retirement obligation: the final lease release starts and joins the one
+domain transaction even if no Harness remains. Concurrent callers join the same
+`ShuttingDown` completion, and its success, returned diagnostic, or contained
+panic remains the immutable result observed by later callers.
+Fiber terminal publication orders domain completion before `Disposed`. Era swap
+uses an explicit lease handoff and joins its release on every committed result,
+so neither a failed successor nor a destructor panic can detach retirement past
+the transaction result.
+This operation does not discover Registry residents or include the root Fiber.
 
 Load is partial, not transactional. Before final outcome handoff, Loader
 is responsible for either handing each already-delivered FiberHandle to the

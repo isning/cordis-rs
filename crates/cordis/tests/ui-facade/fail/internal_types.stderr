@@ -1,0 +1,29 @@
+error[E0432]: unresolved import `cordis::event::PortableEventContract`
+ --> tests/ui-facade/fail/internal_types.rs:1:5
+  |
+1 | use cordis::event::PortableEventContract;
+  |     ^^^^^^^^^^^^^^^---------------------
+  |                    |
+  |                    no `PortableEventContract` in `event`
+
+error[E0432]: unresolved imports `cordis::lifecycle::DependencyDiagnosis`, `cordis::lifecycle::TerminalCleanupFailure`
+ --> tests/ui-facade/fail/internal_types.rs:2:25
+  |
+2 | use cordis::lifecycle::{DependencyDiagnosis, TerminalCleanupFailure};
+  |                         ^^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^ no `TerminalCleanupFailure` in `lifecycle`
+  |                         |
+  |                         no `DependencyDiagnosis` in `lifecycle`
+
+error[E0432]: unresolved imports `cordis::service::ExecutorLocalContract`, `cordis::service::WeakServiceRealm`
+ --> tests/ui-facade/fail/internal_types.rs:3:23
+  |
+3 | use cordis::service::{ExecutorLocalContract, WeakServiceRealm};
+  |                       ^^^^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^ no `WeakServiceRealm` in `service`
+  |                       |
+  |                       no `ExecutorLocalContract` in `service`
+  |
+help: a similar name exists in the module
+  |
+3 - use cordis::service::{ExecutorLocalContract, WeakServiceRealm};
+3 + use cordis::service::{ExecutorLocalContract, ServiceRealm};
+  |

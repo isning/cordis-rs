@@ -32,16 +32,19 @@ four independent relations:
   Fiber-to-Fiber ownership, so no Fiber is responsible for ending
   another Fiber.
 - **FiberHandle control** is explicit consumer control over one non-root Fiber.
-  Consumers compose delivered FiberHandles themselves: the Harness Roster
-  records FiberHandles in spawn order and disposes them in reverse spawn order,
-  attempt-all, as consumer policy — never a core ownership relation.
+  Consumers choose delivered FiberHandles as Harness membership. ADR 0046 lets
+  Loader transfer one frozen delivered roster into a Core-owned terminal
+  transaction that disposes in reverse execution order, attempt-all. This is an
+  explicit transaction capability, never persistent Fiber parenthood or a
+  Registry-derived ownership relation.
 
 The root Fiber and its generation are permanent for the Runtime's whole
 duration. Dropping Context or FiberHandle clones never initiates root or
 Runtime teardown; root registrations persist unless their own exact
-control claims or disarms them. Core has no structured owner and no
-Runtime shutdown: no FiberGroup owner, no stable era seat, and no
-implicit all-resident teardown.
+control claims or disarms them. Core has no persistent structured owner and no
+Runtime shutdown: no FiberGroup owner, no stable era seat, and no implicit
+all-resident teardown. The explicit Harness transaction owns only the roster
+delivered into that one operation.
 
 ## Rationale: the deletion test
 
@@ -69,14 +72,17 @@ against demonstrated need:
   second cleanup axis — while serving no additional demonstrated need.
 - **Parent cascade.** Demonstrated needs run the other way: a spawned
   Fiber must outlive its spawn origin and survive the origin's disposal.
-  Cascade-shaped teardown is consumer policy — reverse spawn-order
-  Roster disposal — not a core relation.
+  Consumers select the teardown roster and order. The terminal Harness
+  transaction executes that explicit roster and does not create a
+  Fiber-to-Fiber ownership relation.
 
-## Falsifier
+## Resolved falsifier
 
-This decision falls if core must collectively drain an admitted child
-before its FiberHandle has been delivered: such a drain would require a core
-ownership relation over admitted Fibers that this ADR forbids.
+The T130 three-generation stream demonstrated collective teardown after
+FiberHandle delivery. ADR 0046 therefore adds a move-only Core transaction over
+an explicit Loader roster without admitting children, enumerating Registry
+residents, or changing generation cleanup ownership. A pre-delivery collective
+drain would still require a different Core ownership relation and remains absent.
 
 ## Non-normative lineage
 

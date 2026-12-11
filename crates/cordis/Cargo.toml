@@ -21,6 +21,8 @@ default = []
 cordis-core.workspace = true
 
 [dev-dependencies]
+# Check the facade with Core internals enabled by feature unification.
+cordis-core = { workspace = true, features = ["experimental-foreign"] }
 trybuild.workspace = true
 
 [lints]

@@ -1,0 +1,208 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "cb9d21ea67c7d9661af4bba1f88111440ec486adbf8b7a8f91d54c59eab9f49a",
+  "checkpoints": [
+    {
+      "phase": "active",
+      "state": 2,
+      "trace": [
+        "1:apply:start:success",
+        "1:sync:start",
+        "1:sync:after-first",
+        "1:sync:after-second",
+        "1:sync:finally",
+        "1:async-cancel:iterator",
+        "1:async-complete:start",
+        "1:async-cancel:next-1:start",
+        "1:async-cancel:next-1:settled",
+        "1:async-complete:after-first",
+        "1:async-cancel:next-2:start",
+        "1:async-complete:after-await",
+        "1:async-cancel:next-2:wait",
+        "1:async-cancel:next-2:settled",
+        "1:async-complete:after-second",
+        "1:async-cancel:return:start:0",
+        "1:async-complete:finally",
+        "1:async-cancel:return:settled",
+        "1:async-cancel:second:cleanup:start",
+        "1:async-cancel:second:cleanup:settled",
+        "1:async-cancel:second:cleanup:done:0:true",
+        "1:async-cancel:first:cleanup:start",
+        "1:async-cancel:first:cleanup:settled",
+        "1:async-cancel:first:cleanup:done:1:true",
+        {
+          "generation": 1,
+          "effects": {
+            "sync": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "sync-iterator",
+              "children": 0
+            },
+            "completed": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "async-complete",
+              "children": 0
+            },
+            "cancelled": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "async-cancel",
+              "children": 0
+            }
+          }
+        },
+        "1:apply:ready"
+      ]
+    },
+    {
+      "phase": "restarted",
+      "state": 2,
+      "trace": [
+        "1:apply:cleanup:start",
+        "1:sync:return:cleanup:0:true",
+        "1:sync:second:cleanup:0:true",
+        "1:sync:first:cleanup:0:true",
+        "1:apply:cleanup:settled",
+        "1:apply:cleanup:done:0:true",
+        "1:async-complete:return:cleanup:start",
+        "1:async-complete:return:cleanup:settled",
+        "1:async-complete:return:cleanup:done:0:true",
+        "1:async-complete:second:cleanup:start",
+        "1:async-complete:second:cleanup:settled",
+        "1:async-complete:second:cleanup:done:1:true",
+        "1:async-complete:first:cleanup:start",
+        "1:async-complete:first:cleanup:settled",
+        "1:async-complete:first:cleanup:done:1:true",
+        "2:apply:start:success",
+        "2:sync:start",
+        "2:sync:after-first",
+        "2:sync:after-second",
+        "2:sync:finally",
+        "2:async-cancel:iterator",
+        "2:async-complete:start",
+        "2:async-cancel:next-1:start",
+        "2:async-cancel:next-1:settled",
+        "2:async-complete:after-first",
+        "2:async-cancel:next-2:start",
+        "2:async-complete:after-await",
+        "2:async-cancel:next-2:wait",
+        "2:async-cancel:next-2:settled",
+        "2:async-complete:after-second",
+        "2:async-cancel:return:start:0",
+        "2:async-complete:finally",
+        "2:async-cancel:return:settled",
+        "2:async-cancel:second:cleanup:start",
+        "2:async-cancel:second:cleanup:settled",
+        "2:async-cancel:second:cleanup:done:0:true",
+        "2:async-cancel:first:cleanup:start",
+        "2:async-cancel:first:cleanup:settled",
+        "2:async-cancel:first:cleanup:done:1:true",
+        {
+          "generation": 2,
+          "effects": {
+            "sync": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "sync-iterator",
+              "children": 0
+            },
+            "completed": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "async-complete",
+              "children": 0
+            },
+            "cancelled": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "async-cancel",
+              "children": 0
+            }
+          }
+        },
+        "2:apply:ready"
+      ]
+    },
+    {
+      "phase": "disposed",
+      "state": 4,
+      "trace": [
+        "2:apply:cleanup:start",
+        "2:sync:return:cleanup:0:true",
+        "2:sync:second:cleanup:0:true",
+        "2:sync:first:cleanup:0:true",
+        "2:apply:cleanup:settled",
+        "2:apply:cleanup:done:0:true",
+        "2:async-complete:return:cleanup:start",
+        "2:async-complete:return:cleanup:settled",
+        "2:async-complete:return:cleanup:done:0:true",
+        "2:async-complete:second:cleanup:start",
+        "2:async-complete:second:cleanup:settled",
+        "2:async-complete:second:cleanup:done:1:true",
+        "2:async-complete:first:cleanup:start",
+        "2:async-complete:first:cleanup:settled",
+        "2:async-complete:first:cleanup:done:1:true"
+      ]
+    }
+  ],
+  "failures": [
+    {
+      "mode": "syncFailure",
+      "name": "TypeError",
+      "message": "controlled sync iterator failure",
+      "state": 3,
+      "trace": [
+        "3:apply:start:sync-failure",
+        "3:sync-failure:iterator",
+        "3:sync-failure:next-1",
+        "3:sync-failure:next-2",
+        "3:sync-failure:first:cleanup:0:true"
+      ],
+      "disposedState": 4,
+      "disposedTrace": []
+    },
+    {
+      "mode": "asyncFailure",
+      "name": "RangeError",
+      "message": "controlled async iterator failure",
+      "state": 3,
+      "trace": [
+        "4:apply:start:async-failure",
+        "4:async-failure:iterator",
+        {
+          "generation": 4,
+          "failing": {
+            "callable": true,
+            "promise": false,
+            "thenable": true,
+            "metadata": "async-failure",
+            "children": 0
+          }
+        },
+        "4:async-failure:next-1:start",
+        "4:async-failure:next-1:settled",
+        "4:async-failure:next-2:start",
+        "4:async-failure:next-2:reject",
+        "4:async-failure:return:start",
+        "4:async-failure:return:settled",
+        "4:async-failure:first:cleanup:start",
+        "4:async-failure:first:cleanup:settled",
+        "4:async-failure:first:cleanup:done:0:true"
+      ],
+      "disposedState": 4,
+      "disposedTrace": []
+    }
+  ]
+}

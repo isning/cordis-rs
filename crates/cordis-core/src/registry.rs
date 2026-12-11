@@ -15,6 +15,7 @@ use std::sync::{Arc, Weak};
 )]
 pub(crate) enum PluginKey {
     Typed(TypeId),
+    Foreign(TypeId, crate::plugin::ForeignRegistryIdentity),
     Anonymous(u64),
 }
 
@@ -45,6 +46,10 @@ impl PluginGroup {
 
 struct RegistryState {
     allocations: Mutex<HashMap<PluginKey, Arc<PluginGroup>>>,
+    #[cfg(feature = "internal-api")]
+    foreign_aliases: Mutex<
+        HashMap<crate::plugin::ForeignRegistryIdentity, crate::plugin::ForeignRegistryIdentity>,
+    >,
     /// Flat strong residency authority. Current-allocation detach does not
     /// remove a Fiber; only its exact terminal residency release does.
     residents: Mutex<Vec<Arc<Fiber>>>,
@@ -61,6 +66,8 @@ impl Registry {
         Self {
             state: Arc::new(RegistryState {
                 allocations: Mutex::new(HashMap::new()),
+                #[cfg(feature = "internal-api")]
+                foreign_aliases: Mutex::new(HashMap::new()),
                 residents: Mutex::new(Vec::new()),
                 #[cfg(test)]
                 admissions: AtomicUsize::new(0),
@@ -71,6 +78,54 @@ impl Registry {
         // Serialize flat observation with membership publication.
         let _guard = self.state.allocations.lock();
         self.state.residents.lock().clone()
+    }
+    #[cfg(feature = "internal-api")]
+    pub(crate) fn snapshot_group(&self, key: PluginKey) -> Vec<Arc<Fiber>> {
+        let allocations = self.state.allocations.lock();
+        allocations
+            .get(&key)
+            .map_or_else(Vec::new, |allocation| allocation.fibers.lock().clone())
+    }
+    #[cfg(feature = "internal-api")]
+    pub(crate) fn resolve_foreign_identity(
+        &self,
+        identity: crate::plugin::ForeignRegistryIdentity,
+    ) -> crate::plugin::ForeignRegistryIdentity {
+        self.state
+            .foreign_aliases
+            .lock()
+            .get(&identity)
+            .copied()
+            .unwrap_or(identity)
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub(crate) fn replace_foreign_identity(
+        &self,
+        source: crate::plugin::ForeignRegistryIdentity,
+        target: crate::plugin::ForeignRegistryIdentity,
+    ) -> crate::plugin::ForeignRegistryIdentity {
+        let mut aliases = self.state.foreign_aliases.lock();
+        // The target becomes canonical. Keep a flat map so lookup neither
+        // allocates nor walks a chain after repeated replacements. An alias
+        // belongs to the Registry and outlives the current Fiber allocation.
+        aliases.remove(&target);
+        let resolved = aliases.get(&source).copied().unwrap_or(source);
+        if resolved != target {
+            for alias in aliases.values_mut().filter(|alias| **alias == resolved) {
+                *alias = target;
+            }
+            aliases.insert(resolved, target);
+        }
+        resolved
+    }
+    #[cfg(feature = "internal-api")]
+    pub(crate) fn foreign_identity_referenced(
+        &self,
+        identity: crate::plugin::ForeignRegistryIdentity,
+    ) -> bool {
+        let aliases = self.state.foreign_aliases.lock();
+        aliases.contains_key(&identity) || aliases.values().any(|target| *target == identity)
     }
     #[cfg(test)]
     pub(crate) fn admission_count(&self) -> usize {
@@ -107,6 +162,50 @@ impl Registry {
         self.state.residents.lock().push(fiber);
         #[cfg(test)]
         self.state.admissions.fetch_add(1, Ordering::SeqCst);
+    }
+    /// Move one live Fiber's exact residency occurrence to another grouping
+    /// allocation without changing flat residency or Fiber identity.
+    pub(crate) fn move_fiber(&self, key: PluginKey, fiber: &Arc<Fiber>) {
+        let (removed, old_allocation) = {
+            let mut allocations = self.state.allocations.lock();
+            let mut residency = fiber.residency.lock();
+            let previous = residency
+                .take()
+                .expect("a live prepared Fiber has one residency occurrence");
+            let old_allocation = previous
+                .allocation
+                .upgrade()
+                .expect("a live residency occurrence retains its allocation");
+            if old_allocation.id == key {
+                *residency = Some(previous);
+                return;
+            }
+
+            let (removed, old_empty) = old_allocation.take_fiber(fiber);
+            let removed_allocation = if old_empty
+                && allocations
+                    .get(&old_allocation.id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &old_allocation))
+            {
+                allocations.remove(&old_allocation.id)
+            } else {
+                None
+            };
+
+            let allocation = allocations
+                .entry(key)
+                .or_insert_with(|| PluginGroup::new(key))
+                .clone();
+            allocation.fibers.lock().push(fiber.clone());
+            *residency = Some(ResidencyClaim {
+                allocation: Arc::downgrade(&allocation),
+                fiber: Arc::downgrade(fiber),
+                registry: Arc::downgrade(&self.state),
+            });
+            (removed, removed_allocation)
+        };
+        drop(removed);
+        drop(old_allocation);
     }
     /// Atomically detach one current allocation and freeze its completion set.
     ///
@@ -295,6 +394,28 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "internal-api")]
+    fn foreign_aliases_survive_the_last_fiber_of_the_current_allocation() {
+        let registry = Registry::new();
+        let first = crate::plugin::fresh_foreign_registry_identity();
+        let second = crate::plugin::fresh_foreign_registry_identity();
+        let third = crate::plugin::fresh_foreign_registry_identity();
+        let key = |identity| PluginKey::Foreign(TypeId::of::<()>(), identity);
+        let fiber = Fiber::new("alias");
+        attach(&registry, key(first), &fiber);
+        assert_eq!(registry.replace_foreign_identity(first, second), first);
+        registry.move_fiber(key(second), &fiber);
+        assert_eq!(registry.replace_foreign_identity(first, third), second);
+        registry.move_fiber(key(third), &fiber);
+        assert_eq!(registry.resolve_foreign_identity(first), third);
+        assert_eq!(registry.resolve_foreign_identity(second), third);
+        let claim = fiber.residency.lock().take().unwrap();
+        claim.release();
+        assert_eq!(registry.resolve_foreign_identity(first), third);
+        assert!(registry.foreign_identity_referenced(third));
+    }
+
+    #[test]
     fn registry_strongly_retains_an_admitted_fiber() {
         let registry = Registry::new();
         let fiber = Fiber::new("resident");
@@ -323,21 +444,16 @@ mod tests {
             plugin,
             name,
             inject,
-            contract,
+            contract: _,
+            registry_key,
+            runtime_domain_shutdown: _,
         } = prepared;
         let fiber = Fiber::new(name.clone());
         fiber
             .spawn_state
-            .install(
-                plugin,
-                name,
-                inject,
-                ctx.clone(),
-                PluginKey::Typed(contract),
-                ctx.clone(),
-            )
+            .install(plugin, name, inject, ctx.clone(), registry_key, ctx.clone())
             .unwrap();
-        registry.attach_fiber(PluginKey::Typed(contract), fiber.clone());
+        registry.attach_fiber(registry_key, fiber.clone());
 
         drop(fiber);
         let resident = registry

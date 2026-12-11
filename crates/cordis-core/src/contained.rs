@@ -169,8 +169,72 @@ pub(crate) async fn contain_join(
 pub(crate) fn report_text(logger: Option<&Logger>, text: String) {
     match logger {
         Some(logger) => logger.warn(text),
-        None => eprintln!("{text}"),
+        None => report_stderr(&text),
     }
+}
+
+// Keep the host write independently injectable without changing the supported API.
+fn report_stderr(text: &str) {
+    use std::io::Write;
+    let write = || writeln!(std::io::stderr().lock(), "{text}");
+    #[cfg(test)]
+    let write = || {
+        if FAIL_STDERR_WRITE.with(std::cell::Cell::get) {
+            Err(std::io::Error::other("injected host write failure"))
+        } else {
+            write()
+        }
+    };
+    let result = write();
+    #[cfg(test)]
+    if MUTATE_STDERR_ESCAPE.with(std::cell::Cell::get) {
+        result.expect("T112 diagnostic escape mutant");
+        return;
+    }
+    // Diagnostics are observational. A host stderr failure must never replace
+    // the source lifecycle outcome or escape its containment boundary.
+    let _ = result;
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_STDERR_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MUTATE_STDERR_ESCAPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic(expected = "T112 diagnostic escape mutant")]
+fn t112_mutation_diagnostic_escape_is_killed() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FAIL_STDERR_WRITE.with(|flag| flag.set(false));
+            MUTATE_STDERR_ESCAPE.with(|flag| flag.set(false));
+        }
+    }
+    FAIL_STDERR_WRITE.with(|flag| flag.set(true));
+    MUTATE_STDERR_ESCAPE.with(|flag| flag.set(true));
+    let _reset = Reset;
+    report_text(None, "source failure".into());
+}
+
+#[cfg(test)]
+#[test]
+fn t112_host_diagnostic_write_failure_must_not_escape() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FAIL_STDERR_WRITE.with(|flag| flag.set(false));
+        }
+    }
+    FAIL_STDERR_WRITE.with(|flag| flag.set(true));
+    let _reset = Reset;
+    let outcome = std::panic::catch_unwind(|| report_text(None, "source failure".into()));
+    assert!(
+        outcome.is_ok(),
+        "host diagnostic delivery replaced the source outcome with a panic"
+    );
 }
 
 /// Silence the default panic hook for the duration of `f` — tests that

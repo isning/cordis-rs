@@ -154,7 +154,7 @@ impl EntryGroup {
 /// Wire syntax is explicitly tagged as `required` or `configured` and does not
 /// depend on Rust enum layout. Fields the tagged form does not define, such as
 /// a `config` on `required`, are rejected.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum InjectEntry {
     /// Require a Service by semantic name.
     Required(String),
@@ -218,7 +218,7 @@ impl InjectEntry {
 /// One declarative Service realm-selection row in a [`PluginEntry`].
 ///
 /// Unknown fields are rejected.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IsolateEntry {
     /// Semantic Service name whose placement this row selects.
@@ -232,7 +232,7 @@ pub struct IsolateEntry {
 /// Wire syntax is explicitly tagged; shared labels rendezvous only within one
 /// future plan execution and are never core realm identities. Fields that the
 /// tagged variant does not define, such as a `label` on `private`, are rejected.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", from = "RealmPolicyWire")]
 #[non_exhaustive]
 pub enum RealmPolicy {
@@ -468,6 +468,146 @@ impl RealmEnvironment {
 }
 
 impl LoadPlan {
+    /// Execute this plan while Loader retains the exact successful Core occurrences.
+    ///
+    /// The returned [`crate::ManagedLoad`] is the sole lifecycle owner. Its
+    /// startup evidence deliberately contains no `FiberHandle` controls.
+    #[cfg(feature = "internal-api")]
+    pub async fn load_managed<R>(
+        &self,
+        ctx: &cordis_core::Context,
+        resolver: &R,
+    ) -> crate::ManagedLoad
+    where
+        R: crate::resolver::PluginResolver + ?Sized,
+    {
+        use crate::managed::{
+            ManagedAdmissionBatch, ManagedAdmissionCandidate, ManagedAdmissionOutcome,
+            ManagedHandoff,
+        };
+        use crate::{ManagedStartupEntry, ManagedStartupState};
+
+        let mut handoff = ManagedHandoff::with_capacity(self.inner.nodes.len(), ctx.logger());
+        let mut candidate_groups: Vec<(Option<EntryId>, Vec<ManagedAdmissionCandidate>)> =
+            Vec::new();
+        let mut disabled_by_entry = HashMap::<EntryId, EntryId>::new();
+        let mut realms = RealmEnvironment::new();
+        let mut startup = Vec::with_capacity(self.inner.nodes.len());
+
+        for index in self.execution_order() {
+            let node = &self.inner.nodes[index];
+            let inherited_disabled = node
+                .parent
+                .as_ref()
+                .and_then(|parent| disabled_by_entry.get(parent))
+                .cloned();
+            let state = if let Some(disabled_ancestor) = inherited_disabled {
+                disabled_by_entry.insert(node.id.clone(), disabled_ancestor);
+                ManagedStartupState::Pruned
+            } else {
+                match &node.entry {
+                    PlanEntry::Group => ManagedStartupState::Group,
+                    PlanEntry::Plugin(entry) if entry.disabled => {
+                        disabled_by_entry.insert(node.id.clone(), node.id.clone());
+                        ManagedStartupState::Disabled
+                    }
+                    PlanEntry::Plugin(entry) => {
+                        match crate::resolver::resolve_entry(entry, resolver) {
+                            Err(failure) => ManagedStartupState::Failed {
+                                diagnostic: failure.to_string(),
+                            },
+                            Ok(None) => ManagedStartupState::Failed {
+                                diagnostic: "resolver did not recognize occurrence".into(),
+                            },
+                            Ok(Some(prepared)) => {
+                                let placed = realms.place(ctx, &entry.isolate);
+                                let parent = node.parent.clone();
+                                if candidate_groups
+                                    .last()
+                                    .is_none_or(|(current, _)| *current != parent)
+                                {
+                                    candidate_groups.push((parent, Vec::new()));
+                                }
+                                candidate_groups
+                                    .last_mut()
+                                    .expect("candidate has a group")
+                                    .1
+                                    .push(ManagedAdmissionCandidate {
+                                        id: node.id.clone(),
+                                        entry: entry.clone(),
+                                        context: placed,
+                                        prepared,
+                                    });
+                                startup.push(None);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            };
+            startup.push(Some(ManagedStartupEntry {
+                id: node.id.clone(),
+                state,
+            }));
+        }
+
+        let groups = candidate_groups.into_iter().map(|(_, rows)| rows).collect();
+        let mut admissions = ManagedAdmissionBatch::admit_all(groups, ctx.logger()).await;
+        for slot in startup.iter_mut().filter(|slot| slot.is_none()) {
+            let ready = match admissions
+                .front()
+                .expect("each pending startup row has one admission outcome")
+            {
+                ManagedAdmissionOutcome::Ready { fiber, .. } => Some(fiber.clone().ready().await),
+                ManagedAdmissionOutcome::Failed { .. } => None,
+            };
+            let admitted = admissions
+                .pop_front()
+                .expect("each pending startup row has one admission outcome");
+            let ManagedAdmissionOutcome::Ready {
+                id,
+                entry,
+                context,
+                fiber,
+            } = admitted
+            else {
+                let ManagedAdmissionOutcome::Failed { id, diagnostic } = admitted else {
+                    unreachable!()
+                };
+                *slot = Some(ManagedStartupEntry {
+                    id,
+                    state: ManagedStartupState::Failed { diagnostic },
+                });
+                continue;
+            };
+            let state = match ready.expect("ready outcome accompanies admitted Fiber") {
+                Ok(cordis_core::FiberState::Active) => {
+                    handoff.push_owned(id.clone(), entry, context, fiber);
+                    ManagedStartupState::Active
+                }
+                Ok(cordis_core::FiberState::Pending) => {
+                    handoff.push_owned(id.clone(), entry, context, fiber);
+                    ManagedStartupState::Pending
+                }
+                Ok(state) => ManagedStartupState::Failed {
+                    diagnostic: format!("Core occurrence settled as {state:?} during admission"),
+                },
+                Err(error) => {
+                    cordis_core::__internal::rollback_fiber(fiber, &ctx.logger()).await;
+                    ManagedStartupState::Failed {
+                        diagnostic: error.to_string(),
+                    }
+                }
+            };
+            *slot = Some(ManagedStartupEntry { id, state });
+        }
+        for entry in startup {
+            handoff.push_startup(entry.expect("every startup slot is classified"));
+        }
+
+        handoff.finish()
+    }
+
     /// Execute this frozen plan partially and return one semantic outcome per entry.
     ///
     /// Traversal is deterministic depth-first plan order: every parent precedes
@@ -551,11 +691,16 @@ impl LoadPlan {
                             Ok(Some(prepared)) => {
                                 let placed = realms.place(ctx, &entry.isolate);
                                 match placed.spawn(prepared).await {
-                                    Ok(fiber_handle) => EntryOutcome::Spawned {
-                                        id: node.id.clone(),
-                                        resolve_key,
-                                        fiber_handle,
-                                    },
+                                    Ok(fiber_handle) => {
+                                        if let Some(domain) = fiber_handle.executor_domain() {
+                                            handoff.push_runtime_domain(domain);
+                                        }
+                                        EntryOutcome::Spawned {
+                                            id: node.id.clone(),
+                                            resolve_key,
+                                            fiber_handle,
+                                        }
+                                    }
                                     Err(failure) => EntryOutcome::Failed {
                                         id: node.id.clone(),
                                         resolve_key,

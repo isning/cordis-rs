@@ -126,9 +126,9 @@ pub(crate) enum InitialOutcome {
     /// Required services are missing: the fiber is stably `Pending`,
     /// no apply ran, and a later publication kicks the convergence.
     Pending,
-    /// The initial apply returned an error or panicked. The pass
-    /// completed the rollback, teardown, and unlink; the normalized
-    /// failure rides along for [`SpawnError::InitialApply`](super::SpawnError).
+    /// The initial apply returned an error or panicked. Rollback is complete;
+    /// the caller-selected creation policy decides whether terminal unlink or
+    /// exact-profile Failed residency follows.
     Failed(super::PluginFailure),
     /// Framework invalidation disposed the attempted fiber before
     /// handoff; the pass made the disposal and unlink deterministic.
@@ -476,11 +476,11 @@ impl InertiaSlot {
     ///   release recheck still runs — a provide that landed inside this
     ///   very window is drift and loops back to the settle;
     /// - the apply returned an error or panicked: the failed settle
-    ///   already ran the generation's LIFO rollback, so the pass runs
-    ///   the creation teardown (death mark, edge unregister, runtime
-    ///   unlink) while still holding the slot — no kicked convergence
-    ///   can re-apply a fiber whose creation failed — and answers
-    ///   [`InitialOutcome::Failed`] with the normalized failure;
+    ///   already ran the generation's LIFO rollback. Native creation then
+    ///   performs death mark, edge unregister, and Runtime unlink while an
+    ///   exact foreign profile can explicitly retain the Failed Fiber for
+    ///   guest-visible disposal. Both answer [`InitialOutcome::Failed`] with
+    ///   the normalized failure;
     /// - otherwise the fiber settled Active: [`InitialOutcome::Active`].
     ///
     /// While the pass holds the slot it carries the `creation_owned`
@@ -491,6 +491,7 @@ impl InertiaSlot {
         &self,
         fiber: &Arc<Fiber>,
         root: &Arc<Root>,
+        retain_failure: bool,
     ) -> InitialOutcome {
         if !self.try_claim() {
             self.claim().await;
@@ -526,17 +527,22 @@ impl InertiaSlot {
             }
             self.record_target(target.clone());
             if fiber.state() == crate::fiber::FiberState::Failed {
-                let failure = fiber
-                    .take_error()
-                    .map(super::spawn::into_owned)
-                    .unwrap_or_else(|| {
-                        super::PluginFailure::returned(
-                            "plugin failed without a parked failure".to_owned(),
-                        )
-                    });
-                // the failed settle ran the generation's LIFO rollback;
-                // complete the teardown under the still-held slot
-                fiber.creation_teardown().await;
+                let failure = if retain_failure {
+                    fiber.error.lock().as_deref().map(super::spawn::clone_owned)
+                } else {
+                    fiber.take_error().map(super::spawn::into_owned)
+                }
+                .unwrap_or_else(|| {
+                    super::PluginFailure::returned(
+                        "plugin failed without a parked failure".to_owned(),
+                    )
+                });
+                if !retain_failure {
+                    // Native creation is a failed transaction. An exact
+                    // foreign profile may retain the real Failed Fiber until
+                    // the profile's public disposer runs.
+                    fiber.creation_teardown().await;
+                }
                 break InitialOutcome::Failed(failure);
             }
             // changes racing the initial apply are converged inline:
@@ -620,7 +626,12 @@ impl InertiaSlot {
         // registration either commits before us and is drained, or loses and
         // publishes nothing. The completion-runtime owner clears it only when
         // Loading opens the replacement generation.
-        fiber.mark_replacing();
+        if !fiber.try_mark_replacing() {
+            self.abandon();
+            return Err(RestartError::Closed);
+        }
+
+        fiber.explicit_restart_count.fetch_add(1, Ordering::Relaxed);
 
         // The restart transaction is now committed: the lifecycle slot and
         // target belong to this operation. Transfer all remaining awaits to a
@@ -676,6 +687,28 @@ impl InertiaSlot {
         fiber: &Arc<Fiber>,
         change: crate::PreparedChange,
     ) -> std::result::Result<crate::fiber::FiberState, crate::fiber::UpdateError> {
+        self.update_pass_inner(fiber, change, None, None).await
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub(crate) async fn replace_foreign_pass(
+        &self,
+        fiber: &Arc<Fiber>,
+        change: crate::PreparedChange,
+        identity: crate::plugin::ForeignRegistryIdentity,
+        inject: Option<crate::InjectSpec>,
+    ) -> std::result::Result<crate::fiber::FiberState, crate::fiber::UpdateError> {
+        self.update_pass_inner(fiber, change, Some(identity), inject)
+            .await
+    }
+
+    async fn update_pass_inner(
+        &self,
+        fiber: &Arc<Fiber>,
+        change: crate::PreparedChange,
+        registry_identity: Option<crate::plugin::ForeignRegistryIdentity>,
+        inject: Option<crate::InjectSpec>,
+    ) -> std::result::Result<crate::fiber::FiberState, crate::fiber::UpdateError> {
         self.claim().await;
         if !fiber.is_alive() {
             self.abandon();
@@ -689,11 +722,27 @@ impl InertiaSlot {
         // before the authoritative Plugin input changes. A racing registration
         // therefore linearizes wholly before this replacement or observes the
         // closed gate and cannot escape the old-generation drain.
-        fiber.mark_replacing();
+        if !fiber.try_mark_replacing() {
+            self.abandon();
+            return Err(crate::fiber::UpdateError::AdmissionLost);
+        }
         let superseded = fiber
             .spawn_state
             .commit_change(change)
             .expect("precommit contract check and slot ownership make commit infallible");
+        if let Some(identity) = registry_identity {
+            let key = fiber
+                .spawn_state
+                .replace_foreign_registry_identity(identity)
+                .expect("the foreign replacement keeps its Plugin contract");
+            root.registry.move_fiber(key, fiber);
+        }
+        if let Some(inject) = inject {
+            let edges = fiber
+                .spawn_state
+                .replace_executor_local_requirements(inject);
+            root.deps.replace(fiber, edges);
+        }
         let revision = self.recheck_revision();
         let target = fiber.compute_target(&root);
         self.record_target(target.clone());
@@ -783,18 +832,13 @@ mod tests {
             plugin,
             name,
             inject,
-            contract,
+            contract: _,
+            registry_key,
+            runtime_domain_shutdown: _,
         } = prepared;
         fiber
             .spawn_state
-            .install(
-                plugin,
-                name,
-                inject,
-                ctx.clone(),
-                crate::registry::PluginKey::Typed(contract),
-                ctx.clone(),
-            )
+            .install(plugin, name, inject, ctx.clone(), registry_key, ctx.clone())
             .unwrap();
         ctx.root.deps.register(&fiber);
         fiber
@@ -856,18 +900,13 @@ mod tests {
             plugin,
             name,
             inject,
-            contract,
+            contract: _,
+            registry_key,
+            runtime_domain_shutdown: _,
         } = crate::PreparedPlugin::from_input(CountApplies { applies, fail }, ());
         fiber
             .spawn_state
-            .install(
-                plugin,
-                name,
-                inject,
-                ctx.clone(),
-                crate::registry::PluginKey::Typed(contract),
-                ctx.clone(),
-            )
+            .install(plugin, name, inject, ctx.clone(), registry_key, ctx.clone())
             .unwrap();
         fiber
     }
@@ -898,7 +937,7 @@ mod tests {
         );
 
         // the initial pass then runs it — exactly once
-        let outcome = fiber.slot.initial_spawn_pass(&fiber, &root).await;
+        let outcome = fiber.slot.initial_spawn_pass(&fiber, &root, false).await;
         assert!(matches!(outcome, super::InitialOutcome::Active));
         assert_eq!(
             applies.load(std::sync::atomic::Ordering::SeqCst),
@@ -922,7 +961,7 @@ mod tests {
 
         // the initial pass applies once, fails, and reports InitialApply —
         // no won-back second attempt can swallow it
-        let outcome = fiber.slot.initial_spawn_pass(&fiber, &root).await;
+        let outcome = fiber.slot.initial_spawn_pass(&fiber, &root, false).await;
         assert!(
             matches!(outcome, super::InitialOutcome::Failed(_)),
             "the first apply's failure is the creation's own ending"
@@ -1078,7 +1117,7 @@ mod tests {
         let root = ctx.root.clone();
         let applies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fiber = fiber_in_creation(&ctx, applies.clone(), false);
-        let outcome = fiber.slot.initial_spawn_pass(&fiber, &root).await;
+        let outcome = fiber.slot.initial_spawn_pass(&fiber, &root, false).await;
         assert!(matches!(outcome, super::InitialOutcome::Active));
         fiber
             .creation_pending
@@ -1132,7 +1171,10 @@ mod tests {
     async fn ready_rechecks_after_an_old_wake_before_returning() {
         let ctx = Context::new();
         let fiber = fiber_requiring(&ctx, &[RetryWakeService::NAME]);
-        let outcome = fiber.slot.initial_spawn_pass(&fiber, &ctx.root).await;
+        let outcome = fiber
+            .slot
+            .initial_spawn_pass(&fiber, &ctx.root, false)
+            .await;
         assert!(matches!(outcome, super::InitialOutcome::Pending));
         assert_eq!(fiber.state(), FiberState::Pending);
 
@@ -1183,7 +1225,10 @@ mod tests {
     async fn cancelling_one_ready_waiter_does_not_block_another() {
         let ctx = Context::new();
         let fiber = fiber_requiring(&ctx, &[]);
-        let outcome = fiber.slot.initial_spawn_pass(&fiber, &ctx.root).await;
+        let outcome = fiber
+            .slot
+            .initial_spawn_pass(&fiber, &ctx.root, false)
+            .await;
         assert!(matches!(outcome, super::InitialOutcome::Active));
 
         fiber.slot.claim().await;
@@ -1348,7 +1393,7 @@ mod tests {
         let root = ctx.root.clone();
         // requires "counter", which nothing provides: target has Missing
         let fiber = fiber_requiring(&ctx, &["counter"]);
-        let outcome = fiber.slot.initial_spawn_pass(&fiber, &root).await;
+        let outcome = fiber.slot.initial_spawn_pass(&fiber, &root, false).await;
         assert!(
             matches!(outcome, super::InitialOutcome::Pending),
             "missing requirements end the pass as stable Pending"
@@ -1375,7 +1420,7 @@ mod tests {
             .attach_fiber(crate::registry::PluginKey::Anonymous(1), fiber.clone());
         fiber.dispose().await;
 
-        let outcome = fiber.slot.initial_spawn_pass(&fiber, &root).await;
+        let outcome = fiber.slot.initial_spawn_pass(&fiber, &root, false).await;
         assert!(
             matches!(outcome, super::InitialOutcome::Interrupted),
             "invalidation before the pass reports Interrupted"

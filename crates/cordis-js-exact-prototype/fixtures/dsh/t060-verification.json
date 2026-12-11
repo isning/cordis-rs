@@ -1,0 +1,19 @@
+{
+  "build_command": "corepack pnpm@11.28.5 run build:lib:host",
+  "dsh_commit": "fcc0ad462172522aaf5c93a7b2e01f6b9f0b0159",
+  "build_files_sha256": {
+    "packages/host/webserver/lib/index.js": "81a85ab619d8977e090e23124fd4e0e135c944c99b8b199eadea615532f2b2e3",
+    "vendor/cordis/lib/index.js": "627409afa06a265f7253200d3bc4648e88805c39fd3768568eb9b9518a31fe8f",
+    "vendor/schemastery/lib/index.mjs": "cfcbe46c7416bdb35ce891c252152bbf519e08199bede5930dd7cb880c65f1ef"
+  },
+  "source_files_sha256": {
+    "packages/host/webserver/package.json": "4a66c8543d439ca477dc46d7d860694cd7f25a759e28ab29a44005e0a6d78fd2",
+    "packages/host/webserver/src/index.ts": "84bc7eeb1777f6a759ed880d81f04d15270ab533eb3206c32218a7d81c94cf2d",
+    "packages/host/webserver/src/injections.ts": "9a9687608fe7b5cbf8d2d13b081db283251c10efadbcdde75485342807c47b93",
+    "pnpm-lock.yaml": "b6f0946199db2661e45ac0ceead23e6ceedf148604b48ea9b05a6287a4094bcd",
+    "vendor/cordis/package.json": "f2f434042ae760e4a19a792873a174c9c69b5a984d0a3a196a0b5cfc42e1f2f1",
+    "vendor/cordis/src/index.ts": "071fb226e9a21556625e4391b28e6641b9b34b1cd402155246e0437993d8b740",
+    "vendor/schemastery/package.json": "0229c7870c40fe6c33b8b3224ea835c5c5cb2194503d596d0b56121ec71c5ae0",
+    "vendor/schemastery/src/index.ts": "a6647b515659cf439b701fa9f9574c9c310ce3872d26a13a81e9fa4d02ba10ad"
+  }
+}

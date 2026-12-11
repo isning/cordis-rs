@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "028f8c15c2b9ffaa24adb9759df6d12e32ee984e8bb8574ef5ad01fc44c2a3d3",
+  "trace": {
+    "emit": {
+      "returnUndefined": true,
+      "immediate": [
+        "first:start:1",
+        "second:1"
+      ],
+      "settled": [
+        "first:start:1",
+        "second:1",
+        "first:settled:1"
+      ],
+      "error": {
+        "name": "SyntaxError",
+        "message": "emit stopped",
+        "errorPrototype": true
+      },
+      "failureTrace": [
+        "throw"
+      ],
+      "reentry": [
+        "first:outer",
+        "first:nested",
+        "second:nested",
+        "second:outer"
+      ]
+    },
+    "parallel": {
+      "returnPromise": true,
+      "immediate": [
+        "first:start:2",
+        "second:throw:2",
+        "third:start:2"
+      ],
+      "settled": [
+        "first:start:2",
+        "second:throw:2",
+        "third:start:2",
+        "first:reject:2",
+        "third:finish:2"
+      ],
+      "error": {
+        "name": "AggregateError",
+        "message": "one or more listeners of event \"t040/event-modes\" failed",
+        "errorPrototype": true,
+        "aggregatePrototype": true,
+        "errors": [
+          {
+            "name": "TypeError",
+            "message": "parallel first",
+            "errorPrototype": true
+          },
+          {
+            "name": "RangeError",
+            "message": "parallel second",
+            "errorPrototype": true
+          }
+        ]
+      }
+    },
+    "serial": {
+      "returnPromise": true,
+      "immediate": [
+        "first:start:3"
+      ],
+      "settled": [
+        "first:start:3",
+        "first:false:3",
+        "second:zero:3"
+      ],
+      "result": 0,
+      "error": {
+        "name": "URIError",
+        "message": "serial stopped",
+        "errorPrototype": true
+      },
+      "failureTrace": [
+        "reject"
+      ]
+    },
+    "empty": {
+      "emitUndefined": true,
+      "parallelPromise": true,
+      "serialPromise": true,
+      "parallelResultUndefined": true,
+      "serialResultUndefined": true
+    }
+  }
+}

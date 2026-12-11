@@ -10,6 +10,12 @@ Cordis v3 是面向长期运行、插件化 Rust 应用的类型化 runtime。�
 
 Cordis v3 现已成为默认 `main` 主线。现有 `0.6.x` 实现保留在 `legacy/0.6` 维护分支，只接受关键 bug 和安全修复。
 
+## DSH Host backend
+
+Linux 上可用 Cargo feature `dsh-host` 构建 Deno/V8 Host，或用
+`bun-catalog` 构建内嵌 Bun Host。两者都使用准备好的官方 DSH checkout。
+依赖版本、部署目录和验证范围见[构建与 replay 指南](docs/production/embedded-bun-host.md)。
+
 ## 安装
 
 普通应用继续使用历史 package/import identity：
@@ -37,7 +43,7 @@ cordis-timer = "0.6"
 cordis-loader = "0.6"
 ```
 
-v3 使用 Rust 2024 Edition，MSRV 为 **Rust 1.88**。
+v3 使用 Rust 2024 Edition，MSRV 为 **Rust 1.97**。
 
 从 semantic `0.5` / facade `0.10` 升级时，请将 core、timer、loader 的
 requirements 一起更新到 `0.6`，facade 更新到 `0.11`。facade re-export core

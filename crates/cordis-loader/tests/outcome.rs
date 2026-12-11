@@ -430,3 +430,38 @@ async fn resolver_can_reenter_runtime_observation_before_lifecycle_admission() {
     assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), 1);
     dispose_spawned(&outcome).await;
 }
+
+#[cfg(feature = "internal-api")]
+#[tokio::test]
+async fn occurrence_observation_survives_a_live_declaration_revision() {
+    use cordis_core::FiberState;
+
+    let ctx = Context::new();
+    let original = plugin("web");
+    let mut plan = LoadPlanBuilder::new();
+    let id = plan.add_plugin(None, original.clone()).unwrap();
+    let resolver = |_: PluginRequest<'_>| {
+        Ok::<_, Infallible>(Some(PreparedPlugin::from_input(SuccessPlugin, ())))
+    };
+    let managed = plan.finish().unwrap().load_managed(&ctx, &resolver).await;
+    let revision = managed.entry(&id).unwrap();
+    let (fiber, state) = managed.occurrence_state(&id).unwrap();
+    assert_eq!(state, FiberState::Active);
+
+    let mut updated = original;
+    updated.config = serde_json::json!({ "changed": true });
+    revision.commit_live_update(updated).await.unwrap();
+
+    assert_eq!(revision.state(), None);
+    assert_eq!(
+        managed.occurrence_state(&id),
+        Some((fiber.clone(), FiberState::Active))
+    );
+    managed
+        .wait_occurrence_state(&id, &fiber, FiberState::Active)
+        .await
+        .unwrap()
+        .unwrap();
+    managed.dispose().await.unwrap();
+    assert!(managed.occurrence_state(&id).is_none());
+}

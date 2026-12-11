@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "gates": {
+    "T054": {
+      "review": "https://github.com/isning/mygo-int/issues/165#issuecomment-6874491574",
+      "sourceRevision": "145c71cb0603c52ce166aa7780b9e7ee32129764",
+      "sourceTree": "395fcf93c102f3bef8a059ae9f05a9db0541ced2",
+      "artifacts": [
+        "crates/cordis-js-exact-prototype/verify.sh",
+        "crates/cordis-js-exact-prototype/artifacts/exact-conformance-matrix.json"
+      ],
+      "observed": "193 minimal exact rows passed with 100 rows out of profile. The differential, specialty, and negative receipt gates passed. Runtime ledgers converged."
+    },
+    "T092": {
+      "review": "https://github.com/isning/mygo-int/issues/203#issuecomment-6887707746",
+      "sourceRevision": "93988b6a3b0f4ff2eec5b727f5f81497d6e5e0e8",
+      "sourceTree": "3ec038f6d6f5174fa25f342a6ab6fb46c908642c",
+      "artifacts": [
+        "docs/prototypes/t092-wasm-stage-gate.md",
+        "scripts/verify-wasm-stage.sh",
+        "crates/cordis-wasm-prototype/wit/world.wit",
+        "crates/cordis-wasm-prototype/tests/fixtures/c-guest.component.wasm",
+        "crates/cordis-wasm-prototype/tests/fixtures/rust-guest.component.wasm",
+        "crates/cordis-wasm-prototype/tests/fixtures/wasi-guest.component.wasm"
+      ],
+      "observed": "27 focused real Component lifecycle tests passed, including cancellation, interruption, shutdown, and healthy-peer isolation. Official WASIp2 packages and fixture/WIT hashes verified."
+    },
+    "T101": {
+      "review": "https://github.com/isning/mygo-int/issues/212#issuecomment-6943277114",
+      "sourceRevision": "c090505798c4bcdb4f9547fd83fa92dc1b3e15f1",
+      "sourceTree": "c2bba512f1cd2f359c214ac4b3952efd2debc022",
+      "artifacts": [
+        "docs/prototypes/t101-interoperability-stage-gate.md",
+        "scripts/verify-t101.sh",
+        "scripts/verify-t101-receipt.mjs"
+      ],
+      "observed": "The T093–T100 structured evidence passed. Six Service/Event directions and nine capability cells converged, including the five lifecycle cases. Equal-count decoys and missing child facts were rejected."
+    }
+  }
+}

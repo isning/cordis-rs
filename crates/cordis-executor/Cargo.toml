@@ -1,0 +1,82 @@
+[package]
+name = "cordis-executor"
+description = "Experimental language-neutral plugin executor seam for Cordis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false
+
+[features]
+default = []
+experimental-foreign = ["cordis-core/experimental-foreign"]
+embedded-bun = ["experimental-foreign", "dep:serde_json"]
+
+[dependencies]
+cordis-core.workspace = true
+parking_lot.workspace = true
+serde_json = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[[test]]
+name = "foreign_plugin"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "pending_convergence"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "failure_rollback"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "pre_delivery_cancellation"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "post_delivery_cancellation"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "generation_handles"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "late_service_cleanup"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "portable_service"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "portable_native"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "portable_event"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "portable_event_registration"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "portable_capability_native"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "embedded_bun"
+required-features = ["embedded-bun"]
+
+[lints]
+workspace = true

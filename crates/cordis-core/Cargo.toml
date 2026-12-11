@@ -15,6 +15,10 @@ default = []
 # Published sibling crates use this non-default implementation seam. Downstream
 # use is unsupported; sibling compatibility is governed by docs/compatibility-policy.md.
 internal-api = []
+# Experimental multi-language lifecycle seams. Generated adapter conformance is
+# complete; these APIs remain outside the supported compatibility surface until
+# combined Rust-owned DSH acceptance promotes them.
+experimental-foreign = ["internal-api"]
 # Exhaustive concurrency models run in a dedicated CI lane, not the default test matrix.
 loom-tests = []
 
@@ -27,7 +31,7 @@ thiserror = { workspace = true }
 futures = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "test-util"] }
 trybuild = { workspace = true }
 serde = { workspace = true }
 loom = { workspace = true }
@@ -42,6 +46,16 @@ required-features = ["loom-tests"]
 name = "loom_inertia"
 path = "tests/loom_inertia.rs"
 required-features = ["loom-tests"]
+
+[[test]]
+name = "effect_group"
+path = "tests/effect_group.rs"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "sync_dispatch"
+path = "tests/sync_dispatch.rs"
+required-features = ["experimental-foreign"]
 
 [[bench]]
 name = "runtime_paths"

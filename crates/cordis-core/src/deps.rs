@@ -69,7 +69,7 @@ impl DependencyIndex {
         if !fiber.is_alive() {
             return;
         }
-        for edge in fiber.dependency_edges() {
+        for edge in fiber.dependency_edges().iter() {
             state
                 .reverse
                 .entry((edge.service.clone(), edge.realm))
@@ -88,13 +88,44 @@ impl DependencyIndex {
     pub(crate) fn unregister(&self, fiber: &Fiber) {
         let id = fiber.id();
         let mut state = self.state.lock();
-        for edge in fiber.dependency_edges() {
+        for edge in fiber.dependency_edges().iter() {
             let key = (edge.service.clone(), edge.realm);
             if let Some(list) = state.reverse.get_mut(&key) {
                 list.retain(|d| d.id != *id);
                 if list.is_empty() {
                     state.reverse.remove(&key);
                 }
+            }
+        }
+    }
+
+    /// Replace the authoritative edges and their reverse projection while
+    /// fan-out readers are excluded from the index.
+    pub(crate) fn replace(&self, fiber: &Arc<Fiber>, next: Arc<[crate::fiber::DependencyEdge]>) {
+        let mut state = self.state.lock();
+        let previous = fiber.swap_dependency_edges(next.clone());
+        if !state.complete {
+            return;
+        }
+        for edge in previous.iter() {
+            let key = (edge.service.clone(), edge.realm);
+            if let Some(list) = state.reverse.get_mut(&key) {
+                list.retain(|dependent| dependent.id != *fiber.id());
+                if list.is_empty() {
+                    state.reverse.remove(&key);
+                }
+            }
+        }
+        if fiber.is_alive() {
+            for edge in next.iter() {
+                state
+                    .reverse
+                    .entry((edge.service.clone(), edge.realm))
+                    .or_default()
+                    .push(Dependent {
+                        id: fiber.id().clone(),
+                        fiber: Arc::downgrade(fiber),
+                    });
             }
         }
     }
@@ -166,7 +197,7 @@ impl DependencyIndex {
     pub(crate) fn rebuild_for_test(&self, fibers: &[Arc<Fiber>]) {
         let mut reverse: HashMap<(String, RealmKey), Vec<Dependent>> = HashMap::new();
         for fiber in fibers.iter().filter(|fiber| fiber.is_alive()) {
-            for edge in fiber.dependency_edges() {
+            for edge in fiber.dependency_edges().iter() {
                 reverse
                     .entry((edge.service.clone(), edge.realm))
                     .or_default()

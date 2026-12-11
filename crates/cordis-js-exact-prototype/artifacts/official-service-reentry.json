@@ -1,0 +1,265 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "e5466a588c3a7d5c9279d155ba919ef405209533508a446c4fe47c0ba126dd6a",
+  "officialKernelSha256": "c09e3471a0d5381d4dd2f540cd1f7b95f7cee4b72dea593e9dc28acd4ded0811",
+  "checkpoints": [
+    [
+      "provider:active",
+      true,
+      1
+    ],
+    [
+      [
+        "consumer:before-outer",
+        true,
+        true
+      ],
+      "first",
+      "second",
+      "shared",
+      "string",
+      [
+        "filter",
+        true,
+        true
+      ],
+      [
+        "global",
+        true
+      ],
+      [
+        "filter",
+        true,
+        true
+      ],
+      [
+        "once",
+        true
+      ],
+      [
+        "global",
+        true
+      ],
+      [
+        "global",
+        true
+      ],
+      "splice filter",
+      "prepend filter",
+      "prepend filter",
+      "revisited first listener",
+      "revisited first listener",
+      "retire filter",
+      "new list first",
+      "new list second",
+      "global getter",
+      "filter getter",
+      "outer filter",
+      "reentrant once",
+      "reentrant global",
+      [
+        "thrown",
+        "undefined",
+        true
+      ],
+      [
+        "thrown",
+        "object",
+        true
+      ],
+      [
+        "cordis:exports",
+        [
+          "Context",
+          "CordisError",
+          "DisposableList",
+          "EventsService",
+          "Fiber",
+          "FiberState",
+          "Inject",
+          "Logger",
+          "LoggerLevel",
+          "LoggerService",
+          "RegistryService",
+          "Service",
+          "ValidationError",
+          "buildOuterStack",
+          "c16",
+          "c256",
+          "composeError",
+          "createCallable",
+          "defaultFormatters",
+          "getPropertyDescriptor",
+          "getTraceable",
+          "isBailed",
+          "isConstructor",
+          "isObject",
+          "joinPrototype",
+          "resolveConfig",
+          "symbols",
+          "withProps"
+        ]
+      ],
+      [
+        "provider:outer",
+        true
+      ],
+      [
+        "consumer:inner",
+        true,
+        true
+      ],
+      [
+        "provider:after-inner"
+      ],
+      [
+        "consumer:after-outer",
+        {
+          "text": "js:local-1",
+          "bytes": [
+            2,
+            1
+          ]
+        }
+      ]
+    ],
+    [
+      "consumer:dispose"
+    ],
+    [
+      "provider:dispose",
+      1
+    ],
+    [
+      "provider:active",
+      true,
+      2
+    ],
+    [
+      [
+        "consumer:before-outer",
+        true,
+        true
+      ],
+      "first",
+      "second",
+      "shared",
+      "string",
+      [
+        "filter",
+        true,
+        true
+      ],
+      [
+        "global",
+        true
+      ],
+      [
+        "filter",
+        true,
+        true
+      ],
+      [
+        "once",
+        true
+      ],
+      [
+        "global",
+        true
+      ],
+      [
+        "global",
+        true
+      ],
+      "splice filter",
+      "prepend filter",
+      "prepend filter",
+      "revisited first listener",
+      "revisited first listener",
+      "retire filter",
+      "new list first",
+      "new list second",
+      "global getter",
+      "filter getter",
+      "outer filter",
+      "reentrant once",
+      "reentrant global",
+      [
+        "thrown",
+        "undefined",
+        true
+      ],
+      [
+        "thrown",
+        "object",
+        true
+      ],
+      [
+        "cordis:exports",
+        [
+          "Context",
+          "CordisError",
+          "DisposableList",
+          "EventsService",
+          "Fiber",
+          "FiberState",
+          "Inject",
+          "Logger",
+          "LoggerLevel",
+          "LoggerService",
+          "RegistryService",
+          "Service",
+          "ValidationError",
+          "buildOuterStack",
+          "c16",
+          "c256",
+          "composeError",
+          "createCallable",
+          "defaultFormatters",
+          "getPropertyDescriptor",
+          "getTraceable",
+          "isBailed",
+          "isConstructor",
+          "isObject",
+          "joinPrototype",
+          "resolveConfig",
+          "symbols",
+          "withProps"
+        ]
+      ],
+      [
+        "provider:outer",
+        true
+      ],
+      [
+        "consumer:inner",
+        true,
+        true
+      ],
+      [
+        "provider:after-inner"
+      ],
+      [
+        "consumer:after-outer",
+        {
+          "text": "js:local-2",
+          "bytes": [
+            2,
+            1
+          ]
+        }
+      ]
+    ],
+    [
+      "consumer:dispose"
+    ],
+    [
+      "provider:dispose",
+      2
+    ]
+  ]
+}

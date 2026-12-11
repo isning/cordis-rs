@@ -31,17 +31,32 @@ pub struct PluginRequest<'a> {
 }
 
 impl<'a> PluginRequest<'a> {
+    fn from_parts(resolve_key: &'a str, config: &'a Value, inject: &'a [InjectEntry]) -> Self {
+        Self {
+            resolve_key,
+            config,
+            inject,
+        }
+    }
+
+    /// Borrow one complete declarative occurrence source for preflight.
+    ///
+    /// This is the same value Loader constructs from a validated Plugin entry;
+    /// package catalogs may use it to produce immutable pre-lifecycle evidence
+    /// without admitting a Fiber or maintaining a second resolver path.
+    #[doc(hidden)]
+    #[cfg(feature = "internal-api")]
+    pub fn new(resolve_key: &'a str, config: &'a Value, inject: &'a [InjectEntry]) -> Self {
+        Self::from_parts(resolve_key, config, inject)
+    }
+
     pub(crate) fn from_entry(entry: &'a PluginEntry) -> Self {
         let resolve_key = entry
             .key
             .as_deref()
             .or(entry.name.as_deref())
             .expect("validated Plugin entries always carry a resolve identity");
-        Self {
-            resolve_key,
-            config: &entry.config,
-            inject: &entry.inject,
-        }
+        Self::from_parts(resolve_key, &entry.config, &entry.inject)
     }
 
     /// The exact Loader resolution identity: `key`, falling back to `name`.

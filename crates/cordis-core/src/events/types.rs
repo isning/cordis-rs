@@ -4,6 +4,121 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+#[cfg(feature = "experimental-foreign")]
+use super::listener::Next;
+#[cfg(feature = "experimental-foreign")]
+use crate::service::{PortableContract, ValuePacket};
+#[cfg(feature = "experimental-foreign")]
+use parking_lot::Mutex;
+#[cfg(feature = "experimental-foreign")]
+use std::future::Future;
+#[cfg(feature = "experimental-foreign")]
+use std::pin::Pin;
+
+/// Internal Event-store key. Native Event names retain their public static
+/// identity; foreign adapters may supply an owned semantic name.
+#[derive(Clone)]
+pub(crate) struct EventName {
+    semantic: Arc<str>,
+    native: Option<&'static str>,
+    transient: bool,
+}
+
+impl EventName {
+    #[cfg(feature = "experimental-foreign")]
+    pub(crate) fn dynamic(name: String) -> Self {
+        Self {
+            semantic: Arc::from(name),
+            native: None,
+            transient: false,
+        }
+    }
+
+    #[cfg(feature = "experimental-foreign")]
+    pub(crate) fn foreign<E: Event>(name: String) -> Self {
+        Self {
+            transient: E::TRANSIENT_NAMED_CONTRACT,
+            ..Self::dynamic(name)
+        }
+    }
+
+    pub(crate) fn is_transient(&self) -> bool {
+        self.transient
+    }
+
+    pub(crate) fn from_static(name: &'static str) -> Self {
+        Self {
+            semantic: Arc::from(name),
+            native: Some(name),
+            transient: false,
+        }
+    }
+
+    #[cfg(feature = "experimental-foreign")]
+    pub(crate) fn semantic_name(&self) -> String {
+        self.semantic.to_string()
+    }
+
+    pub(crate) fn dispatch_mismatch(&self) -> DispatchError {
+        match self.native {
+            Some(event) => DispatchError::EventContractMismatch { event },
+            None => {
+                #[cfg(feature = "experimental-foreign")]
+                {
+                    DispatchError::RuntimeEventContractMismatch {
+                        event: self.semantic.to_string(),
+                    }
+                }
+                #[cfg(not(feature = "experimental-foreign"))]
+                unreachable!("only foreign adapters construct dynamic Event names")
+            }
+        }
+    }
+
+    pub(crate) fn registration_mismatch(&self) -> ListenerRegistrationError {
+        match self.native {
+            Some(event) => ListenerRegistrationError::EventContractMismatch { event },
+            None => {
+                #[cfg(feature = "experimental-foreign")]
+                {
+                    ListenerRegistrationError::RuntimeEventContractMismatch {
+                        event: self.semantic.to_string(),
+                    }
+                }
+                #[cfg(not(feature = "experimental-foreign"))]
+                unreachable!("only foreign adapters construct dynamic Event names")
+            }
+        }
+    }
+}
+
+impl PartialEq for EventName {
+    fn eq(&self, other: &Self) -> bool {
+        self.semantic == other.semantic && self.transient == other.transient
+    }
+}
+
+impl Eq for EventName {}
+
+impl Hash for EventName {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.semantic.hash(state);
+        self.transient.hash(state);
+    }
+}
+
+impl fmt::Debug for EventName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.semantic.fmt(formatter)
+    }
+}
+
+impl fmt::Display for EventName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.semantic.fmt(formatter)
+    }
+}
+
 /// A Runtime-local named typed Event contract.
 ///
 /// The marker itself has no supertraits. The Runtime binds `NAME` to one
@@ -11,10 +126,220 @@ use std::sync::Arc;
 pub trait Event {
     /// Runtime-local semantic Event name.
     const NAME: &'static str;
+    /// Scope runtime-named contracts to their live listener list in a separate namespace.
+    #[cfg(feature = "experimental-foreign")]
+    #[doc(hidden)]
+    const TRANSIENT_NAMED_CONTRACT: bool = false;
     /// Owned input carried by one dispatch invocation.
     type Args: Send + 'static;
     /// Owned semantic output produced by answering or waterfall roles.
     type Output: Send + 'static;
+}
+
+/// Exact runtime name and binary argument/output identities for one portable Event.
+#[cfg(feature = "experimental-foreign")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortableEventContract {
+    name: Arc<str>,
+    args: PortableContract,
+    output: PortableContract,
+}
+
+#[cfg(feature = "experimental-foreign")]
+impl PortableEventContract {
+    /// Construct one exact portable Event contract.
+    pub fn new(
+        name: impl Into<String>,
+        args: PortableContract,
+        output: PortableContract,
+    ) -> Result<Self, PortableEventContractError> {
+        let name = name.into();
+        if name.is_empty() {
+            return Err(PortableEventContractError::EmptyName);
+        }
+        Ok(Self {
+            name: Arc::from(name),
+            args,
+            output,
+        })
+    }
+
+    /// Runtime-local semantic Event name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Exact argument packet contract.
+    pub fn args(&self) -> &PortableContract {
+        &self.args
+    }
+
+    /// Exact output packet contract.
+    pub fn output(&self) -> &PortableContract {
+        &self.output
+    }
+}
+
+/// Invalid portable Event contract identity.
+#[cfg(feature = "experimental-foreign")]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PortableEventContractError {
+    /// The semantic Event name was empty.
+    #[error("portable Event name is empty")]
+    EmptyName,
+}
+
+/// Contract-defined failure returned by a portable Event adapter.
+#[cfg(feature = "experimental-foreign")]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{code}: {message}")]
+pub struct PortableEventFailure {
+    /// Stable generated contract error code.
+    pub code: String,
+    /// Human-readable generated diagnostic.
+    pub message: String,
+}
+
+/// Structured Query callback failure before Core attaches the selected listener occurrence.
+#[cfg(feature = "experimental-foreign")]
+#[derive(Debug, thiserror::Error)]
+pub enum PortableQueryFailure {
+    /// Contract-defined adapter failure.
+    #[error("{0}")]
+    Domain(PortableEventFailure),
+    /// Executor runtime failure that Core must classify as a listener panic.
+    #[error("{0}")]
+    RuntimePanic(String),
+    /// Executor or generation lifecycle ended before the callback could settle.
+    #[error("{0}")]
+    ExecutorLifecycle(String),
+}
+
+/// One owned portable Query callback future with lossless runtime classification.
+#[cfg(feature = "experimental-foreign")]
+pub type PortableQueryFuture = Pin<
+    Box<dyn Future<Output = Result<Option<ValuePacket>, PortableQueryFailure>> + Send + 'static>,
+>;
+
+/// Around failure preserving an already-normalized downstream invocation.
+#[cfg(feature = "experimental-foreign")]
+#[derive(Debug, thiserror::Error)]
+pub enum PortableAroundFailure {
+    /// Contract-defined adapter failure.
+    #[error("{0}")]
+    Domain(PortableEventFailure),
+    /// Failure already normalized by the authoritative downstream chain.
+    #[error("{0}")]
+    Invocation(InvocationFailure),
+    /// Executor runtime failure that Core must classify against the selected listener occurrence.
+    #[error("{0}")]
+    RuntimePanic(String),
+    /// Executor or generation lifecycle ended before the callback could settle.
+    #[error("{0}")]
+    ExecutorLifecycle(String),
+}
+
+/// One owned portable Around callback future.
+#[cfg(feature = "experimental-foreign")]
+pub type PortableAroundFuture =
+    Pin<Box<dyn Future<Output = Result<ValuePacket, PortableAroundFailure>> + Send + 'static>>;
+
+/// Query callback implemented by a generated language adapter.
+#[cfg(feature = "experimental-foreign")]
+pub trait PortableQueryEndpoint: Send + Sync + 'static {
+    /// Invoke the generated adapter with one validated packet.
+    fn invoke(&self, args: ValuePacket) -> PortableQueryFuture;
+}
+
+#[cfg(feature = "experimental-foreign")]
+impl<F, Fut> PortableQueryEndpoint for F
+where
+    F: Fn(ValuePacket) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Option<ValuePacket>, PortableEventFailure>> + Send + 'static,
+{
+    fn invoke(&self, args: ValuePacket) -> PortableQueryFuture {
+        let future = self(args);
+        Box::pin(async move { future.await.map_err(PortableQueryFailure::Domain) })
+    }
+}
+
+/// Around callback implemented by a generated language adapter.
+#[cfg(feature = "experimental-foreign")]
+pub trait PortableAroundEndpoint: Send + Sync + 'static {
+    /// Invoke the generated adapter with one validated packet and single-use continuation.
+    fn invoke(&self, args: ValuePacket, next: PortableNext) -> PortableAroundFuture;
+}
+
+#[cfg(feature = "experimental-foreign")]
+impl<F, Fut> PortableAroundEndpoint for F
+where
+    F: Fn(ValuePacket, PortableNext) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<ValuePacket, PortableAroundFailure>> + Send + 'static,
+{
+    fn invoke(&self, args: ValuePacket, next: PortableNext) -> PortableAroundFuture {
+        Box::pin(self(args, next))
+    }
+}
+
+/// Opaque, invocation-owned, single-use continuation for one portable waterfall.
+#[cfg(feature = "experimental-foreign")]
+#[derive(Clone)]
+pub struct PortableNext {
+    pub(crate) inner: Arc<Mutex<Option<Next<PortablePacketEvent>>>>,
+}
+
+#[cfg(feature = "experimental-foreign")]
+impl PortableNext {
+    pub(crate) fn new(next: Next<PortablePacketEvent>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Some(next))),
+        }
+    }
+
+    /// Consume this continuation once using one validated packet.
+    pub async fn call(&self, args: ValuePacket) -> Result<ValuePacket, PortableNextError> {
+        args.validate().map_err(PortableNextError::InvalidPacket)?;
+        let next = self
+            .inner
+            .lock()
+            .take()
+            .ok_or(PortableNextError::AlreadyUsed)?;
+        let output = next
+            .call(args)
+            .await
+            .map_err(PortableNextError::Invocation)?;
+        output
+            .validate()
+            .map_err(PortableNextError::InvalidPacket)?;
+        Ok(output)
+    }
+}
+
+/// Portable continuation failure.
+#[cfg(feature = "experimental-foreign")]
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PortableNextError {
+    /// The same continuation capability was used more than once.
+    #[error("portable Event continuation was already used")]
+    AlreadyUsed,
+    /// A packet failed graph validation.
+    #[error(transparent)]
+    InvalidPacket(#[from] crate::service::ValuePacketError),
+    /// The authoritative Event chain failed.
+    #[error(transparent)]
+    Invocation(#[from] InvocationFailure),
+}
+
+#[cfg(feature = "experimental-foreign")]
+pub(crate) struct PortablePacketEvent;
+
+#[cfg(feature = "experimental-foreign")]
+impl Event for PortablePacketEvent {
+    const NAME: &'static str = "cordis/internal/portable-event";
+    type Args = ValuePacket;
+    type Output = ValuePacket;
 }
 
 /// Explicit Event routing for every dispatch operation.
@@ -78,6 +403,12 @@ pub enum ListenerRole {
     Mapper,
     /// Waterfall onion participant with a consuming [`crate::event::Next`].
     Around,
+    /// Runtime-defined listener whose callback shape follows the dispatch operation.
+    ///
+    /// This role is reserved for foreign runtimes whose event contracts are
+    /// discovered at run time rather than expressed through Rust types.
+    #[cfg(feature = "experimental-foreign")]
+    Dynamic,
 }
 
 /// Event operation used by role preflight diagnostics.
@@ -128,6 +459,8 @@ pub struct InvocationFailure {
     pub(crate) registration: Option<ListenerRegistrationId>,
     pub(crate) kind: InvocationFailureKind,
     pub(crate) diagnostic: String,
+    #[cfg(feature = "experimental-foreign")]
+    pub(crate) portable: Option<PortableEventFailure>,
 }
 
 impl InvocationFailure {
@@ -145,11 +478,19 @@ impl InvocationFailure {
     pub fn diagnostic(&self) -> &str {
         &self.diagnostic
     }
+    /// Return the original generated portable failure, when the listener
+    /// crossed a portable Event adapter boundary.
+    #[cfg(feature = "experimental-foreign")]
+    pub fn portable_failure(&self) -> Option<&PortableEventFailure> {
+        self.portable.as_ref()
+    }
     pub(crate) fn returned(diagnostic: String) -> Self {
         Self {
             registration: None,
             kind: InvocationFailureKind::ReturnedError,
             diagnostic,
+            #[cfg(feature = "experimental-foreign")]
+            portable: None,
         }
     }
     pub(crate) fn panic(diagnostic: String) -> Self {
@@ -157,6 +498,17 @@ impl InvocationFailure {
             registration: None,
             kind: InvocationFailureKind::Panic,
             diagnostic,
+            #[cfg(feature = "experimental-foreign")]
+            portable: None,
+        }
+    }
+    #[cfg(feature = "experimental-foreign")]
+    pub(crate) fn portable(failure: PortableEventFailure) -> Self {
+        Self {
+            registration: None,
+            kind: InvocationFailureKind::ReturnedError,
+            diagnostic: failure.to_string(),
+            portable: Some(failure),
         }
     }
     pub(crate) fn correlate(mut self, registration: ListenerRegistrationId) -> Self {
@@ -205,6 +557,24 @@ pub enum DispatchError {
         /// Conflicting Runtime-local Event name.
         event: &'static str,
     },
+    /// A foreign runtime name is already bound to another contract.
+    #[cfg(feature = "experimental-foreign")]
+    #[error("event `{event}` is already bound to an incompatible contract")]
+    RuntimeEventContractMismatch {
+        /// Owned conflicting Runtime-local Event name.
+        event: String,
+    },
+    /// A portable packet graph was malformed before listener callback work.
+    #[cfg(feature = "experimental-foreign")]
+    #[error("invalid portable Event packet: {diagnostic}")]
+    InvalidPortablePacket {
+        /// Original packet validation diagnostic.
+        diagnostic: String,
+    },
+    /// A selected portable callback would re-enter the caller's serialized executor.
+    #[cfg(feature = "experimental-foreign")]
+    #[error("portable Event cannot re-enter its serialized execution domain")]
+    PortableExecutionDomainReentry,
     #[error("routing Scope belongs to another Runtime")]
     /// The supplied Scope belongs to another Runtime.
     ForeignScope,
@@ -236,6 +606,13 @@ pub enum ListenerRegistrationError {
     EventContractMismatch {
         /// Conflicting Runtime-local Event name.
         event: &'static str,
+    },
+    /// A foreign runtime name is already bound to another contract.
+    #[cfg(feature = "experimental-foreign")]
+    #[error("event `{event}` is already bound to an incompatible contract")]
+    RuntimeEventContractMismatch {
+        /// Owned conflicting Runtime-local Event name.
+        event: String,
     },
 }
 
