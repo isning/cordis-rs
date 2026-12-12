@@ -19,6 +19,18 @@ pub mod outcome;
 pub mod plan;
 /// Synchronous target-specific resolution and typed JSON preparation.
 pub mod resolver;
+/// Unified polyglot artifact detection and executor routing.
+#[cfg(feature = "polyglot-routing")]
+pub mod routing;
+/// Safe dynamic plugin hot reload with versioned staging and generation draining.
+#[cfg(feature = "polyglot-routing")]
+pub mod hot_reload;
+/// Host-side `cordis.toml` permission policy, lockfile persistence, and hot-reload upgrade gate.
+#[cfg(feature = "polyglot-routing")]
+pub mod permissions_host;
+/// Versioned multi-target `cordis.bundle.json` parsing, SHA-256 verification, and target routing.
+#[cfg(feature = "polyglot-routing")]
+pub mod bundle_routing;
 
 #[cfg(feature = "internal-api")]
 pub use managed::{

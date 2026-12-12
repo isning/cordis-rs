@@ -1,0 +1,519 @@
+//! Ticket 12 end-to-end dynamic plugin hot reload tests:
+//! - Versioned/content-hashed staging preventing `SIGBUS` on in-place overwrite
+//! - Full `FiberHandle` generation draining (`era_swap`)
+//! - Safe native `cdylib` unload policy (`RetainMapping`) across repeated reloads
+//! - Dependent Fiber re-convergence & zero Wasm Store / instance leaks
+#![cfg(feature = "polyglot-routing")]
+#![allow(missing_docs)]
+
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use cordis_core::service::{PortableContract, ServiceName};
+use cordis_core::{Context, FiberState, InjectSpec, Plugin, PreparedPlugin};
+use cordis_executor::{
+    CodecId, CodecResponse, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin,
+    PluginExecutor, bind_codec_service,
+};
+use cordis_loader::hot_reload::{HotReloadController, HotReloadError, HotReloadPolicy};
+use cordis_loader::routing::{ArtifactKind, ArtifactRoutingError};
+use parking_lot::Mutex;
+
+async fn call_service_json(root: &Context, service: &str) -> serde_json::Value {
+    struct CallerExec {
+        service: String,
+        out: Arc<Mutex<Option<CodecResponse>>>,
+    }
+    struct CallerInst {
+        service: String,
+        out: Arc<Mutex<Option<CodecResponse>>>,
+    }
+    impl ForeignInstance for CallerInst {
+        type Error = std::io::Error;
+        fn activate<'a>(
+            &'a mut self,
+            context: ForeignContext,
+        ) -> cordis_executor::ExecutorFuture<'a, Result<(), Self::Error>> {
+            let service = self.service.clone();
+            let out = Arc::clone(&self.out);
+            Box::pin(async move {
+                let _ = context.bind_portable_execution_domain(
+                    cordis_core::__internal::PortableExecutionDomain::reentrant(),
+                );
+                let contract = PortableContract::new(
+                    "cordis.portable",
+                    "codec-v1",
+                    service.as_str(),
+                    "1.0.0",
+                    [0u8; 32],
+                )
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                let svc_name = ServiceName::new(service);
+                let bound = bind_codec_service(
+                    &context,
+                    &svc_name,
+                    &contract,
+                    &CodecSet::new(vec![CodecId::Json]),
+                )
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                let reply = bound
+                    .call_with_codec(CodecId::Json, "version", b"{}".to_vec())
+                    .await
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                *out.lock() = Some(CodecResponse {
+                    codec: CodecId::Json,
+                    payload: reply,
+                });
+                Ok(())
+            })
+        }
+        fn close(self) -> cordis_executor::ExecutorFuture<'static, Result<(), Self::Error>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    impl PluginExecutor for CallerExec {
+        type Config = ();
+        type Definition = ();
+        type Instance = CallerInst;
+        type Error = std::io::Error;
+        fn prepare(&self, _: ()) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn instantiate<'a>(
+            &'a self,
+            _: (),
+        ) -> cordis_executor::ExecutorFuture<'a, Result<Self::Instance, Self::Error>> {
+            let service = self.service.clone();
+            let out = Arc::clone(&self.out);
+            Box::pin(async move { Ok(CallerInst { service, out }) })
+        }
+    }
+
+    let out = Arc::new(Mutex::new(None));
+    let plugin = ForeignPlugin::new(
+        "hotreload.caller",
+        Arc::new(CallerExec {
+            service: service.to_owned(),
+            out: Arc::clone(&out),
+        }),
+    );
+    let input = plugin.prepare(()).unwrap();
+    let handle = root
+        .spawn(PreparedPlugin::from_input(plugin, input))
+        .await
+        .expect("spawn caller");
+    handle.dispose().await.expect("dispose caller");
+    let resp = out.lock().take().expect("caller response");
+    serde_json::from_slice(&resp.payload).expect("valid json reply")
+}
+
+/// Dependent Rust plugin that counts how many times it has converged to Active
+/// (and how many times its cleanup ran on dependency withdrawal).
+struct DependentConsumer {
+    service: String,
+    activations: Arc<AtomicUsize>,
+    cleanups: Arc<AtomicUsize>,
+}
+
+impl Plugin for DependentConsumer {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = Infallible;
+
+    fn inject(&self) -> InjectSpec {
+        InjectSpec::none().require(self.service.clone())
+    }
+
+    fn prepare(&self, (): ()) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    async fn apply(&self, ctx: Context, _: &()) -> Result<(), Infallible> {
+        self.activations.fetch_add(1, Ordering::SeqCst);
+        let cleanups = Arc::clone(&self.cleanups);
+        let _ = ctx.effect_sync(move || {
+            cleanups.fetch_add(1, Ordering::SeqCst);
+        });
+        Ok(())
+    }
+}
+
+async fn wait_for_active_generation(
+    handle: &cordis_core::FiberHandle,
+    counter: &AtomicUsize,
+    target: usize,
+) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while counter.load(Ordering::SeqCst) < target || handle.state() != FiberState::Active {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for dependent Fiber activations to reach {target} and Active (got {}, {:?})",
+            counter.load(Ordering::SeqCst),
+            handle.state()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn compile_versioned_c_so(so_path: &Path, service: &str, version_tag: &str) {
+    let c_src = format!(
+        r#"
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int32_t (*cordis_host_call_fn)(
+    void *host_ctx, uint32_t op, const uint8_t *req_ptr, size_t req_len,
+    uint8_t **out_ptr, size_t *out_len
+);
+typedef struct {{ cordis_host_call_fn host_call; void *user_data; }} CordisHostContext;
+
+uint8_t *cordis_alloc(size_t len) {{ return (uint8_t *)malloc(len == 0 ? 1 : len); }}
+void cordis_free(uint8_t *ptr, size_t len) {{ (void)len; free(ptr); }}
+
+int32_t cordis_service_dispatch(
+    const uint8_t *svc_ptr, size_t svc_len, uint8_t codec,
+    const uint8_t *req_ptr, size_t req_len, uint8_t **out_ptr, size_t *out_len
+) {{
+    (void)svc_ptr; (void)svc_len; (void)codec; (void)req_ptr; (void)req_len;
+    const char *reply = "{{\"version\":\"{version_tag}\"}}";
+    size_t len = strlen(reply);
+    uint8_t *buf = cordis_alloc(len);
+    if (!buf) return -4;
+    memcpy(buf, reply, len);
+    *out_ptr = buf;
+    *out_len = len;
+    return 0;
+}}
+
+int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg_ptr, size_t cfg_len) {{
+    (void)cfg_ptr; (void)cfg_len;
+    CordisHostContext *ctx = (CordisHostContext *)raw_ctx;
+    uint8_t *out_ptr = NULL; size_t out_len = 0;
+    const char *p = "{{\"service\":\"{service}\",\"codecs\":[\"json\",\"cbor\"]}}";
+    int32_t st = ctx->host_call(raw_ctx, 1, (const uint8_t *)p, strlen(p), &out_ptr, &out_len);
+    if (out_ptr) cordis_free(out_ptr, out_len);
+    return st;
+}}
+"#
+    );
+    let src_path = so_path.with_extension("c");
+    std::fs::write(&src_path, c_src).unwrap();
+    // Overwrite `so_path` directly in-place to prove versioned staging prevents SIGBUS!
+    let out = Command::new("cc")
+        .args(["-shared", "-fPIC", "-O2", "-o"])
+        .arg(so_path)
+        .arg(&src_path)
+        .output()
+        .expect("cc");
+    assert!(
+        out.status.success(),
+        "cc failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn write_versioned_core_wasm(wasm_path: &Path, version_digit: u8) {
+    // Provide service `live.wasm.svc` (len 52) and return `{"ver":<digit>}` (len 9).
+    let provide_str = r#"{\"service\":\"live.wasm.svc\",\"codecs\":[\"json\",\"cbor\"]}"#;
+    let provide_len = r#"{"service":"live.wasm.svc","codecs":["json","cbor"]}"#.len();
+    let reply_str = format!(r#"{{\"ver\":{version_digit}}}"#);
+    let reply_len = format!(r#"{{"ver":{version_digit}}}"#).len();
+
+    let wat = format!(
+        r#"
+(module
+  (import "cordis" "cordis_host_call" (func $host_call (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (global $bump (mut i32) (i32.const 4096))
+  (data (i32.const 1024) "{provide_str}")
+  (data (i32.const 1200) "{reply_str}")
+  (func (export "cordis_alloc") (param $len i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (global.get $bump))
+    (global.set $bump (i32.add (global.get $bump) (i32.add (local.get $len) (i32.const 16))))
+    (local.get $ptr))
+  (func (export "cordis_free") (param i32 i32) nop)
+  (func (export "cordis_service_dispatch")
+    (param i32 i32 i32 i32 i32)
+    (param $out_ptr_ptr i32) (param $out_len_ptr i32) (result i32)
+    (local $dst i32) (local $i i32)
+    (local.set $dst (call 1 (i32.const {reply_len})))
+    (block $done
+      (loop $copy
+        (br_if $done (i32.ge_u (local.get $i) (i32.const {reply_len})))
+        (i32.store8 (i32.add (local.get $dst) (local.get $i))
+                    (i32.load8_u (i32.add (i32.const 1200) (local.get $i))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $copy)))
+    (i32.store (local.get $out_ptr_ptr) (local.get $dst))
+    (i32.store (local.get $out_len_ptr) (i32.const {reply_len}))
+    (i32.const 0))
+  (func (export "cordis_plugin_entry") (param i32 i32) (result i32)
+    (call $host_call (i32.const 1) (i32.const 1024) (i32.const {provide_len}) (i32.const 512) (i32.const 516)))
+)
+"#
+    );
+    let wasm = wat::parse_str(&wat).expect("parse versioned core wasm");
+    std::fs::write(wasm_path, wasm).unwrap();
+}
+
+fn ensure_stabby_lifecycle_so() -> &'static Path {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../cordis-executor/fixtures/stabby-lifecycle-fixture");
+            let out = Command::new("cargo")
+                .args(["build", "--manifest-path"])
+                .arg(fixture_dir.join("Cargo.toml"))
+                .output()
+                .expect("build stabby-lifecycle-fixture");
+            assert!(
+                out.status.success(),
+                "stabby-lifecycle-fixture build failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let lib_name = format!(
+                "{}stabby_lifecycle_fixture{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            );
+            fixture_dir.join("target/debug").join(lib_name)
+        })
+        .as_path()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_reload_native_so_in_place_overwrite_reconverges_dependents_without_sigbus() {
+    let base = tempfile::TempDir::new().expect("create tempdir");
+    let staging = base.path().join("staging");
+    let so_path = base.path().join(format!(
+        "{}live_plugin{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
+
+    // Compile v1
+    compile_versioned_c_so(&so_path, "live.so.svc", "v1");
+
+    let root = Context::new();
+    let controller =
+        HotReloadController::new(root.clone(), &staging, HotReloadPolicy::default())
+            .expect("create HotReloadController");
+
+    // Mount v1
+    let r1 = controller
+        .mount("live.so", &so_path, serde_json::Value::Null, vec![])
+        .await
+        .expect("mount v1");
+    assert_eq!(r1.previous_generation, None);
+    assert_eq!(r1.new_generation, 1);
+    assert_eq!(r1.artifact_kind, ArtifactKind::CAbiCdylib);
+    assert_ne!(r1.staged_path, so_path);
+    assert_eq!(
+        call_service_json(&root, "live.so.svc").await,
+        serde_json::json!({"version": "v1"})
+    );
+
+    // Spawn dependent Fiber watching `live.so.svc`
+    let activations = Arc::new(AtomicUsize::new(0));
+    let cleanups = Arc::new(AtomicUsize::new(0));
+    let dep = DependentConsumer {
+        service: "live.so.svc".to_owned(),
+        activations: Arc::clone(&activations),
+        cleanups: Arc::clone(&cleanups),
+    };
+    let dep_handle = root
+        .spawn(PreparedPlugin::from_input(dep, ()))
+        .await
+        .expect("spawn dependent");
+    wait_for_active_generation(&dep_handle, &activations, 1).await;
+    assert_eq!(dep_handle.state(), FiberState::Active);
+
+    // Overwrite `liblive_plugin.so` IN-PLACE on disk with v2 while v1 is active (no SIGBUS!)
+    compile_versioned_c_so(&so_path, "live.so.svc", "v2");
+    let r2 = controller.reload("live.so", None).await.expect("reload v2");
+    assert_eq!(r2.previous_generation, Some(1));
+    assert_eq!(r2.new_generation, 2);
+    assert_ne!(r2.staged_path, r1.staged_path);
+    assert_ne!(r2.sha256_hex, r1.sha256_hex);
+    assert_eq!(r1.fiber_handle.state(), FiberState::Disposed);
+    assert_eq!(r2.fiber_handle.state(), FiberState::Active);
+
+    // Dependent Fiber cleaned up gen 1 and re-converged onto gen 2!
+    wait_for_active_generation(&dep_handle, &activations, 2).await;
+    assert_eq!(cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(dep_handle.state(), FiberState::Active);
+    assert_eq!(
+        call_service_json(&root, "live.so.svc").await,
+        serde_json::json!({"version": "v2"})
+    );
+
+    // Overwrite IN-PLACE again with v3 -> repeated reload with RetainMapping never segfaults
+    compile_versioned_c_so(&so_path, "live.so.svc", "v3");
+    let r3 = controller.reload("live.so", None).await.expect("reload v3");
+    assert_eq!(r3.previous_generation, Some(2));
+    assert_eq!(r3.new_generation, 3);
+    wait_for_active_generation(&dep_handle, &activations, 3).await;
+    assert_eq!(
+        call_service_json(&root, "live.so.svc").await,
+        serde_json::json!({"version": "v3"})
+    );
+
+    // Corrupt overwrite fails fast with CAbiLoad and preserves running v3 generation!
+    std::fs::write(&so_path, b"not-a-valid-elf-library").unwrap();
+    let corrupt_err = controller
+        .reload("live.so", None)
+        .await
+        .expect_err("corrupt overwrite must fail reload");
+    assert!(
+        matches!(
+            corrupt_err,
+            HotReloadError::Routing(ArtifactRoutingError::CAbiLoad { .. })
+        ),
+        "expected CAbiLoad error on corrupt native library, got: {corrupt_err}"
+    );
+    assert_eq!(
+        call_service_json(&root, "live.so.svc").await,
+        serde_json::json!({"version": "v3"})
+    );
+
+    dep_handle.dispose().await.unwrap();
+    controller.shutdown_all().await.unwrap();
+    assert_eq!(controller.resolver().live_foreign_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_reload_wasm_module_drains_stores_and_observes_updated_behavior() {
+    let base = tempfile::TempDir::new().expect("create tempdir");
+    let staging = base.path().join("staging");
+    let wasm_path = base.path().join("live_plugin.wasm");
+
+    write_versioned_core_wasm(&wasm_path, 1);
+
+    let root = Context::new();
+    let controller =
+        HotReloadController::new(root.clone(), &staging, HotReloadPolicy::default())
+            .expect("create HotReloadController");
+
+    let r1 = controller
+        .mount("live.wasm", &wasm_path, serde_json::Value::Null, vec![])
+        .await
+        .expect("mount wasm v1");
+    assert_eq!(r1.artifact_kind, ArtifactKind::CoreWasmModule);
+    assert_eq!(controller.resolver().wasm_executor().live_store_count(), 1);
+    assert_eq!(
+        call_service_json(&root, "live.wasm.svc").await,
+        serde_json::json!({"ver": 1})
+    );
+
+    let activations = Arc::new(AtomicUsize::new(0));
+    let cleanups = Arc::new(AtomicUsize::new(0));
+    let dep = DependentConsumer {
+        service: "live.wasm.svc".to_owned(),
+        activations: Arc::clone(&activations),
+        cleanups: Arc::clone(&cleanups),
+    };
+    let dep_handle = root
+        .spawn(PreparedPlugin::from_input(dep, ()))
+        .await
+        .expect("spawn dependent");
+    wait_for_active_generation(&dep_handle, &activations, 1).await;
+
+    // Overwrite `.wasm` on disk with v2 and reload
+    write_versioned_core_wasm(&wasm_path, 2);
+    let r2 = controller
+        .reload("live.wasm", None)
+        .await
+        .expect("reload wasm v2");
+    assert_eq!(r2.previous_generation, Some(1));
+    assert_eq!(r2.new_generation, 2);
+    assert_eq!(r1.fiber_handle.state(), FiberState::Disposed);
+    // Previous Wasm Store was completely drained before gen 2 spawned!
+    assert_eq!(controller.resolver().wasm_executor().live_store_count(), 1);
+
+    wait_for_active_generation(&dep_handle, &activations, 2).await;
+    assert_eq!(cleanups.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        call_service_json(&root, "live.wasm.svc").await,
+        serde_json::json!({"ver": 2})
+    );
+
+    dep_handle.dispose().await.unwrap();
+    controller.shutdown_all().await.unwrap();
+    assert_eq!(controller.resolver().wasm_executor().live_store_count(), 0);
+    assert_eq!(controller.resolver().live_foreign_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_reload_stabby_cdylib_enforces_retain_mapping_across_repeated_reloads() {
+    let base = tempfile::TempDir::new().expect("create tempdir");
+    let staging = base.path().join("staging");
+
+    let src_stabby = ensure_stabby_lifecycle_so();
+    let live_stabby = base.path().join(format!(
+        "{}live_stabby{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
+    std::fs::copy(src_stabby, &live_stabby).unwrap();
+    let log_path = base.path().join("stabby_reload.log");
+
+    let root = Context::new();
+    let controller =
+        HotReloadController::new(root.clone(), &staging, HotReloadPolicy::default())
+            .expect("create HotReloadController");
+
+    let r1 = controller
+        .mount(
+            "live.stabby",
+            &live_stabby,
+            serde_json::json!({ "label": "gen-1", "log_path": log_path.to_string_lossy() }),
+            vec![],
+        )
+        .await
+        .expect("mount stabby gen 1");
+    assert_eq!(r1.artifact_kind, ArtifactKind::StabbyCdylib);
+    assert_eq!(r1.fiber_handle.state(), FiberState::Active);
+
+    // Reload gen 2 & gen 3 with in-place copy overwrite + new configs
+    std::fs::copy(src_stabby, &live_stabby).unwrap();
+    let r2 = controller
+        .reload(
+            "live.stabby",
+            Some(serde_json::json!({ "label": "gen-2", "log_path": log_path.to_string_lossy() })),
+        )
+        .await
+        .expect("reload stabby gen 2");
+    assert_eq!(r1.fiber_handle.state(), FiberState::Disposed);
+    assert_eq!(r2.fiber_handle.state(), FiberState::Active);
+    assert_ne!(r1.staged_path, r2.staged_path);
+
+    std::fs::copy(src_stabby, &live_stabby).unwrap();
+    let r3 = controller
+        .reload(
+            "live.stabby",
+            Some(serde_json::json!({ "label": "gen-3", "log_path": log_path.to_string_lossy() })),
+        )
+        .await
+        .expect("reload stabby gen 3");
+    assert_eq!(r2.fiber_handle.state(), FiberState::Disposed);
+    assert_eq!(r3.fiber_handle.state(), FiberState::Active);
+    assert_ne!(r2.staged_path, r3.staged_path);
+
+    controller.shutdown_all().await.unwrap();
+    assert_eq!(r3.fiber_handle.state(), FiberState::Disposed);
+
+    let log_text = std::fs::read_to_string(&log_path).expect("read stabby lifecycle log");
+    assert!(log_text.contains("gen-1"));
+    assert!(log_text.contains("gen-2"));
+    assert!(log_text.contains("gen-3"));
+}
