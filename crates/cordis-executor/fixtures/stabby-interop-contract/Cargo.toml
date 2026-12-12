@@ -1,0 +1,13 @@
+[package]
+name = "stabby-interop-contract"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cordis-plugin-sdk = { path = "../../../cordis-plugin-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync"] }
+
+[lints]
+workspace = true

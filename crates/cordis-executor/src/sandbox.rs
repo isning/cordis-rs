@@ -1,0 +1,391 @@
+//! Wasmtime 50 resource quotas, circuit breaker, and core observability metrics.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use thiserror::Error;
+
+/// Resource limits enforced on every Wasmtime [`Store`] instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WasmResourceLimits {
+    /// Maximum linear memory size per Store in bytes (default: 64 MiB).
+    pub max_memory_bytes: usize,
+    /// Maximum table elements per Store (default: 10,000).
+    pub max_table_elements: u32,
+    /// Maximum Wasm instances per Store (default: 16).
+    pub max_instances: usize,
+    /// Maximum Wasm tables per Store (default: 16).
+    pub max_tables: usize,
+    /// Maximum Wasm memories per Store (default: 4).
+    pub max_memories: usize,
+    /// Optional per-Store fuel budget (default: `Some(10_000_000)`).
+    pub fuel_budget: Option<u64>,
+    /// Optional async cooperative yield interval in fuel units (default: `Some(50_000)`).
+    pub fuel_async_yield_interval: Option<u64>,
+    /// Optional epoch deadline in ticks (default: `Some(50)`).
+    pub epoch_deadline_ticks: Option<u64>,
+}
+
+impl Default for WasmResourceLimits {
+    fn default() -> Self {
+        Self {
+            max_memory_bytes: 64 * 1024 * 1024,
+            max_table_elements: 10_000,
+            max_instances: 16,
+            max_tables: 16,
+            max_memories: 4,
+            fuel_budget: Some(10_000_000),
+            fuel_async_yield_interval: Some(50_000),
+            epoch_deadline_ticks: Some(50),
+        }
+    }
+}
+
+/// Configuration for a per-plugin execution [`CircuitBreaker`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CircuitBreakerConfig {
+    /// Consecutive traps/panics/timeouts required to trip the breaker open.
+    pub failure_threshold: u32,
+    /// Cooldown duration before transitioning from `Open` to `HalfOpen`.
+    pub cooldown: Duration,
+}
+
+impl Default for CircuitBreakerConfig {
+    fn default() -> Self {
+        Self {
+            failure_threshold: 3,
+            cooldown: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Observable state of a [`CircuitBreaker`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CircuitBreakerState {
+    /// Normal operation; calls are admitted.
+    Closed,
+    /// Tripped due to consecutive failures; calls are rejected until cooldown elapses.
+    Open,
+    /// Cooldown elapsed; one probe call is allowed to test recovery.
+    HalfOpen,
+}
+
+/// Error returned when a plugin's circuit breaker is open.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("plugin circuit breaker is open ({consecutive_failures} consecutive failures)")]
+pub struct CircuitBreakerOpen {
+    /// Number of consecutive failures that tripped the breaker.
+    pub consecutive_failures: u32,
+    /// Remaining cooldown duration before half-open probing.
+    pub retry_after: Duration,
+}
+
+#[derive(Debug)]
+struct BreakerInner {
+    consecutive_failures: u32,
+    opened_at: Option<Instant>,
+    half_open_probe_in_flight: bool,
+    epoch: u64,
+}
+
+/// Thread-safe per-plugin circuit breaker isolating repeated traps, panics, or
+/// fuel/epoch timeouts.
+#[derive(Debug)]
+pub struct CircuitBreaker {
+    config: CircuitBreakerConfig,
+    inner: Mutex<BreakerInner>,
+}
+
+/// RAII permit returned by [`CircuitBreaker::acquire_permit`].
+/// If dropped without calling [`CircuitPermit::record_success`] or
+/// [`CircuitPermit::record_failure`] (e.g. on async cancellation or panic),
+/// any half-open probe slot is automatically released so the breaker never wedges.
+#[derive(Debug)]
+pub struct CircuitPermit<'a> {
+    breaker: &'a CircuitBreaker,
+    is_half_open_probe: bool,
+    epoch: u64,
+    settled: bool,
+}
+
+fn current_state_locked(inner: &BreakerInner, cooldown: Duration) -> CircuitBreakerState {
+    match inner.opened_at {
+        None => CircuitBreakerState::Closed,
+        Some(opened) => {
+            if opened.elapsed() >= cooldown {
+                CircuitBreakerState::HalfOpen
+            } else {
+                CircuitBreakerState::Open
+            }
+        }
+    }
+}
+
+impl CircuitPermit<'_> {
+    /// Marks the guarded execution as succeeded and resets the breaker to `Closed`.
+    ///
+    /// Completions from stale non-probe permits (when the breaker has already opened
+    /// or advanced epochs) or stale `HalfOpen` probes are ignored so they cannot
+    /// clobber newer breaker state.
+    pub fn record_success(mut self) {
+        self.settled = true;
+        let mut inner = self.breaker.inner.lock();
+        if self.is_half_open_probe {
+            if inner.epoch != self.epoch {
+                return;
+            }
+            inner.consecutive_failures = 0;
+            inner.opened_at = None;
+            inner.half_open_probe_in_flight = false;
+            inner.epoch = inner.epoch.wrapping_add(1);
+        } else {
+            if inner.opened_at.is_some() || inner.epoch != self.epoch {
+                return;
+            }
+            inner.consecutive_failures = 0;
+        }
+    }
+
+    /// Marks the guarded execution as failed and updates the breaker state.
+    ///
+    /// Completions from non-probe permits once `opened_at` is set, or from
+    /// `HalfOpen` probes whose epoch no longer matches, are ignored.
+    pub fn record_failure(mut self) -> CircuitBreakerState {
+        self.settled = true;
+        let mut inner = self.breaker.inner.lock();
+        if self.is_half_open_probe {
+            if inner.epoch != self.epoch {
+                return current_state_locked(&inner, self.breaker.config.cooldown);
+            }
+            inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
+            inner.half_open_probe_in_flight = false;
+            inner.opened_at = Some(Instant::now());
+            inner.epoch = inner.epoch.wrapping_add(1);
+            CircuitBreakerState::Open
+        } else {
+            if inner.opened_at.is_some() {
+                return current_state_locked(&inner, self.breaker.config.cooldown);
+            }
+            inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
+            if inner.consecutive_failures >= self.breaker.config.failure_threshold.max(1) {
+                inner.opened_at = Some(Instant::now());
+                inner.half_open_probe_in_flight = false;
+                inner.epoch = inner.epoch.wrapping_add(1);
+                CircuitBreakerState::Open
+            } else {
+                CircuitBreakerState::Closed
+            }
+        }
+    }
+}
+
+impl Drop for CircuitPermit<'_> {
+    fn drop(&mut self) {
+        if !self.settled && self.is_half_open_probe {
+            let mut inner = self.breaker.inner.lock();
+            if inner.epoch == self.epoch {
+                inner.half_open_probe_in_flight = false;
+            }
+        }
+    }
+}
+
+impl CircuitBreaker {
+    /// Creates a new closed circuit breaker with `config`.
+    pub fn new(config: CircuitBreakerConfig) -> Self {
+        Self {
+            config,
+            inner: Mutex::new(BreakerInner {
+                consecutive_failures: 0,
+                opened_at: None,
+                half_open_probe_in_flight: false,
+                epoch: 0,
+            }),
+        }
+    }
+
+    /// Returns the current circuit breaker state at `Instant::now()`.
+    pub fn state(&self) -> CircuitBreakerState {
+        let inner = self.inner.lock();
+        match inner.opened_at {
+            None => CircuitBreakerState::Closed,
+            Some(opened) => {
+                if opened.elapsed() >= self.config.cooldown {
+                    CircuitBreakerState::HalfOpen
+                } else {
+                    CircuitBreakerState::Open
+                }
+            }
+        }
+    }
+
+    /// Returns the current consecutive failure count.
+    pub fn consecutive_failures(&self) -> u32 {
+        self.inner.lock().consecutive_failures
+    }
+
+    /// Acquires a cancellation-safe RAII [`CircuitPermit`] if execution is allowed.
+    pub fn acquire_permit(&self) -> Result<CircuitPermit<'_>, CircuitBreakerOpen> {
+        let mut inner = self.inner.lock();
+        let mut is_half_open_probe = false;
+        if let Some(opened) = inner.opened_at {
+            let elapsed = opened.elapsed();
+            if elapsed < self.config.cooldown {
+                return Err(CircuitBreakerOpen {
+                    consecutive_failures: inner.consecutive_failures,
+                    retry_after: self.config.cooldown.saturating_sub(elapsed),
+                });
+            }
+            if inner.half_open_probe_in_flight {
+                return Err(CircuitBreakerOpen {
+                    consecutive_failures: inner.consecutive_failures,
+                    retry_after: Duration::from_millis(10),
+                });
+            }
+            inner.half_open_probe_in_flight = true;
+            inner.epoch = inner.epoch.wrapping_add(1);
+            is_half_open_probe = true;
+        }
+        let epoch = inner.epoch;
+        Ok(CircuitPermit {
+            breaker: self,
+            is_half_open_probe,
+            epoch,
+            settled: false,
+        })
+    }
+
+    /// Checks whether a new execution is permitted right now without acquiring
+    /// a probe lock. Prefer [`CircuitBreaker::acquire_permit`] for async/cancellable
+    /// calls so `HalfOpen` probe slots are released automatically on drop.
+    pub fn allow_execution(&self) -> Result<(), CircuitBreakerOpen> {
+        let inner = self.inner.lock();
+        if let Some(opened) = inner.opened_at {
+            let elapsed = opened.elapsed();
+            if elapsed < self.config.cooldown {
+                return Err(CircuitBreakerOpen {
+                    consecutive_failures: inner.consecutive_failures,
+                    retry_after: self.config.cooldown.saturating_sub(elapsed),
+                });
+            }
+            if inner.half_open_probe_in_flight {
+                return Err(CircuitBreakerOpen {
+                    consecutive_failures: inner.consecutive_failures,
+                    retry_after: Duration::from_millis(10),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Records a successful execution, resetting the breaker to `Closed`.
+    pub fn record_success(&self) {
+        let mut inner = self.inner.lock();
+        inner.consecutive_failures = 0;
+        inner.opened_at = None;
+        inner.half_open_probe_in_flight = false;
+        inner.epoch = inner.epoch.wrapping_add(1);
+    }
+
+    /// Records a trap/panic/timeout failure, tripping the breaker to `Open`
+    /// once `failure_threshold` is reached (or immediately on a failed probe).
+    pub fn record_failure(&self) -> CircuitBreakerState {
+        let mut inner = self.inner.lock();
+        inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
+        inner.half_open_probe_in_flight = false;
+        inner.epoch = inner.epoch.wrapping_add(1);
+        if inner.consecutive_failures >= self.config.failure_threshold.max(1) {
+            inner.opened_at = Some(Instant::now());
+            CircuitBreakerState::Open
+        } else {
+            CircuitBreakerState::Closed
+        }
+    }
+}
+
+/// Point-in-time snapshot of the 6 core executor observability metrics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExecutorMetricsSnapshot {
+    /// Total plugin invocations dispatched.
+    pub calls_total: u64,
+    /// Total structured plugin errors returned.
+    pub errors_total: u64,
+    /// Total Wasm traps, fuel exhaustions, or native FFI panics contained.
+    pub traps_total: u64,
+    /// Total permission or capability denials enforced.
+    pub permission_denials_total: u64,
+    /// Total hot-reload generation swaps completed.
+    pub hot_reloads_total: u64,
+    /// Total hot-reload drain timeouts requiring forced disposal.
+    pub drain_timeouts_total: u64,
+    /// Cumulative plugin call latency in microseconds.
+    pub call_duration_us_total: u64,
+}
+
+/// Lock-free atomic counters for the 6 core Cordis plugin runtime metrics.
+#[derive(Debug, Default)]
+pub struct ExecutorMetrics {
+    calls_total: AtomicU64,
+    errors_total: AtomicU64,
+    traps_total: AtomicU64,
+    permission_denials_total: AtomicU64,
+    hot_reloads_total: AtomicU64,
+    drain_timeouts_total: AtomicU64,
+    call_duration_us_total: AtomicU64,
+}
+
+impl ExecutorMetrics {
+    /// Creates a zero-initialized metrics registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records one dispatched plugin call and its duration.
+    pub fn record_call(&self, duration: Duration) {
+        self.calls_total.fetch_add(1, Ordering::Relaxed);
+        self.call_duration_us_total.fetch_add(
+            u64::try_from(duration.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Records one structured plugin error.
+    pub fn record_error(&self) {
+        self.errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one Wasm trap, fuel exhaustion, epoch timeout, or FFI panic.
+    pub fn record_trap(&self) {
+        self.traps_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one denied permission or capability check.
+    pub fn record_permission_denial(&self) {
+        self.permission_denials_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one completed hot-reload generation swap.
+    pub fn record_hot_reload(&self) {
+        self.hot_reloads_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one hot-reload drain timeout.
+    pub fn record_drain_timeout(&self) {
+        self.drain_timeouts_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns a point-in-time snapshot of all counters.
+    pub fn snapshot(&self) -> ExecutorMetricsSnapshot {
+        ExecutorMetricsSnapshot {
+            calls_total: self.calls_total.load(Ordering::Relaxed),
+            errors_total: self.errors_total.load(Ordering::Relaxed),
+            traps_total: self.traps_total.load(Ordering::Relaxed),
+            permission_denials_total: self.permission_denials_total.load(Ordering::Relaxed),
+            hot_reloads_total: self.hot_reloads_total.load(Ordering::Relaxed),
+            drain_timeouts_total: self.drain_timeouts_total.load(Ordering::Relaxed),
+            call_duration_us_total: self.call_duration_us_total.load(Ordering::Relaxed),
+        }
+    }
+}

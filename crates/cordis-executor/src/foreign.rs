@@ -63,6 +63,11 @@ impl ForeignContext {
         &self.capability
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn core_context(&self) -> &Context {
+        &self.context
+    }
+
     /// Issue one raw generated portable capability through Core.
     #[cfg(feature = "experimental-foreign")]
     #[doc(hidden)]
@@ -342,14 +347,19 @@ impl ForeignContext {
         })
     }
 
-    #[cfg(test)]
-    fn new(context: Context) -> Self {
-        let capability = capture_foreign_context(&context)
-            .expect("ForeignPlugin captures Context while its apply generation is open");
-        Self {
+    pub(crate) fn try_new(context: Context) -> Result<Self, ForeignHandleError> {
+        let capability =
+            capture_foreign_context(&context).map_err(|_| ForeignHandleError::StaleGeneration)?;
+        Ok(Self {
             capability,
             context,
-        }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(context: Context) -> Self {
+        Self::try_new(context)
+            .expect("ForeignPlugin captures Context while its apply generation is open")
     }
 
     /// Validate that this Context still belongs to its exact open generation.
