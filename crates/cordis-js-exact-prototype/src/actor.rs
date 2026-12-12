@@ -1387,6 +1387,22 @@ impl V8ActorExecutor {
         )
     }
 
+    /// Start one confined Compatibility Domain governed by an official JS/TS package's
+    /// `package.json` entitlements, `CompatibilityModuleLoader` root guard, and V8 sandbox ops.
+    pub fn start_confined_package(
+        domain: V8CompatibilityDomainId,
+        sandbox: crate::permissions::JsPackageSandboxConfig,
+    ) -> Result<Self, V8ActorError> {
+        Self::start_domain(
+            domain,
+            V8EnvironmentProfile::Minimal,
+            BTreeMap::new(),
+            false,
+            None,
+            Some(sandbox),
+        )
+    }
+
     /// Start a domain and explicitly select whether Node advances while no
     /// lifecycle command is executing.
     #[doc(hidden)]
@@ -1401,6 +1417,7 @@ impl V8ActorExecutor {
             environment,
             host_modules,
             drive_event_loop_while_idle,
+            None,
             None,
         )
     }
@@ -1419,6 +1436,7 @@ impl V8ActorExecutor {
             host_modules,
             true,
             Some(addon),
+            None,
         )
     }
 
@@ -1428,6 +1446,7 @@ impl V8ActorExecutor {
         host_modules: BTreeMap<String, ModuleSpecifier>,
         drive_event_loop_while_idle: bool,
         dsh_pty_addon: Option<crate::v8_host::dsh_pty::DshPtyAddon>,
+        sandbox: Option<crate::permissions::JsPackageSandboxConfig>,
     ) -> Result<Self, V8ActorError> {
         let (commands, receiver) = async_mpsc::unbounded_channel();
         let (ready, started) = mpsc::sync_channel(1);
@@ -1460,6 +1479,7 @@ impl V8ActorExecutor {
                             host_modules,
                             drive_event_loop_while_idle,
                             dsh_pty_addon,
+                            sandbox,
                         ),
                     )
                 }));

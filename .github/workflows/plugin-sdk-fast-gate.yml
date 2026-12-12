@@ -1,0 +1,85 @@
+name: Plugin SDK & Sandbox PR Fast Gate
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/cordis-plugin-abi/**"
+      - "crates/cordis-plugin-macros/**"
+      - "crates/cordis-plugin-sdk/**"
+      - "crates/cordis-permissions/**"
+      - "crates/cordis-executor/**"
+      - "crates/cordis-loader/**"
+      - "crates/cordis-js-exact-prototype/**"
+      - "crates/cordis-cli/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/plugin-sdk-fast-gate.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plugin-sdk-fast-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fast-gate:
+    name: PR Fast Gate (< 2 min)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Verify crates/cordis-core zero-modification invariant
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          git fetch origin "$BASE_REF"
+          core_diff="$(git diff --stat "origin/${BASE_REF}...HEAD" -- crates/cordis-core)"
+          sdk_diff="$(git diff --stat "origin/${BASE_REF}...HEAD" -- \
+            'crates/cordis-plugin-*' \
+            crates/cordis-permissions \
+            crates/cordis-executor \
+            crates/cordis-loader \
+            crates/cordis-cli \
+            crates/cordis-js-exact-prototype)"
+          if [ -n "$core_diff" ] && [ -n "$sdk_diff" ]; then
+            echo "::error::crates/cordis-core must not be modified by Plugin SDK PRs"
+            echo "$core_diff"
+            exit 1
+          fi
+
+      - name: Setup Rust toolchain
+        uses: ./.github/actions/setup-rust
+        with:
+          components: clippy,rust-src
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run SDK, C11 ABI, Stabby, permissions, WASI, JS sandbox, loader & CLI tests
+        run: |
+          cargo test --locked -p cordis-plugin-abi -p cordis-plugin-macros -p cordis-plugin-sdk -p cordis-permissions -p cordis-cli
+          cargo test --locked -p cordis-plugin-sdk --features cdylib-export --lib
+          cargo test --locked -p cordis-plugin-sdk --features wasm-component --lib
+          cargo test --locked -p cordis-executor --features experimental-foreign --lib --test stabby_executor_lifecycle --test stabby_service_event_interop --test wasm_component_executor --test wasm_wasi_permissions --test wasm_quotas_and_circuit_breaker --test c_abi_and_core_wasm --test dual_lane_contracts --test async_cancel_panic --test wasm_sdk_dual_build
+          cargo test --locked -p cordis-js-exact-prototype --features v8 --test js_permissions_sandbox
+          cargo test --locked -p cordis-loader --lib
+          cargo test --locked -p cordis-loader --features polyglot-routing --lib --test hot_reload_drain --test host_permissions_and_bundles --test dynamic_hot_reload --test polyglot_conformance_matrix
+
+      - name: Strict Clippy gate (-D warnings)
+        run: |
+          cargo clippy --locked --no-deps -p cordis-plugin-abi -p cordis-plugin-macros -p cordis-plugin-sdk -p cordis-permissions -p cordis-cli --all-targets -- -D warnings
+          cargo clippy --locked --no-deps -p cordis-plugin-sdk --features cdylib-export --all-targets -- -D warnings
+          cargo clippy --locked --no-deps -p cordis-plugin-sdk --features wasm-component --all-targets -- -D warnings
+          cargo clippy --locked --no-deps -p cordis-executor --features experimental-foreign --all-targets -- -D warnings
+          cargo clippy --locked --no-deps -p cordis-js-exact-prototype --features v8 --test js_permissions_sandbox -- -D warnings -A deprecated
+          cargo clippy --locked --no-deps -p cordis-loader --all-features --lib --test hot_reload_drain --test host_permissions_and_bundles --test dynamic_hot_reload --test polyglot_conformance_matrix -- -D warnings

@@ -1,0 +1,980 @@
+//! Multi-codec Portable transport (`rkyv`, `CBOR`, `JSON`) and Wasm Component
+//! guest backend targeting the fixed `cordis:plugin@0.2.0` WIT world.
+//!
+//! Enables unmodified Rust plugin crates (`#[cordis_data]`, `#[cordis_service]`,
+//! `#[cordis_plugin]`) to negotiate `rkyv` zero-copy-read with Rust hosts/peers
+//! and automatically fall back to universal `CBOR`/`JSON` with non-Rust peers.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use crate::{Context, PluginError};
+
+/// Wire codec supported by the Cordis `Portable` lane (`cordis:plugin@0.2.0`).
+/// Maximum allowed payload size (16 MiB) for untrusted portable wire decoding.
+pub const MAX_PORTABLE_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum allowed container nesting depth for CBOR decoding.
+const MAX_CBOR_DEPTH: usize = 64;
+
+fn check_payload_size(bytes: &[u8]) -> Result<(), PluginError> {
+    if bytes.len() > MAX_PORTABLE_PAYLOAD_BYTES {
+        return Err(PluginError::with_code(
+            "cordis/payload-too-large",
+            format!(
+                "portable payload of {} bytes exceeds limit of {MAX_PORTABLE_PAYLOAD_BYTES} bytes",
+                bytes.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn read_cbor_uint(bytes: &[u8], pos: &mut usize, ai: u8) -> Result<u64, PluginError> {
+    let err = |msg: &str| PluginError::with_code("cordis/cbor-decode", msg);
+    match ai {
+        0..=23 => Ok(u64::from(ai)),
+        24 => {
+            let b = *bytes.get(*pos).ok_or_else(|| err("truncated CBOR u8"))?;
+            *pos += 1;
+            Ok(u64::from(b))
+        }
+        25 => {
+            let end = pos.checked_add(2).ok_or_else(|| err("CBOR offset overflow"))?;
+            let slice = bytes.get(*pos..end).ok_or_else(|| err("truncated CBOR u16"))?;
+            *pos = end;
+            Ok(u64::from(u16::from_be_bytes([slice[0], slice[1]])))
+        }
+        26 => {
+            let end = pos.checked_add(4).ok_or_else(|| err("CBOR offset overflow"))?;
+            let slice = bytes.get(*pos..end).ok_or_else(|| err("truncated CBOR u32"))?;
+            *pos = end;
+            Ok(u64::from(u32::from_be_bytes([
+                slice[0], slice[1], slice[2], slice[3],
+            ])))
+        }
+        27 => {
+            let end = pos.checked_add(8).ok_or_else(|| err("CBOR offset overflow"))?;
+            let slice = bytes.get(*pos..end).ok_or_else(|| err("truncated CBOR u64"))?;
+            *pos = end;
+            Ok(u64::from_be_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ]))
+        }
+        _ => Err(err("invalid CBOR additional info")),
+    }
+}
+
+/// Zero-dependency iterative RFC 8949 CBOR depth & well-formedness pre-validator.
+///
+/// Runs in O(bytes.len()) time and O(max_depth) heap space with zero recursion,
+/// preventing stack-overflow DoS from deeply nested untrusted CBOR payloads
+/// before invoking `ciborium::from_reader`.
+fn validate_cbor_depth_iterative(bytes: &[u8], max_depth: usize) -> Result<(), PluginError> {
+    enum Frame {
+        Definite(u64),
+        IndefiniteArray,
+        IndefiniteMap { expecting_value: bool },
+        Tag,
+    }
+
+    let err = |msg: &str| PluginError::with_code("cordis/cbor-decode", msg);
+    if bytes.is_empty() {
+        return Err(err("empty CBOR payload"));
+    }
+
+    let mut pos = 0usize;
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut top_done = false;
+
+    let complete_item = |stack: &mut Vec<Frame>, top_done: &mut bool| {
+        loop {
+            match stack.last_mut() {
+                None => {
+                    *top_done = true;
+                    break;
+                }
+                Some(Frame::Tag) => {
+                    stack.pop();
+                }
+                Some(Frame::Definite(rem)) => {
+                    *rem -= 1;
+                    if *rem == 0 {
+                        stack.pop();
+                    } else {
+                        break;
+                    }
+                }
+                Some(Frame::IndefiniteArray) => break,
+                Some(Frame::IndefiniteMap { expecting_value }) => {
+                    *expecting_value = !*expecting_value;
+                    break;
+                }
+            }
+        }
+    };
+
+    while !top_done {
+        let initial = *bytes
+            .get(pos)
+            .ok_or_else(|| err("truncated CBOR payload"))?;
+        pos += 1;
+
+        if initial == 0xff {
+            match stack.last() {
+                Some(Frame::IndefiniteArray)
+                | Some(Frame::IndefiniteMap {
+                    expecting_value: false,
+                }) => {
+                    stack.pop();
+                    complete_item(&mut stack, &mut top_done);
+                    continue;
+                }
+                _ => return Err(err("unexpected CBOR break code")),
+            }
+        }
+
+        let major = initial >> 5;
+        let ai = initial & 0x1f;
+
+        match major {
+            0 | 1 => {
+                if ai == 31 {
+                    return Err(err("indefinite length not allowed for CBOR integer"));
+                }
+                let _ = read_cbor_uint(bytes, &mut pos, ai)?;
+                complete_item(&mut stack, &mut top_done);
+            }
+            2 | 3 => {
+                if ai == 31 {
+                    loop {
+                        let b = *bytes
+                            .get(pos)
+                            .ok_or_else(|| err("unterminated indefinite CBOR string"))?;
+                        pos += 1;
+                        if b == 0xff {
+                            break;
+                        }
+                        let chunk_major = b >> 5;
+                        let chunk_ai = b & 0x1f;
+                        if chunk_major != major || chunk_ai == 31 {
+                            return Err(err("invalid chunk in indefinite CBOR string"));
+                        }
+                        let len = read_cbor_uint(bytes, &mut pos, chunk_ai)?;
+                        let len = usize::try_from(len)
+                            .map_err(|_| err("CBOR string chunk length overflow"))?;
+                        pos = pos
+                            .checked_add(len)
+                            .filter(|&end| end <= bytes.len())
+                            .ok_or_else(|| err("truncated CBOR string chunk"))?;
+                    }
+                } else {
+                    let len = read_cbor_uint(bytes, &mut pos, ai)?;
+                    let len =
+                        usize::try_from(len).map_err(|_| err("CBOR string length overflow"))?;
+                    pos = pos
+                        .checked_add(len)
+                        .filter(|&end| end <= bytes.len())
+                        .ok_or_else(|| err("truncated CBOR string"))?;
+                }
+                complete_item(&mut stack, &mut top_done);
+            }
+            4 => {
+                if ai == 31 {
+                    if stack.len() >= max_depth {
+                        return Err(PluginError::with_code(
+                            "cordis/cbor-decode",
+                            format!("CBOR nesting depth exceeds limit of {max_depth}"),
+                        ));
+                    }
+                    stack.push(Frame::IndefiniteArray);
+                } else {
+                    let len = read_cbor_uint(bytes, &mut pos, ai)?;
+                    if len == 0 {
+                        complete_item(&mut stack, &mut top_done);
+                    } else {
+                        if stack.len() >= max_depth {
+                            return Err(PluginError::with_code(
+                                "cordis/cbor-decode",
+                                format!("CBOR nesting depth exceeds limit of {max_depth}"),
+                            ));
+                        }
+                        stack.push(Frame::Definite(len));
+                    }
+                }
+            }
+            5 => {
+                if ai == 31 {
+                    if stack.len() >= max_depth {
+                        return Err(PluginError::with_code(
+                            "cordis/cbor-decode",
+                            format!("CBOR nesting depth exceeds limit of {max_depth}"),
+                        ));
+                    }
+                    stack.push(Frame::IndefiniteMap {
+                        expecting_value: false,
+                    });
+                } else {
+                    let pairs = read_cbor_uint(bytes, &mut pos, ai)?;
+                    if pairs == 0 {
+                        complete_item(&mut stack, &mut top_done);
+                    } else {
+                        if stack.len() >= max_depth {
+                            return Err(PluginError::with_code(
+                                "cordis/cbor-decode",
+                                format!("CBOR nesting depth exceeds limit of {max_depth}"),
+                            ));
+                        }
+                        let items = pairs
+                            .checked_mul(2)
+                            .ok_or_else(|| err("CBOR map length overflow"))?;
+                        stack.push(Frame::Definite(items));
+                    }
+                }
+            }
+            6 => {
+                if ai == 31 {
+                    return Err(err("indefinite length not allowed for CBOR tag"));
+                }
+                let _ = read_cbor_uint(bytes, &mut pos, ai)?;
+                if stack.len() >= max_depth {
+                    return Err(PluginError::with_code(
+                        "cordis/cbor-decode",
+                        format!("CBOR nesting depth exceeds limit of {max_depth}"),
+                    ));
+                }
+                stack.push(Frame::Tag);
+            }
+            7 => {
+                match ai {
+                    0..=23 => {}
+                    24 => {
+                        let _ = bytes
+                            .get(pos)
+                            .ok_or_else(|| err("truncated CBOR simple value"))?;
+                        pos += 1;
+                    }
+                    25 => {
+                        pos = pos
+                            .checked_add(2)
+                            .filter(|&end| end <= bytes.len())
+                            .ok_or_else(|| err("truncated CBOR f16"))?;
+                    }
+                    26 => {
+                        pos = pos
+                            .checked_add(4)
+                            .filter(|&end| end <= bytes.len())
+                            .ok_or_else(|| err("truncated CBOR f32"))?;
+                    }
+                    27 => {
+                        pos = pos
+                            .checked_add(8)
+                            .filter(|&end| end <= bytes.len())
+                            .ok_or_else(|| err("truncated CBOR f64"))?;
+                    }
+                    _ => return Err(err("invalid CBOR simple/float additional info")),
+                }
+                complete_item(&mut stack, &mut top_done);
+            }
+            _ => unreachable!("3-bit CBOR major type"),
+        }
+    }
+
+    if pos != bytes.len() {
+        return Err(err("unexpected trailing bytes in CBOR payload"));
+    }
+    Ok(())
+}
+
+/// Negotiated portable wire codec used for cross-language and Wasm calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WireCodec {
+    /// Zero-copy-deserialization Rust-to-Rust format (`rkyv` + `bytecheck`).
+    Rkyv,
+    /// Universal compact binary format (`CBOR`).
+    Cbor,
+    /// Universal self-describing text format (`JSON`).
+    Json,
+    /// Compact Rust-friendly binary format (`postcard`).
+    Postcard,
+}
+
+impl WireCodec {
+    /// Canonical codec string identifier matching `cordis-executor::CodecId`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rkyv => "rkyv",
+            Self::Cbor => "cbor",
+            Self::Json => "json",
+            Self::Postcard => "postcard",
+        }
+    }
+
+    /// Parse a canonical codec identifier.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "rkyv" => Some(Self::Rkyv),
+            "cbor" => Some(Self::Cbor),
+            "json" => Some(Self::Json),
+            "postcard" => Some(Self::Postcard),
+            _ => None,
+        }
+    }
+}
+
+/// Default codec preference order for Rust Wasm Component plugins:
+/// prefers `rkyv` with Rust peers and falls back to `CBOR` then `JSON`.
+pub const RUST_WASM_CODECS: &[WireCodec] = &[WireCodec::Rkyv, WireCodec::Cbor, WireCodec::Json];
+
+/// Universal polyglot codec preference order for non-Rust peers.
+pub const POLYGLOT_CODECS: &[WireCodec] = &[WireCodec::Cbor, WireCodec::Json];
+
+/// Negotiate the highest-priority codec present in both `consumer` and
+/// `provider` preference lists.
+pub fn negotiate_codec(consumer: &[WireCodec], provider: &[WireCodec]) -> Option<WireCodec> {
+    consumer
+        .iter()
+        .copied()
+        .find(|codec| provider.contains(codec))
+}
+
+/// Multi-codec wire serialization implemented automatically for all
+/// `#[cordis_data]` types and standard Rust primitives/containers.
+pub trait CordisPortableCodec: Sized {
+    /// Encode `self` using the negotiated [`WireCodec`].
+    fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError>;
+
+    /// Decode `Self` from bytes encoded with the negotiated [`WireCodec`].
+    fn decode_wire(codec: WireCodec, bytes: &[u8]) -> Result<Self, PluginError>;
+}
+
+/// Encode any `rkyv`-serializable value with `rkyv::to_bytes`.
+pub fn encode_rkyv<T>(value: &T) -> Result<Vec<u8>, PluginError>
+where
+    T: for<'a> rkyv::Serialize<
+            rkyv::api::high::HighSerializer<
+                rkyv::util::AlignedVec,
+                rkyv::ser::allocator::ArenaHandle<'a>,
+                rkyv::rancor::Error,
+            >,
+        >,
+{
+    rkyv::to_bytes::<rkyv::rancor::Error>(value)
+        .map(|aligned| aligned.to_vec())
+        .map_err(|e| PluginError::with_code("cordis/rkyv-encode", e.to_string()))
+}
+
+/// Decode and bytecheck-validate any `rkyv`-archived value.
+pub fn decode_rkyv<T>(bytes: &[u8]) -> Result<T, PluginError>
+where
+    T: rkyv::Archive,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+        > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+{
+    check_payload_size(bytes)?;
+    if (bytes.as_ptr() as usize).is_multiple_of(16) {
+        return rkyv::from_bytes::<T, rkyv::rancor::Error>(bytes)
+            .map_err(|e| PluginError::with_code("cordis/rkyv-decode", e.to_string()));
+    }
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+    aligned.extend_from_slice(bytes);
+    rkyv::from_bytes::<T, rkyv::rancor::Error>(&aligned)
+        .map_err(|e| PluginError::with_code("cordis/rkyv-decode", e.to_string()))
+}
+
+/// Encode any `serde::Serialize` value to CBOR.
+pub fn encode_cbor<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, PluginError> {
+    let mut out = Vec::new();
+    ciborium::into_writer(value, &mut out)
+        .map_err(|e| PluginError::with_code("cordis/cbor-encode", e.to_string()))?;
+    Ok(out)
+}
+
+/// Decode any `serde::de::DeserializeOwned` value from CBOR with size,
+/// nesting-depth, and trailing-byte validation.
+pub fn decode_cbor<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, PluginError> {
+    check_payload_size(bytes)?;
+    validate_cbor_depth_iterative(bytes, MAX_CBOR_DEPTH)?;
+    let mut cursor = std::io::Cursor::new(bytes);
+    let val: ciborium::Value = ciborium::from_reader(&mut cursor)
+        .map_err(|e| PluginError::with_code("cordis/cbor-decode", e.to_string()))?;
+    if cursor.position() as usize != bytes.len() {
+        return Err(PluginError::with_code(
+            "cordis/cbor-decode",
+            "unexpected trailing bytes in CBOR payload",
+        ));
+    }
+    val.deserialized()
+        .map_err(|e| PluginError::with_code("cordis/cbor-decode", e.to_string()))
+}
+
+/// Encode any `serde::Serialize` value to JSON.
+pub fn encode_json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, PluginError> {
+    serde_json::to_vec(value)
+        .map_err(|e| PluginError::with_code("cordis/json-encode", e.to_string()))
+}
+
+/// Decode any `serde::de::DeserializeOwned` value from JSON.
+pub fn decode_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, PluginError> {
+    check_payload_size(bytes)?;
+    serde_json::from_slice(bytes)
+        .map_err(|e| PluginError::with_code("cordis/json-decode", e.to_string()))
+}
+
+/// Encode any `serde::Serialize` value to postcard.
+pub fn encode_postcard<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, PluginError> {
+    postcard::to_allocvec(value)
+        .map_err(|e| PluginError::with_code("cordis/postcard-encode", e.to_string()))
+}
+
+/// Decode any `serde::de::DeserializeOwned` value from postcard.
+pub fn decode_postcard<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, PluginError> {
+    check_payload_size(bytes)?;
+    let (value, trailing) = postcard::take_from_bytes(bytes)
+        .map_err(|e| PluginError::with_code("cordis/postcard-decode", e.to_string()))?;
+    if !trailing.is_empty() {
+        return Err(PluginError::with_code(
+            "cordis/postcard-decode",
+            format!(
+                "unexpected {} trailing byte(s) in postcard payload",
+                trailing.len()
+            ),
+        ));
+    }
+    Ok(value)
+}
+
+/// Blanket helper for types implementing both `rkyv` and `serde`.
+pub fn encode_multi<T>(value: &T, codec: WireCodec) -> Result<Vec<u8>, PluginError>
+where
+    T: serde::Serialize
+        + for<'a> rkyv::Serialize<
+            rkyv::api::high::HighSerializer<
+                rkyv::util::AlignedVec,
+                rkyv::ser::allocator::ArenaHandle<'a>,
+                rkyv::rancor::Error,
+            >,
+        >,
+{
+    match codec {
+        WireCodec::Rkyv => encode_rkyv(value),
+        WireCodec::Cbor => encode_cbor(value),
+        WireCodec::Json => encode_json(value),
+        WireCodec::Postcard => encode_postcard(value),
+    }
+}
+
+/// Blanket helper decoding types implementing both `rkyv` and `serde`.
+pub fn decode_multi<T>(codec: WireCodec, bytes: &[u8]) -> Result<T, PluginError>
+where
+    T: serde::de::DeserializeOwned + rkyv::Archive,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+        > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+{
+    match codec {
+        WireCodec::Rkyv => decode_rkyv(bytes),
+        WireCodec::Cbor => decode_cbor(bytes),
+        WireCodec::Json => decode_json(bytes),
+        WireCodec::Postcard => decode_postcard(bytes),
+    }
+}
+
+macro_rules! impl_portable_codec_for_primitives {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl CordisPortableCodec for $ty {
+                fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError> {
+                    encode_multi(self, codec)
+                }
+
+                fn decode_wire(codec: WireCodec, bytes: &[u8]) -> Result<Self, PluginError> {
+                    decode_multi(codec, bytes)
+                }
+            }
+        )*
+    };
+}
+
+impl_portable_codec_for_primitives!(
+    (),
+    bool,
+    i8,
+    i16,
+    i32,
+    i64,
+    u8,
+    u16,
+    u32,
+    u64,
+    f32,
+    f64,
+    String,
+);
+
+impl CordisPortableCodec for usize {
+    fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError> {
+        let wide = *self as u64;
+        encode_multi(&wide, codec)
+    }
+
+    fn decode_wire(codec: WireCodec, bytes: &[u8]) -> Result<Self, PluginError> {
+        let wide: u64 = decode_multi(codec, bytes)?;
+        usize::try_from(wide)
+            .map_err(|e| PluginError::with_code("cordis/usize-overflow", e.to_string()))
+    }
+}
+
+impl CordisPortableCodec for isize {
+    fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError> {
+        let wide = *self as i64;
+        encode_multi(&wide, codec)
+    }
+
+    fn decode_wire(codec: WireCodec, bytes: &[u8]) -> Result<Self, PluginError> {
+        let wide: i64 = decode_multi(codec, bytes)?;
+        isize::try_from(wide)
+            .map_err(|e| PluginError::with_code("cordis/isize-overflow", e.to_string()))
+    }
+}
+
+impl<T> CordisPortableCodec for Vec<T>
+where
+    T: serde::Serialize
+        + serde::de::DeserializeOwned
+        + rkyv::Archive
+        + for<'a> rkyv::Serialize<
+            rkyv::api::high::HighSerializer<
+                rkyv::util::AlignedVec,
+                rkyv::ser::allocator::ArenaHandle<'a>,
+                rkyv::rancor::Error,
+            >,
+        >,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+        > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+{
+    fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError> {
+        encode_multi(self, codec)
+    }
+
+    fn decode_wire(codec: WireCodec, bytes: &[u8]) -> Result<Self, PluginError> {
+        decode_multi(codec, bytes)
+    }
+}
+
+impl<T> CordisPortableCodec for Option<T>
+where
+    T: serde::Serialize
+        + serde::de::DeserializeOwned
+        + rkyv::Archive
+        + for<'a> rkyv::Serialize<
+            rkyv::api::high::HighSerializer<
+                rkyv::util::AlignedVec,
+                rkyv::ser::allocator::ArenaHandle<'a>,
+                rkyv::rancor::Error,
+            >,
+        >,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+        > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+{
+    fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError> {
+        encode_multi(self, codec)
+    }
+
+    fn decode_wire(codec: WireCodec, bytes: &[u8]) -> Result<Self, PluginError> {
+        decode_multi(codec, bytes)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct WirePluginError {
+    code: Option<String>,
+    message: String,
+}
+
+impl From<&PluginError> for WirePluginError {
+    fn from(err: &PluginError) -> Self {
+        Self {
+            code: err.code.clone(),
+            message: err.message.clone(),
+        }
+    }
+}
+
+impl From<WirePluginError> for PluginError {
+    fn from(wire: WirePluginError) -> Self {
+        Self {
+            code: wire.code,
+            message: wire.message,
+        }
+    }
+}
+
+impl CordisPortableCodec for PluginError {
+    fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError> {
+        let wire = WirePluginError::from(self);
+        encode_multi(&wire, codec)
+    }
+
+    fn decode_wire(codec: WireCodec, bytes: &[u8]) -> Result<Self, PluginError> {
+        let wire: WirePluginError = decode_multi(codec, bytes)?;
+        Ok(wire.into())
+    }
+}
+
+#[derive(serde::Serialize)]
+enum WireResultSer<'a, T> {
+    Ok(&'a T),
+    Err(WirePluginError),
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, serde::Deserialize)]
+enum WireResultOwned<T> {
+    Ok(T),
+    Err(WirePluginError),
+}
+
+impl<T> CordisPortableCodec for Result<T, PluginError>
+where
+    T: serde::Serialize
+        + serde::de::DeserializeOwned
+        + rkyv::Archive
+        + for<'a> rkyv::Serialize<
+            rkyv::api::high::HighSerializer<
+                rkyv::util::AlignedVec,
+                rkyv::ser::allocator::ArenaHandle<'a>,
+                rkyv::rancor::Error,
+            >,
+        >,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+        > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+{
+    fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError> {
+        match codec {
+            WireCodec::Rkyv => {
+                // Single-pass rkyv envelope without cloning `T`: rkyv payload
+                // followed by a trailing 1-byte discriminant (0 = Ok, 1 = Err)
+                // so the leading rkyv slice preserves 16-byte alignment on decode.
+                match self {
+                    Ok(val) => {
+                        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(val).map_err(|e| {
+                            PluginError::with_code(
+                                "cordis/portable-encode",
+                                format!("rkyv encode failed: {e}"),
+                            )
+                        })?;
+                        let mut out = Vec::with_capacity(bytes.len() + 1);
+                        out.extend_from_slice(&bytes);
+                        out.push(0u8);
+                        Ok(out)
+                    }
+                    Err(err) => {
+                        let wire_err = WirePluginError::from(err);
+                        let bytes =
+                            rkyv::to_bytes::<rkyv::rancor::Error>(&wire_err).map_err(|e| {
+                                PluginError::with_code(
+                                    "cordis/portable-encode",
+                                    format!("rkyv encode failed: {e}"),
+                                )
+                            })?;
+                        let mut out = Vec::with_capacity(bytes.len() + 1);
+                        out.extend_from_slice(&bytes);
+                        out.push(1u8);
+                        Ok(out)
+                    }
+                }
+            }
+            WireCodec::Cbor => {
+                let wire = match self {
+                    Ok(val) => WireResultSer::Ok(val),
+                    Err(err) => WireResultSer::Err(WirePluginError::from(err)),
+                };
+                let mut buf = Vec::new();
+                ciborium::into_writer(&wire, &mut buf).map_err(|e| {
+                    PluginError::with_code(
+                        "cordis/portable-encode",
+                        format!("cbor encode failed: {e}"),
+                    )
+                })?;
+                Ok(buf)
+            }
+            WireCodec::Json => {
+                let wire = match self {
+                    Ok(val) => WireResultSer::Ok(val),
+                    Err(err) => WireResultSer::Err(WirePluginError::from(err)),
+                };
+                serde_json::to_vec(&wire).map_err(|e| {
+                    PluginError::with_code(
+                        "cordis/portable-encode",
+                        format!("json encode failed: {e}"),
+                    )
+                })
+            }
+            WireCodec::Postcard => {
+                let wire = match self {
+                    Ok(val) => WireResultSer::Ok(val),
+                    Err(err) => WireResultSer::Err(WirePluginError::from(err)),
+                };
+                encode_postcard(&wire)
+            }
+        }
+    }
+
+    fn decode_wire(codec: WireCodec, bytes: &[u8]) -> Result<Self, PluginError> {
+        check_payload_size(bytes)?;
+        match codec {
+            WireCodec::Rkyv => {
+                let (&tag, payload) = bytes.split_last().ok_or_else(|| {
+                    PluginError::with_code(
+                        "cordis/portable-decode",
+                        "empty rkyv Result payload",
+                    )
+                })?;
+                match tag {
+                    0 => Ok(Ok(decode_rkyv::<T>(payload)?)),
+                    1 => Ok(Err(decode_rkyv::<WirePluginError>(payload)?.into())),
+                    other => Err(PluginError::with_code(
+                        "cordis/portable-decode",
+                        format!("invalid rkyv Result discriminant: {other}"),
+                    )),
+                }
+            }
+            WireCodec::Cbor => {
+                let wire: WireResultOwned<T> = decode_cbor(bytes)?;
+                Ok(match wire {
+                    WireResultOwned::Ok(v) => Ok(v),
+                    WireResultOwned::Err(e) => Err(e.into()),
+                })
+            }
+            WireCodec::Json => {
+                let wire: WireResultOwned<T> = decode_json(bytes)?;
+                Ok(match wire {
+                    WireResultOwned::Ok(v) => Ok(v),
+                    WireResultOwned::Err(e) => Err(e.into()),
+                })
+            }
+            WireCodec::Postcard => {
+                let wire: WireResultOwned<T> = decode_postcard(bytes)?;
+                Ok(match wire {
+                    WireResultOwned::Ok(v) => Ok(v),
+                    WireResultOwned::Err(e) => Err(e.into()),
+                })
+            }
+        }
+    }
+}
+
+macro_rules! impl_portable_tuple {
+    ($($T:ident),+ $(,)?) => {
+        impl<$($T),+> CordisPortableCodec for ($($T,)+)
+        where
+            $(
+                $T: serde::Serialize
+                    + serde::de::DeserializeOwned
+                    + rkyv::Archive
+                    + for<'a> rkyv::Serialize<
+                        rkyv::api::high::HighSerializer<
+                            rkyv::util::AlignedVec,
+                            rkyv::ser::allocator::ArenaHandle<'a>,
+                            rkyv::rancor::Error,
+                        >,
+                    >,
+                $T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+                        rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+                    > + rkyv::Deserialize<$T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+            )+
+        {
+            fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError> {
+                encode_multi(self, codec)
+            }
+
+            fn decode_wire(codec: WireCodec, bytes: &[u8]) -> Result<Self, PluginError> {
+                decode_multi(codec, bytes)
+            }
+        }
+    };
+}
+
+impl_portable_tuple!(A, B);
+impl_portable_tuple!(A, B, C);
+impl_portable_tuple!(A, B, C, D);
+impl_portable_tuple!(A, B, C, D, E);
+impl_portable_tuple!(A, B, C, D, E, F);
+impl_portable_tuple!(A, B, C, D, E, F, G);
+impl_portable_tuple!(A, B, C, D, E, F, G, H);
+
+/// Abstract multi-codec transport used by macro-generated Portable Service
+/// clients targeting `cordis:plugin@0.2.0`.
+pub trait PortableTransport: Send + Sync {
+    /// Negotiated wire codec for this bound Service client.
+    fn codec(&self) -> WireCodec;
+
+    /// Invoke `method` synchronously with a pre-encoded request payload and
+    /// return the encoded response payload.
+    fn invoke_sync(&self, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, PluginError>;
+
+    /// Invoke `method` asynchronously with a pre-encoded request payload and
+    /// return the encoded response payload.
+    fn invoke<'a>(
+        &'a self,
+        method: &'a str,
+        payload: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, PluginError>> + Send + 'a>>;
+}
+
+/// Static descriptor emitted by `#[cordis_plugin]` for Wasm Component hosts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WasmGuestDescriptor {
+    /// Logical plugin identifier.
+    pub id: String,
+    /// Human-readable plugin name.
+    pub name: String,
+    /// Fixed WIT world coordinate (`cordis:plugin@0.2.0`).
+    pub world: &'static str,
+    /// Supported codecs in preference order (`[Rkyv, Cbor, Json]`).
+    pub codecs: Vec<WireCodec>,
+    /// Declared `cordis-core` Service injection dependencies.
+    pub inject: Vec<String>,
+}
+
+/// Trait implemented automatically by `#[cordis_plugin]` so unmodified Rust
+/// plugin crates target the fixed `cordis:plugin@0.2.0` Wasm Component world.
+pub trait WasmGuestPlugin: Send + Sync + 'static {
+    /// Return the plugin's static Wasm Component descriptor.
+    fn descriptor() -> WasmGuestDescriptor;
+
+    /// Activate the plugin from encoded config bytes in the negotiated codec.
+    fn activate_portable(
+        ctx: Context,
+        config_codec: WireCodec,
+        config_bytes: &[u8],
+    ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rkyv_decodes_aligned_and_unaligned_slices() {
+        let original = ("hello".to_owned(), 42u64, vec![1u32, 2, 3]);
+        let encoded = encode_rkyv(&original).expect("encode_rkyv");
+
+        // Aligned buffer via AlignedVec<16>
+        let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(encoded.len());
+        aligned.extend_from_slice(&encoded);
+        assert_eq!(aligned.as_ptr() as usize % 16, 0);
+        let decoded_aligned: (String, u64, Vec<u32>) =
+            decode_rkyv(&aligned).expect("aligned decode_rkyv");
+        assert_eq!(decoded_aligned, original);
+
+        // Deliberately unaligned slice (offset by 1 byte)
+        let mut unaligned = Vec::with_capacity(encoded.len() + 1);
+        unaligned.push(0xAAu8);
+        unaligned.extend_from_slice(&encoded);
+        let slice = &unaligned[1..];
+        let decoded_unaligned: (String, u64, Vec<u32>) =
+            decode_rkyv(slice).expect("unaligned decode_rkyv");
+        assert_eq!(decoded_unaligned, original);
+    }
+
+    #[test]
+    fn cbor_rejects_depth_bomb_without_stack_overflow() {
+        // 10,000 nested 1-element CBOR arrays (0x81 repeated) followed by 0x00.
+        let mut bomb = vec![0x81u8; 10_000];
+        bomb.push(0x00);
+        let err = decode_cbor::<serde_json::Value>(&bomb).unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("cordis/cbor-decode"));
+
+        // Indefinite-length array bomb (0x9f repeated + 0xff).
+        let mut indef_bomb = vec![0x9fu8; 200];
+        indef_bomb.extend(std::iter::repeat_n(0xffu8, 200));
+        let err = decode_cbor::<serde_json::Value>(&indef_bomb).unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("cordis/cbor-decode"));
+    }
+
+    #[test]
+    fn cbor_accepts_valid_nesting_and_rejects_trailing_and_oversized() {
+        // Nesting at depth == MAX_CBOR_DEPTH succeeds.
+        let mut valid = vec![0x81u8; MAX_CBOR_DEPTH];
+        valid.push(0x01);
+        assert!(decode_cbor::<serde_json::Value>(&valid).is_ok());
+
+        // Trailing bytes rejected.
+        let mut with_trailing = encode_cbor(&123u32).expect("encode_cbor");
+        with_trailing.push(0x00);
+        let err = decode_cbor::<u32>(&with_trailing).unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("cordis/cbor-decode"));
+
+        // Oversized payload rejected.
+        let oversized = vec![0u8; MAX_PORTABLE_PAYLOAD_BYTES + 1];
+        let err = decode_cbor::<u32>(&oversized).unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("cordis/payload-too-large"));
+
+        // Indefinite-length array and string round-trip well-formedness check.
+        let indef_arr = [0x9fu8, 0x01, 0x02, 0xff];
+        assert_eq!(decode_cbor::<Vec<u32>>(&indef_arr).unwrap(), vec![1, 2]);
+    }
+
+    #[test]
+    fn postcard_rejects_trailing_bytes() {
+        let mut bytes = encode_postcard(&42u32).expect("encode_postcard");
+        assert_eq!(decode_postcard::<u32>(&bytes).unwrap(), 42);
+        bytes.push(0x99);
+        let err = decode_postcard::<u32>(&bytes).unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("cordis/postcard-decode"));
+    }
+
+    #[test]
+    fn result_round_trips_across_all_codecs() {
+        let ok_val: Result<String, PluginError> = Ok("payload".to_owned());
+        let err_val: Result<String, PluginError> =
+            Err(PluginError::with_code("test/code", "boom"));
+
+        for codec in [
+            WireCodec::Rkyv,
+            WireCodec::Cbor,
+            WireCodec::Json,
+            WireCodec::Postcard,
+        ] {
+            let enc_ok = ok_val.encode_wire(codec).expect("encode ok");
+            let dec_ok =
+                Result::<String, PluginError>::decode_wire(codec, &enc_ok).expect("decode ok");
+            assert_eq!(dec_ok, ok_val);
+
+            let enc_err = err_val.encode_wire(codec).expect("encode err");
+            let dec_err =
+                Result::<String, PluginError>::decode_wire(codec, &enc_err).expect("decode err");
+            assert_eq!(dec_err, err_val);
+        }
+
+        // Verify trailing discriminant byte for Rkyv preserves leading alignment.
+        let enc_ok = ok_val.encode_wire(WireCodec::Rkyv).expect("rkyv ok");
+        assert_eq!(enc_ok.last(), Some(&0u8));
+        let enc_err = err_val.encode_wire(WireCodec::Rkyv).expect("rkyv err");
+        assert_eq!(enc_err.last(), Some(&1u8));
+    }
+
+    #[test]
+    fn negotiate_codec_respects_consumer_priority_and_disjoint_sets() {
+        assert_eq!(
+            negotiate_codec(RUST_WASM_CODECS, RUST_WASM_CODECS),
+            Some(WireCodec::Rkyv)
+        );
+        assert_eq!(
+            negotiate_codec(RUST_WASM_CODECS, POLYGLOT_CODECS),
+            Some(WireCodec::Cbor)
+        );
+        assert_eq!(
+            negotiate_codec(&[WireCodec::Postcard, WireCodec::Json], POLYGLOT_CODECS),
+            Some(WireCodec::Json)
+        );
+        assert_eq!(
+            negotiate_codec(&[WireCodec::Rkyv], &[WireCodec::Postcard]),
+            None
+        );
+    }
+}

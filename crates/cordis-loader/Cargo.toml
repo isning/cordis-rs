@@ -11,23 +11,65 @@ repository.workspace = true
 readme = "README.md"
 
 [features]
+default = []
 internal-api = ["dep:futures", "dep:parking_lot", "dep:tokio"]
+polyglot-routing = [
+    "dep:cordis-executor",
+    "dep:cordis-permissions",
+    "dep:cordis-plugin-abi",
+    "dep:cordis-plugin-sdk",
+    "dep:object",
+    "dep:parking_lot",
+    "dep:semver",
+    "dep:sha2",
+    "dep:tempfile",
+    "dep:tokio",
+    "dep:toml",
+    "cordis-core/experimental-foreign",
+]
 
 [dependencies]
 cordis-core = { workspace = true, features = ["internal-api"] }
+cordis-executor = { workspace = true, features = ["experimental-foreign"], optional = true }
+cordis-permissions = { workspace = true, optional = true }
+cordis-plugin-abi = { workspace = true, optional = true }
+cordis-plugin-sdk = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
+object = { version = "0.36.7", default-features = false, features = ["read_core", "elf", "macho", "pe"], optional = true }
 parking_lot = { workspace = true, optional = true }
+semver = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["sync", "time"], optional = true }
+toml = { version = "1.2.1", optional = true }
 # serde/serde_json stay in the loader and never enter core (ADR 0036).
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
-tokio = { workspace = true, features = ["sync"], optional = true }
-
 [lints]
 workspace = true
 
 [dev-dependencies]
+ciborium = { workspace = true }
+cordis-plugin-sdk = { workspace = true }
 parking_lot = { workspace = true }
 tokio = { workspace = true }
 trybuild = { workspace = true }
+wat = { workspace = true }
+
+[[test]]
+name = "polyglot_conformance_matrix"
+required-features = ["polyglot-routing"]
+
+[[test]]
+name = "dynamic_hot_reload"
+required-features = ["polyglot-routing"]
+
+[[test]]
+name = "hot_reload_drain"
+required-features = ["polyglot-routing"]
+
+[[test]]
+name = "host_permissions_and_bundles"
+required-features = ["polyglot-routing"]

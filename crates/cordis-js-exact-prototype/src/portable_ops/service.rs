@@ -11,6 +11,12 @@ pub(crate) async fn op_context_portable_invoke(
 ) -> Result<PortableInvokeProjection, deno_error::JsErrorBox> {
     let (reference, cancelled) = {
         let state = state.borrow();
+        if let Some(sandbox) = state.try_borrow::<crate::permissions::JsSandboxState>() {
+            sandbox
+                .checker
+                .check_permission("service:call")
+                .map_err(|e| deno_error::JsErrorBox::generic(format!("permission denied: {e}")))?;
+        }
         let domain = state.borrow::<DomainState>();
         let record = domain
             .portable_references
@@ -71,6 +77,12 @@ pub(crate) async fn op_context_portable_invoke_call(
     let packet = ValuePacket::try_from(packet)?;
     let (reference, instance, owner_records, borrow_records, sender_records, receiver_records) = {
         let mut state = state.borrow_mut();
+        if let Some(sandbox) = state.try_borrow::<crate::permissions::JsSandboxState>() {
+            sandbox
+                .checker
+                .check_permission("service:call")
+                .map_err(|e| deno_error::JsErrorBox::generic(format!("permission denied: {e}")))?;
+        }
         let domain = state.borrow_mut::<DomainState>();
         let reference_record = domain
             .portable_references
@@ -295,6 +307,12 @@ pub(crate) fn op_context_portable_provide(
     #[serde] descriptor: PortableContractProjection,
     #[scoped] callback: v8::Global<v8::Function>,
 ) -> Result<PortableProvideProjection, deno_error::JsErrorBox> {
+    if let Some(sandbox) = state.try_borrow::<crate::permissions::JsSandboxState>() {
+        sandbox
+            .checker
+            .check_permission("service:provide")
+            .map_err(|e| deno_error::JsErrorBox::generic(format!("permission denied: {e}")))?;
+    }
     let state = state.borrow_mut::<DomainState>();
     let context = state
         .foreign_contexts

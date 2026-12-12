@@ -1,0 +1,36 @@
+{
+  "bundle_schema": 1,
+  "plugin_id": "cordis.golden-v1",
+  "version": "1.0.0",
+  "host_compat": ">=0.6.0 <1.0.0",
+  "permissions": {
+    "schema_version": 1,
+    "defines": [],
+    "required": [
+      {
+        "domain": "fs.read",
+        "targets": ["data"],
+        "reason": {
+          "en": "Read golden fixture data",
+          "zh-CN": "读取黄金制品数据"
+        },
+        "allow_private_ips": false
+      }
+    ],
+    "optional": []
+  },
+  "artifacts": [
+    {
+      "target": "wasm",
+      "abi": "core-wasm-v1",
+      "triple": "wasm32-wasip2",
+      "entry": "artifacts/wasm/golden_v1.wasm",
+      "artifact_digest": "sha256:5d98f4cdbdcb891df64dcc6eb4286ef118cc89e69cd5fca182aeabb35897327a",
+      "required_caps": ["cordis:plugin/host@0.1.0"]
+    }
+  ],
+  "extensions": {
+    "golden.frozen_at": "2026-12-12",
+    "future.non_security_metadata": { "note": "must-ignore-compatible" }
+  }
+}

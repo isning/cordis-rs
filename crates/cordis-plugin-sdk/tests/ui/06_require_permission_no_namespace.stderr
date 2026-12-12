@@ -1,0 +1,5 @@
+error: invalid Cordis permission ID: must follow `<namespace>:<action>` format
+ --> tests/ui/06_require_permission_no_namespace.rs:3:29
+  |
+3 | #[cordis_require_permission("admin")]
+  |                             ^^^^^^^

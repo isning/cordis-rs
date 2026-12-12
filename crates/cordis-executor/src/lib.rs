@@ -9,11 +9,52 @@
 
 #[cfg(feature = "experimental-foreign")]
 #[cfg_attr(docsrs, doc(cfg(feature = "experimental-foreign")))]
+mod async_boundary;
+
+#[cfg(feature = "experimental-foreign")]
+#[cfg_attr(docsrs, doc(cfg(feature = "experimental-foreign")))]
+mod dual_lane;
+
+#[cfg(feature = "experimental-foreign")]
+#[cfg_attr(docsrs, doc(cfg(feature = "experimental-foreign")))]
 mod foreign;
 
 #[cfg(feature = "experimental-foreign")]
 #[cfg_attr(docsrs, doc(cfg(feature = "experimental-foreign")))]
 mod portable_native;
+
+#[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "experimental-foreign")))]
+mod c_abi_executor;
+
+#[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "experimental-foreign")))]
+mod sandbox;
+
+#[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "experimental-foreign")))]
+mod stabby_executor;
+
+#[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "experimental-foreign")))]
+mod wasm_executor;
+
+#[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "experimental-foreign")))]
+pub mod wasi_permissions;
+
+#[cfg(feature = "experimental-foreign")]
+pub use async_boundary::{
+    BoundaryError, BoundaryPhase, GuestCancelFn, GuestPollFn, HostAsyncScope, HostDrivenFuture,
+    HostTaskHandle, PanicSafeFuture, catch_boundary_panic, normalize_panic_payload,
+};
+
+#[cfg(feature = "experimental-foreign")]
+pub use dual_lane::{
+    BoundCodecService, CodecId, CodecNegotiationError, CodecRequest, CodecResponse,
+    CodecServiceError, CodecSet, NativeAbiContract, NativeAbiError, NativeAbiPublication,
+    NativeAbiRef, NativeAbiTable, bind_codec_service, provide_codec_service,
+};
 
 #[cfg(feature = "experimental-foreign")]
 pub use foreign::{
@@ -36,7 +77,8 @@ pub use portable_native::{
     NativePortableCapabilityRef, NativePortableCapabilityTransfer,
     NativePortableCapabilityTransferFailure, NativePortableCodecError, NativePortableContextExt,
     NativePortableEnvelopeCallFailure, NativePortableEvent, NativePortableEventContextExt,
-    NativePortableEventError, NativePortableNext, NativePortableService, NativePortableServiceRef,
+    NativePortableEventError,
+    NativePortableNext, NativePortableService, NativePortableServiceRef,
     NativePortableStartedOperation, NativePortableStreamReceiver, NativePortableStreamSender,
     NativePortableTerminalReceipt,
 };
@@ -44,3 +86,34 @@ pub use portable_native::{
 /// Experimental same-process Bun actor.
 #[cfg(all(feature = "embedded-bun", target_os = "linux"))]
 pub mod embedded_bun;
+
+#[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
+pub use c_abi_executor::{
+    CAbiDefinition, CAbiExecutor, CAbiInstance, CAbiLoadError, CAbiUnloadPolicy,
+    CordisAllocFn, CordisFreeFn, CordisHostCallFn, CordisHostContext, CordisPluginEntryFn,
+    CordisServiceDispatchFn, PreparedCAbiDefinition,
+};
+
+#[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
+pub use sandbox::{
+    CircuitBreaker, CircuitBreakerConfig, CircuitBreakerOpen, CircuitBreakerState, CircuitPermit,
+    ExecutorMetrics, ExecutorMetricsSnapshot, WasmResourceLimits,
+};
+
+#[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
+pub use stabby_executor::{
+    StabbyBridgeHandle, StabbyDefinition, StabbyExecutor, StabbyInstance, StabbyLoadError,
+    StabbyUnloadPolicy, install_native_bridge,
+};
+
+#[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
+pub use wasm_executor::{
+    CORDIS_WIT_PACKAGE, WasmArtifactKind, WasmCapabilityGrant, WasmComponentDefinition,
+    WasmComponentInstance, WasmLoadError, WasmtimeExecutor, detect_wasm_artifact_kind,
+};
+
+#[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
+pub use wasi_permissions::{
+    PermissionedWasmStoreState, build_confined_wasi_ctx, check_wasi_socket_addr,
+    check_wasm_outbound_connect, link_permissioned_host_imports, run_permissioned_wasm_probe,
+};

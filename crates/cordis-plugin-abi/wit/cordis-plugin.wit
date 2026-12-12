@@ -1,0 +1,204 @@
+package cordis:plugin@0.2.0;
+
+/// Core value, codec, capability, and envelope types shared by every Wasm
+/// Component plugin targeting the fixed Cordis framework world.
+interface types {
+    /// Wire codec negotiated over the Portable service/event lane.
+    enum codec {
+        /// Zero-copy-deserialization Rust-to-Rust format (`rkyv`).
+        rkyv,
+        /// Universal compact binary format (`CBOR`).
+        cbor,
+        /// Universal self-describing text format (`JSON`).
+        json,
+        /// Compact universal binary wire format (`postcard`).
+        postcard,
+    }
+
+    /// Cordis Event listener role.
+    enum event-role {
+        observer,
+        responder,
+        mapper,
+        around,
+    }
+
+    /// Reason why a Fiber generation is closing.
+    enum close-reason {
+        dispose,
+        rollback,
+        cancel,
+        trap,
+    }
+
+    /// Explicit host capability grant required or permitted for a plugin.
+    record capability-grant {
+        /// Capability domain (e.g. `service:provide`, `service:call`,
+        /// `event:subscribe`, `event:emit`, `event:query`, `net:http`).
+        name: string,
+        /// Resource scope or wildcard (`*`).
+        scope: string,
+    }
+
+    /// Multi-codec service invocation envelope.
+    record service-envelope {
+        codec: codec,
+        method: string,
+        payload: list<u8>,
+    }
+
+    /// Multi-codec event payload envelope.
+    record event-envelope {
+        codec: codec,
+        event-name: string,
+        payload: list<u8>,
+    }
+
+    /// Structured plugin/host error.
+    record plugin-error {
+        code: string,
+        message: string,
+    }
+
+    /// Unified ABI v1 status codes (strictly 1-to-1 with `AbiStatusCode` / `CORDIS_*` 0..=10).
+    enum status-code {
+        /// 0 = `AbiStatusCode::Ok` / `CORDIS_OK`.
+        ok,
+        /// 1 = `AbiStatusCode::InvalidArg` / `CORDIS_INVALID_ARG`.
+        err-invalid-arg,
+        /// 2 = `AbiStatusCode::NotFound` / `CORDIS_NOT_FOUND`.
+        err-not-found,
+        /// 3 = `AbiStatusCode::PermissionDenied` / `CORDIS_PERMISSION_DENIED`.
+        err-permission-denied,
+        /// 4 = `AbiStatusCode::Timeout` / `CORDIS_TIMEOUT`.
+        err-timeout,
+        /// 5 = `AbiStatusCode::Cancelled` / `CORDIS_CANCELLED`.
+        err-cancelled,
+        /// 6 = `AbiStatusCode::BackpressureFull` / `CORDIS_BACKPRESSURE_FULL`.
+        err-backpressure-full,
+        /// 7 = `AbiStatusCode::QuotaExceeded` / `CORDIS_QUOTA_EXCEEDED`.
+        err-quota-exceeded,
+        /// 8 = `AbiStatusCode::Draining` / `CORDIS_DRAINING`.
+        err-draining,
+        /// 9 = `AbiStatusCode::Internal` / `CORDIS_INTERNAL`.
+        err-internal,
+        /// 10 = `AbiStatusCode::AbiMismatch` / `CORDIS_ABI_MISMATCH`.
+        err-abi-mismatch,
+    }
+
+    /// Scoped container directory kinds allocated per plugin instance.
+    enum container-dir-kind {
+        data,
+        cache,
+        tmp,
+    }
+
+    /// Per-call metadata propagated across service/event invocations.
+    record call-meta {
+        deadline-ms: u64,
+        traceparent: string,
+        tracestate: string,
+        caller-plugin-id: string,
+    }
+
+    /// Static descriptor returned by a plugin before activation.
+    record plugin-descriptor {
+        id: string,
+        name: string,
+        version: string,
+        codecs: list<codec>,
+        required-capabilities: list<capability-grant>,
+    }
+}
+
+/// Host capabilities imported by a Cordis Wasm Component plugin.
+interface host {
+    use types.{codec, event-envelope, event-role, plugin-error, service-envelope};
+
+    /// Return the current Fiber generation identifier.
+    generation: func() -> u64;
+
+    /// Query whether the host granted `(name, scope)` to this Fiber generation.
+    has-capability: func(name: string, scope: string) -> bool;
+
+    /// Publish a multi-codec Portable Service handled by `callback-id`.
+    provide-service: func(
+        service-name: string,
+        contract-id: string,
+        codecs: list<codec>,
+        callback-id: u32,
+    ) -> result<_, plugin-error>;
+
+    /// Negotiate the highest-priority mutually supported codec with a published
+    /// Portable Service.
+    negotiate-service-codec: func(
+        service-name: string,
+        contract-id: string,
+        preferred-codecs: list<codec>,
+    ) -> result<codec, plugin-error>;
+
+    /// Invoke a published Portable Service using an already-negotiated codec.
+    call-service: func(
+        service-name: string,
+        contract-id: string,
+        codec: codec,
+        method: string,
+        payload: list<u8>,
+    ) -> result<service-envelope, plugin-error>;
+
+    /// Subscribe to a typed Event using `callback-id`.
+    subscribe-event: func(
+        event-name: string,
+        role: event-role,
+        codecs: list<codec>,
+        callback-id: u32,
+        global: bool,
+    ) -> result<u32, plugin-error>;
+
+    /// Emit a fire-and-forget Event to all matching observers.
+    emit-event: func(
+        event-name: string,
+        codec: codec,
+        payload: list<u8>,
+    ) -> result<_, plugin-error>;
+
+    /// Query responders for a typed Event.
+    query-event: func(
+        event-name: string,
+        codec: codec,
+        payload: list<u8>,
+    ) -> result<option<event-envelope>, plugin-error>;
+
+    /// Run a waterfall pipeline (`mapper` + `around` listeners) for a typed Event.
+    waterfall-event: func(
+        event-name: string,
+        codec: codec,
+        payload: list<u8>,
+    ) -> result<event-envelope, plugin-error>;
+}
+
+/// Guest entrypoints exported by every Cordis Wasm Component plugin.
+interface guest {
+    use types.{close-reason, codec, event-envelope, plugin-descriptor, plugin-error, service-envelope};
+
+    /// Return the plugin's static descriptor and required capabilities.
+    descriptor: func() -> plugin-descriptor;
+
+    /// Activate this Fiber generation with encoded configuration bytes.
+    activate: func(config-codec: codec, config: list<u8>) -> result<_, plugin-error>;
+
+    /// Handle an incoming Portable Service invocation dispatched to `callback-id`.
+    invoke-service: func(callback-id: u32, request: service-envelope) -> result<service-envelope, plugin-error>;
+
+    /// Handle an incoming Event callback dispatched to `callback-id`.
+    invoke-event: func(callback-id: u32, event: event-envelope) -> result<option<event-envelope>, plugin-error>;
+
+    /// Cleanly dispose generation-owned state before the Store is dropped.
+    dispose: func(reason: close-reason) -> result<_, plugin-error>;
+}
+
+/// The single fixed framework world for all Cordis Wasm Component plugins.
+world plugin {
+    import host;
+    export guest;
+}

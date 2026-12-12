@@ -1746,6 +1746,7 @@ struct HostDiagnosticState {
     correlation: Option<actor::HostDiagnosticCorrelation>,
     pending: Vec<actor::V8HostDiagnostic>,
     mapper: deno_core::SourceMapper,
+    confined: bool,
 }
 
 impl Default for HostDiagnosticState {
@@ -1754,6 +1755,7 @@ impl Default for HostDiagnosticState {
             correlation: None,
             pending: Vec::new(),
             mapper: deno_core::SourceMapper::new(Rc::new(DiagnosticSourceMapLoader)),
+            confined: false,
         }
     }
 }
@@ -1779,6 +1781,9 @@ fn map_diagnostic_location(
     actor::V8SourceMapStatus,
     Option<actor::V8DiagnosticLocation>,
 ) {
+    if state.confined {
+        return (actor::V8SourceMapStatus::Missing, None);
+    }
     let Some(bytes) = DiagnosticSourceMapLoader::map_bytes(generated.source_url()) else {
         return (actor::V8SourceMapStatus::Missing, None);
     };
@@ -3336,7 +3341,11 @@ extension!(
         op_event_start,
         op_event_resume,
         op_event_next,
-        op_host_exception_observe
+        op_host_exception_observe,
+        crate::permissions::op_cordis_fs_read_text,
+        crate::permissions::op_cordis_fs_write_text,
+        crate::permissions::op_cordis_env_get,
+        crate::permissions::op_cordis_net_check_connect
     ],
     state = |state| state.put(DomainState::default()),
 );
@@ -3411,6 +3420,10 @@ fn domain_extensions() -> Vec<deno_core::Extension> {
     {
         vec![cordis_js_exact_domain::init(), cordis_core_bridge::init()]
     }
+}
+
+fn confined_domain_extensions() -> Vec<deno_core::Extension> {
+    vec![cordis_js_exact_domain::init()]
 }
 
 pub(crate) fn host_facade_evaluations(runtime: &mut JsRuntime) -> usize {
@@ -3714,6 +3727,33 @@ pub(crate) fn compatibility_runtime() -> JsRuntime {
         ..Default::default()
     });
     runtime.op_state().borrow_mut().put(loader.graphs.clone());
+    runtime
+}
+
+/// Creates a V8 compatibility runtime whose module loader enforces
+/// [`cordis_permissions::PermissionChecker::check_module_import`] against
+/// `package_root`.
+pub(crate) fn compatibility_runtime_confined(
+    checker: Arc<cordis_permissions::PermissionChecker>,
+    package_root: std::path::PathBuf,
+) -> JsRuntime {
+    let loader = Rc::new(CompatibilityModuleLoader {
+        permission_guard: Some((checker, package_root)),
+        ..Default::default()
+    });
+    let runtime = JsRuntime::new(RuntimeOptions {
+        module_loader: Some(loader.clone()),
+        extensions: confined_domain_extensions(),
+        ..Default::default()
+    });
+    {
+        let mut op_state = runtime.op_state().borrow_mut();
+        op_state.put(loader.graphs.clone());
+        op_state
+            .borrow_mut::<DomainState>()
+            .host_diagnostics
+            .confined = true;
+    }
     runtime
 }
 

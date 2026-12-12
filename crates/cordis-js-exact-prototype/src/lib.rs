@@ -27,6 +27,9 @@ mod wire_projections;
 use wire_projections::*;
 
 #[cfg(feature = "v8")]
+pub mod permissions;
+
+#[cfg(feature = "v8")]
 mod v8_host;
 #[cfg(feature = "v8")]
 pub use v8_host::*;

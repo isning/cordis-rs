@@ -1,0 +1,236 @@
+//! Static service contract tests for `#[cordis_data]` and `#[cordis_service]`.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use cordis_core::{Context as CoreContext, FiberState};
+use cordis_plugin_sdk::prelude::*;
+use parking_lot::Mutex;
+
+/// DTO struct annotated with `#[cordis_data]`.
+#[cordis_data]
+#[derive(PartialEq, Eq)]
+struct CalcRequest {
+    lhs: i64,
+    rhs: i64,
+    op: CalcOp,
+}
+
+/// DTO enum annotated with `#[cordis_data]` (defaults to `#[repr(C, u8)]` for
+/// native Rust `match` ergonomics).
+#[cordis_data]
+#[derive(PartialEq, Eq)]
+enum CalcOp {
+    Add,
+    Mul { scale: i64 },
+}
+
+/// Idiomatic sync + async service trait annotated with `#[cordis_service]`.
+#[cordis_service(name = "sdk.test.calc")]
+trait Calculator: Send + Sync + 'static {
+    /// Synchronous method.
+    fn tag(&self) -> String;
+    /// Asynchronous method taking a `#[cordis_data]` DTO.
+    async fn eval(&self, req: CalcRequest) -> Result<i64, PluginError>;
+}
+
+struct CalcImpl {
+    tag: String,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Calculator for CalcImpl {
+    fn tag(&self) -> String {
+        self.tag.clone()
+    }
+
+    async fn eval(&self, req: CalcRequest) -> Result<i64, PluginError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        tokio::task::yield_now().await;
+        // Native Rust `match` on `#[cordis_data]` enum.
+        match req.op {
+            CalcOp::Add => Ok(req.lhs + req.rhs),
+            CalcOp::Mul { scale } => Ok((req.lhs * req.rhs) * scale),
+        }
+    }
+}
+
+#[derive(Clone, PluginConfig)]
+struct ProviderCfg {
+    tag: String,
+    calls: Arc<AtomicUsize>,
+}
+
+#[cordis_plugin(name = "sdk.test.calc_provider", export = false)]
+async fn calc_provider(ctx: Context, cfg: ProviderCfg) -> PluginResult {
+    let _pub = ctx.provide(CalculatorService::new(CalcImpl {
+        tag: cfg.tag,
+        calls: cfg.calls,
+    }))?;
+    Ok(())
+}
+
+#[derive(Clone, PluginConfig)]
+struct ConsumerCfg {
+    results: Arc<Mutex<Vec<(String, i64)>>>,
+}
+
+#[cordis_plugin(name = "sdk.test.calc_consumer", inject = ["sdk.test.calc"], export = false)]
+async fn calc_consumer(ctx: Context, cfg: ConsumerCfg) -> PluginResult {
+    let calc = ctx.service::<CalculatorService>()?;
+    let tag = calc.tag();
+    let sum = calc
+        .eval(CalcRequest {
+            lhs: 3,
+            rhs: 4,
+            op: CalcOp::Add,
+        })
+        .await?;
+    let scaled = calc
+        .eval(CalcRequest {
+            lhs: 2,
+            rhs: 5,
+            op: CalcOp::Mul { scale: 10 },
+        })
+        .await?;
+    cfg.results.lock().push((tag, sum + scaled));
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_and_consumer_converge_and_reconverge_on_restart_and_withdrawal() {
+    let root = CoreContext::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let results = Arc::new(Mutex::new(Vec::new()));
+
+    // 1. Spawn consumer first -> Pending while `sdk.test.calc` is absent.
+    let consumer = root
+        .spawn(
+            calc_consumer
+                .prepare_plugin(ConsumerCfg {
+                    results: Arc::clone(&results),
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(consumer.state(), FiberState::Pending);
+
+    // 2. Spawn provider -> consumer converges Pending -> Active and invokes sync + async methods.
+    let provider = root
+        .spawn(
+            calc_provider
+                .prepare_plugin(ProviderCfg {
+                    tag: "v1".to_owned(),
+                    calls: Arc::clone(&calls),
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(provider.ready().await.unwrap(), FiberState::Active);
+    assert_eq!(consumer.ready().await.unwrap(), FiberState::Active);
+    assert_eq!(*results.lock(), vec![("v1".to_owned(), 107)]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // 3. Updating provider (v1 -> v2) re-converges consumer cleanly onto the fresh service occurrence.
+    provider
+        .update(
+            calc_provider
+                .prepare_change(ProviderCfg {
+                    tag: "v2".to_owned(),
+                    calls: Arc::clone(&calls),
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(consumer.ready().await.unwrap(), FiberState::Active);
+    assert_eq!(
+        *results.lock(),
+        vec![("v1".to_owned(), 107), ("v2".to_owned(), 107)]
+    );
+
+    // 4. Disposing provider withdraws the service and transitions consumer back to Pending.
+    provider.dispose().await.unwrap();
+    assert_eq!(consumer.state(), FiberState::Pending);
+    assert!(root.try_service::<CalculatorService>().is_err());
+
+    consumer.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn service_realm_isolation_works_transparently_for_sdk_plugins() {
+    let root = CoreContext::new();
+    let realm_a = root.new_service_realm();
+    let realm_b = root.new_service_realm();
+
+    let ctx_a = root
+        .with_service_realms([(CalculatorService::SERVICE_NAME, realm_a)])
+        .unwrap();
+    let ctx_b = root
+        .with_service_realms([(CalculatorService::SERVICE_NAME, realm_b)])
+        .unwrap();
+
+    let calls_a = Arc::new(AtomicUsize::new(0));
+    let calls_b = Arc::new(AtomicUsize::new(0));
+    let res_a = Arc::new(Mutex::new(Vec::new()));
+    let res_b = Arc::new(Mutex::new(Vec::new()));
+
+    let prov_a = ctx_a
+        .spawn(
+            calc_provider
+                .prepare_plugin(ProviderCfg {
+                    tag: "tenant-a".to_owned(),
+                    calls: Arc::clone(&calls_a),
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let prov_b = ctx_b
+        .spawn(
+            calc_provider
+                .prepare_plugin(ProviderCfg {
+                    tag: "tenant-b".to_owned(),
+                    calls: Arc::clone(&calls_b),
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let cons_a = ctx_a
+        .spawn(
+            calc_consumer
+                .prepare_plugin(ConsumerCfg {
+                    results: Arc::clone(&res_a),
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cons_b = ctx_b
+        .spawn(
+            calc_consumer
+                .prepare_plugin(ConsumerCfg {
+                    results: Arc::clone(&res_b),
+                })
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(cons_a.ready().await.unwrap(), FiberState::Active);
+    assert_eq!(cons_b.ready().await.unwrap(), FiberState::Active);
+    assert_eq!(*res_a.lock(), vec![("tenant-a".to_owned(), 107)]);
+    assert_eq!(*res_b.lock(), vec![("tenant-b".to_owned(), 107)]);
+
+    // Root default realm does not see either isolated tenant service.
+    assert!(root.try_service::<CalculatorService>().is_err());
+
+    cons_a.dispose().await.unwrap();
+    cons_b.dispose().await.unwrap();
+    prov_a.dispose().await.unwrap();
+    prov_b.dispose().await.unwrap();
+}

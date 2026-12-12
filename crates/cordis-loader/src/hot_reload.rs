@@ -1,0 +1,1406 @@
+//! Safe dynamic plugin hot reload with versioned content-hashed staging,
+//! full `FiberHandle` generation draining (`era_swap`), and safe native
+//! shared-library unload policies.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use cordis_core::{Context, FiberHandle, PreparedPlugin};
+use cordis_executor::{CAbiUnloadPolicy, ExecutorMetrics, StabbyUnloadPolicy};
+use cordis_permissions::{PermissionChecker, PermissionLockEntry};
+use cordis_plugin_sdk::permissions::ContainerDirs;
+use parking_lot::{Mutex as SyncMutex, RwLock};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tokio::sync::{Notify, Semaphore};
+
+const LIFECYCLE_READ_PERMITS: u32 = 1 << 20;
+
+use crate::bundle_routing::{
+    BundleRoutingError, BundleSelectionPolicy, HostBundleManifest, MAX_BUNDLE_ARTIFACT_BYTES,
+    open_regular_file_nofollow,
+};
+use crate::permissions_host::{
+    HostPermissionStore, PermissionHostError, ensure_native_load_allowed,
+    lock_entry_from_entitlements,
+};
+use crate::plan::{InjectEntry, PluginEntry};
+use crate::resolver::{PluginRequest, PluginResolver};
+use crate::routing::{
+    ArtifactKind, ArtifactRoutingError, UnifiedArtifactResolver, detect_artifact_kind,
+    detect_artifact_kind_from_bytes, locate_bundle_file, validate_bundle_target_matches_kind,
+};
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid(2)` is an infallible POSIX syscall with no preconditions.
+    unsafe { geteuid() }
+}
+
+/// Structured error returned during artifact staging or dynamic hot reload.
+#[derive(Debug, Error)]
+pub enum HotReloadError {
+    /// Filesystem I/O failure while reading or staging an artifact.
+    #[error("hot-reload staging I/O failed for `{path}`: {source}")]
+    Io {
+        /// Path involved in the I/O operation.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Detecting or preparing the staged plugin artifact failed.
+    #[error("hot-reload artifact routing failed: {0}")]
+    Routing(#[from] ArtifactRoutingError),
+    /// Requested logical plugin key is not currently mounted in the controller.
+    #[error("plugin `{key}` is not mounted in HotReloadController")]
+    NotMounted {
+        /// Missing plugin key.
+        key: String,
+    },
+    /// Requested logical plugin key is already mounted.
+    #[error("plugin `{key}` is already mounted in HotReloadController")]
+    AlreadyMounted {
+        /// Duplicate plugin key.
+        key: String,
+    },
+    /// Spawning the new plugin generation in `cordis-core` failed.
+    #[error("failed to spawn generation {generation} of `{key}`: {detail}")]
+    SpawnFailed {
+        /// Logical plugin key.
+        key: String,
+        /// Generation number that failed to spawn.
+        generation: u64,
+        /// Diagnostic error detail.
+        detail: String,
+    },
+    /// Draining/disposing the retired `FiberHandle` generation failed.
+    #[error("failed to drain generation {generation} of `{key}`: {detail}")]
+    DrainFailed {
+        /// Logical plugin key.
+        key: String,
+        /// Retired generation number that failed to drain.
+        generation: u64,
+        /// Diagnostic error detail.
+        detail: String,
+    },
+    /// The plugin generation has entered `Draining` and is rejecting new calls.
+    #[error("plugin `{key}` generation {generation} is draining and rejecting new calls")]
+    Draining {
+        /// Logical plugin key.
+        key: String,
+        /// Draining generation number.
+        generation: u64,
+    },
+    /// Parsing, selecting, or SHA-256 verifying a `cordis.bundle.json` failed.
+    #[error("hot-reload bundle routing failed: {0}")]
+    Bundle(#[from] BundleRoutingError),
+    /// Host permission policy compilation or hot-reload privilege escalation gate failed.
+    #[error("hot-reload permission gate failed: {0}")]
+    Permission(#[from] PermissionHostError),
+}
+
+/// Safe unload policy configuration for [`HotReloadController`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HotReloadPolicy {
+    /// Unload policy for native Rust `stabby` `cdylib` artifacts.
+    ///
+    /// Defaults to [`StabbyUnloadPolicy::RetainMapping`] so OS `dlclose` /
+    /// TLS destructor hazards never segfault across repeated reloads.
+    pub stabby_unload_policy: StabbyUnloadPolicy,
+    /// Unload policy for minimal `extern "C"` native `.so` artifacts.
+    ///
+    /// Defaults to [`CAbiUnloadPolicy::RetainMapping`] for maximum safety
+    /// across arbitrary C/C++/Zig/Go shared libraries.
+    pub c_abi_unload_policy: CAbiUnloadPolicy,
+    /// Maximum duration to wait for in-flight calls to drain after flipping
+    /// the generation admission gate from `Active` to `Draining` before
+    /// forcing `FiberHandle::dispose()` (default: 5 seconds).
+    pub drain_timeout: Duration,
+}
+
+impl Default for HotReloadPolicy {
+    fn default() -> Self {
+        Self {
+            stabby_unload_policy: StabbyUnloadPolicy::RetainMapping,
+            c_abi_unload_policy: CAbiUnloadPolicy::RetainMapping,
+            drain_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Admission gate tracking `Active -> Draining` state and in-flight calls for
+/// a single plugin generation.
+#[derive(Debug)]
+pub struct GenerationGate {
+    generation: u64,
+    draining: AtomicBool,
+    in_flight: AtomicUsize,
+    drained_notify: Notify,
+}
+
+impl GenerationGate {
+    /// Creates a new `Active` gate for `generation`.
+    pub fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            draining: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+            drained_notify: Notify::new(),
+        }
+    }
+
+    /// Returns `true` if this generation has transitioned to `Draining`.
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    /// Resets `draining` back to `false` if a reload is cancelled before disposal.
+    pub(crate) fn reset_draining(&self) {
+        self.draining.store(false, Ordering::SeqCst);
+    }
+
+    /// Returns the current number of active in-flight calls on this generation.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    /// Attempts to admit one in-flight call on this generation.
+    ///
+    /// Fails immediately with [`HotReloadError::Draining`] once draining starts.
+    pub fn try_acquire(self: &Arc<Self>, key: &str) -> Result<InFlightGuard, HotReloadError> {
+        if self.draining.load(Ordering::SeqCst) {
+            return Err(HotReloadError::Draining {
+                key: key.to_owned(),
+                generation: self.generation,
+            });
+        }
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        // Re-check after increment to close the race window with drain().
+        if self.draining.load(Ordering::SeqCst) {
+            let prev = self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            if prev == 1 {
+                self.drained_notify.notify_waiters();
+            }
+            return Err(HotReloadError::Draining {
+                key: key.to_owned(),
+                generation: self.generation,
+            });
+        }
+        Ok(InFlightGuard {
+            gate: Arc::clone(self),
+        })
+    }
+
+    /// Transitions the gate from `Active` to `Draining` and waits up to
+    /// `timeout` for all in-flight calls to complete.
+    ///
+    /// Returns `(forced_timeout, remaining_in_flight, elapsed)`.
+    pub async fn drain(&self, timeout: Duration) -> (bool, usize, Duration) {
+        let start = Instant::now();
+        self.draining.store(true, Ordering::SeqCst);
+        let wait_fut = async {
+            loop {
+                let notified = self.drained_notify.notified();
+                tokio::pin!(notified);
+                // Register waiter BEFORE checking `in_flight` so no wakeup is lost.
+                notified.as_mut().enable();
+                if self.in_flight.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        match tokio::time::timeout(timeout, wait_fut).await {
+            Ok(()) => (false, 0, start.elapsed()),
+            Err(_) => (true, self.in_flight.load(Ordering::SeqCst), start.elapsed()),
+        }
+    }
+}
+
+/// RAII guard representing one active in-flight call on a plugin generation.
+///
+/// Automatically decrements the in-flight counter and wakes any waiting
+/// hot-reload drain when dropped.
+#[derive(Debug)]
+pub struct InFlightGuard {
+    gate: Arc<GenerationGate>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let prev = self.gate.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && self.gate.draining.load(Ordering::SeqCst) {
+            self.gate.drained_notify.notify_waiters();
+        }
+    }
+}
+
+/// Metadata describing one versioned, content-hashed staged artifact on disk.
+#[derive(Clone, Debug)]
+pub struct StagedArtifact {
+    /// Logical plugin key.
+    pub logical_key: String,
+    /// Monotonic staging generation number (1-based).
+    pub generation: u64,
+    /// Full SHA-256 hex digest of the staged artifact bytes.
+    pub sha256_hex: String,
+    /// Original source artifact path on disk.
+    pub source_path: PathBuf,
+    /// Unique versioned staging path passed to `dlopen` / `Wasmtime`.
+    pub staged_path: PathBuf,
+}
+
+/// Manages versioned, content-hashed staging copies of dynamic plugin binaries
+/// so overwriting a `.so` or `.wasm` in-place on disk never triggers `SIGBUS`
+/// in an already-mapped generation.
+pub struct ArtifactStagingDir {
+    root: PathBuf,
+    next_generation: AtomicU64,
+}
+
+impl ArtifactStagingDir {
+    /// Create or open a staging directory at `root`.
+    ///
+    /// On Unix, creates the directory with mode `0o700` and verifies via
+    /// `symlink_metadata` that `root` is a real directory (not a symlink)
+    /// owned by the current effective UID.
+    pub fn new(root: impl AsRef<Path>) -> Result<Self, HotReloadError> {
+        let root_path = root.as_ref().to_path_buf();
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(&root_path).map_err(|source| HotReloadError::Io {
+            path: root_path.clone(),
+            source,
+        })?;
+        let meta = std::fs::symlink_metadata(&root_path).map_err(|source| HotReloadError::Io {
+            path: root_path.clone(),
+            source,
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(HotReloadError::Io {
+                path: root_path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "staging directory must be a real directory, not a symlink",
+                ),
+            });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            let euid = current_euid();
+            if meta.uid() != euid {
+                return Err(HotReloadError::Io {
+                    path: root_path,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "staging directory is owned by uid {}, expected current euid {euid}",
+                            meta.uid()
+                        ),
+                    ),
+                });
+            }
+            std::fs::set_permissions(&root_path, std::fs::Permissions::from_mode(0o700)).map_err(
+                |source| HotReloadError::Io {
+                    path: root_path.clone(),
+                    source,
+                },
+            )?;
+        }
+        Ok(Self {
+            root: root_path,
+            next_generation: AtomicU64::new(0),
+        })
+    }
+
+    /// Return the root directory path used for staged binaries.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Snapshot `source_path`, compute its SHA-256 digest, and atomically
+    /// publish a unique versioned copy inside the staging directory.
+    ///
+    /// Opens with `O_NOFOLLOW | O_NONBLOCK` on Unix, verifies a regular file,
+    /// and enforces [`MAX_BUNDLE_ARTIFACT_BYTES`].
+    pub fn stage_artifact(
+        &self,
+        logical_key: &str,
+        source_path: &Path,
+    ) -> Result<StagedArtifact, HotReloadError> {
+        use std::io::Read as _;
+
+        let file = open_regular_file_nofollow(source_path).map_err(|source| HotReloadError::Io {
+            path: source_path.to_path_buf(),
+            source,
+        })?;
+        let meta = file.metadata().map_err(|source| HotReloadError::Io {
+            path: source_path.to_path_buf(),
+            source,
+        })?;
+        if !meta.is_file() {
+            return Err(HotReloadError::Io {
+                path: source_path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "staged artifact source is not a regular file",
+                ),
+            });
+        }
+        if meta.len() > MAX_BUNDLE_ARTIFACT_BYTES {
+            return Err(HotReloadError::Io {
+                path: source_path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "staged artifact exceeds maximum size of {MAX_BUNDLE_ARTIFACT_BYTES} bytes"
+                    ),
+                ),
+            });
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_BUNDLE_ARTIFACT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|source| HotReloadError::Io {
+                path: source_path.to_path_buf(),
+                source,
+            })?;
+        if bytes.len() as u64 > MAX_BUNDLE_ARTIFACT_BYTES {
+            return Err(HotReloadError::Io {
+                path: source_path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "staged artifact exceeds maximum size of {MAX_BUNDLE_ARTIFACT_BYTES} bytes"
+                    ),
+                ),
+            });
+        }
+        self.stage_bytes(logical_key, source_path, &bytes)
+    }
+
+    /// Stage already-verified artifact `bytes` under a unique versioned path,
+    /// avoiding any TOCTOU re-read after SHA-256 verification.
+    pub fn stage_bytes(
+        &self,
+        logical_key: &str,
+        source_path: &Path,
+        bytes: &[u8],
+    ) -> Result<StagedArtifact, HotReloadError> {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let digest = hasher.finalize();
+        let mut sha256_hex = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(&mut sha256_hex, "{b:02x}");
+        }
+        let short_hash = &sha256_hex[..16];
+
+        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let sanitized_key: String = logical_key
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let ext = source_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("bin");
+
+        let mut tmp = tempfile::Builder::new()
+            .prefix(&format!(".{sanitized_key}-"))
+            .suffix(".tmp")
+            .tempfile_in(&self.root)
+            .map_err(|source| HotReloadError::Io {
+                path: self.root.clone(),
+                source,
+            })?;
+        use std::io::Write as _;
+        tmp.write_all(bytes).map_err(|source| HotReloadError::Io {
+            path: tmp.path().to_path_buf(),
+            source,
+        })?;
+        tmp.as_file()
+            .sync_all()
+            .map_err(|source| HotReloadError::Io {
+                path: tmp.path().to_path_buf(),
+                source,
+            })?;
+
+        let pid = std::process::id();
+        let mut attempt: u32 = 0;
+        let staged_path = loop {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let final_name = if attempt == 0 {
+                format!("{sanitized_key}-p{pid}-g{generation}-{nonce:x}-{short_hash}.{ext}")
+            } else {
+                format!(
+                    "{sanitized_key}-p{pid}-g{generation}-{nonce:x}-r{attempt}-{short_hash}.{ext}"
+                )
+            };
+            let candidate = self.root.join(&final_name);
+            match tmp.persist_noclobber(&candidate) {
+                Ok(_) => break candidate,
+                Err(persist_err)
+                    if persist_err.error.kind() == std::io::ErrorKind::AlreadyExists
+                        && attempt < 16 =>
+                {
+                    tmp = persist_err.file;
+                    attempt += 1;
+                }
+                Err(persist_err) => {
+                    return Err(HotReloadError::Io {
+                        path: candidate,
+                        source: persist_err.error,
+                    });
+                }
+            }
+        };
+
+        Ok(StagedArtifact {
+            logical_key: logical_key.to_owned(),
+            generation,
+            sha256_hex,
+            source_path: source_path.to_path_buf(),
+            staged_path,
+        })
+    }
+}
+
+/// Receipt returned after mounting or hot-reloading a dynamic plugin.
+#[derive(Clone, Debug)]
+pub struct ReloadReceipt {
+    /// Logical plugin key.
+    pub logical_key: String,
+    /// Previous generation number (`None` on initial mount).
+    pub previous_generation: Option<u64>,
+    /// Newly activated generation number.
+    pub new_generation: u64,
+    /// Detected artifact lane (`StabbyCdylib`, `CAbiCdylib`, `WasmComponent`,
+    /// `CoreWasmModule`, etc.).
+    pub artifact_kind: ArtifactKind,
+    /// Unique versioned path on disk from which the new generation was loaded.
+    pub staged_path: PathBuf,
+    /// Full SHA-256 hex digest of the loaded artifact bytes.
+    pub sha256_hex: String,
+    /// Active [`FiberHandle`] for the newly mounted generation.
+    pub fiber_handle: FiberHandle,
+    /// `true` if `drain_timeout` expired before all in-flight calls finished
+    /// and forced disposal was triggered.
+    pub forced_drain: bool,
+    /// Elapsed time spent waiting for the retired generation to drain.
+    pub drain_elapsed: Duration,
+}
+
+struct LiveReloadSlot {
+    source_path: PathBuf,
+    bundle_plugin_id: Option<String>,
+    bundle_lock_baseline: Option<PermissionLockEntry>,
+    checker: Option<Arc<PermissionChecker>>,
+    config: serde_json::Value,
+    inject: Vec<InjectEntry>,
+    generation: u64,
+    staged_path: PathBuf,
+    sha256_hex: String,
+    artifact_kind: ArtifactKind,
+    handle: FiberHandle,
+    gate: Arc<GenerationGate>,
+}
+
+struct ResolvedBundleInput {
+    artifact_path: PathBuf,
+    selected_target_abi: Option<(String, String)>,
+    verified_bytes: Option<Vec<u8>>,
+    bundle_plugin_id: Option<String>,
+    bundle_lock_baseline: Option<PermissionLockEntry>,
+    checker: Option<Arc<PermissionChecker>>,
+}
+
+/// RAII guard that prunes orphaned `key_locks` entries on any exit or async cancellation when the
+/// key is not mounted and no other waiter references its semaphore.
+struct KeyLockPruneGuard<'a> {
+    controller: &'a HotReloadController,
+    key: String,
+    sem: Arc<Semaphore>,
+}
+
+impl Drop for KeyLockPruneGuard<'_> {
+    fn drop(&mut self) {
+        if !self.controller.slots.read().contains_key(&self.key) {
+            let mut locks = self.controller.key_locks.lock();
+            if locks
+                .get(&self.key)
+                .is_some_and(|sem| Arc::strong_count(sem) == 2)
+            {
+                locks.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// RAII cancellation/error guard for `HotReloadController::mount`.
+struct MountCancelGuard<'a> {
+    controller: &'a HotReloadController,
+    key: String,
+    staged_path: Option<PathBuf>,
+    resolver_registered: bool,
+    active: bool,
+}
+
+impl Drop for MountCancelGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if self.resolver_registered {
+            self.controller.resolver.register_permission_checker(&self.key, None);
+            self.controller.resolver.unregister_artifact_path(&self.key);
+        }
+        if let Some(ref path) = self.staged_path {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+enum ReloadCancelPhase {
+    BeforeDispose {
+        old_gate: Arc<GenerationGate>,
+        old_staged_path: PathBuf,
+        old_checker: Option<Arc<PermissionChecker>>,
+    },
+    AfterDispose {
+        old_staged_path: PathBuf,
+        old_artifact_kind: ArtifactKind,
+    },
+}
+
+/// RAII cancellation/error guard for `HotReloadController::reload`.
+struct ReloadCancelGuard<'a> {
+    controller: &'a HotReloadController,
+    key: String,
+    new_staged_path: Option<PathBuf>,
+    resolver_touched: bool,
+    phase: ReloadCancelPhase,
+    active: bool,
+}
+
+impl Drop for ReloadCancelGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Some(ref path) = self.new_staged_path {
+            let _ = std::fs::remove_file(path);
+        }
+        match &self.phase {
+            ReloadCancelPhase::BeforeDispose {
+                old_gate,
+                old_staged_path,
+                old_checker,
+            } => {
+                old_gate.reset_draining();
+                if self.resolver_touched {
+                    self.controller
+                        .resolver
+                        .register_artifact_path(&self.key, old_staged_path);
+                    self.controller
+                        .resolver
+                        .register_permission_checker(&self.key, old_checker.clone());
+                }
+            }
+            ReloadCancelPhase::AfterDispose {
+                old_staged_path,
+                old_artifact_kind,
+            } => {
+                self.controller.slots.write().remove(&self.key);
+                self.controller.resolver.register_permission_checker(&self.key, None);
+                self.controller.resolver.unregister_artifact_path(&self.key);
+                self.controller
+                    .cleanup_retired_staged_path(old_staged_path, *old_artifact_kind);
+            }
+        }
+    }
+}
+
+/// RAII cancellation guard for `HotReloadController::shutdown_all`.
+struct ShutdownCancelGuard<'a> {
+    shutting_down: &'a AtomicBool,
+    active: bool,
+}
+
+impl Drop for ShutdownCancelGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.shutting_down.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// Coordinates safe live hot reloading of `.so` and `.wasm` plugins inside a
+/// running `cordis-core` [`Context`].
+pub struct HotReloadController {
+    root: Context,
+    resolver: Arc<UnifiedArtifactResolver>,
+    staging: ArtifactStagingDir,
+    policy: HotReloadPolicy,
+    metrics: Arc<ExecutorMetrics>,
+    slots: RwLock<HashMap<String, LiveReloadSlot>>,
+    key_locks: SyncMutex<HashMap<String, Arc<Semaphore>>>,
+    lifecycle_lock: Semaphore,
+    shutting_down: AtomicBool,
+    bundle_policy: BundleSelectionPolicy,
+    permission_store: Option<Arc<RwLock<HostPermissionStore>>>,
+    container_root: Option<PathBuf>,
+}
+
+impl HotReloadController {
+    /// Create a new [`HotReloadController`] bound to `root`, using
+    /// `staging_dir` for versioned artifact copies and enforcing `policy`.
+    pub fn new(
+        root: Context,
+        staging_dir: impl AsRef<Path>,
+        policy: HotReloadPolicy,
+    ) -> Result<Self, HotReloadError> {
+        let staging = ArtifactStagingDir::new(staging_dir)?;
+        let resolver = UnifiedArtifactResolver::new()?
+            .with_stabby_unload_policy(policy.stabby_unload_policy)
+            .with_c_abi_unload_policy(policy.c_abi_unload_policy);
+        Ok(Self {
+            root,
+            resolver: Arc::new(resolver),
+            staging,
+            policy,
+            metrics: Arc::new(ExecutorMetrics::new()),
+            slots: RwLock::new(HashMap::new()),
+            key_locks: SyncMutex::new(HashMap::new()),
+            lifecycle_lock: Semaphore::new(LIFECYCLE_READ_PERMITS as usize),
+            shutting_down: AtomicBool::new(false),
+            bundle_policy: BundleSelectionPolicy::PreferWasm,
+            permission_store: None,
+            container_root: None,
+        })
+    }
+
+    fn key_lock(&self, key: &str) -> Arc<Semaphore> {
+        let mut locks = self.key_locks.lock();
+        Arc::clone(
+            locks
+                .entry(key.to_owned())
+                .or_insert_with(|| Arc::new(Semaphore::new(1))),
+        )
+    }
+
+    /// Configures the multi-target selection policy used when mounting or
+    /// reloading `cordis.bundle.json` bundles.
+    pub fn with_bundle_policy(mut self, policy: BundleSelectionPolicy) -> Self {
+        self.bundle_policy = policy;
+        self.resolver.set_bundle_policy(policy);
+        self
+    }
+
+    /// Attaches a host [`HostPermissionStore`] and per-plugin container root so
+    /// `mount` validates initial entitlements and `reload` automatically blocks
+    /// unapproved privilege escalations before draining the active generation.
+    pub fn with_permission_store(
+        mut self,
+        store: Arc<RwLock<HostPermissionStore>>,
+        container_root: impl Into<PathBuf>,
+    ) -> Self {
+        let container_root = container_root.into();
+        self.resolver
+            .set_permission_store(Arc::clone(&store), container_root.clone());
+        self.permission_store = Some(store);
+        self.container_root = Some(container_root);
+        self
+    }
+
+    /// Returns the shared [`ExecutorMetrics`] tracking hot reloads and drain
+    /// timeouts.
+    pub fn metrics(&self) -> &Arc<ExecutorMetrics> {
+        &self.metrics
+    }
+
+    /// Acquires an RAII [`InFlightGuard`] for the currently active generation
+    /// of `key`. Fails immediately with [`HotReloadError::Draining`] once a
+    /// hot-reload drain has begun.
+    pub fn try_acquire_in_flight(&self, key: &str) -> Result<InFlightGuard, HotReloadError> {
+        let gate = {
+            let slots = self.slots.read();
+            let slot = slots.get(key).ok_or_else(|| HotReloadError::NotMounted {
+                key: key.to_owned(),
+            })?;
+            Arc::clone(&slot.gate)
+        };
+        gate.try_acquire(key)
+    }
+
+    /// Return the underlying [`UnifiedArtifactResolver`] (for inspecting live
+    /// store/instance leak counters or registering companion handlers).
+    pub fn resolver(&self) -> &Arc<UnifiedArtifactResolver> {
+        &self.resolver
+    }
+
+    /// Return the staging directory manager.
+    pub fn staging(&self) -> &ArtifactStagingDir {
+        &self.staging
+    }
+
+    fn enforce_native_load_policy(
+        &self,
+        effective_plugin_id: &str,
+        kind: ArtifactKind,
+        artifact_path: &Path,
+    ) -> Result<(), HotReloadError> {
+        if matches!(kind, ArtifactKind::StabbyCdylib | ArtifactKind::CAbiCdylib)
+            && let Some(ref store_lock) = self.permission_store
+        {
+            let policy = store_lock.read().effective_policy_for(effective_plugin_id);
+            ensure_native_load_allowed(&policy, effective_plugin_id, artifact_path)?;
+        }
+        Ok(())
+    }
+
+    /// Mount an initial dynamic plugin generation from `source_path`.
+    pub async fn mount(
+        &self,
+        key: impl Into<String>,
+        source_path: impl AsRef<Path>,
+        config: serde_json::Value,
+        inject: Vec<InjectEntry>,
+    ) -> Result<ReloadReceipt, HotReloadError> {
+        let key = key.into();
+        let _lifecycle = self
+            .lifecycle_lock
+            .acquire()
+            .await
+            .map_err(|_| HotReloadError::Draining {
+                key: key.clone(),
+                generation: 0,
+            })?;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(HotReloadError::Draining { key, generation: 0 });
+        }
+        let prune_guard = KeyLockPruneGuard {
+            controller: self,
+            key: key.clone(),
+            sem: self.key_lock(&key),
+        };
+        let _op_guard = prune_guard
+            .sem
+            .acquire()
+            .await
+            .expect("per-key semaphore is never closed");
+
+        if self.slots.read().contains_key(&key) {
+            return Err(HotReloadError::AlreadyMounted { key });
+        }
+
+        let mut mount_guard = MountCancelGuard {
+            controller: self,
+            key: key.clone(),
+            staged_path: None,
+            resolver_registered: false,
+            active: true,
+        };
+
+        let original_source_path = source_path.as_ref().to_path_buf();
+        let resolved =
+            self.resolve_bundle_if_applicable(&original_source_path, false, None, None)?;
+        let staged = match resolved.verified_bytes.as_deref() {
+            Some(bytes) => self
+                .staging
+                .stage_bytes(&key, &resolved.artifact_path, bytes)?,
+            None => self.staging.stage_artifact(&key, &resolved.artifact_path)?,
+        };
+        mount_guard.staged_path = Some(staged.staged_path.clone());
+
+        let artifact_kind = match resolved.verified_bytes.as_deref() {
+            Some(bytes) => detect_artifact_kind_from_bytes(&staged.staged_path, bytes)?,
+            None => detect_artifact_kind(&staged.staged_path)?,
+        };
+        if let Some((ref target, ref abi)) = resolved.selected_target_abi {
+            validate_bundle_target_matches_kind(target, abi, artifact_kind, &staged.staged_path)?;
+        }
+        let effective_plugin_id = resolved.bundle_plugin_id.as_deref().unwrap_or(&key);
+        self.enforce_native_load_policy(effective_plugin_id, artifact_kind, &staged.staged_path)?;
+
+        mount_guard.resolver_registered = true;
+        let prepared = self.prepare_staged(
+            &key,
+            &staged.staged_path,
+            &config,
+            &inject,
+            resolved.checker.clone(),
+        )?;
+
+        let handle = self
+            .root
+            .spawn(prepared)
+            .await
+            .map_err(|err| HotReloadError::SpawnFailed {
+                key: key.clone(),
+                generation: staged.generation,
+                detail: err.to_string(),
+            })?;
+
+        let receipt = ReloadReceipt {
+            logical_key: key.clone(),
+            previous_generation: None,
+            new_generation: staged.generation,
+            artifact_kind,
+            staged_path: staged.staged_path.clone(),
+            sha256_hex: staged.sha256_hex.clone(),
+            fiber_handle: handle.clone(),
+            forced_drain: false,
+            drain_elapsed: Duration::ZERO,
+        };
+
+        self.slots.write().insert(
+            key,
+            LiveReloadSlot {
+                source_path: original_source_path,
+                bundle_plugin_id: resolved.bundle_plugin_id,
+                bundle_lock_baseline: resolved.bundle_lock_baseline,
+                checker: resolved.checker,
+                config,
+                inject,
+                generation: staged.generation,
+                staged_path: staged.staged_path,
+                sha256_hex: staged.sha256_hex,
+                artifact_kind,
+                handle,
+                gate: Arc::new(GenerationGate::new(staged.generation)),
+            },
+        );
+        mount_guard.active = false;
+
+        Ok(receipt)
+    }
+
+    /// Reload an already-mounted dynamic plugin from its `source_path` on disk.
+    ///
+    /// Stages and validates the updated artifact BEFORE draining the previous
+    /// generation. If staging, bundle SHA-256 verification, permission upgrade
+    /// gating, or preparation fails, the currently active generation remains
+    /// running undisturbed. If spawning the new generation fails after draining
+    /// the previous generation, attempts to roll back to the retained previous
+    /// staged artifact.
+    pub async fn reload(
+        &self,
+        key: &str,
+        new_config: Option<serde_json::Value>,
+    ) -> Result<ReloadReceipt, HotReloadError> {
+        let _lifecycle = self
+            .lifecycle_lock
+            .acquire()
+            .await
+            .map_err(|_| HotReloadError::Draining {
+                key: key.to_owned(),
+                generation: 0,
+            })?;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(HotReloadError::Draining {
+                key: key.to_owned(),
+                generation: 0,
+            });
+        }
+        let prune_guard = KeyLockPruneGuard {
+            controller: self,
+            key: key.to_owned(),
+            sem: self.key_lock(key),
+        };
+        let _op_guard = prune_guard
+            .sem
+            .acquire()
+            .await
+            .expect("per-key semaphore is never closed");
+
+        let (
+            source_path,
+            expected_plugin_id,
+            old_lock_baseline,
+            old_staged_path,
+            old_sha256_hex,
+            old_artifact_kind,
+            old_checker,
+            old_config,
+            config,
+            inject,
+            prev_gen,
+            old_handle,
+            old_gate,
+        ) = {
+            let slots = self.slots.read();
+            let slot = slots.get(key).ok_or_else(|| HotReloadError::NotMounted {
+                key: key.to_owned(),
+            })?;
+            let old_config = slot.config.clone();
+            let next_config = new_config.unwrap_or_else(|| old_config.clone());
+            (
+                slot.source_path.clone(),
+                slot.bundle_plugin_id.clone(),
+                slot.bundle_lock_baseline.clone(),
+                slot.staged_path.clone(),
+                slot.sha256_hex.clone(),
+                slot.artifact_kind,
+                slot.checker.clone(),
+                old_config,
+                next_config,
+                slot.inject.clone(),
+                slot.generation,
+                slot.handle.clone(),
+                Arc::clone(&slot.gate),
+            )
+        };
+
+        let mut reload_guard = ReloadCancelGuard {
+            controller: self,
+            key: key.to_owned(),
+            new_staged_path: None,
+            resolver_touched: false,
+            phase: ReloadCancelPhase::BeforeDispose {
+                old_gate: Arc::clone(&old_gate),
+                old_staged_path: old_staged_path.clone(),
+                old_checker: old_checker.clone(),
+            },
+            active: true,
+        };
+
+        // 0. If `source_path` is a bundle manifest or bundle directory, verify
+        //    its SHA-256 digest, plugin_id identity, and hot-reload privilege
+        //    escalation gating BEFORE staging or draining the active generation.
+        let resolved = self.resolve_bundle_if_applicable(
+            &source_path,
+            true,
+            expected_plugin_id.as_deref(),
+            old_lock_baseline.as_ref(),
+        )?;
+
+        // 1. Stage updated binary at a unique versioned/hashed path (prevents SIGBUS).
+        let staged = match resolved.verified_bytes.as_deref() {
+            Some(bytes) => self
+                .staging
+                .stage_bytes(key, &resolved.artifact_path, bytes)?,
+            None => self.staging.stage_artifact(key, &resolved.artifact_path)?,
+        };
+        reload_guard.new_staged_path = Some(staged.staged_path.clone());
+
+        let artifact_kind = match resolved.verified_bytes.as_deref() {
+            Some(bytes) => detect_artifact_kind_from_bytes(&staged.staged_path, bytes)?,
+            None => detect_artifact_kind(&staged.staged_path)?,
+        };
+        if let Some((ref target, ref abi)) = resolved.selected_target_abi {
+            validate_bundle_target_matches_kind(target, abi, artifact_kind, &staged.staged_path)?;
+        }
+        let effective_plugin_id = resolved.bundle_plugin_id.as_deref().unwrap_or(key);
+        self.enforce_native_load_policy(effective_plugin_id, artifact_kind, &staged.staged_path)?;
+
+        // 2. Synchronously validate & prepare the new generation BEFORE draining old.
+        reload_guard.resolver_touched = true;
+        let prepared = self.prepare_staged(
+            key,
+            &staged.staged_path,
+            &config,
+            &inject,
+            resolved.checker.clone(),
+        )?;
+
+        // 3. Flip Active -> Draining admission gate and wait up to `drain_timeout`
+        //    for in-flight calls to complete before forcing Fiber disposal.
+        let (forced_drain, _remaining, drain_elapsed) =
+            old_gate.drain(self.policy.drain_timeout).await;
+        if forced_drain {
+            self.metrics.record_drain_timeout();
+        }
+
+        // Transition guard phase before disposing `old_handle` so async cancellation
+        // cleans up the dead slot and both staged files safely.
+        reload_guard.phase = ReloadCancelPhase::AfterDispose {
+            old_staged_path: old_staged_path.clone(),
+            old_artifact_kind,
+        };
+
+        if let Err(err) = old_handle.dispose().await {
+            return Err(HotReloadError::DrainFailed {
+                key: key.to_owned(),
+                generation: prev_gen,
+                detail: err.to_string(),
+            });
+        }
+
+        // 4. Spawn the new generation while retaining `old_staged_path`, `old_checker`, and
+        //    `old_config` for rollback if spawn fails.
+        let new_handle = match self.root.spawn(prepared).await {
+            Ok(h) => h,
+            Err(spawn_err) => {
+                let _ = std::fs::remove_file(&staged.staged_path);
+                reload_guard.new_staged_path = None;
+
+                // Attempt rollback by re-preparing and re-spawning the retained previous generation.
+                let rolled_back = match self.prepare_staged(
+                    key,
+                    &old_staged_path,
+                    &old_config,
+                    &inject,
+                    old_checker.clone(),
+                ) {
+                    Ok(old_prepared) => self.root.spawn(old_prepared).await.ok(),
+                    Err(_) => None,
+                };
+
+                if let Some(restored_handle) = rolled_back {
+                    self.slots.write().insert(
+                        key.to_owned(),
+                        LiveReloadSlot {
+                            source_path,
+                            bundle_plugin_id: expected_plugin_id,
+                            bundle_lock_baseline: old_lock_baseline,
+                            checker: old_checker,
+                            config: old_config,
+                            inject,
+                            generation: prev_gen,
+                            staged_path: old_staged_path,
+                            sha256_hex: old_sha256_hex,
+                            artifact_kind: old_artifact_kind,
+                            handle: restored_handle,
+                            gate: Arc::new(GenerationGate::new(prev_gen)),
+                        },
+                    );
+                    reload_guard.active = false;
+                }
+                // If rollback failed, dropping `reload_guard` removes the dead slot, clears the
+                // resolver entries, and cleans up `old_staged_path`.
+                return Err(HotReloadError::SpawnFailed {
+                    key: key.to_owned(),
+                    generation: staged.generation,
+                    detail: spawn_err.to_string(),
+                });
+            }
+        };
+
+        // New generation is live; retire the previous staged artifact and commit the new slot.
+        self.cleanup_retired_staged_path(&old_staged_path, old_artifact_kind);
+        self.metrics.record_hot_reload();
+
+        let receipt = ReloadReceipt {
+            logical_key: key.to_owned(),
+            previous_generation: Some(prev_gen),
+            new_generation: staged.generation,
+            artifact_kind,
+            staged_path: staged.staged_path.clone(),
+            sha256_hex: staged.sha256_hex.clone(),
+            fiber_handle: new_handle.clone(),
+            forced_drain,
+            drain_elapsed,
+        };
+
+        self.slots.write().insert(
+            key.to_owned(),
+            LiveReloadSlot {
+                source_path,
+                bundle_plugin_id: resolved.bundle_plugin_id,
+                bundle_lock_baseline: resolved.bundle_lock_baseline,
+                checker: resolved.checker,
+                config,
+                inject,
+                generation: staged.generation,
+                staged_path: staged.staged_path,
+                sha256_hex: staged.sha256_hex,
+                artifact_kind,
+                handle: new_handle,
+                gate: Arc::new(GenerationGate::new(staged.generation)),
+            },
+        );
+        reload_guard.active = false;
+
+        Ok(receipt)
+    }
+
+    /// Return the currently active generation number and staged path for `key`.
+    pub fn current_generation(&self, key: &str) -> Option<(u64, PathBuf, String, ArtifactKind)> {
+        let slots = self.slots.read();
+        slots.get(key).map(|s| {
+            (
+                s.generation,
+                s.staged_path.clone(),
+                s.sha256_hex.clone(),
+                s.artifact_kind,
+            )
+        })
+    }
+
+    /// Unmount and fully drain one managed plugin.
+    pub async fn unmount(&self, key: &str) -> Result<(), HotReloadError> {
+        let _lifecycle = self
+            .lifecycle_lock
+            .acquire()
+            .await
+            .map_err(|_| HotReloadError::Draining {
+                key: key.to_owned(),
+                generation: 0,
+            })?;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(HotReloadError::Draining {
+                key: key.to_owned(),
+                generation: 0,
+            });
+        }
+        let prune_guard = KeyLockPruneGuard {
+            controller: self,
+            key: key.to_owned(),
+            sem: self.key_lock(key),
+        };
+        let _op_guard = prune_guard
+            .sem
+            .acquire()
+            .await
+            .expect("per-key semaphore is never closed");
+
+        let Some(slot) = self.slots.write().remove(key) else {
+            return Err(HotReloadError::NotMounted {
+                key: key.to_owned(),
+            });
+        };
+        self.resolver.register_permission_checker(key, None);
+        self.resolver.unregister_artifact_path(key);
+        let (forced, _, _) = slot.gate.drain(self.policy.drain_timeout).await;
+        if forced {
+            self.metrics.record_drain_timeout();
+        }
+        let dispose_res = slot
+            .handle
+            .dispose()
+            .await
+            .map_err(|err| HotReloadError::DrainFailed {
+                key: key.to_owned(),
+                generation: slot.generation,
+                detail: err.to_string(),
+            });
+        self.cleanup_retired_staged_path(&slot.staged_path, slot.artifact_kind);
+        dispose_res
+    }
+
+    /// Drain and unmount all managed plugins cleanly and concurrently so total
+    /// drain time is bounded by a single `drain_timeout`.
+    pub async fn shutdown_all(&self) -> Result<(), HotReloadError> {
+        self.shutting_down.store(true, Ordering::Release);
+        let mut shutdown_guard = ShutdownCancelGuard {
+            shutting_down: &self.shutting_down,
+            active: true,
+        };
+        let _lifecycle = self.lifecycle_lock.acquire_many(LIFECYCLE_READ_PERMITS).await;
+        let drained: Vec<(String, LiveReloadSlot)> = self.slots.write().drain().collect();
+        self.key_locks.lock().clear();
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (key, slot) in drained {
+            let resolver = Arc::clone(&self.resolver);
+            let metrics = Arc::clone(&self.metrics);
+            let policy = self.policy;
+            join_set.spawn(async move {
+                resolver.register_permission_checker(&key, None);
+                resolver.unregister_artifact_path(&key);
+                let (forced, _, _) = slot.gate.drain(policy.drain_timeout).await;
+                if forced {
+                    metrics.record_drain_timeout();
+                }
+                let res = slot
+                    .handle
+                    .dispose()
+                    .await
+                    .map_err(|err| HotReloadError::DrainFailed {
+                        key,
+                        generation: slot.generation,
+                        detail: err.to_string(),
+                    });
+                cleanup_retired_staged_path_with_policy(
+                    &slot.staged_path,
+                    slot.artifact_kind,
+                    policy,
+                );
+                res
+            });
+        }
+
+        let mut first_err: Option<HotReloadError> = None;
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(join_err) => {
+                    if first_err.is_none() {
+                        first_err = Some(HotReloadError::DrainFailed {
+                            key: "<shutdown-task>".to_owned(),
+                            generation: 0,
+                            detail: join_err.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        shutdown_guard.active = false;
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn resolve_bundle_if_applicable(
+        &self,
+        source_path: &Path,
+        is_upgrade: bool,
+        expected_plugin_id: Option<&str>,
+        previous_baseline: Option<&PermissionLockEntry>,
+    ) -> Result<ResolvedBundleInput, HotReloadError> {
+        let Some(bundle_path) = locate_bundle_file(source_path) else {
+            if let Some(expected) = expected_plugin_id {
+                return Err(HotReloadError::Bundle(BundleRoutingError::Invalid(format!(
+                    "hot-reload cannot downgrade bundle plugin '{expected}' to non-bundle artifact '{}'",
+                    source_path.display()
+                ))));
+            }
+            return Ok(ResolvedBundleInput {
+                artifact_path: source_path.to_path_buf(),
+                selected_target_abi: None,
+                verified_bytes: None,
+                bundle_plugin_id: None,
+                bundle_lock_baseline: None,
+                checker: None,
+            });
+        };
+        let manifest = HostBundleManifest::from_file(&bundle_path)?;
+        if let Some(expected) = expected_plugin_id
+            && manifest.plugin_id != expected
+        {
+            return Err(HotReloadError::Bundle(BundleRoutingError::Invalid(format!(
+                "hot-reload bundle plugin_id changed from '{expected}' to '{}'",
+                manifest.plugin_id
+            ))));
+        }
+        let bundle_root = bundle_path.parent().unwrap_or_else(|| Path::new("."));
+        let selected = manifest.select_artifact(bundle_root, self.bundle_policy)?;
+
+        let lock_baseline = lock_entry_from_entitlements(
+            &manifest.plugin_id,
+            &selected.artifact.artifact_digest,
+            &manifest.permissions,
+        );
+
+        let mut compiled_checker = None;
+        if let Some(store_lock) = &self.permission_store {
+            let base = self
+                .container_root
+                .clone()
+                .unwrap_or_else(|| self.staging.root().join("containers"));
+            let plugin_dir = base.join(&manifest.plugin_id);
+            let dirs = ContainerDirs {
+                data_dir: plugin_dir.join("data"),
+                cache_dir: plugin_dir.join("cache"),
+                tmp_dir: plugin_dir.join("tmp"),
+            };
+            for dir in [&dirs.data_dir, &dirs.cache_dir, &dirs.tmp_dir] {
+                std::fs::create_dir_all(dir).map_err(|source| HotReloadError::Io {
+                    path: dir.clone(),
+                    source,
+                })?;
+            }
+            let store = store_lock.read();
+            let checker = if is_upgrade {
+                store.evaluate_hot_reload_upgrade_with_baseline(
+                    &manifest.plugin_id,
+                    &selected.artifact.artifact_digest,
+                    &manifest.permissions,
+                    dirs,
+                    previous_baseline,
+                )?
+            } else {
+                store.compile_checker(&manifest.plugin_id, &manifest.permissions, dirs)?
+            };
+            compiled_checker = Some(Arc::new(checker));
+        }
+
+        Ok(ResolvedBundleInput {
+            artifact_path: selected.resolved_path,
+            selected_target_abi: Some((selected.artifact.target, selected.artifact.abi)),
+            verified_bytes: Some(selected.bytes),
+            bundle_plugin_id: Some(manifest.plugin_id),
+            bundle_lock_baseline: Some(lock_baseline),
+            checker: compiled_checker,
+        })
+    }
+
+    fn cleanup_retired_staged_path(&self, staged_path: &Path, kind: ArtifactKind) {
+        cleanup_retired_staged_path_with_policy(staged_path, kind, self.policy);
+    }
+
+    fn prepare_staged(
+        &self,
+        key: &str,
+        staged_path: &Path,
+        config: &serde_json::Value,
+        inject: &[InjectEntry],
+        checker: Option<Arc<PermissionChecker>>,
+    ) -> Result<PreparedPlugin, HotReloadError> {
+        self.resolver.register_artifact_path(key, staged_path);
+        self.resolver.register_permission_checker(key, checker);
+        let mut entry = PluginEntry::new(config.clone());
+        entry.key = Some(key.to_owned());
+        entry.inject = inject.to_vec();
+        let req = PluginRequest::from_entry(&entry);
+        match self.resolver.resolve(req)? {
+            Some(prepared) => Ok(prepared),
+            None => Err(HotReloadError::Routing(
+                ArtifactRoutingError::UnsupportedArtifact {
+                    path: staged_path.to_path_buf(),
+                },
+            )),
+        }
+    }
+}
+
+fn cleanup_retired_staged_path_with_policy(
+    staged_path: &Path,
+    kind: ArtifactKind,
+    policy: HotReloadPolicy,
+) {
+    let can_remove = match kind {
+        ArtifactKind::StabbyCdylib => {
+            policy.stabby_unload_policy == StabbyUnloadPolicy::UnloadOnDrop
+        }
+        ArtifactKind::CAbiCdylib => policy.c_abi_unload_policy == CAbiUnloadPolicy::UnloadOnDrop,
+        ArtifactKind::WasmComponent
+        | ArtifactKind::CoreWasmModule
+        | ArtifactKind::JsPackage
+        | ArtifactKind::StaticFactory => true,
+    };
+    if can_remove {
+        let _ = std::fs::remove_file(staged_path);
+    }
+}

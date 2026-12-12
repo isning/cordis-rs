@@ -4,6 +4,11 @@ members = [
     "crates/cordis",
     "crates/cordis-core",
     "crates/cordis-executor",
+    "crates/cordis-plugin-abi",
+    "crates/cordis-plugin-macros",
+    "crates/cordis-plugin-sdk",
+    "crates/cordis-permissions",
+    "crates/cordis-cli",
     "crates/cordis-timer",
     "crates/cordis-loader",
     "crates/cordis-wasm-prototype",
@@ -27,6 +32,11 @@ repository = "https://github.com/dshbox/cordis-rs"
 
 [workspace.dependencies]
 cordis-core = { path = "crates/cordis-core", version = "0.6.1" }
+cordis-executor = { path = "crates/cordis-executor", version = "0.6.1" }
+cordis-plugin-sdk = { path = "crates/cordis-plugin-sdk", version = "0.6.1" }
+cordis-plugin-abi = { path = "crates/cordis-plugin-abi", version = "0.6.1" }
+cordis-plugin-macros = { path = "crates/cordis-plugin-macros", version = "0.6.1" }
+cordis-permissions = { path = "crates/cordis-permissions", version = "0.6.1" }
 cordis-timer = { path = "crates/cordis-timer", version = "0.6.1" }
 cordis-loader = { path = "crates/cordis-loader", version = "0.6.1" }
 cordis-package = { path = "crates/cordis-package", version = "0.6.1" }
@@ -44,7 +54,19 @@ oxc_parser = "0.38.0"
 oxc_span = "0.38.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ciborium = "0.2"
+rkyv = { version = "0.8", features = ["bytecheck"] }
+stabby = { version = "72", features = ["libloading"] }
+libloading = "0.8"
+wat = "1"
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
+semver = "1"
 sha2 = "0.10"
+url = "2.5"
+ipnet = "2.12"
+tempfile = "3.27"
 trybuild = "1"
 loom = "0.7.2"
 criterion = { version = "0.8.2", default-features = false, features = ["async_tokio", "cargo_bench_support"] }

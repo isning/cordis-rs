@@ -1,0 +1,212 @@
+//! Tests for JS-Cordis-aligned DX, Draft 2020-12 JSON Schema generation,
+//! Android-style caller permission gating (`#[cordis_require_permission]`,
+//! `ctx.caller_has_permission`), and scoped container directories.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use cordis_core::Context as CoreContext;
+use cordis_plugin_sdk::permissions::{
+    CallerContext, CallerPermissionCheck, ContainerDirs, with_caller_context, with_container_dirs,
+};
+use cordis_plugin_sdk::prelude::*;
+
+static DEMO_DX_DISPOSED: AtomicBool = AtomicBool::new(false);
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PluginConfig)]
+struct DemoConfig {
+    /// Target API endpoint URL.
+    endpoint: String,
+    /// Maximum retry attempts.
+    retries: u32,
+    /// Optional proxy address.
+    proxy: Option<String>,
+    /// Allowed tags.
+    tags: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, serde::Deserialize, PluginConfig)]
+struct SerdeAttrConfig {
+    /// Renamed required field.
+    #[serde(rename = "api_url")]
+    endpoint: String,
+    /// Optional by serde default.
+    #[serde(default)]
+    retries: u32,
+    /// Renamed and defaulted field.
+    #[serde(rename = "max_timeout_ms", default)]
+    timeout_ms: u64,
+}
+
+struct MockChecker {
+    grants: HashSet<(String, String)>,
+}
+
+impl CallerPermissionCheck for MockChecker {
+    fn has_permission(&self, caller_plugin_id: &str, permission_id: &str) -> bool {
+        self.grants
+            .contains(&(caller_plugin_id.to_owned(), permission_id.to_owned()))
+    }
+}
+
+#[cordis_require_permission("db.sqlite:write")]
+async fn write_record(key: &str) -> PluginResult<String> {
+    Ok(format!("written:{key}"))
+}
+
+#[cordis_plugin(
+    name = "demo.dx.plugin",
+    permissions = ["net:https", "db.sqlite:write"],
+    locales = "locales"
+)]
+async fn demo_dx_plugin(ctx: Context) -> PluginResult {
+    ctx.on_dispose_sync(move || {
+        DEMO_DX_DISPOSED.store(true, Ordering::SeqCst);
+    })?;
+    Ok(())
+}
+
+#[test]
+fn derive_plugin_config_emits_draft_2020_12_json_schema() {
+    let schema = DemoConfig::json_schema();
+    assert_eq!(
+        schema["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    assert_eq!(schema["title"], "DemoConfig");
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["properties"]["endpoint"]["type"], "string");
+    assert_eq!(
+        schema["properties"]["endpoint"]["description"],
+        "Target API endpoint URL."
+    );
+    assert_eq!(schema["properties"]["retries"]["type"], "integer");
+    assert_eq!(schema["properties"]["tags"]["type"], "array");
+    assert_eq!(schema["properties"]["tags"]["items"]["type"], "string");
+    assert_eq!(
+        schema["properties"]["proxy"]["anyOf"][0]["type"],
+        "string"
+    );
+    assert_eq!(
+        schema["properties"]["proxy"]["anyOf"][1]["type"],
+        "null"
+    );
+
+    let required = schema["required"].as_array().expect("required array");
+    let names: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
+    assert!(names.contains(&"endpoint"));
+    assert!(names.contains(&"retries"));
+    assert!(names.contains(&"tags"));
+    assert!(!names.contains(&"proxy"), "Option<T> must not be required");
+}
+
+#[test]
+fn derive_plugin_config_respects_serde_rename_and_default() {
+    let schema = SerdeAttrConfig::json_schema();
+    assert_eq!(schema["properties"]["api_url"]["type"], "string");
+    assert!(schema["properties"].get("endpoint").is_none());
+    assert_eq!(schema["properties"]["retries"]["type"], "integer");
+    assert_eq!(schema["properties"]["max_timeout_ms"]["type"], "integer");
+    assert!(schema["properties"].get("timeout_ms").is_none());
+
+    let required = schema["required"].as_array().expect("required array");
+    let names: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
+    assert_eq!(names, vec!["api_url"]);
+}
+
+#[test]
+fn cordis_plugin_exposes_declared_permissions_and_locales_metadata() {
+    assert_eq!(
+        demo_dx_plugin::DECLARED_PERMISSIONS,
+        &["net:https", "db.sqlite:write"]
+    );
+    assert_eq!(demo_dx_plugin::LOCALES_PATH, Some("locales"));
+}
+
+#[tokio::test]
+async fn demo_dx_plugin_spawns_and_runs_on_dispose_sync() {
+    DEMO_DX_DISPOSED.store(false, Ordering::SeqCst);
+    let root = CoreContext::new();
+    let handle = root
+        .spawn(demo_dx_plugin.prepare_plugin(()).unwrap())
+        .await
+        .expect("demo_dx_plugin should spawn");
+    handle
+        .ready()
+        .await
+        .expect("demo_dx_plugin should become ready");
+    assert!(
+        !DEMO_DX_DISPOSED.load(Ordering::SeqCst),
+        "on_dispose_sync must not fire before disposal"
+    );
+    handle.dispose().await.expect("demo_dx_plugin should dispose");
+    assert!(
+        DEMO_DX_DISPOSED.load(Ordering::SeqCst),
+        "on_dispose_sync must run when plugin is disposed"
+    );
+}
+
+#[tokio::test]
+async fn require_permission_and_container_dirs_enforce_fail_closed_semantics() {
+    let root = CoreContext::new();
+    let ctx = Context::from_core(root.clone());
+
+    // Fail-closed outside caller context.
+    assert_eq!(ctx.caller_plugin_id(), None);
+    assert!(!ctx.caller_has_permission("db.sqlite:write"));
+    let err = write_record("k1").await.unwrap_err();
+    assert_eq!(err.code.as_deref(), Some("cordis/permission-denied"));
+
+    // Fail-closed when container dirs are not mounted.
+    assert_eq!(
+        ctx.data_dir().unwrap_err().code.as_deref(),
+        Some("cordis/permission-denied")
+    );
+
+    // Granted caller passes both `ctx.caller_has_permission` and `#[cordis_require_permission]`.
+    let mut grants = HashSet::new();
+    grants.insert(("plugin.allowed".to_owned(), "db.sqlite:write".to_owned()));
+    let checker = Arc::new(MockChecker { grants });
+
+    let allowed_caller = CallerContext {
+        plugin_id: "plugin.allowed".to_owned(),
+        checker: checker.clone(),
+    };
+    let ok = with_caller_context(allowed_caller, async {
+        assert_eq!(ctx.caller_plugin_id().as_deref(), Some("plugin.allowed"));
+        assert!(ctx.caller_has_permission("db.sqlite:write"));
+        assert!(!ctx.caller_has_permission("db.sqlite:admin"));
+        write_record("k2").await
+    })
+    .await
+    .expect("allowed caller should succeed");
+    assert_eq!(ok, "written:k2");
+
+    // Denied caller is rejected.
+    let denied_caller = CallerContext {
+        plugin_id: "plugin.denied".to_owned(),
+        checker,
+    };
+    let denied_err = with_caller_context(denied_caller, write_record("k3"))
+        .await
+        .unwrap_err();
+    assert_eq!(denied_err.code.as_deref(), Some("cordis/permission-denied"));
+
+    // Mounted container dirs resolve cleanly.
+    let dirs = ContainerDirs {
+        data_dir: PathBuf::from("/var/lib/cordis/plugins/demo/data"),
+        cache_dir: PathBuf::from("/var/cache/cordis/plugins/demo"),
+        tmp_dir: PathBuf::from("/tmp/cordis/plugins/demo"),
+    };
+    with_container_dirs(dirs.clone(), async {
+        assert_eq!(ctx.data_dir().unwrap(), dirs.data_dir);
+        assert_eq!(ctx.cache_dir().unwrap(), dirs.cache_dir);
+        assert_eq!(ctx.tmp_dir().unwrap(), dirs.tmp_dir);
+    })
+    .await;
+}
