@@ -13,6 +13,12 @@ pub(crate) async fn op_context_portable_event_query(
 ) -> Result<PortableEventQueryProjection, deno_error::JsErrorBox> {
     let context = {
         let state = state.borrow();
+        if let Some(sandbox) = state.try_borrow::<crate::permissions::JsSandboxState>() {
+            sandbox
+                .checker
+                .check_permission("event:emit")
+                .map_err(|e| deno_error::JsErrorBox::generic(format!("permission denied: {e}")))?;
+        }
         let domain = state.borrow::<DomainState>();
         let Some(context) = domain
             .foreign_contexts
@@ -68,6 +74,12 @@ pub(crate) async fn op_context_portable_event_waterfall_start(
 ) -> Result<PortableEventWaterfallProjection, deno_error::JsErrorBox> {
     let context = {
         let state = state.borrow();
+        if let Some(sandbox) = state.try_borrow::<crate::permissions::JsSandboxState>() {
+            sandbox
+                .checker
+                .check_permission("event:emit")
+                .map_err(|e| deno_error::JsErrorBox::generic(format!("permission denied: {e}")))?;
+        }
         let domain = state.borrow::<DomainState>();
         let Some(context) = domain
             .foreign_contexts
@@ -249,12 +261,19 @@ pub(crate) fn op_context_portable_event_consume_failure_receipt(
 }
 
 fn register_portable_event_callback(
-    state: &mut DomainState,
+    op_state: &mut OpState,
     instance: u64,
     descriptor: PortableEventContractProjection,
     callback: v8::Global<v8::Function>,
     kind: PortableEventCallbackKind,
 ) -> Result<PortableEventRegistrationProjection, deno_error::JsErrorBox> {
+    if let Some(sandbox) = op_state.try_borrow::<crate::permissions::JsSandboxState>() {
+        sandbox
+            .checker
+            .check_permission("event:subscribe")
+            .map_err(|e| deno_error::JsErrorBox::generic(format!("permission denied: {e}")))?;
+    }
+    let state = op_state.borrow_mut::<DomainState>();
     let context = state
         .foreign_contexts
         .get(&instance)
@@ -461,7 +480,7 @@ pub(crate) fn op_context_portable_event_on_query(
     #[scoped] callback: v8::Global<v8::Function>,
 ) -> Result<PortableEventRegistrationProjection, deno_error::JsErrorBox> {
     register_portable_event_callback(
-        state.borrow_mut::<DomainState>(),
+        state,
         instance,
         descriptor,
         callback,
@@ -478,7 +497,7 @@ pub(crate) fn op_context_portable_event_on_observer(
     #[scoped] callback: v8::Global<v8::Function>,
 ) -> Result<PortableEventRegistrationProjection, deno_error::JsErrorBox> {
     register_portable_event_callback(
-        state.borrow_mut::<DomainState>(),
+        state,
         instance,
         descriptor,
         callback,
@@ -495,7 +514,7 @@ pub(crate) fn op_context_portable_event_on_mapper(
     #[scoped] callback: v8::Global<v8::Function>,
 ) -> Result<PortableEventRegistrationProjection, deno_error::JsErrorBox> {
     register_portable_event_callback(
-        state.borrow_mut::<DomainState>(),
+        state,
         instance,
         descriptor,
         callback,
@@ -512,7 +531,7 @@ pub(crate) fn op_context_portable_event_on_around(
     #[scoped] callback: v8::Global<v8::Function>,
 ) -> Result<PortableEventRegistrationProjection, deno_error::JsErrorBox> {
     register_portable_event_callback(
-        state.borrow_mut::<DomainState>(),
+        state,
         instance,
         descriptor,
         callback,

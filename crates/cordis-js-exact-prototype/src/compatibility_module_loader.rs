@@ -9,6 +9,10 @@ pub(super) struct CompatibilityModuleLoader {
     pub(super) node_resolver: Option<Arc<node_host::Resolver>>,
     pub(super) cjs_support: Option<Arc<node_host::CjsSupport>>,
     pub(super) host_modules: BTreeMap<String, ModuleSpecifier>,
+    pub(super) permission_guard: Option<(
+        Arc<cordis_permissions::PermissionChecker>,
+        std::path::PathBuf,
+    )>,
 }
 
 /// Resolver data is local to its isolate. A lease keeps the graph installed
@@ -90,17 +94,116 @@ impl ModuleLoader for CompatibilityModuleLoader {
     }
 }
 
+const MAX_CONFINED_CJS_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_confined_cjs_source(
+    path: &std::path::Path,
+    package_root: &std::path::Path,
+) -> Result<String, ModuleLoaderError> {
+    let canonical_root = std::fs::canonicalize(package_root).map_err(ModuleLoaderError::from_err)?;
+    let canonical_target = std::fs::canonicalize(path).map_err(ModuleLoaderError::from_err)?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(ModuleLoaderError::type_error(format!(
+            "permission denied loading module \"{}\": escapes package root",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    let file = crate::permissions::open_confined_file_unix(&canonical_root, &canonical_target, false)
+        .map_err(ModuleLoaderError::from_err)?;
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .open(&canonical_target)
+        .map_err(ModuleLoaderError::from_err)?;
+    let meta = file.metadata().map_err(ModuleLoaderError::from_err)?;
+    if !meta.is_file() {
+        return Err(ModuleLoaderError::type_error(format!(
+            "permission denied loading module \"{}\": target is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_CONFINED_CJS_BYTES as u64 {
+        return Err(ModuleLoaderError::type_error(format!(
+            "permission denied loading module \"{}\": exceeds size limit of {MAX_CONFINED_CJS_BYTES} bytes",
+            path.display()
+        )));
+    }
+    use std::io::Read;
+    let mut buf = Vec::new();
+    file.take((MAX_CONFINED_CJS_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(ModuleLoaderError::from_err)?;
+    if buf.len() > MAX_CONFINED_CJS_BYTES {
+        return Err(ModuleLoaderError::type_error(format!(
+            "permission denied loading module \"{}\": exceeds size limit of {MAX_CONFINED_CJS_BYTES} bytes",
+            path.display()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 impl CompatibilityModuleLoader {
+    fn check_internal_module_access(
+        &self,
+        resolved: &ModuleSpecifier,
+        referrer: Option<&str>,
+    ) -> Result<(), ModuleLoaderError> {
+        let canonical = resolved.as_str();
+        if canonical == DSH_PACKAGE_SERVICE_SPECIFIER {
+            let allowed_referrer = self.permission_guard.is_none()
+                && referrer
+                    .is_some_and(|r| r.starts_with("file:///cordis-v8-loader-catalog-provider-"));
+            if !allowed_referrer {
+                return Err(ModuleLoaderError::type_error(
+                    "internal DSH package service module",
+                ));
+            }
+            return Ok(());
+        }
+        if self.permission_guard.is_some() {
+            match canonical {
+                HOST_SPECIFIER | PORTABLE_SPECIFIER => {
+                    if !matches!(referrer, Some(PUBLIC_SPECIFIER | PORTABLE_SPECIFIER)) {
+                        return Err(ModuleLoaderError::type_error(format!(
+                            "internal Cordis runtime module '{canonical}' cannot be imported directly in confined mode"
+                        )));
+                    }
+                }
+                LOADER_SPECIFIER => {
+                    return Err(ModuleLoaderError::type_error(format!(
+                        "internal Cordis runtime module '{canonical}' cannot be imported directly in confined mode"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_module(
         &self,
         specifier: &str,
         referrer: &str,
         _kind: ResolutionKind,
     ) -> Result<ModuleSpecifier, ModuleLoaderError> {
+        let resolved = self.resolve_module_inner(specifier, referrer)?;
+        // Enforce internal-module restrictions on the canonical normalized ModuleSpecifier
+        // so uppercase/mixed-case scheme variants (e.g. `CORDIS:host`) cannot bypass guards.
+        self.check_internal_module_access(&resolved, Some(referrer))?;
+        Ok(resolved)
+    }
+
+    fn resolve_module_inner(
+        &self,
+        specifier: &str,
+        referrer: &str,
+    ) -> Result<ModuleSpecifier, ModuleLoaderError> {
         if self.node_t059 && specifier.starts_with("node:") {
             return ModuleSpecifier::parse(specifier).map_err(ModuleLoaderError::from_err);
         }
-        if !self.node_t059
+        if self.permission_guard.is_none()
+            && !self.node_t059
             && let Some(result) = self.graphs.0.borrow().iter().find_map(|(graph, _)| {
                 if graph.source(referrer).is_some() {
                     Some(graph.resolve(specifier, referrer))
@@ -110,14 +213,6 @@ impl CompatibilityModuleLoader {
             })
         {
             return result.map_err(|error| ModuleLoaderError::type_error(error.to_string()));
-        }
-        if specifier == DSH_PACKAGE_SERVICE_SPECIFIER {
-            if referrer.starts_with("file:///cordis-v8-loader-catalog-provider-") {
-                return ModuleSpecifier::parse(specifier).map_err(ModuleLoaderError::from_err);
-            }
-            return Err(ModuleLoaderError::type_error(
-                "internal DSH package service module",
-            ));
         }
         if specifier == "cordis" {
             return ModuleSpecifier::parse(PUBLIC_SPECIFIER).map_err(ModuleLoaderError::from_err);
@@ -157,7 +252,12 @@ impl CompatibilityModuleLoader {
         maybe_referrer: Option<&ModuleLoadReferrer>,
         options: ModuleLoadOptions,
     ) -> ModuleLoadResponse {
-        if !self.node_t059
+        let referrer_str = maybe_referrer.map(|r| r.specifier.as_str());
+        if let Err(err) = self.check_internal_module_access(module_specifier, referrer_str) {
+            return ModuleLoadResponse::Sync(Err(err));
+        }
+        if self.permission_guard.is_none()
+            && !self.node_t059
             && let Some(source) = self
                 .graphs
                 .0
@@ -201,6 +301,27 @@ impl CompatibilityModuleLoader {
                 None,
             )));
         }
+        if let Some((checker, package_root)) = &self.permission_guard {
+            let check_result = if module_specifier.scheme() == "file" {
+                match module_specifier.to_file_path() {
+                    Ok(decoded_path) => checker.check_module_path(&decoded_path, package_root),
+                    Err(()) => Err(cordis_permissions::PermissionError::Denied {
+                        plugin_id: checker.grant().plugin_id.clone(),
+                        permission: "js:module-import".to_owned(),
+                        resource: module_specifier.as_str().to_owned(),
+                        reason: "malformed file:// module URL".to_owned(),
+                    }),
+                }
+            } else {
+                checker.check_module_import(module_specifier.as_str(), package_root)
+            };
+            if let Err(err) = check_result {
+                return ModuleLoadResponse::Sync(Err(ModuleLoaderError::type_error(format!(
+                    "permission denied loading module \"{}\": {err}",
+                    module_specifier.as_str()
+                ))));
+            }
+        }
         if let Some(cjs) = &self.cjs_support
             && module_specifier.scheme() == "file"
         {
@@ -208,12 +329,21 @@ impl CompatibilityModuleLoader {
                 Ok(true) => {
                     let specifier = module_specifier.clone();
                     let cjs = cjs.clone();
+                    let confined_root = self
+                        .permission_guard
+                        .as_ref()
+                        .map(|(_, root)| root.clone());
                     return ModuleLoadResponse::Async(Box::pin(async move {
                         let path = specifier
                             .to_file_path()
                             .map_err(|_| ModuleLoaderError::type_error("invalid file URL"))?;
-                        let source = std::fs::read(path).map_err(ModuleLoaderError::from_err)?;
-                        let source = String::from_utf8_lossy(&source).into_owned();
+                        let source = if let Some(package_root) = confined_root {
+                            read_confined_cjs_source(&path, &package_root)?
+                        } else {
+                            let bytes =
+                                std::fs::read(path).map_err(ModuleLoaderError::from_err)?;
+                            String::from_utf8_lossy(&bytes).into_owned()
+                        };
                         let translated = cjs
                             .translate(&specifier, source)
                             .await

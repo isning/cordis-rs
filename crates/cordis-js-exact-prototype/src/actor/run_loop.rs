@@ -29,9 +29,10 @@ pub(super) fn actor_main(
         BTreeMap<String, ModuleSpecifier>,
         bool,
         Option<crate::v8_host::dsh_pty::DshPtyAddon>,
+        Option<crate::permissions::JsPackageSandboxConfig>,
     ),
 ) {
-    let (environment, host_modules, drive_event_loop_while_idle, dsh_pty_addon) = host;
+    let (environment, host_modules, drive_event_loop_while_idle, dsh_pty_addon, sandbox) = host;
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -49,8 +50,30 @@ pub(super) fn actor_main(
     let _runtime_guard = runtime.enter();
     let mut package_resolver = None;
     let mut isolate = match environment {
-        V8EnvironmentProfile::Minimal => ActorIsolate::Core(compatibility_runtime()),
+        V8EnvironmentProfile::Minimal => match sandbox {
+            Some(cfg) => match crate::permissions::compatibility_runtime_for_package(
+                cfg.package_root,
+                &cfg.policy,
+                cfg.lock_entry.as_ref(),
+                cfg.container_dirs,
+                cfg.host_env,
+            ) {
+                Ok((rt, _checker)) => ActorIsolate::Core(rt),
+                Err(error) => {
+                    let _ = ready.send(Err(V8ActorError::Startup(error.to_string())));
+                    return;
+                }
+            },
+            None => ActorIsolate::Core(compatibility_runtime()),
+        },
         V8EnvironmentProfile::WebT059 => {
+            if sandbox.is_some() {
+                let _ = ready.send(Err(V8ActorError::Startup(
+                    "sandbox confinement is not yet supported for V8EnvironmentProfile::WebT059"
+                        .to_owned(),
+                )));
+                return;
+            }
             let (mut worker, resolver) = crate::v8_host::compatibility_node_worker(host_modules);
             package_resolver = Some(resolver);
             if let Some(addon) = dsh_pty_addon {
