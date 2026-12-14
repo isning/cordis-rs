@@ -8,6 +8,7 @@ members = [
     "crates/cordis-plugin-macros",
     "crates/cordis-plugin-sdk",
     "crates/cordis-permissions",
+    "crates/cordis-cli",
     "crates/cordis-timer",
     "crates/cordis-loader",
     "crates/cordis-wasm-prototype",
