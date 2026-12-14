@@ -1175,14 +1175,25 @@ dependencies = [
 name = "cordis-loader"
 version = "0.6.1"
 dependencies = [
+ "ciborium",
  "cordis-core",
+ "cordis-executor",
+ "cordis-permissions",
+ "cordis-plugin-abi",
+ "cordis-plugin-sdk",
  "futures",
+ "object 0.36.7",
  "parking_lot",
+ "semver",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml",
  "trybuild",
+ "wat",
 ]
 
 [[package]]

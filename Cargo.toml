@@ -61,6 +61,7 @@ wat = "1"
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full"] }
+semver = "1"
 sha2 = "0.10"
 url = "2.5"
 ipnet = "2.12"
