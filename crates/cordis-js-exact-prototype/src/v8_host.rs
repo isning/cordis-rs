@@ -96,6 +96,8 @@ pub use actor::{
     V8PreparedDefinition, V8PromiseEffectMode, V8SourceMapStatus,
 };
 
+pub(crate) const INTERNAL_BRIDGE_SPECIFIER: &str = "cordis:internal-bridge";
+pub(crate) const INTERNAL_BRIDGE_SOURCE: &str = include_str!("internal_bridge.js");
 const HOST_SPECIFIER: &str = "cordis:host";
 const DSH_PACKAGE_SERVICE_SPECIFIER: &str = "cordis:internal-dsh-package-service";
 const PUBLIC_SPECIFIER: &str = "cordis:public";
@@ -105,15 +107,21 @@ const PORTABLE_SOURCE: &str = include_str!("portable.js");
 const HOST_SOURCE: &str = include_str!("host.js");
 
 fn host_source() -> std::borrow::Cow<'static, str> {
+    const BRIDGE_PRELUDE: &str =
+        "import { core as __cordisBridgeCore, ops as __cordisBridgeOps, timerOwnership as __cordisBridgeTimerOwnership } from 'cordis:internal-bridge';
+";
     #[cfg(feature = "test-support")]
     {
-        std::borrow::Cow::Owned(HOST_SOURCE.replace(
-            "/* cordis-test-support:waterfall-second-resume */",
-            r#"if (globalThis.__cordisTestDoubleWaterfallResume === true) {
+        std::borrow::Cow::Owned(format!(
+            "{BRIDGE_PRELUDE}{}{}",
+            HOST_SOURCE.replace(
+                "/* cordis-test-support:waterfall-second-resume */",
+                r#"if (globalThis.__cordisTestDoubleWaterfallResume === true) {
     const second = await ops.op_context_portable_event_waterfall_resume(suspended.suspension, outcome)
     ops.op_record_trace({ portableEventSecondResume: second })
   }"#,
-        ) + r#"
+            ),
+            r#"
 export function abandonOnceOutcomeForTest(ctx, mode) {
   const step = ops.op_event_start(recordOf(ctx).handle, mode, 0)
   if (step.status !== 'pending' || step.invocations.length !== 1) {
@@ -124,12 +132,14 @@ export function abandonOnceOutcomeForTest(ctx, mode) {
   }
   return ops.op_event_resume(step.session, [invocationOutcome(step.invocations[0], false)])
 }
-"#)
+"#
+        ))
     }
     #[cfg(not(feature = "test-support"))]
-    std::borrow::Cow::Owned(
-        HOST_SOURCE.replace("/* cordis-test-support:waterfall-second-resume */", ""),
-    )
+    std::borrow::Cow::Owned(format!(
+        "{BRIDGE_PRELUDE}{}",
+        HOST_SOURCE.replace("/* cordis-test-support:waterfall-second-resume */", "")
+    ))
 }
 const LOADER_SPECIFIER: &str = "cordis:loader";
 const LOADER_SOURCE: &str = include_str!("loader.js");
@@ -742,21 +752,23 @@ impl Drop for V8PortableInvocation {
             return;
         }
         self.completion.cancelled.send_replace(true);
-        if tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
-            runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
-        }) {
-            return;
-        }
-        // Core runs these invocations on its multithreaded completion runtime.
-        // A cancelled invocation still joins the actor, whose nested callbacks
-        // also need completion workers. Let Tokio hand this worker's tasks off
-        // before waiting so concurrent cancellations cannot starve those callbacks.
-        tokio::task::block_in_place(|| {
+        let wait = || {
             let mut state = self.completion.state.lock();
             while !state.finished {
                 self.completion.ready.wait(&mut state);
             }
-        });
+        };
+        // Core runs these invocations on its multithreaded completion runtime.
+        // A cancelled invocation still joins the actor, whose nested callbacks
+        // also need completion workers. Let Tokio hand this worker's tasks off
+        // before waiting so concurrent cancellations cannot starve those callbacks,
+        // while avoiding a block_in_place panic when dropped outside Tokio.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime)
+                if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread => {}
+            Ok(_) => tokio::task::block_in_place(wait),
+            Err(_) => wait(),
+        }
     }
 }
 
@@ -1025,6 +1037,7 @@ struct ChildRecord {
     handle: Option<FiberHandle>,
     effect_close_started: bool,
     direct_effect_bridge: Arc<AtomicBool>,
+    pending_effect_terminal: Option<ChildStart>,
 }
 
 struct PendingChildRecord {
@@ -1746,6 +1759,7 @@ struct HostDiagnosticState {
     correlation: Option<actor::HostDiagnosticCorrelation>,
     pending: Vec<actor::V8HostDiagnostic>,
     mapper: deno_core::SourceMapper,
+    confined: bool,
 }
 
 impl Default for HostDiagnosticState {
@@ -1754,6 +1768,7 @@ impl Default for HostDiagnosticState {
             correlation: None,
             pending: Vec::new(),
             mapper: deno_core::SourceMapper::new(Rc::new(DiagnosticSourceMapLoader)),
+            confined: false,
         }
     }
 }
@@ -1779,6 +1794,9 @@ fn map_diagnostic_location(
     actor::V8SourceMapStatus,
     Option<actor::V8DiagnosticLocation>,
 ) {
+    if state.confined {
+        return (actor::V8SourceMapStatus::Missing, None);
+    }
     let Some(bytes) = DiagnosticSourceMapLoader::map_bytes(generated.source_url()) else {
         return (actor::V8SourceMapStatus::Missing, None);
     };
@@ -2167,9 +2185,7 @@ impl DomainState {
         for child in children {
             self.remove_child_effect_resources(child);
             self.child_records.remove(&child);
-            self.retire_foreign_event_context(child);
-            self.remove_portable_references(child);
-            self.remove_portable_providers(child);
+            self.retire_foreign_instance_resources(child);
         }
     }
 
@@ -2190,10 +2206,23 @@ impl DomainState {
         for child in children {
             self.remove_child_effect_resources(child);
             self.child_records.remove(&child);
-            self.retire_foreign_event_context(child);
-            self.remove_portable_references(child);
-            self.remove_portable_providers(child);
+            self.retire_foreign_instance_resources(child);
         }
+    }
+
+    fn retire_foreign_instance_resources(&mut self, instance: u64) {
+        self.function_plugin_effects.remove(&instance);
+        self.retire_foreign_event_context(instance);
+        self.remove_portable_references(instance);
+        self.remove_portable_providers(instance);
+        self.remove_portable_capabilities(instance);
+        self.remove_portable_event_callbacks(instance);
+        self.portable_event_waterfalls
+            .retain(|_, (owner, _)| *owner != instance);
+        self.service_values
+            .retain(|_, value| value.owner != GuestResourceOwner::Foreign(instance));
+        self.foreign_mixin_registrations
+            .retain(|_, (owner, _, _)| *owner != instance);
     }
 
     fn remove_effect_generation(&mut self, instance: u64) {
@@ -2337,13 +2366,17 @@ fn registry_identity_referenced(
 }
 
 #[op2(fast)]
-fn op_foreign_context_mark_sync_failure(state: &mut OpState, #[bigint] instance: u64) {
+fn op_foreign_context_mark_sync_failure(
+    state: &mut OpState,
+    #[bigint] instance: u64,
+) -> Result<(), deno_error::JsErrorBox> {
     state
         .borrow_mut::<DomainState>()
         .effect_generations
         .get_mut(&instance)
-        .expect("foreign Context is absent")
+        .ok_or_else(|| deno_error::JsErrorBox::type_error("foreign Context is absent"))?
         .sync_activation_failure = true;
+    Ok(())
 }
 
 #[op2(fast)]
@@ -2717,10 +2750,17 @@ fn op_record_trace(state: &mut OpState, #[serde] trace: serde_json::Value) {
 fn op_host_pending_child_retirement_set(
     state: &mut OpState,
     #[scoped] callback: v8::Global<v8::Function>,
-) {
-    state
+) -> Result<(), deno_error::JsErrorBox> {
+    let slot = &mut state
         .borrow_mut::<DomainState>()
-        .host_pending_child_retirement = Some(callback);
+        .host_pending_child_retirement;
+    if slot.is_some() {
+        return Err(deno_error::JsErrorBox::generic(
+            "host pending child retirement callback already installed",
+        ));
+    }
+    *slot = Some(callback);
+    Ok(())
 }
 
 #[op2]
@@ -2728,11 +2768,18 @@ fn op_timer_ownership_install(
     state: &mut OpState,
     #[scoped] retire: v8::Global<v8::Function>,
     #[scoped] inventory: v8::Global<v8::Function>,
-) {
+) -> Result<(), deno_error::JsErrorBox> {
+    crate::permissions::deny_in_sandbox(state, "op_timer_ownership_install")?;
     let domain = state.borrow_mut::<DomainState>();
+    if domain.timer_ownership_retirement.is_some() || domain.node_timer_inventory.is_some() {
+        return Err(deno_error::JsErrorBox::generic(
+            "timer ownership callbacks already installed",
+        ));
+    }
     domain.timer_ownership_retirement = Some(retire);
     domain.node_timer_inventory = Some(inventory);
     domain.timer_owner_count = Some(0);
+    Ok(())
 }
 
 #[op2(fast)]
@@ -2850,17 +2897,29 @@ fn op_host_retire_terminal_projections(state: &mut OpState) -> bool {
 }
 
 #[op2]
-fn op_host_context_factory_set(state: &mut OpState, #[scoped] factory: v8::Global<v8::Function>) {
-    state.borrow_mut::<DomainState>().host_context_factory = Some(factory);
+fn op_host_context_factory_set(
+    state: &mut OpState,
+    #[scoped] factory: v8::Global<v8::Function>,
+) -> Result<(), deno_error::JsErrorBox> {
+    let slot = &mut state.borrow_mut::<DomainState>().host_context_factory;
+    if slot.is_some() {
+        return Err(deno_error::JsErrorBox::generic(
+            "Cordis Host Context factory already installed",
+        ));
+    }
+    *slot = Some(factory);
+    Ok(())
 }
 
 #[op2]
-fn op_host_context_factory(state: &mut OpState) -> v8::Global<v8::Function> {
+fn op_host_context_factory(
+    state: &mut OpState,
+) -> Result<v8::Global<v8::Function>, deno_error::JsErrorBox> {
     state
         .borrow::<DomainState>()
         .host_context_factory
         .clone()
-        .expect("Cordis Host Context factory is absent")
+        .ok_or_else(|| deno_error::JsErrorBox::type_error("Cordis Host Context factory is absent"))
 }
 
 #[op2(fast)]
@@ -2980,7 +3039,10 @@ fn foreign_context_fiber_uid(state: &mut OpState, instance: u64) -> u32 {
 }
 
 #[op2(fast)]
-fn op_foreign_context_root_projection(state: &mut OpState, #[bigint] instance: u64) -> u32 {
+fn op_foreign_context_root_projection(
+    state: &mut OpState,
+    #[bigint] instance: u64,
+) -> Result<u32, deno_error::JsErrorBox> {
     let state = state.borrow::<DomainState>();
     state
         .foreign_contexts
@@ -2992,7 +3054,7 @@ fn op_foreign_context_root_projection(state: &mut OpState, #[bigint] instance: u
                 .get(&instance)
                 .map(|record| record.root_projection)
         })
-        .expect("foreign Context is absent")
+        .ok_or_else(|| deno_error::JsErrorBox::type_error("foreign Context is absent"))
 }
 
 #[derive(Serialize)]
@@ -3009,18 +3071,19 @@ fn op_loader_entry_insert(
     #[string] id: String,
     #[string] name: String,
     #[bigint] child: u64,
-) -> bool {
+) -> Result<bool, deno_error::JsErrorBox> {
+    crate::permissions::deny_in_sandbox(state, "op_loader_entry_insert")?;
     let domain = state.borrow_mut::<DomainState>();
     if domain.loader_entries.contains_key(&id)
         || (!domain.child_records.contains_key(&child)
             && !domain.pending_child_records.contains_key(&child))
     {
-        return false;
+        return Ok(false);
     }
     domain
         .loader_entries
         .insert(id, LoaderEntryRecord { child, name });
-    true
+    Ok(true)
 }
 
 #[op2]
@@ -3028,8 +3091,9 @@ fn op_loader_entry_insert(
 fn op_loader_entry_resolve(
     state: &mut OpState,
     #[string] id: String,
-) -> Option<LoaderEntryProjection> {
-    state
+) -> Result<Option<LoaderEntryProjection>, deno_error::JsErrorBox> {
+    crate::permissions::deny_in_sandbox(state, "op_loader_entry_resolve")?;
+    Ok(state
         .borrow::<DomainState>()
         .loader_entries
         .get(&id)
@@ -3037,13 +3101,16 @@ fn op_loader_entry_resolve(
             id,
             name: entry.name.clone(),
             child: entry.child,
-        })
+        }))
 }
 
 #[op2]
 #[serde]
-fn op_loader_entry_entries(state: &mut OpState) -> Vec<LoaderEntryProjection> {
-    state
+fn op_loader_entry_entries(
+    state: &mut OpState,
+) -> Result<Vec<LoaderEntryProjection>, deno_error::JsErrorBox> {
+    crate::permissions::deny_in_sandbox(state, "op_loader_entry_entries")?;
+    Ok(state
         .borrow::<DomainState>()
         .loader_entries
         .iter()
@@ -3052,16 +3119,20 @@ fn op_loader_entry_entries(state: &mut OpState) -> Vec<LoaderEntryProjection> {
             name: entry.name.clone(),
             child: entry.child,
         })
-        .collect()
+        .collect())
 }
 
 #[op2(fast)]
-fn op_loader_entry_remove(state: &mut OpState, #[string] id: String) -> bool {
-    state
+fn op_loader_entry_remove(
+    state: &mut OpState,
+    #[string] id: String,
+) -> Result<bool, deno_error::JsErrorBox> {
+    crate::permissions::deny_in_sandbox(state, "op_loader_entry_remove")?;
+    Ok(state
         .borrow_mut::<DomainState>()
         .loader_entries
         .remove(&id)
-        .is_some()
+        .is_some())
 }
 
 #[op2]
@@ -3072,6 +3143,7 @@ fn op_context_mixin_register(
     #[string] source: String,
     #[serde] entries: Vec<(String, String)>,
 ) -> Result<ForeignMixinRegisterOutcome, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:provide")?;
     let projection_count = entries.len();
     let state = state.borrow_mut::<DomainState>();
     let context = &state
@@ -3104,12 +3176,17 @@ fn op_context_mixin_register(
 }
 
 #[op2(fast)]
-fn op_context_mixin_remove(state: &mut OpState, #[bigint] instance: u64, token: u32) -> bool {
+fn op_context_mixin_remove(
+    state: &mut OpState,
+    #[bigint] instance: u64,
+    token: u32,
+) -> Result<bool, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:provide")?;
     let registration = state
         .borrow_mut::<DomainState>()
         .foreign_mixin_registrations
         .remove(&token);
-    match registration {
+    Ok(match registration {
         Some((owner, _, registration)) if owner == instance => registration.dispose(),
         Some(registration) => {
             state
@@ -3119,7 +3196,7 @@ fn op_context_mixin_remove(state: &mut OpState, #[bigint] instance: u64, token: 
             false
         }
         None => false,
-    }
+    })
 }
 
 #[op2]
@@ -3128,20 +3205,32 @@ fn op_context_mixin_resolve(
     state: &mut OpState,
     #[bigint] instance: u64,
     #[string] target: String,
-) -> Option<ForeignMixinProjection> {
-    let context = state
+    for_write: bool,
+) -> Result<Option<ForeignMixinProjection>, deno_error::JsErrorBox> {
+    if for_write {
+        crate::permissions::check_sandbox_any_permission(
+            state,
+            &["service:call", "service:provide"],
+        )?;
+    } else {
+        crate::permissions::check_sandbox_permission(state, "service:call")?;
+    }
+    let Some(context) = state
         .borrow::<DomainState>()
         .foreign_contexts
-        .get(&instance)?
-        .context
-        .clone();
-    context
+        .get(&instance)
+        .map(|entry| entry.context.clone())
+    else {
+        return Ok(None);
+    };
+    Ok(context
         .resolve_mixin(&target)
-        .ok()?
+        .ok()
+        .flatten()
         .map(|mixin| ForeignMixinProjection {
             source: mixin.source().to_owned(),
             key: mixin.key().to_owned(),
-        })
+        }))
 }
 
 #[op2]
@@ -3170,12 +3259,12 @@ fn op_function_plugin_effect_has(state: &mut OpState, #[bigint] instance: u64) -
 fn op_function_plugin_effect_take(
     state: &mut OpState,
     #[bigint] instance: u64,
-) -> v8::Global<v8::Function> {
+) -> Result<v8::Global<v8::Function>, deno_error::JsErrorBox> {
     state
         .borrow_mut::<DomainState>()
         .function_plugin_effects
         .remove(&instance)
-        .expect("function Plugin effect is absent")
+        .ok_or_else(|| deno_error::JsErrorBox::type_error("function Plugin effect is absent"))
 }
 
 #[op2]
@@ -3191,13 +3280,16 @@ fn op_prepared_config_set(
 }
 
 #[op2]
-fn op_prepared_config_get(state: &mut OpState, #[bigint] prepared: u64) -> v8::Global<v8::Value> {
+fn op_prepared_config_get(
+    state: &mut OpState,
+    #[bigint] prepared: u64,
+) -> Result<v8::Global<v8::Value>, deno_error::JsErrorBox> {
     state
         .borrow::<DomainState>()
         .prepared_config_values
         .get(&prepared)
         .cloned()
-        .expect("prepared config value is absent")
+        .ok_or_else(|| deno_error::JsErrorBox::type_error("prepared config value is absent"))
 }
 
 extension!(
@@ -3336,7 +3428,11 @@ extension!(
         op_event_start,
         op_event_resume,
         op_event_next,
-        op_host_exception_observe
+        op_host_exception_observe,
+        crate::permissions::op_cordis_fs_read_text,
+        crate::permissions::op_cordis_fs_write_text,
+        crate::permissions::op_cordis_env_get,
+        crate::permissions::op_cordis_net_check_connect
     ],
     state = |state| state.put(DomainState::default()),
 );
@@ -3409,8 +3505,28 @@ fn domain_extensions() -> Vec<deno_core::Extension> {
     }
     #[cfg(not(feature = "test-support"))]
     {
-        vec![cordis_js_exact_domain::init(), cordis_core_bridge::init()]
+        vec![
+            cordis_js_exact_domain::init(),
+            cordis_core_bridge::init(),
+        ]
     }
+}
+
+fn confined_domain_extensions() -> Vec<deno_core::Extension> {
+    vec![cordis_js_exact_domain::init()]
+}
+
+pub(crate) async fn load_host_wrapper_es_module(
+    isolate: &mut JsRuntime,
+    specifier: &ModuleSpecifier,
+    source: String,
+) -> std::result::Result<deno_core::ModuleId, deno_core::error::CoreError> {
+    let _lease = isolate
+        .op_state()
+        .borrow()
+        .try_borrow::<compatibility_module_loader::AuthorizedHostWrappers>()
+        .map(|registry| registry.register(specifier.as_str().to_owned()));
+    isolate.load_side_es_module_from_code(specifier, source).await
 }
 
 pub(crate) fn host_facade_evaluations(runtime: &mut JsRuntime) -> usize {
@@ -3464,21 +3580,7 @@ pub(crate) fn remove_foreign_context_resources(runtime: &mut JsRuntime, instance
     let state = runtime.op_state();
     let mut state = state.borrow_mut();
     let domain = state.borrow_mut::<DomainState>();
-    domain.function_plugin_effects.remove(&instance);
-    domain.retire_foreign_event_context(instance);
-    domain.remove_portable_references(instance);
-    domain.remove_portable_providers(instance);
-    domain.remove_portable_capabilities(instance);
-    domain.remove_portable_event_callbacks(instance);
-    domain
-        .portable_event_waterfalls
-        .retain(|_, (owner, _)| *owner != instance);
-    domain
-        .service_values
-        .retain(|_, value| value.owner != GuestResourceOwner::Foreign(instance));
-    domain
-        .foreign_mixin_registrations
-        .retain(|_, (owner, _, _)| *owner != instance);
+    domain.retire_foreign_instance_resources(instance);
 }
 
 pub(crate) fn function_plugin_resources(
@@ -3713,7 +3815,41 @@ pub(crate) fn compatibility_runtime() -> JsRuntime {
         extensions: domain_extensions(),
         ..Default::default()
     });
-    runtime.op_state().borrow_mut().put(loader.graphs.clone());
+    {
+        let mut op_state = runtime.op_state().borrow_mut();
+        op_state.put(loader.graphs.clone());
+        op_state.put(loader.host_wrappers.clone());
+    }
+    runtime
+}
+
+/// Creates a V8 compatibility runtime whose module loader enforces
+/// [`cordis_permissions::PermissionChecker::check_module_import`] against
+/// `package_root`.
+pub(crate) fn compatibility_runtime_confined(
+    checker: Arc<cordis_permissions::PermissionChecker>,
+    package_root: std::path::PathBuf,
+) -> JsRuntime {
+    let graphs = PackageGraphRegistry::confined(Arc::clone(&checker), package_root.clone());
+    let loader = Rc::new(CompatibilityModuleLoader {
+        graphs,
+        permission_guard: Some((checker, package_root)),
+        ..Default::default()
+    });
+    let runtime = JsRuntime::new(RuntimeOptions {
+        module_loader: Some(loader.clone()),
+        extensions: confined_domain_extensions(),
+        ..Default::default()
+    });
+    {
+        let mut op_state = runtime.op_state().borrow_mut();
+        op_state.put(loader.graphs.clone());
+        op_state.put(loader.host_wrappers.clone());
+        op_state
+            .borrow_mut::<DomainState>()
+            .host_diagnostics
+            .confined = true;
+    }
     runtime
 }
 
@@ -3772,11 +3908,11 @@ pub(crate) fn compatibility_node_worker(
         bundle_provider: None,
     };
     let worker = MainWorker::bootstrap_from_options(&main_module, services, options);
-    worker
-        .js_runtime
-        .op_state()
-        .borrow_mut()
-        .put(loader.graphs.clone());
+    {
+        let mut op_state = worker.js_runtime.op_state().borrow_mut();
+        op_state.put(loader.graphs.clone());
+        op_state.put(loader.host_wrappers.clone());
+    }
     (worker, package_resolver)
 }
 
@@ -4091,12 +4227,15 @@ fn op_record_correlated_trace(
     state: &mut OpState,
     #[bigint] correlation: u64,
     #[serde] trace: serde_json::Value,
-) {
-    let replaced = state
-        .borrow_mut::<DomainState>()
-        .correlated_traces
-        .insert(correlation, trace);
-    assert!(replaced.is_none(), "trace correlation is already settled");
+) -> Result<(), deno_error::JsErrorBox> {
+    let traces = &mut state.borrow_mut::<DomainState>().correlated_traces;
+    if traces.contains_key(&correlation) {
+        return Err(deno_error::JsErrorBox::generic(
+            "trace correlation is already settled",
+        ));
+    }
+    traces.insert(correlation, trace);
+    Ok(())
 }
 
 pub(crate) fn take_correlated_trace(runtime: &mut JsRuntime, correlation: u64) -> Option<Value> {
@@ -4137,6 +4276,7 @@ fn op_node_package_resolve(
     #[string] specifier: String,
     #[string] referrer: String,
 ) -> Result<String, deno_error::JsErrorBox> {
+    crate::permissions::deny_in_sandbox(state, "op_node_package_resolve")?;
     let resolver = state
         .borrow::<DomainState>()
         .node_package_resolver
@@ -4151,8 +4291,9 @@ fn op_node_package_resolve(
 }
 
 #[op2(fast)]
-fn op_loader_managed_enabled(state: &mut OpState) -> bool {
-    state.borrow::<DomainState>().managed_loader.is_some()
+fn op_loader_managed_enabled(state: &mut OpState) -> Result<bool, deno_error::JsErrorBox> {
+    crate::permissions::deny_in_sandbox(state, "op_loader_managed_enabled")?;
+    Ok(state.borrow::<DomainState>().managed_loader.is_some())
 }
 
 #[op2]
@@ -4162,12 +4303,15 @@ async fn op_loader_managed_begin_update(
     #[string] id: String,
     #[serde] config: serde_json::Value,
 ) -> Result<String, deno_error::JsErrorBox> {
-    let bridge = state
-        .borrow()
-        .borrow::<DomainState>()
-        .managed_loader
-        .clone()
-        .ok_or_else(|| deno_error::JsErrorBox::generic("managed Loader authority is absent"))?;
+    let bridge = {
+        let state = state.borrow();
+        crate::permissions::deny_in_sandbox(&state, "op_loader_managed_begin_update")?;
+        state
+            .borrow::<DomainState>()
+            .managed_loader
+            .clone()
+            .ok_or_else(|| deno_error::JsErrorBox::generic("managed Loader authority is absent"))?
+    };
     bridge
         .begin_update(&id, config)
         .await
@@ -4179,6 +4323,7 @@ fn op_loader_managed_finish_update(
     state: &mut OpState,
     #[string] token: String,
 ) -> Result<(), deno_error::JsErrorBox> {
+    crate::permissions::deny_in_sandbox(state, "op_loader_managed_finish_update")?;
     state
         .borrow::<DomainState>()
         .managed_loader
@@ -4193,6 +4338,7 @@ fn op_loader_managed_abort_update(
     state: &mut OpState,
     #[string] token: String,
 ) -> Result<(), deno_error::JsErrorBox> {
+    crate::permissions::deny_in_sandbox(state, "op_loader_managed_abort_update")?;
     state
         .borrow::<DomainState>()
         .managed_loader

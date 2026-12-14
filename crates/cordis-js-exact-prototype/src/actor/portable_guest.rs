@@ -19,7 +19,7 @@ pub(super) async fn evaluate_portable_service_consumer(
         format!(
             r#"import {{ descriptor }} from {};
 import {{ resolvePortable }} from 'cordis:internal-portable';
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const context = ops.op_host_context_factory()(BigInt({}));
 let mismatch;
 try {{
@@ -37,7 +37,7 @@ ops.op_record_trace({{ mismatch }});
         let request_text = serde_json::to_string(request_text).expect("request text serializes");
         format!(
             r#"import {{ resolveEcho }} from {};
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const context = ops.op_host_context_factory()(BigInt({}));
 const echo = resolveEcho(context);
 globalThis.__cordisPortableEcho = echo;
@@ -83,7 +83,7 @@ pub(super) async fn evaluate_retained_portable_service(
     let specifier = ModuleSpecifier::parse(&format!(
         "file:///cordis-v8-portable-consumer-retained-{instance}.mjs"
     ))?;
-    let source = r#"const ops = globalThis.__cordisOps;
+    let source = r#"import { ops } from 'cordis:internal-bridge';
 let stale;
 try {
   await globalThis.__cordisPortableEcho.invoke({ text: 'after-replacement', suffix: [] });
@@ -114,7 +114,7 @@ pub(super) async fn evaluate_portable_capability(
     let source = format!(
         r#"import {{ descriptor }} from {};
 import {{ issuePortableCapability }} from 'cordis:internal-portable';
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const context = ops.op_host_context_factory()(BigInt({}));
 const unit = {{ root: 0, nodes: [{{ kind: 'unit' }}] }};
 const text = value => ({{ root: 0, nodes: [{{ kind: 'text', value }}] }});
@@ -202,7 +202,7 @@ pub(super) async fn evaluate_portable_capability_retained(
     let source = format!(
         r#"import {{ descriptor }} from {};
 import {{ issuePortableCapability }} from 'cordis:internal-portable';
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const context = ops.op_host_context_factory()(BigInt({}));
 issuePortableCapability(context, descriptor, async packet => packet);
 ops.op_record_trace({{ portableCapabilityRetained: true }});
@@ -226,7 +226,7 @@ pub(super) async fn evaluate_portable_capability_call_provider(
     ))?;
     let source = format!(
         r#"import {{ provideEcho }} from {};
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const context = ops.op_host_context_factory()(BigInt({}));
 provideEcho(context, async (request, claims) => {{
   const owner = claims.owners[0];
@@ -272,7 +272,7 @@ pub(super) async fn evaluate_portable_capability_matrix_provider(
     let source = format!(
         r#"import {{ descriptor, provideEcho }} from {};
 import {{ providePortable }} from 'cordis:internal-portable';
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const context = ops.op_host_context_factory()(BigInt({}));
 const trigger = Object.freeze({{ ...descriptor, service: 'cordis.test.generated.capability-trigger' }});
 let retained;
@@ -389,7 +389,7 @@ pub(super) async fn evaluate_portable_capability_matrix_source(
     let source = format!(
         r#"import {{ capabilityContracts, resolveEcho }} from {};
 import {{ issuePortableCapability }} from 'cordis:internal-portable';
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const context = ops.op_host_context_factory()(BigInt({}));
 const target = resolveEcho(context);
 const sourceIdentity = {};
@@ -439,7 +439,7 @@ pub(super) async fn evaluate_portable_capability_matrix_stream_controller(
     ))?;
     let source = format!(
         r#"import {{ assignStreamControlHalves, provideStreamControl, resolveEcho, streamControlPhase, streamDestinationClaims }} from {};
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const context = ops.op_host_context_factory()(BigInt({}));
 const target = resolveEcho(context);
 let receiver;
@@ -483,7 +483,7 @@ pub(super) async fn evaluate_portable_capability_matrix_stream_bootstrap(
     let source = format!(
         r#"import {{ capabilityContracts, resolveStreamControl }} from {};
 import {{ issuePortableCapability }} from 'cordis:internal-portable';
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const context = ops.op_host_context_factory()(BigInt({}));
 const control = resolveStreamControl(context);
 const sourceIdentity = {};
@@ -536,7 +536,7 @@ pub(super) async fn evaluate_portable_capability_call_source(
     let source = format!(
         r#"import {{ descriptor }} from {};
 import {{ issuePortableCapability, providePortable, resolvePortable }} from 'cordis:internal-portable';
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const context = ops.op_host_context_factory()(BigInt({}));
 const cycle = Object.freeze({{ ...descriptor, service: 'cordis.test.generated.cycle-source' }});
 const target = resolvePortable(context, descriptor);
@@ -583,7 +583,7 @@ pub(super) async fn evaluate_portable_capability_call_consumer(
     let source = format!(
         r#"import {{ descriptor }} from {};
 import {{ resolvePortable }} from 'cordis:internal-portable';
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const context = ops.op_host_context_factory()(BigInt({}));
 const cycle = Object.freeze({{ ...descriptor, service: 'cordis.test.generated.cycle-source' }});
 const service = resolvePortable(context, cycle);
@@ -660,7 +660,7 @@ pub(super) async fn evaluate_portable_event_query_consumer(
         format!(
             r#"import {{ LookupDescriptor }} from {};
 import {{ PortableEventError }} from 'cordis:internal-portable';
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 try {{
   const result = await ops.op_context_portable_event_query(BigInt({}), LookupDescriptor,
     {{ root: 0, nodes: [{{ kind: 'sequence', value: [999] }}] }});
@@ -676,7 +676,7 @@ try {{
     } else {
         format!(
             r#"import {{ {} }} from {};
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const context = ops.op_host_context_factory()(BigInt({}));
 try {{
   const answer = await {}(context, {});
@@ -756,7 +756,7 @@ pub(super) async fn evaluate_portable_event_waterfall_consumer(
     };
     let source = format!(
         r#"import {{ waterfallLookup }} from {};
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const context = ops.op_host_context_factory()(BigInt({}));
 {invocation}
 "#,
@@ -858,7 +858,7 @@ pub(super) async fn evaluate_portable_event_listener(
     };
     let source = format!(
         r#"import {{ {} }} from {};
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const context = ops.op_host_context_factory()(BigInt({}));
 const previousRegistration = globalThis.__portableListenerRegistration;
 globalThis.__portableListenerRegistration = {}(context, {});
@@ -955,7 +955,7 @@ pub(super) async fn evaluate_portable_service_provider(
         format!(
             r#"if (label === 'active-waterfall' || label === 'active-waterfall-double') {{
     const text = await waterfallLookup(context, request.text, async value => {{
-      globalThis.__cordisOps.op_context_portable_waterfall_checkpoint(BigInt('{instance}'));
+      ops.op_context_portable_waterfall_checkpoint(BigInt('{instance}'));
       return `${{value}}:v8-active-tail`;
     }});
     return {{ text, bytes: request.suffix }};
@@ -969,7 +969,7 @@ pub(super) async fn evaluate_portable_service_provider(
     let source = format!(
         r#"import {{ provideEcho }} from {};
 import {{ waterfallLookup }} from {};
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const context = ops.op_host_context_factory()(BigInt({}));
 const label = {};
 {test_setup}
