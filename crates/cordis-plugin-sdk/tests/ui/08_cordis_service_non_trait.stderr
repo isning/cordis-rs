@@ -1,0 +1,5 @@
+error: expected `trait`
+ --> tests/ui/08_cordis_service_non_trait.rs:4:5
+  |
+4 | pub struct NotATrait;
+  |     ^^^^^^

@@ -1,0 +1,5 @@
+error: invalid Cordis permission ID: wildcards (`*`) are forbidden
+ --> tests/ui/05_require_permission_wildcard.rs:3:29
+  |
+3 | #[cordis_require_permission("db.sqlite:*")]
+  |                             ^^^^^^^^^^^^^

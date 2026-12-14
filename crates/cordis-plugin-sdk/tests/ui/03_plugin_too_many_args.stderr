@@ -1,0 +1,5 @@
+error: `#[cordis_plugin]` function accepts at most 2 parameters: `(ctx: Context)` or `(ctx: Context, cfg: Config)`
+ --> tests/ui/03_plugin_too_many_args.rs:4:43
+  |
+4 | async fn bad_sig(_ctx: Context, _cfg: (), _extra: u32) -> PluginResult {
+  |                                           ^^^^^^^^^^^

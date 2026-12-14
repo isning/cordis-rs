@@ -1,0 +1,5 @@
+error: unsupported `#[cordis_plugin]` attribute argument; expected `name`, `struct_name`, `inject`, `permissions`, `locales`, or `export`
+ --> tests/ui/02_plugin_unknown_attr.rs:3:37
+  |
+3 | #[cordis_plugin(name = "ok.plugin", bogus = "x")]
+  |                                     ^^^^^

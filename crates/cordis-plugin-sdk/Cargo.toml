@@ -1,0 +1,39 @@
+[package]
+name = "cordis-plugin-sdk"
+description = "Idiomatic, domain-agnostic Rust plugin SDK for Cordis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = []
+cdylib-export = ["cordis-plugin-macros/cdylib-export"]
+wasm-component = ["cordis-plugin-macros/wasm-component"]
+
+[dependencies]
+ciborium.workspace = true
+cordis-core.workspace = true
+cordis-plugin-abi = { workspace = true, features = ["core-bridge"] }
+cordis-plugin-macros.workspace = true
+parking_lot.workspace = true
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+rkyv.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", default-features = false, features = ["sync", "macros", "rt"] }
+
+[dev-dependencies]
+tokio.workspace = true
+trybuild.workspace = true
+
+[lints]
+workspace = true
