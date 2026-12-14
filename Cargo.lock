@@ -1188,6 +1188,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cordis-permissions"
+version = "0.6.1"
+dependencies = [
+ "cordis-plugin-abi",
+ "cordis-plugin-sdk",
+ "ipnet",
+ "serde",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
 name = "cordis-plugin-abi"
 version = "0.6.1"
 dependencies = [
