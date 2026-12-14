@@ -1,0 +1,346 @@
+//! Immutable staging for native dynamic libraries loaded via `libloading`.
+//!
+//! Loading a caller-supplied `.so`/`.dylib`/`.dll` path directly exposes the
+//! process to two hazards when the caller overwrites or replaces that path
+//! during hot reload:
+//! - In-place truncation or overwrite of a live `mmap`ped shared object causes
+//!   `SIGBUS` on Linux/Unix.
+//! - Re-calling `dlopen` on the same path can return a cached handle to the
+//!   previous mapping instead of loading the newly written binary.
+//!
+//! Staging copies each library into a unique private temporary directory
+//! (`0o700` on Unix) using atomic `create_new(true)` + `sync_all()` before
+//! handing the staged path to `libloading::Library::new`.
+
+use std::ffi::OsString;
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static STAGE_NONCE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+fn unix_o_nonblock() -> Option<i32> {
+    #[allow(unused_assignments)]
+    let mut flag = None;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        flag = Some(0x0004);
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "mips",
+            target_arch = "mips32r6",
+            target_arch = "mips64",
+            target_arch = "mips64r6",
+        )
+    ))]
+    {
+        flag = Some(0x0080);
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        flag = Some(0x4000);
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "m68k",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64",
+            target_arch = "csky",
+            target_arch = "hexagon",
+        )
+    ))]
+    {
+        flag = Some(0o4000);
+    }
+    flag
+}
+
+fn non_regular_file_error(source: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "dynamic library path is not a regular file: {}",
+            source.display()
+        ),
+    )
+}
+
+fn open_regular_source_file(source: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    let src_file = {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        if let Some(o_nonblock) = unix_o_nonblock() {
+            // Open directly with O_NONBLOCK so FIFOs return immediately without
+            // blocking and there is no pre-open metadata TOCTOU window.
+            opts.custom_flags(o_nonblock);
+        } else if !std::fs::metadata(source)?.is_file() {
+            return Err(non_regular_file_error(source));
+        }
+        opts.open(source)?
+    };
+
+    #[cfg(not(unix))]
+    let src_file = {
+        // Check metadata before opening so non-regular files cannot block
+        // `File::open`, and missing files / broken symlinks surface `NotFound`.
+        if !std::fs::metadata(source)?.is_file() {
+            return Err(non_regular_file_error(source));
+        }
+        File::open(source)?
+    };
+
+    if !src_file.metadata()?.is_file() {
+        return Err(non_regular_file_error(source));
+    }
+    Ok(src_file)
+}
+
+/// Guard owning a uniquely staged copy of a dynamic library and its private
+/// parent directory.
+///
+/// Unless [`Self::retain_on_drop`] is called (for `RetainMapping` loads where
+/// the OS mapping intentionally stays alive for process lifetime), dropping
+/// this guard removes the staged file and its private staging directory.
+/// Callers MUST ensure the corresponding `libloading::Library` is dropped
+/// before this guard is dropped.
+pub(crate) struct StagedLibrary {
+    stage_dir: PathBuf,
+    staged_path: PathBuf,
+    retain: bool,
+}
+
+impl StagedLibrary {
+    /// Path to the immutable staged copy passed to `libloading::Library::new`.
+    pub(crate) fn path(&self) -> &Path {
+        &self.staged_path
+    }
+
+    /// Retain the staged file on disk when this guard drops so a leaked
+    /// `RetainMapping` library never loses its backing file.
+    pub(crate) fn retain_on_drop(&mut self) {
+        self.retain = true;
+    }
+}
+
+impl Drop for StagedLibrary {
+    fn drop(&mut self) {
+        if self.retain {
+            return;
+        }
+        let _ = std::fs::remove_file(&self.staged_path);
+        let _ = std::fs::remove_dir(&self.stage_dir);
+    }
+}
+
+/// Validates that `source` refers to an existing regular file and copies it
+/// into a freshly created private staging directory (`0o700` on Unix) with an
+/// atomic `create_new(true)` file creation and `sync_all()`.
+pub(crate) fn stage_dynamic_library(source: &Path) -> io::Result<StagedLibrary> {
+    let mut src_file = open_regular_source_file(source)?;
+
+    let pid = std::process::id();
+    let time_part = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let base_tmp = std::env::temp_dir();
+
+    let mut stage_dir = None;
+    for _ in 0..64 {
+        let seq = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+        let nonce = time_part.wrapping_add(seq);
+        let candidate = base_tmp.join(format!("cordis-exec-stage-{pid}-{nonce:016x}"));
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                stage_dir = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    let stage_dir = stage_dir.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate unique staging directory for dynamic library",
+        )
+    })?;
+
+    let file_name = source
+        .file_name()
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .map(OsString::from)
+        .unwrap_or_else(|| OsString::from(format!("plugin{}", std::env::consts::DLL_SUFFIX)));
+    let staged_path = stage_dir.join(file_name);
+
+    // Construct the guard before opening/copying so any error below cleans up
+    // the partially created file and private directory automatically.
+    let staged = StagedLibrary {
+        stage_dir,
+        staged_path,
+        retain: false,
+    };
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o700);
+    }
+
+    let mut dst_file = open_opts.open(&staged.staged_path)?;
+    io::copy(&mut src_file, &mut dst_file)?;
+    dst_file.sync_all()?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        dst_file.set_permissions(std::fs::Permissions::from_mode(0o500))?;
+    }
+
+    drop(dst_file);
+    Ok(staged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stages_regular_file_and_cleans_up_on_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("libexample.so");
+        std::fs::write(&src, b"dummy-elf-bytes").expect("write source");
+
+        let staged_path;
+        let stage_dir;
+        {
+            let staged = stage_dynamic_library(&src).expect("stage library");
+            staged_path = staged.path().to_path_buf();
+            stage_dir = staged_path.parent().expect("parent dir").to_path_buf();
+            assert_ne!(staged_path, src);
+            assert_eq!(
+                std::fs::read(&staged_path).expect("read staged"),
+                b"dummy-elf-bytes"
+            );
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let dir_mode = std::fs::metadata(&stage_dir)
+                    .expect("dir metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(dir_mode, 0o700);
+                let file_mode = std::fs::metadata(&staged_path)
+                    .expect("file metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(file_mode, 0o500);
+            }
+        }
+
+        assert!(!staged_path.exists(), "staged file should be cleaned up");
+        assert!(!stage_dir.exists(), "stage dir should be cleaned up");
+    }
+
+    #[test]
+    fn retain_on_drop_keeps_staged_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("libretained.so");
+        std::fs::write(&src, b"retained-bytes").expect("write source");
+
+        let staged_path;
+        let stage_dir;
+        {
+            let mut staged = stage_dynamic_library(&src).expect("stage library");
+            staged.retain_on_drop();
+            staged_path = staged.path().to_path_buf();
+            stage_dir = staged_path.parent().expect("parent dir").to_path_buf();
+        }
+
+        assert!(staged_path.exists(), "retained staged file must stay on disk");
+        // Clean up after verifying retention behavior in test.
+        let _ = std::fs::remove_file(&staged_path);
+        let _ = std::fs::remove_dir(&stage_dir);
+    }
+
+    #[test]
+    fn rejects_directory_and_missing_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_err = stage_dynamic_library(dir.path())
+            .err()
+            .expect("directory must fail");
+        assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
+
+        let missing = dir.path().join("does_not_exist.so");
+        let missing_err = stage_dynamic_library(&missing)
+            .err()
+            .expect("missing file must fail");
+        assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("libfifo.so");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo must succeed");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_for_thread = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(stage_dynamic_library(&fifo_for_thread).map(|_| ()));
+        });
+
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("stage_dynamic_library must not block on FIFO");
+        let err = result.expect_err("FIFO must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+}

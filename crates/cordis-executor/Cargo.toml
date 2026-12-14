@@ -12,19 +12,32 @@ publish = false
 [features]
 default = []
 experimental-foreign = ["cordis-core/experimental-foreign"]
-embedded-bun = ["experimental-foreign", "dep:serde_json"]
+embedded-bun = ["experimental-foreign"]
 
 [dependencies]
+ciborium.workspace = true
 cordis-core.workspace = true
+cordis-permissions.workspace = true
+cordis-plugin-abi = { workspace = true, features = ["core-bridge"] }
 parking_lot.workspace = true
-serde_json = { workspace = true, optional = true }
+serde_json.workspace = true
+stabby.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libloading.workspace = true
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+
 [dev-dependencies]
+cordis-plugin-sdk = { path = "../cordis-plugin-sdk" }
 serde_json.workspace = true
 sha2.workspace = true
+stabby-interop-contract = { path = "fixtures/stabby-interop-contract" }
+tempfile.workspace = true
 tokio = { workspace = true, features = ["time"] }
+wat.workspace = true
 
 [[test]]
 name = "foreign_plugin"
@@ -80,3 +93,35 @@ required-features = ["embedded-bun"]
 
 [lints]
 workspace = true
+
+[[test]]
+name = "dual_lane_contracts"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "async_cancel_panic"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "wasm_quotas_and_circuit_breaker"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "stabby_executor_lifecycle"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "stabby_service_event_interop"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "wasm_component_executor"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "c_abi_and_core_wasm"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "wasm_wasi_permissions"
+required-features = ["experimental-foreign"]

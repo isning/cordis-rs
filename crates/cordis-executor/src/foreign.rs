@@ -63,6 +63,11 @@ impl ForeignContext {
         &self.capability
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn core_context(&self) -> &Context {
+        &self.context
+    }
+
     /// Issue one raw generated portable capability through Core.
     #[cfg(feature = "experimental-foreign")]
     #[doc(hidden)]
@@ -342,14 +347,19 @@ impl ForeignContext {
         })
     }
 
-    #[cfg(test)]
-    fn new(context: Context) -> Self {
-        let capability = capture_foreign_context(&context)
-            .expect("ForeignPlugin captures Context while its apply generation is open");
-        Self {
+    pub(crate) fn try_new(context: Context) -> Result<Self, ForeignHandleError> {
+        let capability =
+            capture_foreign_context(&context).map_err(|_| ForeignHandleError::StaleGeneration)?;
+        Ok(Self {
             capability,
             context,
-        }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(context: Context) -> Self {
+        Self::try_new(context)
+            .expect("ForeignPlugin captures Context while its apply generation is open")
     }
 
     /// Validate that this Context still belongs to its exact open generation.
@@ -425,6 +435,94 @@ impl ForeignContext {
             .map_err(|error| ForeignHandleError::Core(error.to_string()))
     }
 
+    /// Project this exact generation's Event scope for routed dispatch.
+    #[cfg(feature = "experimental-foreign")]
+    pub(crate) fn event_scope(&self) -> Result<cordis_core::event::Scope, ForeignHandleError> {
+        self.capability
+            .event_scope()
+            .map_err(|_| ForeignHandleError::StaleGeneration)
+    }
+
+    /// Register a typed Event listener with options through this exact generation.
+    ///
+    /// Validates generation membership before and after registration; if the
+    /// generation became stale concurrently, the registration is immediately
+    /// removed and [`ForeignHandleError::StaleGeneration`] is returned.
+    pub(crate) fn on_with<E, L>(
+        &self,
+        listener: L,
+        options: ListenerOptions,
+    ) -> Result<ListenerRegistration, ForeignHandleError>
+    where
+        E: Event,
+        L: Listener<E>,
+    {
+        self.validate()?;
+        let registration = self
+            .context
+            .on_with::<E, L>(listener, options)
+            .map_err(|error| ForeignHandleError::Core(error.to_string()))?;
+        if self.validate().is_err() {
+            registration.remove();
+            return Err(ForeignHandleError::StaleGeneration);
+        }
+        Ok(registration)
+    }
+
+    /// Emit a typed Event through this exact generation with explicit routing.
+    pub(crate) async fn emit_routed<E>(
+        &self,
+        routing: Routing,
+        args: E::Args,
+    ) -> Result<(), ForeignHandleError>
+    where
+        E: Event,
+        E::Args: Clone,
+    {
+        self.validate()?;
+        self.context
+            .emit::<E>(routing, args)
+            .await
+            .map_err(|error| ForeignHandleError::Core(error.to_string()))
+    }
+
+    /// Query the authoritative EventStore through this exact generation with
+    /// explicit routing.
+    pub(crate) async fn query_routed<E>(
+        &self,
+        routing: Routing,
+        args: E::Args,
+    ) -> Result<QueryOutcome<E::Output>, ForeignHandleError>
+    where
+        E: Event,
+        E::Args: Clone,
+    {
+        self.capability
+            .query::<E>(routing, args)
+            .await
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
+            .map_err(|error| ForeignHandleError::Core(error.to_string()))
+    }
+
+    /// Run an identity-tailed waterfall through this exact generation with
+    /// explicit routing.
+    pub(crate) async fn waterfall_identity_routed<E>(
+        &self,
+        routing: Routing,
+        args: E::Args,
+    ) -> Result<E::Output, ForeignHandleError>
+    where
+        E: Event,
+        E::Args: Send + 'static,
+        E::Output: From<E::Args>,
+    {
+        self.capability
+            .waterfall_identity::<E>(routing, args)
+            .await
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
+            .map_err(|error| ForeignHandleError::Core(error.to_string()))
+    }
+
     /// Run an identity-tailed waterfall through this exact generation.
     #[doc(hidden)]
     pub async fn waterfall_identity<E>(
@@ -436,11 +534,8 @@ impl ForeignContext {
         E::Args: Send + 'static,
         E::Output: From<E::Args>,
     {
-        self.capability
-            .waterfall_identity::<E>(Routing::Unscoped, args)
+        self.waterfall_identity_routed::<E>(Routing::Unscoped, args)
             .await
-            .map_err(|_| ForeignHandleError::StaleGeneration)?
-            .map_err(|error| ForeignHandleError::Core(error.to_string()))
     }
 
     /// Register one runtime-named operation-polymorphic Event listener.
@@ -1845,12 +1940,19 @@ impl<E: PluginExecutor> Plugin for ForeignPlugin<E> {
                 .instantiate(definition)
                 .await
                 .map_err(ForeignPluginError::Instantiate)?;
-            let instance = Arc::new(Mutex::new(Some(instance)));
+            let instance = Arc::new(Mutex::new(InstanceSlot {
+                instance: Some(instance),
+                close_requested: false,
+            }));
             let close_owner = instance.clone();
 
             let registration = capability
                 .effect(move || async move {
-                    let instance = take_instance(&close_owner);
+                    let instance = {
+                        let mut state = close_owner.lock();
+                        state.close_requested = true;
+                        state.instance.take()
+                    };
                     match instance {
                         Some(instance) => instance.close_for_generation().await,
                         None => Ok(()),
@@ -1858,8 +1960,11 @@ impl<E: PluginExecutor> Plugin for ForeignPlugin<E> {
                 })
                 .unwrap_or(Err(EffectRegistrationError::InactiveContext));
             if let Err(error) = registration {
-                let unadmitted =
-                    take_instance(&instance).expect("no effect claimed the allocation");
+                let unadmitted = instance
+                    .lock()
+                    .instance
+                    .take()
+                    .expect("no effect claimed the allocation");
                 unadmitted
                     .close_for_generation()
                     .await
@@ -1867,39 +1972,74 @@ impl<E: PluginExecutor> Plugin for ForeignPlugin<E> {
                 return Err(ForeignPluginError::CloseRegistration(error));
             }
 
-            let mut lease = InstanceLease::take(instance);
-            lease
+            let Some(mut lease) = InstanceLease::try_take(instance) else {
+                return Err(ForeignPluginError::CloseRegistration(
+                    EffectRegistrationError::InactiveContext,
+                ));
+            };
+            let result = lease
                 .activate(ForeignContext {
                     context,
                     capability,
                 })
                 .await
-                .map_err(ForeignPluginError::Activate)
+                .map_err(ForeignPluginError::Activate);
+            lease.release_or_close().await;
+            result
         }
     }
 }
 
-fn take_instance<I>(cell: &Mutex<Option<I>>) -> Option<I> {
-    cell.lock().take()
+struct InstanceSlot<I> {
+    instance: Option<I>,
+    close_requested: bool,
 }
 
-struct InstanceLease<I> {
-    cell: Arc<Mutex<Option<I>>>,
+struct InstanceLease<I: ForeignInstance> {
+    cell: Arc<Mutex<InstanceSlot<I>>>,
     instance: Option<I>,
 }
 
-impl<I> InstanceLease<I> {
-    fn take(cell: Arc<Mutex<Option<I>>>) -> Self {
-        let instance = take_instance(&cell)
-            .expect("the lifecycle arbiter leases one foreign instance at a time");
-        Self {
+impl<I: ForeignInstance> InstanceLease<I> {
+    fn try_take(cell: Arc<Mutex<InstanceSlot<I>>>) -> Option<Self> {
+        let instance = {
+            let mut state = cell.lock();
+            if state.close_requested {
+                return None;
+            }
+            state.instance.take()?
+        };
+        Some(Self {
             cell,
             instance: Some(instance),
+        })
+    }
+
+    async fn release_or_close(mut self) {
+        let Some(instance) = self.instance.take() else {
+            return;
+        };
+        let to_close = {
+            let mut state = self.cell.lock();
+            if state.close_requested {
+                Some(instance)
+            } else {
+                let replaced = state.instance.replace(instance);
+                debug_assert!(
+                    replaced.is_none(),
+                    "the foreign instance lease is exclusive"
+                );
+                drop(replaced);
+                None
+            }
+        };
+        if let Some(instance) = to_close {
+            let _ = instance.close_for_generation().await;
         }
     }
 }
 
-impl<I> std::ops::Deref for InstanceLease<I> {
+impl<I: ForeignInstance> std::ops::Deref for InstanceLease<I> {
     type Target = I;
 
     fn deref(&self) -> &Self::Target {
@@ -1909,7 +2049,7 @@ impl<I> std::ops::Deref for InstanceLease<I> {
     }
 }
 
-impl<I> std::ops::DerefMut for InstanceLease<I> {
+impl<I: ForeignInstance> std::ops::DerefMut for InstanceLease<I> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.instance
             .as_mut()
@@ -1917,17 +2057,31 @@ impl<I> std::ops::DerefMut for InstanceLease<I> {
     }
 }
 
-impl<I> Drop for InstanceLease<I> {
+impl<I: ForeignInstance> Drop for InstanceLease<I> {
     fn drop(&mut self) {
-        let instance = self
-            .instance
-            .take()
-            .expect("the foreign instance lease returns one value");
-        let replaced = self.cell.lock().replace(instance);
-        debug_assert!(
-            replaced.is_none(),
-            "the foreign instance lease is exclusive"
-        );
-        drop(replaced);
+        let Some(instance) = self.instance.take() else {
+            return;
+        };
+        let to_close = {
+            let mut state = self.cell.lock();
+            if state.close_requested {
+                Some(instance)
+            } else {
+                let replaced = state.instance.replace(instance);
+                debug_assert!(
+                    replaced.is_none(),
+                    "the foreign instance lease is exclusive"
+                );
+                drop(replaced);
+                None
+            }
+        };
+        if let Some(instance) = to_close
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = instance.close_for_generation().await;
+            });
+        }
     }
 }

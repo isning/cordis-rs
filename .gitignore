@@ -1,4 +1,6 @@
 /target
+crates/*/fixtures/*/target/
+crates/*/fixtures/*/Cargo.lock
 **/*.rs.bk
 *.profraw
 .DS_Store
