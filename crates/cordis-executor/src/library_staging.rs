@@ -408,7 +408,7 @@ impl NativeLibraryLoader {
                 .stage_macos_symlinks(stage_dir)
                 .map_err(|err| io::Error::other(err.to_string()))?;
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _ = preloaded_runtime;
 
         let load_path = lease.path();
@@ -420,7 +420,24 @@ impl NativeLibraryLoader {
                 .map_err(|err| io::Error::other(err.to_string()))?;
             unix_lib.into()
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        let library: libloading::Library = {
+            if preloaded_runtime.is_some() {
+                // LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+                const FLAGS: u32 = 0x0000_0400 | 0x0000_1000;
+                // SAFETY: `load_path` is a validated staged or immutable library file.
+                let win_lib = unsafe {
+                    libloading::os::windows::Library::load_with_flags(load_path, FLAGS)
+                }
+                .map_err(|err| io::Error::other(err.to_string()))?;
+                win_lib.into()
+            } else {
+                // SAFETY: `load_path` is a validated staged or immutable library file.
+                unsafe { libloading::Library::new(load_path) }
+                    .map_err(|err| io::Error::other(err.to_string()))?
+            }
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let library: libloading::Library = {
             // SAFETY: `load_path` is a validated staged or immutable library file.
             unsafe { libloading::Library::new(load_path) }
