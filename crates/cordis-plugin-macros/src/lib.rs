@@ -2517,50 +2517,32 @@ fn expand_cordis_service(
                             })
                         }
                     });
-                    portable_dispatch_arms.push(quote! {
-                        #method_name_str => {
-                            #portable_decode_args
-                            let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
-                            let mut __guard = ::core::option::Option::None;
-                            let __wire: ::cordis_plugin_sdk::PluginResult<::cordis_plugin_sdk::CordisStreamWireHandle> = match __res {
-                                ::core::result::Result::Ok(__rx) => match __rx.into_wire_handle_guarded(__cordis_codec) {
-                                    ::core::result::Result::Ok((__h, __g)) => {
-                                        __guard = ::core::option::Option::Some(__g);
-                                        ::core::result::Result::Ok(__h)
-                                    }
+                    let make_arm = |decode: &proc_macro2::TokenStream| {
+                        quote! {
+                            #method_name_str => {
+                                #decode
+                                let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
+                                let mut __guard = ::core::option::Option::None;
+                                let __wire: ::cordis_plugin_sdk::PluginResult<::cordis_plugin_sdk::CordisStreamWireHandle> = match __res {
+                                    ::core::result::Result::Ok(__rx) => match __rx.into_wire_handle_guarded(__cordis_codec) {
+                                        ::core::result::Result::Ok((__h, __g)) => {
+                                            __guard = ::core::option::Option::Some(__g);
+                                            ::core::result::Result::Ok(__h)
+                                        }
+                                        ::core::result::Result::Err(__e) => ::core::result::Result::Err(__e),
+                                    },
                                     ::core::result::Result::Err(__e) => ::core::result::Result::Err(__e),
-                                },
-                                ::core::result::Result::Err(__e) => ::core::result::Result::Err(__e),
-                            };
-                            let __encoded = <::cordis_plugin_sdk::PluginResult<::cordis_plugin_sdk::CordisStreamWireHandle> as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__wire, __cordis_codec)?;
-                            if let ::core::option::Option::Some(__g) = __guard.take() {
-                                __g.disarm();
+                                };
+                                let __encoded = <::cordis_plugin_sdk::PluginResult<::cordis_plugin_sdk::CordisStreamWireHandle> as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__wire, __cordis_codec)?;
+                                if let ::core::option::Option::Some(__g) = __guard.take() {
+                                    __g.disarm();
+                                }
+                                ::core::result::Result::Ok(__encoded)
                             }
-                            ::core::result::Result::Ok(__encoded)
                         }
-                    });
-                    portable_dispatch_aligned_arms.push(quote! {
-                        #method_name_str => {
-                            #portable_decode_args_aligned
-                            let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
-                            let mut __guard = ::core::option::Option::None;
-                            let __wire: ::cordis_plugin_sdk::PluginResult<::cordis_plugin_sdk::CordisStreamWireHandle> = match __res {
-                                ::core::result::Result::Ok(__rx) => match __rx.into_wire_handle_guarded(__cordis_codec) {
-                                    ::core::result::Result::Ok((__h, __g)) => {
-                                        __guard = ::core::option::Option::Some(__g);
-                                        ::core::result::Result::Ok(__h)
-                                    }
-                                    ::core::result::Result::Err(__e) => ::core::result::Result::Err(__e),
-                                },
-                                ::core::result::Result::Err(__e) => ::core::result::Result::Err(__e),
-                            };
-                            let __encoded = <::cordis_plugin_sdk::PluginResult<::cordis_plugin_sdk::CordisStreamWireHandle> as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__wire, __cordis_codec)?;
-                            if let ::core::option::Option::Some(__g) = __guard.take() {
-                                __g.disarm();
-                            }
-                            ::core::result::Result::Ok(__encoded)
-                        }
-                    });
+                    };
+                    portable_dispatch_arms.push(make_arm(&portable_decode_args));
+                    portable_dispatch_aligned_arms.push(make_arm(&portable_decode_args_aligned));
                 } else {
                     portable_client_methods.push(quote! {
                         fn #method_ident<'__cordis>(
@@ -2583,26 +2565,20 @@ fn expand_cordis_service(
                             })
                         }
                     });
-                    portable_dispatch_arms.push(quote! {
-                        #method_name_str => {
-                            #portable_decode_args
-                            let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
-                            let (__wire, __guard) = __res.into_wire_handle_guarded(__cordis_codec)?;
-                            let __encoded = <::cordis_plugin_sdk::CordisStreamWireHandle as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__wire, __cordis_codec)?;
-                            __guard.disarm();
-                            ::core::result::Result::Ok(__encoded)
+                    let make_arm = |decode: &proc_macro2::TokenStream| {
+                        quote! {
+                            #method_name_str => {
+                                #decode
+                                let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
+                                let (__wire, __guard) = __res.into_wire_handle_guarded(__cordis_codec)?;
+                                let __encoded = <::cordis_plugin_sdk::CordisStreamWireHandle as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__wire, __cordis_codec)?;
+                                __guard.disarm();
+                                ::core::result::Result::Ok(__encoded)
+                            }
                         }
-                    });
-                    portable_dispatch_aligned_arms.push(quote! {
-                        #method_name_str => {
-                            #portable_decode_args_aligned
-                            let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
-                            let (__wire, __guard) = __res.into_wire_handle_guarded(__cordis_codec)?;
-                            let __encoded = <::cordis_plugin_sdk::CordisStreamWireHandle as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__wire, __cordis_codec)?;
-                            __guard.disarm();
-                            ::core::result::Result::Ok(__encoded)
-                        }
-                    });
+                    };
+                    portable_dispatch_arms.push(make_arm(&portable_decode_args));
+                    portable_dispatch_aligned_arms.push(make_arm(&portable_decode_args_aligned));
                 }
             } else {
                 if ret_is_plugin_result {
@@ -2638,20 +2614,17 @@ fn expand_cordis_service(
                         }
                     });
                 }
-                portable_dispatch_arms.push(quote! {
-                    #method_name_str => {
-                        #portable_decode_args
-                        let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
-                        <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__res, __cordis_codec)
+                let make_arm = |decode: &proc_macro2::TokenStream| {
+                    quote! {
+                        #method_name_str => {
+                            #decode
+                            let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
+                            <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__res, __cordis_codec)
+                        }
                     }
-                });
-                portable_dispatch_aligned_arms.push(quote! {
-                    #method_name_str => {
-                        #portable_decode_args_aligned
-                        let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
-                        <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__res, __cordis_codec)
-                    }
-                });
+                };
+                portable_dispatch_arms.push(make_arm(&portable_decode_args));
+                portable_dispatch_aligned_arms.push(make_arm(&portable_decode_args_aligned));
             }
 
             erased_methods.push(quote! {
@@ -2852,20 +2825,17 @@ fn expand_cordis_service(
                     }
                 });
             }
-            portable_dispatch_arms.push(quote! {
-                #method_name_str => {
-                    #portable_decode_args
-                    let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*);
-                    <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__res, __cordis_codec)
+            let make_arm = |decode: &proc_macro2::TokenStream| {
+                quote! {
+                    #method_name_str => {
+                        #decode
+                        let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*);
+                        <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__res, __cordis_codec)
+                    }
                 }
-            });
-            portable_dispatch_aligned_arms.push(quote! {
-                #method_name_str => {
-                    #portable_decode_args_aligned
-                    let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*);
-                    <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__res, __cordis_codec)
-                }
-            });
+            };
+            portable_dispatch_arms.push(make_arm(&portable_decode_args));
+            portable_dispatch_aligned_arms.push(make_arm(&portable_decode_args_aligned));
 
             erased_methods.push(quote! {
                 fn #method_ident(&self, #(#arg_decls),*) -> #ret_ty;

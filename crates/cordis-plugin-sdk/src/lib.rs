@@ -4048,16 +4048,18 @@ impl Context {
                         let handler = Arc::clone(&handler);
                         async move {
                             let wire_codec = wire_codec_from_mask(payload.codec)?;
-                            let aligned = AlignedBytes16::from_wire_bytes(payload.bytes);
-                            let args: E::Args =
-                                decode_serde_event(wire_codec.to_abi_tag(), aligned.as_slice())?;
+                            let args: E::Args = decode_serde_event(
+                                wire_codec.to_abi_tag(),
+                                payload.bytes.as_slice(),
+                            )?;
                             handler(args).await
                         }
                     },
                 );
                 register_core_wire_listener(inner, E::NAME, SERDE_EVENT_CODEC_MASK, listener, options)
             }
-            ContextBackend::Stabby(_) => self.register_bridged_event(
+            ContextBackend::Stabby(host) => Self::register_bridged_event(
+                host,
                 E::NAME,
                 cordis_plugin_abi::c_abi_v1::ROLE_OBSERVER,
                 listener_options_flags(options),
@@ -4138,17 +4140,16 @@ impl Context {
                         }
                     },
                 );
-                inner
-                    .on_wire_with(
-                        E::NAME,
-                        cordis_plugin_abi::c_abi_v1::CODEC_BIT_RKYV,
-                        listener,
-                        options,
-                    )
-                    .map(|_| ())
-                    .map_err(|e| PluginError::with_code("cordis/event-register", e.to_string()))
+                register_core_wire_listener(
+                    inner,
+                    E::NAME,
+                    cordis_plugin_abi::c_abi_v1::CODEC_BIT_RKYV,
+                    listener,
+                    options,
+                )
             }
-            ContextBackend::Stabby(_) => self.register_bridged_event(
+            ContextBackend::Stabby(host) => Self::register_bridged_event(
+                host,
                 E::NAME,
                 cordis_plugin_abi::c_abi_v1::ROLE_OBSERVER,
                 listener_options_flags(options),
@@ -4238,7 +4239,8 @@ impl Context {
                     options,
                 )
             }
-            ContextBackend::Stabby(_) => self.register_bridged_event(
+            ContextBackend::Stabby(host) => Self::register_bridged_event(
+                host,
                 E::NAME,
                 cordis_plugin_abi::c_abi_v1::ROLE_OBSERVER,
                 listener_options_flags(options),
@@ -4309,16 +4311,17 @@ impl Context {
                         async move {
                             let wire_codec = wire_codec_from_mask(payload.codec)?;
                             let codec_tag = wire_codec.to_abi_tag();
-                            let aligned = AlignedBytes16::from_wire_bytes(payload.bytes);
-                            let args: E::Args = decode_serde_event(codec_tag, aligned.as_slice())?;
+                            let args: E::Args =
+                                decode_serde_event(codec_tag, payload.bytes.as_slice())?;
                             match handler(args).await? {
                                 Some(out) => {
                                     let bytes = encode_serde_event(codec_tag, &out)?;
                                     Ok::<_, PluginError>(Some(
                                         cordis_core::event::OpaqueWirePayload {
                                             codec: payload.codec,
-                                            bytes: AlignedBytes16::from_vec(bytes)
-                                                .into_wire_bytes(),
+                                            bytes: cordis_core::event::WireBytes::Owned(Arc::new(
+                                                bytes,
+                                            )),
                                             origin_tag: payload.origin_tag,
                                         },
                                     ))
@@ -4330,7 +4333,8 @@ impl Context {
                 );
                 register_core_wire_listener(inner, E::NAME, SERDE_EVENT_CODEC_MASK, listener, options)
             }
-            ContextBackend::Stabby(_) => self.register_bridged_event(
+            ContextBackend::Stabby(host) => Self::register_bridged_event(
+                host,
                 E::NAME,
                 cordis_plugin_abi::c_abi_v1::ROLE_RESPONDER,
                 listener_options_flags(options),
@@ -4401,13 +4405,13 @@ impl Context {
                         async move {
                             let wire_codec = wire_codec_from_mask(payload.codec)?;
                             let codec_tag = wire_codec.to_abi_tag();
-                            let aligned = AlignedBytes16::from_wire_bytes(payload.bytes);
-                            let args: E::Args = decode_serde_event(codec_tag, aligned.as_slice())?;
+                            let args: E::Args =
+                                decode_serde_event(codec_tag, payload.bytes.as_slice())?;
                             let mapped = handler(args).await?;
                             let bytes = encode_serde_event(codec_tag, &mapped)?;
                             Ok::<_, PluginError>(cordis_core::event::OpaqueWirePayload {
                                 codec: payload.codec,
-                                bytes: AlignedBytes16::from_vec(bytes).into_wire_bytes(),
+                                bytes: cordis_core::event::WireBytes::Owned(Arc::new(bytes)),
                                 origin_tag: payload.origin_tag,
                             })
                         }
@@ -4415,7 +4419,8 @@ impl Context {
                 );
                 register_core_wire_listener(inner, E::NAME, SERDE_EVENT_CODEC_MASK, listener, options)
             }
-            ContextBackend::Stabby(_) => self.register_bridged_event(
+            ContextBackend::Stabby(host) => Self::register_bridged_event(
+                host,
                 E::NAME,
                 cordis_plugin_abi::c_abi_v1::ROLE_MAPPER,
                 listener_options_flags(options),
@@ -4482,8 +4487,8 @@ impl Context {
                         async move {
                             let wire_codec = wire_codec_from_mask(payload.codec)?;
                             let codec_tag = wire_codec.to_abi_tag();
-                            let aligned = AlignedBytes16::from_wire_bytes(payload.bytes);
-                            let args: E::Args = decode_serde_event(codec_tag, aligned.as_slice())?;
+                            let args: E::Args =
+                                decode_serde_event(codec_tag, payload.bytes.as_slice())?;
                             let sdk_next = SdkNext::from_core(
                                 next,
                                 codec_tag,
@@ -4494,7 +4499,7 @@ impl Context {
                             let bytes = encode_serde_event(codec_tag, &out)?;
                             Ok::<_, PluginError>(cordis_core::event::OpaqueWirePayload {
                                 codec: payload.codec,
-                                bytes: AlignedBytes16::from_vec(bytes).into_wire_bytes(),
+                                bytes: cordis_core::event::WireBytes::Owned(Arc::new(bytes)),
                                 origin_tag: payload.origin_tag,
                             })
                         }
@@ -4502,7 +4507,8 @@ impl Context {
                 );
                 register_core_wire_listener(inner, E::NAME, SERDE_EVENT_CODEC_MASK, listener, options)
             }
-            ContextBackend::Stabby(_) => self.register_bridged_event(
+            ContextBackend::Stabby(host) => Self::register_bridged_event(
+                host,
                 E::NAME,
                 cordis_plugin_abi::c_abi_v1::ROLE_AROUND,
                 listener_options_flags(options),
@@ -4533,10 +4539,7 @@ impl Context {
     fn query_event_codec_mask(&self, event_name: &str) -> u8 {
         match &self.backend {
             #[cfg(feature = "host-static")]
-            ContextBackend::Core { inner, .. } => inner
-                .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
-                .map(|b| b.ops().event_codec_mask(inner, event_name))
-                .unwrap_or_else(|_| inner.event_wire_codec_mask(event_name)),
+            ContextBackend::Core { inner, .. } => inner.event_wire_codec_mask(event_name),
             ContextBackend::Stabby(host) => unsafe { host_vtable(host) }
                 .map(|vt| {
                     (vt.event_codec_mask)(host.host_data, event_name.as_ptr(), event_name.len())
@@ -4741,17 +4744,11 @@ impl Context {
                     .map_err(|e| PluginError::with_code("cordis/event-register", e.to_string()))
             }
             ContextBackend::Stabby(host) => {
-                type ErasedPrefixHandler = Box<
-                    dyn Fn(
-                            String,
-                            u8,
-                            AlignedBytes16,
-                            Option<u64>,
-                        ) -> Pin<Box<dyn Future<Output = PluginResult> + Send>>
-                        + Send
-                        + Sync,
-                >;
-                extern "C" fn trampoline(
+                struct PrefixListenerState<F> {
+                    handler: F,
+                    host_perm: Option<crate::permissions::OwnedHostPermissionCheck>,
+                }
+                extern "C" fn trampoline<F, Fut>(
                     state: *mut core::ffi::c_void,
                     name_ptr: *const u8,
                     name_len: usize,
@@ -4763,7 +4760,11 @@ impl Context {
                 ) -> cordis_plugin_abi::stabby_v1::stabby::future::DynFuture<
                     'static,
                     cordis_plugin_abi::stabby_v1::AbiStatus,
-                > {
+                >
+                where
+                    F: Fn(String, u8, AlignedBytes16, Option<u64>) -> Fut + Send + Sync + 'static,
+                    Fut: Future<Output = PluginResult> + Send + 'static,
+                {
                     use cordis_plugin_abi::stabby_v1::{AbiStatus, into_status_future};
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if state.is_null() {
@@ -4796,7 +4797,7 @@ impl Context {
                             }
                         };
                         let tag = (has_origin_tag != 0).then_some(origin_tag);
-                        let state_ref = unsafe { &*(state as *const PrefixListenerState) };
+                        let state_ref = unsafe { &*(state as *const PrefixListenerState<F>) };
                         let call_perm = state_ref
                             .host_perm
                             .as_ref()
@@ -4832,22 +4833,15 @@ impl Context {
                         }
                     }
                 }
-                struct PrefixListenerState {
-                    handler: ErasedPrefixHandler,
-                    host_perm: Option<crate::permissions::OwnedHostPermissionCheck>,
-                }
                 let host_perm =
                     unsafe { crate::permissions::RawHostPermissionCheck::from_host(host) }
                         .and_then(crate::permissions::OwnedHostPermissionCheck::from_raw);
-                let erased: ErasedPrefixHandler = Box::new(move |name, codec, payload, tag| {
-                    Box::pin(handler(name, codec, payload, tag))
-                });
                 let raw_state = Box::into_raw(Box::new(PrefixListenerState {
-                    handler: erased,
+                    handler,
                     host_perm,
                 })) as *mut core::ffi::c_void;
                 let Some(vtable) = (unsafe { host_vtable(host) }) else {
-                    crate::__private::drop_boxed_state::<PrefixListenerState>(raw_state);
+                    crate::__private::drop_boxed_state::<PrefixListenerState<F>>(raw_state);
                     return Err(PluginError::with_code(
                         "cordis/invalid-host",
                         "null host vtable",
@@ -4861,8 +4855,8 @@ impl Context {
                     flags,
                     codec_mask,
                     raw_state,
-                    trampoline,
-                    crate::__private::drop_boxed_state::<PrefixListenerState>,
+                    trampoline::<F, Fut>,
+                    crate::__private::drop_boxed_state::<PrefixListenerState<F>>,
                 );
                 if status == cordis_plugin_abi::c_abi_v1::STATUS_OK {
                     Ok(())
@@ -5127,7 +5121,7 @@ impl Context {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn register_bridged_event<F, Fut>(
-        &self,
+        host: &cordis_plugin_abi::stabby_v1::AbiHostContext,
         event_name: &str,
         role: u8,
         flags: u8,
@@ -5147,27 +5141,12 @@ impl Context {
             + Send
             + 'static,
     {
-        type ErasedEventHandler = Box<
-            dyn Fn(
-                    u8,
-                    AlignedBytes16,
-                    Option<RawNextInvoker>,
-                ) -> Pin<
-                    Box<
-                        dyn Future<
-                                Output = PluginResult<cordis_plugin_abi::stabby_v1::AbiBytesResult>,
-                            > + Send,
-                    >,
-                > + Send
-                + Sync,
-        >;
-
-        struct BridgedEventState {
-            handler: ErasedEventHandler,
+        struct BridgedEventState<F> {
+            handler: F,
             host_perm: Option<crate::permissions::OwnedHostPermissionCheck>,
         }
 
-        extern "C" fn trampoline(
+        extern "C" fn trampoline<F, Fut>(
             state: *mut core::ffi::c_void,
             codec: u8,
             payload_ptr: *const u8,
@@ -5188,7 +5167,20 @@ impl Context {
         ) -> cordis_plugin_abi::stabby_v1::stabby::future::DynFuture<
             'static,
             cordis_plugin_abi::stabby_v1::AbiBytesResult,
-        > {
+        >
+        where
+            F: Fn(
+                    u8,
+                    AlignedBytes16,
+                    Option<RawNextInvoker>,
+                ) -> Fut
+                + Send
+                + Sync
+                + 'static,
+            Fut: Future<Output = PluginResult<cordis_plugin_abi::stabby_v1::AbiBytesResult>>
+                + Send
+                + 'static,
+        {
             use cordis_plugin_abi::stabby_v1::{AbiBytesResult, into_bytes_future};
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let next = match next_fn {
@@ -5228,7 +5220,7 @@ impl Context {
                         });
                     }
                 };
-                let state_ref = unsafe { &*(state as *const BridgedEventState) };
+                let state_ref = unsafe { &*(state as *const BridgedEventState<F>) };
                 let call_perm = state_ref
                     .host_perm
                     .as_ref()
@@ -5269,77 +5261,39 @@ impl Context {
             })
         }
 
-        let drop_handler = crate::__private::drop_boxed_state::<BridgedEventState>;
-
-        let host_perm = match &self.backend {
-            #[cfg(feature = "host-static")]
-            ContextBackend::Core { .. } => None,
-            ContextBackend::Stabby(host) => {
-                unsafe { crate::permissions::RawHostPermissionCheck::from_host(host) }
-                    .and_then(crate::permissions::OwnedHostPermissionCheck::from_raw)
-            }
-        };
-        let erased: ErasedEventHandler =
-            Box::new(move |codec, payload, next| Box::pin(handler(codec, payload, next)));
+        let drop_handler = crate::__private::drop_boxed_state::<BridgedEventState<F>>;
+        let host_perm = unsafe { crate::permissions::RawHostPermissionCheck::from_host(host) }
+            .and_then(crate::permissions::OwnedHostPermissionCheck::from_raw);
         let raw_state = Box::into_raw(Box::new(BridgedEventState {
-            handler: erased,
+            handler,
             host_perm,
         })) as *mut core::ffi::c_void;
 
-        match &self.backend {
-            #[cfg(feature = "host-static")]
-            ContextBackend::Core { inner, .. } => {
-                let bridge = match inner
-                    .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
-                {
-                    Ok(b) => b,
-                    Err(e) => {
-                        drop_handler(raw_state);
-                        return Err(PluginError::with_code("cordis/bridge-missing", e.to_string()));
-                    }
-                };
-                if let Err(err) = bridge.ops().register_event(
-                    inner,
-                    event_name,
-                    role,
-                    flags,
-                    codec_mask,
-                    raw_state,
-                    trampoline,
-                    drop_handler,
-                ) {
-                    return Err(PluginError::with_code("cordis/event-register", err));
-                }
-                Ok(())
-            }
-            ContextBackend::Stabby(host) => {
-                let Some(vtable) = (unsafe { host_vtable(host) }) else {
-                    drop_handler(raw_state);
-                    return Err(PluginError::with_code(
-                        "cordis/invalid-host",
-                        "null host vtable",
-                    ));
-                };
-                let status = (vtable.register_event_listener)(
-                    host.host_data,
-                    event_name.as_ptr(),
-                    event_name.len(),
-                    role,
-                    flags,
-                    codec_mask,
-                    raw_state,
-                    trampoline,
-                    drop_handler,
-                );
-                if status == cordis_plugin_abi::c_abi_v1::STATUS_OK {
-                    Ok(())
-                } else {
-                    Err(PluginError::with_code(
-                        "cordis/event-register",
-                        format!("host rejected event listener registration (status {status})"),
-                    ))
-                }
-            }
+        let Some(vtable) = (unsafe { host_vtable(host) }) else {
+            drop_handler(raw_state);
+            return Err(PluginError::with_code(
+                "cordis/invalid-host",
+                "null host vtable",
+            ));
+        };
+        let status = (vtable.register_event_listener)(
+            host.host_data,
+            event_name.as_ptr(),
+            event_name.len(),
+            role,
+            flags,
+            codec_mask,
+            raw_state,
+            trampoline::<F, Fut>,
+            drop_handler,
+        );
+        if status == cordis_plugin_abi::c_abi_v1::STATUS_OK {
+            Ok(())
+        } else {
+            Err(PluginError::with_code(
+                "cordis/event-register",
+                format!("host rejected event listener registration (status {status})"),
+            ))
         }
     }
 }
@@ -5591,14 +5545,13 @@ impl<E: event::Event> SdkNext<E> {
                 let out = next
                     .call(cordis_core::event::OpaqueWirePayload {
                         codec: codec_bit,
-                        bytes: AlignedBytes16::from_vec(payload).into_wire_bytes(),
+                        bytes: cordis_core::event::WireBytes::Owned(Arc::new(payload)),
                         origin_tag,
                     })
                     .await
                     .map_err(|e| PluginError::with_code("cordis/event-around", e.to_string()))?;
                 let out_codec = wire_codec_from_mask(out.codec)?;
-                let aligned = AlignedBytes16::from_wire_bytes(out.bytes);
-                decode_serde_event(out_codec.to_abi_tag(), aligned.as_slice())
+                decode_serde_event(out_codec.to_abi_tag(), out.bytes.as_slice())
             }
             SdkNextInner::Stabby(mut raw) => {
                 let ctx = core::mem::replace(&mut raw.ctx, core::ptr::null_mut());
