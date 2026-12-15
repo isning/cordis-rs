@@ -1276,9 +1276,21 @@ impl PluginResolver for UnifiedArtifactResolver {
                 Ok(Some(prepared))
             }
             ArtifactKind::CAbiCdylib => {
-                if selected_runtime_deps.is_some() && self.host_env.runtime_store().is_none() {
-                    return Err(ArtifactRoutingError::RuntimeStoreMissing { path });
-                }
+                let preloaded_runtime = match (
+                    selected_runtime_deps.as_ref(),
+                    self.host_env.runtime_store(),
+                ) {
+                    (Some(deps), Some(store)) => Some(store.preload(deps).map_err(|err| {
+                        ArtifactRoutingError::CAbiLoad {
+                            path: path.clone(),
+                            message: format!("failed to preload runtime_deps: {err}"),
+                        }
+                    })?),
+                    (Some(_), None) => {
+                        return Err(ArtifactRoutingError::RuntimeStoreMissing { path });
+                    }
+                    (None, _) => None,
+                };
                 let compiled_checker = ensure_default_checker(
                     compiled_checker,
                     permission_store.as_ref(),
@@ -1296,6 +1308,9 @@ impl PluginResolver for UnifiedArtifactResolver {
                 let mut def = CAbiDefinition::from_path(&key, load_path)
                     .with_config_bytes(config_bytes)
                     .with_unload_policy(self.c_abi_unload_policy);
+                if let Some(preloaded) = preloaded_runtime {
+                    def = def.with_preloaded_runtime(preloaded);
+                }
                 if let Some(checker) = compiled_checker {
                     def = def.with_authority(Arc::new(PluginAuthority::new(checker)));
                 } else {

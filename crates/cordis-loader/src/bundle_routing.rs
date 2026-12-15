@@ -27,6 +27,8 @@ pub const HOST_SUPPORTED_CAPS: &[&str] = &[
     "cordis:plugin/host@0.1.0",
     "cordis:plugin/host@0.2.0",
     "cordis:plugin@0.2.0",
+    "cordis:plugin/host@0.3.0",
+    "cordis:plugin@0.3.0",
 ];
 
 pub(crate) const MAX_BUNDLE_MANIFEST_BYTES: u64 = cordis_bundle::MAX_BUNDLE_MANIFEST_BYTES;

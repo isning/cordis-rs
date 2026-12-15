@@ -49,6 +49,9 @@ impl LoadRollbackGuard {
 
     #[cfg(feature = "internal-api")]
     pub(crate) fn push_fiber(&mut self, fiber: FiberHandle) {
+        if let Some(domain) = fiber.executor_domain() {
+            self.runtime_domains.push(domain);
+        }
         self.extra_fibers.push(fiber);
     }
 
@@ -56,9 +59,9 @@ impl LoadRollbackGuard {
     pub(crate) fn take_single_fiber(&mut self) -> Option<FiberHandle> {
         let fiber = self.extra_fibers.pop();
         if self.extra_fibers.is_empty()
-            && self.runtime_domains.is_empty()
             && self.entries.as_ref().is_none_or(Vec::is_empty)
         {
+            self.runtime_domains.clear();
             self.armed = false;
         }
         fiber

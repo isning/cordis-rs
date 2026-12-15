@@ -39,6 +39,7 @@ use crate::foreign::{
 use crate::library_staging::{
     NativeLibraryLoader, NativeUnloadPolicy, StagePolicy, StagedFileLease,
 };
+use crate::runtime_store::PreloadedRuntime;
 use crate::wasi_permissions::{check_authority_capability, default_restricted_authority};
 
 /// Function signature for guest allocator `cordis_alloc`.
@@ -133,9 +134,10 @@ pub enum CAbiLoadError {
 /// Shared loaded C ABI dynamic library handle that can be reused across
 /// multiple [`CAbiInstance`]s with 1 staging and 1 `dlopen` (`AP-38` / `DR2-C2`).
 pub struct LoadedCAbiLibrary {
-    // Drop `library` before `staged_lease` so `dlclose` completes before the
-    // staged copy is removed under `UnloadOnDrop`.
+    // Drop `library` before `preloaded_runtime` and `staged_lease` so `dlclose`
+    // completes while the shared runtime and staged copy are still alive.
     library: Option<Library>,
+    preloaded_runtime: Option<Arc<PreloadedRuntime>>,
     staged_lease: Arc<StagedFileLease>,
     unload_policy: CAbiUnloadPolicy,
     alloc: CordisAllocFn,
@@ -166,6 +168,11 @@ impl Drop for LoadedCAbiLibrary {
             &self.staged_lease,
             self.unload_policy,
         );
+        if self.unload_policy == CAbiUnloadPolicy::RetainMapping
+            && let Some(runtime) = self.preloaded_runtime.take()
+        {
+            std::mem::forget(runtime);
+        }
     }
 }
 
@@ -178,6 +185,11 @@ impl LoadedCAbiLibrary {
     /// Returns the underlying shared [`StagedFileLease`].
     pub fn staged_lease(&self) -> &Arc<StagedFileLease> {
         &self.staged_lease
+    }
+
+    /// Returns the shared [`Arc<PreloadedRuntime>`] lease bound to this library, if any.
+    pub fn preloaded_runtime(&self) -> Option<&Arc<PreloadedRuntime>> {
+        self.preloaded_runtime.as_ref()
     }
 
     /// Returns whether the library exported the optional `cordis_service_dispatch` symbol.
@@ -195,6 +207,8 @@ pub struct CAbiDefinition {
     pub library_path: PathBuf,
     /// Optional preloaded shared library reused across multiple instances (`AP-38`).
     pub preloaded_library: Option<Arc<LoadedCAbiLibrary>>,
+    /// Optional preloaded shared runtime lease retained for the lifetime of the loaded library.
+    pub preloaded_runtime: Option<Arc<PreloadedRuntime>>,
     /// Optional serialized JSON config bytes passed to `cordis_plugin_entry`.
     pub config_bytes: Vec<u8>,
     /// Declared `cordis-core` Service injection dependencies.
@@ -219,6 +233,7 @@ impl CAbiDefinition {
             name,
             library_path: library_path.as_ref().to_path_buf(),
             preloaded_library: None,
+            preloaded_runtime: None,
             config_bytes: Vec::new(),
             inject: InjectSpec::none(),
             stage_policy: StagePolicy::default(),
@@ -237,6 +252,7 @@ impl CAbiDefinition {
         Self {
             name,
             library_path: library.staged_path().to_path_buf(),
+            preloaded_runtime: library.preloaded_runtime().cloned(),
             preloaded_library: Some(library),
             config_bytes: Vec::new(),
             inject: InjectSpec::none(),
@@ -273,6 +289,13 @@ impl CAbiDefinition {
     /// Override the fail-closed [`PluginAuthority`] governing `c_abi_v1` hostcalls.
     pub fn with_authority(mut self, authority: Arc<PluginAuthority>) -> Self {
         self.authority = authority;
+        self
+    }
+
+    /// Attach a shared [`Arc<PreloadedRuntime>`] lease so the preloaded runtime stays
+    /// alive for the lifetime of the loaded C ABI dynamic library.
+    pub fn with_preloaded_runtime(mut self, runtime: Arc<PreloadedRuntime>) -> Self {
+        self.preloaded_runtime = Some(runtime);
         self
     }
 }
@@ -873,6 +896,18 @@ impl CAbiExecutor {
         stage_policy: StagePolicy,
         unload_policy: CAbiUnloadPolicy,
     ) -> Result<Arc<LoadedCAbiLibrary>, CAbiLoadError> {
+        Self::load_library_with_runtime(library_path, stage_policy, unload_policy, None)
+    }
+
+    /// Stage and `dlopen` a C ABI dynamic library bound to an optional shared
+    /// [`Arc<PreloadedRuntime>`] lease so the preloaded runtime stays mapped for
+    /// the lifetime of the loaded library.
+    pub fn load_library_with_runtime(
+        library_path: impl AsRef<Path>,
+        stage_policy: StagePolicy,
+        unload_policy: CAbiUnloadPolicy,
+        preloaded_runtime: Option<Arc<PreloadedRuntime>>,
+    ) -> Result<Arc<LoadedCAbiLibrary>, CAbiLoadError> {
         let library_path = library_path.as_ref();
         let (lib, staged_lease) =
             NativeLibraryLoader::load(library_path, stage_policy, None).map_err(|e| {
@@ -884,16 +919,23 @@ impl CAbiExecutor {
 
         struct LoaderGuard {
             lib: Option<Library>,
+            preloaded_runtime: Option<Arc<PreloadedRuntime>>,
             lease: Arc<StagedFileLease>,
             policy: CAbiUnloadPolicy,
         }
         impl Drop for LoaderGuard {
             fn drop(&mut self) {
                 NativeLibraryLoader::finalize_drop(self.lib.take(), &self.lease, self.policy);
+                if self.policy == CAbiUnloadPolicy::RetainMapping
+                    && let Some(runtime) = self.preloaded_runtime.take()
+                {
+                    std::mem::forget(runtime);
+                }
             }
         }
         let mut guard = LoaderGuard {
             lib: Some(lib),
+            preloaded_runtime,
             lease: staged_lease,
             policy: unload_policy,
         };
@@ -934,9 +976,11 @@ impl CAbiExecutor {
         };
 
         let library = guard.lib.take();
+        let preloaded_runtime = guard.preloaded_runtime.take();
         let staged_lease = Arc::clone(&guard.lease);
         Ok(Arc::new(LoadedCAbiLibrary {
             library,
+            preloaded_runtime,
             staged_lease,
             unload_policy,
             alloc,
@@ -985,7 +1029,12 @@ impl PluginExecutor for CAbiExecutor {
     fn prepare(&self, config: Self::Config) -> Result<Self::Definition, Self::Error> {
         let library = match &config.preloaded_library {
             Some(existing) => Arc::clone(existing),
-            None => Self::load_library(&config.library_path, config.stage_policy, config.unload_policy)?,
+            None => Self::load_library_with_runtime(
+                &config.library_path,
+                config.stage_policy,
+                config.unload_policy,
+                config.preloaded_runtime.clone(),
+            )?,
         };
         Ok(PreparedCAbiDefinition {
             definition: config,
