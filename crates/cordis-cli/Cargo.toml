@@ -13,14 +13,14 @@ name = "cordis"
 path = "src/main.rs"
 
 [dependencies]
+cordis-bundle = { workspace = true, features = ["http-fetch"] }
 cordis-permissions.workspace = true
-cordis-plugin-abi.workspace = true
+cordis-permissions-contract = { workspace = true, features = ["serde"] }
 object = { version = "0.36.7", default-features = false, features = ["read_core", "elf", "macho", "pe"] }
 rustc-demangle = "0.1.28"
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 
 [lints]
