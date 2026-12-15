@@ -13,8 +13,10 @@ readme = "README.md"
 [features]
 default = []
 internal-api = ["dep:futures", "dep:parking_lot", "dep:tokio"]
+package-catalog = ["dep:cordis-package", "dep:sha2"]
 embedded-bun = ["polyglot-routing", "cordis-executor/embedded-bun"]
 polyglot-routing = [
+    "package-catalog",
     "dep:cordis-bundle",
     "dep:cordis-executor",
     "dep:cordis-permissions",
@@ -35,6 +37,7 @@ polyglot-routing = [
 cordis-bundle = { workspace = true, optional = true }
 cordis-core = { workspace = true, features = ["internal-api"] }
 cordis-executor = { workspace = true, features = ["experimental-foreign"], optional = true }
+cordis-package = { workspace = true, optional = true }
 cordis-permissions = { workspace = true, optional = true }
 cordis-permissions-contract = { workspace = true, features = ["serde"], optional = true }
 cordis-plugin-abi = { workspace = true, optional = true }
@@ -82,3 +85,7 @@ required-features = ["polyglot-routing"]
 [[test]]
 name = "thousand_plugin_rss_gate"
 required-features = ["polyglot-routing"]
+
+[[test]]
+name = "catalog_load_plan"
+required-features = ["package-catalog"]

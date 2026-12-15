@@ -553,9 +553,21 @@ async fn unified_plan_routes_all_artifact_lanes_and_drains_cleanly() {
     assert_eq!(detect_artifact_kind(&wasm_comp_path).unwrap(), ArtifactKind::WasmComponent);
     assert_eq!(detect_artifact_kind(&js_path).unwrap(), ArtifactKind::JsPackage);
 
-    // 2. Wire one UnifiedArtifactResolver
+    // 2. Wire one UnifiedArtifactResolver with Standard permission preset
+    let perm_cfg = cordis_loader::permissions_host::HostPermissionsConfig::from_toml_str(
+        "[permissions]\npreset = \"standard\"\n",
+    )
+    .expect("parse standard permission config");
+    let perm_store = Arc::new(parking_lot::RwLock::new(
+        cordis_loader::permissions_host::HostPermissionStore::open(
+            dir.path().join("cordis.permissions.lock.json"),
+            perm_cfg,
+        )
+        .expect("open standard permission store"),
+    ));
     let resolver = UnifiedArtifactResolver::new()
         .expect("init resolver")
+        .with_permission_store(perm_store, dir.path().join("containers"))
         .with_stabby_unload_policy(StabbyUnloadPolicy::RetainMapping)
         .with_c_abi_unload_policy(CAbiUnloadPolicy::UnloadOnDrop);
 

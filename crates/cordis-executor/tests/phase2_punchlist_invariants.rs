@@ -28,9 +28,39 @@ use cordis_core::codec::WireCodecMask;
 use cordis_core::event::{ListenerOptions, OpaqueWirePayload};
 use cordis_core::service::{PortableContract, ServiceName};
 use cordis_core::{Context as CoreContext, Plugin, PreparedPlugin};
+
+fn standard_test_authority(
+    plugin_id: &str,
+    extra_allow: &[&str],
+) -> Arc<cordis_permissions::PluginAuthority> {
+    let allow: std::collections::BTreeSet<String> = ["event:query", "event:waterfall"]
+        .into_iter()
+        .chain(extra_allow.iter().copied())
+        .map(str::to_owned)
+        .collect();
+    let policy = cordis_permissions::PermissionPolicyConfig {
+        preset: cordis_permissions::PermissionPreset::Standard,
+        allow,
+        ..Default::default()
+    };
+    let grant = cordis_permissions::PermissionGrant::compile(
+        plugin_id,
+        &cordis_plugin_abi::v1::PermissionEntitlements::default(),
+        None,
+        &policy,
+        cordis_plugin_abi::v1::ContainerDirs {
+            data_dir: std::path::PathBuf::new(),
+            cache_dir: std::path::PathBuf::new(),
+            tmp_dir: std::path::PathBuf::new(),
+        },
+    )
+    .expect("compile standard test grant");
+    Arc::new(cordis_permissions::PluginAuthority::from_grant(grant))
+}
+
 use cordis_executor::{
     CodecId, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
-    WasmAllocationMode, WasmCapabilityGrant, WasmComponentDefinition, WasmResourceLimits,
+    WasmAllocationMode, WasmComponentDefinition, WasmResourceLimits,
     WasmtimeExecutor, bind_codec_service, install_native_bridge,
 };
 use cordis_plugin_abi::bytes::{AbiBytes, AbiStr};
@@ -691,7 +721,7 @@ async fn item1_wasm_context_handle_realms_child_scope_and_zero_leaks() {
     let bytes = build_item1_context_routing_component();
     let def = WasmComponentDefinition::from_bytes("item1.ctx", "item1.ctx", bytes)
         .expect("valid item1 component")
-        .with_capabilities(WasmCapabilityGrant::all_standard());
+        .with_authority(standard_test_authority("item1.ctx", &[]));
 
     let handle = root
         .spawn(executor.prepare_plugin(def).expect("prepare item1"))
@@ -1313,7 +1343,7 @@ async fn item2_cordis_stream_cross_abi_backpressure_and_restart_cleanup() {
     let wasm_def =
         WasmComponentDefinition::from_bytes("item2.wasm.feed", "item2.wasm.feed", wasm_bytes)
             .expect("valid wasm stream def")
-            .with_capabilities(WasmCapabilityGrant::all_standard());
+            .with_authority(standard_test_authority("item2.wasm.feed", &[]));
     let wasm_handle = root
         .spawn(executor.prepare_plugin(wasm_def).expect("prepare wasm feed"))
         .await
@@ -1970,7 +2000,7 @@ async fn item5_wasm_pooling_100_hibernate_rehydrate_cycles_zero_slot_leaks() {
     let bytes = build_item5_hibernatable_component();
     let def = WasmComponentDefinition::from_bytes("item5.pool", "item5.pool", bytes)
         .expect("valid item5 def")
-        .with_capabilities(WasmCapabilityGrant::all_standard())
+        .with_authority(standard_test_authority("item5.pool", &[]))
         .with_hibernatable(true);
 
     let handle = root

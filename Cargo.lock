@@ -1218,6 +1218,7 @@ dependencies = [
  "cordis-bundle",
  "cordis-core",
  "cordis-executor",
+ "cordis-package",
  "cordis-permissions",
  "cordis-permissions-contract",
  "cordis-plugin-abi",
@@ -1241,8 +1242,6 @@ dependencies = [
 name = "cordis-package"
 version = "0.6.1"
 dependencies = [
- "cordis-core",
- "cordis-loader",
  "oxc_allocator",
  "oxc_module_lexer",
  "oxc_parser",
@@ -1250,7 +1249,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]

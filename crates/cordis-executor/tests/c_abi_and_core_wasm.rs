@@ -22,6 +22,36 @@ use cordis_executor::{
 };
 use parking_lot::Mutex;
 
+fn standard_test_authority(
+    plugin_id: &str,
+    extra_allow: &[&str],
+) -> Arc<cordis_permissions::PluginAuthority> {
+    let allow: std::collections::BTreeSet<String> = ["event:query", "event:waterfall"]
+        .into_iter()
+        .chain(extra_allow.iter().copied())
+        .map(str::to_owned)
+        .collect();
+    let policy = cordis_permissions::PermissionPolicyConfig {
+        preset: cordis_permissions::PermissionPreset::Standard,
+        allow,
+        ..Default::default()
+    };
+    let grant = cordis_permissions::PermissionGrant::compile(
+        plugin_id,
+        &cordis_plugin_abi::v1::PermissionEntitlements::default(),
+        None,
+        &policy,
+        cordis_plugin_abi::v1::ContainerDirs {
+            data_dir: std::path::PathBuf::new(),
+            cache_dir: std::path::PathBuf::new(),
+            tmp_dir: std::path::PathBuf::new(),
+        },
+    )
+    .expect("compile standard test grant");
+    Arc::new(cordis_permissions::PluginAuthority::from_grant(grant))
+}
+
+
 /// Minimal host-side Rust Portable Service (`rust.host.math`) accepting CBOR
 /// or JSON `{"a":N,"b":M}` and returning `{"sum":N+M}` in the same codec.
 struct RustMathHostExecutor {
@@ -434,7 +464,27 @@ CORDIS_TEST_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg
 
     // Load and spawn C `.so` plugin
     let c_exec = CAbiExecutor::new();
+    // First verify fail-closed default authority denies privileged C ABI hostcalls
+    // (`STATUS_PERMISSION_DENIED`) before granting standard capabilities.
+    let denied_c_def = CAbiDefinition::from_path("c.echo.denied", &so_path)
+        .with_unload_policy(CAbiUnloadPolicy::UnloadOnDrop);
+    let denied_err = root
+        .spawn(c_exec.prepare_plugin(denied_c_def).expect("prepare denied C plugin"))
+        .await
+        .expect_err("default restricted authority must deny C ABI hostcalls");
+    assert!(
+        denied_err.to_string().contains(&format!(
+            "status {}",
+            cordis_plugin_abi::c_abi_v1::STATUS_PERMISSION_DENIED
+        )),
+        "expected STATUS_PERMISSION_DENIED ({}), got: {denied_err}",
+        cordis_plugin_abi::c_abi_v1::STATUS_PERMISSION_DENIED
+    );
+    assert_eq!(c_exec.live_instance_count(), 0);
+    assert_eq!(math_calls.load(Ordering::SeqCst), 0);
+
     let c_def = CAbiDefinition::from_path("c.echo.plugin", &so_path)
+        .with_authority(standard_test_authority("c.echo.plugin", &[]))
         .with_unload_policy(CAbiUnloadPolicy::UnloadOnDrop);
     let c_handle = root
         .spawn(c_exec.prepare_plugin(c_def).expect("prepare C plugin"))
@@ -630,7 +680,8 @@ async fn wasmtime_executor_auto_routes_core_wasm_c_abi_and_releases_stores() {
 
     let exec = WasmtimeExecutor::new().expect("create WasmtimeExecutor");
     let def = WasmComponentDefinition::from_bytes("corewasm.echo", "corewasm.echo", wasm_bytes)
-        .expect("auto-accept Core Wasm Module");
+        .expect("auto-accept Core Wasm Module")
+        .with_authority(standard_test_authority("corewasm.echo", &[]));
     assert_eq!(def.artifact_kind(), WasmArtifactKind::CoreModule);
 
     let handle = root

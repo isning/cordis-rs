@@ -23,6 +23,23 @@ use cordis_loader::hot_reload::{HotReloadController, HotReloadError, HotReloadPo
 use cordis_loader::routing::{ArtifactKind, ArtifactRoutingError};
 use parking_lot::Mutex;
 
+fn standard_permission_store(
+    base: &Path,
+) -> (
+    Arc<parking_lot::RwLock<cordis_loader::permissions_host::HostPermissionStore>>,
+    std::path::PathBuf,
+) {
+    let lock_path = base.join("cordis.permissions.lock.json");
+    let container_root = base.join("containers");
+    let cfg = cordis_loader::permissions_host::HostPermissionsConfig::from_toml_str(
+        "[permissions]\npreset = \"standard\"\n",
+    )
+    .expect("parse standard permission config");
+    let store = cordis_loader::permissions_host::HostPermissionStore::open(&lock_path, cfg)
+        .expect("open standard permission store");
+    (Arc::new(parking_lot::RwLock::new(store)), container_root)
+}
+
 async fn call_service_json(root: &Context, service: &str) -> serde_json::Value {
     struct CallerExec {
         service: String,
@@ -361,9 +378,11 @@ async fn hot_reload_native_so_in_place_overwrite_reconverges_dependents_without_
     compile_versioned_c_so(&so_path, "live.so.svc", "v1");
 
     let root = Context::new();
+    let (perm_store, container_root) = standard_permission_store(base.path());
     let controller =
         HotReloadController::new(root.clone(), &staging, HotReloadPolicy::default())
-            .expect("create HotReloadController");
+            .expect("create HotReloadController")
+            .with_permission_store(perm_store, container_root);
 
     // Mount v1
     let r1 = controller
@@ -468,9 +487,11 @@ async fn hot_reload_wasm_module_drains_stores_and_observes_updated_behavior() {
     write_versioned_core_wasm(&wasm_path, 1);
 
     let root = Context::new();
+    let (perm_store, container_root) = standard_permission_store(base.path());
     let controller =
         HotReloadController::new(root.clone(), &staging, HotReloadPolicy::default())
-            .expect("create HotReloadController");
+            .expect("create HotReloadController")
+            .with_permission_store(perm_store, container_root);
 
     let r1 = controller
         .mount("live.wasm", &wasm_path, serde_json::Value::Null, vec![])

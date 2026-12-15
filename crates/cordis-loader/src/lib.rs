@@ -19,6 +19,9 @@ pub mod outcome;
 pub mod plan;
 /// Synchronous target-specific resolution and typed JSON preparation.
 pub mod resolver;
+/// Immutable prepared-target catalog adapter for `cordis-package`.
+#[cfg(feature = "package-catalog")]
+pub mod package_catalog;
 /// Unified polyglot artifact detection and executor routing.
 #[cfg(feature = "polyglot-routing")]
 pub mod routing;

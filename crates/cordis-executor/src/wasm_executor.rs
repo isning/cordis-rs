@@ -26,7 +26,7 @@ use cordis_core::service::{
     MultiLaneServicePublication, PortableContract, PortableServiceFailure, ServiceName,
 };
 use cordis_core::{InjectSpec, Plugin, PreparedChange, PreparedPlugin};
-use cordis_permissions::{ContainerDirKind, ContainerDirs, PermissionChecker, PluginAuthority};
+use cordis_permissions::{ContainerDirKind, ContainerDirs, PluginAuthority};
 use parking_lot::{Condvar, Mutex as SyncMutex};
 use thiserror::Error;
 // Wasmtime `Store` async invocations require holding exclusive store access across `.await`.
@@ -35,8 +35,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{Notify, Semaphore};
 use cordis_plugin_abi::c_abi_v1::{
     CODEC_MASK_POLYGLOT, ERR_CODE_EVENT_CODEC_CHANGED, LISTENER_FLAG_GLOBAL, LISTENER_FLAG_ONCE,
-    LISTENER_FLAG_PREPEND, STATUS_INTERNAL, STATUS_INVALID_ARG, STATUS_OK, STATUS_UNAVAILABLE,
-    SYMBOL_ALLOC, SYMBOL_ENTRY, SYMBOL_FREE, SYMBOL_HOST_CALL, SYMBOL_SERVICE_DISPATCH,
+    LISTENER_FLAG_PREPEND, STATUS_INTERNAL, STATUS_INVALID_ARG, STATUS_OK,
+    STATUS_PERMISSION_DENIED, STATUS_UNAVAILABLE, SYMBOL_ALLOC, SYMBOL_ENTRY, SYMBOL_FREE,
+    SYMBOL_HOST_CALL, SYMBOL_SERVICE_DISPATCH,
 };
 use cordis_plugin_abi::stabby_v1::AbiBytes;
 use cordis_plugin_abi::v1::WireCodec;
@@ -45,11 +46,12 @@ use wasmtime::{
     Caller, Config, Engine, Linker as CoreLinker, Memory, Module, Store, StoreLimits,
     StoreLimitsBuilder, TypedFunc, UpdateDeadline,
 };
-use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use crate::c_abi_executor::dispatch_c_abi_host_op_async;
 use crate::sandbox::{ExecutionGuard, ExecutorMetrics, WasmAllocationMode, WasmResourceLimits};
 use crate::stream::{CordisStreamLimits, HostStreamRegistry};
+use crate::wasi_permissions::{check_authority_capability, default_restricted_authority};
 
 use crate::dual_lane::{
     CodecId, CodecRequest, CodecResponse, CodecSet, ExecutorCleanupError,
@@ -125,43 +127,6 @@ pub fn detect_wasm_artifact_kind(bytes: &[u8]) -> Result<WasmArtifactKind, WasmL
         other => Err(WasmLoadError::InvalidBinary(format!(
             "unrecognized Wasm version/layer header: {other:02x?}"
         ))),
-    }
-}
-
-/// Explicit host capability grant permitted for a Wasm Fiber generation.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct WasmCapabilityGrant {
-    /// Capability domain (e.g. `service:provide`, `service:call`,
-    /// `event:subscribe`, `event:emit`, `event:query`, `net:http`).
-    pub name: String,
-    /// Resource scope or wildcard (`*`).
-    pub scope: String,
-}
-
-impl WasmCapabilityGrant {
-    /// Construct a capability grant for `(name, scope)`.
-    pub fn new(name: impl Into<String>, scope: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            scope: scope.into(),
-        }
-    }
-
-    /// Standard wildcard capability set covering services and events.
-    pub fn all_standard() -> Vec<Self> {
-        vec![
-            Self::new("service:provide", "*"),
-            Self::new("service:call", "*"),
-            Self::new("event:subscribe", "*"),
-            Self::new("event:emit", "*"),
-            Self::new("event:query", "*"),
-            Self::new("event:waterfall", "*"),
-        ]
-    }
-
-    /// Return `true` if this grant authorizes `(name, scope)`.
-    pub fn permits(&self, name: &str, scope: &str) -> bool {
-        self.name == name && (self.scope == "*" || self.scope == scope)
     }
 }
 
@@ -252,10 +217,8 @@ pub struct WasmComponentDefinition {
     artifact_kind: WasmArtifactKind,
     config_codec: CodecId,
     config_bytes: Vec<u8>,
-    granted_capabilities: Vec<WasmCapabilityGrant>,
     inject: Vec<InjectSpec>,
-    permission_checker: Option<Arc<PermissionChecker>>,
-    authority: Option<Arc<PluginAuthority>>,
+    authority: Arc<PluginAuthority>,
     container_dirs: Option<ContainerDirs>,
     host_env: BTreeMap<String, String>,
     hibernatable: bool,
@@ -267,6 +230,10 @@ impl WasmComponentDefinition {
     /// Create a new Wasm plugin definition from compiled `.wasm` bytes,
     /// classifying Component vs Core Module automatically from the 8-byte
     /// binary header.
+    ///
+    /// Defaults to a fail-closed deny-all [`PluginAuthority`]; callers must
+    /// attach explicit grants via [`Self::with_authority`] for privileged
+    /// WASI or Cordis hostcalls.
     pub fn from_bytes(
         id: impl Into<String>,
         name: impl Into<String>,
@@ -274,17 +241,17 @@ impl WasmComponentDefinition {
     ) -> Result<Self, WasmLoadError> {
         let bytes = wasm_bytes.into();
         let artifact_kind = detect_wasm_artifact_kind(&bytes)?;
+        let id = id.into();
+        let authority = default_restricted_authority(&id);
         Ok(Self {
-            id: id.into(),
+            id,
             name: name.into(),
             wasm_bytes: Arc::from(bytes),
             artifact_kind,
             config_codec: CodecId::Json,
             config_bytes: b"{}".to_vec(),
-            granted_capabilities: WasmCapabilityGrant::all_standard(),
             inject: Vec::new(),
-            permission_checker: None,
-            authority: None,
+            authority,
             container_dirs: None,
             host_env: BTreeMap::new(),
             hibernatable: false,
@@ -315,22 +282,9 @@ impl WasmComponentDefinition {
         self
     }
 
-    /// Replace the explicit capability grants permitted for this plugin.
-    pub fn with_capabilities(mut self, grants: Vec<WasmCapabilityGrant>) -> Self {
-        self.granted_capabilities = grants;
-        self
-    }
-
     /// Declare `cordis-core` Service injection dependencies for this Fiber.
     pub fn with_inject(mut self, inject: Vec<InjectSpec>) -> Self {
         self.inject = inject;
-        self
-    }
-
-    /// Attach a compiled [`PermissionChecker`] to govern WASI preopens, env allowlist,
-    /// and outbound socket SSRF filtering on the Wasm Component [`Store`].
-    pub fn with_permission_checker(mut self, checker: Arc<PermissionChecker>) -> Self {
-        self.permission_checker = Some(checker);
         self
     }
 
@@ -355,9 +309,9 @@ impl WasmComponentDefinition {
         &self.wasm_bytes
     }
 
-    /// Return the declared capability grants.
-    pub fn granted_capabilities(&self) -> &[WasmCapabilityGrant] {
-        &self.granted_capabilities
+    /// Return the fail-closed [`PluginAuthority`] governing this plugin.
+    pub fn authority(&self) -> &Arc<PluginAuthority> {
+        &self.authority
     }
 
     /// Opt this plugin into idle `Store` hibernation.
@@ -386,12 +340,12 @@ impl WasmComponentDefinition {
         self.max_memory_bytes
     }
 
-    /// Attach a [`PluginAuthority`] for fail-closed `caller_plugin_id`,
-    /// `caller_has_permission`, `container_dir`, and WASI confinement (`AP-70`).
+    /// Override the fail-closed [`PluginAuthority`] for `caller_plugin_id`,
+    /// `caller_has_permission`, `container_dir`, Cordis hostcalls, and WASI
+    /// confinement (`AP-70`).
     pub fn with_authority(mut self, authority: Arc<PluginAuthority>) -> Self {
-        self.permission_checker = Some(Arc::clone(authority.checker_arc()));
         self.container_dirs = Some(authority.container_dirs().clone());
-        self.authority = Some(authority);
+        self.authority = authority;
         self
     }
 
@@ -415,10 +369,6 @@ static NEXT_WASM_GENERATION: AtomicU64 = AtomicU64::new(1);
 fn portable_contract_for_id(contract_id: &str) -> Result<PortableContract, WitPluginError> {
     default_portable_contract(contract_id)
         .map_err(|e| plugin_err_with_status(WitStatusCode::InvalidArg, "cordis/invalid-contract", e))
-}
-
-fn check_capability_grants(grants: &[WasmCapabilityGrant], name: &str, scope: &str) -> bool {
-    grants.iter().any(|g| g.permits(name, scope))
 }
 
 fn wit_codec_to_dual(codec: WitCodec) -> CodecId {
@@ -754,7 +704,6 @@ struct WasmHibernationBlueprint {
     component_linker: Arc<Linker<WasmStoreState>>,
     generation_id: u64,
     context: ForeignContext,
-    grants: Arc<[WasmCapabilityGrant]>,
     #[allow(clippy::disallowed_types)]
     live_slot: Weak<AsyncMutex<WasmSlotState>>,
     codec_cache: Arc<PortableCodecCache>,
@@ -769,8 +718,7 @@ struct WasmHibernationBlueprint {
     derived_context_count: Arc<AtomicUsize>,
     limits: WasmResourceLimits,
     metrics: Arc<ExecutorMetrics>,
-    permission_checker: Option<Arc<PermissionChecker>>,
-    authority: Option<Arc<PluginAuthority>>,
+    authority: Arc<PluginAuthority>,
     container_dirs: Option<ContainerDirs>,
     host_env: BTreeMap<String, String>,
     mirrored_epoch: Arc<AtomicU64>,
@@ -847,7 +795,6 @@ struct ComponentStoreParams<'a> {
     engine: &'a Engine,
     generation_id: u64,
     context: ForeignContext,
-    grants: Arc<[WasmCapabilityGrant]>,
     #[allow(clippy::disallowed_types)]
     live_slot: Weak<AsyncMutex<WasmSlotState>>,
     codec_cache: Arc<PortableCodecCache>,
@@ -862,8 +809,7 @@ struct ComponentStoreParams<'a> {
     live_stores: Arc<AtomicUsize>,
     limits: WasmResourceLimits,
     metrics: Arc<ExecutorMetrics>,
-    permission_checker: Option<Arc<PermissionChecker>>,
-    authority: Option<Arc<PluginAuthority>>,
+    authority: Arc<PluginAuthority>,
     container_dirs: Option<ContainerDirs>,
     host_env: &'a BTreeMap<String, String>,
     mirrored_epoch: Arc<AtomicU64>,
@@ -874,13 +820,11 @@ struct ComponentStoreParams<'a> {
 fn build_component_store(
     params: ComponentStoreParams<'_>,
 ) -> Result<Store<WasmStoreState>, WasmLoadError> {
-    let wasi_ctx = match params.permission_checker {
-        Some(checker) => {
-            crate::wasi_permissions::build_confined_wasi_ctx(checker, params.host_env)
-                .map_err(WasmLoadError::Engine)?
-        }
-        None => WasiCtxBuilder::new().build(),
-    };
+    let wasi_ctx = crate::wasi_permissions::build_confined_wasi_ctx(
+        Arc::clone(params.authority.checker_arc()),
+        params.host_env,
+    )
+    .map_err(WasmLoadError::Engine)?;
     params.live_stores.fetch_add(1, Ordering::AcqRel);
     let limits = params.limits;
     let mirrored_epoch = params.mirrored_epoch;
@@ -888,7 +832,6 @@ fn build_component_store(
     let state = WasmStoreState {
         generation_id: params.generation_id,
         context: params.context,
-        grants: params.grants,
         live_slot: params.live_slot,
         codec_cache: params.codec_cache,
         next_handle_id: params.next_handle_id,
@@ -1073,7 +1016,6 @@ async fn ensure_live_component_store(
             engine: &bp.engine,
             generation_id: bp.generation_id,
             context: bp.context.clone(),
-            grants: Arc::clone(&bp.grants),
             live_slot: Weak::clone(&bp.live_slot),
             codec_cache: Arc::clone(&bp.codec_cache),
             next_handle_id: Arc::clone(&bp.next_handle_id),
@@ -1087,8 +1029,7 @@ async fn ensure_live_component_store(
             live_stores: Arc::clone(&bp.live_stores),
             limits: bp.limits.clone(),
             metrics: Arc::clone(&bp.metrics),
-            permission_checker: bp.permission_checker.clone(),
-            authority: bp.authority.clone(),
+            authority: Arc::clone(&bp.authority),
             container_dirs: bp.container_dirs.clone(),
             host_env: &bp.host_env,
             mirrored_epoch: Arc::clone(&bp.mirrored_epoch),
@@ -1174,7 +1115,6 @@ async fn ensure_live_component_store(
 struct WasmStoreState {
     generation_id: u64,
     context: ForeignContext,
-    grants: Arc<[WasmCapabilityGrant]>,
     #[allow(clippy::disallowed_types)]
     live_slot: Weak<AsyncMutex<WasmSlotState>>,
     codec_cache: Arc<PortableCodecCache>,
@@ -1189,7 +1129,7 @@ struct WasmStoreState {
     derived_context_count: Arc<AtomicUsize>,
     limits: WasmResourceLimits,
     metrics: Arc<ExecutorMetrics>,
-    authority: Option<Arc<PluginAuthority>>,
+    authority: Arc<PluginAuthority>,
     container_dirs: Option<ContainerDirs>,
     store_limits: StoreLimits,
     wasi_ctx: WasiCtx,
@@ -1540,7 +1480,7 @@ fn wire_codec_to_wit(codec: WireCodec) -> WitCodec {
 
 impl WasmStoreState {
     fn is_capability_granted(&self, name: &str, scope: &str) -> bool {
-        check_capability_grants(&self.grants, name, scope)
+        check_authority_capability(&self.authority, name, scope)
     }
 
     fn require_capability(&self, name: &str, scope: &str) -> Result<(), WitPluginError> {
@@ -2644,7 +2584,7 @@ impl wit_host::HostContext for WasmStoreState {
         &mut self,
         _self_: Resource<WasmContextResource>,
     ) -> wasmtime::Result<Option<String>> {
-        Ok(self.authority.as_ref().map(|a| a.plugin_id().to_owned()))
+        Ok(Some(self.authority.plugin_id().to_owned()))
     }
 
     async fn caller_has_permission(
@@ -2655,10 +2595,7 @@ impl wit_host::HostContext for WasmStoreState {
         if permission_id.is_empty() {
             return Ok(false);
         }
-        Ok(self
-            .authority
-            .as_ref()
-            .is_some_and(|a| a.checker().check_permission(&permission_id).is_ok()))
+        Ok(self.authority.checker().check_permission(&permission_id).is_ok())
     }
 
     async fn container_dir(
@@ -2674,21 +2611,20 @@ impl wit_host::HostContext for WasmStoreState {
         let dirs = self
             .container_dirs
             .as_ref()
-            .or_else(|| self.authority.as_ref().map(|a| a.container_dirs()));
-        match dirs {
-            Some(d) => {
-                let path = match dir_kind {
-                    cordis_permissions::ContainerDirKind::Data => &d.data_dir,
-                    cordis_permissions::ContainerDirKind::Cache => &d.cache_dir,
-                    cordis_permissions::ContainerDirKind::Tmp => &d.tmp_dir,
-                };
-                Ok(Ok(path.to_string_lossy().into_owned()))
-            }
-            None => Ok(Err(plugin_err_with_status(
+            .unwrap_or_else(|| self.authority.container_dirs());
+        let path = match dir_kind {
+            cordis_permissions::ContainerDirKind::Data => &dirs.data_dir,
+            cordis_permissions::ContainerDirKind::Cache => &dirs.cache_dir,
+            cordis_permissions::ContainerDirKind::Tmp => &dirs.tmp_dir,
+        };
+        if path.as_os_str().is_empty() {
+            Ok(Err(plugin_err_with_status(
                 WitStatusCode::NotFound,
                 "cordis/container-dir-unconfigured",
                 "container_dirs not configured for this plugin instance",
-            ))),
+            )))
+        } else {
+            Ok(Ok(path.to_string_lossy().into_owned()))
         }
     }
 
@@ -2788,7 +2724,7 @@ impl wit_host::HostContext for WasmStoreState {
 
 struct CoreWasmStoreState {
     context: ForeignContext,
-    grants: Arc<[WasmCapabilityGrant]>,
+    authority: Arc<PluginAuthority>,
     retained: Arc<SyncMutex<Vec<RetainedServicePublication>>>,
     #[allow(clippy::disallowed_types)]
     live_slot: Weak<AsyncMutex<Option<CoreWasmLiveStore>>>,
@@ -2949,7 +2885,7 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                     let slot_weak = Weak::clone(&caller.data().live_slot);
                     let limits_ref = caller.data().limits.clone();
                     let metrics_ref = Arc::clone(&caller.data().metrics);
-                    let grants_ref = Arc::clone(&caller.data().grants);
+                    let authority_ref = Arc::clone(&caller.data().authority);
                     let mirrored_epoch_ref = Arc::clone(&caller.data().mirrored_epoch);
                     let soft_yield_ticks_ref = caller.data().soft_yield_ticks;
                     let execution_semaphore_ref = Arc::clone(&caller.data().execution_semaphore);
@@ -2958,7 +2894,7 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                     // reply failures or traps roll back the publication automatically.
                     let mut pending_publication: Option<RetainedServicePublication> = None;
 
-                    let grants_for_auth = Arc::clone(&grants_ref);
+                    let authority_for_auth = Arc::clone(&authority_ref);
                     let metrics_for_auth = Arc::clone(&metrics_ref);
 
                     let resp_bytes = match dispatch_c_abi_host_op_async(
@@ -2966,11 +2902,11 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                         op,
                         &req_bytes,
                         |cap_name, scope| {
-                            if check_capability_grants(&grants_for_auth, cap_name, scope) {
+                            if check_authority_capability(&authority_for_auth, cap_name, scope) {
                                 Ok(())
                             } else {
                                 metrics_for_auth.record_permission_denial();
-                                Err(STATUS_UNAVAILABLE)
+                                Err(STATUS_PERMISSION_DENIED)
                             }
                         },
                         |service_name, codecs| {
@@ -3394,7 +3330,7 @@ async fn activate_core_wasm_module(
     live_stores: Arc<AtomicUsize>,
     limits: WasmResourceLimits,
     metrics: Arc<ExecutorMetrics>,
-    grants: Arc<[WasmCapabilityGrant]>,
+    authority: Arc<PluginAuthority>,
     config_bytes: Vec<u8>,
     core_live_slot: SharedCoreLiveSlot,
     retained: Arc<SyncMutex<Vec<RetainedServicePublication>>>,
@@ -3427,7 +3363,7 @@ async fn activate_core_wasm_module(
 
     let state = CoreWasmStoreState {
         context,
-        grants,
+        authority,
         retained,
         live_slot: Arc::downgrade(&core_live_slot),
         live_stores,
@@ -3614,11 +3550,9 @@ impl ForeignInstance for WasmComponentInstance {
         let soft_yield_ticks = self.soft_yield_ticks;
         let execution_semaphore = Arc::clone(&self.execution_semaphore);
         let component_slots = Arc::clone(&self.component_slots);
-        let grants: Arc<[WasmCapabilityGrant]> = Arc::from(self.definition.granted_capabilities.as_slice());
         let config_codec = self.definition.config_codec;
         let config_bytes = self.definition.config_bytes.clone();
-        let permission_checker = self.definition.permission_checker.clone();
-        let authority = self.definition.authority.clone();
+        let authority = Arc::clone(&self.definition.authority);
         let container_dirs = self.definition.container_dirs.clone();
         let host_env = self.definition.host_env.clone();
         let hibernatable = self.definition.hibernatable;
@@ -3649,7 +3583,7 @@ impl ForeignInstance for WasmComponentInstance {
                         live_stores,
                         limits,
                         metrics,
-                        grants,
+                        authority,
                         config_bytes,
                         core_live_slot,
                         core_retained,
@@ -3703,7 +3637,6 @@ impl ForeignInstance for WasmComponentInstance {
                 engine: &engine,
                 generation_id,
                 context: context.clone(),
-                grants: Arc::clone(&grants),
                 live_slot: Arc::downgrade(&live_slot),
                 codec_cache: Arc::clone(&codec_cache),
                 next_handle_id: Arc::clone(&next_handle_id),
@@ -3717,8 +3650,7 @@ impl ForeignInstance for WasmComponentInstance {
                 live_stores: Arc::clone(&live_stores),
                 limits: limits.clone(),
                 metrics: Arc::clone(&metrics),
-                permission_checker: permission_checker.clone(),
-                authority: authority.clone(),
+                authority: Arc::clone(&authority),
                 container_dirs: container_dirs.clone(),
                 host_env: &host_env,
                 mirrored_epoch: Arc::clone(&mirrored_epoch),
@@ -3848,7 +3780,6 @@ impl ForeignInstance for WasmComponentInstance {
                     component_linker,
                     generation_id,
                     context,
-                    grants,
                     live_slot: Arc::downgrade(&live_slot),
                     codec_cache,
                     next_handle_id,
@@ -3862,7 +3793,6 @@ impl ForeignInstance for WasmComponentInstance {
                     derived_context_count,
                     limits,
                     metrics,
-                    permission_checker,
                     authority,
                     container_dirs,
                     host_env,

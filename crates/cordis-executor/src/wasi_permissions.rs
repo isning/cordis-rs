@@ -11,9 +11,59 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use cordis_permissions::{FsAccessMode, NetConnectTarget, NetListenTarget, PermissionChecker, PermissionError, is_private_or_metadata_ip};
+use cordis_permissions::{
+    ContainerDirs, FsAccessMode, NetConnectTarget, NetListenTarget, PermissionChecker,
+    PermissionError, PluginAuthority, is_private_or_metadata_ip, normalize_permission_id_cow,
+};
+
+/// Constructs a fail-closed, deny-all [`PluginAuthority`] with empty container
+/// directory paths for executor definitions that have not been given an explicit
+/// authority.
+pub(crate) fn default_restricted_authority(plugin_id: &str) -> Arc<PluginAuthority> {
+    Arc::new(PluginAuthority::restricted_deny_all(
+        plugin_id,
+        ContainerDirs {
+            data_dir: PathBuf::new(),
+            cache_dir: PathBuf::new(),
+            tmp_dir: PathBuf::new(),
+        },
+    ))
+}
+
+/// Evaluates whether `authority` permits capability `name` for `scope` (fail-closed).
+///
+/// Explicit denies on either the unscoped capability or `<name>:<scope>` always
+/// win. Otherwise, either a scoped grant (`<name>:<scope>`) or an unscoped grant
+/// (`<name>`) satisfies the check.
+pub(crate) fn check_authority_capability(
+    authority: &PluginAuthority,
+    name: &str,
+    scope: &str,
+) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let checker = authority.checker();
+    let canonical = normalize_permission_id_cow(name);
+    let canon = canonical.as_ref();
+    let rules = checker.rules();
+    if rules.denied_permissions().contains(canon) {
+        return false;
+    }
+    if !scope.is_empty() && scope != "*" {
+        let scoped = format!("{canon}:{scope}");
+        if rules.denied_permissions().contains(&scoped) {
+            return false;
+        }
+        if checker.check_permission(&scoped).is_ok() {
+            return true;
+        }
+    }
+    checker.check_permission(canon).is_ok()
+}
 use wasmtime::{Caller, Linker};
 #[cfg(test)]
 use wasmtime::{Engine, Module, Store};

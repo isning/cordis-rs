@@ -17,6 +17,7 @@ use cordis_core::logger::Logger;
 use cordis_core::{Context, FiberHandle, FiberId, FiberState, PreparedPlugin, UpdateOutcome};
 use futures::FutureExt;
 
+use crate::handoff::LoadRollbackGuard;
 use crate::plan::{EntryId, PluginEntry};
 use crate::resolver::{PluginResolver, resolve_entry};
 
@@ -330,10 +331,8 @@ impl Drop for ManagedAdmissionResult {
         let Some(ManagedAdmissionOutcome::Ready { fiber, .. }) = self.outcome.take() else {
             return;
         };
-        let logger = self.logger.clone();
-        cordis_core::__internal::detach_completion(async move {
-            cordis_core::__internal::rollback_fiber(fiber, &logger).await;
-        });
+        let mut guard = LoadRollbackGuard::new(self.logger.clone());
+        guard.push_fiber(fiber);
     }
 }
 
@@ -419,14 +418,12 @@ impl Drop for ManagedAdmissionBatch {
         if rows.is_empty() {
             return;
         }
-        let logger = self.logger.clone();
-        cordis_core::__internal::detach_completion(async move {
-            for row in rows.into_iter().rev() {
-                if let ManagedAdmissionOutcome::Ready { fiber, .. } = row {
-                    cordis_core::__internal::rollback_fiber(fiber, &logger).await;
-                }
+        let mut guard = LoadRollbackGuard::new(self.logger.clone());
+        for row in rows {
+            if let ManagedAdmissionOutcome::Ready { fiber, .. } = row {
+                guard.push_fiber(fiber);
             }
-        });
+        }
     }
 }
 
@@ -472,12 +469,10 @@ impl Drop for ManagedHandoff {
         let Some(rows) = self.rows.take() else {
             return;
         };
-        let logger = self.logger.clone();
-        cordis_core::__internal::detach_completion(async move {
-            for (_, _, _, fiber) in rows.into_iter().rev() {
-                cordis_core::__internal::rollback_fiber(fiber, &logger).await;
-            }
-        });
+        let mut guard = LoadRollbackGuard::new(self.logger.clone());
+        for (_, _, _, fiber) in rows {
+            guard.push_fiber(fiber);
+        }
     }
 }
 

@@ -18,10 +18,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use cordis_core::event::{DispatchError, OpaqueWirePayload, Routing, WireBytes};
 use cordis_core::service::{PortableServiceError, PortableServiceFailure, ServiceName};
 use cordis_core::{InjectSpec, Plugin, PreparedChange, PreparedPlugin};
+use cordis_permissions::PluginAuthority;
 use cordis_plugin_abi::c_abi_v1::{
     OP_CALL_SERVICE, OP_EMIT_EVENT, OP_LOG, OP_PROVIDE_SERVICE, STATUS_CODEC_UNSUPPORTED,
-    STATUS_INTERNAL, STATUS_INVALID_ARG, STATUS_OK, STATUS_UNAVAILABLE, SYMBOL_ALLOC,
-    SYMBOL_ENTRY, SYMBOL_FREE, SYMBOL_SERVICE_DISPATCH,
+    STATUS_INTERNAL, STATUS_INVALID_ARG, STATUS_OK, STATUS_PERMISSION_DENIED, STATUS_UNAVAILABLE,
+    SYMBOL_ALLOC, SYMBOL_ENTRY, SYMBOL_FREE, SYMBOL_SERVICE_DISPATCH,
 };
 use libloading::Library;
 use parking_lot::Mutex as SyncMutex;
@@ -38,6 +39,7 @@ use crate::foreign::{
 use crate::library_staging::{
     NativeLibraryLoader, NativeUnloadPolicy, StagePolicy, StagedFileLease,
 };
+use crate::wasi_permissions::{check_authority_capability, default_restricted_authority};
 
 /// Function signature for guest allocator `cordis_alloc`.
 pub type CordisAllocFn = unsafe extern "C" fn(len: usize) -> *mut u8;
@@ -201,32 +203,46 @@ pub struct CAbiDefinition {
     pub stage_policy: StagePolicy,
     /// OS dynamic library unload policy.
     pub unload_policy: CAbiUnloadPolicy,
+    /// Mandatory fail-closed permission authority governing hostcalls.
+    pub authority: Arc<PluginAuthority>,
 }
 
 impl CAbiDefinition {
     /// Create a [`CAbiDefinition`] from a plugin name and shared library path.
+    ///
+    /// Defaults to a fail-closed deny-all [`PluginAuthority`]; callers must
+    /// attach explicit grants via [`Self::with_authority`] for privileged hostcalls.
     pub fn from_path(name: impl Into<String>, library_path: impl AsRef<Path>) -> Self {
+        let name = name.into();
+        let authority = default_restricted_authority(&name);
         Self {
-            name: name.into(),
+            name,
             library_path: library_path.as_ref().to_path_buf(),
             preloaded_library: None,
             config_bytes: Vec::new(),
             inject: InjectSpec::none(),
             stage_policy: StagePolicy::default(),
             unload_policy: CAbiUnloadPolicy::default(),
+            authority,
         }
     }
 
     /// Create a [`CAbiDefinition`] reusing an already-loaded shared [`Arc<LoadedCAbiLibrary>`].
+    ///
+    /// Defaults to a fail-closed deny-all [`PluginAuthority`]; callers must
+    /// attach explicit grants via [`Self::with_authority`] for privileged hostcalls.
     pub fn from_loaded(name: impl Into<String>, library: Arc<LoadedCAbiLibrary>) -> Self {
+        let name = name.into();
+        let authority = default_restricted_authority(&name);
         Self {
-            name: name.into(),
+            name,
             library_path: library.staged_path().to_path_buf(),
             preloaded_library: Some(library),
             config_bytes: Vec::new(),
             inject: InjectSpec::none(),
             stage_policy: StagePolicy::default(),
             unload_policy: CAbiUnloadPolicy::default(),
+            authority,
         }
     }
 
@@ -251,6 +267,12 @@ impl CAbiDefinition {
     /// Override the OS library unload policy.
     pub fn with_unload_policy(mut self, policy: CAbiUnloadPolicy) -> Self {
         self.unload_policy = policy;
+        self
+    }
+
+    /// Override the fail-closed [`PluginAuthority`] governing `c_abi_v1` hostcalls.
+    pub fn with_authority(mut self, authority: Arc<PluginAuthority>) -> Self {
+        self.authority = authority;
         self
     }
 }
@@ -483,6 +505,7 @@ struct NativeCAbiHostState {
     retained: Arc<SyncMutex<Vec<RetainedServicePublication>>>,
     cancelled: Arc<AtomicBool>,
     runtime: tokio::runtime::Handle,
+    authority: Arc<PluginAuthority>,
 }
 
 unsafe extern "C" fn native_c_abi_host_call(
@@ -528,13 +551,20 @@ unsafe extern "C" fn native_c_abi_host_call(
         let ctx = state.context.clone();
         let lib = Arc::clone(&state.library);
         let retained = Arc::clone(&state.retained);
+        let authority = Arc::clone(&state.authority);
         let mut pending_publication: Option<RetainedServicePublication> = None;
 
         let resp_bytes = match state.runtime.block_on(dispatch_c_abi_host_op_async(
             &ctx,
             op,
             req_bytes,
-            |_, _| Ok(()),
+            |cap_name, scope| {
+                if check_authority_capability(&authority, cap_name, scope) {
+                    Ok(())
+                } else {
+                    Err(STATUS_PERMISSION_DENIED)
+                }
+            },
             |service_name, codecs| {
                 let Some(dispatch_fn) = lib.service_dispatch else {
                     return Err(STATUS_UNAVAILABLE);
@@ -718,6 +748,7 @@ impl ForeignInstance for CAbiInstance {
         let retained = Arc::clone(&self.retained);
         let config_bytes = self.definition.config_bytes.clone();
         let plugin_name = self.definition.name.clone();
+        let authority = Arc::clone(&self.definition.authority);
 
         Box::pin(async move {
             context.bind_portable_execution_domain(
@@ -760,6 +791,7 @@ impl ForeignInstance for CAbiInstance {
                 retained,
                 cancelled,
                 runtime,
+                authority,
             });
 
             let status = match tokio::task::spawn_blocking(move || {

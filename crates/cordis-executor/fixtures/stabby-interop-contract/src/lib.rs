@@ -47,12 +47,12 @@ pub enum CalcOp {
 
 /// Idiomatic sync + async service trait with borrowed `&str`/`&[u8]` and
 /// `#[cordis_data]` DTOs.
-#[cordis_service(name = "sdk.interop.calc")]
+#[cordis_service(name = "sdk.interop.calc", portable)]
 pub trait Calculator: Send + Sync + 'static {
-    /// Zero-copy borrowed slice/string inspection.
-    fn inspect_borrowed(&self, label: &str, bytes: &[u8]) -> usize;
-    /// Synchronous owned return.
-    fn tag(&self) -> String;
+    /// Portable slice/string inspection across `cdylib` boundaries.
+    async fn inspect_borrowed(&self, label: String, bytes: Vec<u8>) -> Result<usize, PluginError>;
+    /// Owned provider tag.
+    async fn tag(&self) -> Result<String, PluginError>;
     /// Asynchronous method taking a `#[cordis_data]` struct + `#[repr(C, u8)]` enum.
     async fn eval(&self, req: CalcRequest) -> Result<i64, PluginError>;
 }
@@ -135,12 +135,12 @@ struct CalcImpl {
 }
 
 impl Calculator for CalcImpl {
-    fn inspect_borrowed(&self, label: &str, bytes: &[u8]) -> usize {
-        label.len() * 100 + bytes.len()
+    async fn inspect_borrowed(&self, label: String, bytes: Vec<u8>) -> Result<usize, PluginError> {
+        Ok(label.len() * 100 + bytes.len())
     }
 
-    fn tag(&self) -> String {
-        self.tag.clone()
+    async fn tag(&self) -> Result<String, PluginError> {
+        Ok(self.tag.clone())
     }
 
     async fn eval(&self, req: CalcRequest) -> Result<i64, PluginError> {
@@ -479,8 +479,10 @@ pub async fn run_provider(ctx: Context, cfg: ProviderCfg) -> PluginResult {
 /// Unmodified consumer plugin body runnable as static OR `cdylib`.
 pub async fn run_consumer(ctx: Context, cfg: ConsumerCfg) -> PluginResult {
     let calc = ctx.service::<CalculatorService>()?;
-    let tag = calc.tag();
-    let borrowed_len = calc.inspect_borrowed("cordis", &[10, 20, 30, 40]);
+    let tag = calc.tag().await?;
+    let borrowed_len = calc
+        .inspect_borrowed("cordis".to_owned(), vec![10, 20, 30, 40])
+        .await?;
     let sum = calc
         .eval(CalcRequest {
             lhs: 3,

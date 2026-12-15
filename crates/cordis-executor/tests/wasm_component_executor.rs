@@ -9,9 +9,39 @@ use cordis_core::service::{PortableContract, ServiceName};
 use cordis_core::{Context, Plugin, PreparedPlugin};
 use cordis_executor::{
     CORDIS_WIT_PACKAGE, CodecId, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin,
-    PluginExecutor, WasmArtifactKind, WasmCapabilityGrant, WasmComponentDefinition,
-    WasmtimeExecutor, bind_codec_service, detect_wasm_artifact_kind,
+    PluginExecutor, WasmArtifactKind, WasmComponentDefinition, WasmtimeExecutor, bind_codec_service,
+    detect_wasm_artifact_kind,
 };
+
+fn standard_test_authority(
+    plugin_id: &str,
+    extra_allow: &[&str],
+) -> Arc<cordis_permissions::PluginAuthority> {
+    let allow: std::collections::BTreeSet<String> = ["event:query", "event:waterfall"]
+        .into_iter()
+        .chain(extra_allow.iter().copied())
+        .map(str::to_owned)
+        .collect();
+    let policy = cordis_permissions::PermissionPolicyConfig {
+        preset: cordis_permissions::PermissionPreset::Standard,
+        allow,
+        ..Default::default()
+    };
+    let grant = cordis_permissions::PermissionGrant::compile(
+        plugin_id,
+        &cordis_plugin_abi::v1::PermissionEntitlements::default(),
+        None,
+        &policy,
+        cordis_plugin_abi::v1::ContainerDirs {
+            data_dir: std::path::PathBuf::new(),
+            cache_dir: std::path::PathBuf::new(),
+            tmp_dir: std::path::PathBuf::new(),
+        },
+    )
+    .expect("compile standard test grant");
+    Arc::new(cordis_permissions::PluginAuthority::from_grant(grant))
+}
+
 use parking_lot::Mutex;
 
 /// Build a real raw-WIT Wasm Component implementing `cordis:plugin@0.2.0`.
@@ -444,7 +474,8 @@ async fn wasm_component_lifecycle_services_and_events_cbor_and_json() {
     assert_eq!(executor.live_store_count(), 0);
 
     let def = WasmComponentDefinition::from_bytes("raw-wit", "Raw WIT Plugin", wasm_bytes)
-        .expect("valid component definition");
+        .expect("valid component definition")
+        .with_authority(standard_test_authority("raw-wit", &[]));
     let wasm_handle = root
         .spawn(executor.prepare_plugin(def).expect("prepared wasm plugin"))
         .await
@@ -553,12 +584,13 @@ async fn wasm_component_enforces_capability_grants_and_drops_store() {
         "denied activation must not leak Store"
     );
 
-    // 2. Explicitly granting `net:http` allows activation.
-    let mut grants = WasmCapabilityGrant::all_standard();
-    grants.push(WasmCapabilityGrant::new("net:http", "https://example.com"));
+    // 2. Explicitly granting `net:http` for `https://example.com` via PluginAuthority allows activation.
     let allowed_def = WasmComponentDefinition::from_bytes("net-plugin", "Net Plugin", wasm_bytes)
         .unwrap()
-        .with_capabilities(grants);
+        .with_authority(standard_test_authority(
+            "net-plugin",
+            &["net:http:https://example.com"],
+        ));
     let handle = root
         .spawn(executor.prepare_plugin(allowed_def).unwrap())
         .await
@@ -587,7 +619,8 @@ async fn wasm_component_trap_drops_store_cleanly_with_zero_leaks() {
     // 2. Trap during service invocation -> Store dropped immediately on trap!
     let trap_service = build_raw_wit_component(false, false, true);
     let def2 = WasmComponentDefinition::from_bytes("trap-svc", "Trap Service", trap_service)
-        .unwrap();
+        .unwrap()
+        .with_authority(standard_test_authority("trap-svc", &[]));
     let handle = root
         .spawn(executor.prepare_plugin(def2).unwrap())
         .await

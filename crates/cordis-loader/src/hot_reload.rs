@@ -1702,12 +1702,16 @@ fn prepare_staged_with_resolver(
             effective_id,
             staged_path,
         )?;
+        let authority = checker
+            .map(|checker| Arc::new(cordis_permissions::PluginAuthority::new(checker)))
+            .unwrap_or_else(|| resolver.host_env().default_restricted_authority(effective_id));
         let runtime_store = resolver.runtime_store();
         return Ok(prepare_stabby_executor(
             StabbyLoadSource::StagedLease(Arc::clone(staged_lease)),
             staged_path,
             policy.stabby_unload_policy,
             resolver.native_abi_table(),
+            authority,
             runtime_store.as_ref(),
             runtime_deps,
             config.clone(),

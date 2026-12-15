@@ -57,6 +57,7 @@ use crate::library_staging::{
 };
 use crate::runtime_store::PreloadedRuntime;
 use crate::stream::{CordisStreamLimits, CoreStreamAnchor, HostStreamRegistry};
+use crate::wasi_permissions::default_restricted_authority;
 
 pub use cordis_plugin_abi::stabby_v1::StabbyPluginEntry;
 
@@ -348,7 +349,7 @@ pub struct StabbyDefinition {
 pub struct StabbyExecutor {
     library: Arc<StabbyLoadedLibrary>,
     native_abi_table: Arc<NativeAbiTable>,
-    authority: Option<PluginAuthority>,
+    authority: Arc<PluginAuthority>,
     container_dirs: Option<ContainerDirs>,
 }
 
@@ -611,6 +612,7 @@ impl StabbyExecutor {
         let effective_policy = requested_policy.effective_for_flags(descriptor.flags);
         lib_guard.policy = effective_policy;
 
+        let default_authority = default_restricted_authority(descriptor.name.as_str());
         Ok(Self {
             library: Arc::new(StabbyLoadedLibrary {
                 _type_report_cache: AbiTypeReportCache::new(),
@@ -623,7 +625,7 @@ impl StabbyExecutor {
                 path: path_buf,
             }),
             native_abi_table: Arc::new(NativeAbiTable::new()),
-            authority: None,
+            authority: default_authority,
             container_dirs: None,
         })
     }
@@ -636,12 +638,12 @@ impl StabbyExecutor {
         self
     }
 
-    /// Attaches a [`PluginAuthority`] for fail-closed `caller_plugin_id`,
+    /// Overrides the fail-closed [`PluginAuthority`] for `caller_plugin_id`,
     /// `caller_has_permission`, and `container_dir` hostcalls (`AP-70`).
     #[must_use]
-    pub fn with_authority(mut self, authority: PluginAuthority) -> Self {
+    pub fn with_authority(mut self, authority: Arc<PluginAuthority>) -> Self {
         self.container_dirs = Some(authority.container_dirs().clone());
-        self.authority = Some(authority);
+        self.authority = authority;
         self
     }
 
@@ -751,7 +753,7 @@ impl StabbyExecutor {
 /// Active generation instance of a loaded `stabby` `cdylib` plugin.
 pub struct StabbyInstance {
     native_abi_table: Arc<NativeAbiTable>,
-    authority: Option<PluginAuthority>,
+    authority: Arc<PluginAuthority>,
     container_dirs: Option<ContainerDirs>,
     config_json: Vec<u8>,
     scope: Option<HostAsyncScope>,
@@ -967,7 +969,7 @@ struct StabbyHostBridge {
     context: ForeignContext,
     scope: HostAsyncScope,
     native_abi_table: Arc<NativeAbiTable>,
-    authority: Option<PluginAuthority>,
+    authority: Arc<PluginAuthority>,
     container_dirs: Option<ContainerDirs>,
     publications: Arc<Mutex<HashMap<u64, MultiLanePublicationGuard>>>,
     next_pub_id: Arc<AtomicU64>,
@@ -2878,12 +2880,9 @@ extern "C" fn host_caller_plugin_id(host_data: *mut c_void) -> AbiOutcome<Stabby
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
             return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
-        match bridge.authority.as_ref() {
-            Some(authority) => AbiOutcome::Ok(StabbyOption::Some(AbiStr::from(
-                authority.plugin_id(),
-            ))),
-            None => AbiOutcome::Ok(StabbyOption::None()),
-        }
+        AbiOutcome::Ok(StabbyOption::Some(AbiStr::from(
+            bridge.authority.plugin_id(),
+        )))
     }))
     .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_caller_plugin_id")))
 }
@@ -2897,10 +2896,7 @@ extern "C" fn host_caller_has_permission(host_data: *mut c_void, permission_id: 
         if perm.is_empty() {
             return false;
         }
-        match bridge.authority.as_ref() {
-            Some(authority) => authority.checker().check_permission(perm).is_ok(),
-            None => false,
-        }
+        bridge.authority.checker().check_permission(perm).is_ok()
     }))
     .unwrap_or(false)
 }
@@ -2923,19 +2919,18 @@ extern "C" fn host_container_dir(host_data: *mut c_void, kind: u8) -> AbiOutcome
         let dirs = bridge
             .container_dirs
             .as_ref()
-            .or_else(|| bridge.authority.as_ref().map(|a| a.container_dirs()));
-        match dirs {
-            Some(d) => {
-                let path = match dir_kind {
-                    cordis_permissions::ContainerDirKind::Data => &d.data_dir,
-                    cordis_permissions::ContainerDirKind::Cache => &d.cache_dir,
-                    cordis_permissions::ContainerDirKind::Tmp => &d.tmp_dir,
-                };
-                AbiOutcome::Ok(AbiStr::from(path.to_string_lossy().as_ref()))
-            }
-            None => AbiOutcome::Err(AbiError::not_found(
+            .unwrap_or_else(|| bridge.authority.container_dirs());
+        let path = match dir_kind {
+            cordis_permissions::ContainerDirKind::Data => &dirs.data_dir,
+            cordis_permissions::ContainerDirKind::Cache => &dirs.cache_dir,
+            cordis_permissions::ContainerDirKind::Tmp => &dirs.tmp_dir,
+        };
+        if path.as_os_str().is_empty() {
+            AbiOutcome::Err(AbiError::not_found(
                 "container_dirs not configured for this plugin instance",
-            )),
+            ))
+        } else {
+            AbiOutcome::Ok(AbiStr::from(path.to_string_lossy().as_ref()))
         }
     }))
     .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_container_dir")))
@@ -3232,7 +3227,7 @@ mod tests {
             context,
             scope,
             native_abi_table: Arc::new(NativeAbiTable::new()),
-            authority: None,
+            authority: default_restricted_authority("test.stabby.bridge"),
             container_dirs: None,
             publications: Arc::new(Mutex::new(HashMap::new())),
             next_pub_id: Arc::new(AtomicU64::new(1)),
@@ -3374,7 +3369,7 @@ mod tests {
                 path: PathBuf::new(),
             }),
             native_abi_table: Arc::new(NativeAbiTable::new()),
-            authority: None,
+            authority: default_restricted_authority("test.stabby.portable"),
             container_dirs: None,
         });
 
@@ -3651,7 +3646,7 @@ mod tests {
                 path: PathBuf::new(),
             }),
             native_abi_table: Arc::new(NativeAbiTable::new()),
-            authority: None,
+            authority: default_restricted_authority("inv.stabby.scope_realm"),
             container_dirs: None,
         });
         let prepared = executor

@@ -13,7 +13,7 @@ use cordis_core::{FiberHandle, RuntimeDomainShutdown};
 use crate::outcome::{EntryOutcome, LoadOutcome};
 
 /// Unified RAII guard that rolls back spawned fibers and retires deduplicated runtime domains
-/// unless explicitly committed via [`Self::finish`] or [`Self::disarm`].
+/// unless explicitly committed via [`Self::finish`] or disarmed.
 pub(crate) struct LoadRollbackGuard {
     entries: Option<Vec<EntryOutcome>>,
     extra_fibers: Vec<FiberHandle>,
@@ -26,6 +26,17 @@ pub(crate) struct LoadRollbackGuard {
 pub(crate) type ResultHandoff = LoadRollbackGuard;
 
 impl LoadRollbackGuard {
+    #[cfg(feature = "internal-api")]
+    pub(crate) fn new(logger: Logger) -> Self {
+        Self {
+            entries: None,
+            extra_fibers: Vec::new(),
+            runtime_domains: Vec::new(),
+            logger,
+            armed: true,
+        }
+    }
+
     pub(crate) fn with_capacity(capacity: usize, logger: Logger) -> Self {
         Self {
             entries: Some(Vec::with_capacity(capacity)),
@@ -34,6 +45,23 @@ impl LoadRollbackGuard {
             logger,
             armed: true,
         }
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub(crate) fn push_fiber(&mut self, fiber: FiberHandle) {
+        self.extra_fibers.push(fiber);
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub(crate) fn take_single_fiber(&mut self) -> Option<FiberHandle> {
+        let fiber = self.extra_fibers.pop();
+        if self.extra_fibers.is_empty()
+            && self.runtime_domains.is_empty()
+            && self.entries.as_ref().is_none_or(Vec::is_empty)
+        {
+            self.armed = false;
+        }
+        fiber
     }
 
     pub(crate) fn push_runtime_domain(&mut self, domain: RuntimeDomainShutdown) {
@@ -61,6 +89,28 @@ impl LoadRollbackGuard {
             .take()
             .expect("load rollback guard finishes exactly once");
         LoadOutcome::new(entries, std::mem::take(&mut self.runtime_domains))
+    }
+
+    /// Deterministically roll back all tracked fibers and retire deduplicated runtime domains
+    /// inline on the caller's future. If cancelled mid-await, [`Drop`] detaches rollback for any
+    /// remaining fibers and domains.
+    #[cfg(feature = "internal-api")]
+    pub(crate) async fn rollback_async(mut self) {
+        while let Some(fiber) = self.extra_fibers.pop() {
+            cordis_core::__internal::rollback_fiber(fiber, &self.logger).await;
+        }
+        if let Some(entries) = self.entries.as_mut() {
+            while let Some(entry) = entries.pop() {
+                if let EntryOutcome::Spawned { fiber_handle, .. } = entry {
+                    cordis_core::__internal::rollback_fiber(fiber_handle, &self.logger).await;
+                }
+            }
+        }
+        let domains = std::mem::take(&mut self.runtime_domains);
+        if !domains.is_empty() {
+            retire_domains_dedup(domains).await;
+        }
+        self.armed = false;
     }
 }
 

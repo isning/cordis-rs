@@ -15,9 +15,38 @@ use cordis_core::service::{PortableContract, ServiceName};
 use cordis_core::{Context as CoreContext, Plugin, PreparedPlugin};
 use cordis_executor::{
     CodecId, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
-    WasmCapabilityGrant, WasmComponentDefinition, WasmResourceLimits, WasmtimeExecutor,
-    bind_codec_service,
+    WasmComponentDefinition, WasmResourceLimits, WasmtimeExecutor, bind_codec_service,
 };
+
+fn standard_test_authority(
+    plugin_id: &str,
+    extra_allow: &[&str],
+) -> Arc<cordis_permissions::PluginAuthority> {
+    let allow: std::collections::BTreeSet<String> = ["event:query", "event:waterfall"]
+        .into_iter()
+        .chain(extra_allow.iter().copied())
+        .map(str::to_owned)
+        .collect();
+    let policy = cordis_permissions::PermissionPolicyConfig {
+        preset: cordis_permissions::PermissionPreset::Standard,
+        allow,
+        ..Default::default()
+    };
+    let grant = cordis_permissions::PermissionGrant::compile(
+        plugin_id,
+        &cordis_plugin_abi::v1::PermissionEntitlements::default(),
+        None,
+        &policy,
+        cordis_plugin_abi::v1::ContainerDirs {
+            data_dir: std::path::PathBuf::new(),
+            cache_dir: std::path::PathBuf::new(),
+            tmp_dir: std::path::PathBuf::new(),
+        },
+    )
+    .expect("compile standard test grant");
+    Arc::new(cordis_permissions::PluginAuthority::from_grant(grant))
+}
+
 use parking_lot::Mutex;
 
 #[derive(Clone, Default)]
@@ -523,7 +552,8 @@ async fn cwasm_disk_cache_rejects_insecure_permissions_and_reloads_valid_entries
         "e4.cwasm.reload",
         component_bytes.to_vec(),
     )
-    .expect("valid component def");
+    .expect("valid component def")
+    .with_authority(standard_test_authority("e4.cwasm.reload", &[]));
     let prepared_b = exec_b.prepare_plugin(def_b).expect("prepare plugin B");
     let root = CoreContext::new();
     let handle = root.spawn(prepared_b).await.expect("spawn from .cwasm cache");
@@ -618,7 +648,7 @@ async fn opt_in_hibernation_and_rehydrate_preserves_host_bindings_while_protecti
     let hib_bytes = build_stateful_wit_component("wasm.hib1", true);
     let hib_def = WasmComponentDefinition::from_bytes("e4.hibernatable", "e4.hibernatable", hib_bytes)
         .expect("valid hibernatable def")
-        .with_capabilities(WasmCapabilityGrant::all_standard())
+        .with_authority(standard_test_authority("e4.hibernatable", &[]))
         .with_hibernatable(true);
 
     // 2. Non-hibernatable stateful plugin (default `hibernatable = false`).
@@ -626,14 +656,14 @@ async fn opt_in_hibernation_and_rehydrate_preserves_host_bindings_while_protecti
     let stateful_def =
         WasmComponentDefinition::from_bytes("e4.stateful", "e4.stateful", stateful_bytes)
             .expect("valid stateful def")
-            .with_capabilities(WasmCapabilityGrant::all_standard());
+            .with_authority(standard_test_authority("e4.stateful", &[]));
 
     // 3. Plugin declaring `hibernatable = true` WITHOUT exporting `rehydrate()` — must NOT be evicted.
     let no_rehydrate_bytes = build_stateful_wit_component("wasm.nrh1", false);
     let no_rehydrate_def =
         WasmComponentDefinition::from_bytes("e4.no-rehydrate", "e4.no-rehydrate", no_rehydrate_bytes)
             .expect("valid no-rehydrate def")
-            .with_capabilities(WasmCapabilityGrant::all_standard())
+            .with_authority(standard_test_authority("e4.no-rehydrate", &[]))
             .with_hibernatable(true);
 
     let hib_handle = root

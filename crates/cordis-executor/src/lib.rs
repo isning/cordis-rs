@@ -142,9 +142,8 @@ pub use stabby_executor::{
 pub use cordis_bundle::WasmBundleExtension;
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
 pub use wasm_executor::{
-    CORDIS_WIT_PACKAGE, RehydrateError, WasmArtifactKind, WasmCapabilityGrant,
-    WasmComponentDefinition, WasmComponentInstance, WasmLoadError, WasmtimeExecutor,
-    detect_wasm_artifact_kind,
+    CORDIS_WIT_PACKAGE, RehydrateError, WasmArtifactKind, WasmComponentDefinition,
+    WasmComponentInstance, WasmLoadError, WasmtimeExecutor, detect_wasm_artifact_kind,
 };
 
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]

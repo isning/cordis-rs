@@ -1121,7 +1121,7 @@ impl UnifiedArtifactResolver {
                     name.as_str()
                 }
             };
-            if name.trim().is_empty() || name.contains(' ') {
+            if name.trim().is_empty() || name.contains('\0') {
                 return Err(ArtifactRoutingError::InvalidInject {
                     reason: format!(
                         "inject service name `{name}` must be non-empty and contain no NUL bytes"
@@ -1241,6 +1241,16 @@ impl PluginResolver for UnifiedArtifactResolver {
         match kind {
             ArtifactKind::StaticFactory => Ok(None),
             ArtifactKind::StabbyCdylib => {
+                let compiled_checker = ensure_default_checker(
+                    compiled_checker,
+                    permission_store.as_ref(),
+                    self.host_env.permission_interner(),
+                    container_root.as_deref(),
+                    effective_id,
+                )?;
+                let authority = compiled_checker
+                    .map(|checker| Arc::new(PluginAuthority::new(checker)))
+                    .unwrap_or_else(|| self.host_env.default_restricted_authority(effective_id));
                 let staged = verified_bytes
                     .as_deref()
                     .map(|bytes| stage_verified_native_bytes(bytes, &path))
@@ -1254,6 +1264,7 @@ impl PluginResolver for UnifiedArtifactResolver {
                     &path,
                     self.stabby_unload_policy,
                     &self.native_abi_table,
+                    authority,
                     runtime_store.as_ref(),
                     selected_runtime_deps.as_ref(),
                     request.config().clone(),
@@ -1268,6 +1279,13 @@ impl PluginResolver for UnifiedArtifactResolver {
                 if selected_runtime_deps.is_some() && self.host_env.runtime_store().is_none() {
                     return Err(ArtifactRoutingError::RuntimeStoreMissing { path });
                 }
+                let compiled_checker = ensure_default_checker(
+                    compiled_checker,
+                    permission_store.as_ref(),
+                    self.host_env.permission_interner(),
+                    container_root.as_deref(),
+                    effective_id,
+                )?;
                 let staged = verified_bytes
                     .as_deref()
                     .map(|bytes| stage_verified_native_bytes(bytes, &path))
@@ -1278,6 +1296,13 @@ impl PluginResolver for UnifiedArtifactResolver {
                 let mut def = CAbiDefinition::from_path(&key, load_path)
                     .with_config_bytes(config_bytes)
                     .with_unload_policy(self.c_abi_unload_policy);
+                if let Some(checker) = compiled_checker {
+                    def = def.with_authority(Arc::new(PluginAuthority::new(checker)));
+                } else {
+                    def = def.with_authority(
+                        self.host_env.default_restricted_authority(effective_id),
+                    );
+                }
                 if !request.inject().is_empty() {
                     def = def.with_inject(Self::try_build_inject_spec(request.inject())?);
                 }
@@ -1392,6 +1417,7 @@ pub(crate) fn prepare_stabby_executor(
     display_path: &Path,
     unload_policy: StabbyUnloadPolicy,
     native_abi_table: &Arc<NativeAbiTable>,
+    authority: Arc<PluginAuthority>,
     runtime_store: Option<&Arc<RuntimeStore>>,
     runtime_deps: Option<&RuntimeDeps>,
     config: serde_json::Value,
@@ -1431,7 +1457,8 @@ pub(crate) fn prepare_stabby_executor(
                 path: display_path.to_path_buf(),
                 message: err.to_string(),
             })?
-            .with_native_abi_table(Arc::clone(native_abi_table)),
+            .with_native_abi_table(Arc::clone(native_abi_table))
+            .with_authority(authority),
     );
     let mut plugin = exec.as_plugin();
     if !inject.is_empty() {

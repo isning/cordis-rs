@@ -37,6 +37,26 @@ use cordis_loader::routing::HostRuntimeEnv;
 use parking_lot::Mutex;
 use serde_json::json;
 
+fn standard_gate_authority(plugin_id: &str) -> Arc<cordis_permissions::PluginAuthority> {
+    let policy = cordis_permissions::PermissionPolicyConfig {
+        preset: cordis_permissions::PermissionPreset::Standard,
+        ..Default::default()
+    };
+    let grant = cordis_permissions::PermissionGrant::compile(
+        plugin_id,
+        &cordis_plugin_abi::v1::PermissionEntitlements::default(),
+        None,
+        &policy,
+        cordis_plugin_abi::v1::ContainerDirs {
+            data_dir: std::path::PathBuf::new(),
+            cache_dir: std::path::PathBuf::new(),
+            tmp_dir: std::path::PathBuf::new(),
+        },
+    )
+    .expect("compile standard gate authority");
+    Arc::new(cordis_permissions::PluginAuthority::from_grant(grant))
+}
+
 const STATIC_COUNT: usize = 350;
 const NATIVE_COUNT: usize = 250;
 const WASM_LIVE_COUNT: usize = 120;
@@ -636,6 +656,7 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
             shared_wasm_bytes.clone(),
         )
         .expect("create WasmComponentDefinition")
+        .with_authority(standard_gate_authority(&format!("gate.wasm.live.{i:03}")))
         .with_hibernatable(false)
         .with_config(CodecId::Json, svc_name.into_bytes());
         let prepared = wasm_exec
@@ -659,6 +680,7 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
                 shared_wasm_bytes.clone(),
             )
             .expect("create hibernatable WasmComponentDefinition")
+            .with_authority(standard_gate_authority(&format!("gate.wasm.hib.{i:03}")))
             .with_hibernatable(true)
             .with_config(CodecId::Json, svc_name.into_bytes());
             let prepared = wasm_exec
@@ -705,6 +727,7 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
             format!("gate.cabi.{i:03}"),
             Arc::clone(&shared_c_abi_lib),
         )
+        .with_authority(standard_gate_authority(&format!("gate.cabi.{i:03}")))
         .with_config_bytes(b"{}".to_vec());
         let prepared = c_abi_exec
             .prepare_plugin(def)
