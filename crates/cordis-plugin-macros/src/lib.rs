@@ -1841,6 +1841,42 @@ pub fn cordis_service(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
+fn extract_stream_rx_item_type(ty: &Type) -> Option<Type> {
+    let Type::Path(tp) = ty else { return None };
+    let seg = tp.path.segments.last()?;
+    if seg.ident != "CordisStreamRx" {
+        return None;
+    }
+    if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
+        for arg in &args.args {
+            if let syn::GenericArgument::Type(inner) = arg {
+                return Some(inner.clone());
+            }
+        }
+    }
+    None
+}
+
+/// If `ty` is `CordisStreamRx<T>` or `PluginResult<CordisStreamRx<T>>` /
+/// `Result<CordisStreamRx<T>, PluginError>`, returns `(is_plugin_result, T)`.
+fn extract_stream_rx_return(ty: &Type) -> Option<(bool, Type)> {
+    if let Some(item) = extract_stream_rx_item_type(ty) {
+        return Some((false, item));
+    }
+    if is_plugin_result_type(ty) {
+        let Type::Path(tp) = ty else { return None };
+        let seg = tp.path.segments.last()?;
+        if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
+            if let Some(syn::GenericArgument::Type(ok_ty)) = args.args.first() {
+                if let Some(item) = extract_stream_rx_item_type(ok_ty) {
+                    return Some((true, item));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn is_plugin_result_type(ty: &Type) -> bool {
     let Type::Path(tp) = ty else {
         return false;
@@ -2498,47 +2534,118 @@ fn expand_cordis_service(
                 })?);
             }
 
-            let ret_is_plugin_result = syn::parse2::<Type>(ret_ty.clone()).ok().as_ref().is_some_and(is_plugin_result_type);
-            if ret_is_plugin_result {
-                portable_client_methods.push(quote! {
-                    fn #method_ident<'__cordis>(
-                        &'__cordis self,
-                        #(#async_arg_decls),*
-                    ) -> ::cordis_plugin_sdk::BoxFuture<'__cordis, #ret_ty> {
-                        let __codec = self.transport.codec();
-                        let __encoded = #portable_encode_args;
-                        ::std::boxed::Box::pin(async move {
-                            let __payload = __encoded?;
-                            let __resp = self.transport.invoke(#method_name_str, __payload).await?;
-                            <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire_aligned(__codec, __resp)?
-                        })
-                    }
-                });
+            let parsed_ret = syn::parse2::<Type>(ret_ty.clone()).ok();
+            let ret_is_plugin_result = parsed_ret.as_ref().is_some_and(is_plugin_result_type);
+            let stream_rx_ret = parsed_ret.as_ref().and_then(extract_stream_rx_return);
+            if let Some((is_res, stream_item_ty)) = stream_rx_ret {
+                if is_res {
+                    portable_client_methods.push(quote! {
+                        fn #method_ident<'__cordis>(
+                            &'__cordis self,
+                            #(#async_arg_decls),*
+                        ) -> ::cordis_plugin_sdk::BoxFuture<'__cordis, #ret_ty> {
+                            let __codec = self.transport.codec();
+                            let __encoded = #portable_encode_args;
+                            ::std::boxed::Box::pin(async move {
+                                let __payload = __encoded?;
+                                let __resp = self.transport.invoke(#method_name_str, __payload).await?;
+                                let __wire_res = <::cordis_plugin_sdk::PluginResult<::cordis_plugin_sdk::CordisStreamWireHandle> as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire_aligned(__codec, __resp)?;
+                                match __wire_res {
+                                    ::core::result::Result::Ok(__wire) => {
+                                        ::cordis_plugin_sdk::CordisStreamRx::<#stream_item_ty>::from_wire_handle(
+                                            self.transport.stream_context(),
+                                            __wire,
+                                        )
+                                    }
+                                    ::core::result::Result::Err(__e) => ::core::result::Result::Err(__e),
+                                }
+                            })
+                        }
+                    });
+                    portable_dispatch_arms.push(quote! {
+                        #method_name_str => {
+                            #portable_decode_args
+                            let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
+                            let __wire: ::cordis_plugin_sdk::PluginResult<::cordis_plugin_sdk::CordisStreamWireHandle> = match __res {
+                                ::core::result::Result::Ok(__rx) => __rx.into_wire_handle(__cordis_codec),
+                                ::core::result::Result::Err(__e) => ::core::result::Result::Err(__e),
+                            };
+                            <::cordis_plugin_sdk::PluginResult<::cordis_plugin_sdk::CordisStreamWireHandle> as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__wire, __cordis_codec)
+                        }
+                    });
+                } else {
+                    portable_client_methods.push(quote! {
+                        fn #method_ident<'__cordis>(
+                            &'__cordis self,
+                            #(#async_arg_decls),*
+                        ) -> ::cordis_plugin_sdk::BoxFuture<'__cordis, #ret_ty> {
+                            let __codec = self.transport.codec();
+                            let __encoded = #portable_encode_args;
+                            ::std::boxed::Box::pin(async move {
+                                let __payload = __encoded.expect("cordis portable arg encode failed");
+                                let __resp = self.transport.invoke(#method_name_str, __payload).await
+                                    .expect("cordis portable transport invoke failed");
+                                let __wire = <::cordis_plugin_sdk::CordisStreamWireHandle as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire_aligned(__codec, __resp)
+                                    .expect("cordis portable stream handle decode failed");
+                                ::cordis_plugin_sdk::CordisStreamRx::<#stream_item_ty>::from_wire_handle(
+                                    self.transport.stream_context(),
+                                    __wire,
+                                )
+                                .expect("cordis portable stream bind failed")
+                            })
+                        }
+                    });
+                    portable_dispatch_arms.push(quote! {
+                        #method_name_str => {
+                            #portable_decode_args
+                            let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
+                            let __wire = __res.into_wire_handle(__cordis_codec)?;
+                            <::cordis_plugin_sdk::CordisStreamWireHandle as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__wire, __cordis_codec)
+                        }
+                    });
+                }
             } else {
-                portable_client_methods.push(quote! {
-                    fn #method_ident<'__cordis>(
-                        &'__cordis self,
-                        #(#async_arg_decls),*
-                    ) -> ::cordis_plugin_sdk::BoxFuture<'__cordis, #ret_ty> {
-                        let __codec = self.transport.codec();
-                        let __encoded = #portable_encode_args;
-                        ::std::boxed::Box::pin(async move {
-                            let __payload = __encoded.expect("cordis portable arg encode failed");
-                            let __resp = self.transport.invoke(#method_name_str, __payload).await
-                                .expect("cordis portable transport invoke failed");
-                            <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire_aligned(__codec, __resp)
-                                .expect("cordis portable response decode failed")
-                        })
+                if ret_is_plugin_result {
+                    portable_client_methods.push(quote! {
+                        fn #method_ident<'__cordis>(
+                            &'__cordis self,
+                            #(#async_arg_decls),*
+                        ) -> ::cordis_plugin_sdk::BoxFuture<'__cordis, #ret_ty> {
+                            let __codec = self.transport.codec();
+                            let __encoded = #portable_encode_args;
+                            ::std::boxed::Box::pin(async move {
+                                let __payload = __encoded?;
+                                let __resp = self.transport.invoke(#method_name_str, __payload).await?;
+                                <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire_aligned(__codec, __resp)?
+                            })
+                        }
+                    });
+                } else {
+                    portable_client_methods.push(quote! {
+                        fn #method_ident<'__cordis>(
+                            &'__cordis self,
+                            #(#async_arg_decls),*
+                        ) -> ::cordis_plugin_sdk::BoxFuture<'__cordis, #ret_ty> {
+                            let __codec = self.transport.codec();
+                            let __encoded = #portable_encode_args;
+                            ::std::boxed::Box::pin(async move {
+                                let __payload = __encoded.expect("cordis portable arg encode failed");
+                                let __resp = self.transport.invoke(#method_name_str, __payload).await
+                                    .expect("cordis portable transport invoke failed");
+                                <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire_aligned(__codec, __resp)
+                                    .expect("cordis portable response decode failed")
+                            })
+                        }
+                    });
+                }
+                portable_dispatch_arms.push(quote! {
+                    #method_name_str => {
+                        #portable_decode_args
+                        let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
+                        <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__res, __cordis_codec)
                     }
                 });
             }
-            portable_dispatch_arms.push(quote! {
-                #method_name_str => {
-                    #portable_decode_args
-                    let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
-                    <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__res, __cordis_codec)
-                }
-            });
 
             erased_methods.push(quote! {
                 fn #method_ident<'__cordis>(
@@ -2730,7 +2837,10 @@ fn expand_cordis_service(
                         };
                         match __cordis_ffi_fut.await {
                             ::cordis_plugin_sdk::AbiResult::Ok(__abi) => {
-                                <#ret_ty as ::cordis_plugin_sdk::CordisFfiTransfer>::from_abi(__abi)
+                                ::cordis_plugin_sdk::__private::with_stream_consumer_context(
+                                    self.consumer_ctx.clone(),
+                                    || <#ret_ty as ::cordis_plugin_sdk::CordisFfiTransfer>::from_abi(__abi),
+                                )
                             }
                             #async_ffi_err_arm
                         }
@@ -2991,6 +3101,7 @@ fn expand_cordis_service(
             drop_data: extern "C" fn(*mut ::core::ffi::c_void),
             lease_data: *mut ::core::ffi::c_void,
             drop_lease: ::core::option::Option<extern "C" fn(*mut ::core::ffi::c_void)>,
+            consumer_ctx: ::core::option::Option<::cordis_plugin_sdk::Context>,
         }
 
         // SAFETY: The underlying provider `Arc<dyn Erased>` is `Send + Sync + 'static`,
@@ -3243,6 +3354,7 @@ fn expand_cordis_service(
                     drop_data: ep.drop_data,
                     lease_data: guard.data,
                     drop_lease: guard.drop_fn.take(),
+                    consumer_ctx: ::cordis_plugin_sdk::__private::current_stream_consumer_context(),
                 };
                 Self {
                     inner: ::std::sync::Arc::new(client),

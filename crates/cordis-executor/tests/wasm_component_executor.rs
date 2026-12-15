@@ -36,16 +36,18 @@ fn build_raw_wit_component(
         ;; 2. Check host.has_capability("service:provide", "wasm.echo")
         (drop (call $host_has_capability (i32.const 100) (i32.const 15) (i32.const 120) (i32.const 9)))
 
-        ;; 3. Call host.provide_service("wasm.echo", "echo.v1", [CBOR=1, JSON=2], callback_id=1)
+        ;; 3. Call host.provide_service(ctx=0, "wasm.echo", "echo.v1", [CBOR=1, JSON=2], callback_id=1)
         (call $host_provide_service
+          (i64.const 0)
           (i32.const 120) (i32.const 9)
           (i32.const 140) (i32.const 7)
           (i32.const 160) (i32.const 2)
           (i32.const 1)
           (i32.const 800))
 
-        ;; 4. Call host.subscribe_event("wasm.ping", responder=1, [JSON=2], callback_id=2, global=1)
+        ;; 4. Call host.subscribe_event(ctx=0, "wasm.ping", responder=1, [JSON=2], callback_id=2, flags=1)
         (call $host_subscribe_event
+          (i64.const 0)
           (i32.const 180) (i32.const 9)
           (i32.const 1)
           (i32.const 161) (i32.const 1)
@@ -53,11 +55,15 @@ fn build_raw_wit_component(
           (i32.const 1)
           (i32.const 832))
 
-        ;; 5. Call host.emit_event("wasm.started", JSON=2, "{\"started\":true}")
+        ;; 5. Call host.emit_event(ctx=0, "wasm.started", scoped=0, JSON=2, "{\"started\":true}", origin=None)
         (call $host_emit_event
+          (i64.const 0)
           (i32.const 200) (i32.const 12)
+          (i32.const 0)
           (i32.const 2)
           (i32.const 220) (i32.const 16)
+          (i32.const 0)
+          (i64.const 0)
           (i32.const 864))
 
         ;; Return Ok(()) at retptr 900
@@ -134,24 +140,29 @@ fn build_raw_wit_component(
     (export "generation" (func (result u64)))
     (export "has-capability" (func (param "name" string) (param "scope" string) (result bool)))
     (export "provide-service" (func
+      (param "ctx-handle" u64)
       (param "service-name" string)
       (param "contract-id" string)
       (param "codecs" (list $h-codec))
       (param "callback-id" u32)
-      (result (result (error $h-plugin-error)))
+      (result (result u64 (error $h-plugin-error)))
     ))
     (export "subscribe-event" (func
+      (param "ctx-handle" u64)
       (param "event-name" string)
       (param "role" $h-event-role)
       (param "codecs" (list $h-codec))
       (param "callback-id" u32)
-      (param "global" bool)
+      (param "listener-flags" u8)
       (result (result u32 (error $h-plugin-error)))
     ))
     (export "emit-event" (func
+      (param "ctx-handle" u64)
       (param "event-name" string)
+      (param "scoped" bool)
       (param "codec" $h-codec)
       (param "payload" (list u8))
+      (param "origin-tag" (option u64))
       (result (result (error $h-plugin-error)))
     ))
   ))
@@ -187,9 +198,9 @@ fn build_raw_wit_component(
     (import "env" "memory" (memory 2))
     (import "host" "generation" (func $host_generation (result i64)))
     (import "host" "has-capability" (func $host_has_capability (param i32 i32 i32 i32) (result i32)))
-    (import "host" "provide-service" (func $host_provide_service (param i32 i32 i32 i32 i32 i32 i32 i32)))
-    (import "host" "subscribe-event" (func $host_subscribe_event (param i32 i32 i32 i32 i32 i32 i32 i32)))
-    (import "host" "emit-event" (func $host_emit_event (param i32 i32 i32 i32 i32 i32)))
+    (import "host" "provide-service" (func $host_provide_service (param i64 i32 i32 i32 i32 i32 i32 i32 i32)))
+    (import "host" "subscribe-event" (func $host_subscribe_event (param i64 i32 i32 i32 i32 i32 i32 i32 i32)))
+    (import "host" "emit-event" (func $host_emit_event (param i64 i32 i32 i32 i32 i32 i32 i32 i64 i32)))
 
     ;; Static strings in linear memory:
     ;; 0..16: id = "raw-wit-plugin" (len 14)

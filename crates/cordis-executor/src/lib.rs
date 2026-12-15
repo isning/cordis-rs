@@ -116,7 +116,7 @@ pub use c_abi_executor::{
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
 pub use sandbox::{
     CircuitBreaker, CircuitBreakerConfig, CircuitBreakerOpen, CircuitBreakerState, CircuitPermit,
-    ExecutorMetrics, ExecutorMetricsSnapshot, WasmResourceLimits,
+    ExecutorMetrics, ExecutorMetricsSnapshot, WasmAllocationMode, WasmResourceLimits,
 };
 
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]

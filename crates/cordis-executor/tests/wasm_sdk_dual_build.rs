@@ -122,28 +122,32 @@ impl PortableTransport for NegotiatedPortableTransport {
         self.codec
     }
 
-    fn invoke_sync(&self, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, PluginError> {
+    fn invoke_sync(
+        &self,
+        method: &str,
+        payload: cordis_plugin_sdk::AlignedBytes16,
+    ) -> Result<cordis_plugin_sdk::AlignedBytes16, PluginError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        *self.last_wire_bytes.lock() = payload.clone();
+        *self.last_wire_bytes.lock() = payload.as_slice().to_vec();
         let target = self.target.clone();
         let codec = self.codec;
         let method = method.to_owned();
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current()
-                .block_on(async move { target.dispatch_portable(&method, codec, &payload).await })
+                .block_on(async move { target.dispatch_portable(&method, codec, payload.as_slice()).await })
         })
     }
 
     fn invoke<'a>(
         &'a self,
         method: &'a str,
-        payload: Vec<u8>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, PluginError>> + Send + 'a>> {
+        payload: cordis_plugin_sdk::AlignedBytes16,
+    ) -> Pin<Box<dyn Future<Output = Result<cordis_plugin_sdk::AlignedBytes16, PluginError>> + Send + 'a>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        *self.last_wire_bytes.lock() = payload.clone();
+        *self.last_wire_bytes.lock() = payload.as_slice().to_vec();
         Box::pin(async move {
             self.target
-                .dispatch_portable(method, self.codec, &payload)
+                .dispatch_portable(method, self.codec, payload.as_slice())
                 .await
         })
     }

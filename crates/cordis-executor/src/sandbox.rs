@@ -6,6 +6,24 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use thiserror::Error;
 
+/// Wasmtime instance allocation strategy for [`WasmResourceLimits`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WasmAllocationMode {
+    /// Low-footprint on-demand allocation (default; keeps 1,000-plugin RSS < 100 MiB).
+    #[default]
+    OnDemand,
+    /// Pre-reserved virtual memory pooling allocator (64-bit targets) for
+    /// high-frequency activate/hibernate/rehydrate workloads.
+    Pooling {
+        /// Maximum concurrent component/core instances across the pool.
+        max_concurrent_instances: u32,
+        /// Total pooled linear memories.
+        max_memories: u32,
+        /// Total pooled tables.
+        max_tables: u32,
+    },
+}
+
 /// Resource limits enforced on every Wasmtime [`Store`] instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WasmResourceLimits {
@@ -25,6 +43,8 @@ pub struct WasmResourceLimits {
     pub fuel_async_yield_interval: Option<u64>,
     /// Optional epoch deadline in ticks (default: `Some(50)`).
     pub epoch_deadline_ticks: Option<u64>,
+    /// Wasmtime instance allocation mode (default: [`WasmAllocationMode::OnDemand`]).
+    pub allocation_mode: WasmAllocationMode,
 }
 
 impl Default for WasmResourceLimits {
@@ -38,6 +58,7 @@ impl Default for WasmResourceLimits {
             fuel_budget: Some(10_000_000),
             fuel_async_yield_interval: Some(50_000),
             epoch_deadline_ticks: Some(50),
+            allocation_mode: WasmAllocationMode::OnDemand,
         }
     }
 }

@@ -877,6 +877,31 @@ impl ForeignContext {
             .map_err(|error| ForeignHandleError::Core(error.to_string()))
     }
 
+    /// Register a prefix-matched wire listener directly into Core's prefix bucket.
+    pub fn on_wire_prefix_with<F, Fut, Err>(
+        &self,
+        prefix: impl Into<String>,
+        codec_mask: u8,
+        listener: F,
+        options: ListenerOptions,
+    ) -> Result<ListenerRegistration, ForeignHandleError>
+    where
+        F: Fn(cordis_core::Context, &str, cordis_core::event::OpaqueWirePayload) -> Fut
+            + Send
+            + Sync
+            + 'static,
+        Fut: std::future::Future<
+                Output = Result<Option<cordis_core::event::OpaqueWirePayload>, Err>,
+            > + Send
+            + 'static,
+        Err: std::error::Error + 'static,
+    {
+        self.validate()?;
+        self.context
+            .on_wire_prefix_with(prefix, codec_mask, listener, options)
+            .map_err(|error| ForeignHandleError::Core(error.to_string()))
+    }
+
     /// Dispatch a wire-encoded notification event directly into Core's per-`EventName` mixed bucket.
     pub async fn emit_wire(
         &self,

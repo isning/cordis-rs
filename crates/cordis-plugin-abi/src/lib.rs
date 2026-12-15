@@ -117,6 +117,12 @@ pub mod c_abi_v1 {
     pub const HANDLE_KIND_SERVICE_REALM: u8 = 1;
     /// Handle kind tag for `Scope` handles in `AbiHostVtable::drop_handle`.
     pub const HANDLE_KIND_SCOPE: u8 = 2;
+    /// Handle kind tag for derived `Context` handles in WIT `host::drop-handle`.
+    pub const HANDLE_KIND_DERIVED_CONTEXT: u8 = 3;
+    /// Handle kind tag for stream sender handles.
+    pub const HANDLE_KIND_STREAM_TX: u8 = 4;
+    /// Handle kind tag for stream receiver handles.
+    pub const HANDLE_KIND_STREAM_RX: u8 = 5;
 
     /// Canonical error code returned when an event bucket's codec mask narrowed
     /// concurrently between `event_codec_mask` and dispatch (triggering a single
@@ -651,6 +657,41 @@ pub mod stabby_v1 {
         }
     }
 
+    /// Outcome returned by `stream_open` on [`AbiHostVtable`].
+    #[stabby::stabby]
+    #[repr(C)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AbiStreamPairResult {
+        /// Host-assigned stream sender handle (`0` on error).
+        pub tx_handle: u64,
+        /// Host-assigned stream receiver handle (`0` on error).
+        pub rx_handle: u64,
+        /// Structured status.
+        pub status: AbiStatus,
+    }
+
+    impl AbiStreamPairResult {
+        /// Constructs a successful stream pair result.
+        #[must_use]
+        pub fn ok(tx_handle: u64, rx_handle: u64) -> Self {
+            Self {
+                tx_handle,
+                rx_handle,
+                status: AbiStatus::Ok,
+            }
+        }
+
+        /// Constructs an error stream pair result.
+        #[must_use]
+        pub fn err(code: impl Into<String>, message: impl Into<String>) -> Self {
+            Self {
+                tx_handle: 0,
+                rx_handle: 0,
+                status: AbiStatus::err(code, message),
+            }
+        }
+    }
+
     /// Outcome returned by derived-context vtable methods (`with_isolated_service`,
     /// `with_service_realms`, `with_child_scope`).
     #[stabby::stabby]
@@ -784,6 +825,18 @@ pub mod stabby_v1 {
         >,
         drop_next: Option<extern "C" fn(*mut c_void)>,
     ) -> DynFuture<'static, AbiBytesResult>;
+
+    /// Async callback invoked by the host when a prefix-matched wire event fires.
+    pub type WirePrefixCallbackFn = extern "C" fn(
+        state: *mut c_void,
+        event_name_ptr: *const u8,
+        event_name_len: usize,
+        codec: u8,
+        payload_ptr: *const u8,
+        payload_len: usize,
+        has_origin_tag: u8,
+        origin_tag: u64,
+    ) -> DynFuture<'static, AbiStatus>;
 
     /// Owned FFI lease returned by `lookup_native_service` / `lookup_native`.
     ///
@@ -964,8 +1017,22 @@ pub mod stabby_v1 {
             event_len: usize,
         ) -> u8,
 
+        /// Registers a prefix-matched wire observer listener (`flags`: bit 0 = global,
+        /// bit 1 = prepend, bit 2 = once; `codec_mask`: supported `CODEC_BIT_*` bitmask).
+        pub on_wire_prefix: extern "C" fn(
+            host_data: *mut c_void,
+            prefix_ptr: *const u8,
+            prefix_len: usize,
+            flags: u8,
+            codec_mask: u8,
+            state: *mut c_void,
+            callback: WirePrefixCallbackFn,
+            drop_fn: extern "C" fn(*mut c_void),
+        ) -> i32,
+
         /// Emits a codec-tagged event (`scoped`: 0=Unscoped, 1=Scoped to
-        /// current context scope; `codec`: `c_abi_v1::CODEC_*`).
+        /// current context scope; `codec`: `c_abi_v1::CODEC_*`;
+        /// `has_origin_tag`: 0=None, 1=Some(`origin_tag`)).
         pub emit_event: extern "C" fn(
             host_data: *mut c_void,
             event_ptr: *const u8,
@@ -974,9 +1041,12 @@ pub mod stabby_v1 {
             codec: u8,
             payload_ptr: *const u8,
             payload_len: usize,
+            has_origin_tag: u8,
+            origin_tag: u64,
         ) -> DynFuture<'static, AbiStatus>,
 
-        /// Queries a codec-tagged event (`scoped`: 0=Unscoped, 1=Scoped).
+        /// Queries a codec-tagged event (`scoped`: 0=Unscoped, 1=Scoped;
+        /// `has_origin_tag`: 0=None, 1=Some(`origin_tag`)).
         pub query_event: extern "C" fn(
             host_data: *mut c_void,
             event_ptr: *const u8,
@@ -985,9 +1055,12 @@ pub mod stabby_v1 {
             codec: u8,
             payload_ptr: *const u8,
             payload_len: usize,
+            has_origin_tag: u8,
+            origin_tag: u64,
         ) -> DynFuture<'static, AbiBytesResult>,
 
-        /// Runs a codec-tagged waterfall event (`scoped`: 0=Unscoped, 1=Scoped).
+        /// Runs a codec-tagged waterfall event (`scoped`: 0=Unscoped, 1=Scoped;
+        /// `has_origin_tag`: 0=None, 1=Some(`origin_tag`)).
         pub waterfall_event: extern "C" fn(
             host_data: *mut c_void,
             event_ptr: *const u8,
@@ -996,6 +1069,8 @@ pub mod stabby_v1 {
             codec: u8,
             payload_ptr: *const u8,
             payload_len: usize,
+            has_origin_tag: u8,
+            origin_tag: u64,
         ) -> DynFuture<'static, AbiBytesResult>,
 
         /// Allocates a new isolated `ServiceRealm` handle on the host runtime.
@@ -1053,6 +1128,40 @@ pub mod stabby_v1 {
 
         /// Returns the plugin's scoped container directory path (`kind`: 0=Data, 1=Cache, 2=Tmp).
         pub container_dir: extern "C" fn(host_data: *mut c_void, kind: u8) -> AbiBytesResult,
+
+        /// Opens a generation-bound, credit-flow-controlled stream pair on the host runtime.
+        pub stream_open: extern "C" fn(
+            host_data: *mut c_void,
+            initial_credit: u32,
+        ) -> AbiStreamPairResult,
+
+        /// Sends a codec-tagged frame on a host-managed stream sender handle.
+        pub stream_send: extern "C" fn(
+            host_data: *mut c_void,
+            tx_handle: u64,
+            codec: u8,
+            payload_ptr: *const u8,
+            payload_len: usize,
+        ) -> DynFuture<'static, AbiStatus>,
+
+        /// Receives the next codec-tagged frame from a host-managed stream receiver handle (`Miss` = EOF).
+        pub stream_recv: extern "C" fn(
+            host_data: *mut c_void,
+            rx_handle: u64,
+        ) -> DynFuture<'static, AbiBytesResult>,
+
+        /// Grants additional producer credit to a host-managed stream receiver handle.
+        pub stream_grant: extern "C" fn(
+            host_data: *mut c_void,
+            rx_handle: u64,
+            credit: u32,
+        ) -> AbiStatus,
+
+        /// Closes a host-managed stream sender or receiver handle.
+        pub stream_close: extern "C" fn(
+            host_data: *mut c_void,
+            handle: u64,
+        ) -> AbiStatus,
     }
 
     /// Opaque host context handle passed across the `stabby` boundary.
@@ -1597,6 +1706,18 @@ pub mod core_bridge {
         stabby::future::DynFuture,
     };
 
+    /// Type-erased wire stream receiver registered by a static Rust plugin into
+    /// the host stream registry so `Stabby`/`Wasm`/`Portable` consumers can read
+    /// directly from a native bounded credit queue with zero extra buffering.
+    pub trait WireStreamRxOps: Send + Sync + 'static {
+        /// Receive the next frame encoded with `preferred_codec` (`AbiBytesResult::Miss` = EOF).
+        fn recv_wire(&self, preferred_codec: u8) -> DynFuture<'static, AbiBytesResult>;
+        /// Grant additional producer credit.
+        fn grant(&self, credit: u32) -> Result<(), String>;
+        /// Close the receiving half of the stream.
+        fn close(&self) -> Result<(), String>;
+    }
+
     pub use crate::c_abi_v1::{
         LISTENER_FLAG_GLOBAL, LISTENER_FLAG_ONCE, LISTENER_FLAG_PREPEND, ROLE_AROUND, ROLE_MAPPER,
         ROLE_OBSERVER, ROLE_RESPONDER,
@@ -1741,6 +1862,75 @@ pub mod core_bridge {
             codec: u8,
             payload: Vec<u8>,
         ) -> DynFuture<'static, AbiBytesResult>;
+
+        /// Publishes a dynamic `Portable`-only service and returns an unpublish handle closure.
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        fn provide_dynamic_portable(
+            &self,
+            _ctx: &cordis_core::Context,
+            _name: &str,
+            _contract_id: &str,
+            _codec_mask: u8,
+            state: *mut c_void,
+            _dispatch: PortableDispatchFn,
+            drop_fn: extern "C" fn(*mut c_void),
+        ) -> Result<Box<dyn FnOnce() -> Result<(), String> + Send + Sync>, String> {
+            drop_fn(state);
+            Err("dynamic portable service bridge not implemented".to_owned())
+        }
+
+        /// Anchors a static plugin's native stream to `ctx`'s Fiber generation
+        /// via `cordis-core`'s portable capability stream ledger so provider
+        /// disposal/restart deterministically runs `on_close` and zeroes
+        /// `PortableCapabilitySnapshot.streams`.
+        fn anchor_native_stream(
+            &self,
+            _ctx: &cordis_core::Context,
+            _initial_credit: u32,
+            _on_close: Box<dyn FnOnce() + Send + Sync>,
+        ) -> Result<Box<dyn std::any::Any + Send + Sync>, String> {
+            Err("native stream anchor not implemented".to_owned())
+        }
+
+        /// Registers a static plugin's `WireStreamRxOps` into the host stream
+        /// registry bound to `ctx`'s Fiber generation, returning a transferable `rx_handle`.
+        fn register_native_stream_rx(
+            &self,
+            _ctx: &cordis_core::Context,
+            _rx: Arc<dyn WireStreamRxOps>,
+            _preferred_codec: u8,
+        ) -> Result<u64, String> {
+            Err("native stream registration not implemented".to_owned())
+        }
+
+        /// Receives a frame from a host-managed `rx_handle` (e.g. opened by Stabby/Wasm).
+        fn stream_recv(
+            &self,
+            _ctx: &cordis_core::Context,
+            _rx_handle: u64,
+        ) -> DynFuture<'static, AbiBytesResult> {
+            crate::stabby_v1::into_bytes_future(async {
+                AbiBytesResult::Err {
+                    code: "cordis/stream-unavailable".to_owned().into(),
+                    message: "host stream bridge not implemented".to_owned().into(),
+                }
+            })
+        }
+
+        /// Grants credit to a host-managed `rx_handle`.
+        fn stream_grant(
+            &self,
+            _ctx: &cordis_core::Context,
+            _rx_handle: u64,
+            _credit: u32,
+        ) -> Result<(), String> {
+            Err("host stream bridge not implemented".to_owned())
+        }
+
+        /// Closes a host-managed stream handle (`tx_handle` or `rx_handle`).
+        fn stream_close(&self, _ctx: &cordis_core::Context, _handle: u64) -> Result<(), String> {
+            Err("host stream bridge not implemented".to_owned())
+        }
     }
 
     /// Core `Service` installed on a `cordis_core::Context` root by

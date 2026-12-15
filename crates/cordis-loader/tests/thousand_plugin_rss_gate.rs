@@ -211,11 +211,12 @@ fn build_dedup_wit_component() -> Vec<u8> {
     (export "plugin-error" (type $h-plugin-error (eq $t-plugin-error)))
 
     (export "provide-service" (func
+      (param "ctx-handle" u64)
       (param "service-name" string)
       (param "contract-id" string)
       (param "codecs" (list $h-codec))
       (param "callback-id" u32)
-      (result (result (error $h-plugin-error)))
+      (result (result u64 (error $h-plugin-error)))
     ))
   ))
 
@@ -239,7 +240,7 @@ fn build_dedup_wit_component() -> Vec<u8> {
 
   (core module $guest_mod
     (import "env" "memory" (memory 1))
-    (import "host" "provide-service" (func $host_provide_service (param i32 i32 i32 i32 i32 i32 i32 i32)))
+    (import "host" "provide-service" (func $host_provide_service (param i64 i32 i32 i32 i32 i32 i32 i32 i32)))
 
     (global $calls (mut i32) (i32.const 0))
 
@@ -267,6 +268,7 @@ fn build_dedup_wit_component() -> Vec<u8> {
     ;; Uses the passed config UTF-8 bytes directly as the unique service name!
     (func (export "activate") (param $codec i32) (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
       (call $host_provide_service
+        (i64.const 0)
         (local.get $cfg_ptr) (local.get $cfg_len)
         (i32.const 140) (i32.const 7)
         (i32.const 160) (i32.const 1)
@@ -584,6 +586,7 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
         fuel_budget: None,
         fuel_async_yield_interval: None,
         epoch_deadline_ticks: Some(200),
+            allocation_mode: Default::default(),
     };
     let wasm_exec = Arc::new(
         WasmtimeExecutor::with_limits(wasm_limits).expect("create WasmtimeExecutor"),

@@ -2022,6 +2022,12 @@ pub trait PortableTransport: Send + Sync {
         method: &'a str,
         payload: AlignedBytes16,
     ) -> Pin<Box<dyn Future<Output = Result<AlignedBytes16, PluginError>> + Send + 'a>>;
+
+    /// Optional consumer [`Context`] associated with this transport for binding
+    /// transferred [`crate::CordisStreamRx`] handles to the caller's generation.
+    fn stream_context(&self) -> Option<Context> {
+        None
+    }
 }
 
 /// Static descriptor emitted by `#[cordis_plugin]` for Wasm Component hosts.

@@ -169,11 +169,12 @@ fn build_stateful_wit_component(service_name: &str, export_rehydrate: bool) -> V
     (export "plugin-error" (type $h-plugin-error (eq $t-plugin-error)))
 
     (export "provide-service" (func
+      (param "ctx-handle" u64)
       (param "service-name" string)
       (param "contract-id" string)
       (param "codecs" (list $h-codec))
       (param "callback-id" u32)
-      (result (result (error $h-plugin-error)))
+      (result (result u64 (error $h-plugin-error)))
     ))
   ))
 
@@ -197,7 +198,7 @@ fn build_stateful_wit_component(service_name: &str, export_rehydrate: bool) -> V
 
   (core module $guest_mod
     (import "env" "memory" (memory 2))
-    (import "host" "provide-service" (func $host_provide_service (param i32 i32 i32 i32 i32 i32 i32 i32)))
+    (import "host" "provide-service" (func $host_provide_service (param i64 i32 i32 i32 i32 i32 i32 i32 i32)))
 
     (global $rehydrated (mut i32) (i32.const 0))
     (global $calls (mut i32) (i32.const 0))
@@ -226,6 +227,7 @@ fn build_stateful_wit_component(service_name: &str, export_rehydrate: bool) -> V
 
     (func (export "activate") (param $codec i32) (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
       (call $host_provide_service
+        (i64.const 0)
         (i32.const 120) (i32.const 9)
         (i32.const 140) (i32.const 8)
         (i32.const 160) (i32.const 1)

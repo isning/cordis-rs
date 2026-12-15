@@ -68,6 +68,18 @@ interface types {
         realm-handle: u64,
     }
 
+    /// Pair of host-managed stream handles returned by `stream-open`.
+    record stream-pair {
+        tx-handle: u64,
+        rx-handle: u64,
+    }
+
+    /// Single codec-tagged frame returned by `stream-recv`.
+    record stream-frame {
+        codec: codec,
+        payload: list<u8>,
+    }
+
     /// Static descriptor returned by a plugin before activation.
     record plugin-descriptor {
         id: string,
@@ -80,7 +92,10 @@ interface types {
 
 /// Host capabilities imported by a Cordis Wasm Component plugin.
 interface host {
-    use types.{codec, event-envelope, event-role, plugin-error, realm-mapping, service-envelope};
+    use types.{
+        codec, event-envelope, event-role, plugin-error, realm-mapping, service-envelope,
+        stream-frame, stream-pair,
+    };
 
     /// Return the current Fiber generation identifier.
     generation: func() -> u64;
@@ -88,24 +103,31 @@ interface host {
     /// Query whether the host granted `(name, scope)` to this Fiber generation.
     has-capability: func(name: string, scope: string) -> bool;
 
-    /// Publish a multi-codec Portable Service handled by `callback-id`.
+    /// Publish a multi-codec Portable Service handled by `callback-id` on
+    /// `ctx-handle` (`0` = root active context, non-`0` = derived context).
     provide-service: func(
+        ctx-handle: u64,
         service-name: string,
         contract-id: string,
         codecs: list<codec>,
         callback-id: u32,
-    ) -> result<_, plugin-error>;
+    ) -> result<u64, plugin-error>;
+
+    /// Withdraw a previously published service handle.
+    unpublish-service: func(pub-handle: u64) -> result<_, plugin-error>;
 
     /// Negotiate the highest-priority mutually supported codec with a published
-    /// Portable Service.
+    /// Portable Service on `ctx-handle`.
     negotiate-service-codec: func(
+        ctx-handle: u64,
         service-name: string,
         contract-id: string,
         preferred-codecs: list<codec>,
     ) -> result<codec, plugin-error>;
 
-    /// Invoke a published Portable Service using an already-negotiated codec.
+    /// Invoke a published Portable Service using an already-negotiated codec on `ctx-handle`.
     call-service: func(
+        ctx-handle: u64,
         service-name: string,
         contract-id: string,
         codec: codec,
@@ -113,53 +135,83 @@ interface host {
         payload: list<u8>,
     ) -> result<service-envelope, plugin-error>;
 
-    /// Subscribe to a typed Event using `callback-id`.
+    /// Subscribe to a typed Event using `callback-id` on `ctx-handle`.
+    /// `flags`: bit 0 = global, bit 1 = prepend, bit 2 = once.
     subscribe-event: func(
+        ctx-handle: u64,
         event-name: string,
         role: event-role,
         codecs: list<codec>,
         callback-id: u32,
-        global: bool,
+        listener-flags: u8,
     ) -> result<u32, plugin-error>;
 
-    /// Emit a fire-and-forget Event to all matching observers.
+    /// Emit a fire-and-forget Event to all matching observers on `ctx-handle`.
     emit-event: func(
+        ctx-handle: u64,
         event-name: string,
+        scoped: bool,
         codec: codec,
         payload: list<u8>,
+        origin-tag: option<u64>,
     ) -> result<_, plugin-error>;
 
-    /// Query responders for a typed Event.
+    /// Query responders for a typed Event on `ctx-handle`.
     query-event: func(
+        ctx-handle: u64,
         event-name: string,
+        scoped: bool,
         codec: codec,
         payload: list<u8>,
+        origin-tag: option<u64>,
     ) -> result<option<event-envelope>, plugin-error>;
 
-    /// Run a waterfall pipeline (`mapper` listeners, plus any host-side `around` middleware) for a typed Event.
+    /// Run a waterfall pipeline (`mapper` listeners, plus any host-side `around` middleware)
+    /// for a typed Event on `ctx-handle`.
     waterfall-event: func(
+        ctx-handle: u64,
         event-name: string,
+        scoped: bool,
         codec: codec,
         payload: list<u8>,
+        origin-tag: option<u64>,
     ) -> result<event-envelope, plugin-error>;
 
     /// Allocate a new isolated `ServiceRealm` handle on the host runtime.
     new-service-realm: func() -> result<u64, plugin-error>;
 
     /// Derive a child context handle with an isolated `ServiceRealm` for `service-name`.
-    with-isolated-service: func(service-name: string) -> result<u64, plugin-error>;
+    with-isolated-service: func(ctx-handle: u64, service-name: string) -> result<u64, plugin-error>;
 
     /// Derive a child context handle bound to explicit `(service-name, realm-handle)` overrides.
-    with-service-realms: func(mappings: list<realm-mapping>) -> result<u64, plugin-error>;
+    with-service-realms: func(
+        ctx-handle: u64,
+        mappings: list<realm-mapping>,
+    ) -> result<u64, plugin-error>;
 
-    /// Return a host handle representing the active context's current `Scope`.
-    scope: func() -> result<u64, plugin-error>;
+    /// Return a host handle representing `ctx-handle`'s current `Scope`.
+    scope: func(ctx-handle: u64) -> result<u64, plugin-error>;
 
     /// Derive a child context handle with a fresh descendant `Scope`.
-    with-child-scope: func() -> result<u64, plugin-error>;
+    with-child-scope: func(ctx-handle: u64) -> result<u64, plugin-error>;
 
     /// Release a host-managed `ServiceRealm`, `Scope`, or derived context handle.
     drop-handle: func(handle-kind: u8, handle-id: u64);
+
+    /// Open a generation-bound, credit-flow-controlled stream pair on the host runtime.
+    stream-open: func(initial-credit: u32) -> result<stream-pair, plugin-error>;
+
+    /// Send a codec-tagged frame on a host-managed stream sender handle.
+    stream-send: func(tx-handle: u64, codec: codec, payload: list<u8>) -> result<_, plugin-error>;
+
+    /// Receive the next codec-tagged frame from a host-managed stream receiver handle (`none` = EOF).
+    stream-recv: func(rx-handle: u64) -> result<option<stream-frame>, plugin-error>;
+
+    /// Grant additional producer credit to a host-managed stream receiver handle.
+    stream-grant: func(rx-handle: u64, credit: u32) -> result<_, plugin-error>;
+
+    /// Close a host-managed stream sender or receiver handle.
+    stream-close: func(handle: u64) -> result<_, plugin-error>;
 }
 
 /// Guest entrypoints exported by every Cordis Wasm Component plugin.
