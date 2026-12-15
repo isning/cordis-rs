@@ -615,6 +615,9 @@ struct ReloadCancelGuard {
     resolver: Arc<UnifiedArtifactResolver>,
     slots: Arc<RwLock<HashMap<String, LiveReloadSlot>>>,
     key: String,
+    old_effective_id: String,
+    candidate_effective_id: Option<String>,
+    old_was_v8: bool,
     new_staged_lease: Option<Arc<StagedFileLease>>,
     resolver_touched: bool,
     phase: ReloadCancelPhase,
@@ -644,6 +647,15 @@ impl Drop for ReloadCancelGuard {
                         .register_plugin_id(&self.key, old_plugin_id.clone());
                     self.resolver
                         .register_permission_checker(&self.key, old_checker.clone());
+                }
+                if !self.old_was_v8
+                    && let Some(domain) = self.resolver.v8_domain_manager().current_domain()
+                {
+                    let target_id = self
+                        .candidate_effective_id
+                        .as_deref()
+                        .unwrap_or(&self.old_effective_id);
+                    domain.unregister_plugin(target_id);
                 }
             }
             ReloadCancelPhase::AfterDispose { effective_id, .. } => {
@@ -1032,10 +1044,20 @@ impl HotReloadController {
             )
         };
 
+        let old_effective_id = expected_plugin_id.as_deref().unwrap_or(key).to_owned();
+        let old_was_v8 = self
+            .resolver
+            .v8_domain_manager()
+            .current_domain()
+            .is_some_and(|d| d.mounted_plugins().iter().any(|id| id == &old_effective_id));
+
         let reload_guard = ReloadCancelGuard {
             resolver: Arc::clone(&self.resolver),
             slots: Arc::clone(&self.slots),
             key: key.to_owned(),
+            old_effective_id: old_effective_id.clone(),
+            candidate_effective_id: None,
+            old_was_v8,
             new_staged_lease: None,
             resolver_touched: false,
             phase: ReloadCancelPhase::BeforeDispose {
@@ -1065,7 +1087,7 @@ impl HotReloadController {
         let config_for_blocking = config.clone();
         let inject_for_blocking = inject.clone();
 
-        let (mut reload_guard, staged, artifact_kind, resolved, prepared, op_guard) =
+        let (mut reload_guard, staged, artifact_kind, resolved, prepared, new_is_v8, op_guard) =
             tokio::task::spawn_blocking(move || {
                 // Keep `op_guard` declared before `reload_guard` (and last in the `Ok` tuple) so
                 // error/panic unwinds and cancelled-future tuple drops always run
@@ -1094,12 +1116,23 @@ impl HotReloadController {
                         |lease| reload_guard.new_staged_lease = Some(lease),
                         || reload_guard.resolver_touched = true,
                     )?;
+                reload_guard.candidate_effective_id = resolved.bundle_plugin_id.clone();
+                let new_is_v8 = artifact_kind == ArtifactKind::JsPackage
+                    && cordis_js_quickjs::detect_js_execution_tier(
+                        &staged.staged_path,
+                        &config_for_blocking,
+                        resolved
+                            .selected_target_abi
+                            .as_ref()
+                            .map(|(t, a)| (t.as_str(), a.as_str())),
+                    ) == cordis_js_quickjs::JsExecutionTier::V8Compatibility;
                 Ok::<_, HotReloadError>((
                     reload_guard,
                     staged,
                     artifact_kind,
                     resolved,
                     prepared,
+                    new_is_v8,
                     op_guard,
                 ))
             })
@@ -1205,6 +1238,15 @@ impl HotReloadController {
                     };
 
                     if let Some(restored_handle) = rolled_back {
+                        if !old_was_v8
+                            && let Some(domain) = resolver.v8_domain_manager().current_domain()
+                        {
+                            let target_id = reload_guard
+                                .candidate_effective_id
+                                .as_deref()
+                                .unwrap_or(&old_effective_id);
+                            domain.unregister_plugin(target_id);
+                        }
                         slots.write().insert(
                             key_owned.clone(),
                             LiveReloadSlot {
@@ -1272,6 +1314,12 @@ impl HotReloadController {
                     gate: Arc::new(GenerationGate::new(staged.generation)),
                 },
             );
+            if old_was_v8
+                && !new_is_v8
+                && let Some(domain) = resolver.v8_domain_manager().current_domain()
+            {
+                domain.unregister_plugin(&old_effective_id);
+            }
             reload_guard.active = false;
             drop(reload_guard);
             drop(old_staged_lease);
