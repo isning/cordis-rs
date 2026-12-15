@@ -1,16 +1,13 @@
 [package]
 name = "cordis-permissions"
-description = "Unified iOS/Android-style declarative sandbox permission engine for Cordis (Wasmtime WASI P2 + deno_core JS)"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+description = "Fail-closed runtime permission engine, SSRF/path guards, and host-owned policy interner for Cordis plugins"
 
 [dependencies]
-cordis-plugin-abi.workspace = true
-cordis-plugin-sdk = { path = "../cordis-plugin-sdk" }
+cordis-permissions-contract = { workspace = true, features = ["serde"] }
 ipnet.workspace = true
 serde.workspace = true
 thiserror.workspace = true
