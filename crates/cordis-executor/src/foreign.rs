@@ -871,9 +871,9 @@ impl ForeignContext {
     where
         L: Listener<cordis_core::event::WireEvent>,
     {
-        self.validate()?;
-        self.context
+        self.capability
             .on_wire_with(event, codec_mask, listener, options)
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
             .map_err(|error| ForeignHandleError::Core(error.to_string()))
     }
 
@@ -896,9 +896,9 @@ impl ForeignContext {
             + 'static,
         Err: std::error::Error + 'static,
     {
-        self.validate()?;
-        self.context
+        self.capability
             .on_wire_prefix_with(prefix, codec_mask, listener, options)
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
             .map_err(|error| ForeignHandleError::Core(error.to_string()))
     }
 

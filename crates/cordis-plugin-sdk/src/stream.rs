@@ -837,7 +837,8 @@ where
         mut self,
         codec: WireCodec,
     ) -> PluginResult<(CordisStreamWireHandle, ExportedStreamHandleGuard)> {
-        let codec_tag = wire_codec_to_abi_tag(codec);
+        #[cfg(not(all(feature = "host-static", not(target_arch = "wasm32"))))]
+        let _ = codec;
         match &mut self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             StreamRxBackend::CoreNative {
@@ -861,6 +862,7 @@ where
                         return Err(PluginError::with_code("cordis/bridge-missing", e.to_string()));
                     }
                 };
+                let codec_tag = wire_codec_to_abi_tag(codec);
                 let adapter = Arc::new(NativeWireRxAdapter {
                     queue: Arc::clone(queue),
                     _anchor: Arc::clone(_anchor),
@@ -902,6 +904,7 @@ where
             StreamRxBackend::CoreHostHandle {
                 ctx,
                 rx_handle,
+                codec: existing_codec,
                 closed,
                 ..
             } => {
@@ -912,6 +915,7 @@ where
                     ));
                 }
                 let h = *rx_handle;
+                let existing_tag = wire_codec_to_abi_tag(*existing_codec);
                 let close_ctx = ctx.clone();
                 let guard = ExportedStreamHandleGuard {
                     close_fn: Some(Box::new(move || {
@@ -925,7 +929,7 @@ where
                 Ok((
                     CordisStreamWireHandle {
                         rx_handle: h,
-                        codec: codec_tag,
+                        codec: existing_tag,
                     },
                     guard,
                 ))
@@ -934,6 +938,7 @@ where
             StreamRxBackend::Stabby {
                 host,
                 rx_handle,
+                codec: existing_codec,
                 closed,
                 ..
             } => {
@@ -944,6 +949,7 @@ where
                     ));
                 }
                 let h = *rx_handle;
+                let existing_tag = wire_codec_to_abi_tag(*existing_codec);
                 let close_host = host.clone();
                 let guard = ExportedStreamHandleGuard {
                     close_fn: Some(Box::new(move || {
@@ -955,14 +961,17 @@ where
                 Ok((
                     CordisStreamWireHandle {
                         rx_handle: h,
-                        codec: codec_tag,
+                        codec: existing_tag,
                     },
                     guard,
                 ))
             }
             #[cfg(target_arch = "wasm32")]
             StreamRxBackend::Wasm {
-                rx_handle, closed, ..
+                rx_handle,
+                codec: existing_codec,
+                closed,
+                ..
             } => {
                 if closed.swap(true, Ordering::AcqRel) {
                     return Err(PluginError::with_code(
@@ -971,6 +980,7 @@ where
                     ));
                 }
                 let h = *rx_handle;
+                let existing_tag = wire_codec_to_abi_tag(*existing_codec);
                 let guard = ExportedStreamHandleGuard {
                     close_fn: Some(Box::new(move || {
                         let _ = crate::wasm_host::stream_close(h);
@@ -979,7 +989,7 @@ where
                 Ok((
                     CordisStreamWireHandle {
                         rx_handle: h,
-                        codec: codec_tag,
+                        codec: existing_tag,
                     },
                     guard,
                 ))

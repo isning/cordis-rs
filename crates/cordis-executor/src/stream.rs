@@ -268,7 +268,6 @@ impl CoreStreamAnchor {
     ) -> Result<Self, CordisStreamError> {
         let on_close = Arc::new(Mutex::new(Some(on_close)));
         let effect = ctx
-            .core_context()
             .effect_sync(move || {
                 if let Some(f) = on_close.lock().take() {
                     f();
@@ -312,8 +311,7 @@ impl CoreStreamAnchor {
         let cleanup_fiber = fiber_id.clone();
         let disposed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let disposed_cb = Arc::clone(&disposed);
-        ctx.core_context()
-            .effect_sync(move || {
+        ctx.effect_sync(move || {
                 let removed = {
                     let mut cache = fiber_stream_capabilities().lock();
                     disposed_cb.store(true, Ordering::Release);
@@ -369,7 +367,6 @@ impl CoreStreamAnchor {
                 // effect directly onto the Fiber so restart/dispose still closes
                 // the stream deterministically.
                 let effect = ctx
-                    .core_context()
                     .effect_sync(move || {
                         if let Some(f) = on_close.lock().take() {
                             f();
@@ -1031,7 +1028,7 @@ impl HostStreamRegistry {
             effect: None,
         }));
         let cleanup_state_cb = Arc::clone(&cleanup_state);
-        let effect = ctx
+        let effect = fctx
             .effect_sync(move || {
                 let (taken_effect, removed) = {
                     let mut state = cleanup_state_cb.lock();

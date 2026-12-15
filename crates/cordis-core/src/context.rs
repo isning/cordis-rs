@@ -439,6 +439,61 @@ impl ForeignContextCapability {
         Ok(context.on_in_generation::<E, L>(listener, &generation))
     }
 
+    /// Register a wire-only listener through this exact generation and Context axes.
+    #[doc(hidden)]
+    pub fn on_wire_with<L>(
+        &self,
+        event: impl Into<String>,
+        codec_mask: u8,
+        listener: L,
+        options: crate::event::ListenerOptions,
+    ) -> Result<
+        Result<crate::event::ListenerRegistration, crate::event::ListenerRegistrationError>,
+        StaleForeignGeneration,
+    >
+    where
+        L: crate::event::Listener<crate::event::WireEvent>,
+    {
+        let (context, generation) = self.semantic_context()?;
+        Ok(context.on_wire_with_in_generation(
+            event,
+            codec_mask,
+            listener,
+            options,
+            crate::gated::RegistrationGeneration::Exact(generation),
+        ))
+    }
+
+    /// Register a prefix-matched wire-only listener through this exact generation and Context axes.
+    #[doc(hidden)]
+    pub fn on_wire_prefix_with<F, Fut, Err>(
+        &self,
+        prefix: impl Into<String>,
+        codec_mask: u8,
+        listener: F,
+        options: crate::event::ListenerOptions,
+    ) -> Result<
+        Result<crate::event::ListenerRegistration, crate::event::ListenerRegistrationError>,
+        StaleForeignGeneration,
+    >
+    where
+        F: Fn(Context, &str, crate::event::OpaqueWirePayload) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<
+                Output = Result<Option<crate::event::OpaqueWirePayload>, Err>,
+            > + Send
+            + 'static,
+        Err: std::error::Error + 'static,
+    {
+        let (context, generation) = self.semantic_context()?;
+        Ok(context.on_wire_prefix_with_in_generation(
+            prefix,
+            codec_mask,
+            listener,
+            options,
+            crate::gated::RegistrationGeneration::Exact(generation),
+        ))
+    }
+
     /// Query the authoritative EventStore through this exact generation.
     #[doc(hidden)]
     pub async fn query<E>(
