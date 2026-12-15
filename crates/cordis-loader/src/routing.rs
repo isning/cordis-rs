@@ -715,6 +715,7 @@ pub struct UnifiedArtifactResolver {
     artifact_paths: RwLock<HashMap<String, PathBuf>>,
     artifact_checkers: RwLock<HashMap<String, Arc<PermissionChecker>>>,
     artifact_plugin_ids: RwLock<HashMap<String, String>>,
+    artifact_target_abis: RwLock<HashMap<String, (String, String)>>,
     native_abi_table: Arc<NativeAbiTable>,
     c_abi_executor: Arc<CAbiExecutor>,
     wasm_executor: Arc<WasmtimeExecutor>,
@@ -745,6 +746,7 @@ impl UnifiedArtifactResolver {
             artifact_paths: RwLock::new(HashMap::new()),
             artifact_checkers: RwLock::new(HashMap::new()),
             artifact_plugin_ids: RwLock::new(HashMap::new()),
+            artifact_target_abis: RwLock::new(HashMap::new()),
             native_abi_table: Arc::new(NativeAbiTable::new()),
             c_abi_executor: Arc::new(CAbiExecutor::new()),
             wasm_executor: Arc::new(wasm_executor),
@@ -876,6 +878,20 @@ impl UnifiedArtifactResolver {
         }
     }
 
+    pub(crate) fn register_target_abi(
+        &self,
+        key: impl Into<String>,
+        target_abi: (String, String),
+    ) {
+        self.artifact_target_abis
+            .write()
+            .insert(key.into(), target_abi);
+    }
+
+    pub(crate) fn unregister_target_abi(&self, key: &str) {
+        self.artifact_target_abis.write().remove(key);
+    }
+
     /// Register a custom JS artifact handler override invoked whenever a
     /// `.js`/`.mjs`/`.cjs` file or `package.json` directory is resolved.
     pub fn register_js_handler<F, E>(&self, handler: F)
@@ -999,7 +1015,7 @@ impl PluginResolver for UnifiedArtifactResolver {
         //     and compiling host permission grants when a permission store is configured.
         let mut compiled_checker = self.artifact_checkers.read().get(&key).cloned();
         let mut verified_bytes: Option<Vec<u8>> = None;
-        let mut selected_target_abi: Option<(String, String)> = None;
+        let selected_target_abi: Option<(String, String)>;
         let mut bundle_plugin_id: Option<String> = None;
         let mut selected_runtime_deps: Option<RuntimeDeps> = None;
 
@@ -1030,6 +1046,7 @@ impl PluginResolver for UnifiedArtifactResolver {
             verified_bytes = Some(selected.bytes);
             selected.resolved_path
         } else {
+            selected_target_abi = self.artifact_target_abis.read().get(&key).cloned();
             raw_path
         };
 
@@ -1901,5 +1918,64 @@ export function setup() {}
             vec!["js.v8_reload".to_owned()],
             "failed reload must preserve already-registered plugin in V8 domain"
         );
+    }
+
+    #[test]
+    fn staged_js_with_registered_v8_target_abi_routes_to_v8_tier() {
+        use std::convert::Infallible;
+        use cordis_core::{Context, Plugin};
+
+        struct NoopV8Plugin;
+        impl Plugin for NoopV8Plugin {
+            type Config = ();
+            type Input = ();
+            type PrepareError = Infallible;
+            type ApplyError = Infallible;
+
+            fn prepare(&self, _: ()) -> Result<(), Infallible> {
+                Ok(())
+            }
+
+            async fn apply(&self, _: Context, _: &()) -> Result<(), Infallible> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::TempDir::new().expect("create tempdir");
+        // Plain JS file without any `@cordis-runtime node` comment; tier must come from target/ABI hint.
+        let staged_js = dir.path().join("staged_v8_bundle.mjs");
+        std::fs::write(&staged_js, "export function setup() {}
+")
+            .expect("write staged_v8_bundle.mjs");
+
+        let resolver = UnifiedArtifactResolver::new().expect("create resolver");
+        let v8_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let v8_called_clone = Arc::clone(&v8_called);
+        resolver.register_v8_handler(move |_domain, _path, _req| {
+            v8_called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            let plugin = NoopV8Plugin;
+            let input = plugin.prepare(())?;
+            Ok::<_, Infallible>(PreparedPlugin::from_input(plugin, input))
+        });
+
+        resolver.register_artifact_path("js.staged_v8", &staged_js);
+        resolver.register_target_abi("js.staged_v8", ("js-v8".to_owned(), "v8".to_owned()));
+
+        let mut entry = PluginEntry::new(serde_json::json!({}));
+        entry.key = Some("js.staged_v8".to_owned());
+        let _prepared = resolver
+            .resolve(PluginRequest::from_entry(&entry))
+            .expect("resolve staged V8 JS")
+            .expect("prepared staged V8 JS");
+
+        assert!(
+            v8_called.load(std::sync::atomic::Ordering::SeqCst),
+            "registered (js-v8, v8) target/ABI hint must route to V8Compatibility tier"
+        );
+        let domain = resolver
+            .v8_domain_manager()
+            .current_domain()
+            .expect("V8 domain should be mounted");
+        assert_eq!(domain.mounted_plugins(), vec!["js.staged_v8".to_owned()]);
     }
 }

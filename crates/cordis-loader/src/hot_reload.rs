@@ -505,6 +505,7 @@ struct LiveReloadSlot {
     source_path: PathBuf,
     bundle_plugin_id: Option<String>,
     bundle_lock_baseline: Option<PermissionLockEntry>,
+    selected_target_abi: Option<(String, String)>,
     checker: Option<Arc<PermissionChecker>>,
     runtime_deps: Option<RuntimeDeps>,
     config: serde_json::Value,
@@ -567,6 +568,7 @@ fn unregister_resolver_slot(
 ) {
     resolver.register_permission_checker(key, None);
     resolver.register_plugin_id(key, None);
+    resolver.unregister_target_abi(key);
     resolver.unregister_artifact_path(key);
     if let Some(domain) = resolver.v8_domain_manager().current_domain() {
         domain.unregister_plugin(effective_id.unwrap_or(key));
@@ -602,6 +604,7 @@ enum ReloadCancelPhase {
         old_gate: Arc<GenerationGate>,
         old_staged_lease: Arc<StagedFileLease>,
         old_plugin_id: Option<String>,
+        old_target_abi: Option<(String, String)>,
         old_checker: Option<Arc<PermissionChecker>>,
     },
     AfterDispose {
@@ -637,6 +640,7 @@ impl Drop for ReloadCancelGuard {
                 old_gate,
                 old_staged_lease,
                 old_plugin_id,
+                old_target_abi,
                 old_checker,
             } => {
                 old_gate.reset_draining();
@@ -645,6 +649,12 @@ impl Drop for ReloadCancelGuard {
                         .register_artifact_path(&self.key, old_staged_lease.path());
                     self.resolver
                         .register_plugin_id(&self.key, old_plugin_id.clone());
+                    match old_target_abi {
+                        Some(target_abi) => self
+                            .resolver
+                            .register_target_abi(&self.key, target_abi.clone()),
+                        None => self.resolver.unregister_target_abi(&self.key),
+                    }
                     self.resolver
                         .register_permission_checker(&self.key, old_checker.clone());
                 }
@@ -962,6 +972,7 @@ impl HotReloadController {
                     source_path: original_source_path,
                     bundle_plugin_id: resolved.bundle_plugin_id,
                     bundle_lock_baseline: resolved.bundle_lock_baseline,
+                    selected_target_abi: resolved.selected_target_abi,
                     checker: resolved.checker,
                     runtime_deps: resolved.runtime_deps,
                     config,
@@ -1008,6 +1019,7 @@ impl HotReloadController {
             source_path,
             expected_plugin_id,
             old_lock_baseline,
+            old_target_abi,
             old_staged_lease,
             old_sha256_hex,
             old_artifact_kind,
@@ -1030,6 +1042,7 @@ impl HotReloadController {
                 slot.source_path.clone(),
                 slot.bundle_plugin_id.clone(),
                 slot.bundle_lock_baseline.clone(),
+                slot.selected_target_abi.clone(),
                 Arc::clone(&slot.staged_lease),
                 slot.sha256_hex.clone(),
                 slot.artifact_kind,
@@ -1064,6 +1077,7 @@ impl HotReloadController {
                 old_gate: Arc::clone(&old_gate),
                 old_staged_lease: Arc::clone(&old_staged_lease),
                 old_plugin_id: expected_plugin_id.clone(),
+                old_target_abi: old_target_abi.clone(),
                 old_checker: old_checker.clone(),
             },
             active: true,
@@ -1211,6 +1225,7 @@ impl HotReloadController {
                     let old_lease_rb = Arc::clone(&old_staged_lease);
                     let old_config_rb = old_config.clone();
                     let inject_rb = inject.clone();
+                    let old_target_abi_rb = old_target_abi.clone();
                     let old_checker_rb = old_checker.clone();
                     let old_runtime_deps_rb = old_runtime_deps.clone();
                     let old_prepared = tokio::task::spawn_blocking(move || {
@@ -1218,6 +1233,7 @@ impl HotReloadController {
                             &resolver_rb,
                             &key_rb,
                             expected_id_rb.as_deref(),
+                            old_target_abi_rb.as_ref(),
                             &old_lease_rb,
                             old_artifact_kind,
                             policy,
@@ -1253,6 +1269,7 @@ impl HotReloadController {
                                 source_path,
                                 bundle_plugin_id: expected_plugin_id,
                                 bundle_lock_baseline: old_lock_baseline,
+                                selected_target_abi: old_target_abi,
                                 checker: old_checker,
                                 runtime_deps: old_runtime_deps,
                                 config: old_config,
@@ -1302,6 +1319,7 @@ impl HotReloadController {
                     source_path,
                     bundle_plugin_id: resolved.bundle_plugin_id,
                     bundle_lock_baseline: resolved.bundle_lock_baseline,
+                    selected_target_abi: resolved.selected_target_abi,
                     checker: resolved.checker,
                     runtime_deps: resolved.runtime_deps,
                     config,
@@ -1561,6 +1579,7 @@ fn stage_and_validate_artifact_blocking(
         resolver,
         key,
         resolved.bundle_plugin_id.as_deref(),
+        resolved.selected_target_abi.as_ref(),
         &staged.lease,
         artifact_kind,
         policy,
@@ -1679,6 +1698,7 @@ fn prepare_staged_with_resolver(
     resolver: &UnifiedArtifactResolver,
     key: &str,
     plugin_id: Option<&str>,
+    target_abi: Option<&(String, String)>,
     staged_lease: &Arc<StagedFileLease>,
     artifact_kind: ArtifactKind,
     policy: HotReloadPolicy,
@@ -1691,6 +1711,10 @@ fn prepare_staged_with_resolver(
     let staged_path = staged_lease.path();
     resolver.register_artifact_path(key, staged_path);
     resolver.register_plugin_id(key, plugin_id.map(str::to_owned));
+    match target_abi {
+        Some(pair) => resolver.register_target_abi(key, pair.clone()),
+        None => resolver.unregister_target_abi(key),
+    }
     resolver.register_permission_checker(key, checker.clone());
 
     // Single-stage loading for `StabbyCdylib`: enforce native-load policy once here
