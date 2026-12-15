@@ -505,11 +505,11 @@ fn content_hash_bytes(wasm_bytes: &[u8]) -> [u8; 32] {
 fn cwasm_cache_key(engine: &Engine, kind: WasmArtifactKind, wasm_bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256StdHasher(sha2::Sha256::new());
     match kind {
-        WasmArtifactKind::Component => hasher.0.update(b"cordis:cwasm:component:v1 "),
-        WasmArtifactKind::CoreModule => hasher.0.update(b"cordis:cwasm:module:v1 "),
+        WasmArtifactKind::Component => hasher.0.update(b"cordis:cwasm:component:v1\0"),
+        WasmArtifactKind::CoreModule => hasher.0.update(b"cordis:cwasm:module:v1\0"),
     }
     engine.precompile_compatibility_hash().hash(&mut hasher);
-    hasher.0.update(b" ");
+    hasher.0.update(b"\0");
     hasher.0.update(wasm_bytes);
     hasher.0.finalize().into()
 }
