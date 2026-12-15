@@ -660,6 +660,263 @@ impl CodecId {
 /// Hard upper bound (16 MiB) on portable RPC / wire event payload copies across FFI.
 pub(crate) const MAX_PORTABLE_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum number of host-side handles, publications, streams, or retained registrations per plugin.
+pub(crate) const MAX_HOST_HANDLES_PER_PLUGIN: usize = 4096;
+
+/// Maximum allowed container nesting depth for CBOR decoding in host executors.
+pub(crate) const MAX_CBOR_DEPTH: usize = 128;
+
+fn read_cbor_uint(bytes: &[u8], pos: &mut usize, ai: u8) -> Result<u64, String> {
+    match ai {
+        0..=23 => Ok(u64::from(ai)),
+        24 => {
+            let b = *bytes.get(*pos).ok_or_else(|| "truncated CBOR u8".to_owned())?;
+            *pos += 1;
+            Ok(u64::from(b))
+        }
+        25 => {
+            let end = pos.checked_add(2).ok_or_else(|| "CBOR offset overflow".to_owned())?;
+            let slice = bytes.get(*pos..end).ok_or_else(|| "truncated CBOR u16".to_owned())?;
+            *pos = end;
+            Ok(u64::from(u16::from_be_bytes([slice[0], slice[1]])))
+        }
+        26 => {
+            let end = pos.checked_add(4).ok_or_else(|| "CBOR offset overflow".to_owned())?;
+            let slice = bytes.get(*pos..end).ok_or_else(|| "truncated CBOR u32".to_owned())?;
+            *pos = end;
+            Ok(u64::from(u32::from_be_bytes([
+                slice[0], slice[1], slice[2], slice[3],
+            ])))
+        }
+        27 => {
+            let end = pos.checked_add(8).ok_or_else(|| "CBOR offset overflow".to_owned())?;
+            let slice = bytes.get(*pos..end).ok_or_else(|| "truncated CBOR u64".to_owned())?;
+            *pos = end;
+            Ok(u64::from_be_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ]))
+        }
+        _ => Err("invalid CBOR additional info".to_owned()),
+    }
+}
+
+/// Zero-dependency iterative RFC 8949 CBOR depth & well-formedness pre-validator.
+///
+/// Runs in O(bytes.len()) time and O(max_depth) heap space with zero recursion,
+/// preventing stack-overflow DoS from deeply nested untrusted CBOR payloads
+/// before invoking `ciborium::from_reader`.
+fn validate_cbor_depth_iterative(bytes: &[u8], max_depth: usize) -> Result<(), String> {
+    enum Frame {
+        Definite(u64),
+        IndefiniteArray,
+        IndefiniteMap { expecting_value: bool },
+        Tag,
+    }
+
+    if bytes.is_empty() {
+        return Err("empty CBOR payload".to_owned());
+    }
+
+    let mut pos = 0usize;
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut top_done = false;
+
+    let complete_item = |stack: &mut Vec<Frame>, top_done: &mut bool| {
+        loop {
+            match stack.last_mut() {
+                None => {
+                    *top_done = true;
+                    break;
+                }
+                Some(Frame::Tag) => {
+                    stack.pop();
+                }
+                Some(Frame::Definite(rem)) => {
+                    *rem -= 1;
+                    if *rem == 0 {
+                        stack.pop();
+                    } else {
+                        break;
+                    }
+                }
+                Some(Frame::IndefiniteArray) => break,
+                Some(Frame::IndefiniteMap { expecting_value }) => {
+                    *expecting_value = !*expecting_value;
+                    break;
+                }
+            }
+        }
+    };
+
+    while !top_done {
+        let initial = *bytes
+            .get(pos)
+            .ok_or_else(|| "truncated CBOR payload".to_owned())?;
+        pos += 1;
+
+        if initial == 0xff {
+            match stack.last() {
+                Some(Frame::IndefiniteArray)
+                | Some(Frame::IndefiniteMap {
+                    expecting_value: false,
+                }) => {
+                    stack.pop();
+                    complete_item(&mut stack, &mut top_done);
+                    continue;
+                }
+                _ => return Err("unexpected CBOR break code".to_owned()),
+            }
+        }
+
+        let major = initial >> 5;
+        let ai = initial & 0x1f;
+
+        match major {
+            0 | 1 => {
+                if ai == 31 {
+                    return Err("indefinite length not allowed for CBOR integer".to_owned());
+                }
+                let _ = read_cbor_uint(bytes, &mut pos, ai)?;
+                complete_item(&mut stack, &mut top_done);
+            }
+            2 | 3 => {
+                if ai == 31 {
+                    loop {
+                        let b = *bytes
+                            .get(pos)
+                            .ok_or_else(|| "unterminated indefinite CBOR string".to_owned())?;
+                        pos += 1;
+                        if b == 0xff {
+                            break;
+                        }
+                        let chunk_major = b >> 5;
+                        let chunk_ai = b & 0x1f;
+                        if chunk_major != major || chunk_ai == 31 {
+                            return Err("invalid chunk in indefinite CBOR string".to_owned());
+                        }
+                        let len = read_cbor_uint(bytes, &mut pos, chunk_ai)?;
+                        let len = usize::try_from(len)
+                            .map_err(|_| "CBOR string chunk length overflow".to_owned())?;
+                        pos = pos
+                            .checked_add(len)
+                            .filter(|&end| end <= bytes.len())
+                            .ok_or_else(|| "truncated CBOR string chunk".to_owned())?;
+                    }
+                } else {
+                    let len = read_cbor_uint(bytes, &mut pos, ai)?;
+                    let len = usize::try_from(len)
+                        .map_err(|_| "CBOR string length overflow".to_owned())?;
+                    pos = pos
+                        .checked_add(len)
+                        .filter(|&end| end <= bytes.len())
+                        .ok_or_else(|| "truncated CBOR string".to_owned())?;
+                }
+                complete_item(&mut stack, &mut top_done);
+            }
+            4 => {
+                if ai == 31 {
+                    if stack.len() >= max_depth {
+                        return Err(format!("CBOR nesting depth exceeds limit of {max_depth}"));
+                    }
+                    stack.push(Frame::IndefiniteArray);
+                } else {
+                    let len = read_cbor_uint(bytes, &mut pos, ai)?;
+                    if stack.len() >= max_depth {
+                        return Err(format!("CBOR nesting depth exceeds limit of {max_depth}"));
+                    }
+                    if len == 0 {
+                        complete_item(&mut stack, &mut top_done);
+                    } else {
+                        stack.push(Frame::Definite(len));
+                    }
+                }
+            }
+            5 => {
+                if ai == 31 {
+                    if stack.len() >= max_depth {
+                        return Err(format!("CBOR nesting depth exceeds limit of {max_depth}"));
+                    }
+                    stack.push(Frame::IndefiniteMap {
+                        expecting_value: false,
+                    });
+                } else {
+                    let pairs = read_cbor_uint(bytes, &mut pos, ai)?;
+                    if stack.len() >= max_depth {
+                        return Err(format!("CBOR nesting depth exceeds limit of {max_depth}"));
+                    }
+                    if pairs == 0 {
+                        complete_item(&mut stack, &mut top_done);
+                    } else {
+                        let items = pairs
+                            .checked_mul(2)
+                            .ok_or_else(|| "CBOR map length overflow".to_owned())?;
+                        stack.push(Frame::Definite(items));
+                    }
+                }
+            }
+            6 => {
+                if ai == 31 {
+                    return Err("indefinite length not allowed for CBOR tag".to_owned());
+                }
+                let _ = read_cbor_uint(bytes, &mut pos, ai)?;
+                if stack.len() >= max_depth {
+                    return Err(format!("CBOR nesting depth exceeds limit of {max_depth}"));
+                }
+                stack.push(Frame::Tag);
+            }
+            7 => {
+                match ai {
+                    0..=23 => {}
+                    24 => {
+                        let simple = *bytes
+                            .get(pos)
+                            .ok_or_else(|| "truncated CBOR simple value".to_owned())?;
+                        pos += 1;
+                        if simple < 32 {
+                            return Err("invalid CBOR 1-byte simple value (< 32)".to_owned());
+                        }
+                    }
+                    25 => {
+                        pos = pos
+                            .checked_add(2)
+                            .filter(|&end| end <= bytes.len())
+                            .ok_or_else(|| "truncated CBOR f16".to_owned())?;
+                    }
+                    26 => {
+                        pos = pos
+                            .checked_add(4)
+                            .filter(|&end| end <= bytes.len())
+                            .ok_or_else(|| "truncated CBOR f32".to_owned())?;
+                    }
+                    27 => {
+                        pos = pos
+                            .checked_add(8)
+                            .filter(|&end| end <= bytes.len())
+                            .ok_or_else(|| "truncated CBOR f64".to_owned())?;
+                    }
+                    _ => return Err("invalid CBOR simple/float additional info".to_owned()),
+                }
+                complete_item(&mut stack, &mut top_done);
+            }
+            _ => unreachable!("3-bit CBOR major type"),
+        }
+    }
+
+    if pos != bytes.len() {
+        return Err("unexpected trailing bytes in CBOR payload".to_owned());
+    }
+    Ok(())
+}
+
+/// Decode CBOR bytes after verifying container nesting depth does not exceed `MAX_CBOR_DEPTH`.
+pub(crate) fn decode_cbor_bounded<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, String> {
+    validate_cbor_depth_iterative(bytes, MAX_CBOR_DEPTH)?;
+    let mut cursor = std::io::Cursor::new(bytes);
+    ciborium::from_reader(&mut cursor).map_err(|err| err.to_string())
+}
+
 pub(crate) const KNOWN_CODEC_BITS: u8 = c_abi_v1::CODEC_BIT_RKYV
     | c_abi_v1::CODEC_BIT_CBOR
     | c_abi_v1::CODEC_BIT_JSON
@@ -1401,5 +1658,24 @@ mod tests {
         for handle in handles {
             handle.dispose().await.unwrap();
         }
+    }
+
+    #[test]
+    fn decode_cbor_bounded_rejects_deeply_nested_payloads() {
+        let mut bomb = vec![0x81u8; 256];
+        bomb.push(0x00);
+        let err = decode_cbor_bounded::<serde_json::Value>(&bomb)
+            .expect_err("256-deep nested CBOR array must be rejected");
+        assert!(
+            err.contains("nesting depth exceeds limit"),
+            "unexpected error: {err}"
+        );
+
+        let mut valid_bytes = Vec::new();
+        let expected = serde_json::json!({"ok": [1, 2, 3]});
+        ciborium::into_writer(&expected, &mut valid_bytes).expect("encode valid CBOR");
+        let decoded: serde_json::Value =
+            decode_cbor_bounded(&valid_bytes).expect("valid CBOR decodes cleanly");
+        assert_eq!(decoded, expected);
     }
 }

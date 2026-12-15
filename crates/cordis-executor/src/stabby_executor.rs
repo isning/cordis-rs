@@ -41,7 +41,7 @@ use crate::async_boundary::{
     BoundaryError, BoundaryPhase, HostAsyncScope, PanicSafeFuture, catch_boundary_panic,
 };
 use crate::dual_lane::{
-    AbiTypeReportCache, CodecId, CodecRequest, CodecResponse, CodecSet, MAX_PORTABLE_PAYLOAD_BYTES,
+    AbiTypeReportCache, CodecId, CodecRequest, CodecResponse, CodecSet, MAX_HOST_HANDLES_PER_PLUGIN, MAX_PORTABLE_PAYLOAD_BYTES,
     MultiLanePublicationGuard, NativeAbiContract, NativeAbiTable, PortableCodecCache,
     bind_codec_service_sync, default_portable_contract, listener_options_from_flags,
     make_codec_portable_endpoint, validate_codec_mask, validate_single_codec_mask,
@@ -890,10 +890,14 @@ impl GenerationHandleTable {
         }
     }
 
-    fn insert_realm(&self, realm: cordis_core::ServiceRealm) -> u64 {
+    fn insert_realm(&self, realm: cordis_core::ServiceRealm) -> Option<u64> {
+        let mut realms = self.realms.lock();
+        if realms.len() >= MAX_HOST_HANDLES_PER_PLUGIN {
+            return None;
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.realms.lock().insert(id, realm);
-        id
+        realms.insert(id, realm);
+        Some(id)
     }
 
     fn get_realm(&self, id: u64) -> Option<cordis_core::ServiceRealm> {
@@ -904,10 +908,14 @@ impl GenerationHandleTable {
         self.realms.lock().remove(&id);
     }
 
-    fn insert_scope(&self, scope: cordis_core::event::Scope) -> u64 {
+    fn insert_scope(&self, scope: cordis_core::event::Scope) -> Option<u64> {
+        let mut scopes = self.scopes.lock();
+        if scopes.len() >= MAX_HOST_HANDLES_PER_PLUGIN {
+            return None;
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.scopes.lock().insert(id, scope);
-        id
+        scopes.insert(id, scope);
+        Some(id)
     }
 
     fn remove_scope(&self, id: u64) {
@@ -2410,6 +2418,12 @@ extern "C" fn host_provide_service(
         if bridge.ensure_library_keepalive().is_err() {
             return AbiPubResult::err("cordis/stale-generation", "plugin generation is closed");
         }
+        if bridge.publications.lock().len() >= MAX_HOST_HANDLES_PER_PLUGIN {
+            return AbiPubResult::err(
+                "cordis/resource-exhausted",
+                format!("service publication table reached limit of {MAX_HOST_HANDLES_PER_PLUGIN}"),
+            );
+        }
 
         let mut payload = MultiLanePayload::new();
         let mut staged_native = None;
@@ -3179,7 +3193,15 @@ extern "C" fn host_new_service_realm(host_data: *mut c_void) -> AbiHandleResult 
             return AbiHandleResult::err("cordis/invalid-host", "null host context");
         };
         match bridge.context.new_service_realm_checked() {
-            Ok(realm) => AbiHandleResult::ok(bridge.handles.insert_realm(realm)),
+            Ok(realm) => match bridge.handles.insert_realm(realm) {
+                Some(id) => AbiHandleResult::ok(id),
+                None => AbiHandleResult::err(
+                    "cordis/resource-exhausted",
+                    format!(
+                        "service realm handle table reached limit of {MAX_HOST_HANDLES_PER_PLUGIN}"
+                    ),
+                ),
+            },
             Err(_) => AbiHandleResult::err("cordis/stale-generation", "plugin generation is closed"),
         }
     }))
@@ -3304,7 +3326,15 @@ extern "C" fn host_scope(host_data: *mut c_void) -> AbiHandleResult {
             return AbiHandleResult::err("cordis/invalid-host", "null host context");
         };
         match bridge.context.scope() {
-            Ok(scope) => AbiHandleResult::ok(bridge.handles.insert_scope(scope)),
+            Ok(scope) => match bridge.handles.insert_scope(scope) {
+                Some(id) => AbiHandleResult::ok(id),
+                None => AbiHandleResult::err(
+                    "cordis/resource-exhausted",
+                    format!(
+                        "scope handle table reached limit of {MAX_HOST_HANDLES_PER_PLUGIN}"
+                    ),
+                ),
+            },
             Err(_) => AbiHandleResult::err("cordis/stale-generation", "plugin generation is closed"),
         }
     }))

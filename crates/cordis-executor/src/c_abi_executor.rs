@@ -28,8 +28,9 @@ use parking_lot::Mutex as SyncMutex;
 use thiserror::Error;
 
 use crate::dual_lane::{
-    CodecId, CodecRequest, CodecResponse, CodecServiceError, CodecSet, MAX_PORTABLE_PAYLOAD_BYTES,
-    bind_codec_service, default_portable_contract, provide_codec_service,
+    CodecId, CodecRequest, CodecResponse, CodecServiceError, CodecSet, MAX_HOST_HANDLES_PER_PLUGIN,
+    MAX_PORTABLE_PAYLOAD_BYTES, bind_codec_service, decode_cbor_bounded,
+    default_portable_contract, provide_codec_service,
 };
 use crate::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
@@ -279,7 +280,7 @@ pub(crate) fn decode_codec_bytes_to_json(
 ) -> Result<serde_json::Value, i32> {
     match codec {
         CodecId::Json => serde_json::from_slice(bytes).map_err(|_| STATUS_INTERNAL_ERROR),
-        CodecId::Cbor => ciborium::from_reader(bytes).map_err(|_| STATUS_INTERNAL_ERROR),
+        CodecId::Cbor => decode_cbor_bounded(bytes).map_err(|_| STATUS_INTERNAL_ERROR),
         CodecId::Rkyv | CodecId::Postcard => Err(STATUS_CODEC_UNSUPPORTED),
     }
 }
@@ -494,6 +495,9 @@ unsafe extern "C" fn native_c_abi_host_call(
                 let Some(dispatch_fn) = lib.service_dispatch else {
                     return Err(STATUS_UNAVAILABLE);
                 };
+                if retained.lock().len() >= MAX_HOST_HANDLES_PER_PLUGIN {
+                    return Err(STATUS_UNAVAILABLE);
+                }
                 let lib_for_svc = Arc::clone(&lib);
                 let svc_name_owned = service_name.to_owned();
                 let contract =

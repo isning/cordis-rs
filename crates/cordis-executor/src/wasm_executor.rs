@@ -51,8 +51,9 @@ use crate::sandbox::{ExecutorMetrics, WasmAllocationMode, WasmResourceLimits};
 use crate::stream::{CordisStreamLimits, host_stream_registry};
 
 use crate::dual_lane::{
-    CodecId, CodecRequest, CodecResponse, CodecSet, MAX_PORTABLE_PAYLOAD_BYTES, PortableCodecCache,
-    default_portable_contract, listener_options_from_flags, provide_codec_service,
+    CodecId, CodecRequest, CodecResponse, CodecSet, MAX_HOST_HANDLES_PER_PLUGIN,
+    MAX_PORTABLE_PAYLOAD_BYTES, PortableCodecCache, decode_cbor_bounded, default_portable_contract,
+    listener_options_from_flags, provide_codec_service,
 };
 use crate::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, ForeignWireDispatchError,
@@ -84,8 +85,7 @@ struct WasmEventError(String);
 /// Canonical WIT package coordinate for the fixed Cordis framework world.
 pub const CORDIS_WIT_PACKAGE: &str = "cordis:plugin@0.2.0";
 
-/// Maximum number of host-side handles or retained registrations per Wasm store table.
-const MAX_HOST_HANDLES_PER_STORE: usize = 4096;
+
 
 /// Binary classification of a `.wasm` artifact detected from its 8-byte header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -440,7 +440,7 @@ fn transcode_event_payload(
     for &target in candidates {
         match (source, target) {
             (CodecId::Cbor, CodecId::Json) => {
-                match ciborium::from_reader::<serde_json::Value, _>(bytes) {
+                match decode_cbor_bounded::<serde_json::Value>(bytes) {
                     Ok(val) => match serde_json::to_vec(&val) {
                         Ok(encoded) => return Ok((CodecId::Json, encoded)),
                         Err(err) => {
@@ -1479,11 +1479,11 @@ impl WasmStoreState {
 
     fn insert_derived_context(&self, derived: ForeignContext) -> Result<u64, WitPluginError> {
         let mut contexts = self.derived_contexts.lock();
-        if contexts.len() >= MAX_HOST_HANDLES_PER_STORE {
+        if contexts.len() >= MAX_HOST_HANDLES_PER_PLUGIN {
             return Err(plugin_err(
                 "cordis/resource-limit-exceeded",
                 format!(
-                    "derived context handle table reached limit of {MAX_HOST_HANDLES_PER_STORE}"
+                    "derived context handle table reached limit of {MAX_HOST_HANDLES_PER_PLUGIN}"
                 ),
             ));
         }
@@ -1575,11 +1575,11 @@ impl wit_host::Host for WasmStoreState {
             Ok(c) => c,
             Err(err) => return Ok(Err(err)),
         };
-        if self.publications.lock().len() >= MAX_HOST_HANDLES_PER_STORE {
+        if self.publications.lock().len() >= MAX_HOST_HANDLES_PER_PLUGIN {
             return Ok(Err(plugin_err(
                 "cordis/resource-limit-exceeded",
                 format!(
-                    "service publication table reached limit of {MAX_HOST_HANDLES_PER_STORE}"
+                    "service publication table reached limit of {MAX_HOST_HANDLES_PER_PLUGIN}"
                 ),
             )));
         }
@@ -1770,11 +1770,11 @@ impl wit_host::Host for WasmStoreState {
             }
         }
 
-        if self.retained.lock().len() >= MAX_HOST_HANDLES_PER_STORE {
+        if self.retained.lock().len() >= MAX_HOST_HANDLES_PER_PLUGIN {
             return Ok(Err(plugin_err(
                 "cordis/resource-limit-exceeded",
                 format!(
-                    "event listener table reached limit of {MAX_HOST_HANDLES_PER_STORE}"
+                    "event listener table reached limit of {MAX_HOST_HANDLES_PER_PLUGIN}"
                 ),
             )));
         }
@@ -1999,11 +1999,11 @@ impl wit_host::Host for WasmStoreState {
     }
 
     async fn new_service_realm(&mut self) -> wasmtime::Result<Result<u64, WitPluginError>> {
-        if self.realm_handles.lock().len() >= MAX_HOST_HANDLES_PER_STORE {
+        if self.realm_handles.lock().len() >= MAX_HOST_HANDLES_PER_PLUGIN {
             return Ok(Err(plugin_err(
                 "cordis/resource-limit-exceeded",
                 format!(
-                    "service realm handle table reached limit of {MAX_HOST_HANDLES_PER_STORE}"
+                    "service realm handle table reached limit of {MAX_HOST_HANDLES_PER_PLUGIN}"
                 ),
             )));
         }
@@ -2074,11 +2074,11 @@ impl wit_host::Host for WasmStoreState {
     }
 
     async fn scope(&mut self, ctx_handle: u64) -> wasmtime::Result<Result<u64, WitPluginError>> {
-        if self.scope_handles.lock().len() >= MAX_HOST_HANDLES_PER_STORE {
+        if self.scope_handles.lock().len() >= MAX_HOST_HANDLES_PER_PLUGIN {
             return Ok(Err(plugin_err(
                 "cordis/resource-limit-exceeded",
                 format!(
-                    "scope handle table reached limit of {MAX_HOST_HANDLES_PER_STORE}"
+                    "scope handle table reached limit of {MAX_HOST_HANDLES_PER_PLUGIN}"
                 ),
             )));
         }
@@ -2147,6 +2147,18 @@ impl wit_host::Host for WasmStoreState {
         }
         let limits = CordisStreamLimits::default();
         let reg = host_stream_registry();
+        {
+            let mut open = self.open_streams.lock();
+            open.retain(|&(tx, rx)| reg.is_live(tx) || reg.is_live(rx));
+            if open.len() >= MAX_HOST_HANDLES_PER_PLUGIN {
+                return Ok(Err(plugin_err(
+                    "cordis/resource-limit-exceeded",
+                    format!(
+                        "open stream table reached limit of {MAX_HOST_HANDLES_PER_PLUGIN}"
+                    ),
+                )));
+            }
+        }
         match reg.open_wire_stream_for_serialized_domain(&self.context, initial_credit, limits) {
             Ok((tx_handle, rx_handle)) => {
                 let mut open = self.open_streams.lock();
@@ -2507,6 +2519,9 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                         },
                         |service_name, codecs| {
                             if !has_dispatch {
+                                return Err(STATUS_UNAVAILABLE);
+                            }
+                            if retained_ref.lock().len() >= MAX_HOST_HANDLES_PER_PLUGIN {
                                 return Err(STATUS_UNAVAILABLE);
                             }
                             let svc_name_owned = service_name.to_owned();

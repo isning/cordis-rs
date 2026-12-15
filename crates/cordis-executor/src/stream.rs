@@ -737,8 +737,8 @@ impl<T> CordisStreamRx<T> {
         let item = match frame.codec {
             CodecId::Json => serde_json::from_slice(&frame.bytes)
                 .map_err(|err| CordisStreamError::Codec(err.to_string()))?,
-            CodecId::Cbor => ciborium::from_reader(frame.bytes.as_slice())
-                .map_err(|err| CordisStreamError::Codec(err.to_string()))?,
+            CodecId::Cbor => crate::dual_lane::decode_cbor_bounded(frame.bytes.as_slice())
+                .map_err(CordisStreamError::Codec)?,
             CodecId::Rkyv | CodecId::Postcard => {
                 return Err(CordisStreamError::Codec(format!(
                     "codec `{}` is not supported on CordisStreamRx::recv serde path; use recv_raw",
