@@ -1,9 +1,13 @@
 //! Runtime-local Event contract and listener storage.
 
-use super::listener::{ErasedAroundListener, ErasedListener, ListenerOptions};
+use super::listener::{CallbackFuture, ErasedAroundListener, ErasedListener, ListenerOptions};
 use super::types::{
-    DispatchError, Event, EventName, EventOperation, ListenerRegistrationId, ListenerRole, Routing,
+    DispatchError, Event, EventName, EventOperation, ListenerRegistrationId, ListenerRole,
+    OpaqueWirePayload, Routing,
 };
+
+pub(crate) type ErasedPrefixWireListener =
+    Arc<dyn Fn(&str, OpaqueWirePayload) -> CallbackFuture + Send + Sync>;
 use crate::context::{Context, ScopeNode};
 use crate::gated::PublishStep;
 use parking_lot::RwLock;
@@ -254,6 +258,9 @@ pub enum HookKind {
         role: ListenerRole,
         callback: ErasedListener,
     },
+    WirePrefix {
+        callback: ErasedPrefixWireListener,
+    },
     Around(ErasedAroundListener),
     #[cfg(feature = "experimental-foreign")]
     Dynamic {
@@ -266,6 +273,7 @@ impl HookKind {
     pub(crate) fn role(&self) -> ListenerRole {
         match self {
             Self::Plain { role, .. } => *role,
+            Self::WirePrefix { .. } => ListenerRole::Responder,
             Self::Around(_) => ListenerRole::Around,
             #[cfg(feature = "experimental-foreign")]
             Self::Dynamic { .. } => ListenerRole::Dynamic,
@@ -280,6 +288,7 @@ impl HookKind {
                 }
                 EventOperation::Waterfall => matches!(role, ListenerRole::Mapper),
             },
+            Self::WirePrefix { .. } => true,
             Self::Around(_) => matches!(operation, EventOperation::Waterfall),
             #[cfg(feature = "experimental-foreign")]
             Self::Dynamic { .. } => true,
@@ -512,6 +521,10 @@ struct EventState {
     next_epoch: u32,
     contracts: HashMap<EventName, EventContractBinding>,
     hooks: HashMap<EventName, EventBucket>,
+    /// Prefix-matched wire-only listeners. Empty in the common case so
+    /// dispatch and codec negotiation skip prefix scanning in O(1) with zero
+    /// allocation.
+    prefix_hooks: Vec<(String, Arc<HookEntry>)>,
 }
 
 #[derive(Default)]
@@ -531,10 +544,21 @@ impl EventStore {
     /// present). `cordis-core` never interprets individual bits.
     pub(crate) fn wire_codec_mask(&self, name: &EventName) -> u8 {
         let state = self.state.read();
-        state
+        let mut mask = state
             .hooks
             .get(name)
-            .map_or(0xFF, |bucket| bucket.bucket_wire_codec_mask)
+            .map_or(0xFF, |bucket| bucket.bucket_wire_codec_mask);
+        if !state.prefix_hooks.is_empty() {
+            let event_name = name.as_str();
+            for (prefix, entry) in &state.prefix_hooks {
+                if event_name.starts_with(prefix.as_str())
+                    && let Some(codec_mask) = entry.lane.wire_codec_mask()
+                {
+                    mask &= codec_mask;
+                }
+            }
+        }
+        mask
     }
 
     fn bind_locked(
@@ -606,6 +630,44 @@ impl EventStore {
         true
     }
 
+    fn add_prefix_reserved(
+        &self,
+        prefix: &str,
+        hook: &mut Option<HookEntry>,
+    ) -> Result<(), crate::gated::PublishRefused> {
+        let mut state = self.state.write();
+        let hook = Arc::new(hook.take().expect("HookPrefixPublish runs at most once"));
+        if hook.prepend {
+            state.prefix_hooks.insert(0, (prefix.to_owned(), hook));
+        } else {
+            state.prefix_hooks.push((prefix.to_owned(), hook));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_prefix(&self, id: &ListenerRegistrationId) -> bool {
+        let removed = {
+            let mut state = self.state.write();
+            let Some(pos) = state
+                .prefix_hooks
+                .iter()
+                .position(|(_, entry)| &entry.id == id)
+            else {
+                return false;
+            };
+            if !state.prefix_hooks[pos]
+                .1
+                .live
+                .swap(false, Ordering::AcqRel)
+            {
+                return false;
+            }
+            state.prefix_hooks.remove(pos)
+        };
+        drop(removed);
+        true
+    }
+
     /// Claim execution of a snapshotted listener entry.
     ///
     /// - Persistent listeners (`!once`) check `entry.live` lock-free.
@@ -622,6 +684,18 @@ impl EventStore {
             .is_err()
         {
             return (false, false);
+        }
+        if matches!(entry.lane.wire_kind(), Some(HookKind::WirePrefix { .. })) {
+            let removed = {
+                let mut state = self.state.write();
+                state
+                    .prefix_hooks
+                    .iter()
+                    .position(|(_, candidate)| candidate.id == entry.id)
+                    .map(|pos| state.prefix_hooks.remove(pos))
+            };
+            drop(removed);
+            return (true, true);
         }
         let removed = {
             let mut state = self.state.write();
@@ -683,12 +757,29 @@ impl EventStore {
 
     fn validate_and_snapshot(
         bucket: Option<&EventBucket>,
+        prefix_hooks: &[(String, Arc<HookEntry>)],
+        event_name: &str,
         routing: &Routing,
         operation: EventOperation,
         selection: Option<&[ListenerRegistrationId]>,
         incoming_codec_bit: Option<u8>,
     ) -> Result<PreflightSnapshot, DispatchError> {
-        let bucket_wire_codec_mask = bucket.map_or(0xFF, |b| b.bucket_wire_codec_mask);
+        let mut bucket_wire_codec_mask = bucket.map_or(0xFF, |b| b.bucket_wire_codec_mask);
+
+        // O(1) fast-path skip with zero allocation when no prefix hooks exist
+        // or when none of the registered prefixes match `event_name`.
+        let mut matching_prefix_count = 0usize;
+        if selection.is_none() && !prefix_hooks.is_empty() {
+            for (prefix, entry) in prefix_hooks {
+                if event_name.starts_with(prefix.as_str()) {
+                    matching_prefix_count += 1;
+                    if let Some(codec_mask) = entry.lane.wire_codec_mask() {
+                        bucket_wire_codec_mask &= codec_mask;
+                    }
+                }
+            }
+        }
+
         if let Some(incoming_codec) = incoming_codec_bit
             && (bucket_wire_codec_mask & incoming_codec) == 0
         {
@@ -697,12 +788,6 @@ impl EventStore {
                 bucket_codec_mask: bucket_wire_codec_mask,
             });
         }
-        let Some(bucket) = bucket else {
-            return Ok(PreflightSnapshot {
-                hooks: empty_hook_slice(),
-                wire_only_hook_count: 0,
-            });
-        };
 
         let wire_origin = incoming_codec_bit.is_some();
         let check_entry = |entry: &HookEntry| -> Result<(), DispatchError> {
@@ -722,20 +807,68 @@ impl EventStore {
         };
 
         if let Some(ids) = selection {
+            let Some(bucket) = bucket else {
+                return Ok(PreflightSnapshot {
+                    hooks: empty_hook_slice(),
+                    wire_only_hook_count: 0,
+                });
+            };
             for id in ids {
                 if let Some(entry) = bucket.find(id) {
                     check_entry(entry)?;
                 }
             }
-        } else {
+            return Ok(PreflightSnapshot {
+                hooks: bucket.hooks.clone(),
+                wire_only_hook_count: bucket.wire_only_hook_count,
+            });
+        }
+
+        if let Some(bucket) = bucket {
             for entry in bucket.hooks.iter().flatten() {
                 check_entry(entry)?;
             }
         }
 
+        if matching_prefix_count == 0 {
+            return match bucket {
+                Some(bucket) => Ok(PreflightSnapshot {
+                    hooks: bucket.hooks.clone(),
+                    wire_only_hook_count: bucket.wire_only_hook_count,
+                }),
+                None => Ok(PreflightSnapshot {
+                    hooks: empty_hook_slice(),
+                    wire_only_hook_count: 0,
+                }),
+            };
+        }
+
+        for (prefix, entry) in prefix_hooks {
+            if event_name.starts_with(prefix.as_str()) {
+                check_entry(entry)?;
+            }
+        }
+
+        let exact_len = bucket.map_or(0, |b| b.hooks.len());
+        let mut merged = Vec::with_capacity(exact_len + matching_prefix_count);
+        for (prefix, entry) in prefix_hooks {
+            if entry.prepend && event_name.starts_with(prefix.as_str()) {
+                merged.push(Some(entry.clone()));
+            }
+        }
+        if let Some(bucket) = bucket {
+            merged.extend(bucket.hooks.iter().cloned());
+        }
+        for (prefix, entry) in prefix_hooks {
+            if !entry.prepend && event_name.starts_with(prefix.as_str()) {
+                merged.push(Some(entry.clone()));
+            }
+        }
+
+        let exact_wire_only = bucket.map_or(0, |b| b.wire_only_hook_count);
         Ok(PreflightSnapshot {
-            hooks: bucket.hooks.clone(),
-            wire_only_hook_count: bucket.wire_only_hook_count,
+            hooks: Arc::new(merged.into_boxed_slice()),
+            wire_only_hook_count: exact_wire_only + matching_prefix_count,
         })
     }
 
@@ -744,7 +877,8 @@ impl EventStore {
     /// - Under `read()`: validates already-bound contracts, atomically checks
     ///   `(bucket_wire_codec_mask & incoming_codec_bit) != 0` for wire
     ///   dispatches, validates listener roles, and clones `Arc<Box<[_]>>` with
-    ///   zero `Vec` allocations and zero per-hook cloning.
+    ///   zero `Vec` allocations and zero per-hook cloning when no prefix hooks
+    ///   match.
     /// - Under `write()` (cold fallback only): binds an unbound non-transient
     ///   lane contract and re-validates under the write guard.
     pub(crate) fn preflight(
@@ -766,6 +900,8 @@ impl EventStore {
                 if bound.matches(contract) {
                     return Self::validate_and_snapshot(
                         state.hooks.get(name),
+                        &state.prefix_hooks,
+                        name.as_str(),
                         routing,
                         operation,
                         selection,
@@ -775,6 +911,8 @@ impl EventStore {
             } else if name.is_transient() && !state.hooks.contains_key(name) {
                 return Self::validate_and_snapshot(
                     None,
+                    &state.prefix_hooks,
+                    name.as_str(),
                     routing,
                     operation,
                     selection,
@@ -790,6 +928,8 @@ impl EventStore {
         }
         Self::validate_and_snapshot(
             state.hooks.get(name),
+            &state.prefix_hooks,
+            name.as_str(),
             routing,
             operation,
             selection,
@@ -811,6 +951,18 @@ impl PublishStep for HookPublish {
         // releasing the generation gate and cleanup journal.
         self.store
             .add_reserved(&self.event, &self.contract, &mut self.hook)
+    }
+}
+
+pub(crate) struct HookPrefixPublish {
+    pub(crate) store: Arc<EventStore>,
+    pub(crate) prefix: String,
+    pub(crate) hook: Option<HookEntry>,
+}
+
+impl PublishStep for HookPrefixPublish {
+    fn publish(&mut self) -> std::result::Result<(), crate::gated::PublishRefused> {
+        self.store.add_prefix_reserved(&self.prefix, &mut self.hook)
     }
 }
 

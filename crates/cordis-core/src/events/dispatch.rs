@@ -430,6 +430,109 @@ impl Context {
         )
     }
 
+    /// Register a prefix-matched wire-only listener (`HookKind::WirePrefix`)
+    /// with an opaque `codec_mask`.
+    ///
+    /// The callback receives the registering [`Context`], the exact matched
+    /// event name (`&str`), and the incoming [`OpaqueWirePayload`] (preserving
+    /// `origin_tag`). Returning `Ok(Some(payload))` answers `query_wire` or
+    /// transforms `waterfall_wire`; returning `Ok(None)` passes through.
+    pub fn on_wire_prefix_with<F, Fut, Err>(
+        &self,
+        prefix: impl Into<String>,
+        codec_mask: u8,
+        listener: F,
+        options: ListenerOptions,
+    ) -> Result<ListenerRegistration, ListenerRegistrationError>
+    where
+        F: Fn(Context, &str, OpaqueWirePayload) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<OpaqueWirePayload>, Err>> + Send + 'static,
+        Err: Error + 'static,
+    {
+        let prefix = prefix.into();
+        let registration = self.clone();
+        let callback: super::store::ErasedPrefixWireListener =
+            Arc::new(move |event_name, payload| {
+                let fut = listener(registration.clone(), event_name, payload);
+                Box::pin(async move {
+                    fut.await
+                        .map(|value| {
+                            CallbackValue::Responder(
+                                value.map(|v| Box::new(v) as ErasedPayload),
+                            )
+                        })
+                        .map_err(|err| {
+                            let diagnostic = err.to_string();
+                            let erased: Box<dyn Error> = Box::new(err);
+                            match erased.downcast::<InvocationFailure>() {
+                                Ok(failure) => *failure,
+                                Err(_) => InvocationFailure::returned(diagnostic),
+                            }
+                        })
+                })
+            });
+        let lane = HookLane::WireOnly {
+            hook: HookKind::WirePrefix { callback },
+            codec_mask,
+        };
+        let fiber = self.fiber().clone();
+        let store = self.root.events.clone();
+        let id = super::types::fresh_listener_registration_id();
+        let meta = ListenerObservationMeta {
+            id: id.clone(),
+            event: EventName::dynamic(prefix.clone()),
+            contract_event: WireEvent::NAME,
+            role: lane.role(),
+            scope: crate::observation::ScopeId::from_context(self),
+            options,
+        };
+        let hook = HookEntry::new(self, lane, options, id.clone());
+        let mut publish = super::store::HookPrefixPublish {
+            store: store.clone(),
+            prefix,
+            hook: Some(hook),
+        };
+        let cleanup = prefix_listener_cleanup(self.root.clone(), store.clone(), meta.clone());
+        let publication = crate::gated::push_gated_for(
+            &fiber,
+            crate::gated::RegistrationGeneration::Current,
+            cleanup,
+            &mut publish,
+        );
+        let token = publication.map_err(|error| match error {
+            crate::gated::GatedPublishError::PublishRefused => {
+                unreachable!("prefix wire hook registration does not conflict with contracts")
+            }
+            crate::gated::GatedPublishError::InactiveContext => {
+                ListenerRegistrationError::InactiveContext
+            }
+        })?;
+        publish_listener_change(
+            &self.root,
+            crate::observation::ListenerChange::Registered,
+            &meta,
+        );
+        let remove_store = store;
+        let remove_root = self.root.clone();
+        let remove_meta = meta;
+        Ok(ListenerRegistration {
+            remove: Arc::new(move |registration| {
+                let removed = remove_store.remove_prefix(registration);
+                if removed {
+                    publish_listener_change(
+                        &remove_root,
+                        crate::observation::ListenerChange::Unregistered,
+                        &remove_meta,
+                    );
+                }
+                removed
+            }),
+            id,
+            cleanup: token,
+            owner: Arc::downgrade(&fiber),
+        })
+    }
+
     /// Register a single dual-lane listener (`HookLane::Dual`) that participates
     /// in both native `E` dispatches (zero serialization) and wire-originated
     /// dispatches under one `ListenerRegistrationId`, one `once` claim, and one
@@ -896,6 +999,7 @@ impl Context {
     async fn invoke_entry_plain(
         entry: Arc<HookEntry>,
         lane_select: LaneSelect,
+        event_name: &str,
         payload: ErasedPayload,
     ) -> Result<CallbackValue, InvocationFailure> {
         let registration = entry.id.clone();
@@ -905,6 +1009,12 @@ impl Context {
                 .expect("selected lane must be present on HookEntry");
             match kind {
                 HookKind::Plain { callback, .. } => callback(payload),
+                HookKind::WirePrefix { callback } => {
+                    let wire = *payload
+                        .downcast::<OpaqueWirePayload>()
+                        .expect("WirePrefix hook receives OpaqueWirePayload");
+                    callback(event_name, wire)
+                }
                 #[cfg(feature = "experimental-foreign")]
                 HookKind::Dynamic { plain, .. } => plain(payload),
                 HookKind::Around(_) => unreachable!("preflight excludes Around from plain invoke"),
@@ -929,8 +1039,8 @@ impl Context {
                 HookKind::Around(callback) => callback(payload, next),
                 #[cfg(feature = "experimental-foreign")]
                 HookKind::Dynamic { around, .. } => around(payload, next),
-                HookKind::Plain { .. } => {
-                    unreachable!("plain hook cannot enter invoke_entry_around")
+                HookKind::Plain { .. } | HookKind::WirePrefix { .. } => {
+                    unreachable!("plain or prefix hook cannot enter invoke_entry_around")
                 }
             }
         })
@@ -990,8 +1100,13 @@ impl Context {
                 continue;
             }
             let entry = take_or_clone_entry(&mut hooks, idx);
-            if let Err(failure) =
-                Self::invoke_entry_plain(entry, lane_select, Box::new(args.clone())).await
+            if let Err(failure) = Self::invoke_entry_plain(
+                entry,
+                lane_select,
+                event.as_str(),
+                Box::new(args.clone()),
+            )
+            .await
             {
                 drop_hook_slice(&logger, hooks);
                 return Err(DispatchError::Invocation(failure));
@@ -1032,9 +1147,9 @@ impl Context {
         }
         drop_hook_slice(&logger, hooks);
 
-        let invocations = claimed
-            .into_iter()
-            .map(|entry| Self::invoke_entry_plain(entry, lane_select, Box::new(args.clone())));
+        let invocations = claimed.into_iter().map(|entry| {
+            Self::invoke_entry_plain(entry, lane_select, event.as_str(), Box::new(args.clone()))
+        });
         let failures = join_all(invocations)
             .await
             .into_iter()
@@ -1077,12 +1192,18 @@ impl Context {
             let entry = take_or_clone_entry(&mut hooks, idx);
             let role = match lane_select.kind(&entry.lane).unwrap() {
                 HookKind::Plain { role, .. } => *role,
+                HookKind::WirePrefix { .. } => super::ListenerRole::Responder,
                 #[cfg(feature = "experimental-foreign")]
                 HookKind::Dynamic { .. } => super::ListenerRole::Responder,
                 HookKind::Around(_) => unreachable!("preflight excludes Around from query"),
             };
-            let value =
-                match Self::invoke_entry_plain(entry, lane_select, Box::new(args.clone())).await {
+            let value = match Self::invoke_entry_plain(
+                entry,
+                lane_select,
+                event.as_str(),
+                Box::new(args.clone()),
+            )
+            .await {
                     Ok(value) => value,
                     Err(failure) => {
                         drop_hook_slice(&logger, hooks);
@@ -1218,15 +1339,46 @@ impl Context {
                         drop_unclaimed_entries(&logger, std::iter::once(hook));
                         return downstream.call(payload).await;
                     }
+                    let is_wire_prefix = matches!(
+                        lane_select.kind(&hook.lane).unwrap(),
+                        HookKind::WirePrefix { .. }
+                    );
                     let is_mapper = matches!(
                         lane_select.kind(&hook.lane).unwrap(),
                         HookKind::Plain { .. }
                     );
-                    if is_mapper {
-                        debug_assert_eq!(hook.lane.role(), super::ListenerRole::Mapper);
-                        match Context::invoke_entry_plain(hook, lane_select, payload).await {
+                    if is_wire_prefix || is_mapper {
+                        let fallback_payload = if is_wire_prefix {
+                            Some(
+                                payload
+                                    .downcast_ref::<OpaqueWirePayload>()
+                                    .expect("WirePrefix waterfall hook receives OpaqueWirePayload")
+                                    .clone(),
+                            )
+                        } else {
+                            debug_assert_eq!(hook.lane.role(), super::ListenerRole::Mapper);
+                            None
+                        };
+                        match Context::invoke_entry_plain(
+                            hook,
+                            lane_select,
+                            event.as_str(),
+                            payload,
+                        )
+                        .await
+                        {
                             Ok(CallbackValue::Mapper(mapped)) => downstream.call(mapped).await,
-                            Ok(_) => unreachable!("Mapper adapter returns a mapped payload"),
+                            Ok(CallbackValue::Responder(Some(mapped))) if is_wire_prefix => {
+                                downstream.call(mapped).await
+                            }
+                            Ok(CallbackValue::Responder(None)) if is_wire_prefix => {
+                                downstream
+                                    .call(Box::new(
+                                        fallback_payload.expect("WirePrefix fallback payload"),
+                                    ))
+                                    .await
+                            }
+                            Ok(_) => unreachable!("Mapper/WirePrefix adapter returns a mapped payload"),
                             Err(mut failure) => {
                                 // A failed Mapper leaves the continuation uncalled.
                                 // Contain each listener snapshot separately, then
@@ -1371,8 +1523,13 @@ impl Context {
             let entry = take_or_clone_entry(&mut hooks, idx);
             let outcome = match &entry.lane {
                 HookLane::NativeOnly(_) | HookLane::Dual { .. } => {
-                    Self::invoke_entry_plain(entry, LaneSelect::Native, Box::new(args.clone()))
-                        .await
+                    Self::invoke_entry_plain(
+                        entry,
+                        LaneSelect::Native,
+                        event.as_str(),
+                        Box::new(args.clone()),
+                    )
+                    .await
                 }
                 HookLane::WireOnly { codec_mask, .. } => {
                     let codec_mask = *codec_mask;
@@ -1399,7 +1556,13 @@ impl Context {
                             bucket_codec_mask: codec_mask,
                         });
                     }
-                    Self::invoke_entry_plain(entry, LaneSelect::Wire, Box::new(wire.clone())).await
+                    Self::invoke_entry_plain(
+                        entry,
+                        LaneSelect::Wire,
+                        event.as_str(),
+                        Box::new(wire.clone()),
+                    )
+                    .await
                 }
             };
             if let Err(failure) = outcome {
@@ -1783,6 +1946,7 @@ impl Context {
                 HookLane::NativeOnly(_) | HookLane::Dual { .. } => {
                     let role = match entry.lane.native_kind().unwrap() {
                         HookKind::Plain { role, .. } => *role,
+                        HookKind::WirePrefix { .. } => super::ListenerRole::Responder,
                         #[cfg(feature = "experimental-foreign")]
                         HookKind::Dynamic { .. } => super::ListenerRole::Responder,
                         HookKind::Around(_) => {
@@ -1792,6 +1956,7 @@ impl Context {
                     let value = match Self::invoke_entry_plain(
                         entry,
                         LaneSelect::Native,
+                        event.as_str(),
                         Box::new(args.clone()),
                     )
                     .await
@@ -1822,6 +1987,7 @@ impl Context {
                     let codec_mask = *codec_mask;
                     let role = match entry.lane.wire_kind().unwrap() {
                         HookKind::Plain { role, .. } => *role,
+                        HookKind::WirePrefix { .. } => super::ListenerRole::Responder,
                         #[cfg(feature = "experimental-foreign")]
                         HookKind::Dynamic { .. } => super::ListenerRole::Responder,
                         HookKind::Around(_) => {
@@ -1855,6 +2021,7 @@ impl Context {
                     let value = match Self::invoke_entry_plain(
                         entry,
                         LaneSelect::Wire,
+                        event.as_str(),
                         Box::new(wire.clone()),
                     )
                     .await
@@ -2192,13 +2359,34 @@ impl Context {
                         }
                     };
 
+                    let is_wire_prefix = matches!(
+                        lane_select.kind(&hook.lane).unwrap(),
+                        HookKind::WirePrefix { .. }
+                    );
                     let is_mapper = matches!(
                         lane_select.kind(&hook.lane).unwrap(),
                         HookKind::Plain { .. }
                     );
-                    if is_mapper {
-                        debug_assert_eq!(hook.lane.role(), super::ListenerRole::Mapper);
-                        match Context::invoke_entry_plain(hook, lane_select, exec_payload).await {
+                    if is_wire_prefix || is_mapper {
+                        let fallback_payload = if is_wire_prefix {
+                            Some(
+                                exec_payload
+                                    .downcast_ref::<OpaqueWirePayload>()
+                                    .expect("WirePrefix waterfall hook receives OpaqueWirePayload")
+                                    .clone(),
+                            )
+                        } else {
+                            debug_assert_eq!(hook.lane.role(), super::ListenerRole::Mapper);
+                            None
+                        };
+                        match Context::invoke_entry_plain(
+                            hook,
+                            lane_select,
+                            event.as_str(),
+                            exec_payload,
+                        )
+                        .await
+                        {
                             Ok(CallbackValue::Mapper(mapped)) => {
                                 downstream(CarrierPayload {
                                     lane: exec_lane,
@@ -2206,7 +2394,23 @@ impl Context {
                                 })
                                 .await
                             }
-                            Ok(_) => unreachable!("Mapper adapter returns a mapped payload"),
+                            Ok(CallbackValue::Responder(Some(mapped))) if is_wire_prefix => {
+                                downstream(CarrierPayload {
+                                    lane: exec_lane,
+                                    payload: mapped,
+                                })
+                                .await
+                            }
+                            Ok(CallbackValue::Responder(None)) if is_wire_prefix => {
+                                downstream(CarrierPayload {
+                                    lane: exec_lane,
+                                    payload: Box::new(
+                                        fallback_payload.expect("WirePrefix fallback payload"),
+                                    ),
+                                })
+                                .await
+                            }
+                            Ok(_) => unreachable!("Mapper/WirePrefix adapter returns a mapped payload"),
                             Err(mut failure) => {
                                 uncalled.begin();
                                 let tail_panic =
@@ -2627,6 +2831,22 @@ fn listener_cleanup(
 ) -> crate::effect::Cleanup {
     crate::effect::sync_cleanup(move || {
         if store.remove(&meta.event, &meta.id) {
+            publish_listener_change(
+                &root,
+                crate::observation::ListenerChange::Unregistered,
+                &meta,
+            );
+        }
+    })
+}
+
+fn prefix_listener_cleanup(
+    root: Arc<Root>,
+    store: Arc<super::store::EventStore>,
+    meta: ListenerObservationMeta,
+) -> crate::effect::Cleanup {
+    crate::effect::sync_cleanup(move || {
+        if store.remove_prefix(&meta.id) {
             publish_listener_change(
                 &root,
                 crate::observation::ListenerChange::Unregistered,

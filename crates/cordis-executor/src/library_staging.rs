@@ -24,6 +24,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static STAGE_NONCE: AtomicU64 = AtomicU64::new(0);
 
+/// Policy controlling how a native dynamic library file is prepared before
+/// `dlopen` / `LoadLibrary`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StagePolicy {
+    /// Copy the library into a unique private staging directory (`0o700` on
+    /// Unix) before loading (default).
+    ///
+    /// Prevents `SIGBUS` on in-place overwrite and avoids OS `dlopen` path
+    /// caching during hot reload of mutable build outputs.
+    #[default]
+    StageCopy,
+    /// Load the library directly from its original immutable path without
+    /// creating a temporary staging directory or copying bytes.
+    ///
+    /// Intended for hash-addressed read-only stores (e.g. `RuntimeStore`)
+    /// and read-only system package directories. The source path is
+    /// validated to be a regular, non-symlink, read-only file, and the
+    /// returned [`StagedFileLease`] is marked retained so `Drop` never
+    /// deletes the original file.
+    DirectImmutable,
+}
+
 #[cfg(unix)]
 fn unix_o_nonblock() -> Option<i32> {
     #[allow(unused_assignments)]
@@ -225,6 +247,85 @@ impl StagedLibrary {
 pub(crate) fn stage_dynamic_library(source: &Path) -> io::Result<StagedLibrary> {
     let lease = stage_dynamic_library_lease(source)?;
     Ok(StagedLibrary { lease })
+}
+
+/// Prepares a dynamic library file according to `policy` and returns a shared
+/// [`Arc<StagedFileLease>`].
+///
+/// - [`StagePolicy::StageCopy`]: copies `source` into a private temporary
+///   staging directory (`0o700` on Unix).
+/// - [`StagePolicy::DirectImmutable`]: validates that `source` is a regular,
+///   non-symlink, read-only file and returns a retained lease pointing
+///   directly at `source` without creating any staging directory or copying
+///   bytes.
+pub(crate) fn stage_dynamic_library_lease_with_policy(
+    source: &Path,
+    policy: StagePolicy,
+) -> io::Result<Arc<StagedFileLease>> {
+    match policy {
+        StagePolicy::StageCopy => stage_dynamic_library_lease(source),
+        StagePolicy::DirectImmutable => direct_immutable_library_lease(source),
+    }
+}
+
+fn check_readonly_metadata(source: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
+    if !meta.is_file() {
+        return Err(non_regular_file_error(source));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if (mode & 0o222) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "direct immutable library path must be read-only (mode {:04o}): {}",
+                    mode & 0o777,
+                    source.display()
+                ),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if !meta.permissions().readonly() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "direct immutable library path must be read-only: {}",
+                    source.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn direct_immutable_library_lease(source: &Path) -> io::Result<Arc<StagedFileLease>> {
+    let sym_meta = std::fs::symlink_metadata(source)?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "direct immutable library path must not be a symlink: {}",
+                source.display()
+            ),
+        ));
+    }
+    check_readonly_metadata(source, &sym_meta)?;
+
+    // Open and re-verify metadata on the descriptor so non-readable or
+    // concurrently replaced files are rejected before `dlopen`.
+    let src_file = open_regular_source_file(source)?;
+    let fd_meta = src_file.metadata()?;
+    check_readonly_metadata(source, &fd_meta)?;
+    drop(src_file);
+
+    let lease = StagedFileLease::new(source.to_path_buf(), None);
+    // Never unlink or delete the caller's immutable original file on drop.
+    lease.retain_on_drop();
+    Ok(lease)
 }
 
 /// Validates that `source` refers to an existing regular file and copies it
@@ -430,5 +531,67 @@ mod tests {
             .expect("stage_dynamic_library must not block on FIFO");
         let err = result.expect_err("FIFO must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn direct_immutable_accepts_readonly_regular_file_and_retains_on_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("libimmutable.so");
+        std::fs::write(&src, b"immutable-bytes").expect("write source");
+
+        // Writable file must be rejected before setting read-only permissions.
+        let writable_err =
+            stage_dynamic_library_lease_with_policy(&src, StagePolicy::DirectImmutable)
+                .expect_err("writable file must be rejected under DirectImmutable");
+        assert_eq!(writable_err.kind(), io::ErrorKind::InvalidInput);
+
+        // Directory must be rejected.
+        let dir_err =
+            stage_dynamic_library_lease_with_policy(dir.path(), StagePolicy::DirectImmutable)
+                .expect_err("directory must be rejected under DirectImmutable");
+        assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
+
+        // Mark read-only and verify direct immutable lease.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o444))
+                .expect("chmod 0444");
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = std::fs::metadata(&src).expect("meta").permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&src, perms).expect("set readonly");
+        }
+
+        // Symlink to read-only file must still be rejected.
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("liblink.so");
+            std::os::unix::fs::symlink(&src, &link).expect("symlink");
+            let sym_err =
+                stage_dynamic_library_lease_with_policy(&link, StagePolicy::DirectImmutable)
+                    .expect_err("symlink must be rejected under DirectImmutable");
+            assert_eq!(sym_err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        {
+            let lease =
+                stage_dynamic_library_lease_with_policy(&src, StagePolicy::DirectImmutable)
+                    .expect("read-only regular file must succeed");
+            assert_eq!(lease.path(), src.as_path());
+            assert!(lease.dir_to_remove().is_none());
+            assert!(lease.is_retained());
+        }
+
+        assert!(
+            src.exists(),
+            "DirectImmutable drop must NEVER delete the original immutable file"
+        );
+        assert_eq!(
+            std::fs::read(&src).expect("read original"),
+            b"immutable-bytes"
+        );
     }
 }

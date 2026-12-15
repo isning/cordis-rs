@@ -120,7 +120,7 @@ pub use sandbox::{
 };
 
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
-pub use library_staging::StagedFileLease;
+pub use library_staging::{StagePolicy, StagedFileLease};
 
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
 pub use runtime_store::{
@@ -131,7 +131,7 @@ pub use runtime_store::{
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
 pub use stabby_executor::{
     HostOwnedAbiBytes, StabbyBridgeHandle, StabbyDefinition, StabbyExecutor, StabbyInstance,
-    StabbyLoadError, StabbyUnloadPolicy, install_native_bridge,
+    StabbyLoadError, StabbyLoadOptions, StabbyUnloadPolicy, install_native_bridge,
 };
 
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]

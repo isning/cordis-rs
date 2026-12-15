@@ -1072,6 +1072,10 @@ impl Context {
                 realm: crate::ServiceRealm::new(self.root.realm_membership.clone(), record.realm),
                 provider: record.provider,
                 visible: record.visible,
+                #[cfg(feature = "experimental-foreign")]
+                portable: record.portable,
+                #[cfg(not(feature = "experimental-foreign"))]
+                portable: (),
             })
             .collect();
 

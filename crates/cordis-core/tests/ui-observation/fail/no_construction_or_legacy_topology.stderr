@@ -8,6 +8,23 @@ warning: unreachable expression
    |
    = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default
 
+error: cannot construct `ServiceSnapshot` with struct literal syntax due to private fields
+  --> tests/ui-observation/fail/no_construction_or_legacy_topology.rs:14:13
+   |
+14 |     let _ = ServiceSnapshot {
+   |             ^^^^^^^^^^^^^^^
+15 |         id: panic!(), service: String::new(), realm: ctx.new_service_realm(),
+   |         ------------  ----------------------  ------------------------------ private field
+   |         |             |
+   |         |             private field
+   |         private field
+16 |         provider: ctx.runtime_snapshot().fibers()[0].id().clone(), visible: false,
+   |         ---------------------------------------------------------  -------------- private field
+   |         |
+   |         private field
+   |
+   = note: ...and other private field `portable` that was not provided
+
 error[E0599]: no method named `as_u64` found for reference `&ServicePublicationId` in the current scope
   --> tests/ui-observation/fail/no_construction_or_legacy_topology.rs:19:16
    |

@@ -46,7 +46,10 @@ use crate::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, ForeignWireDispatchError,
     PluginExecutor,
 };
-use crate::library_staging::{StagedFileLease, stage_dynamic_library_lease};
+use crate::library_staging::{
+    StagePolicy, StagedFileLease, stage_dynamic_library_lease,
+    stage_dynamic_library_lease_with_policy,
+};
 use crate::runtime_store::PreloadedRuntime;
 
 /// Single `'static` fingerprint cache for static host `AbiTypeReport`s.
@@ -85,6 +88,41 @@ impl StabbyUnloadPolicy {
             }
             Self::UnloadOnDrop | Self::RetainMapping => Self::RetainMapping,
         }
+    }
+}
+
+/// Configuration options for loading a `stabby` dynamic library plugin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StabbyLoadOptions {
+    /// Unload policy (`dlclose` vs retain mapping). Defaults to
+    /// [`StabbyUnloadPolicy::RetainMapping`].
+    pub unload_policy: StabbyUnloadPolicy,
+    /// Library staging policy (`StageCopy` vs `DirectImmutable`). Defaults to
+    /// [`StagePolicy::StageCopy`].
+    pub stage_policy: StagePolicy,
+}
+
+impl StabbyLoadOptions {
+    /// Creates default load options (`RetainMapping`, `StageCopy`).
+    pub const fn new() -> Self {
+        Self {
+            unload_policy: StabbyUnloadPolicy::RetainMapping,
+            stage_policy: StagePolicy::StageCopy,
+        }
+    }
+
+    /// Sets the unload policy.
+    #[must_use]
+    pub const fn with_unload_policy(mut self, unload_policy: StabbyUnloadPolicy) -> Self {
+        self.unload_policy = unload_policy;
+        self
+    }
+
+    /// Sets the staging policy.
+    #[must_use]
+    pub const fn with_stage_policy(mut self, stage_policy: StagePolicy) -> Self {
+        self.stage_policy = stage_policy;
+        self
     }
 }
 
@@ -315,9 +353,54 @@ impl StabbyExecutor {
         path: impl AsRef<Path>,
         policy: StabbyUnloadPolicy,
     ) -> Result<Self, StabbyLoadError> {
+        Self::load_with_options(
+            path,
+            StabbyLoadOptions::new().with_unload_policy(policy),
+        )
+    }
+
+    /// Loads and ABI-verifies a `stabby` `cdylib` plugin with explicit
+    /// [`StabbyLoadOptions`] (unload policy and [`StagePolicy`]).
+    pub fn load_with_options(
+        path: impl AsRef<Path>,
+        options: StabbyLoadOptions,
+    ) -> Result<Self, StabbyLoadError> {
         let path_buf = path.as_ref().to_path_buf();
-        let staged = stage_dynamic_library_lease(&path_buf)?;
-        Self::load_from_staged_lease(path_buf, staged, policy, None)
+        let staged = stage_dynamic_library_lease_with_policy(&path_buf, options.stage_policy)?;
+        Self::load_from_staged_lease(path_buf, staged, options.unload_policy, None)
+    }
+
+    /// Asynchronous variant of [`Self::load_with_options`] that offloads
+    /// staging I/O and `dlopen` onto `tokio::task::spawn_blocking`.
+    pub async fn load_with_options_async(
+        path: impl AsRef<Path>,
+        options: StabbyLoadOptions,
+    ) -> Result<Self, StabbyLoadError> {
+        let path_buf = path.as_ref().to_path_buf();
+        let path_for_err = path_buf.clone();
+        tokio::task::spawn_blocking(move || Self::load_with_options(&path_buf, options))
+            .await
+            .map_err(|err| StabbyLoadError::LibraryLoad {
+                path: path_for_err,
+                detail: format!("blocking load task failed: {err}"),
+            })?
+    }
+
+    /// Loads and ABI-verifies a `stabby` `cdylib` plugin with explicit
+    /// [`StabbyLoadOptions`] while holding an active shared native runtime lease.
+    pub fn load_with_options_and_runtime(
+        path: impl AsRef<Path>,
+        options: StabbyLoadOptions,
+        preloaded_runtime: Arc<PreloadedRuntime>,
+    ) -> Result<Self, StabbyLoadError> {
+        let path_buf = path.as_ref().to_path_buf();
+        let staged = stage_dynamic_library_lease_with_policy(&path_buf, options.stage_policy)?;
+        Self::load_from_staged_lease(
+            path_buf,
+            staged,
+            options.unload_policy,
+            Some(preloaded_runtime),
+        )
     }
 
     /// Loads and ABI-verifies a `stabby` `cdylib` plugin directly from an

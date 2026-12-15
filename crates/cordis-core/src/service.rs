@@ -1550,6 +1550,11 @@ impl ServiceStore {
                         realm: *realm,
                         provider: fiber.id().clone(),
                         visible: fiber_state == crate::fiber::FiberState::Active,
+                        #[cfg(feature = "experimental-foreign")]
+                        portable: slot
+                            .portable
+                            .as_ref()
+                            .map(|lane| (lane.contract.clone(), lane.codec_mask)),
                     })
                 })
             })
@@ -1578,6 +1583,8 @@ pub(crate) struct ServiceOccurrenceSnapshot {
     pub(crate) realm: RealmKey,
     pub(crate) provider: crate::fiber::FiberId,
     pub(crate) visible: bool,
+    #[cfg(feature = "experimental-foreign")]
+    pub(crate) portable: Option<(PortableContract, u8)>,
 }
 
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]

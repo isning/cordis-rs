@@ -437,6 +437,11 @@ pub struct ServiceSnapshot {
     pub(crate) realm: ServiceRealm,
     pub(crate) provider: FiberId,
     pub(crate) visible: bool,
+    #[cfg(feature = "experimental-foreign")]
+    pub(crate) portable: Option<(crate::service::PortableContract, u8)>,
+    #[cfg(not(feature = "experimental-foreign"))]
+    #[allow(dead_code)]
+    pub(crate) portable: (),
 }
 
 impl ServiceSnapshot {
@@ -459,6 +464,14 @@ impl ServiceSnapshot {
     /// Whether the occupied occurrence is currently lookup-visible.
     pub fn visible(&self) -> bool {
         self.visible
+    }
+    /// Returns the published Portable contract and supported wire codec bitmask
+    /// if this service occurrence exposes a Portable lane.
+    #[cfg(feature = "experimental-foreign")]
+    pub fn portable_descriptor(&self) -> Option<(&crate::service::PortableContract, u8)> {
+        self.portable
+            .as_ref()
+            .map(|(contract, mask)| (contract, *mask))
     }
 }
 
