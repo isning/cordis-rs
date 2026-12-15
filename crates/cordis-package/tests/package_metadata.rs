@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use cordis_package::{ExportTarget, PackageError, PackageKind, PackageReader, Sha256Digest};
+use cordis_package::{ExportTarget, PackageError, PackageKind, PackageReader, PackageSource, Sha256Digest};
 
 type ErrorPredicate = fn(&PackageError) -> bool;
 
@@ -31,7 +31,7 @@ fn root_conditions(target: &ExportTarget) -> Vec<(&str, &str)> {
 #[test]
 fn reads_unmodified_cordis_package_metadata() {
     let package = PackageReader::new()
-        .read_path(fixture("official-cordis-core/package.json"))
+        .read(PackageSource::path(&fixture("official-cordis-core/package.json")))
         .expect("the pinned Cordis package should parse directly");
 
     assert_eq!(package.name(), "cordis");
@@ -70,10 +70,10 @@ fn preserves_existing_cordis_and_dsh_declarations_without_interpreting_them() {
         .capture_extension("cordis")
         .capture_extension("dsh");
     let cordis = reader
-        .read_path(fixture("cordis-package-manager-0.1.0.package.json"))
+        .read(PackageSource::path(&fixture("cordis-package-manager-0.1.0.package.json")))
         .expect("the pinned Cordis plugin should parse directly");
     let dsh = reader
-        .read_path(fixture("dsh-ui-session-0.2.2-rc.1.package.json"))
+        .read(PackageSource::path(&fixture("dsh-ui-session-0.2.2-rc.1.package.json")))
         .expect("the pinned DSH plugin should parse directly");
 
     assert_eq!(
@@ -131,25 +131,19 @@ fn preserves_existing_cordis_and_dsh_declarations_without_interpreting_them() {
 fn normalizes_exports_without_choosing_runtime_conditions() {
     let reader = PackageReader::new();
     let string = reader
-        .read(br#"{"name":"plain","exports":"./index.js"}"#)
+        .read(PackageSource::bytes(br#"{"name":"plain","exports":"./index.js"}"#))
         .expect("string exports");
     let conditional = reader
-        .read(
-            br#"{"name":"conditions","exports":{"browser":"./browser.js","import":["./esm.js",null],"default":"./index.js"}}"#,
-        )
+        .read(PackageSource::bytes(br#"{"name":"conditions","exports":{"browser":"./browser.js","import":["./esm.js",null],"default":"./index.js"}}"#))
         .expect("conditional exports");
     let subpaths = reader
-        .read(
-            br#"{"name":"subpaths","exports":{".":"./index.js","./private":null,"./feature/*":"./feature/*.js"}}"#,
-        )
+        .read(PackageSource::bytes(br#"{"name":"subpaths","exports":{".":"./index.js","./private":null,"./feature/*":"./feature/*.js"}}"#))
         .expect("subpath exports");
     let empty = reader
-        .read(br#"{"name":"closed","exports":{}}"#)
+        .read(PackageSource::bytes(br#"{"name":"closed","exports":{}}"#))
         .expect("an empty exports map is valid");
     let entries = reader
-        .read(
-            br#"{"name":"entries","type":"commonjs","module":"dist/index.mjs","main":"dist/index.cjs"}"#,
-        )
+        .read(PackageSource::bytes(br#"{"name":"entries","type":"commonjs","module":"dist/index.mjs","main":"dist/index.cjs"}"#))
         .expect("legacy package entries");
 
     assert!(matches!(
@@ -243,7 +237,7 @@ fn rejects_missing_or_invalid_manifest_fields_at_the_metadata_seam() {
 
     for (manifest, matches_expected) in cases {
         let error = reader
-            .read(manifest)
+            .read(PackageSource::bytes(manifest))
             .expect_err("manifest must be rejected");
         assert!(matches_expected(&error), "unexpected error: {error:?}");
     }
@@ -272,7 +266,7 @@ fn rejects_package_paths_that_escape_or_bypass_the_package_boundary() {
         .expect("test manifest serialization");
         assert!(
             matches!(
-                reader.read(&manifest),
+                reader.read(PackageSource::bytes(&manifest)),
                 Err(PackageError::InvalidPackagePath { .. })
             ),
             "unsafe target should fail: {target}"
@@ -287,7 +281,7 @@ fn rejects_package_paths_that_escape_or_bypass_the_package_boundary() {
         .expect("test manifest serialization");
         assert!(
             matches!(
-                reader.read(&manifest),
+                reader.read(PackageSource::bytes(&manifest)),
                 Err(PackageError::InvalidPackagePath { .. })
             ),
             "unsafe main should fail: {target}"
@@ -303,10 +297,10 @@ fn keeps_manifest_identity_separate_from_package_content_identity() {
     let compact = br#"{"name":"same","main":"index.js"}"#;
     let spaced = br#"{ "name": "same", "main": "index.js" }"#;
     let compact_package = PackageReader::new()
-        .read_with_content_identity(compact, Some(content))
+        .read(PackageSource::bytes(compact).with_content_identity(Some(content)))
         .expect("compact manifest");
     let spaced_package = PackageReader::new()
-        .read_with_content_identity(spaced, Some(content))
+        .read(PackageSource::bytes(spaced).with_content_identity(Some(content)))
         .expect("spaced manifest");
 
     assert_eq!(compact_package.identity().content_sha256(), Some(content));
@@ -324,7 +318,7 @@ fn keeps_manifest_identity_separate_from_package_content_identity() {
 fn reports_the_manifest_read_stage() {
     let missing = fixture("does-not-exist.package.json");
     let error = PackageReader::new()
-        .read_path(&missing)
+        .read(PackageSource::path(&missing))
         .expect_err("a missing manifest must fail at read");
 
     assert!(matches!(

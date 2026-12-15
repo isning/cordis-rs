@@ -60,8 +60,9 @@ fn service_realm_allocation_isolation_and_atomic_batch_mapping_invariants() {
 
     // 1. with_isolated_service isolates only the named service.
     let isolated_cache = cap
-        .with_isolated_service(ServiceName::new(CacheSvc::NAME))
-        .unwrap();
+        .enter()
+        .unwrap()
+        .with_isolated_service(ServiceName::new(CacheSvc::NAME));
     assert!(matches!(
         isolated_cache.try_typed_service::<CacheSvc>().unwrap(),
         Err(ServiceLookupError::Unavailable { .. })
@@ -89,23 +90,25 @@ fn service_realm_allocation_isolation_and_atomic_batch_mapping_invariants() {
     assert_eq!(cap.try_typed_service::<CacheSvc>().unwrap().unwrap().0, "default");
 
     // 2. new_service_realm allocates distinct realms; with_service_realms joins exact slots.
-    let r1 = cap.new_service_realm().unwrap();
-    let r2 = cap.new_service_realm().unwrap();
+    let r1 = cap.enter().unwrap().new_service_realm();
+    let r2 = cap.enter().unwrap().new_service_realm();
     assert_ne!(r1, r2);
 
     let mapped_a = cap
+        .enter()
+        .unwrap()
         .with_service_realms(vec![
             (ServiceName::new(CacheSvc::NAME), r1.clone()),
             (ServiceName::new(DbSvc::NAME), r2.clone()),
         ])
-        .unwrap()
         .unwrap();
     let mapped_b = cap
+        .enter()
+        .unwrap()
         .with_service_realms(vec![
             (ServiceName::new(CacheSvc::NAME), r1.clone()),
             (ServiceName::new(DbSvc::NAME), r2.clone()),
         ])
-        .unwrap()
         .unwrap();
     let _r1_cache = mapped_a
         .provide_typed(Arc::new(CacheSvc("shared-r1")))
@@ -119,11 +122,12 @@ fn service_realm_allocation_isolation_and_atomic_batch_mapping_invariants() {
     // 3. Duplicate service names are rejected BEFORE foreign-Runtime realm checks.
     let foreign_realm = other_rt.new_service_realm();
     let dup_err = cap
+        .enter()
+        .unwrap()
         .with_service_realms(vec![
             (ServiceName::new(CacheSvc::NAME), r1.clone()),
             (ServiceName::new(CacheSvc::NAME), foreign_realm.clone()),
         ])
-        .unwrap()
         .err()
         .expect("duplicate service name must fail");
     assert_eq!(
@@ -135,8 +139,9 @@ fn service_realm_allocation_isolation_and_atomic_batch_mapping_invariants() {
 
     // 4. Foreign-Runtime realm is rejected cleanly.
     let foreign_err = cap
-        .with_service_realms(vec![(ServiceName::new(CacheSvc::NAME), foreign_realm)])
+        .enter()
         .unwrap()
+        .with_service_realms(vec![(ServiceName::new(CacheSvc::NAME), foreign_realm)])
         .err()
         .expect("foreign realm must fail");
     assert_eq!(
@@ -152,19 +157,22 @@ async fn scope_and_child_scope_derivation_preserve_isolation_and_routing_hierarc
     let root = Context::new();
     let cap = capture_foreign_context(&root).unwrap();
 
-    let child_a = cap.with_child_scope().unwrap();
-    let child_b = cap.with_child_scope().unwrap();
+    let child_a = cap.enter().unwrap().with_child_scope();
+    let child_b = cap.enter().unwrap().with_child_scope();
 
     let _reg_a = child_a
-        .on::<PingEvent, _>(responder_sync(|_, ()| Ok::<_, Infallible>(Some("from-a"))))
+        .enter()
         .unwrap()
+        .on::<PingEvent, _>(responder_sync(|_, ()| Ok::<_, Infallible>(Some("from-a"))))
         .unwrap();
 
-    let scope_a = child_a.scope().unwrap();
-    let scope_b = child_b.scope().unwrap();
+    let scope_a = child_a.enter().unwrap().scope();
+    let scope_b = child_b.enter().unwrap().scope();
 
     // Querying child_a's scope reaches child_a's listener.
     let outcome_a = child_a
+        .enter()
+        .unwrap()
         .query::<PingEvent>(Routing::Scoped(scope_a), ())
         .await
         .unwrap()
@@ -173,6 +181,8 @@ async fn scope_and_child_scope_derivation_preserve_isolation_and_routing_hierarc
 
     // Sibling scope_b does NOT reach child_a's listener.
     let outcome_b = child_b
+        .enter()
+        .unwrap()
         .query::<PingEvent>(Routing::Scoped(scope_b), ())
         .await
         .unwrap()
@@ -180,9 +190,11 @@ async fn scope_and_child_scope_derivation_preserve_isolation_and_routing_hierarc
     assert_eq!(outcome_b, QueryOutcome::Miss);
 
     // Grandchild derived from child_a reaches child_a's listener.
-    let grandchild_a = child_a.with_child_scope().unwrap();
-    let gc_scope = grandchild_a.scope().unwrap();
+    let grandchild_a = child_a.enter().unwrap().with_child_scope();
+    let gc_scope = grandchild_a.enter().unwrap().scope();
     let outcome_gc = grandchild_a
+        .enter()
+        .unwrap()
         .query::<PingEvent>(Routing::Scoped(gc_scope), ())
         .await
         .unwrap()
@@ -204,15 +216,17 @@ async fn derived_capabilities_preserve_exact_generation_and_fail_after_restart_a
     assert_eq!(fiber.state(), FiberState::Active);
 
     let gen1 = captures.lock()[0].clone();
-    let realm = gen1.new_service_realm().unwrap();
+    let realm = gen1.enter().unwrap().new_service_realm();
     let gen1_isolated = gen1
-        .with_isolated_service(ServiceName::new(CacheSvc::NAME))
-        .unwrap();
-    let gen1_mapped = gen1
-        .with_service_realms(vec![(ServiceName::new(DbSvc::NAME), realm.clone())])
+        .enter()
         .unwrap()
+        .with_isolated_service(ServiceName::new(CacheSvc::NAME));
+    let gen1_mapped = gen1
+        .enter()
+        .unwrap()
+        .with_service_realms(vec![(ServiceName::new(DbSvc::NAME), realm.clone())])
         .unwrap();
-    let gen1_child_scope = gen1.with_child_scope().unwrap();
+    let gen1_child_scope = gen1.enter().unwrap().with_child_scope();
 
     // Restart the fiber -> gen1 is retired, gen2 is opened on the SAME Fiber.
     fiber.restart().await.unwrap();
@@ -223,23 +237,7 @@ async fn derived_capabilities_preserve_exact_generation_and_fail_after_restart_a
     // re-capturing the restarted fiber's gen2) and MUST reject every operation.
     for stale in [&gen1, &gen1_isolated, &gen1_mapped, &gen1_child_scope] {
         assert_eq!(stale.validate(), Err(StaleForeignGeneration));
-        assert!(matches!(
-            stale.new_service_realm(),
-            Err(StaleForeignGeneration)
-        ));
-        assert!(matches!(
-            stale.with_isolated_service(ServiceName::new(CacheSvc::NAME)),
-            Err(StaleForeignGeneration)
-        ));
-        assert!(matches!(
-            stale.with_service_realms(vec![(ServiceName::new(CacheSvc::NAME), realm.clone())]),
-            Err(StaleForeignGeneration)
-        ));
-        assert!(matches!(stale.scope(), Err(StaleForeignGeneration)));
-        assert!(matches!(
-            stale.with_child_scope(),
-            Err(StaleForeignGeneration)
-        ));
+        assert!(matches!(stale.enter(), Err(StaleForeignGeneration)));
         assert!(matches!(
             stale.provide_typed(Arc::new(CacheSvc("stale"))),
             Err(StaleForeignGeneration)
@@ -247,16 +245,18 @@ async fn derived_capabilities_preserve_exact_generation_and_fail_after_restart_a
     }
 
     // Meanwhile gen2 succeeds on all 5 derivation methods.
-    let gen2_realm = gen2.new_service_realm().unwrap();
+    let gen2_realm = gen2.enter().unwrap().new_service_realm();
     let gen2_isolated = gen2
-        .with_isolated_service(ServiceName::new(CacheSvc::NAME))
-        .unwrap();
-    let gen2_mapped = gen2
-        .with_service_realms(vec![(ServiceName::new(DbSvc::NAME), gen2_realm)])
+        .enter()
         .unwrap()
+        .with_isolated_service(ServiceName::new(CacheSvc::NAME));
+    let gen2_mapped = gen2
+        .enter()
+        .unwrap()
+        .with_service_realms(vec![(ServiceName::new(DbSvc::NAME), gen2_realm)])
         .unwrap();
-    let _gen2_scope = gen2.scope().unwrap();
-    let gen2_child = gen2.with_child_scope().unwrap();
+    let _gen2_scope = gen2.enter().unwrap().scope();
+    let gen2_child = gen2.enter().unwrap().with_child_scope();
     assert!(gen2_isolated.validate().is_ok());
     assert!(gen2_mapped.validate().is_ok());
     assert!(gen2_child.validate().is_ok());
@@ -265,13 +265,6 @@ async fn derived_capabilities_preserve_exact_generation_and_fail_after_restart_a
     fiber.dispose().await.unwrap();
     for disposed in [&gen2, &gen2_isolated, &gen2_mapped, &gen2_child] {
         assert_eq!(disposed.validate(), Err(StaleForeignGeneration));
-        assert!(matches!(
-            disposed.new_service_realm(),
-            Err(StaleForeignGeneration)
-        ));
-        assert!(matches!(
-            disposed.with_child_scope(),
-            Err(StaleForeignGeneration)
-        ));
+        assert!(matches!(disposed.enter(), Err(StaleForeignGeneration)));
     }
 }

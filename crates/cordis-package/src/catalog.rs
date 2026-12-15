@@ -137,13 +137,67 @@ impl PreparedTargetIdentity {
         semantic_profile: impl Into<String>,
         environment_profile: impl Into<String>,
     ) -> Result<Self, CatalogBuildError> {
+        Self::build_inner(
+            resolve_key,
+            package_name,
+            package_version,
+            artifact_sha256,
+            entrypoint,
+            Some(module_graph_sha256),
+            executor_id,
+            executor_abi,
+            semantic_profile,
+            environment_profile,
+        )
+    }
+
+    /// Retain the declared coordinates when the entry source was unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn without_entry_source(
+        resolve_key: impl Into<String>,
+        package_name: impl Into<String>,
+        package_version: Option<&str>,
+        artifact_sha256: Sha256Digest,
+        entrypoint: impl Into<String>,
+        executor_id: impl Into<String>,
+        executor_abi: impl Into<String>,
+        semantic_profile: impl Into<String>,
+        environment_profile: impl Into<String>,
+    ) -> Result<Self, CatalogBuildError> {
+        Self::build_inner(
+            resolve_key,
+            package_name,
+            package_version,
+            artifact_sha256,
+            entrypoint,
+            None,
+            executor_id,
+            executor_abi,
+            semantic_profile,
+            environment_profile,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_inner(
+        resolve_key: impl Into<String>,
+        package_name: impl Into<String>,
+        package_version: Option<&str>,
+        artifact_sha256: Sha256Digest,
+        entrypoint: impl Into<String>,
+        module_graph_sha256: Option<Sha256Digest>,
+        executor_id: impl Into<String>,
+        executor_abi: impl Into<String>,
+        semantic_profile: impl Into<String>,
+        environment_profile: impl Into<String>,
+    ) -> Result<Self, CatalogBuildError> {
         let identity = Self {
             resolve_key: resolve_key.into(),
             package_name: package_name.into(),
             package_version: package_version.map(str::to_owned),
             artifact_sha256,
             entrypoint: entrypoint.into(),
-            module_graph_sha256: Some(module_graph_sha256),
+            module_graph_sha256,
             executor_id: executor_id.into(),
             executor_abi: executor_abi.into(),
             semantic_profile: semantic_profile.into(),
@@ -165,35 +219,6 @@ impl PreparedTargetIdentity {
         if identity.package_version.as_deref() == Some("") {
             return Err(CatalogBuildError::EmptyField("package version"));
         }
-        Ok(identity)
-    }
-
-    /// Retain the declared coordinates when the entry source was unavailable.
-    #[allow(clippy::too_many_arguments)]
-    pub fn without_entry_source(
-        resolve_key: impl Into<String>,
-        package_name: impl Into<String>,
-        package_version: Option<&str>,
-        artifact_sha256: Sha256Digest,
-        entrypoint: impl Into<String>,
-        executor_id: impl Into<String>,
-        executor_abi: impl Into<String>,
-        semantic_profile: impl Into<String>,
-        environment_profile: impl Into<String>,
-    ) -> Result<Self, CatalogBuildError> {
-        let mut identity = Self::new(
-            resolve_key,
-            package_name,
-            package_version,
-            artifact_sha256,
-            entrypoint,
-            Sha256Digest::of(b""),
-            executor_id,
-            executor_abi,
-            semantic_profile,
-            environment_profile,
-        )?;
-        identity.module_graph_sha256 = None;
         Ok(identity)
     }
 
@@ -224,11 +249,9 @@ impl PreparedTargetIdentity {
 
     /// Exact unchanged module-graph identity when source was available.
     ///
-    /// A target created without entry source returns the empty-byte digest here.
-    /// The catalog fingerprint records source absence separately.
-    pub fn module_graph_sha256(&self) -> Sha256Digest {
+    /// Returns `None` when the target was created without entry source.
+    pub fn module_graph_sha256(&self) -> Option<Sha256Digest> {
         self.module_graph_sha256
-            .unwrap_or_else(|| Sha256Digest::of(b""))
     }
 
     /// Explicit executor selection; never inferred from package syntax.

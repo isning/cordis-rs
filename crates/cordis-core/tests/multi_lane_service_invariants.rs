@@ -2,6 +2,8 @@
 
 #![cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
 
+use cordis_core::WireCodecMask;
+
 use cordis_core::__internal::{
     ForeignContextCapability, PortableExecutionDomain, capture_foreign_context, portable_endpoint,
 };
@@ -72,7 +74,7 @@ async fn multi_lane_publication_and_atomic_set_share_occurrence_and_preserve_cod
         .with_executor_local(el_c.clone(), el_v1.clone())
         .with_portable(
             p_c.clone(),
-            0b0000_0101,
+            WireCodecMask::from_bits(0b0000_0101),
             portable_endpoint(|_req: ValuePacket| async move { Ok(int_packet(10)) }),
         );
 
@@ -87,7 +89,7 @@ async fn multi_lane_publication_and_atomic_set_share_occurrence_and_preserve_cod
     assert_eq!(el_ref.value().unwrap(), el_v1);
     let p_ref = foreign.try_portable(&name, &p_c).unwrap();
     assert_eq!(p_ref.publication_id(), pub_id);
-    assert_eq!(p_ref.codec_mask(), 0b0000_0101);
+    assert_eq!(p_ref.codec_mask(), WireCodecMask::from_bits(0b0000_0101));
     let resp = p_ref.invoke(int_packet(0)).await.unwrap();
     assert_eq!(resp, int_packet(10));
 
@@ -98,7 +100,7 @@ async fn multi_lane_publication_and_atomic_set_share_occurrence_and_preserve_cod
         .with_executor_local(el_c.clone(), el_v2.clone())
         .with_portable(
             p_c.clone(),
-            0b0000_0111,
+            WireCodecMask::from_bits(0b0000_0111),
             portable_endpoint(|_req: ValuePacket| async move { Ok(int_packet(20)) }),
         );
     publication.set(payload_v2).unwrap();
@@ -111,7 +113,7 @@ async fn multi_lane_publication_and_atomic_set_share_occurrence_and_preserve_cod
     assert_eq!(resp2, int_packet(20));
     let p_ref2 = foreign.try_portable(&name, &p_c).unwrap();
     assert_eq!(p_ref2.publication_id(), pub_id);
-    assert_eq!(p_ref2.codec_mask(), 0b0000_0111);
+    assert_eq!(p_ref2.codec_mask(), WireCodecMask::from_bits(0b0000_0111));
 
     // Public RuntimeObservation::ServiceVisibility exposes portable_descriptor()
     // under `experimental-foreign` while remaining non-exhaustive and zero-serde.
@@ -128,7 +130,7 @@ async fn multi_lane_publication_and_atomic_set_share_occurrence_and_preserve_cod
                         current: Some(id),
                         ..
                     } if service == MultiSvc::NAME && *id == pub_id
-                ) && obs.portable_descriptor() == Some((&p_c, 0b0000_0101))
+                ) && obs.portable_descriptor() == Some((&p_c, WireCodecMask::from_bits(0b0000_0101)))
             });
             if found {
                 break;
@@ -348,4 +350,71 @@ async fn fiber_teardown_withdraws_multi_lane_slot_and_allows_clean_republish() {
         )
         .unwrap();
     assert_eq!(root.try_service::<MultiSvc>().unwrap().0, 100);
+}
+
+#[test]
+fn multi_lane_set_enforces_exact_lane_set_equality() {
+    let root = Context::new();
+    let foreign = capture_foreign_context(&root).unwrap();
+    let name = ServiceName::new(MultiSvc::NAME);
+    let el_c = el_contract("exact-lanes");
+    let el_v1 = foreign.bind_executor_local_value(el_c.clone()).unwrap();
+    let el_v2 = foreign.bind_executor_local_value(el_c.clone()).unwrap();
+
+    // Publish with Native only.
+    let publication = foreign
+        .provide_multi_lane(
+            name.clone(),
+            MultiLanePayload::new().with_native(Arc::new(MultiSvc(1))),
+        )
+        .unwrap();
+
+    // Rejects adding a previously absent lane (None -> Some).
+    let err_add = publication
+        .set(
+            MultiLanePayload::new()
+                .with_native(Arc::new(MultiSvc(2)))
+                .with_executor_local(el_c.clone(), el_v1.clone()),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_add,
+        cordis_core::service::MultiLaneSetError::ContractMismatch { .. }
+    ));
+
+    // Exact same lane set succeeds.
+    publication
+        .set(MultiLanePayload::new().with_native(Arc::new(MultiSvc(2))))
+        .unwrap();
+    assert_eq!(root.try_service::<MultiSvc>().unwrap().0, 2);
+    publication.remove().unwrap();
+
+    // Publish with Native + ExecutorLocal.
+    let publication2 = foreign
+        .provide_multi_lane(
+            name.clone(),
+            MultiLanePayload::new()
+                .with_native(Arc::new(MultiSvc(10)))
+                .with_executor_local(el_c.clone(), el_v1),
+        )
+        .unwrap();
+
+    // Rejects dropping an active lane (Some -> None).
+    let err_drop = publication2
+        .set(MultiLanePayload::new().with_native(Arc::new(MultiSvc(20))))
+        .unwrap_err();
+    assert!(matches!(
+        err_drop,
+        cordis_core::service::MultiLaneSetError::ContractMismatch { .. }
+    ));
+
+    // Exact same lane set (both Native and ExecutorLocal) succeeds.
+    publication2
+        .set(
+            MultiLanePayload::new()
+                .with_native(Arc::new(MultiSvc(20)))
+                .with_executor_local(el_c, el_v2),
+        )
+        .unwrap();
+    assert_eq!(root.try_service::<MultiSvc>().unwrap().0, 20);
 }

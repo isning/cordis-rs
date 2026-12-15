@@ -114,7 +114,6 @@ impl PortableCapabilityRef {
             occurrence: &self.occurrence,
             stream: &state,
             initial_credit,
-            overflow: false,
         };
         let mut owners = std::array::from_fn(|_| {
             let stream = state.clone();
@@ -135,16 +134,17 @@ impl PortableCapabilityRef {
             &mut owners,
             &mut step,
         );
-        let (token, [sender_token, receiver_token]) = match admission {
+        let (token, [sender_token, receiver_token], ()) = match admission {
             Ok(token) => token,
             Err(error) => {
                 state.terminal.mark_admission_refused();
                 state.terminal.finish_admission(None);
                 state.terminal.mark_cleaned_now();
-                return Err(if step.overflow {
-                    PortableCapabilityError::CreditOverflow
-                } else {
-                    classify_bilateral(error)
+                return Err(match error {
+                    crate::gated::BilateralGatedError::PublishRefused(
+                        StreamAdmissionError::Overflow,
+                    ) => PortableCapabilityError::CreditOverflow,
+                    other => classify_bilateral(other),
                 });
             }
         };
@@ -168,35 +168,40 @@ impl PortableCapabilityRef {
     }
 }
 
+enum StreamAdmissionError {
+    Overflow,
+    Stale,
+}
+
 struct StreamAdmission<'a> {
     occurrence: &'a Arc<PortableCapabilityOccurrence>,
     stream: &'a Arc<StreamState>,
     initial_credit: usize,
-    overflow: bool,
 }
 
 impl crate::gated::PublishStep for StreamAdmission<'_> {
-    fn publish(&mut self) -> Result<(), crate::gated::PublishRefused> {
+    type Output = ();
+    type Error = StreamAdmissionError;
+
+    fn publish(&mut self) -> Result<(), StreamAdmissionError> {
         let mut occurrence = self.occurrence.state.lock();
         if !occurrence.open {
-            return Err(crate::gated::PublishRefused);
+            return Err(StreamAdmissionError::Stale);
         }
         let Some(ledger) = self.occurrence.ledger.upgrade() else {
-            return Err(crate::gated::PublishRefused);
+            return Err(StreamAdmissionError::Stale);
         };
         let mut counts = ledger.state.lock();
         let Some(credits) = counts.stream_credits.checked_add(self.initial_credit) else {
-            self.overflow = true;
-            return Err(crate::gated::PublishRefused);
+            return Err(StreamAdmissionError::Overflow);
         };
         let Some(streams) = counts.streams.checked_add(1) else {
-            self.overflow = true;
-            return Err(crate::gated::PublishRefused);
+            return Err(StreamAdmissionError::Overflow);
         };
         occurrence.next_child = occurrence
             .next_child
             .checked_add(1)
-            .ok_or(crate::gated::PublishRefused)?;
+            .ok_or(StreamAdmissionError::Stale)?;
         let child = occurrence.next_child;
         self.stream.child.lock().replace(child);
         // Keep the child joinable by parent release until its journal settles.
@@ -373,8 +378,13 @@ impl StreamState {
     fn detach_cancel(self: &Arc<Self>) {
         self.credit_changed.notify_waiters();
         self.item_changed.notify_waiters();
+        let binding = self
+            .provider
+            .upgrade()
+            .map(|fiber| fiber.runtime_binding())
+            .unwrap_or_else(|| crate::runtime::RuntimeBinding::new(None));
         let stream = self.clone();
-        crate::effect::detach_cleanup(async move {
+        binding.detach_cleanup(async move {
             let _ = stream.cancel_occurrence().await;
         });
     }
@@ -453,36 +463,45 @@ impl StreamState {
     }
 }
 
+enum StreamSendOutcome {
+    Committed,
+    Waiting,
+}
+
+enum StreamSendError {
+    Closed,
+    Exhausted,
+    Stale,
+}
+
 struct StreamSend<'a> {
     state: &'a StreamState,
     claim: u64,
     item: Option<ValuePacket>,
     waiter: &'a mut Option<u64>,
-    committed: bool,
-    closed: bool,
-    exhausted: bool,
 }
 
 impl crate::gated::PublishStep for StreamSend<'_> {
-    fn publish(&mut self) -> Result<(), crate::gated::PublishRefused> {
+    type Output = StreamSendOutcome;
+    type Error = StreamSendError;
+
+    fn publish(&mut self) -> Result<StreamSendOutcome, StreamSendError> {
         if self.state.closing.load(Ordering::Acquire) {
-            self.closed = true;
-            return Err(crate::gated::PublishRefused);
+            return Err(StreamSendError::Closed);
         }
         let Some(occurrence) = self.state.occurrence.upgrade() else {
-            return Err(crate::gated::PublishRefused);
+            return Err(StreamSendError::Stale);
         };
         let occurrence = occurrence.state.lock();
         if !self.state.is_live_in(&occurrence) {
-            return Err(crate::gated::PublishRefused);
+            return Err(StreamSendError::Stale);
         }
         if self.state.halves.lock().sender.claim != self.claim {
-            return Err(crate::gated::PublishRefused);
+            return Err(StreamSendError::Stale);
         }
         let mut flow = self.state.flow.lock();
         if flow.closed {
-            self.closed = true;
-            return Err(crate::gated::PublishRefused);
+            return Err(StreamSendError::Closed);
         }
         let is_front = flow.send_waiters.front().copied() == *self.waiter;
         if flow.credits == 0 || !is_front {
@@ -493,13 +512,12 @@ impl crate::gated::PublishStep for StreamSend<'_> {
                     flow.next_waiter = waiter.checked_add(1);
                     waiter
                 } else {
-                    self.exhausted = true;
-                    return Err(crate::gated::PublishRefused);
+                    return Err(StreamSendError::Exhausted);
                 };
                 flow.send_waiters.push_back(waiter);
                 *self.waiter = Some(waiter);
             }
-            return Ok(());
+            return Ok(StreamSendOutcome::Waiting);
         }
         if let Some(waiter) = self.waiter.take() {
             let head = flow.send_waiters.pop_front();
@@ -515,8 +533,7 @@ impl crate::gated::PublishStep for StreamSend<'_> {
                 state.stream_items += 1;
             });
         }
-        self.committed = true;
-        Ok(())
+        Ok(StreamSendOutcome::Committed)
     }
 }
 
@@ -544,46 +561,49 @@ impl Drop for StreamSendWaiter {
     }
 }
 
+enum StreamGrantError {
+    Closed,
+    Overflow,
+    Stale,
+}
+
 struct StreamGrant<'a> {
     state: &'a StreamState,
     claim: u64,
     amount: usize,
-    closed: bool,
-    overflow: bool,
 }
 
 impl crate::gated::PublishStep for StreamGrant<'_> {
-    fn publish(&mut self) -> Result<(), crate::gated::PublishRefused> {
+    type Output = ();
+    type Error = StreamGrantError;
+
+    fn publish(&mut self) -> Result<(), StreamGrantError> {
         if self.state.closing.load(Ordering::Acquire) {
-            self.closed = true;
-            return Err(crate::gated::PublishRefused);
+            return Err(StreamGrantError::Closed);
         }
         let Some(occurrence) = self.state.occurrence.upgrade() else {
-            return Err(crate::gated::PublishRefused);
+            return Err(StreamGrantError::Stale);
         };
         let occurrence = occurrence.state.lock();
         if !self.state.is_live_in(&occurrence) {
-            return Err(crate::gated::PublishRefused);
+            return Err(StreamGrantError::Stale);
         }
         if self.state.halves.lock().receiver.claim != self.claim {
-            return Err(crate::gated::PublishRefused);
+            return Err(StreamGrantError::Stale);
         }
         let mut flow = self.state.flow.lock();
         if flow.closed {
-            self.closed = true;
-            return Err(crate::gated::PublishRefused);
+            return Err(StreamGrantError::Closed);
         }
         let Some(next) = flow.credits.checked_add(self.amount) else {
-            self.overflow = true;
-            return Err(crate::gated::PublishRefused);
+            return Err(StreamGrantError::Overflow);
         };
         let Some(ledger) = self.state.ledger.upgrade() else {
-            return Err(crate::gated::PublishRefused);
+            return Err(StreamGrantError::Stale);
         };
         let mut counts = ledger.state.lock();
         let Some(total) = counts.stream_credits.checked_add(self.amount) else {
-            self.overflow = true;
-            return Err(crate::gated::PublishRefused);
+            return Err(StreamGrantError::Overflow);
         };
         flow.credits = next;
         counts.stream_credits = total;
@@ -591,11 +611,15 @@ impl crate::gated::PublishStep for StreamGrant<'_> {
     }
 }
 
+enum StreamReceiveOutcome {
+    Item(ValuePacket),
+    Closed,
+    Pending,
+}
+
 struct StreamReceive<'a> {
     state: &'a StreamState,
     claim: u64,
-    item: Option<ValuePacket>,
-    closed: bool,
 }
 
 struct StreamClose<'a> {
@@ -605,6 +629,9 @@ struct StreamClose<'a> {
 }
 
 impl crate::gated::PublishStep for StreamClose<'_> {
+    type Output = ();
+    type Error = crate::gated::PublishRefused;
+
     fn publish(&mut self) -> Result<(), crate::gated::PublishRefused> {
         let occurrence = self.occurrence.state.lock();
         if self.state.halves.lock().receiver.claim != self.claim {
@@ -622,10 +649,12 @@ impl crate::gated::PublishStep for StreamClose<'_> {
 }
 
 impl crate::gated::PublishStep for StreamReceive<'_> {
-    fn publish(&mut self) -> Result<(), crate::gated::PublishRefused> {
+    type Output = StreamReceiveOutcome;
+    type Error = crate::gated::PublishRefused;
+
+    fn publish(&mut self) -> Result<StreamReceiveOutcome, crate::gated::PublishRefused> {
         if self.state.closing.load(Ordering::Acquire) {
-            self.closed = true;
-            return Ok(());
+            return Ok(StreamReceiveOutcome::Closed);
         }
         let Some(occurrence) = self.state.occurrence.upgrade() else {
             return Err(crate::gated::PublishRefused);
@@ -638,14 +667,17 @@ impl crate::gated::PublishStep for StreamReceive<'_> {
             return Err(crate::gated::PublishRefused);
         }
         let mut flow = self.state.flow.lock();
-        self.item = flow.queue.pop_front();
-        self.closed = self.item.is_none() && (flow.closed || flow.sender_finished);
-        if self.item.is_some()
-            && let Some(ledger) = self.state.ledger.upgrade()
-        {
-            ledger.update(|state| state.stream_items -= 1);
+        if let Some(item) = flow.queue.pop_front() {
+            if let Some(ledger) = self.state.ledger.upgrade() {
+                ledger.update(|state| state.stream_items -= 1);
+            }
+            return Ok(StreamReceiveOutcome::Item(item));
         }
-        Ok(())
+        if flow.closed || flow.sender_finished {
+            Ok(StreamReceiveOutcome::Closed)
+        } else {
+            Ok(StreamReceiveOutcome::Pending)
+        }
     }
 }
 
@@ -739,9 +771,6 @@ impl PortableStreamSender {
                 claim: self.claim,
                 item,
                 waiter: &mut waiter,
-                committed: false,
-                closed: false,
-                exhausted: false,
             };
             let admission = crate::gated::publish_gated_bilateral_generation(
                 &consumer,
@@ -750,20 +779,20 @@ impl PortableStreamSender {
                 &self.state.provider_generation,
                 &mut step,
             );
-            let closed = step.closed;
-            let exhausted = step.exhausted;
-            let committed = step.committed;
             item = step.item.take();
             drop(step);
-            if let Err(error) = admission {
-                return Err(if closed {
-                    PortableCapabilityError::StreamClosed
-                } else if exhausted {
-                    PortableCapabilityError::TransferExhausted
-                } else {
-                    classify_bilateral(error)
-                });
-            }
+            let outcome = match admission {
+                Ok(outcome) => outcome,
+                Err(crate::gated::BilateralGatedError::PublishRefused(StreamSendError::Closed)) => {
+                    return Err(PortableCapabilityError::StreamClosed);
+                }
+                Err(crate::gated::BilateralGatedError::PublishRefused(
+                    StreamSendError::Exhausted,
+                )) => {
+                    return Err(PortableCapabilityError::TransferExhausted);
+                }
+                Err(error) => return Err(classify_bilateral(error)),
+            };
             if waiter_guard.is_none()
                 && let Some(waiter) = waiter
             {
@@ -772,7 +801,7 @@ impl PortableStreamSender {
                     waiter: Some(waiter),
                 });
             }
-            if committed {
+            if matches!(outcome, StreamSendOutcome::Committed) {
                 if let Some(guard) = waiter_guard.as_mut() {
                     guard.finish();
                 }
@@ -905,24 +934,22 @@ impl PortableStreamReceiver {
             state: &self.state,
             claim: self.claim,
             amount: credit,
-            closed: false,
-            overflow: false,
         };
-        let admission = crate::gated::publish_gated_bilateral_generation(
+        match crate::gated::publish_gated_bilateral_generation(
             &consumer,
             &self.owner_generation,
             &provider,
             &self.state.provider_generation,
             &mut step,
-        );
-        if let Err(error) = admission {
-            return Err(if step.closed {
-                PortableCapabilityError::StreamClosed
-            } else if step.overflow {
-                PortableCapabilityError::CreditOverflow
-            } else {
-                classify_bilateral(error)
-            });
+        ) {
+            Ok(()) => {}
+            Err(crate::gated::BilateralGatedError::PublishRefused(StreamGrantError::Closed)) => {
+                return Err(PortableCapabilityError::StreamClosed);
+            }
+            Err(crate::gated::BilateralGatedError::PublishRefused(StreamGrantError::Overflow)) => {
+                return Err(PortableCapabilityError::CreditOverflow);
+            }
+            Err(error) => return Err(classify_bilateral(error)),
         }
         self.state.credit_changed.notify_waiters();
         Ok(())
@@ -951,31 +978,23 @@ impl PortableStreamReceiver {
             let mut step = StreamReceive {
                 state: &self.state,
                 claim: self.claim,
-                item: None,
-                closed: false,
             };
-            let admission = crate::gated::publish_gated_bilateral_generation(
+            match crate::gated::publish_gated_bilateral_generation(
                 &consumer,
                 &self.owner_generation,
                 &provider,
                 &self.state.provider_generation,
                 &mut step,
-            );
-            if let Err(error) = admission {
-                return Err(if step.closed {
-                    PortableCapabilityError::StreamClosed
-                } else {
-                    classify_bilateral(error)
-                });
-            }
-            if let Some(item) = step.item.take() {
-                return Ok(Some(item));
-            }
-            if step.closed {
-                if !self.state.closing.swap(true, Ordering::AcqRel) {
-                    self.state.detach_cancel();
+            ) {
+                Ok(StreamReceiveOutcome::Item(item)) => return Ok(Some(item)),
+                Ok(StreamReceiveOutcome::Closed) => {
+                    if !self.state.closing.swap(true, Ordering::AcqRel) {
+                        self.state.detach_cancel();
+                    }
+                    return Ok(None);
                 }
-                return Ok(None);
+                Ok(StreamReceiveOutcome::Pending) => {}
+                Err(error) => return Err(classify_bilateral(error)),
             }
             let waiting = WaitingReceiver::new(&self.state.ledger);
             notified.await;

@@ -305,8 +305,8 @@ impl Eq for WireBytes {}
 /// dual-dispatch seam without coupling `cordis-core` to any codec or `serde`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpaqueWirePayload {
-    /// Opaque codec bitmask; `cordis-core` never interprets individual bits.
-    pub codec: u8,
+    /// Single-bit opaque codec identifier; `cordis-core` never interprets individual bits.
+    pub codec: crate::codec::WireCodecId,
     /// Zero-copy shared wire bytes.
     pub bytes: WireBytes,
     /// Optional opaque origin tag for cross-ABI attribution or loop detection.
@@ -322,21 +322,25 @@ impl Event for WireEvent {
     type Output = OpaqueWirePayload;
 }
 
+/// Closure type for encoding a native value into an [`OpaqueWirePayload`].
+pub type WireEncodeFn<T> =
+    Arc<dyn Fn(&T) -> Result<OpaqueWirePayload, InvocationFailure> + Send + Sync>;
+
+/// Closure type for decoding an [`OpaqueWirePayload`] into a native value.
+pub type WireDecodeFn<T> =
+    Arc<dyn Fn(OpaqueWirePayload) -> Result<T, InvocationFailure> + Send + Sync>;
+
 /// Reusable transcoding closures for mixed-lane (`Native` <-> `Wire`) waterfall
 /// chains. Closures are invoked lazily only at actual lane transitions.
 pub struct WireTranscoder<A, O> {
     /// Encode native arguments into an opaque wire payload (`Native -> Wire`).
-    pub encode_args:
-        Arc<dyn Fn(&A) -> Result<OpaqueWirePayload, InvocationFailure> + Send + Sync>,
+    pub encode_args: WireEncodeFn<A>,
     /// Decode an opaque wire payload into native arguments (`Wire -> Native`).
-    pub decode_args:
-        Arc<dyn Fn(OpaqueWirePayload) -> Result<A, InvocationFailure> + Send + Sync>,
+    pub decode_args: WireDecodeFn<A>,
     /// Encode native output into an opaque wire payload (`Native -> Wire`).
-    pub encode_output:
-        Arc<dyn Fn(&O) -> Result<OpaqueWirePayload, InvocationFailure> + Send + Sync>,
+    pub encode_output: WireEncodeFn<O>,
     /// Decode an opaque wire payload into native output (`Wire -> Native`).
-    pub decode_output:
-        Arc<dyn Fn(OpaqueWirePayload) -> Result<O, InvocationFailure> + Send + Sync>,
+    pub decode_output: WireDecodeFn<O>,
 }
 
 impl<A, O> Clone for WireTranscoder<A, O> {
@@ -579,7 +583,10 @@ impl PortableNext {
         let output = next
             .call(args)
             .await
-            .map_err(PortableNextError::Invocation)?;
+            .map_err(|err| match err {
+                DispatchError::Invocation(failure) => PortableNextError::Invocation(failure),
+                other => PortableNextError::Dispatch(other),
+            })?;
         output
             .validate()
             .map_err(PortableNextError::InvalidPacket)?;
@@ -601,6 +608,9 @@ pub enum PortableNextError {
     /// The authoritative Event chain failed.
     #[error(transparent)]
     Invocation(#[from] InvocationFailure),
+    /// The authoritative Event chain returned a framework dispatch error.
+    #[error(transparent)]
+    Dispatch(#[from] DispatchError),
 }
 
 #[cfg(feature = "experimental-foreign")]
@@ -865,13 +875,13 @@ pub enum DispatchError {
     Parallel(ParallelFailures),
     /// The incoming wire codec bit is not supported by the event bucket's live listeners.
     #[error(
-        "wire codec {incoming_codec:#04x} is not supported by bucket codec mask {bucket_codec_mask:#04x}"
+        "wire codec {incoming_codec} is not supported by bucket codec mask {bucket_codec_mask:?}"
     )]
     WireCodecUnsupported {
-        /// Opaque incoming codec bitmask.
-        incoming_codec: u8,
+        /// Single-bit opaque incoming codec identifier.
+        incoming_codec: crate::codec::WireCodecId,
         /// Atomic bucket wire codec mask observed under the EventStore lock.
-        bucket_codec_mask: u8,
+        bucket_codec_mask: crate::codec::WireCodecMask,
     },
 }
 
@@ -894,6 +904,15 @@ pub enum ListenerRegistrationError {
     RuntimeEventContractMismatch {
         /// Owned conflicting Runtime-local Event name.
         event: String,
+    },
+    /// A dual-lane registration supplied native and wire handlers with
+    /// mismatched [`ListenerRole`]s.
+    #[error("dual-lane listener roles mismatch: native is {native:?}, wire is {wire:?}")]
+    DualRoleMismatch {
+        /// Role of the native handler.
+        native: ListenerRole,
+        /// Role of the wire handler.
+        wire: ListenerRole,
     },
 }
 

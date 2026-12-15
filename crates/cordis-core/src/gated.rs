@@ -58,28 +58,29 @@ impl RegistrationGeneration {
 pub(crate) struct PublishRefused;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GatedPublishError {
+pub(crate) enum GatedPublishError<E = PublishRefused> {
     InactiveContext,
-    PublishRefused,
+    PublishRefused(E),
 }
 
 #[cfg(feature = "experimental-foreign")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BilateralGatedError {
+pub(crate) enum BilateralGatedError<E = PublishRefused> {
     ConsumerInactive,
     ProviderInactive,
-    PublishRefused,
+    OwnerObligationLost,
+    PublishRefused(E),
 }
 
 #[cfg(feature = "experimental-foreign")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TransferGatedError {
+pub(crate) enum TransferGatedError<E = PublishRefused> {
     CallerInactive,
     SourceInactive,
     DestinationInactive,
     ProviderInactive,
     SourceObligationLost,
-    PublishRefused,
+    PublishRefused(E),
 }
 
 #[cfg(feature = "experimental-foreign")]
@@ -96,13 +97,18 @@ pub(crate) struct TransferSource<'a> {
 }
 
 pub(crate) trait PublishStep {
+    /// Value produced by a successful publication inside the critical section.
+    type Output;
+    /// Structured reason why publication was refused inside the critical section.
+    type Error;
+
     /// Make the resource visible. Runs between the under-lock liveness
     /// recheck and the cleanup push; `Err` aborts the whole
     /// registration with nothing published and nothing to roll back.
     /// By-value payloads move out of `self` — on refusal the step (and
     /// its payload) drops at the call site, outside every lock: the
     /// two-phase drop discipline by construction (ADR 0010).
-    fn publish(&mut self) -> std::result::Result<(), PublishRefused>;
+    fn publish(&mut self) -> std::result::Result<Self::Output, Self::Error>;
 
     /// Record newly assigned owner tokens before releasing generation gates.
     #[cfg(feature = "experimental-foreign")]
@@ -113,6 +119,9 @@ pub(crate) trait PublishStep {
 pub(crate) struct NoPublish;
 
 impl PublishStep for NoPublish {
+    type Output = ();
+    type Error = PublishRefused;
+
     fn publish(&mut self) -> std::result::Result<(), PublishRefused> {
         Ok(())
     }
@@ -125,20 +134,20 @@ impl PublishStep for NoPublish {
 /// The cleanup obligation arrives already wrapped in the journal's
 /// normalized [`Cleanup`] shape: construction and any result conversion
 /// are caller-side, so nothing user-owned executes inside the section.
-pub(crate) fn push_gated(
+pub(crate) fn push_gated<S: PublishStep>(
     fiber: &Fiber,
     cleanup: Cleanup,
-    step: &mut impl PublishStep,
-) -> std::result::Result<crate::effect::DisposableToken, GatedPublishError> {
+    step: &mut S,
+) -> std::result::Result<(crate::effect::DisposableToken, S::Output), GatedPublishError<S::Error>> {
     push_gated_for(fiber, RegistrationGeneration::Current, cleanup, step)
 }
 
-pub(crate) fn push_gated_for(
+pub(crate) fn push_gated_for<S: PublishStep>(
     fiber: &Fiber,
     generation: RegistrationGeneration,
     cleanup: Cleanup,
-    step: &mut impl PublishStep,
-) -> std::result::Result<crate::effect::DisposableToken, GatedPublishError> {
+    step: &mut S,
+) -> std::result::Result<(crate::effect::DisposableToken, S::Output), GatedPublishError<S::Error>> {
     let _gate = fiber.service_mutation_gate.lock();
     let mut list = fiber.disposables.lock();
     if !generation.admits_while_gated(fiber) {
@@ -149,10 +158,9 @@ pub(crate) fn push_gated_for(
     // happened, and no call site has a rollback to forget. The refused
     // cleanup itself drops after this guard releases (parameters drop
     // after locals), never inside the critical section.
-    step.publish()
-        .map_err(|_| GatedPublishError::PublishRefused)?;
+    let output = step.publish().map_err(GatedPublishError::PublishRefused)?;
     let token = list.push(cleanup);
-    Ok(token)
+    Ok((token, output))
 }
 
 /// The same atomic publication section, pinned to one previously captured
@@ -160,12 +168,12 @@ pub(crate) fn push_gated_for(
 /// the journal lock. Foreign executor capabilities use this form so a stale
 /// guest can never publish into a replacement apply generation.
 #[cfg(feature = "internal-api")]
-pub(crate) fn push_gated_generation(
+pub(crate) fn push_gated_generation<S: PublishStep>(
     fiber: &Fiber,
     generation: &GenerationId,
     cleanup: Cleanup,
-    step: &mut impl PublishStep,
-) -> std::result::Result<crate::effect::DisposableToken, GatedPublishError> {
+    step: &mut S,
+) -> std::result::Result<(crate::effect::DisposableToken, S::Output), GatedPublishError<S::Error>> {
     push_gated_for(
         fiber,
         RegistrationGeneration::Exact(generation.clone()),
@@ -178,18 +186,19 @@ pub(crate) fn push_gated_generation(
 /// obligation. The owner cleanup is pushed first so the resource cleanup runs
 /// first during the journal's LIFO drain.
 #[cfg(feature = "experimental-foreign")]
-pub(crate) fn push_gated_generation_pair(
+pub(crate) fn push_gated_generation_pair<S: PublishStep>(
     fiber: &Fiber,
     generation: &GenerationId,
     owner_cleanup: Cleanup,
     resource_cleanup: Cleanup,
-    step: &mut impl PublishStep,
+    step: &mut S,
 ) -> std::result::Result<
     (
         crate::effect::DisposableToken,
         crate::effect::DisposableToken,
+        S::Output,
     ),
-    GatedPublishError,
+    GatedPublishError<S::Error>,
 > {
     #[cfg(test)]
     let mutate_admission = fiber
@@ -202,22 +211,21 @@ pub(crate) fn push_gated_generation_pair(
     if !mutate_admission && !fiber.admits_generation_while_gated(generation) {
         return Err(GatedPublishError::InactiveContext);
     }
-    step.publish()
-        .map_err(|_| GatedPublishError::PublishRefused)?;
+    let output = step.publish().map_err(GatedPublishError::PublishRefused)?;
     let owner = list.push(owner_cleanup);
     let resource = list.push(resource_cleanup);
-    Ok((owner, resource))
+    Ok((owner, resource, output))
 }
 
 #[cfg(feature = "experimental-foreign")]
-pub(crate) fn push_gated_bilateral_generation_classified(
+pub(crate) fn push_gated_bilateral_generation_classified<S: PublishStep>(
     consumer: &Arc<Fiber>,
     consumer_generation: &GenerationId,
     provider: &Arc<Fiber>,
     provider_generation: &GenerationId,
     cleanup: Cleanup,
-    step: &mut impl PublishStep,
-) -> std::result::Result<crate::effect::DisposableToken, BilateralGatedError> {
+    step: &mut S,
+) -> std::result::Result<(crate::effect::DisposableToken, S::Output), BilateralGatedError<S::Error>> {
     let mut owned = [];
     publish_bilateral_cleanup(
         consumer,
@@ -228,25 +236,29 @@ pub(crate) fn push_gated_bilateral_generation_classified(
         &mut owned,
         step,
     )
-    .map(|(provider, [])| provider)
+    .map(|(provider, [], output)| (provider, output))
 }
 
 #[cfg(feature = "experimental-foreign")]
-pub(crate) fn publish_bilateral_cleanup<const N: usize>(
+pub(crate) type BilateralPublishResult<const N: usize, S> = Result<
+    (
+        crate::effect::DisposableToken,
+        [crate::effect::DisposableToken; N],
+        <S as PublishStep>::Output,
+    ),
+    BilateralGatedError<<S as PublishStep>::Error>,
+>;
+
+#[cfg(feature = "experimental-foreign")]
+pub(crate) fn publish_bilateral_cleanup<const N: usize, S: PublishStep>(
     consumer: &Arc<Fiber>,
     consumer_generation: &GenerationId,
     provider: &Arc<Fiber>,
     provider_generation: &GenerationId,
     cleanup: Cleanup,
     owned: &mut [Option<Cleanup>; N],
-    step: &mut impl PublishStep,
-) -> Result<
-    (
-        crate::effect::DisposableToken,
-        [crate::effect::DisposableToken; N],
-    ),
-    BilateralGatedError,
-> {
+    step: &mut S,
+) -> BilateralPublishResult<N, S> {
     let same_fiber = Arc::ptr_eq(consumer, provider);
     let consumer_first = Arc::as_ptr(consumer) < Arc::as_ptr(provider);
     let first = if consumer_first { consumer } else { provider };
@@ -263,14 +275,16 @@ pub(crate) fn publish_bilateral_cleanup<const N: usize>(
 
     if N == 0 {
         let mut list = provider.disposables.lock();
-        step.publish()
-            .map_err(|_| BilateralGatedError::PublishRefused)?;
-        return Ok((list.push(cleanup), std::array::from_fn(|_| unreachable!())));
+        let output = step.publish().map_err(BilateralGatedError::PublishRefused)?;
+        return Ok((
+            list.push(cleanup),
+            std::array::from_fn(|_| unreachable!()),
+            output,
+        ));
     }
     let mut first_list = first.disposables.lock();
     let mut second_list = (!same_fiber).then(|| second.disposables.lock());
-    step.publish()
-        .map_err(|_| BilateralGatedError::PublishRefused)?;
+    let output = step.publish().map_err(BilateralGatedError::PublishRefused)?;
     let (provider_token, owner_tokens) = if let Some(second_list) = second_list.as_mut() {
         let (owner, provider) = if consumer_first {
             (&mut first_list, second_list)
@@ -288,7 +302,7 @@ pub(crate) fn publish_bilateral_cleanup<const N: usize>(
         (provider_token, owner_tokens)
     };
     step.commit_owner_tokens(&owner_tokens);
-    Ok((provider_token, owner_tokens))
+    Ok((provider_token, owner_tokens, output))
 }
 
 /// Commit one non-registering operation only while both exact generations are
@@ -296,13 +310,13 @@ pub(crate) fn publish_bilateral_cleanup<const N: usize>(
 /// creates no cleanup occurrence; callers use it for one atomic operation on
 /// an already provider-owned occurrence.
 #[cfg(feature = "experimental-foreign")]
-pub(crate) fn publish_gated_bilateral_generation(
+pub(crate) fn publish_gated_bilateral_generation<S: PublishStep>(
     consumer: &Arc<Fiber>,
     consumer_generation: &GenerationId,
     provider: &Arc<Fiber>,
     provider_generation: &GenerationId,
-    step: &mut impl PublishStep,
-) -> std::result::Result<(), BilateralGatedError> {
+    step: &mut S,
+) -> std::result::Result<S::Output, BilateralGatedError<S::Error>> {
     let same_fiber = Arc::ptr_eq(consumer, provider);
     let consumer_first = Arc::as_ptr(consumer) < Arc::as_ptr(provider);
     let first = if consumer_first { consumer } else { provider };
@@ -317,7 +331,7 @@ pub(crate) fn publish_gated_bilateral_generation(
         return Err(BilateralGatedError::ProviderInactive);
     }
     step.publish()
-        .map_err(|_| BilateralGatedError::PublishRefused)
+        .map_err(BilateralGatedError::PublishRefused)
 }
 
 /// Claim one existing owner-journal obligation only after both exact
@@ -325,14 +339,14 @@ pub(crate) fn publish_gated_bilateral_generation(
 /// cleanup is deliberately owned by the caller so its drop/execution happens
 /// after every gate, journal, and semantic-state guard has been released.
 #[cfg(feature = "experimental-foreign")]
-pub(crate) fn claim_gated_bilateral_generation(
+pub(crate) fn claim_gated_bilateral_generation<S: PublishStep>(
     owner: &Arc<Fiber>,
     owner_generation: &GenerationId,
     provider: &Arc<Fiber>,
     provider_generation: &GenerationId,
     token: crate::effect::DisposableToken,
-    step: &mut impl PublishStep,
-) -> std::result::Result<Cleanup, BilateralGatedError> {
+    step: &mut S,
+) -> std::result::Result<(Cleanup, S::Output), BilateralGatedError<S::Error>> {
     let same_fiber = Arc::ptr_eq(owner, provider);
     let owner_first = Arc::as_ptr(owner) < Arc::as_ptr(provider);
     let first = if owner_first { owner } else { provider };
@@ -349,13 +363,13 @@ pub(crate) fn claim_gated_bilateral_generation(
 
     let mut owner_journal = owner.disposables.lock();
     if !owner_journal.contains(token) {
-        return Err(BilateralGatedError::PublishRefused);
+        return Err(BilateralGatedError::OwnerObligationLost);
     }
-    step.publish()
-        .map_err(|_| BilateralGatedError::PublishRefused)?;
-    owner_journal
+    let output = step.publish().map_err(BilateralGatedError::PublishRefused)?;
+    let cleanup = owner_journal
         .remove(token)
-        .ok_or(BilateralGatedError::PublishRefused)
+        .ok_or(BilateralGatedError::OwnerObligationLost)?;
+    Ok((cleanup, output))
 }
 
 /// Move one exact cleanup obligation between owner generations while source,
@@ -363,13 +377,13 @@ pub(crate) fn claim_gated_bilateral_generation(
 /// generation gates by Fiber address, owner journals by Fiber address, then
 /// semantic occurrence state through `step`.
 #[cfg(feature = "experimental-foreign")]
-pub(crate) fn transfer_gated_trilateral_generation(
+pub(crate) fn transfer_gated_trilateral_generation<S: PublishStep>(
     source: ExactGeneration<'_>,
     source_token: crate::effect::DisposableToken,
     destination: ExactGeneration<'_>,
     provider: ExactGeneration<'_>,
-    step: &mut impl PublishStep,
-) -> std::result::Result<crate::effect::DisposableToken, TransferGatedError> {
+    step: &mut S,
+) -> std::result::Result<(crate::effect::DisposableToken, S::Output), TransferGatedError<S::Error>> {
     let source_fiber = source.fiber;
     let destination_fiber = destination.fiber;
     let provider_fiber = provider.fiber;
@@ -396,9 +410,8 @@ pub(crate) fn transfer_gated_trilateral_generation(
         if !list.contains(source_token) {
             return Err(TransferGatedError::SourceObligationLost);
         }
-        step.publish()
-            .map_err(|_| TransferGatedError::PublishRefused)?;
-        return Ok(source_token);
+        let output = step.publish().map_err(TransferGatedError::PublishRefused)?;
+        return Ok((source_token, output));
     }
 
     let source_first = Arc::as_ptr(source_fiber) < Arc::as_ptr(destination_fiber);
@@ -422,12 +435,11 @@ pub(crate) fn transfer_gated_trilateral_generation(
     if !source_list.contains(source_token) {
         return Err(TransferGatedError::SourceObligationLost);
     }
-    step.publish()
-        .map_err(|_| TransferGatedError::PublishRefused)?;
+    let output = step.publish().map_err(TransferGatedError::PublishRefused)?;
     let cleanup = source_list
         .remove(source_token)
         .expect("source obligation was checked under the same journal lock");
-    Ok(destination_list.push(cleanup))
+    Ok((destination_list.push(cleanup), output))
 }
 
 /// Atomically admit one provider callback, move staged owned-transfer cleanup
@@ -436,20 +448,24 @@ pub(crate) fn transfer_gated_trilateral_generation(
 /// exact generations, owner journals and the semantic publish step share one
 /// commit boundary; refusal changes none of them.
 #[cfg(feature = "experimental-foreign")]
-pub(crate) fn push_gated_portable_call(
+pub(crate) type TransferPublishResult<S> = Result<
+    (
+        crate::effect::DisposableToken,
+        Vec<crate::effect::DisposableToken>,
+        <S as PublishStep>::Output,
+    ),
+    TransferGatedError<<S as PublishStep>::Error>,
+>;
+
+#[cfg(feature = "experimental-foreign")]
+pub(crate) fn push_gated_portable_call<S: PublishStep>(
     consumer: ExactGeneration<'_>,
     destination: ExactGeneration<'_>,
     sources: &[TransferSource<'_>],
     observers: &[ExactGeneration<'_>],
     cleanup: Cleanup,
-    step: &mut impl PublishStep,
-) -> Result<
-    (
-        crate::effect::DisposableToken,
-        Vec<crate::effect::DisposableToken>,
-    ),
-    TransferGatedError,
-> {
+    step: &mut S,
+) -> TransferPublishResult<S> {
     let mut fibers = vec![consumer.fiber, destination.fiber];
     for source in sources {
         fibers.push(source.owner.fiber);
@@ -517,8 +533,7 @@ pub(crate) fn push_gated_portable_call(
             return Err(TransferGatedError::SourceObligationLost);
         }
     }
-    step.publish()
-        .map_err(|_| TransferGatedError::PublishRefused)?;
+    let output = step.publish().map_err(TransferGatedError::PublishRefused)?;
 
     let destination_index = journal_fibers
         .iter()
@@ -541,5 +556,5 @@ pub(crate) fn push_gated_portable_call(
     }
     let callback = journals[destination_index].push(cleanup);
     step.commit_owner_tokens(&moved_tokens);
-    Ok((callback, moved_tokens))
+    Ok((callback, moved_tokens, output))
 }

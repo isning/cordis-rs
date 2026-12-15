@@ -165,7 +165,7 @@ pub enum RuntimeObservation {
         /// the currently visible occurrence exposes a Portable lane.
         #[cfg(feature = "experimental-foreign")]
         #[doc(hidden)]
-        portable: Option<(crate::service::PortableContract, u8)>,
+        portable: Option<(crate::service::PortableContract, crate::codec::WireCodecMask)>,
     },
     /// One exact Event listener occurrence registered or unregistered.
     #[non_exhaustive]
@@ -208,7 +208,7 @@ impl RuntimeObservation {
     /// when this is a [`RuntimeObservation::ServiceVisibility`] transition whose
     /// currently visible occurrence exposes a Portable lane.
     #[cfg(feature = "experimental-foreign")]
-    pub fn portable_descriptor(&self) -> Option<(&crate::service::PortableContract, u8)> {
+    pub fn portable_descriptor(&self) -> Option<(&crate::service::PortableContract, crate::codec::WireCodecMask)> {
         match self {
             Self::ServiceVisibility { portable, .. } => {
                 portable.as_ref().map(|(contract, mask)| (contract, *mask))
@@ -253,16 +253,18 @@ pub(crate) struct ObservationHub {
     next_id: AtomicU64,
     observer_count: AtomicUsize,
     observers: parking_lot::Mutex<HashMap<u64, RegisteredObserver>>,
+    runtime: Arc<crate::runtime::RuntimeBinding>,
     #[cfg(test)]
     records: parking_lot::Mutex<Vec<RuntimeObservation>>,
 }
 
-impl Default for ObservationHub {
-    fn default() -> Self {
+impl ObservationHub {
+    pub(crate) fn new(runtime: Arc<crate::runtime::RuntimeBinding>) -> Self {
         Self {
             next_id: AtomicU64::new(0),
             observer_count: AtomicUsize::new(0),
             observers: parking_lot::Mutex::new(HashMap::new()),
+            runtime,
             #[cfg(test)]
             records: parking_lot::Mutex::new(Vec::new()),
         }
@@ -275,6 +277,9 @@ struct ObserverPublish<'a> {
     callback: Option<RegisteredObserver>,
 }
 impl crate::gated::PublishStep for ObserverPublish<'_> {
+    type Output = ();
+    type Error = crate::gated::PublishRefused;
+
     fn publish(&mut self) -> std::result::Result<(), crate::gated::PublishRefused> {
         let mut observers = self.hub.observers.lock();
         match observers.entry(self.id) {
@@ -367,14 +372,11 @@ impl ObservationHub {
         if observers.is_empty() {
             return;
         }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
         for callback in observers {
             let record = record.clone();
             // The callback context was captured by the registration wrapper;
             // publication owns no source-operation completion dependency.
-            handle.spawn(async move {
+            self.runtime.spawn_observation(async move {
                 let outcome =
                     crate::contained::catch_contained(async move { callback(record).await }).await;
                 match outcome {
@@ -458,7 +460,7 @@ pub struct ServiceSnapshot {
     pub(crate) provider: FiberId,
     pub(crate) visible: bool,
     #[cfg(feature = "experimental-foreign")]
-    pub(crate) portable: Option<(crate::service::PortableContract, u8)>,
+    pub(crate) portable: Option<(crate::service::PortableContract, crate::codec::WireCodecMask)>,
     #[cfg(not(feature = "experimental-foreign"))]
     #[allow(dead_code)]
     pub(crate) portable: (),
@@ -488,7 +490,7 @@ impl ServiceSnapshot {
     /// Returns the published Portable contract and supported wire codec bitmask
     /// if this service occurrence exposes a Portable lane.
     #[cfg(feature = "experimental-foreign")]
-    pub fn portable_descriptor(&self) -> Option<(&crate::service::PortableContract, u8)> {
+    pub fn portable_descriptor(&self) -> Option<(&crate::service::PortableContract, crate::codec::WireCodecMask)> {
         self.portable
             .as_ref()
             .map(|(contract, mask)| (contract, *mask))

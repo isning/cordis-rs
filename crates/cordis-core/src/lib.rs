@@ -24,6 +24,7 @@
 //!
 //! [`Context::run`]: crate::Context::run
 
+pub mod codec;
 mod context;
 pub mod effect;
 #[cfg(feature = "experimental-foreign")]
@@ -36,6 +37,7 @@ mod mixin;
 pub mod observation;
 pub mod plugin;
 mod registry;
+mod runtime;
 pub mod service;
 #[cfg(feature = "experimental-foreign")]
 pub mod sync_dispatch;
@@ -147,14 +149,14 @@ pub mod __internal {
     #[cfg(feature = "experimental-foreign")]
     pub use crate::context::PortableEventRegistrationAttempt;
     pub use crate::context::{
-        ForeignContextCapability, ForeignFiberProjection, StaleForeignGeneration,
+        ForeignContextCapability, ForeignFiberProjection, GenerationContext, StaleForeignGeneration,
     };
-    pub use crate::effect::CoalescedCallerDrivenBool;
+    pub use crate::effect::CoalescedCallerDriven;
 
     /// Start executor-owned cleanup on the framework completion runtime.
     #[cfg(feature = "experimental-foreign")]
     pub fn detach_executor_cleanup(work: impl std::future::Future<Output = ()> + Send + 'static) {
-        crate::effect::detach_cleanup(work);
+        crate::runtime::RuntimeBinding::new(None).detach_cleanup(work);
     }
     pub use crate::fiber::{RetainedSpawnOutcome, spawn_prepared_retaining_initial_failure};
     use crate::logger::Logger;
@@ -301,20 +303,12 @@ pub mod __internal {
         ForeignContextCapability::capture(ctx)
     }
 
-    /// Probe whether the selected Context generation currently admits cleanup.
-    ///
-    /// A later cleanup registration remains authoritative and may still lose a
-    /// race with generation closure.
-    pub fn generation_cleanup_admitted(ctx: &Context) -> bool {
-        ctx.fiber().assert_can_register().is_ok()
-    }
-
     /// Detach runtime-agnostic framework work from caller polling. From a
     /// multi-thread runtime, progress stays on that executor and shutdown
     /// transfers pending work to Cordis's shared completion runtime; from a
     /// `current_thread` runtime or off-runtime it starts on the completion runtime.
     pub fn detach_completion(work: impl std::future::Future<Output = ()> + Send + 'static) {
-        crate::effect::detach(work);
+        crate::runtime::RuntimeBinding::new(None).detach(work);
     }
 
     /// Drive committed sibling work independently of caller polling while
@@ -324,7 +318,7 @@ pub mod __internal {
     ) -> T {
         let output = std::sync::Arc::new(parking_lot::Mutex::new(None));
         let published = output.clone();
-        crate::effect::CallerDriven::new(None, async move {
+        crate::effect::CallerDriven::new(crate::runtime::RuntimeBinding::new(None), None, async move {
             *published.lock() = Some(work.await);
         })
         .await;
@@ -356,6 +350,7 @@ pub mod lifecycle {
     pub use crate::update::{UpdateListener, UpdateNext};
 }
 
+pub use codec::{InvalidWireCodecId, WireCodecId, WireCodecMask};
 pub use context::Context;
 /// Optional application-selected erasure convenience; framework failures use operation-specific families.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;

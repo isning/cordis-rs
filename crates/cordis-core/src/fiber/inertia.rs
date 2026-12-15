@@ -433,7 +433,8 @@ impl InertiaSlot {
         let context = format!("fiber={:?}", fiber.name);
         let fiber = fiber.clone();
         let root = root.clone();
-        crate::effect::spawn_completion(crate::framework_task::report_panic(
+        let binding = root.runtime.clone();
+        binding.spawn_completion(crate::framework_task::report_panic(
             logger,
             "fiber convergence",
             context,
@@ -641,7 +642,7 @@ impl InertiaSlot {
         // wait, never a half-closed generation.
         let (tx, rx) = tokio::sync::oneshot::channel();
         let fiber = fiber.clone();
-        let _join = crate::effect::spawn_completion(async move {
+        let _join = fiber.runtime_binding().spawn_completion(async move {
             let result = fiber
                 .slot
                 .restart_committed(&fiber, &root, target, revision)
@@ -752,7 +753,7 @@ impl InertiaSlot {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (drop_done, wait_drop) = tokio::sync::oneshot::channel::<()>();
         let fiber = fiber.clone();
-        let _join = crate::effect::spawn_completion(async move {
+        let _join = fiber.runtime_binding().spawn_completion(async move {
             // Preserve the old input's destruction-before-new-apply ordering.
             // A panicking Drop closes this channel too, without cancelling the
             // owner that owes the committed slot's terminal publication.
@@ -893,9 +894,7 @@ mod tests {
         fail: bool,
     ) -> Arc<Fiber> {
         let fiber = Fiber::new("test");
-        fiber
-            .creation_pending
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fiber.runtime_flags.set(crate::fiber::FiberRuntimeFlags::CREATION_PENDING);
         let crate::PreparedPlugin {
             plugin,
             name,
@@ -1051,9 +1050,7 @@ mod tests {
         let applies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fiber = fiber_in_creation(&ctx, applies.clone(), false);
         // the handoff closed the creation window (stable-Pending delivery)
-        fiber
-            .creation_pending
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        fiber.runtime_flags.clear(crate::fiber::FiberRuntimeFlags::CREATION_PENDING);
 
         assert!(fiber.slot.try_claim());
         let target = fiber.compute_target(&root);
@@ -1119,9 +1116,7 @@ mod tests {
         let fiber = fiber_in_creation(&ctx, applies.clone(), false);
         let outcome = fiber.slot.initial_spawn_pass(&fiber, &root, false).await;
         assert!(matches!(outcome, super::InitialOutcome::Active));
-        fiber
-            .creation_pending
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        fiber.runtime_flags.clear(crate::fiber::FiberRuntimeFlags::CREATION_PENDING);
         assert_eq!(applies.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         fiber.slot.commit_recheck();

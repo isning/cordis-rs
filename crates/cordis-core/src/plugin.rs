@@ -399,6 +399,7 @@ pub struct RuntimeDomainShutdown {
 }
 
 struct RuntimeDomainState {
+    runtime: parking_lot::Mutex<Option<Arc<crate::runtime::RuntimeBinding>>>,
     membership: parking_lot::Mutex<RuntimeDomainMembership>,
     shutdown: Arc<dyn Fn() -> BoxFuture<Result<(), String>> + Send + Sync>,
     revision: tokio::sync::watch::Sender<u64>,
@@ -491,7 +492,12 @@ impl RuntimeDomainState {
     }
 
     fn start_shutdown(state: Arc<Self>) {
-        crate::effect::spawn_completion(async move {
+        let binding = state
+            .runtime
+            .lock()
+            .clone()
+            .unwrap_or_else(|| crate::runtime::RuntimeBinding::new(None));
+        binding.spawn_completion(async move {
             let callback =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (state.shutdown)()));
             let outcome = match callback {
@@ -540,6 +546,13 @@ impl std::fmt::Debug for RuntimeDomainShutdown {
 }
 
 impl RuntimeDomainShutdown {
+    pub(crate) fn bind_runtime(&self, runtime: Arc<crate::runtime::RuntimeBinding>) {
+        let mut slot = self.state.runtime.lock();
+        if slot.is_none() {
+            *slot = Some(runtime);
+        }
+    }
+
     #[doc(hidden)]
     pub fn new(
         shutdown: impl Fn() -> BoxFuture<Result<(), String>> + Send + Sync + 'static,
@@ -553,6 +566,7 @@ impl RuntimeDomainShutdown {
         Self {
             identity: RuntimeDomainIdentity(identity),
             state: Arc::new(RuntimeDomainState {
+                runtime: parking_lot::Mutex::new(None),
                 membership: parking_lot::Mutex::new(RuntimeDomainMembership {
                     members: 0,
                     retirement_requested: false,

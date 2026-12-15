@@ -579,7 +579,7 @@ async fn stateful_role_matrix_runs_only_on_compatible_operations() {
             move || around_count.fetch_add(1, Ordering::SeqCst),
             |_, state, value: String, next: cordis_core::event::Next<Flow>| async move {
                 let output = next.call(format!("{value}-a{state}")).await?;
-                Ok::<_, cordis_core::event::InvocationFailure>(format!("{output}-post"))
+                Ok::<_, cordis_core::event::DispatchError>(format!("{output}-post"))
             },
         )))
         .unwrap();

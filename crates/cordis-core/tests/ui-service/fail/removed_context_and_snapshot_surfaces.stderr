@@ -4,7 +4,7 @@ error[E0425]: cannot find type `ServiceRecord` in module `cordis_core::service`
 12 |     let _: Option<cordis_core::service::ServiceRecord> = None;
    |                                         ^^^^^^^^^^^^^
    |
-  ::: src/service.rs
+  ::: src/service/realm.rs
    |
    | pub struct ServiceRealm {
    | ----------------------- similarly named struct `ServiceRealm` defined here
@@ -22,7 +22,7 @@ error[E0599]: no method named `set_service` found for struct `cordis_core::Conte
   |         ^^^^^^^^^^^
   |
 help: there is a method `try_service` with a similar name, but with different arguments
- --> src/service.rs
+ --> src/service/publication.rs
   |
   |     pub fn try_service<S: Service>(&self) -> std::result::Result<Arc<S>, ServiceLookupError> {
   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

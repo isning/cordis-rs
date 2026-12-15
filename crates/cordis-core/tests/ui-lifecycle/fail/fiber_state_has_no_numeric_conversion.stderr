@@ -5,7 +5,15 @@ error[E0277]: the trait bound `u8: From<cordis_core::FiberState>` is not satisfi
   |                                    ^^^^ the trait `From<cordis_core::FiberState>` is not implemented for `u8`
   |
 help: `u8` implements trait `From<T>`
- --> $RUST/core/src/convert/num.rs
+ --> src/codec.rs
+  |
+  | impl From<WireCodecId> for u8 {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `From<WireCodecId>`
+...
+  | impl From<WireCodecMask> for u8 {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `From<WireCodecMask>`
+  |
+ ::: $RUST/core/src/convert/num.rs
   |
   |         const impl From<bool> for $int {
   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `From<bool>`

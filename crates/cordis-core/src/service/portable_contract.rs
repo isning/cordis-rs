@@ -92,7 +92,7 @@ pub enum PortableValueNode {
     /// Unicode text.
     Text(String),
     /// Opaque bytes.
-    Bytes(Vec<u8>),
+    Bytes(std::sync::Arc<[u8]>),
     /// Ordered child node references.
     Sequence(Vec<u32>),
     /// Named child node references.

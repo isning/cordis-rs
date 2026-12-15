@@ -226,7 +226,13 @@ impl DeadlineScheduler {
                 Some((&(deadline, _), _)) => {
                     self.changed.wait_until(&mut schedule, deadline);
                 }
-                None => self.changed.wait(&mut schedule),
+                None => {
+                    const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+                    let result = self.changed.wait_for(&mut schedule, IDLE_TIMEOUT);
+                    if result.timed_out() && schedule.armed.is_empty() {
+                        return;
+                    }
+                }
             }
         }
     }

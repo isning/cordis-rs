@@ -6,15 +6,19 @@ use cordis_core::event::{
     DispatchError, ListenerOptions, OpaqueWirePayload, QueryOutcome, Routing, WireBytes,
     observer_sync,
 };
-use cordis_core::{Context, Plugin, PreparedPlugin, Service};
+use cordis_core::{Context, Plugin, PreparedPlugin, Service, WireCodecId, WireCodecMask};
 use parking_lot::Mutex;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+fn codec_id(bit: u8) -> WireCodecId {
+    WireCodecId::from_bit(bit).expect("valid codec bit")
+}
+
 fn wire_payload(codec: u8, bytes: &[u8], origin_tag: Option<u64>) -> OpaqueWirePayload {
     OpaqueWirePayload {
-        codec,
+        codec: codec_id(codec),
         bytes: WireBytes::Shared(Arc::from(bytes)),
         origin_tag,
     }
@@ -63,7 +67,7 @@ mod portable_descriptor_invariants {
         // 2. Portable-only service
         let portable_name = ServiceName::new("p2.item3.portable-only");
         let portable_contract = contract("portable-only", 0x11);
-        let portable_mask = 0b0000_0110u8;
+        let portable_mask = WireCodecMask::from_bits(0b0000_0110);
         let _portable_pub = foreign
             .provide_multi_lane(
                 portable_name.clone(),
@@ -78,7 +82,7 @@ mod portable_descriptor_invariants {
         // 3. MultiLane service (Native + Portable)
         let multi_name = ServiceName::new(MultiLaneSvc::NAME);
         let multi_contract = contract("multi-lane", 0x22);
-        let multi_mask_v1 = 0b0000_0011u8;
+        let multi_mask_v1 = WireCodecMask::from_bits(0b0000_0011);
         let multi_pub = foreign
             .provide_multi_lane(
                 multi_name.clone(),
@@ -127,7 +131,7 @@ mod portable_descriptor_invariants {
         );
 
         // Updating the multi-lane slot atomically updates the snapshot's codec_mask.
-        let multi_mask_v2 = 0b0000_1001u8;
+        let multi_mask_v2 = WireCodecMask::from_bits(0b0000_1001);
         multi_pub
             .set(
                 MultiLanePayload::new()
@@ -156,21 +160,21 @@ mod portable_descriptor_invariants {
 #[tokio::test]
 async fn wire_prefix_matches_delivers_exact_name_and_origin_tag_and_skips_non_matching() {
     let root = Context::new();
-    let seen: Arc<Mutex<Vec<(String, u8, Vec<u8>, Option<u64>)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    type SeenEvent = (String, u8, Vec<u8>, Option<u64>);
+    let seen: Arc<Mutex<Vec<SeenEvent>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_cb = seen.clone();
 
     let reg = root
         .on_wire_prefix_with(
             "ns/",
-            0b0000_0011,
+            WireCodecMask::from_bits(0b0000_0011),
             move |_ctx, event_name, payload| {
                 let seen_cb = seen_cb.clone();
                 let name = event_name.to_owned();
                 async move {
                     seen_cb.lock().push((
                         name,
-                        payload.codec,
+                        payload.codec.as_u8(),
                         payload.bytes.as_slice().to_vec(),
                         payload.origin_tag,
                     ));
@@ -251,29 +255,29 @@ async fn wire_prefix_codec_mask_intersection_and_preflight_negotiation() {
     let _exact = root
         .on_wire_with(
             "bridge/ping",
-            0b0000_0011,
+            WireCodecMask::from_bits(0b0000_0011),
             observer_sync(|_ctx, _p: OpaqueWirePayload| Ok::<_, Infallible>(())),
             ListenerOptions::default(),
         )
         .unwrap();
-    assert_eq!(root.event_wire_codec_mask("bridge/ping"), 0b0000_0011);
+    assert_eq!(root.event_wire_codec_mask("bridge/ping"), WireCodecMask::from_bits(0b0000_0011));
 
     // Prefix wire listener on "bridge/" accepts bits 0b0110 (CBOR | RKYV)
     let prefix_reg = root
         .on_wire_prefix_with(
             "bridge/",
-            0b0000_0110,
+            WireCodecMask::from_bits(0b0000_0110),
             |_ctx, _name, _p| async move { Ok::<_, Infallible>(None) },
             ListenerOptions::default(),
         )
         .unwrap();
 
     // Intersection for "bridge/ping" is 0b0011 & 0b0110 = 0b0010
-    assert_eq!(root.event_wire_codec_mask("bridge/ping"), 0b0000_0010);
+    assert_eq!(root.event_wire_codec_mask("bridge/ping"), WireCodecMask::from_bits(0b0000_0010));
     // For an event with no exact listener, only the prefix mask applies
-    assert_eq!(root.event_wire_codec_mask("bridge/other"), 0b0000_0110);
-    // Unrelated event remains 0xFF
-    assert_eq!(root.event_wire_codec_mask("unrelated/event"), 0xFF);
+    assert_eq!(root.event_wire_codec_mask("bridge/other"), WireCodecMask::from_bits(0b0000_0110));
+    // Unrelated event remains WireCodecMask::ALL
+    assert_eq!(root.event_wire_codec_mask("unrelated/event"), WireCodecMask::ALL);
 
     // Preflight rejects codec bit 0b0001 (not supported by prefix listener)
     let err = root
@@ -283,13 +287,14 @@ async fn wire_prefix_codec_mask_intersection_and_preflight_negotiation() {
             wire_payload(0b0000_0001, b"{}", None),
         )
         .await
-        .expect_err("codec bit 0b0001 must fail preflight negotiation");
+        .expect_err("codec bit WireCodecMask::from_bits(0b0001) must fail preflight negotiation");
     assert!(matches!(
         err,
         DispatchError::WireCodecUnsupported {
-            incoming_codec: 0b0000_0001,
-            bucket_codec_mask: 0b0000_0010,
-        }
+            incoming_codec,
+            bucket_codec_mask,
+        } if incoming_codec == codec_id(0b0000_0001)
+            && bucket_codec_mask == WireCodecMask::from_bits(0b0000_0010)
     ));
 
     // Codec bit 0b0010 succeeds
@@ -303,8 +308,8 @@ async fn wire_prefix_codec_mask_intersection_and_preflight_negotiation() {
 
     // After removing the prefix listener, mask restores to exact bucket's 0b0011
     assert!(prefix_reg.remove());
-    assert_eq!(root.event_wire_codec_mask("bridge/ping"), 0b0000_0011);
-    assert_eq!(root.event_wire_codec_mask("bridge/other"), 0xFF);
+    assert_eq!(root.event_wire_codec_mask("bridge/ping"), WireCodecMask::from_bits(0b0000_0011));
+    assert_eq!(root.event_wire_codec_mask("bridge/other"), WireCodecMask::ALL);
 }
 
 #[tokio::test]
@@ -315,7 +320,7 @@ async fn wire_prefix_participates_in_query_wire_and_waterfall_wire() {
     let _query_reg = root
         .on_wire_prefix_with(
             "rpc/",
-            0b0000_0001,
+            WireCodecMask::from_bits(0b0000_0001),
             |_ctx, event_name, payload| {
                 let name = event_name.to_owned();
                 async move {
@@ -367,7 +372,7 @@ async fn wire_prefix_participates_in_query_wire_and_waterfall_wire() {
     let _wf_reg = root
         .on_wire_prefix_with(
             "wf/",
-            0b0000_0001,
+            WireCodecMask::from_bits(0b0000_0001),
             |_ctx, event_name, payload| {
                 let name = event_name.to_owned();
                 async move {
@@ -408,7 +413,7 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
 
     let root = Context::new();
     let (obs_tx, mut obs_rx) = tokio::sync::mpsc::unbounded_channel();
-    let _obs_reg = root
+    root
         .observe_runtime(observer_sync(move |_ctx, record: RuntimeObservation| {
             if let RuntimeObservation::ListenerRegistration {
                 change,
@@ -437,7 +442,7 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
     let _once_reg = root
         .on_wire_prefix_with(
             "once/",
-            0b0000_0001,
+            WireCodecMask::from_bits(0b0000_0001),
             move |_ctx, _name, _p| {
                 once_hits_cb.fetch_add(1, Ordering::SeqCst);
                 async move { Ok::<_, Infallible>(None) }
@@ -445,7 +450,7 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
             ListenerOptions::default().once(),
         )
         .unwrap();
-    assert_eq!(root.event_wire_codec_mask("once/a"), 0b0000_0001);
+    assert_eq!(root.event_wire_codec_mask("once/a"), WireCodecMask::from_bits(0b0000_0001));
 
     root.emit_wire(
         "once/a",
@@ -456,7 +461,7 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
     .unwrap();
     // Claiming once must remove the prefix hook and restore codec mask
     assert_eq!(once_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(root.event_wire_codec_mask("once/a"), 0xFF);
+    assert_eq!(root.event_wire_codec_mask("once/a"), WireCodecMask::ALL);
 
     let reg_obs = tokio::time::timeout(std::time::Duration::from_secs(2), obs_rx.recv())
         .await
@@ -510,7 +515,7 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
             let _ = ctx
                 .on_wire_prefix_with(
                     "plugin/",
-                    0b0000_0100,
+                    WireCodecMask::from_bits(0b0000_0100),
                     move |_ctx, _name, _p| {
                         hits.fetch_add(1, Ordering::SeqCst);
                         async move { Ok::<_, Infallible>(None) }
@@ -529,7 +534,7 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
         ))
         .await
         .unwrap();
-    assert_eq!(root.event_wire_codec_mask("plugin/ev"), 0b0000_0100);
+    assert_eq!(root.event_wire_codec_mask("plugin/ev"), WireCodecMask::from_bits(0b0000_0100));
 
     root.emit_wire(
         "plugin/ev",
@@ -541,7 +546,7 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
     assert_eq!(fiber_hits.load(Ordering::SeqCst), 1);
 
     handle.dispose().await.unwrap();
-    assert_eq!(root.event_wire_codec_mask("plugin/ev"), 0xFF);
+    assert_eq!(root.event_wire_codec_mask("plugin/ev"), WireCodecMask::ALL);
 
     root.emit_wire(
         "plugin/ev",
@@ -568,7 +573,7 @@ async fn waterfall_with_wire_codec_enforces_wire_prefix_codec_mask() {
     let _reg = root
         .on_wire_prefix_with(
             "wf/",
-            0b0000_0001,
+            WireCodecMask::from_bits(0b0000_0001),
             move |_ctx, _name, payload| {
                 hits_cb.fetch_add(1, Ordering::SeqCst);
                 async move { Ok::<_, Infallible>(Some(payload)) }
@@ -580,7 +585,7 @@ async fn waterfall_with_wire_codec_enforces_wire_prefix_codec_mask() {
     let bad_transcoder = cordis_core::event::WireTranscoder::<u32, u32>::new(
         |v: &u32| {
             Ok::<_, Infallible>(OpaqueWirePayload {
-                codec: 0b0000_0010,
+                codec: codec_id(0b0000_0010),
                 bytes: WireBytes::Shared(Arc::from(v.to_le_bytes().as_slice())),
                 origin_tag: None,
             })
@@ -588,7 +593,7 @@ async fn waterfall_with_wire_codec_enforces_wire_prefix_codec_mask() {
         |w: OpaqueWirePayload| Ok::<_, Infallible>(u32::from_le_bytes(w.bytes.as_slice().try_into().unwrap())),
         |v: &u32| {
             Ok::<_, Infallible>(OpaqueWirePayload {
-                codec: 0b0000_0010,
+                codec: codec_id(0b0000_0010),
                 bytes: WireBytes::Shared(Arc::from(v.to_le_bytes().as_slice())),
                 origin_tag: None,
             })
@@ -609,9 +614,10 @@ async fn waterfall_with_wire_codec_enforces_wire_prefix_codec_mask() {
         matches!(
             err,
             DispatchError::WireCodecUnsupported {
-                incoming_codec: 0b0000_0010,
-                bucket_codec_mask: 0b0000_0001,
-            }
+                incoming_codec,
+                bucket_codec_mask,
+            } if incoming_codec == codec_id(0b0000_0010)
+                && bucket_codec_mask == WireCodecMask::from_bits(0b0000_0001)
         ),
         "expected WireCodecUnsupported, got {err:?}"
     );
@@ -625,7 +631,7 @@ async fn waterfall_with_wire_codec_enforces_wire_prefix_codec_mask() {
     let good_transcoder = cordis_core::event::WireTranscoder::<u32, u32>::new(
         |v: &u32| {
             Ok::<_, Infallible>(OpaqueWirePayload {
-                codec: 0b0000_0001,
+                codec: codec_id(0b0000_0001),
                 bytes: WireBytes::Shared(Arc::from(v.to_le_bytes().as_slice())),
                 origin_tag: None,
             })
@@ -633,7 +639,7 @@ async fn waterfall_with_wire_codec_enforces_wire_prefix_codec_mask() {
         |w: OpaqueWirePayload| Ok::<_, Infallible>(u32::from_le_bytes(w.bytes.as_slice().try_into().unwrap())),
         |v: &u32| {
             Ok::<_, Infallible>(OpaqueWirePayload {
-                codec: 0b0000_0001,
+                codec: codec_id(0b0000_0001),
                 bytes: WireBytes::Shared(Arc::from(v.to_le_bytes().as_slice())),
                 origin_tag: None,
             })

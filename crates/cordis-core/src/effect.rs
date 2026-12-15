@@ -317,6 +317,55 @@ pub(crate) fn report_cleanup_failure(
     crate::contained::report_text(logger, format!("cordis: effect cleanup {failure}"));
 }
 
+
+/// Race-free disposable-slot reclaimer for `.once()` listeners and update hooks (`AP-64`).
+#[derive(Default)]
+pub(crate) struct OnceDisposableSlot {
+    state: parking_lot::Mutex<OnceDisposableState>,
+}
+
+#[derive(Default)]
+enum OnceDisposableState {
+    #[default]
+    Empty,
+    Armed(Weak<Fiber>, DisposableToken),
+    Claimed,
+}
+
+impl OnceDisposableSlot {
+    pub(crate) fn arm(&self, fiber: &Arc<Fiber>, token: DisposableToken) {
+        let reclaim_now = {
+            let mut state = self.state.lock();
+            match *state {
+                OnceDisposableState::Empty => {
+                    *state = OnceDisposableState::Armed(Arc::downgrade(fiber), token);
+                    false
+                }
+                OnceDisposableState::Claimed => true,
+                OnceDisposableState::Armed(..) => unreachable!("once slot armed at most once"),
+            }
+        };
+        if reclaim_now {
+            drop(fiber.remove_disposable(token));
+        }
+    }
+
+    pub(crate) fn reclaim(&self) {
+        let armed = {
+            let mut state = self.state.lock();
+            match std::mem::replace(&mut *state, OnceDisposableState::Claimed) {
+                OnceDisposableState::Armed(fiber, token) => Some((fiber, token)),
+                OnceDisposableState::Empty | OnceDisposableState::Claimed => None,
+            }
+        };
+        if let Some((fiber, token)) = armed
+            && let Some(fiber) = fiber.upgrade()
+        {
+            drop(fiber.remove_disposable(token));
+        }
+    }
+}
+
 /// Opaque key of one journal occurrence, handed to the matching
 /// [`EffectRegistration`] claim capability. Crate-internal: nothing public
 /// constructs or consumes it.
@@ -608,10 +657,11 @@ impl EffectRegistration {
                 report_cleanup_failure(logger.as_ref(), &failure);
             }
         });
+        let runtime = fiber.runtime_binding();
         if async_cleanup {
-            detach_cleanup(work);
+            runtime.detach_cleanup(work);
         } else {
-            detach(work);
+            runtime.detach(work);
         }
         match rx.await {
             Ok(None) => Ok(true),
@@ -686,7 +736,7 @@ impl Context {
         // the gated seam can only refuse on admission — map it onto the
         // operation's one variant
         let completion = cleanup.completion_receipt();
-        let token = crate::gated::push_gated(self.fiber(), cleanup, &mut crate::gated::NoPublish)
+        let (token, ()) = crate::gated::push_gated(self.fiber(), cleanup, &mut crate::gated::NoPublish)
             .map_err(|_| EffectRegistrationError::InactiveContext)?;
         Ok(EffectRegistration {
             token,
@@ -702,7 +752,7 @@ impl Context {
         cleanup: Cleanup,
     ) -> std::result::Result<EffectRegistration, EffectRegistrationError> {
         let completion = cleanup.completion_receipt();
-        let token = crate::gated::push_gated_generation(
+        let (token, ()) = crate::gated::push_gated_generation(
             self.fiber(),
             generation,
             cleanup,
@@ -755,105 +805,12 @@ impl crate::context::ForeignContextCapability {
     }
 }
 
-/// Process-wide executor for work that must outlive the caller's Tokio runtime.
-/// It is initialized lazily and has fixed worker-thread cost for Runtime lifetime.
-fn completion_runtime() -> &'static tokio::runtime::Runtime {
-    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("cordis-completion")
-            .enable_all()
-            .build()
-            .expect("Cordis completion runtime construction must succeed")
-    })
-}
-
-/// Wrapper used only for Cordis-owned lifecycle futures. These futures are
-/// runtime-agnostic after user async cleanup has been split onto
-/// [`detach_cleanup`]. A normal `Pending` authorizes transfer if the origin
-/// executor drops the task during shutdown; a poll unwind never does.
-struct DetachedWork<F>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    work: Option<Pin<Box<F>>>,
-    transfer_on_drop: bool,
-}
-
-impl<F> Future for DetachedWork<F>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
-        let this = self.get_mut();
-        this.transfer_on_drop = false;
-        let work = this
-            .work
-            .as_mut()
-            .expect("live detached work owns its future");
-        match work.as_mut().poll(cx) {
-            std::task::Poll::Pending => {
-                this.transfer_on_drop = true;
-                std::task::Poll::Pending
-            }
-            std::task::Poll::Ready(()) => {
-                this.work.take();
-                std::task::Poll::Ready(())
-            }
-        }
-    }
-}
-
-impl<F> Drop for DetachedWork<F>
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    fn drop(&mut self) {
-        if self.transfer_on_drop
-            && let Some(work) = self.work.take()
-        {
-            let _join = completion_runtime().spawn(work);
-        }
-    }
-}
-
 type OwnerFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 type OwnerOutcome = std::result::Result<(), Box<dyn std::any::Any + Send>>;
 
 /// Framework-owned committed work whose synchronous prefix is driven inline by
-/// the caller that committed it.
-///
-/// The first poll runs the work in the caller's task. Work that finishes there,
-/// such as a disposal with only synchronous cleanups, never leaves the caller,
-/// so its scheduling (including a paused Tokio clock) is unchanged. At the
-/// work's first `Pending` the same pinned future is handed to [`detach`], and
-/// the caller then only awaits its outcome. From then on the work progresses
-/// independently of caller polling (ADR 0029), so a caller future that is still
-/// alive but never polled again, such as the unfinished half of a `select`,
-/// cannot stall it or the operations that coalesce onto it. `detach` sends work
-/// from a `current_thread` runtime or off-runtime to the completion runtime, so
-/// an idle origin runtime cannot stall it either.
-///
-/// A panic in the handed-off work is caught at the task boundary and relayed to
-/// the awaiting caller, where it resumes with the original payload, as it would
-/// have unwound through an inline poll. No framework lock is held at either
-/// point. If the caller has already dropped its wait, the panic is logged
-/// through the owner's [`PanicReport`](crate::framework_task::PanicReport), when
-/// it has one, and the task ends as panicked. A poll unwind is a failure, never
-/// a transfer signal.
-///
-/// Call sites: the dispose owner, the typed-removal drain, and synchronous
-/// cleanup execution inside a drain. A synchronous cleanup finishes in its
-/// first poll, so that last site never hands off.
-///
-/// The owner runs in its own empty settle-attribution scope, carried inside the
-/// transferable future. Settle frames it pushes therefore never land on the
-/// caller's task-local stack, where a transfer would strand them as a false
-/// recursion refusal for the caller; and the caller's frames never leak into
-/// the owner, matching work that starts on a freshly spawned task.
+/// the caller that committed it, handing off to the owning [`RuntimeBinding`]
+/// at its first `Pending` or on premature `Drop` (`AP-47`, `AP-18`).
 pub(crate) struct CallerDriven {
     stage: CallerDrivenStage,
 }
@@ -869,6 +826,7 @@ type OrphanedPanic = std::sync::Arc<
 enum CallerDrivenStage {
     /// Not handed off yet. `transfer_on_drop` is cleared by an unwinding poll.
     Inline {
+        binding: Arc<crate::runtime::RuntimeBinding>,
         work: OwnerFuture,
         report: Option<crate::framework_task::PanicReport>,
         panic_observed: Option<PanicObserved>,
@@ -882,11 +840,13 @@ enum CallerDrivenStage {
 
 impl CallerDriven {
     pub(crate) fn new(
+        binding: Arc<crate::runtime::RuntimeBinding>,
         report: Option<crate::framework_task::PanicReport>,
         work: impl Future<Output = ()> + Send + 'static,
     ) -> Self {
         Self {
             stage: CallerDrivenStage::Inline {
+                binding,
                 work: Box::pin(crate::fiber::with_settle_attribution(
                     Default::default(),
                     work,
@@ -901,6 +861,7 @@ impl CallerDriven {
 
     #[cfg(feature = "internal-api")]
     fn new_observed(
+        binding: Arc<crate::runtime::RuntimeBinding>,
         report: Option<crate::framework_task::PanicReport>,
         panic_observed: PanicObserved,
         orphaned_panic: OrphanedPanic,
@@ -908,6 +869,7 @@ impl CallerDriven {
     ) -> Self {
         Self {
             stage: CallerDrivenStage::Inline {
+                binding,
                 work: Box::pin(crate::fiber::with_settle_attribution(
                     Default::default(),
                     work,
@@ -924,6 +886,7 @@ impl CallerDriven {
 /// Hand pending committed work to framework completion and return the relay
 /// its caller awaits.
 fn hand_off(
+    binding: Arc<crate::runtime::RuntimeBinding>,
     work: OwnerFuture,
     report: Option<crate::framework_task::PanicReport>,
     panic_observed: Option<PanicObserved>,
@@ -932,7 +895,7 @@ fn hand_off(
     use futures::FutureExt;
 
     let (relay, outcome) = tokio::sync::oneshot::channel();
-    detach(async move {
+    binding.detach(async move {
         let result = std::panic::AssertUnwindSafe(work).catch_unwind().await;
         if let Err(payload) = &result
             && let Some(observe) = panic_observed
@@ -983,6 +946,7 @@ impl Future for CallerDriven {
                 return std::task::Poll::Ready(());
             }
             let CallerDrivenStage::Inline {
+                binding,
                 work,
                 report,
                 panic_observed,
@@ -993,6 +957,7 @@ impl Future for CallerDriven {
                 unreachable!("the inline stage was matched above");
             };
             this.stage = CallerDrivenStage::HandedOff(hand_off(
+                binding,
                 work,
                 report,
                 panic_observed,
@@ -1014,38 +979,59 @@ impl Future for CallerDriven {
 
 impl Drop for CallerDriven {
     fn drop(&mut self) {
-        // After the hand-off, dropping the relay abandons only this wait.
+        // Reuse `hand_off(...)` so panic reporting and coalesced observers
+        // remain intact if the caller drops before first poll (`AP-47`).
         if let CallerDrivenStage::Inline {
             transfer_on_drop: true,
             ..
         } = self.stage
-            && let CallerDrivenStage::Inline { work, .. } =
-                std::mem::replace(&mut self.stage, CallerDrivenStage::Finished)
+            && let CallerDrivenStage::Inline {
+                binding,
+                work,
+                report,
+                panic_observed,
+                orphaned_panic,
+                ..
+            } = std::mem::replace(&mut self.stage, CallerDrivenStage::Finished)
         {
-            detach(work);
+            drop(hand_off(
+                binding,
+                work,
+                report,
+                panic_observed,
+                orphaned_panic,
+            ));
         }
     }
 }
 
-/// Coalesce observers onto one canonical `CallerDriven` boolean owner.
+/// Coalesce observers onto one canonical `CallerDriven` owner of output `T` (`AP-14`).
 #[cfg(feature = "internal-api")]
-pub struct CoalescedCallerDrivenBool {
+pub struct CoalescedCallerDriven<T: Clone + Send + Sync + 'static> {
     started: std::sync::atomic::AtomicBool,
-    state: std::sync::Arc<CoalescedBoolState>,
+    state: std::sync::Arc<CoalescedState<T>>,
 }
 
-#[derive(Default)]
 #[cfg(feature = "internal-api")]
-struct CoalescedBoolState {
-    inner: parking_lot::Mutex<CoalescedBoolInner>,
+struct CoalescedState<T> {
+    inner: parking_lot::Mutex<CoalescedInner<T>>,
     changed: tokio::sync::Notify,
 }
 
-#[derive(Default)]
 #[cfg(feature = "internal-api")]
-struct CoalescedBoolInner {
+impl<T> Default for CoalescedState<T> {
+    fn default() -> Self {
+        Self {
+            inner: parking_lot::Mutex::new(CoalescedInner::default()),
+            changed: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+#[cfg(feature = "internal-api")]
+struct CoalescedInner<T> {
     observers: usize,
-    terminal: Option<Result<bool, String>>,
+    terminal: Option<Result<T, String>>,
     failure_delivered: bool,
     orphan: Option<(
         Box<dyn std::any::Any + Send>,
@@ -1054,7 +1040,19 @@ struct CoalescedBoolInner {
 }
 
 #[cfg(feature = "internal-api")]
-impl Default for CoalescedCallerDrivenBool {
+impl<T> Default for CoalescedInner<T> {
+    fn default() -> Self {
+        Self {
+            observers: 0,
+            terminal: None,
+            failure_delivered: false,
+            orphan: None,
+        }
+    }
+}
+
+#[cfg(feature = "internal-api")]
+impl<T: Clone + Send + Sync + 'static> Default for CoalescedCallerDriven<T> {
     fn default() -> Self {
         Self {
             started: std::sync::atomic::AtomicBool::new(false),
@@ -1064,7 +1062,12 @@ impl Default for CoalescedCallerDrivenBool {
 }
 
 #[cfg(feature = "internal-api")]
-impl CoalescedCallerDrivenBool {
+impl<T: Clone + Send + Sync + 'static> CoalescedCallerDriven<T> {
+    /// Create a fresh unstarted coalesced owner.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Whether one caller has committed the canonical owner.
     pub fn started(&self) -> bool {
         self.started.load(std::sync::atomic::Ordering::SeqCst)
@@ -1076,31 +1079,45 @@ impl CoalescedCallerDrivenBool {
         self.state.inner.lock().observers
     }
 
-    /// Commit `work` through canonical CallerDriven, or observe its outcome.
-    pub async fn run_or_observe(
-        &self,
-        work: Option<impl Future<Output = bool> + Send + 'static>,
-    ) -> bool {
-        self.run_or_observe_with_report(None, work).await
+    /// Commit `work` through canonical `CallerDriven` if unstarted, otherwise
+    /// observe the already-committed owner's outcome.
+    pub async fn start_or_observe(&self, work: impl Future<Output = T> + Send + 'static) -> T {
+        self.start_or_observe_with_binding(
+            crate::runtime::RuntimeBinding::new(None),
+            None,
+            work,
+        )
+        .await
     }
 
     /// Commit or observe with a Runtime-owned foreign-generation panic report.
-    pub async fn run_or_observe_foreign(
+    pub async fn start_or_observe_foreign(
         &self,
         capability: &crate::context::ForeignContextCapability,
         operation: &'static str,
         context: String,
-        work: Option<impl Future<Output = bool> + Send + 'static>,
-    ) -> bool {
-        self.run_or_observe_with_report(capability.panic_report(operation, context), work)
-            .await
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> T {
+        self.start_or_observe_with_binding(
+            capability.runtime_binding(),
+            capability.panic_report(operation, context),
+            work,
+        )
+        .await
     }
 
-    async fn run_or_observe_with_report(
+    /// Observe the outcome of an already-started canonical owner without
+    /// supplying work.
+    pub async fn observe(&self) -> T {
+        self.observe_terminal(true).await
+    }
+
+    async fn start_or_observe_with_binding(
         &self,
+        binding: Arc<crate::runtime::RuntimeBinding>,
         report: Option<crate::framework_task::PanicReport>,
-        work: Option<impl Future<Output = bool> + Send + 'static>,
-    ) -> bool {
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> T {
         if self
             .started
             .compare_exchange(
@@ -1114,8 +1131,8 @@ impl CoalescedCallerDrivenBool {
             let state = self.state.clone();
             let observed = self.state.clone();
             let orphaned = self.state.clone();
-            let work = work.expect("the committing coalesced owner supplies work");
             CallerDriven::new_observed(
+                binding,
                 report,
                 std::sync::Arc::new(move |payload| {
                     let mut inner = observed.inner.lock();
@@ -1150,8 +1167,8 @@ impl CoalescedCallerDrivenBool {
         self.observe_terminal(true).await
     }
 
-    async fn observe_terminal(&self, register: bool) -> bool {
-        let mut observer = CoalescedBoolObserver {
+    async fn observe_terminal(&self, register: bool) -> T {
+        let mut observer = CoalescedObserver {
             state: self.state.clone(),
             registered: register,
             delivered: false,
@@ -1179,14 +1196,14 @@ impl CoalescedCallerDrivenBool {
 }
 
 #[cfg(feature = "internal-api")]
-struct CoalescedBoolObserver {
-    state: std::sync::Arc<CoalescedBoolState>,
+struct CoalescedObserver<T> {
+    state: std::sync::Arc<CoalescedState<T>>,
     registered: bool,
     delivered: bool,
 }
 
 #[cfg(feature = "internal-api")]
-impl Drop for CoalescedBoolObserver {
+impl<T> Drop for CoalescedObserver<T> {
     fn drop(&mut self) {
         if !self.registered {
             return;
@@ -1202,55 +1219,28 @@ impl Drop for CoalescedBoolObserver {
             .then(|| inner.orphan.take())
             .flatten();
         drop(inner);
+        // Never `resume_unwind` inside `Drop` (`AP-14`): report and drop
+        // cleanly so unwinding cancellation cannot double-panic/abort.
         if let Some((payload, report)) = orphan {
             match report {
                 Some(report) => report.report(&payload),
-                None => std::panic::resume_unwind(payload),
+                None => crate::contained::report_text(
+                    None,
+                    format!(
+                        "cordis: orphaned coalesced caller-driven panic: {}",
+                        crate::contained::payload_text(&payload)
+                    ),
+                ),
             }
+            drop(payload);
         }
     }
-}
-
-/// Detach Cordis-owned runtime-agnostic lifecycle work from caller polling:
-/// its caller is gone, or it is a `CallerDriven` owner past its first `Pending`.
-/// On a multi-thread runtime it stays on that executor to preserve scheduling
-/// semantics; if that runtime shuts down while the task is pending, the same
-/// pinned future moves to the shared completion runtime. Off-runtime and
-/// current-thread callers start there directly: a current-thread runtime runs
-/// spawned tasks only while some caller drives it, so parking abandoned
-/// committed work there would make completion depend on caller polling.
-pub(crate) fn detach(work: impl Future<Output = ()> + Send + 'static) {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread => {
-            let _join = handle.spawn(DetachedWork {
-                work: Some(Box::pin(work)),
-                transfer_on_drop: true,
-            });
-        }
-        Ok(_) | Err(_) => {
-            let _join = completion_runtime().spawn(work);
-        }
-    }
-}
-
-/// Start runtime-bound framework work on the shared completion runtime, so
-/// futures created during cleanup, Plugin apply, or dependent convergence do
-/// not migrate between Tokio drivers when the caller's runtime shuts down.
-pub(crate) fn spawn_completion(
-    work: impl Future<Output = ()> + Send + 'static,
-) -> tokio::task::JoinHandle<()> {
-    completion_runtime().spawn(work)
-}
-
-/// Detach an async cleanup on the completion runtime from its first poll.
-pub(crate) fn detach_cleanup(work: impl Future<Output = ()> + Send + 'static) {
-    let _join = spawn_completion(work);
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CallerDriven, DetachedWork, DisposableList, EffectFailureKind, EffectTestCompletionHook,
+        CallerDriven, DisposableList, EffectFailureKind, EffectTestCompletionHook,
         execute_cleanup, normalized_async_cleanup, sync_cleanup,
     };
     use std::future::Future;
@@ -1272,8 +1262,9 @@ mod tests {
     #[test]
     fn detached_poll_panic_is_not_retried_by_fallback() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut detached = Box::pin(DetachedWork {
+        let mut detached = Box::pin(crate::runtime::DetachedWork {
             work: Some(Box::pin(PollPanic(tx))),
+            binding: crate::runtime::RuntimeBinding::new(None),
             transfer_on_drop: true,
         });
         let waker = std::task::Waker::noop();
@@ -1375,7 +1366,7 @@ mod tests {
         let (prefix_tx, prefix_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let mut owner = Box::pin(CallerDriven::new(None, async move {
+        let mut owner = Box::pin(CallerDriven::new(crate::runtime::RuntimeBinding::new(None), None, async move {
             prefix_tx.send(std::thread::current().id()).unwrap();
             let _ = release_rx.await;
             done_tx.send(()).unwrap();
@@ -1400,7 +1391,7 @@ mod tests {
     #[test]
     fn caller_driven_relays_an_owner_panic_after_first_pending() {
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let mut owner = Box::pin(CallerDriven::new(None, async move {
+        let mut owner = Box::pin(CallerDriven::new(crate::runtime::RuntimeBinding::new(None), None, async move {
             let _ = release_rx.await;
             std::panic::panic_any("caller-driven owner probe");
         }));
@@ -1437,7 +1428,7 @@ mod tests {
             context: "caller gone".to_owned(),
         };
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let mut owner = Box::pin(CallerDriven::new(Some(report), async move {
+        let mut owner = Box::pin(CallerDriven::new(crate::runtime::RuntimeBinding::new(None), Some(report), async move {
             let _ = release_rx.await;
             std::panic::panic_any("orphaned owner probe");
         }));
@@ -1466,15 +1457,15 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[cfg(feature = "internal-api")]
     async fn coalesced_caller_driven_preserves_canonical_string_panic() {
-        let owner = std::sync::Arc::new(super::CoalescedCallerDrivenBool::default());
+        let owner = std::sync::Arc::new(super::CoalescedCallerDriven::<bool>::default());
         let (release, pending) = tokio::sync::oneshot::channel::<()>();
         let first_owner = owner.clone();
         let first = tokio::spawn(async move {
             first_owner
-                .run_or_observe(Some(async move {
+                .start_or_observe(async move {
                     let _ = pending.await;
                     std::panic::panic_any("shared string panic".to_owned());
-                }))
+                })
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -1487,7 +1478,7 @@ mod tests {
         let second_owner = owner.clone();
         let second = tokio::spawn(async move {
             second_owner
-                .run_or_observe(Some(std::future::pending::<bool>()))
+                .observe()
                 .await
         });
         release.send(()).unwrap();
@@ -1531,13 +1522,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[cfg(feature = "internal-api")]
     async fn coalesced_caller_driven_preserves_original_non_string_panic() {
-        let owner = super::CoalescedCallerDrivenBool::default();
+        let owner = super::CoalescedCallerDriven::<bool>::default();
         let failure = tokio::spawn(async move {
             owner
-                .run_or_observe(Some(async {
+                .start_or_observe(async {
                     tokio::task::yield_now().await;
                     std::panic::panic_any(NonStringOwnerPanic(42));
-                }))
+                })
                 .await
         })
         .await
@@ -1562,17 +1553,18 @@ mod tests {
             operation: "shared probe owner",
             context: "all callers gone".to_owned(),
         };
-        let owner = std::sync::Arc::new(super::CoalescedCallerDrivenBool::default());
+        let owner = std::sync::Arc::new(super::CoalescedCallerDriven::<bool>::default());
         let (release, pending) = tokio::sync::oneshot::channel::<()>();
         let caller_owner = owner.clone();
         let caller = tokio::spawn(async move {
             caller_owner
-                .run_or_observe_with_report(
+                .start_or_observe_with_binding(
+                    crate::runtime::RuntimeBinding::new(None),
                     Some(report),
-                    Some(async move {
+                    async move {
                         let _ = pending.await;
                         panic!("orphaned shared owner");
-                    }),
+                    },
                 )
                 .await
         });
@@ -1586,7 +1578,7 @@ mod tests {
         let second_owner = owner.clone();
         let second = tokio::spawn(async move {
             second_owner
-                .run_or_observe(Some(std::future::pending::<bool>()))
+                .observe()
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -1619,16 +1611,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[cfg(feature = "internal-api")]
     async fn coalesced_owner_without_reporter_resumes_original_orphan_panic() {
-        let owner = std::sync::Arc::new(super::CoalescedCallerDrivenBool::default());
+        let owner = std::sync::Arc::new(super::CoalescedCallerDriven::<bool>::default());
         let (release, pending) = tokio::sync::oneshot::channel::<()>();
         let (dropped, dropped_rx) = tokio::sync::oneshot::channel();
         let canonical_owner = owner.clone();
         let canonical = tokio::spawn(async move {
             canonical_owner
-                .run_or_observe(Some(async move {
+                .start_or_observe(async move {
                     let _ = pending.await;
                     std::panic::panic_any(OrphanDropPayload(Some(dropped)));
-                }))
+                })
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -1641,7 +1633,7 @@ mod tests {
         let observer_owner = owner.clone();
         let observer = tokio::spawn(async move {
             observer_owner
-                .run_or_observe(Some(std::future::pending::<bool>()))
+                .observe()
                 .await
         });
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -1670,7 +1662,7 @@ mod tests {
     #[test]
     fn caller_driven_prefix_panic_unwinds_inline_without_handoff() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut owner = Box::pin(CallerDriven::new(None, PollPanic(tx)));
+        let mut owner = Box::pin(CallerDriven::new(crate::runtime::RuntimeBinding::new(None), None, PollPanic(tx)));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             owner.as_mut().poll(&mut cx)

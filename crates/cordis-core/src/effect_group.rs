@@ -207,16 +207,26 @@ impl EffectGroup {
         R: CleanupResult,
     {
         let cleanup = normalized_async_cleanup(cleanup);
-        let owner = self
-            .inner
-            .owner
-            .upgrade()
-            .ok_or(EffectGroupRegistrationError::Closed)?;
-        let _gate = owner.service_mutation_gate.lock();
-        if !owner.admits_generation_while_gated(&self.inner.generation) {
+        let Some(owner) = self.inner.owner.upgrade() else {
+            drop(cleanup);
             return Err(EffectGroupRegistrationError::Closed);
+        };
+        let result = {
+            let _gate = owner.service_mutation_gate.lock();
+            if !owner.admits_generation_while_gated(&self.inner.generation) {
+                Err((EffectGroupRegistrationError::Closed, cleanup))
+            } else {
+                self.push_cleanup(cleanup)
+            }
+        };
+        match result {
+            Ok(reg) => Ok(reg),
+            Err((err, rejected_cleanup)) => {
+                // Drop rejected user cleanup strictly outside all framework locks (`AP-67`).
+                drop(rejected_cleanup);
+                Err(err)
+            }
         }
-        self.push_cleanup(cleanup)
     }
 
     pub(crate) fn register_child_while_gated(
@@ -234,15 +244,17 @@ impl EffectGroup {
             crate::__internal::foreign_child_cleanup(child),
         ))
         .map(|_| ())
+        .map_err(|(err, _rejected)| err)
     }
 
     fn push_cleanup(
         &self,
         cleanup: Cleanup,
-    ) -> Result<EffectGroupRegistration, EffectGroupRegistrationError> {
+    ) -> Result<EffectGroupRegistration, (EffectGroupRegistrationError, Cleanup)> {
         let mut state = self.inner.state.lock();
         if !state.open {
-            return Err(EffectGroupRegistrationError::Closed);
+            drop(state);
+            return Err((EffectGroupRegistrationError::Closed, cleanup));
         }
         state.sequence += 1;
         let token = state.sequence;

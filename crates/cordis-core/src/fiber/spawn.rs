@@ -36,7 +36,6 @@
 //! object, `Any` access, and downcasts never escape.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use crate::context::Context;
 use crate::plugin::PreparedPlugin;
@@ -224,10 +223,11 @@ impl Drop for CreationGuard {
         let Some(fiber) = self.fiber.take() else {
             return;
         };
+        let binding = fiber.runtime_binding();
         let work = async move {
             fiber.creation_interrupted_teardown().await;
         };
-        crate::effect::detach(work);
+        binding.detach(work);
     }
 }
 
@@ -302,7 +302,7 @@ async fn admit_committed(
         context: format!("fiber={:?}", committed.fiber.name),
     };
     let (admitted, admission) = tokio::sync::oneshot::channel();
-    crate::effect::spawn_completion(async move {
+    ctx.root.runtime.spawn_completion(async move {
         let mut settlement = Box::pin(settle_committed(committed, true));
         let first_poll = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
             futures::future::poll_fn(|cx| std::task::Poll::Ready(settlement.as_mut().poll(cx))),
@@ -480,7 +480,7 @@ fn commit_prepared(
     }
     // the spawn transaction's window: from allocation until handoff (or a
     // teardown), only the initial pass may run the first apply
-    fiber.creation_pending.store(true, Ordering::SeqCst);
+    fiber.runtime_flags.set(super::FiberRuntimeFlags::CREATION_PENDING);
     // attach under one registry critical section: linearizes against
     // typed group detach (see attach_fiber) — removal racing the spawn
     // either disposes this fiber or leaves it visible, never detached.
@@ -508,12 +508,14 @@ fn commit_prepared(
                     .register_child_while_gated(ctx.fiber(), generation, &fiber_handle)
                     .map_err(|_| SpawnError::InactiveContext)?;
             } else {
-                ctx.fiber()
+                let parent_token = ctx
+                    .fiber()
                     .disposables
                     .lock()
                     .push(crate::effect::normalized_async_cleanup(
                         crate::__internal::foreign_child_cleanup(&fiber_handle),
                     ));
+                *fiber.parent_disposable.lock() = Some((Arc::downgrade(ctx.fiber()), parent_token));
             }
             Some(gate)
         }
@@ -605,7 +607,7 @@ async fn settle_committed(
             let alive = fiber.is_alive();
             fiber.slot.abandon();
             if alive {
-                fiber.creation_pending.store(false, Ordering::SeqCst);
+                fiber.runtime_flags.clear(super::FiberRuntimeFlags::CREATION_PENDING);
                 #[cfg(test)]
                 probe_handoff(HandoffPhase::AfterRecheck, contract).await;
                 guard.disarm();
@@ -618,7 +620,7 @@ async fn settle_committed(
         }
         InitialOutcome::Failed(failure) => {
             if retain_initial_failure {
-                fiber.creation_pending.store(false, Ordering::SeqCst);
+                fiber.runtime_flags.clear(super::FiberRuntimeFlags::CREATION_PENDING);
                 guard.disarm();
                 return Ok(RetainedSpawnOutcome::Failed {
                     handle: fiber_handle,

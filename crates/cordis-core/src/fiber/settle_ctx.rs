@@ -10,7 +10,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
-use super::{Fiber, LifecycleOperation, LifecycleRecursion};
+use super::{Fiber, FiberRuntimeFlags, LifecycleOperation, LifecycleRecursion};
 
 tokio::task_local! {
     static SETTLE_CTX: RefCell<SettleCtx>;
@@ -56,7 +56,7 @@ pub(crate) struct SettleCtx {
 fn run_task_wait_is_doomed(fiber: &Fiber, operation: LifecycleOperation) -> bool {
     match operation {
         LifecycleOperation::Ready | LifecycleOperation::WaitState => {
-            fiber.draining.load(Ordering::SeqCst)
+            fiber.runtime_flags.contains(FiberRuntimeFlags::DRAINING)
         }
         LifecycleOperation::Restart
         | LifecycleOperation::Update
@@ -126,7 +126,16 @@ impl Drop for SettleFrameGuard {
     fn drop(&mut self) {
         self.frame.deactivate();
         if self.pop_nested {
-            let _ = SETTLE_CTX.try_with(|cell| cell.borrow_mut().settling.pop());
+            let _ = SETTLE_CTX.try_with(|cell| {
+                let mut ctx = cell.borrow_mut();
+                if let Some(idx) = ctx
+                    .settling
+                    .iter()
+                    .rposition(|entry| Arc::ptr_eq(&entry.active, &self.frame.active))
+                {
+                    ctx.settling.remove(idx);
+                }
+            });
         }
     }
 }
@@ -201,7 +210,6 @@ mod tests {
     use std::cell::RefCell;
     use std::future::pending;
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
 
     const OPS: [LifecycleOperation; 7] = [
         LifecycleOperation::Ready,
@@ -267,11 +275,11 @@ mod tests {
             for operation in [LifecycleOperation::Ready, LifecycleOperation::WaitState] {
                 super::refuse_recursion(&a, operation).unwrap();
             }
-            a.draining.store(true, Ordering::SeqCst);
+            a.runtime_flags.set(super::FiberRuntimeFlags::DRAINING);
             for operation in [LifecycleOperation::Ready, LifecycleOperation::WaitState] {
                 refused(&a, operation);
             }
-            a.draining.store(false, Ordering::SeqCst);
+            a.runtime_flags.clear(super::FiberRuntimeFlags::DRAINING);
         })
         .await;
     }
@@ -280,7 +288,7 @@ mod tests {
     async fn attribution_survives_lifecycle_death_by_allocation_identity() {
         let a = fiber();
         let id = a.id().clone();
-        a.alive.store(false, Ordering::Relaxed);
+        a.terminal.mark_graph_terminal();
         super::bracket(a.clone(), async {
             for operation in OPS {
                 let error = super::refuse_recursion(&a, operation).unwrap_err();

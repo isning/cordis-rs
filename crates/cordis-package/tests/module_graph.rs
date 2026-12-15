@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use cordis_package::{
     ModuleEdgeKind, ModuleGraphBuilder, ModuleGraphError, ModuleGraphPhase,
-    ModuleGraphTerminalState, ModuleTarget, PackageReader,
+    ModuleGraphTerminalState, ModuleTarget, PackageReader, PackageSource,
 };
 
 fn fixture_root() -> PathBuf {
@@ -23,7 +23,7 @@ fn adversarial_root() -> PathBuf {
 fn prepares_unchanged_cycle_dynamic_and_tla_sources_once() {
     let root = fixture_root();
     let package = PackageReader::new()
-        .read_path(root.join("package.json"))
+        .read(PackageSource::path(&root.join("package.json")))
         .expect("the unchanged official fixture manifest parses");
     let graph = ModuleGraphBuilder::new()
         .build_from_entry(&package, &root, "./scenarios/modules.mjs")
@@ -86,7 +86,7 @@ fn prepares_unchanged_cycle_dynamic_and_tla_sources_once() {
 fn selects_the_existing_exact_export_and_preserves_external_edges() {
     let root = cordis_root();
     let package = PackageReader::new()
-        .read_path(root.join("package.json"))
+        .read(PackageSource::path(&root.join("package.json")))
         .expect("the unchanged Cordis manifest parses");
     let graph = ModuleGraphBuilder::new()
         .build_package_subpath(&package, &root, ".", ["import"])
@@ -111,7 +111,7 @@ fn selects_the_existing_exact_export_and_preserves_external_edges() {
 fn fails_closed_with_an_exact_phase_and_no_partial_graph() {
     let root = adversarial_root();
     let package = PackageReader::new()
-        .read_path(root.join("package.json"))
+        .read(PackageSource::path(&root.join("package.json")))
         .unwrap();
     let builder = ModuleGraphBuilder::new();
 
@@ -157,7 +157,7 @@ fn fails_closed_with_an_exact_phase_and_no_partial_graph() {
 fn exact_export_resolution_is_ordered_and_fail_closed() {
     let root = adversarial_root();
     let blocked = PackageReader::new()
-        .read(br#"{"name":"blocked","exports":{"import":null,"default":"./missing.mjs"}}"#)
+        .read(PackageSource::bytes(br#"{"name":"blocked","exports":{"import":null,"default":"./missing.mjs"}}"#))
         .unwrap();
     let error = ModuleGraphBuilder::new()
         .build_package_subpath(&blocked, &root, ".", ["import"])
@@ -166,7 +166,7 @@ fn exact_export_resolution_is_ordered_and_fail_closed() {
 
     let cordis_root = cordis_root();
     let cordis = PackageReader::new()
-        .read_path(cordis_root.join("package.json"))
+        .read(PackageSource::path(&cordis_root.join("package.json")))
         .unwrap();
     let pattern = ModuleGraphBuilder::new()
         .build_package_subpath(&cordis, &cordis_root, "./src/context", ["import"])
@@ -179,7 +179,7 @@ fn exact_export_resolution_is_ordered_and_fail_closed() {
 fn discovers_export_from_and_export_star_as_static_edges() {
     let root = adversarial_root();
     let package = PackageReader::new()
-        .read_path(root.join("package.json"))
+        .read(PackageSource::path(&root.join("package.json")))
         .unwrap();
     let graph = ModuleGraphBuilder::new()
         .build_from_entry(&package, &root, "./exports.mjs")
@@ -193,4 +193,30 @@ fn discovers_export_from_and_export_star_as_static_edges() {
             && edge.specifier() == "./exported.mjs"
             && matches!(edge.target(), ModuleTarget::Internal(id) if id.as_str() == "./exported.mjs")
     }));
+}
+
+#[test]
+fn nested_conditional_export_falls_back_on_inner_no_match() {
+    let root = adversarial_root();
+    let package = PackageReader::new()
+        .read(PackageSource::bytes(
+            br#"{
+                "name": "nested-fallback",
+                "type": "module",
+                "exports": {
+                    ".": {
+                        "import": {
+                            "browser": "./missing.mjs"
+                        },
+                        "default": "./exported.mjs"
+                    }
+                }
+            }"#,
+        ))
+        .expect("read manifest");
+
+    let graph = ModuleGraphBuilder::new()
+        .build_package_subpath(&package, &root, ".", ["import"])
+        .expect("inner NoMatch must fall back to sibling default branch");
+    assert_eq!(graph.entry().as_str(), "./exported.mjs");
 }

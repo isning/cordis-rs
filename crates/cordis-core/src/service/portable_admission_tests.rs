@@ -841,7 +841,7 @@ async fn retirement_joins_the_provider_claimed_effect_return() {
         proceed: tokio::sync::Notify::new(),
     });
     completion.install_test_completion_hook(hook.clone());
-    let token = crate::gated::push_gated(root.fiber(), cleanup, &mut crate::gated::NoPublish)
+    let (token, ()) = crate::gated::push_gated(root.fiber(), cleanup, &mut crate::gated::NoPublish)
         .expect("root admits the portable callback cleanup");
     let provider_claim = root.fiber().remove_disposable(token).unwrap();
     let provider = tokio::spawn(async move {

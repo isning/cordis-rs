@@ -9,7 +9,7 @@ use super::types::{
 pub(crate) type ErasedPrefixWireListener =
     Arc<dyn Fn(&str, OpaqueWirePayload) -> CallbackFuture + Send + Sync>;
 use crate::context::{Context, ScopeNode};
-use crate::gated::PublishStep;
+use crate::gated::{PublishRefused, PublishStep};
 use parking_lot::RwLock;
 use std::any::TypeId;
 use std::collections::HashMap;
@@ -288,12 +288,12 @@ pub(crate) enum HookLane {
     NativeOnly(HookKind),
     WireOnly {
         hook: HookKind,
-        codec_mask: u8,
+        codec_mask: crate::codec::WireCodecMask,
     },
     Dual {
         native: HookKind,
         wire: HookKind,
-        codec_mask: u8,
+        codec_mask: crate::codec::WireCodecMask,
     },
 }
 
@@ -324,7 +324,7 @@ impl HookLane {
     }
 
     #[inline]
-    pub(crate) fn wire_codec_mask(&self) -> Option<u8> {
+    pub(crate) fn wire_codec_mask(&self) -> Option<crate::codec::WireCodecMask> {
         match self {
             Self::NativeOnly(_) => None,
             Self::WireOnly { codec_mask, .. } | Self::Dual { codec_mask, .. } => Some(*codec_mask),
@@ -357,6 +357,7 @@ pub(crate) struct HookEntry {
     global: bool,
     pub(crate) scope: Option<Arc<ScopeNode>>,
     pub(crate) once: bool,
+    pub(crate) once_disposable: Option<Arc<crate::effect::OnceDisposableSlot>>,
     pub(crate) options: ListenerOptions,
     pub(crate) live: AtomicBool,
     pub(crate) lane: HookLane,
@@ -377,6 +378,9 @@ impl HookEntry {
             global: options.is_global(),
             scope: ctx.scope.clone(),
             once: options.is_once(),
+            once_disposable: options
+                .is_once()
+                .then(|| Arc::new(crate::effect::OnceDisposableSlot::default())),
             options,
             live: AtomicBool::new(true),
             lane,
@@ -424,7 +428,7 @@ struct EventBucket {
     epoch: u32,
     hooks: HookSlice,
     wire_only_hook_count: usize,
-    bucket_wire_codec_mask: u8,
+    bucket_wire_codec_mask: crate::codec::WireCodecMask,
 }
 
 impl Default for EventBucket {
@@ -434,7 +438,7 @@ impl Default for EventBucket {
             epoch: 0,
             hooks: empty_hook_slice(),
             wire_only_hook_count: 0,
-            bucket_wire_codec_mask: 0xFF,
+            bucket_wire_codec_mask: crate::codec::WireCodecMask::ALL,
         }
     }
 }
@@ -442,13 +446,13 @@ impl Default for EventBucket {
 impl EventBucket {
     fn recompute_wire_meta(&mut self) {
         let mut wire_only_count = 0usize;
-        let mut mask = 0xFFu8;
+        let mut mask = crate::codec::WireCodecMask::ALL;
         for entry in self.hooks.iter().flatten() {
             if entry.lane.is_wire_only() {
                 wire_only_count += 1;
             }
             if let Some(codec_mask) = entry.lane.wire_codec_mask() {
-                mask &= codec_mask;
+                mask = mask.intersection(codec_mask);
             }
         }
         self.wire_only_hook_count = wire_only_count;
@@ -535,19 +539,19 @@ impl EventStore {
     /// `Dual` listeners in `event_name`'s bucket (defaulting to `0xFF` when none
     /// are present) with zero heap allocation. `cordis-core` never interprets
     /// individual bits.
-    pub(crate) fn wire_codec_mask_by_str(&self, event_name: &str) -> u8 {
+    pub(crate) fn wire_codec_mask_by_str(&self, event_name: &str) -> crate::codec::WireCodecMask {
         let state = self.state.read();
         let lookup = super::types::EventNameLookup::new(event_name);
         let mut mask = state
             .hooks
             .get(&lookup as &dyn super::types::EventNameKey)
-            .map_or(0xFF, |bucket| bucket.bucket_wire_codec_mask);
+            .map_or(crate::codec::WireCodecMask::ALL, |bucket| bucket.bucket_wire_codec_mask);
         if !state.prefix_hooks.is_empty() {
             for (prefix, entry) in &state.prefix_hooks {
                 if event_name.starts_with(prefix.as_str())
                     && let Some(codec_mask) = entry.lane.wire_codec_mask()
                 {
-                    mask &= codec_mask;
+                    mask = mask.intersection(codec_mask);
                 }
             }
         }
@@ -685,6 +689,9 @@ impl EventStore {
         {
             return (false, ClaimedUnregistration::None);
         }
+        if let Some(slot) = &entry.once_disposable {
+            slot.reclaim();
+        }
         if matches!(entry.lane.wire_kind(), Some(HookKind::WirePrefix { .. })) {
             let removed = {
                 let mut state = self.state.write();
@@ -768,9 +775,9 @@ impl EventStore {
         routing: &Routing,
         operation: EventOperation,
         selection: Option<&[ListenerRegistrationId]>,
-        incoming_codec_bit: Option<u8>,
+        incoming_codec_bit: Option<crate::codec::WireCodecId>,
     ) -> Result<PreflightSnapshot, DispatchError> {
-        let mut bucket_wire_codec_mask = bucket.map_or(0xFF, |b| b.bucket_wire_codec_mask);
+        let mut bucket_wire_codec_mask = bucket.map_or(crate::codec::WireCodecMask::ALL, |b| b.bucket_wire_codec_mask);
 
         // Single-pass scan over `prefix_hooks`: O(1) zero-allocation skip when
         // empty, when explicit `selection` is active, or when no prefix matches.
@@ -780,7 +787,7 @@ impl EventStore {
             for (prefix, entry) in prefix_hooks {
                 if event_name.starts_with(prefix.as_str()) {
                     if let Some(codec_mask) = entry.lane.wire_codec_mask() {
-                        bucket_wire_codec_mask &= codec_mask;
+                        bucket_wire_codec_mask = bucket_wire_codec_mask.intersection(codec_mask);
                     }
                     if entry.prepend {
                         matched_prepend.push(entry);
@@ -793,7 +800,7 @@ impl EventStore {
         let matching_prefix_count = matched_prepend.len() + matched_append.len();
 
         if let Some(incoming_codec) = incoming_codec_bit
-            && (bucket_wire_codec_mask & incoming_codec) == 0
+            && !bucket_wire_codec_mask.contains(incoming_codec)
         {
             return Err(DispatchError::WireCodecUnsupported {
                 incoming_codec,
@@ -894,7 +901,7 @@ impl EventStore {
         routing: &Routing,
         operation: EventOperation,
         selection: Option<&[ListenerRegistrationId]>,
-        incoming_codec_bit: Option<u8>,
+        incoming_codec_bit: Option<crate::codec::WireCodecId>,
     ) -> Result<PreflightSnapshot, DispatchError> {
         // 1. Read fast path
         {
@@ -963,6 +970,9 @@ pub(crate) struct HookPublish {
 }
 
 impl PublishStep for HookPublish {
+    type Output = ();
+    type Error = PublishRefused;
+
     fn publish(&mut self) -> std::result::Result<(), crate::gated::PublishRefused> {
         // Leave a refused callback with the caller, which drops it after
         // releasing the generation gate and cleanup journal.
@@ -978,6 +988,9 @@ pub(crate) struct HookPrefixPublish {
 }
 
 impl PublishStep for HookPrefixPublish {
+    type Output = ();
+    type Error = PublishRefused;
+
     fn publish(&mut self) -> std::result::Result<(), crate::gated::PublishRefused> {
         self.store.add_prefix_reserved(&self.prefix, &mut self.hook)
     }
