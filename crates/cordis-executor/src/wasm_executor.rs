@@ -7,8 +7,14 @@
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::hash::Hash as _;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use sha2::Digest as _;
 
 use cordis_core::event::{
     DispatchError, ListenerOptions, OpaqueWirePayload, QueryOutcome, Routing, WireBytes, mapper,
@@ -22,6 +28,7 @@ use thiserror::Error;
 // Wasmtime `Store` async invocations require holding exclusive store access across `.await`.
 #[allow(clippy::disallowed_types)]
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::Semaphore;
 use cordis_plugin_abi::c_abi_v1::{
     CODEC_MASK_POLYGLOT, ERR_CODE_EVENT_CODEC_CHANGED, HANDLE_KIND_SCOPE,
     HANDLE_KIND_SERVICE_REALM, OP_CALL_SERVICE, OP_EMIT_EVENT, OP_PROVIDE_SERVICE,
@@ -31,7 +38,7 @@ use cordis_plugin_abi::c_abi_v1::{
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{
     Caller, Config, Engine, Linker as CoreLinker, Memory, Module, Store, StoreLimits,
-    StoreLimitsBuilder, TypedFunc,
+    StoreLimitsBuilder, TypedFunc, UpdateDeadline,
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
@@ -172,6 +179,21 @@ pub enum WasmLoadError {
     },
 }
 
+/// Default per-plugin linear memory cap in the low-footprint profile (2 MiB).
+const DEFAULT_LOW_FOOTPRINT_MEMORY_BYTES: usize = 2 * 1024 * 1024;
+/// Default host async stack size per concurrent Wasm fiber (256 KiB).
+const DEFAULT_ASYNC_STACK_SIZE_BYTES: usize = 256 * 1024;
+/// Default guest Wasm stack cap (128 KiB, leaving 128 KiB hostcall headroom).
+const DEFAULT_MAX_WASM_STACK_BYTES: usize = 128 * 1024;
+/// Default maximum concurrent Wasm guest executions per executor.
+const DEFAULT_MAX_CONCURRENT_EXECUTIONS: usize = 32;
+/// Default background epoch ticker interval.
+const DEFAULT_EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(10);
+/// Default cooperative yield interval in epoch ticks.
+const DEFAULT_SOFT_YIELD_TICKS: u64 = 1;
+/// Default hard timeout deadline in epoch ticks.
+const DEFAULT_HARD_DEADLINE_TICKS: u64 = 50;
+
 /// Definition for one Wasm plugin (either a Wasm Component targeting
 /// `cordis:plugin@0.2.0` or a C-symbol Core Wasm Module targeting `c_abi_v1`)
 /// bound to [`WasmtimeExecutor`].
@@ -187,6 +209,8 @@ pub struct WasmComponentDefinition {
     inject: Vec<InjectSpec>,
     permission_checker: Option<Arc<PermissionChecker>>,
     host_env: BTreeMap<String, String>,
+    hibernatable: bool,
+    max_memory_bytes: Option<usize>,
 }
 
 impl WasmComponentDefinition {
@@ -211,6 +235,8 @@ impl WasmComponentDefinition {
             inject: Vec::new(),
             permission_checker: None,
             host_env: BTreeMap::new(),
+            hibernatable: false,
+            max_memory_bytes: None,
         })
     }
 
@@ -279,6 +305,32 @@ impl WasmComponentDefinition {
     /// Return the declared capability grants.
     pub fn granted_capabilities(&self) -> &[WasmCapabilityGrant] {
         &self.granted_capabilities
+    }
+
+    /// Opt this plugin into idle `Store` hibernation.
+    ///
+    /// Hibernation only takes effect if the plugin ALSO exports a WIT
+    /// `rehydrate()` entrypoint; non-hibernatable stateful plugins are never
+    /// evicted.
+    pub fn with_hibernatable(mut self, hibernatable: bool) -> Self {
+        self.hibernatable = hibernatable;
+        self
+    }
+
+    /// Return whether this plugin declared `hibernatable = true`.
+    pub fn is_hibernatable(&self) -> bool {
+        self.hibernatable
+    }
+
+    /// Override the linear memory ceiling (in bytes) for this plugin's `Store`.
+    pub fn with_max_memory_bytes(mut self, max_memory_bytes: usize) -> Self {
+        self.max_memory_bytes = Some(max_memory_bytes);
+        self
+    }
+
+    /// Return the optional per-plugin linear memory ceiling override.
+    pub fn max_memory_bytes(&self) -> Option<usize> {
+        self.max_memory_bytes
     }
 }
 
@@ -434,18 +486,281 @@ fn transcode_event_payload(
     }))
 }
 
+struct Sha256StdHasher(sha2::Sha256);
+
+impl std::hash::Hasher for Sha256StdHasher {
+    fn finish(&self) -> u64 {
+        0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+}
+
+fn content_hash_bytes(wasm_bytes: &[u8]) -> [u8; 32] {
+    sha2::Sha256::digest(wasm_bytes).into()
+}
+
+fn cwasm_cache_key(engine: &Engine, kind: WasmArtifactKind, wasm_bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256StdHasher(sha2::Sha256::new());
+    match kind {
+        WasmArtifactKind::Component => hasher.0.update(b"cordis:cwasm:component:v1 "),
+        WasmArtifactKind::CoreModule => hasher.0.update(b"cordis:cwasm:module:v1 "),
+    }
+    engine.precompile_compatibility_hash().hash(&mut hasher);
+    hasher.0.update(b" ");
+    hasher.0.update(wasm_bytes);
+    hasher.0.finalize().into()
+}
+
+fn hex_encode_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid(2)` is an infallible POSIX syscall with no preconditions.
+    unsafe { geteuid() }
+}
+
+fn validate_cwasm_cache_dir_impl(dir: &Path) -> Result<(), WasmLoadError> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() {
+        return Err(WasmLoadError::Engine(format!(
+            "cwasm cache directory `{}` must not be a symlink",
+            dir.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(WasmLoadError::Engine(format!(
+            "cwasm cache path `{}` is not a directory",
+            dir.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let euid = current_euid();
+        if meta.uid() != euid {
+            return Err(WasmLoadError::Engine(format!(
+                "cwasm cache directory `{}` is owned by uid {}, expected euid {euid}",
+                dir.display(),
+                meta.uid()
+            )));
+        }
+        let mode = meta.mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(WasmLoadError::Engine(format!(
+                "cwasm cache directory `{}` has insecure permissions {mode:#05o} (must be 0o700 owner-only)",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_cwasm_cache_file_impl(path: &Path) -> Result<(), WasmLoadError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(WasmLoadError::Engine(format!(
+            "cwasm cache file `{}` must not be a symlink",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(WasmLoadError::Engine(format!(
+            "cwasm cache entry `{}` is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let euid = current_euid();
+        if meta.uid() != euid {
+            return Err(WasmLoadError::Engine(format!(
+                "cwasm cache file `{}` is owned by uid {}, expected euid {euid}",
+                path.display(),
+                meta.uid()
+            )));
+        }
+        let mode = meta.mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(WasmLoadError::Engine(format!(
+                "cwasm cache file `{}` has insecure permissions {mode:#05o} (must be owner-only)",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_cwasm_cache_dir_impl(dir: &Path) -> Result<(), WasmLoadError> {
+    if !dir.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    validate_cwasm_cache_dir_impl(dir)
+}
+
+static NEXT_CWASM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn write_cwasm_atomic(dir: &Path, final_path: &Path, bytes: &[u8]) -> Result<(), WasmLoadError> {
+    ensure_cwasm_cache_dir_impl(dir)?;
+    let seq = NEXT_CWASM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".tmp-{}-{seq}.cwasm", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        drop(file);
+        std::fs::rename(&tmp_path, final_path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(WasmLoadError::Io(err));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct CwasmCacheStats {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    rejections: AtomicU64,
+}
+
+#[derive(Clone)]
+enum CompiledWasmArtifact {
+    Component(Arc<Component>),
+    CoreModule(Arc<Module>),
+}
+
+enum RehydrateExport {
+    ResultVoid(wasmtime::component::TypedFunc<(), (Result<(), WitPluginError>,)>),
+    Void(wasmtime::component::TypedFunc<(), ()>),
+}
+
+fn find_rehydrate_export(
+    store: &mut Store<WasmStoreState>,
+    instance: &wasmtime::component::Instance,
+) -> Option<RehydrateExport> {
+    if let Some(iface_idx) = instance.get_export_index(&mut *store, None, "cordis:plugin/guest@0.2.0")
+        && let Some(fn_idx) = instance.get_export_index(&mut *store, Some(&iface_idx), "rehydrate")
+    {
+        if let Ok(f) = instance.get_typed_func::<(), (Result<(), WitPluginError>,)>(&mut *store, &fn_idx) {
+            return Some(RehydrateExport::ResultVoid(f));
+        }
+        if let Ok(f) = instance.get_typed_func::<(), ()>(&mut *store, &fn_idx) {
+            return Some(RehydrateExport::Void(f));
+        }
+    }
+    if let Some(fn_idx) = instance.get_export_index(&mut *store, None, "rehydrate") {
+        if let Ok(f) = instance.get_typed_func::<(), (Result<(), WitPluginError>,)>(&mut *store, &fn_idx) {
+            return Some(RehydrateExport::ResultVoid(f));
+        }
+        if let Ok(f) = instance.get_typed_func::<(), ()>(&mut *store, &fn_idx) {
+            return Some(RehydrateExport::Void(f));
+        }
+    }
+    None
+}
+
+struct WasmHibernationBlueprint {
+    engine: Arc<Engine>,
+    component: Arc<Component>,
+    component_linker: Arc<Linker<WasmStoreState>>,
+    generation_id: u64,
+    context: ForeignContext,
+    grants: Vec<WasmCapabilityGrant>,
+    #[allow(clippy::disallowed_types)]
+    live_slot: Weak<AsyncMutex<WasmSlotState>>,
+    retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
+    codec_cache: Arc<PortableCodecCache>,
+    live_stores: Arc<AtomicUsize>,
+    limits: WasmResourceLimits,
+    metrics: Arc<ExecutorMetrics>,
+    permission_checker: Option<Arc<PermissionChecker>>,
+    host_env: BTreeMap<String, String>,
+    mirrored_epoch: Arc<AtomicU64>,
+    soft_yield_ticks: u64,
+    execution_semaphore: Arc<Semaphore>,
+}
+
 struct WasmLiveStore {
     store: Store<WasmStoreState>,
     bindings: wit_bindings::Plugin,
+    hibernation_blueprint: Option<Box<WasmHibernationBlueprint>>,
+}
+
+enum WasmSlotState {
+    Live(WasmLiveStore),
+    Hibernated(Box<WasmHibernationBlueprint>),
+    Closed,
 }
 
 #[allow(clippy::disallowed_types)]
-type SharedLiveSlot = Arc<AsyncMutex<Option<WasmLiveStore>>>;
+type SharedLiveSlot = Arc<AsyncMutex<WasmSlotState>>;
 
-/// Cancellation-safe RAII guard around an async Wasm store lock: if the host
-/// future is cancelled/dropped mid-guest-call before `disarm()` is invoked,
-/// the Store is immediately cleared (`*guard = None`) so zero Stores remain
-/// poisoned or leaked.
+/// Cancellation-safe RAII guard around an async Wasm component store lock:
+/// if the host future is cancelled/dropped mid-guest-call before `disarm()` is
+/// invoked, the slot is immediately closed (`*guard = WasmSlotState::Closed`)
+/// so zero Stores remain poisoned or leaked.
+struct WasmComponentSlotCancelGuard<'a> {
+    guard: tokio::sync::MutexGuard<'a, WasmSlotState>,
+    completed: bool,
+}
+
+impl<'a> WasmComponentSlotCancelGuard<'a> {
+    fn new(guard: tokio::sync::MutexGuard<'a, WasmSlotState>) -> Self {
+        Self {
+            guard,
+            completed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for WasmComponentSlotCancelGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            *self.guard = WasmSlotState::Closed;
+        }
+    }
+}
+
+/// Cancellation-safe RAII guard around an async Core Wasm store lock.
 struct WasmSlotCancelGuard<'a, T> {
     guard: tokio::sync::MutexGuard<'a, Option<T>>,
     completed: bool,
@@ -482,9 +797,34 @@ fn build_store_limits(limits: &WasmResourceLimits) -> StoreLimits {
         .build()
 }
 
-fn apply_store_quotas<T>(
+trait EpochDeadlineState {
+    fn hard_deadline_epoch(&self) -> u64;
+    fn soft_yield_ticks(&self) -> u64;
+    fn set_epoch_deadlines(&mut self, hard_deadline_epoch: u64, soft_yield_ticks: u64);
+}
+
+fn install_dual_threshold_epoch_callback<T: EpochDeadlineState + 'static>(
+    store: &mut Store<T>,
+    mirrored_epoch: Arc<AtomicU64>,
+) {
+    store.epoch_deadline_callback(move |store_ctx| {
+        let current = mirrored_epoch.load(Ordering::Acquire);
+        let data = store_ctx.data();
+        if current >= data.hard_deadline_epoch() {
+            Err(wasmtime::format_err!("wasm execution deadline exceeded"))
+        } else {
+            let remaining = data.hard_deadline_epoch().saturating_sub(current);
+            let next_yield = data.soft_yield_ticks().min(remaining).max(1);
+            Ok(UpdateDeadline::Yield(next_yield))
+        }
+    });
+}
+
+fn apply_store_quotas<T: EpochDeadlineState>(
     store: &mut Store<T>,
     limits: &WasmResourceLimits,
+    mirrored_epoch: &AtomicU64,
+    soft_yield_ticks: u64,
 ) -> Result<(), WasmLoadError> {
     if let Some(fuel) = limits.fuel_budget {
         store
@@ -502,20 +842,139 @@ fn apply_store_quotas<T>(
                 WasmLoadError::Engine(format!("failed to set fuel_async_yield_interval: {e}"))
             })?;
     }
-    if let Some(ticks) = limits.epoch_deadline_ticks {
-        store.set_epoch_deadline(ticks);
-    }
+    arm_epoch_deadline(store, limits, mirrored_epoch, soft_yield_ticks);
     Ok(())
 }
 
-fn refill_store_quotas<T>(store: &mut Store<T>, limits: &WasmResourceLimits) {
+fn arm_epoch_deadline<T: EpochDeadlineState>(
+    store: &mut Store<T>,
+    limits: &WasmResourceLimits,
+    mirrored_epoch: &AtomicU64,
+    soft_yield_ticks: u64,
+) {
+    let hard_ticks = limits
+        .epoch_deadline_ticks
+        .unwrap_or(DEFAULT_HARD_DEADLINE_TICKS)
+        .max(1);
+    let soft_ticks = soft_yield_ticks.clamp(1, hard_ticks);
+    let now = mirrored_epoch.load(Ordering::Acquire);
+    store
+        .data_mut()
+        .set_epoch_deadlines(now.saturating_add(hard_ticks), soft_ticks);
+    store.set_epoch_deadline(soft_ticks);
+}
+
+fn refill_store_quotas<T: EpochDeadlineState>(
+    store: &mut Store<T>,
+    limits: &WasmResourceLimits,
+    mirrored_epoch: &AtomicU64,
+    soft_yield_ticks: u64,
+) {
     if let Some(fuel) = limits.fuel_budget {
         let _ = store.set_fuel(fuel);
     } else if limits.fuel_async_yield_interval.is_some() {
         let _ = store.set_fuel(u64::MAX);
     }
-    if let Some(ticks) = limits.epoch_deadline_ticks {
-        store.set_epoch_deadline(ticks);
+    arm_epoch_deadline(store, limits, mirrored_epoch, soft_yield_ticks);
+}
+
+async fn ensure_live_component_store<'a>(
+    slot_state: &'a mut WasmSlotState,
+    slot_id: usize,
+) -> Result<&'a mut WasmLiveStore, Result<WitPluginError, String>> {
+    if matches!(slot_state, WasmSlotState::Hibernated(_)) {
+        let WasmSlotState::Hibernated(bp) =
+            std::mem::replace(slot_state, WasmSlotState::Closed)
+        else {
+            unreachable!();
+        };
+        let wasi_ctx = match bp.permission_checker.clone() {
+            Some(checker) => crate::wasi_permissions::build_confined_wasi_ctx(checker, &bp.host_env)
+                .map_err(|e| Err(format!("rehydrate wasi ctx failed: {e}")))?,
+            None => WasiCtxBuilder::new().build(),
+        };
+        bp.live_stores.fetch_add(1, Ordering::AcqRel);
+        let state = WasmStoreState {
+            generation_id: bp.generation_id,
+            context: bp.context.clone(),
+            grants: bp.grants.clone(),
+            live_slot: Weak::clone(&bp.live_slot),
+            retained: Arc::clone(&bp.retained),
+            next_listener_id: AtomicU32::new(0),
+            codec_cache: Arc::clone(&bp.codec_cache),
+            next_handle_id: AtomicU64::new(1),
+            realm_handles: SyncMutex::new(HashMap::new()),
+            scope_handles: SyncMutex::new(HashMap::new()),
+            derived_contexts: SyncMutex::new(HashMap::new()),
+            live_stores: Arc::clone(&bp.live_stores),
+            limits: bp.limits.clone(),
+            metrics: Arc::clone(&bp.metrics),
+            store_limits: build_store_limits(&bp.limits),
+            wasi_ctx,
+            resource_table: ResourceTable::new(),
+            mirrored_epoch: Arc::clone(&bp.mirrored_epoch),
+            soft_yield_ticks: bp.soft_yield_ticks,
+            hard_deadline_epoch: u64::MAX,
+            execution_semaphore: Arc::clone(&bp.execution_semaphore),
+        };
+        let mut store = Store::new(&bp.engine, state);
+        store.limiter(|s| &mut s.store_limits);
+        install_dual_threshold_epoch_callback(&mut store, Arc::clone(&bp.mirrored_epoch));
+        apply_store_quotas(&mut store, &bp.limits, &bp.mirrored_epoch, bp.soft_yield_ticks)
+            .map_err(|e| Err(e.to_string()))?;
+
+        let instance = bp
+            .component_linker
+            .instantiate_async(&mut store, &bp.component)
+            .await
+            .map_err(|e| {
+                bp.metrics.record_trap();
+                Err(format!("rehydrate instantiate failed: {e}"))
+            })?;
+        let bindings = wit_bindings::Plugin::new(&mut store, &instance).map_err(|e| {
+            bp.metrics.record_trap();
+            Err(format!("rehydrate bind failed: {e}"))
+        })?;
+        let Some(rehydrate_export) = find_rehydrate_export(&mut store, &instance) else {
+            return Err(Err(
+                "hibernated component no longer exports `rehydrate`".to_owned(),
+            ));
+        };
+        let rehydrate_res = match rehydrate_export {
+            RehydrateExport::ResultVoid(func) => {
+                match with_active_wasm_slot(slot_id, func.call_async(&mut store, ())).await {
+                    Ok((Ok(()),)) => Ok(()),
+                    Ok((Err(plugin_err),)) => Err(Ok(plugin_err)),
+                    Err(trap) => {
+                        bp.metrics.record_trap();
+                        Err(Err(format!("rehydrate trapped: {trap}")))
+                    }
+                }
+            }
+            RehydrateExport::Void(func) => {
+                match with_active_wasm_slot(slot_id, func.call_async(&mut store, ())).await {
+                    Ok(()) => Ok(()),
+                    Err(trap) => {
+                        bp.metrics.record_trap();
+                        Err(Err(format!("rehydrate trapped: {trap}")))
+                    }
+                }
+            }
+        };
+        if let Err(err) = rehydrate_res {
+            return Err(err);
+        }
+        *slot_state = WasmSlotState::Live(WasmLiveStore {
+            store,
+            bindings,
+            hibernation_blueprint: Some(bp),
+        });
+    }
+
+    match slot_state {
+        WasmSlotState::Live(live) => Ok(live),
+        WasmSlotState::Hibernated(_) => unreachable!(),
+        WasmSlotState::Closed => Err(Err("wasm store is no longer live".to_owned())),
     }
 }
 
@@ -524,7 +983,7 @@ struct WasmStoreState {
     context: ForeignContext,
     grants: Vec<WasmCapabilityGrant>,
     #[allow(clippy::disallowed_types)]
-    live_slot: Weak<AsyncMutex<Option<WasmLiveStore>>>,
+    live_slot: Weak<AsyncMutex<WasmSlotState>>,
     retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
     next_listener_id: AtomicU32,
     codec_cache: Arc<PortableCodecCache>,
@@ -538,6 +997,25 @@ struct WasmStoreState {
     store_limits: StoreLimits,
     wasi_ctx: WasiCtx,
     resource_table: ResourceTable,
+    mirrored_epoch: Arc<AtomicU64>,
+    soft_yield_ticks: u64,
+    hard_deadline_epoch: u64,
+    execution_semaphore: Arc<Semaphore>,
+}
+
+impl EpochDeadlineState for WasmStoreState {
+    fn hard_deadline_epoch(&self) -> u64 {
+        self.hard_deadline_epoch
+    }
+
+    fn soft_yield_ticks(&self) -> u64 {
+        self.soft_yield_ticks
+    }
+
+    fn set_epoch_deadlines(&mut self, hard_deadline_epoch: u64, soft_yield_ticks: u64) {
+        self.hard_deadline_epoch = hard_deadline_epoch;
+        self.soft_yield_ticks = soft_yield_ticks;
+    }
 }
 
 impl WasiView for WasmStoreState {
@@ -607,6 +1085,9 @@ impl wit_host::Host for WasmStoreState {
         let live_slot = self.live_slot.clone();
         let limits = self.limits.clone();
         let metrics = Arc::clone(&self.metrics);
+        let mirrored_epoch = Arc::clone(&self.mirrored_epoch);
+        let soft_yield_ticks = self.soft_yield_ticks;
+        let execution_semaphore = Arc::clone(&self.execution_semaphore);
 
         let publication = provide_codec_service(
             &self.context,
@@ -617,6 +1098,8 @@ impl wit_host::Host for WasmStoreState {
                 let live_slot = live_slot.clone();
                 let limits = limits.clone();
                 let metrics = Arc::clone(&metrics);
+                let mirrored_epoch = Arc::clone(&mirrored_epoch);
+                let execution_semaphore = Arc::clone(&execution_semaphore);
                 Box::pin(async move {
                     let _call_guard = CallDurationGuard::start(Arc::clone(&metrics));
                     let Some(slot) = live_slot.upgrade() else {
@@ -636,17 +1119,37 @@ impl wit_host::Host for WasmStoreState {
                             receipt: None,
                         });
                     }
-                    let mut slot_guard = WasmSlotCancelGuard::new(slot.lock().await);
-                    let Some(live) = slot_guard.guard.as_mut() else {
-                        slot_guard.disarm();
+                    let Ok(_exec_permit) = execution_semaphore.acquire().await else {
                         metrics.record_error();
                         return Err(PortableServiceFailure {
-                            code: "cordis/stale-generation".into(),
-                            message: "wasm store is no longer live".into(),
+                            code: "cordis/executor-closed".into(),
+                            message: "wasm execution semaphore closed".into(),
                             receipt: None,
                         });
                     };
-                    refill_store_quotas(&mut live.store, &limits);
+                    let mut slot_guard = WasmComponentSlotCancelGuard::new(slot.lock().await);
+                    let live = match ensure_live_component_store(&mut slot_guard.guard, slot_id).await {
+                        Ok(live) => live,
+                        Err(Ok(err)) => {
+                            slot_guard.disarm();
+                            metrics.record_error();
+                            return Err(PortableServiceFailure {
+                                code: err.code,
+                                message: err.message,
+                                receipt: None,
+                            });
+                        }
+                        Err(Err(msg)) => {
+                            slot_guard.disarm();
+                            metrics.record_error();
+                            return Err(PortableServiceFailure {
+                                code: "cordis/stale-generation".into(),
+                                message: msg,
+                                receipt: None,
+                            });
+                        }
+                    };
+                    refill_store_quotas(&mut live.store, &limits, &mirrored_epoch, soft_yield_ticks);
                     let envelope = WitServiceEnvelope {
                         codec: dual_codec_to_wit(request.codec),
                         method: request.method,
@@ -680,7 +1183,7 @@ impl wit_host::Host for WasmStoreState {
                             // Drop trapped Store immediately so zero Stores leak.
                             metrics.record_trap();
                             metrics.record_error();
-                            *slot_guard.guard = None;
+                            *slot_guard.guard = WasmSlotState::Closed;
                             slot_guard.disarm();
                             Err(PortableServiceFailure {
                                 code: "cordis/wasm-trap".into(),
@@ -811,6 +1314,9 @@ impl wit_host::Host for WasmStoreState {
         let live_slot = self.live_slot.clone();
         let limits = self.limits.clone();
         let metrics = Arc::clone(&self.metrics);
+        let mirrored_epoch = Arc::clone(&self.mirrored_epoch);
+        let soft_yield_ticks = self.soft_yield_ticks;
+        let execution_semaphore = Arc::clone(&self.execution_semaphore);
         let target_name = event_name.clone();
         let opts = if global {
             ListenerOptions::default().global()
@@ -833,6 +1339,8 @@ impl wit_host::Host for WasmStoreState {
                     let live_slot = live_slot.clone();
                     let limits = limits.clone();
                     let metrics = Arc::clone(&metrics);
+                    let mirrored_epoch = Arc::clone(&mirrored_epoch);
+                    let execution_semaphore = Arc::clone(&execution_semaphore);
                     let target_name = target_name.clone();
                     let preferred_codecs = preferred_codecs.clone();
                     async move {
@@ -846,12 +1354,22 @@ impl wit_host::Host for WasmStoreState {
                                     .into(),
                             ));
                         }
-                        let mut slot_guard = WasmSlotCancelGuard::new(slot.lock().await);
-                        let Some(live) = slot_guard.guard.as_mut() else {
-                            slot_guard.disarm();
+                        let Ok(_exec_permit) = execution_semaphore.acquire().await else {
                             return Ok(());
                         };
-                        refill_store_quotas(&mut live.store, &limits);
+                        let mut slot_guard = WasmComponentSlotCancelGuard::new(slot.lock().await);
+                        let live = match ensure_live_component_store(&mut slot_guard.guard, slot_id).await {
+                            Ok(live) => live,
+                            Err(Ok(err)) => {
+                                slot_guard.disarm();
+                                return Err(WasmEventError(err.message));
+                            }
+                            Err(Err(_)) => {
+                                slot_guard.disarm();
+                                return Ok(());
+                            }
+                        };
+                        refill_store_quotas(&mut live.store, &limits, &mirrored_epoch, soft_yield_ticks);
                         let incoming_codec =
                             CodecId::from_bit(payload.codec).unwrap_or(CodecId::Json);
                         let (codec, encoded) = if preferred_codecs.is_empty()
@@ -897,7 +1415,7 @@ impl wit_host::Host for WasmStoreState {
                             }
                             Err(trap) => {
                                 metrics.record_trap();
-                                *slot_guard.guard = None;
+                                *slot_guard.guard = WasmSlotState::Closed;
                                 slot_guard.disarm();
                                 Err(WasmEventError(trap.to_string()))
                             }
@@ -914,6 +1432,8 @@ impl wit_host::Host for WasmStoreState {
                     let live_slot = live_slot.clone();
                     let limits = limits.clone();
                     let metrics = Arc::clone(&metrics);
+                    let mirrored_epoch = Arc::clone(&mirrored_epoch);
+                    let execution_semaphore = Arc::clone(&execution_semaphore);
                     let target_name = target_name.clone();
                     let preferred_codecs = preferred_codecs.clone();
                     async move {
@@ -927,12 +1447,22 @@ impl wit_host::Host for WasmStoreState {
                                     .into(),
                             ));
                         }
-                        let mut slot_guard = WasmSlotCancelGuard::new(slot.lock().await);
-                        let Some(live) = slot_guard.guard.as_mut() else {
-                            slot_guard.disarm();
+                        let Ok(_exec_permit) = execution_semaphore.acquire().await else {
                             return Ok(None);
                         };
-                        refill_store_quotas(&mut live.store, &limits);
+                        let mut slot_guard = WasmComponentSlotCancelGuard::new(slot.lock().await);
+                        let live = match ensure_live_component_store(&mut slot_guard.guard, slot_id).await {
+                            Ok(live) => live,
+                            Err(Ok(err)) => {
+                                slot_guard.disarm();
+                                return Err(WasmEventError(err.message));
+                            }
+                            Err(Err(_)) => {
+                                slot_guard.disarm();
+                                return Ok(None);
+                            }
+                        };
+                        refill_store_quotas(&mut live.store, &limits, &mirrored_epoch, soft_yield_ticks);
                         let incoming_codec =
                             CodecId::from_bit(payload.codec).unwrap_or(CodecId::Json);
                         let (codec, encoded) = if preferred_codecs.is_empty()
@@ -987,7 +1517,7 @@ impl wit_host::Host for WasmStoreState {
                             }
                             Err(trap) => {
                                 metrics.record_trap();
-                                *slot_guard.guard = None;
+                                *slot_guard.guard = WasmSlotState::Closed;
                                 slot_guard.disarm();
                                 Err(WasmEventError(trap.to_string()))
                             }
@@ -1004,6 +1534,8 @@ impl wit_host::Host for WasmStoreState {
                     let live_slot = live_slot.clone();
                     let limits = limits.clone();
                     let metrics = Arc::clone(&metrics);
+                    let mirrored_epoch = Arc::clone(&mirrored_epoch);
+                    let execution_semaphore = Arc::clone(&execution_semaphore);
                     let target_name = target_name.clone();
                     let preferred_codecs = preferred_codecs.clone();
                     async move {
@@ -1017,12 +1549,22 @@ impl wit_host::Host for WasmStoreState {
                                     .into(),
                             ));
                         }
-                        let mut slot_guard = WasmSlotCancelGuard::new(slot.lock().await);
-                        let Some(live) = slot_guard.guard.as_mut() else {
-                            slot_guard.disarm();
+                        let Ok(_exec_permit) = execution_semaphore.acquire().await else {
                             return Ok(payload);
                         };
-                        refill_store_quotas(&mut live.store, &limits);
+                        let mut slot_guard = WasmComponentSlotCancelGuard::new(slot.lock().await);
+                        let live = match ensure_live_component_store(&mut slot_guard.guard, slot_id).await {
+                            Ok(live) => live,
+                            Err(Ok(err)) => {
+                                slot_guard.disarm();
+                                return Err(WasmEventError(err.message));
+                            }
+                            Err(Err(_)) => {
+                                slot_guard.disarm();
+                                return Ok(payload);
+                            }
+                        };
+                        refill_store_quotas(&mut live.store, &limits, &mirrored_epoch, soft_yield_ticks);
                         let incoming_codec =
                             CodecId::from_bit(payload.codec).unwrap_or(CodecId::Json);
                         let (codec, encoded) = if preferred_codecs.is_empty()
@@ -1077,7 +1619,7 @@ impl wit_host::Host for WasmStoreState {
                             }
                             Err(trap) => {
                                 metrics.record_trap();
-                                *slot_guard.guard = None;
+                                *slot_guard.guard = WasmSlotState::Closed;
                                 slot_guard.disarm();
                                 Err(WasmEventError(trap.to_string()))
                             }
@@ -1426,6 +1968,25 @@ struct CoreWasmStoreState {
     limits: WasmResourceLimits,
     metrics: Arc<ExecutorMetrics>,
     store_limits: StoreLimits,
+    mirrored_epoch: Arc<AtomicU64>,
+    soft_yield_ticks: u64,
+    hard_deadline_epoch: u64,
+    execution_semaphore: Arc<Semaphore>,
+}
+
+impl EpochDeadlineState for CoreWasmStoreState {
+    fn hard_deadline_epoch(&self) -> u64 {
+        self.hard_deadline_epoch
+    }
+
+    fn soft_yield_ticks(&self) -> u64 {
+        self.soft_yield_ticks
+    }
+
+    fn set_epoch_deadlines(&mut self, hard_deadline_epoch: u64, soft_yield_ticks: u64) {
+        self.hard_deadline_epoch = hard_deadline_epoch;
+        self.soft_yield_ticks = soft_yield_ticks;
+    }
 }
 
 impl Drop for CoreWasmStoreState {
@@ -1497,39 +2058,33 @@ fn psf(code: &str, message: impl Into<String>) -> PortableServiceFailure {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn activate_core_wasm_module(
-    engine: Arc<Engine>,
-    live_stores: Arc<AtomicUsize>,
-    limits: WasmResourceLimits,
-    metrics: Arc<ExecutorMetrics>,
-    wasm_bytes: Arc<[u8]>,
-    grants: Vec<WasmCapabilityGrant>,
-    config_bytes: Vec<u8>,
-    core_live_slot: SharedCoreLiveSlot,
-    retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
-    context: ForeignContext,
-) -> Result<(), WasmLoadError> {
-    let module = Module::new(&engine, &wasm_bytes)
-        .map_err(|e| WasmLoadError::InvalidBinary(format!("core wasm compile failed: {e:#}")))?;
-
-    async fn free_core_buffers(
-        slot_id: usize,
-        live: &mut CoreWasmLiveStore,
-        buffers: &[(i32, i32)],
-    ) -> bool {
-        for &(ptr, len) in buffers {
-            if with_active_wasm_slot(slot_id, live.free.call_async(&mut live.store, (ptr, len)))
-                .await
-                .is_err()
-            {
-                return true;
-            }
+async fn free_core_buffers(
+    slot_id: usize,
+    live: &mut CoreWasmLiveStore,
+    buffers: &[(i32, i32)],
+) -> bool {
+    for &(ptr, len) in buffers {
+        if with_active_wasm_slot(slot_id, live.free.call_async(&mut live.store, (ptr, len)))
+            .await
+            .is_err()
+        {
+            return true;
         }
-        false
     }
+    false
+}
 
-    let mut linker: CoreLinker<CoreWasmStoreState> = CoreLinker::new(&engine);
+fn build_component_linker(engine: &Engine) -> Result<Arc<Linker<WasmStoreState>>, WasmLoadError> {
+    let mut linker: Linker<WasmStoreState> = Linker::new(engine);
+    wasmtime_wasi::p2::add_to_linker_async(&mut linker)
+        .map_err(|e| WasmLoadError::Engine(format!("{e:#}")))?;
+    wit_host::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+        .map_err(|e| WasmLoadError::Engine(format!("{e:#}")))?;
+    Ok(Arc::new(linker))
+}
+
+fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreState>>, WasmLoadError> {
+    let mut linker: CoreLinker<CoreWasmStoreState> = CoreLinker::new(engine);
     linker
         .func_wrap_async(
             "cordis",
@@ -1623,6 +2178,9 @@ async fn activate_core_wasm_module(
                     let limits_ref = caller.data().limits.clone();
                     let metrics_ref = Arc::clone(&caller.data().metrics);
                     let grants_ref = caller.data().grants.clone();
+                    let mirrored_epoch_ref = Arc::clone(&caller.data().mirrored_epoch);
+                    let soft_yield_ticks_ref = caller.data().soft_yield_ticks;
+                    let execution_semaphore_ref = Arc::clone(&caller.data().execution_semaphore);
                     // Hold any newly created `OP_PROVIDE_SERVICE` publication until
                     // the reply is successfully written back to guest memory so
                     // reply failures or traps roll back the publication automatically.
@@ -1648,6 +2206,8 @@ async fn activate_core_wasm_module(
                             let weak_for_svc = Weak::clone(&slot_weak);
                             let limits_for_svc = limits_ref.clone();
                             let metrics_for_svc = Arc::clone(&metrics_ref);
+                            let mirrored_epoch_for_svc = Arc::clone(&mirrored_epoch_ref);
+                            let execution_semaphore_for_svc = Arc::clone(&execution_semaphore_ref);
                             let contract = PortableContract::new(
                                 "cordis.portable",
                                 "codec-v1",
@@ -1667,6 +2227,8 @@ async fn activate_core_wasm_module(
                                     let svc_name = svc_name_owned.clone();
                                     let limits_for_svc = limits_for_svc.clone();
                                     let metrics_for_svc = Arc::clone(&metrics_for_svc);
+                                    let mirrored_epoch_for_svc = Arc::clone(&mirrored_epoch_for_svc);
+                                    let execution_semaphore_for_svc = Arc::clone(&execution_semaphore_for_svc);
                                     Box::pin(async move {
                                         let _call_guard =
                                             CallDurationGuard::start(Arc::clone(&metrics_for_svc));
@@ -1685,6 +2247,13 @@ async fn activate_core_wasm_module(
                                                 "reentrant call into Core Wasm instance is not supported",
                                             ));
                                         }
+                                        let Ok(_exec_permit) = execution_semaphore_for_svc.acquire().await else {
+                                            metrics_for_svc.record_error();
+                                            return Err(psf(
+                                                "cordis/executor-closed",
+                                                "Core Wasm execution semaphore closed",
+                                            ));
+                                        };
                                         let mut slot_guard = WasmSlotCancelGuard::new(slot_arc.lock().await);
                                         let Some(live) = slot_guard.guard.as_mut() else {
                                             slot_guard.disarm();
@@ -1702,7 +2271,12 @@ async fn activate_core_wasm_module(
                                                 "missing cordis_service_dispatch export",
                                             ));
                                         };
-                                        refill_store_quotas(&mut live.store, &limits_for_svc);
+                                        refill_store_quotas(
+                                            &mut live.store,
+                                            &limits_for_svc,
+                                            &mirrored_epoch_for_svc,
+                                            soft_yield_ticks_ref,
+                                        );
 
                                         let Ok(svc_len) = i32::try_from(svc_name.len()) else {
                                             slot_guard.disarm();
@@ -2192,7 +2766,30 @@ async fn activate_core_wasm_module(
             },
         )
         .map_err(|e| WasmLoadError::Engine(format!("core wasm link failed: {e:#}")))?;
+    Ok(Arc::new(linker))
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn activate_core_wasm_module(
+    engine: Arc<Engine>,
+    core_linker: Arc<CoreLinker<CoreWasmStoreState>>,
+    module: Arc<Module>,
+    live_stores: Arc<AtomicUsize>,
+    limits: WasmResourceLimits,
+    metrics: Arc<ExecutorMetrics>,
+    grants: Vec<WasmCapabilityGrant>,
+    config_bytes: Vec<u8>,
+    core_live_slot: SharedCoreLiveSlot,
+    retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
+    mirrored_epoch: Arc<AtomicU64>,
+    soft_yield_ticks: u64,
+    execution_semaphore: Arc<Semaphore>,
+    context: ForeignContext,
+) -> Result<(), WasmLoadError> {
+    let _exec_permit = execution_semaphore
+        .acquire()
+        .await
+        .map_err(|_| WasmLoadError::Engine("wasm execution semaphore closed".into()))?;
     live_stores.fetch_add(1, Ordering::AcqRel);
     struct DrainRetainedOnErr {
         retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
@@ -2220,19 +2817,24 @@ async fn activate_core_wasm_module(
         limits: limits.clone(),
         metrics: Arc::clone(&metrics),
         store_limits: build_store_limits(&limits),
+        mirrored_epoch: Arc::clone(&mirrored_epoch),
+        soft_yield_ticks,
+        hard_deadline_epoch: u64::MAX,
+        execution_semaphore: Arc::clone(&execution_semaphore),
     };
     let mut store = Store::new(&engine, state);
     store.limiter(|s| &mut s.store_limits);
-    apply_store_quotas(&mut store, &limits)?;
+    install_dual_threshold_epoch_callback(&mut store, Arc::clone(&mirrored_epoch));
+    apply_store_quotas(&mut store, &limits, &mirrored_epoch, soft_yield_ticks)?;
 
-    let instance = linker
+    let instance = core_linker
         .instantiate_async(&mut store, &module)
         .await
         .map_err(|e| {
             metrics.record_trap();
             WasmLoadError::Trap {
                 phase: "instantiate",
-                detail: e.to_string(),
+                detail: format!("{e:#}"),
             }
         })?;
 
@@ -2272,7 +2874,7 @@ async fn activate_core_wasm_module(
                 metrics.record_trap();
                 WasmLoadError::Trap {
                     phase: "cordis_alloc",
-                    detail: e.to_string(),
+                    detail: format!("{e:#}"),
                 }
             })?;
         if ptr == 0 {
@@ -2300,7 +2902,7 @@ async fn activate_core_wasm_module(
             metrics.record_trap();
             WasmLoadError::Trap {
                 phase: "cordis_plugin_entry",
-                detail: e.to_string(),
+                detail: format!("{e:#}"),
             }
         })?;
 
@@ -2311,7 +2913,7 @@ async fn activate_core_wasm_module(
                 metrics.record_trap();
                 WasmLoadError::Trap {
                     phase: "cordis_free",
-                    detail: e.to_string(),
+                    detail: format!("{e:#}"),
                 }
             })?;
     }
@@ -2338,9 +2940,16 @@ async fn activate_core_wasm_module(
 /// Module, dispatched automatically from binary magic).
 pub struct WasmComponentInstance {
     engine: Arc<Engine>,
+    component_linker: Arc<Linker<WasmStoreState>>,
+    core_linker: Arc<CoreLinker<CoreWasmStoreState>>,
+    compiled: CompiledWasmArtifact,
     live_stores: Arc<AtomicUsize>,
     limits: WasmResourceLimits,
     metrics: Arc<ExecutorMetrics>,
+    mirrored_epoch: Arc<AtomicU64>,
+    soft_yield_ticks: u64,
+    execution_semaphore: Arc<Semaphore>,
+    component_slots: Arc<SyncMutex<Vec<Weak<AsyncMutex<WasmSlotState>>>>>,
     definition: WasmComponentDefinition,
     live_slot: SharedLiveSlot,
     core_live_slot: SharedCoreLiveSlot,
@@ -2355,16 +2964,25 @@ impl ForeignInstance for WasmComponentInstance {
         context: ForeignContext,
     ) -> ExecutorFuture<'a, Result<(), Self::Error>> {
         let engine = Arc::clone(&self.engine);
+        let component_linker = Arc::clone(&self.component_linker);
+        let core_linker = Arc::clone(&self.core_linker);
+        let compiled = self.compiled.clone();
         let live_stores = Arc::clone(&self.live_stores);
-        let limits = self.limits.clone();
+        let mut limits = self.limits.clone();
+        if let Some(cap) = self.definition.max_memory_bytes {
+            limits.max_memory_bytes = cap;
+        }
         let metrics = Arc::clone(&self.metrics);
-        let wasm_bytes = Arc::clone(&self.definition.wasm_bytes);
-        let artifact_kind = self.definition.artifact_kind;
+        let mirrored_epoch = Arc::clone(&self.mirrored_epoch);
+        let soft_yield_ticks = self.soft_yield_ticks;
+        let execution_semaphore = Arc::clone(&self.execution_semaphore);
+        let component_slots = Arc::clone(&self.component_slots);
         let grants = self.definition.granted_capabilities.clone();
         let config_codec = self.definition.config_codec;
         let config_bytes = self.definition.config_bytes.clone();
         let permission_checker = self.definition.permission_checker.clone();
         let host_env = self.definition.host_env.clone();
+        let hibernatable = self.definition.hibernatable;
         let live_slot = Arc::clone(&self.live_slot);
         let core_live_slot = Arc::clone(&self.core_live_slot);
         let retained = Arc::clone(&self.retained);
@@ -2374,32 +2992,35 @@ impl ForeignInstance for WasmComponentInstance {
                 cordis_core::__internal::PortableExecutionDomain::serialized(),
             );
 
-            if artifact_kind == WasmArtifactKind::CoreModule {
-                return activate_core_wasm_module(
-                    engine,
-                    live_stores,
-                    limits,
-                    metrics,
-                    wasm_bytes,
-                    grants,
-                    config_bytes,
-                    core_live_slot,
-                    retained,
-                    context,
-                )
-                .await;
-            }
+            let component = match compiled {
+                CompiledWasmArtifact::CoreModule(module) => {
+                    return activate_core_wasm_module(
+                        engine,
+                        core_linker,
+                        module,
+                        live_stores,
+                        limits,
+                        metrics,
+                        grants,
+                        config_bytes,
+                        core_live_slot,
+                        retained,
+                        mirrored_epoch,
+                        soft_yield_ticks,
+                        execution_semaphore,
+                        context,
+                    )
+                    .await;
+                }
+                CompiledWasmArtifact::Component(component) => component,
+            };
 
-            let component = Component::new(&engine, &wasm_bytes)
-                .map_err(|e| WasmLoadError::Engine(format!("{e:#}")))?;
+            let _exec_permit = execution_semaphore
+                .acquire()
+                .await
+                .map_err(|_| WasmLoadError::Engine("wasm execution semaphore closed".into()))?;
 
-            let mut linker: Linker<WasmStoreState> = Linker::new(&engine);
-            wasmtime_wasi::p2::add_to_linker_async(&mut linker)
-                .map_err(|e| WasmLoadError::Engine(format!("{e:#}")))?;
-            wit_host::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
-                .map_err(|e| WasmLoadError::Engine(format!("{e:#}")))?;
-
-            let wasi_ctx = match permission_checker {
+            let wasi_ctx = match permission_checker.clone() {
                 Some(checker) => crate::wasi_permissions::build_confined_wasi_ctx(checker, &host_env)
                     .map_err(WasmLoadError::Engine)?,
                 None => WasiCtxBuilder::new().build(),
@@ -2423,38 +3044,55 @@ impl ForeignInstance for WasmComponentInstance {
                 retained: Arc::clone(&retained),
                 armed: true,
             };
+            let codec_cache = Arc::new(PortableCodecCache::new());
             let state = WasmStoreState {
                 generation_id,
-                context,
+                context: context.clone(),
                 grants: grants.clone(),
                 live_slot: Arc::downgrade(&live_slot),
-                retained,
+                retained: Arc::clone(&retained),
                 next_listener_id: AtomicU32::new(0),
-                codec_cache: Arc::new(PortableCodecCache::new()),
+                codec_cache: Arc::clone(&codec_cache),
                 next_handle_id: AtomicU64::new(1),
                 realm_handles: SyncMutex::new(HashMap::new()),
                 scope_handles: SyncMutex::new(HashMap::new()),
                 derived_contexts: SyncMutex::new(HashMap::new()),
-                live_stores,
+                live_stores: Arc::clone(&live_stores),
                 limits: limits.clone(),
                 metrics: Arc::clone(&metrics),
                 store_limits: build_store_limits(&limits),
                 wasi_ctx,
                 resource_table: ResourceTable::new(),
+                mirrored_epoch: Arc::clone(&mirrored_epoch),
+                soft_yield_ticks,
+                hard_deadline_epoch: u64::MAX,
+                execution_semaphore: Arc::clone(&execution_semaphore),
             };
             let mut store = Store::new(&engine, state);
             store.limiter(|s| &mut s.store_limits);
-            apply_store_quotas(&mut store, &limits)?;
+            install_dual_threshold_epoch_callback(&mut store, Arc::clone(&mirrored_epoch));
+            apply_store_quotas(&mut store, &limits, &mirrored_epoch, soft_yield_ticks)?;
 
-            let bindings = wit_bindings::Plugin::instantiate_async(&mut store, &component, &linker)
+            let instance = component_linker
+                .instantiate_async(&mut store, &component)
                 .await
                 .map_err(|e| {
                     metrics.record_trap();
                     WasmLoadError::Trap {
                         phase: "instantiate",
-                        detail: e.to_string(),
+                        detail: format!("{e:#}"),
                     }
                 })?;
+
+            let has_rehydrate = find_rehydrate_export(&mut store, &instance).is_some();
+
+            let bindings = wit_bindings::Plugin::new(&mut store, &instance).map_err(|e| {
+                metrics.record_trap();
+                WasmLoadError::Trap {
+                    phase: "instantiate",
+                    detail: format!("{e:#}"),
+                }
+            })?;
 
             // 1. Validate declared required capabilities before activation.
             let descriptor = bindings
@@ -2465,7 +3103,7 @@ impl ForeignInstance for WasmComponentInstance {
                     metrics.record_trap();
                     WasmLoadError::Trap {
                         phase: "descriptor",
-                        detail: e.to_string(),
+                        detail: format!("{e:#}"),
                     }
                 })?;
 
@@ -2482,10 +3120,6 @@ impl ForeignInstance for WasmComponentInstance {
             // 2. Run guest activate() with the slot marked active so reentrant
             //    self-calls into services or event listeners published during
             //    activation fail deterministically with `cordis/wasm-reentrant-call`.
-            //    Activation-phase publication contract: services and listeners
-            //    registered during `activate()` are registered on the host
-            //    immediately, while the live Wasm `Store` is published into
-            //    `live_slot` only after `activate()` returns `Ok(())`.
             let slot_id = Arc::as_ptr(&live_slot) as usize;
             match with_active_wasm_slot(
                 slot_id,
@@ -2506,12 +3140,49 @@ impl ForeignInstance for WasmComponentInstance {
                     metrics.record_trap();
                     return Err(WasmLoadError::Trap {
                         phase: "activate",
-                        detail: trap.to_string(),
+                        detail: format!("{trap:#}"),
                     });
                 }
             }
 
-            *live_slot.lock().await = Some(WasmLiveStore { store, bindings });
+            // Strictly opt-in hibernation: ONLY plugins that BOTH declare
+            // `hibernatable = true` AND export a WIT `rehydrate()` entrypoint
+            // receive a hibernation blueprint. Non-hibernatable stateful plugins
+            // are NEVER evicted.
+            let hibernation_blueprint = if hibernatable && has_rehydrate {
+                Some(Box::new(WasmHibernationBlueprint {
+                    engine,
+                    component,
+                    component_linker,
+                    generation_id,
+                    context,
+                    grants,
+                    live_slot: Arc::downgrade(&live_slot),
+                    retained,
+                    codec_cache,
+                    live_stores,
+                    limits,
+                    metrics,
+                    permission_checker,
+                    host_env,
+                    mirrored_epoch,
+                    soft_yield_ticks,
+                    execution_semaphore: Arc::clone(&execution_semaphore),
+                }))
+            } else {
+                None
+            };
+
+            *live_slot.lock().await = WasmSlotState::Live(WasmLiveStore {
+                store,
+                bindings,
+                hibernation_blueprint,
+            });
+            {
+                let mut slots = component_slots.lock();
+                slots.retain(|w| w.strong_count() > 0);
+                slots.push(Arc::downgrade(&live_slot));
+            }
             drain_guard.armed = false;
             Ok(())
         })
@@ -2521,12 +3192,18 @@ impl ForeignInstance for WasmComponentInstance {
         Box::pin(async move {
             let drained = std::mem::take(&mut *self.retained.lock());
             drop(drained);
-            let live = {
+            let slot_state = {
                 let mut guard = self.live_slot.lock().await;
-                guard.take()
+                std::mem::replace(&mut *guard, WasmSlotState::Closed)
             };
-            if let Some(mut live) = live {
-                refill_store_quotas(&mut live.store, &self.limits);
+            if let WasmSlotState::Live(mut live) = slot_state {
+                let _exec_permit = self.execution_semaphore.acquire().await.ok();
+                refill_store_quotas(
+                    &mut live.store,
+                    &self.limits,
+                    &self.mirrored_epoch,
+                    self.soft_yield_ticks,
+                );
                 if live
                     .bindings
                     .cordis_plugin_guest()
@@ -2548,43 +3225,297 @@ impl ForeignInstance for WasmComponentInstance {
     }
 }
 
+struct EpochTickerGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EpochTickerGuard {
+    fn spawn(engine: &Arc<Engine>, mirrored_epoch: Arc<AtomicU64>, interval: Duration) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let engine_weak = Arc::downgrade(engine);
+        let sleep_step = interval.min(Duration::from_millis(25)).max(Duration::from_millis(1));
+        let handle = std::thread::Builder::new()
+            .name("cordis-wasm-epoch".into())
+            .spawn(move || {
+                let mut elapsed = Duration::ZERO;
+                while !stop_bg.load(Ordering::Relaxed) {
+                    std::thread::sleep(sleep_step);
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    elapsed = elapsed.saturating_add(sleep_step);
+                    if elapsed >= interval {
+                        elapsed = Duration::ZERO;
+                        let Some(engine) = engine_weak.upgrade() else {
+                            break;
+                        };
+                        mirrored_epoch.fetch_add(1, Ordering::AcqRel);
+                        engine.increment_epoch();
+                    }
+                }
+            })
+            .ok();
+        Self { stop, handle }
+    }
+}
+
+impl Drop for EpochTickerGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn load_or_compile_component_sync(
+    engine: &Engine,
+    wasm_bytes: &[u8],
+    cwasm_cache_dir: Option<&Path>,
+    cwasm_stats: &CwasmCacheStats,
+) -> Result<Arc<Component>, WasmLoadError> {
+    if let Some(cache_dir) = cwasm_cache_dir {
+        match validate_cwasm_cache_dir_impl(cache_dir) {
+            Ok(()) => {
+                let key = cwasm_cache_key(engine, WasmArtifactKind::Component, wasm_bytes);
+                let cache_path = cache_dir.join(format!("{}.cwasm", hex_encode_32(&key)));
+                if cache_path.exists() {
+                    match validate_cwasm_cache_file_impl(&cache_path) {
+                        Ok(()) => {
+                            // SAFETY: `cache_dir` and `cache_path` were validated for
+                            // owner-only permissions (`0o700` / `0o600`), non-symlink,
+                            // and matching EUID, and the cache key binds
+                            // `engine.precompile_compatibility_hash()` + `wasm_bytes`.
+                            match unsafe { Component::deserialize_file(engine, &cache_path) } {
+                                Ok(component) => {
+                                    cwasm_stats.hits.fetch_add(1, Ordering::Relaxed);
+                                    return Ok(Arc::new(component));
+                                }
+                                Err(_) => {
+                                    cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                } else {
+                    cwasm_stats.misses.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(_) => {
+                if cache_dir.exists() {
+                    cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    cwasm_stats.misses.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    let component = Component::new(engine, wasm_bytes)
+        .map_err(|e| WasmLoadError::Engine(format!("{e:#}")))?;
+
+    if let Some(cache_dir) = cwasm_cache_dir {
+        let key = cwasm_cache_key(engine, WasmArtifactKind::Component, wasm_bytes);
+        let cache_path = cache_dir.join(format!("{}.cwasm", hex_encode_32(&key)));
+        if let Ok(serialized) = component.serialize() {
+            if write_cwasm_atomic(cache_dir, &cache_path, &serialized).is_err() {
+                cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    Ok(Arc::new(component))
+}
+
+fn load_or_compile_module_sync(
+    engine: &Engine,
+    wasm_bytes: &[u8],
+    cwasm_cache_dir: Option<&Path>,
+    cwasm_stats: &CwasmCacheStats,
+) -> Result<Arc<Module>, WasmLoadError> {
+    if let Some(cache_dir) = cwasm_cache_dir {
+        match validate_cwasm_cache_dir_impl(cache_dir) {
+            Ok(()) => {
+                let key = cwasm_cache_key(engine, WasmArtifactKind::CoreModule, wasm_bytes);
+                let cache_path = cache_dir.join(format!("{}.cwasm", hex_encode_32(&key)));
+                if cache_path.exists() {
+                    match validate_cwasm_cache_file_impl(&cache_path) {
+                        Ok(()) => {
+                            // SAFETY: `cache_dir` and `cache_path` were validated for
+                            // owner-only permissions (`0o700` / `0o600`), non-symlink,
+                            // and matching EUID, and the cache key binds
+                            // `engine.precompile_compatibility_hash()` + `wasm_bytes`.
+                            match unsafe { Module::deserialize_file(engine, &cache_path) } {
+                                Ok(module) => {
+                                    cwasm_stats.hits.fetch_add(1, Ordering::Relaxed);
+                                    return Ok(Arc::new(module));
+                                }
+                                Err(_) => {
+                                    cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                } else {
+                    cwasm_stats.misses.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(_) => {
+                if cache_dir.exists() {
+                    cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    cwasm_stats.misses.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    let module = Module::new(engine, wasm_bytes)
+        .map_err(|e| WasmLoadError::InvalidBinary(format!("core wasm compile failed: {e:#}")))?;
+
+    if let Some(cache_dir) = cwasm_cache_dir {
+        let key = cwasm_cache_key(engine, WasmArtifactKind::CoreModule, wasm_bytes);
+        let cache_path = cache_dir.join(format!("{}.cwasm", hex_encode_32(&key)));
+        if let Ok(serialized) = module.serialize() {
+            if write_cwasm_atomic(cache_dir, &cache_path, &serialized).is_err() {
+                cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    Ok(Arc::new(module))
+}
+
 /// Executor hosting standard Wasm Components (`cordis:plugin@0.2.0`) and
 /// C-symbol Core Wasm Modules (`c_abi_v1`), routing automatically by inspecting
 /// the 8-byte Wasm binary header.
 #[derive(Clone)]
 pub struct WasmtimeExecutor {
     engine: Arc<Engine>,
+    component_linker: Arc<Linker<WasmStoreState>>,
+    core_linker: Arc<CoreLinker<CoreWasmStoreState>>,
+    component_cache: Arc<SyncMutex<HashMap<[u8; 32], Weak<Component>>>>,
+    module_cache: Arc<SyncMutex<HashMap<[u8; 32], Weak<Module>>>>,
+    cwasm_cache_dir: Option<PathBuf>,
+    cwasm_stats: Arc<CwasmCacheStats>,
     live_stores: Arc<AtomicUsize>,
     limits: WasmResourceLimits,
     metrics: Arc<ExecutorMetrics>,
+    mirrored_epoch: Arc<AtomicU64>,
+    soft_yield_ticks: u64,
+    _epoch_ticker: Arc<EpochTickerGuard>,
+    execution_semaphore: Arc<Semaphore>,
+    max_concurrent_executions: usize,
+    #[allow(clippy::disallowed_types)]
+    component_slots: Arc<SyncMutex<Vec<Weak<AsyncMutex<WasmSlotState>>>>>,
 }
 
 impl WasmtimeExecutor {
-    /// Construct a new [`WasmtimeExecutor`] with async Component Model support
-    /// and default [`WasmResourceLimits`].
+    /// Construct a new [`WasmtimeExecutor`] with the Default Low-Footprint
+    /// Profile (`epoch_interruption(true)`, `consume_fuel(false)`, 2 MiB linear
+    /// memory ceiling, 256 KiB async stack / 128 KiB Wasm stack, 32 concurrent
+    /// executions).
     pub fn new() -> Result<Self, WasmLoadError> {
-        Self::with_limits(WasmResourceLimits::default())
+        let low_footprint = WasmResourceLimits {
+            max_memory_bytes: DEFAULT_LOW_FOOTPRINT_MEMORY_BYTES,
+            fuel_budget: None,
+            fuel_async_yield_interval: None,
+            epoch_deadline_ticks: Some(DEFAULT_HARD_DEADLINE_TICKS),
+            ..WasmResourceLimits::default()
+        };
+        Self::with_limits(low_footprint)
     }
 
     /// Construct a new [`WasmtimeExecutor`] enforcing explicit
-    /// [`WasmResourceLimits`] (memory ceiling, fuel budget, async yield
-    /// interval, and epoch interruption).
+    /// [`WasmResourceLimits`] (memory ceiling, optional fuel budget, async
+    /// yield interval, and dual-threshold epoch interruption).
     pub fn with_limits(limits: WasmResourceLimits) -> Result<Self, WasmLoadError> {
         let mut config = Config::new();
         config.wasm_component_model(true);
+        config.epoch_interruption(true);
+        config.async_stack_size(DEFAULT_ASYNC_STACK_SIZE_BYTES);
+        config.max_wasm_stack(DEFAULT_MAX_WASM_STACK_BYTES);
         if limits.fuel_budget.is_some() || limits.fuel_async_yield_interval.is_some() {
             config.consume_fuel(true);
         }
-        if limits.epoch_deadline_ticks.is_some() {
-            config.epoch_interruption(true);
-        }
-        let engine = Engine::new(&config).map_err(|e| WasmLoadError::Engine(e.to_string()))?;
+        let engine = Arc::new(
+            Engine::new(&config).map_err(|e| WasmLoadError::Engine(e.to_string()))?,
+        );
+        let component_linker = build_component_linker(&engine)?;
+        let core_linker = build_core_linker(&engine)?;
+        let mirrored_epoch = Arc::new(AtomicU64::new(0));
+        let epoch_ticker = Arc::new(EpochTickerGuard::spawn(
+            &engine,
+            Arc::clone(&mirrored_epoch),
+            DEFAULT_EPOCH_TICK_INTERVAL,
+        ));
         Ok(Self {
-            engine: Arc::new(engine),
+            engine,
+            component_linker,
+            core_linker,
+            component_cache: Arc::new(SyncMutex::new(HashMap::new())),
+            module_cache: Arc::new(SyncMutex::new(HashMap::new())),
+            cwasm_cache_dir: None,
+            cwasm_stats: Arc::new(CwasmCacheStats::default()),
             live_stores: Arc::new(AtomicUsize::new(0)),
             limits,
             metrics: Arc::new(ExecutorMetrics::new()),
+            mirrored_epoch,
+            soft_yield_ticks: DEFAULT_SOFT_YIELD_TICKS,
+            _epoch_ticker: epoch_ticker,
+            execution_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_EXECUTIONS)),
+            max_concurrent_executions: DEFAULT_MAX_CONCURRENT_EXECUTIONS,
+            component_slots: Arc::new(SyncMutex::new(Vec::new())),
         })
+    }
+
+    /// Configure an optional hardened `.cwasm` precompilation disk cache
+    /// directory (`0o700` owner-only on Unix).
+    pub fn with_cwasm_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cwasm_cache_dir = Some(dir.into());
+        self
+    }
+
+    /// Configure the host-side concurrency semaphore ceiling for simultaneous
+    /// Wasm executions.
+    pub fn with_max_concurrent_executions(mut self, max_concurrent: usize) -> Self {
+        let cap = max_concurrent.max(1);
+        self.max_concurrent_executions = cap;
+        self.execution_semaphore = Arc::new(Semaphore::new(cap));
+        self
+    }
+
+    /// Configure the soft cooperative yield interval (in epoch ticks) used by
+    /// the dual-threshold `epoch_deadline_callback`.
+    pub fn with_soft_yield_ticks(mut self, ticks: u64) -> Self {
+        self.soft_yield_ticks = ticks.max(1);
+        self
+    }
+
+    /// Configure the background epoch ticker interval.
+    pub fn with_epoch_tick_interval(mut self, interval: Duration) -> Self {
+        let interval = interval.max(Duration::from_millis(1));
+        self._epoch_ticker = Arc::new(EpochTickerGuard::spawn(
+            &self.engine,
+            Arc::clone(&self.mirrored_epoch),
+            interval,
+        ));
+        self
+    }
+
+    /// Validate that `dir` satisfies `.cwasm` cache security requirements
+    /// (non-symlink directory, owner-only `0o700` permissions and matching EUID
+    /// on Unix).
+    pub fn validate_cwasm_cache_dir(dir: &Path) -> Result<(), WasmLoadError> {
+        validate_cwasm_cache_dir_impl(dir)
     }
 
     /// Returns the configured [`WasmResourceLimits`].
@@ -2592,27 +3523,182 @@ impl WasmtimeExecutor {
         &self.limits
     }
 
+    /// Returns the configured concurrency semaphore cap.
+    pub fn max_concurrent_executions(&self) -> usize {
+        self.max_concurrent_executions
+    }
+
     /// Returns the shared lock-free [`ExecutorMetrics`] counters.
     pub fn metrics(&self) -> &Arc<ExecutorMetrics> {
         &self.metrics
     }
 
-    /// Advances the Wasmtime engine epoch by 1 tick for cooperative timeout
-    /// interruption.
+    /// Advances the Wasmtime engine epoch and mirrored epoch counter by 1 tick
+    /// for cooperative yield and hard deadline interruption.
     pub fn increment_epoch(&self) {
+        self.mirrored_epoch.fetch_add(1, Ordering::AcqRel);
         self.engine.increment_epoch();
+    }
+
+    /// Returns the current mirrored epoch counter value.
+    pub fn current_epoch(&self) -> u64 {
+        self.mirrored_epoch.load(Ordering::Acquire)
     }
 
     /// Number of currently live Wasmtime [`Store`] instances across all active
     /// generations. Drops to `0` once all generations have been disposed,
-    /// cancelled, or trapped.
+    /// hibernated, cancelled, or trapped.
     pub fn live_store_count(&self) -> usize {
         self.live_stores.load(Ordering::Acquire)
+    }
+
+    /// Number of currently live, upgradeable deduplicated `Component` entries
+    /// held in the content-hash `Weak<Component>` cache.
+    pub fn cached_component_count(&self) -> usize {
+        let mut cache = self.component_cache.lock();
+        cache.retain(|_, w| w.strong_count() > 0);
+        cache.len()
+    }
+
+    /// Number of currently live, upgradeable deduplicated Core `Module` entries
+    /// held in the content-hash `Weak<Module>` cache.
+    pub fn cached_module_count(&self) -> usize {
+        let mut cache = self.module_cache.lock();
+        cache.retain(|_, w| w.strong_count() > 0);
+        cache.len()
+    }
+
+    /// Total successful `.cwasm` disk cache deserialization hits.
+    pub fn cwasm_cache_hits(&self) -> u64 {
+        self.cwasm_stats.hits.load(Ordering::Relaxed)
+    }
+
+    /// Total `.cwasm` disk cache misses that fell back to fresh compilation.
+    pub fn cwasm_cache_misses(&self) -> u64 {
+        self.cwasm_stats.misses.load(Ordering::Relaxed)
+    }
+
+    /// Total `.cwasm` disk cache rejections due to insecure permissions,
+    /// wrong owner, symlinks, or invalid/incompatible precompiled artifacts.
+    pub fn cwasm_cache_rejections(&self) -> u64 {
+        self.cwasm_stats.rejections.load(Ordering::Relaxed)
     }
 
     /// Access the underlying shared Wasmtime [`Engine`].
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    /// Precompile (or retrieve from the content-hash `Weak<Component>` dedup
+    /// cache or hardened `.cwasm` disk cache) a Wasm Component on a blocking
+    /// thread pool worker.
+    pub async fn get_or_compile_component(
+        &self,
+        wasm_bytes: Arc<[u8]>,
+    ) -> Result<Arc<Component>, WasmLoadError> {
+        let hash = content_hash_bytes(&wasm_bytes);
+        if let Some(existing) = self
+            .component_cache
+            .lock()
+            .get(&hash)
+            .and_then(Weak::upgrade)
+        {
+            return Ok(existing);
+        }
+
+        let engine = Arc::clone(&self.engine);
+        let bytes = Arc::clone(&wasm_bytes);
+        let cache_dir = self.cwasm_cache_dir.clone();
+        let stats = Arc::clone(&self.cwasm_stats);
+        let compiled = tokio::task::spawn_blocking(move || {
+            load_or_compile_component_sync(&engine, &bytes, cache_dir.as_deref(), &stats)
+        })
+        .await
+        .map_err(|e| WasmLoadError::Engine(format!("wasm precompile task failed: {e}")))??;
+
+        let mut cache = self.component_cache.lock();
+        if let Some(existing) = cache.get(&hash).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        cache.retain(|_, w| w.strong_count() > 0);
+        cache.insert(hash, Arc::downgrade(&compiled));
+        Ok(compiled)
+    }
+
+    /// Precompile (or retrieve from the content-hash `Weak<Module>` dedup
+    /// cache or hardened `.cwasm` disk cache) a Core Wasm Module on a blocking
+    /// thread pool worker.
+    pub async fn get_or_compile_module(
+        &self,
+        wasm_bytes: Arc<[u8]>,
+    ) -> Result<Arc<Module>, WasmLoadError> {
+        let hash = content_hash_bytes(&wasm_bytes);
+        if let Some(existing) = self.module_cache.lock().get(&hash).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+
+        let engine = Arc::clone(&self.engine);
+        let bytes = Arc::clone(&wasm_bytes);
+        let cache_dir = self.cwasm_cache_dir.clone();
+        let stats = Arc::clone(&self.cwasm_stats);
+        let compiled = tokio::task::spawn_blocking(move || {
+            load_or_compile_module_sync(&engine, &bytes, cache_dir.as_deref(), &stats)
+        })
+        .await
+        .map_err(|e| WasmLoadError::Engine(format!("core wasm precompile task failed: {e}")))??;
+
+        let mut cache = self.module_cache.lock();
+        if let Some(existing) = cache.get(&hash).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        cache.retain(|_, w| w.strong_count() > 0);
+        cache.insert(hash, Arc::downgrade(&compiled));
+        Ok(compiled)
+    }
+
+    /// Evict idle `Store`s for plugins that explicitly opted into hibernation
+    /// (`hibernatable = true` AND exported WIT `rehydrate()`).
+    ///
+    /// Non-hibernatable stateful plugins and currently executing plugins are
+    /// NEVER evicted. Returns the number of newly hibernated plugins.
+    pub async fn hibernate_idle_plugins(&self) -> usize {
+        let slots: Vec<SharedLiveSlot> = {
+            let mut guard = self.component_slots.lock();
+            guard.retain(|w| w.strong_count() > 0);
+            guard.iter().filter_map(Weak::upgrade).collect()
+        };
+        let mut evicted = 0usize;
+        for slot in slots {
+            let Ok(mut state) = slot.try_lock() else {
+                continue;
+            };
+            if let WasmSlotState::Live(ref mut live) = *state
+                && let Some(bp) = live.hibernation_blueprint.take()
+            {
+                *state = WasmSlotState::Hibernated(bp);
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    /// Number of active component plugins currently in the hibernated state
+    /// (zero resident `Store`, ready to wake via `rehydrate()`).
+    pub fn hibernated_plugin_count(&self) -> usize {
+        let slots: Vec<SharedLiveSlot> = {
+            let mut guard = self.component_slots.lock();
+            guard.retain(|w| w.strong_count() > 0);
+            guard.iter().filter_map(Weak::upgrade).collect()
+        };
+        let mut count = 0usize;
+        for slot in slots {
+            if let Ok(state) = slot.try_lock()
+                && matches!(*state, WasmSlotState::Hibernated(_))
+            {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Wrap this executor as a `cordis-core` [`ForeignPlugin`].
@@ -2662,19 +3748,35 @@ impl PluginExecutor for WasmtimeExecutor {
         &'a self,
         definition: Self::Definition,
     ) -> ExecutorFuture<'a, Result<Self::Instance, Self::Error>> {
-        let engine = Arc::clone(&self.engine);
-        let live_stores = Arc::clone(&self.live_stores);
-        let limits = self.limits.clone();
-        let metrics = Arc::clone(&self.metrics);
+        let executor = self.clone();
         Box::pin(async move {
+            let compiled = match definition.artifact_kind {
+                WasmArtifactKind::Component => CompiledWasmArtifact::Component(
+                    executor
+                        .get_or_compile_component(Arc::clone(&definition.wasm_bytes))
+                        .await?,
+                ),
+                WasmArtifactKind::CoreModule => CompiledWasmArtifact::CoreModule(
+                    executor
+                        .get_or_compile_module(Arc::clone(&definition.wasm_bytes))
+                        .await?,
+                ),
+            };
             Ok(WasmComponentInstance {
-                engine,
-                live_stores,
-                limits,
-                metrics,
+                engine: Arc::clone(&executor.engine),
+                component_linker: Arc::clone(&executor.component_linker),
+                core_linker: Arc::clone(&executor.core_linker),
+                compiled,
+                live_stores: Arc::clone(&executor.live_stores),
+                limits: executor.limits.clone(),
+                metrics: Arc::clone(&executor.metrics),
+                mirrored_epoch: Arc::clone(&executor.mirrored_epoch),
+                soft_yield_ticks: executor.soft_yield_ticks,
+                execution_semaphore: Arc::clone(&executor.execution_semaphore),
+                component_slots: Arc::clone(&executor.component_slots),
                 definition,
                 #[allow(clippy::disallowed_types)]
-                live_slot: Arc::new(AsyncMutex::new(None)),
+                live_slot: Arc::new(AsyncMutex::new(WasmSlotState::Closed)),
                 #[allow(clippy::disallowed_types)]
                 core_live_slot: Arc::new(AsyncMutex::new(None)),
                 retained: Arc::new(SyncMutex::new(Vec::new())),

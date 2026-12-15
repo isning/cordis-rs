@@ -1,6 +1,7 @@
 //! Developer CLI for scaffolding, validating, and auditing Cordis polyglot plugins.
 
 mod bundle;
+mod wasm_config;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -18,6 +19,7 @@ use cordis_plugin_abi::v1::{
     validate_plugin_id,
 };
 use serde::{Deserialize, Serialize};
+use wasm_config::WasmBuildConfig;
 
 const USAGE_NEW: &str = "usage: cordis new <plugin-id> [--template <rust|c>] [--out <dir>]";
 const USAGE_BUILD: &str = "usage: cordis build --target <wasm|native> [--manifest <dir|file>] [--out <dir>] [--release] [--artifact <file>] [--abi <abi>] [--host-compat <semver-req>]";
@@ -582,6 +584,7 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
     let mut abi_override: Option<String> = None;
     let mut host_compat: Option<String> = None;
     let mut release = false;
+    let mut wasm_cfg = WasmBuildConfig::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -622,7 +625,11 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
                 }
                 break;
             }
-            _ => return Err(format!("unknown option '{}'", args[i])),
+            _ => {
+                if !wasm_cfg.try_parse_flag(flag, inline, args, &mut i)? {
+                    return Err(format!("unknown option '{}'", args[i]));
+                }
+            }
         }
         i += 1;
     }
@@ -638,6 +645,9 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
     }
     if let Some(ref hc) = host_compat {
         validate_host_compat_expr(hc)?;
+    }
+    if target == "wasm" {
+        wasm_cfg.validate()?;
     }
 
     let (plugin_dir, manifest_path) = if manifest_arg.is_dir() {
@@ -695,7 +705,7 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
                 "--abi '{custom}' is incompatible with Rust cargo build for target '{target}' (expected '{expected_abi}'; pass --artifact for prebuilt binaries)"
             ));
         }
-        build_rust_plugin(&plugin_dir, &target, release)?
+        build_rust_plugin(&plugin_dir, &target, release, &wasm_cfg)?
     } else if plugin_dir.join("Makefile").exists() && target == "native" {
         if let Some(ref custom) = abi_override
             && custom != "c-abi-v1"
@@ -776,6 +786,9 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
         artifact_digest: digest.clone(),
         required_caps,
     });
+    if target == "wasm" && wasm_cfg != WasmBuildConfig::default() {
+        bundle.extensions.extend(wasm_cfg.bundle_extensions());
+    }
     bundle.validate()?;
 
     let artifact_rel = Path::new("artifacts").join(&target);
@@ -981,6 +994,7 @@ fn build_rust_plugin(
     plugin_dir: &Path,
     target: &str,
     release: bool,
+    wasm_cfg: &WasmBuildConfig,
 ) -> Result<(PathBuf, String, String, Vec<String>), String> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(plugin_dir)
@@ -991,6 +1005,7 @@ fn build_rust_plugin(
     let (abi, triple, caps, profile_dir) = match target {
         "wasm" => {
             cmd.args(["--target", "wasm32-wasip2", "--features", "wasm"]);
+            wasm_cfg.apply_to_cargo_command(&mut cmd, release);
             let profile = if release { "release" } else { "debug" };
             (
                 "wasm-component-v1".to_owned(),
