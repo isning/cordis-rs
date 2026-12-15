@@ -1896,6 +1896,32 @@ impl LightweightJsVm {
         Ok(captured)
     }
 
+    fn eval_expr_list_bounded(
+        &mut self,
+        exprs: &[Expr],
+        scopes: &mut Vec<HashMap<String, JsValue>>,
+    ) -> Result<(Vec<JsValue>, usize), QuickJsError> {
+        let mut out = Vec::with_capacity(exprs.len());
+        let mut transient_bytes = 0usize;
+        for expr in exprs {
+            let val = match self.eval_expr(expr, scopes) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.memory.release(transient_bytes);
+                    return Err(err);
+                }
+            };
+            let bytes = val.approx_bytes();
+            if let Err(err) = self.memory.try_alloc(bytes) {
+                self.memory.release(transient_bytes);
+                return Err(err);
+            }
+            transient_bytes = transient_bytes.saturating_add(bytes);
+            out.push(val);
+        }
+        Ok((out, transient_bytes))
+    }
+
     fn set_binding(
         &mut self,
         scopes: &mut [HashMap<String, JsValue>],
@@ -2128,20 +2154,8 @@ impl LightweightJsVm {
             Expr::Str(s) => Ok(JsValue::String(s.clone())),
             Expr::Ident(name) => Ok(self.get_binding(scopes, name)),
             Expr::Array(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                let mut transient_bytes = 0usize;
-                let res = (|| -> Result<(), QuickJsError> {
-                    for item in items {
-                        let val = self.eval_expr(item, scopes)?;
-                        let bytes = val.approx_bytes();
-                        self.memory.try_alloc(bytes)?;
-                        transient_bytes = transient_bytes.saturating_add(bytes);
-                        out.push(val);
-                    }
-                    Ok(())
-                })();
+                let (out, transient_bytes) = self.eval_expr_list_bounded(items, scopes)?;
                 self.memory.release(transient_bytes);
-                res?;
                 Ok(JsValue::Array(out))
             }
             Expr::Object(entries) => {
@@ -2313,10 +2327,14 @@ impl LightweightJsVm {
                     && let Some(JsValue::Object(map)) =
                         Self::get_binding_mut(scopes, &mut self.globals, obj_name)
                 {
-                    let old_bytes = map
-                        .get(property)
-                        .map_or(0, |v| property.len() + v.approx_bytes());
-                    let new_bytes = property.len() + rhs.approx_bytes();
+                    let old_bytes = map.get(property).map_or(0, |v| {
+                        32usize
+                            .saturating_add(property.len())
+                            .saturating_add(v.approx_bytes())
+                    });
+                    let new_bytes = 32usize
+                        .saturating_add(property.len())
+                        .saturating_add(rhs.approx_bytes());
                     if new_bytes > old_bytes {
                         self.memory.try_alloc(new_bytes - old_bytes)?;
                     } else {
@@ -2372,9 +2390,14 @@ impl LightweightJsVm {
                         }
                         (JsValue::Object(map), _) => {
                             let key = idx_val.to_js_string();
-                            let old_bytes =
-                                map.get(&key).map_or(0, |v| key.len() + v.approx_bytes());
-                            let new_bytes = key.len() + rhs.approx_bytes();
+                            let old_bytes = map.get(&key).map_or(0, |v| {
+                                32usize
+                                    .saturating_add(key.len())
+                                    .saturating_add(v.approx_bytes())
+                            });
+                            let new_bytes = 32usize
+                                .saturating_add(key.len())
+                                .saturating_add(rhs.approx_bytes());
                             if new_bytes > old_bytes {
                                 self.memory.try_alloc(new_bytes - old_bytes)?;
                             } else {
@@ -2442,35 +2465,37 @@ impl LightweightJsVm {
                 Ok(read_index(&obj, idx))
             }
             Expr::New { ctor, args } => {
-                let mut eval_args = Vec::with_capacity(args.len());
-                for a in args {
-                    eval_args.push(self.eval_expr(a, scopes)?);
-                }
-                match ctor.as_str() {
+                let (eval_args, args_bytes) = self.eval_expr_list_bounded(args, scopes)?;
+                let res = match ctor.as_str() {
                     "Uint8Array" => {
                         let len = eval_args
                             .first()
                             .map_or(0usize, |v| v.to_number().max(0.0) as usize);
                         let alloc_bytes = 24usize.saturating_add(len);
-                        self.memory.try_alloc(alloc_bytes)?;
-                        let buf = vec![0u8; len];
-                        self.memory.release(alloc_bytes);
-                        Ok(JsValue::Bytes(buf))
+                        self.memory.try_alloc(alloc_bytes).map(|()| {
+                            let buf = vec![0u8; len];
+                            self.memory.release(alloc_bytes);
+                            JsValue::Bytes(buf)
+                        })
                     }
                     "Array" => {
                         let len = eval_args
                             .first()
                             .map_or(0usize, |v| v.to_number().max(0.0) as usize);
                         let alloc_bytes = 24usize.saturating_add(len.saturating_mul(16));
-                        self.memory.try_alloc(alloc_bytes)?;
-                        let arr = vec![JsValue::Undefined; len];
-                        self.memory.release(alloc_bytes);
-                        Ok(JsValue::Array(arr))
+                        self.memory.try_alloc(alloc_bytes).map(|()| {
+                            let arr = vec![JsValue::Undefined; len];
+                            self.memory.release(alloc_bytes);
+                            JsValue::Array(arr)
+                        })
                     }
                     other => Err(QuickJsError::Runtime(format!(
                         "unsupported constructor `new {other}`"
                     ))),
-                }
+                };
+                drop(eval_args);
+                self.memory.release(args_bytes);
+                res
             }
             Expr::Call { callee, args } => self.eval_call(callee, args, scopes),
         }
@@ -2488,96 +2513,114 @@ impl LightweightJsVm {
             if let Expr::Ident(obj_name) = object.as_ref()
                 && (obj_name == "ctx" || obj_name == "cordis")
             {
-                let mut eval_args = Vec::with_capacity(args.len());
-                for a in args {
-                    eval_args.push(self.eval_expr(a, scopes)?);
-                }
-                return self.eval_host_bridge_call(property, eval_args);
+                let (eval_args, args_bytes) = self.eval_expr_list_bounded(args, scopes)?;
+                let res = self.eval_host_bridge_call(property, eval_args);
+                self.memory.release(args_bytes);
+                return res;
             }
 
             // Built-in `JSON.stringify` / `JSON.parse`
             if let Expr::Ident(obj_name) = object.as_ref()
                 && obj_name == "JSON"
             {
-                let mut eval_args = Vec::with_capacity(args.len());
-                for a in args {
-                    eval_args.push(self.eval_expr(a, scopes)?);
-                }
-                return match property.as_str() {
+                let (eval_args, args_bytes) = self.eval_expr_list_bounded(args, scopes)?;
+                let res = match property.as_str() {
                     "stringify" => {
                         let val = eval_args.first().cloned().unwrap_or(JsValue::Undefined);
-                        let s = serde_json::to_string(&val.to_json())
-                            .map_err(|e| QuickJsError::Runtime(e.to_string()))?;
-                        Ok(JsValue::String(s))
+                        match serde_json::to_string(&val.to_json()) {
+                            Ok(s) => {
+                                let out_val = JsValue::String(s);
+                                let out_bytes = out_val.approx_bytes();
+                                match self.memory.try_alloc(out_bytes) {
+                                    Ok(()) => {
+                                        self.memory.release(out_bytes);
+                                        Ok(out_val)
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            }
+                            Err(e) => Err(QuickJsError::Runtime(e.to_string())),
+                        }
                     }
                     "parse" => {
                         let raw = eval_args
                             .first()
                             .map(JsValue::to_js_string)
                             .unwrap_or_default();
-                        let parsed: serde_json::Value = serde_json::from_str(&raw)
-                            .map_err(|e| QuickJsError::Runtime(format!("JSON.parse failed: {e}")))?;
-                        Ok(JsValue::from_json(&parsed))
+                        match serde_json::from_str::<serde_json::Value>(&raw) {
+                            Ok(parsed) => {
+                                let out_val = JsValue::from_json(&parsed);
+                                let out_bytes = out_val.approx_bytes();
+                                match self.memory.try_alloc(out_bytes) {
+                                    Ok(()) => {
+                                        self.memory.release(out_bytes);
+                                        Ok(out_val)
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            }
+                            Err(e) => Err(QuickJsError::Runtime(format!("JSON.parse failed: {e}"))),
+                        }
                     }
                     other => Err(QuickJsError::Runtime(format!(
                         "JSON.{other} is not a function"
                     ))),
                 };
+                drop(eval_args);
+                self.memory.release(args_bytes);
+                return res;
             }
 
             // Mutating array push on variable binding: `arr.push(x)`
             if property == "push"
                 && let Expr::Ident(arr_name) = object.as_ref()
             {
-                let mut eval_args = Vec::with_capacity(args.len());
-                for a in args {
-                    eval_args.push(self.eval_expr(a, scopes)?);
-                }
-                let added_bytes: usize = eval_args
-                    .iter()
-                    .fold(0usize, |acc, v| acc.saturating_add(v.approx_bytes()));
+                let (eval_args, args_bytes) = self.eval_expr_list_bounded(args, scopes)?;
                 if let Some(JsValue::Array(arr)) =
                     Self::get_binding_mut(scopes, &mut self.globals, arr_name)
                 {
-                    self.memory.try_alloc(added_bytes)?;
                     arr.extend(eval_args);
                     return Ok(JsValue::Number(arr.len() as f64));
                 }
+                drop(eval_args);
+                self.memory.release(args_bytes);
             }
 
             // String methods: `str.repeat(n)`
             if property == "repeat" {
                 let target = self.eval_expr(object, scopes)?;
-                let mut eval_args = Vec::with_capacity(args.len());
-                for a in args {
-                    eval_args.push(self.eval_expr(a, scopes)?);
-                }
+                let (eval_args, args_bytes) = self.eval_expr_list_bounded(args, scopes)?;
                 if let JsValue::String(s) = target {
                     let count = eval_args
                         .first()
                         .map_or(0usize, |v| v.to_number().max(0.0) as usize);
                     let alloc_bytes = 24usize.saturating_add(s.len().saturating_mul(count));
-                    self.memory.try_alloc(alloc_bytes)?;
-                    let repeated = s.repeat(count);
-                    self.memory.release(alloc_bytes);
-                    return Ok(JsValue::String(repeated));
+                    let res = self.memory.try_alloc(alloc_bytes).map(|()| {
+                        let repeated = s.repeat(count);
+                        self.memory.release(alloc_bytes);
+                        JsValue::String(repeated)
+                    });
+                    drop(eval_args);
+                    self.memory.release(args_bytes);
+                    return res;
                 }
+                drop(eval_args);
+                self.memory.release(args_bytes);
             }
         }
 
         // Standard function call
         let callee_val = self.eval_expr(callee, scopes)?;
-        let mut eval_args = Vec::with_capacity(args.len());
-        for a in args {
-            eval_args.push(self.eval_expr(a, scopes)?);
-        }
-        match callee_val {
+        let (eval_args, args_bytes) = self.eval_expr_list_bounded(args, scopes)?;
+        let res = match callee_val {
             JsValue::Function(func) => self.invoke_js_fn(&func, eval_args),
             other => Err(QuickJsError::Runtime(format!(
                 "attempted to call non-function value `{}`",
                 other.to_js_string()
             ))),
-        }
+        };
+        self.memory.release(args_bytes);
+        res
     }
 
     fn eval_host_bridge_call(
@@ -2891,6 +2934,65 @@ mod tests {
         assert!(matches!(
             vm.eval("1 + 2").expect("subsequent eval succeeds"),
             JsValue::Number(n) if (n - 3.0).abs() < f64::EPSILON
+        ));
+    }
+
+    #[test]
+    fn object_property_insertion_and_scope_exit_preserve_memory_accounting() {
+        let limits = QuickJsResourceLimits {
+            memory_limit_bytes: 32 * 1024,
+            ..QuickJsResourceLimits::default()
+        };
+        let mut vm = LightweightJsVm::new("obj-prop-accounting-test", limits);
+        vm.eval("let anchor = new Uint8Array(16384);")
+            .expect("allocate anchor");
+        let before = vm.memory_usage_bytes();
+
+        // Repeatedly insert properties via member and index assignment inside a block scope.
+        // Without the 32-byte per-entry charge, scope exit would subtract 32 bytes/entry
+        // and underflow `anchor`'s accounted memory.
+        vm.eval(
+            "{ let o = {}; for (let i = 0; i < 64; i++) { o[i] = i; } o.extra = 1; }",
+        )
+        .expect("block with object property insertions");
+        let after = vm.memory_usage_bytes();
+        assert_eq!(
+            after, before,
+            "object property insertion + scope exit must not underflow MemoryTracker"
+        );
+
+        // Memory limit must still be enforced on subsequent allocations.
+        let err = vm
+            .eval("let over = new Uint8Array(20000);")
+            .expect_err("allocation exceeding limit must fail");
+        assert!(
+            matches!(err, QuickJsError::MemoryLimitExceeded { .. }),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn repeated_large_call_arguments_enforce_memory_limit() {
+        let limits = QuickJsResourceLimits {
+            memory_limit_bytes: 32 * 1024,
+            ..QuickJsResourceLimits::default()
+        };
+        let mut vm = LightweightJsVm::new("call-args-peak-test", limits);
+        vm.eval("function noop(a, b, c, d, e) { return 1; } let buf = new Uint8Array(8192);")
+            .expect("setup function and buffer");
+
+        let err = vm
+            .eval("noop(buf, buf, buf, buf, buf)")
+            .expect_err("passing repeated large arguments must exceed memory limit");
+        assert!(
+            matches!(err, QuickJsError::MemoryLimitExceeded { .. }),
+            "unexpected error: {err:?}"
+        );
+
+        // Transient argument charges must be released on error.
+        assert!(matches!(
+            vm.eval("noop(1, 2, 3, 4, 5)").expect("small call succeeds"),
+            JsValue::Number(n) if (n - 1.0).abs() < f64::EPSILON
         ));
     }
 }
