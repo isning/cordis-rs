@@ -656,12 +656,127 @@ impl ForeignContextCapability {
             .await
     }
 
+    /// Allocate one fresh opaque Service realm in this Runtime after validating
+    /// that this exact Fiber generation is still admitted.
+    #[doc(hidden)]
+    pub fn new_service_realm(&self) -> Result<crate::ServiceRealm, StaleForeignGeneration> {
+        self.validate()?;
+        Ok(crate::ServiceRealm::new(
+            self.0.root.realm_membership.clone(),
+            self.0.root.sn.next_realm_key(),
+        ))
+    }
+
+    /// Derive a `ForeignContextCapability` where `name` resolves to one fresh
+    /// private Service realm, preserving `self.0.generation` directly without
+    /// re-capturing the Fiber's current generation.
+    #[doc(hidden)]
+    pub fn with_isolated_service(
+        &self,
+        name: crate::service::ServiceName,
+    ) -> Result<Self, StaleForeignGeneration> {
+        self.validate()?;
+        let mut map = HashMap::with_capacity(1);
+        map.insert(
+            name.as_str().to_owned(),
+            crate::ServiceRealm::new(
+                self.0.root.realm_membership.clone(),
+                self.0.root.sn.next_realm_key(),
+            ),
+        );
+        Ok(Self(Arc::new(ForeignContextState {
+            root: self.0.root.clone(),
+            fiber: self.0.fiber.clone(),
+            generation: self.0.generation.clone(),
+            isolate: Some(Arc::new(IsolateLayer {
+                map,
+                outer: self.0.isolate.clone(),
+            })),
+            scope: self.0.scope.clone(),
+            intercept: self.0.intercept.clone(),
+        })))
+    }
+
+    /// Derive a `ForeignContextCapability` mapping several Service names into
+    /// exact realms in one atomic isolate layer, preserving `self.0.generation`
+    /// directly without re-capturing the Fiber's current generation.
+    ///
+    /// Duplicate Service names are rejected before foreign-Runtime realm
+    /// membership is checked, matching [`Context::with_service_realms`].
+    #[doc(hidden)]
+    pub fn with_service_realms(
+        &self,
+        realms: Vec<(crate::service::ServiceName, crate::ServiceRealm)>,
+    ) -> Result<Result<Self, crate::service::RealmMappingError>, StaleForeignGeneration> {
+        self.validate()?;
+
+        let mut names = HashSet::with_capacity(realms.len());
+        for (name, _) in &realms {
+            let owned = name.as_str().to_owned();
+            if !names.insert(owned.clone()) {
+                return Ok(Err(crate::service::RealmMappingError::DuplicateService {
+                    service: owned,
+                }));
+            }
+        }
+
+        for (name, realm) in &realms {
+            if !realm.belongs_to(&self.0.root.realm_membership) {
+                return Ok(Err(crate::service::RealmMappingError::ForeignRealm {
+                    service: name.as_str().to_owned(),
+                }));
+            }
+        }
+
+        let map = realms
+            .into_iter()
+            .map(|(name, realm)| (name.as_str().to_owned(), realm))
+            .collect();
+
+        Ok(Ok(Self(Arc::new(ForeignContextState {
+            root: self.0.root.clone(),
+            fiber: self.0.fiber.clone(),
+            generation: self.0.generation.clone(),
+            isolate: Some(Arc::new(IsolateLayer {
+                map,
+                outer: self.0.isolate.clone(),
+            })),
+            scope: self.0.scope.clone(),
+            intercept: self.0.intercept.clone(),
+        }))))
+    }
+
+    /// Project this exact generation's opaque Runtime-local Event [`Scope`].
+    #[doc(hidden)]
+    pub fn scope(&self) -> Result<Scope, StaleForeignGeneration> {
+        self.validate()?;
+        Ok(Scope {
+            membership: self.0.root.scope_membership.clone(),
+            layer: self.0.scope.clone(),
+        })
+    }
+
+    /// Derive one child Event [`Scope`] on this `ForeignContextCapability`,
+    /// preserving `self.0.generation`, `isolate`, and `intercept` directly
+    /// without re-capturing the Fiber's current generation.
+    #[doc(hidden)]
+    pub fn with_child_scope(&self) -> Result<Self, StaleForeignGeneration> {
+        self.validate()?;
+        Ok(Self(Arc::new(ForeignContextState {
+            root: self.0.root.clone(),
+            fiber: self.0.fiber.clone(),
+            generation: self.0.generation.clone(),
+            isolate: self.0.isolate.clone(),
+            scope: Some(ScopeNode::derive(self.0.scope.as_ref())),
+            intercept: self.0.intercept.clone(),
+        })))
+    }
+
     /// Project this exact generation's Event scope for routed dispatch.
     #[cfg(feature = "experimental-foreign")]
     #[doc(hidden)]
     pub fn event_scope(&self) -> Result<crate::event::Scope, StaleForeignGeneration> {
-        let (context, _) = self.semantic_context()?;
-        Ok(context.scope())
+        self.scope()
     }
 
     /// Register one generated portable query listener in this exact generation.
