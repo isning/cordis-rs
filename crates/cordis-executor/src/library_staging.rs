@@ -303,6 +303,14 @@ fn check_readonly_metadata(source: &Path, meta: &std::fs::Metadata) -> io::Resul
 }
 
 fn direct_immutable_library_lease(source: &Path) -> io::Result<Arc<StagedFileLease>> {
+    // Always resolve relative paths to an absolute path so `dlopen`/`LoadLibrary`
+    // never treats a bare filename as a system library search name.
+    let resolved = if source.is_absolute() {
+        source.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(source)
+    };
+    let source = resolved.as_path();
     let sym_meta = std::fs::symlink_metadata(source)?;
     if sym_meta.file_type().is_symlink() {
         return Err(io::Error::new(

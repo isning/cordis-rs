@@ -1527,6 +1527,33 @@ impl Context {
             if !entry_ref.is_eligible(routing) {
                 continue;
             }
+            if !entry_ref.live.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            if let HookLane::WireOnly { codec_mask, .. } = &entry_ref.lane {
+                let codec_mask = *codec_mask;
+                if encoded_wire.is_none() {
+                    let enc = encoder.take().expect("lazy wire encoder runs at most once");
+                    match enc(&args) {
+                        Ok(payload) => encoded_wire = Some(payload),
+                        Err(err) => {
+                            drop_hook_slice(&logger, hooks);
+                            return Err(DispatchError::Invocation(
+                                InvocationFailure::returned(err.to_string()),
+                            ));
+                        }
+                    }
+                }
+                let wire = encoded_wire.as_ref().expect("wire payload encoded");
+                if (codec_mask & wire.codec) == 0 {
+                    let incoming_codec = wire.codec;
+                    drop_hook_slice(&logger, hooks);
+                    return Err(DispatchError::WireCodecUnsupported {
+                        incoming_codec,
+                        bucket_codec_mask: codec_mask,
+                    });
+                }
+            }
             if !claim_entry::<E>(&self.root, event, entry_ref) {
                 continue;
             }
@@ -1541,31 +1568,8 @@ impl Context {
                     )
                     .await
                 }
-                HookLane::WireOnly { codec_mask, .. } => {
-                    let codec_mask = *codec_mask;
-                    if encoded_wire.is_none() {
-                        let enc = encoder.take().expect("lazy wire encoder runs at most once");
-                        match enc(&args) {
-                            Ok(payload) => encoded_wire = Some(payload),
-                            Err(err) => {
-                                drop_unclaimed_entries(&logger, std::iter::once(entry));
-                                drop_hook_slice(&logger, hooks);
-                                return Err(DispatchError::Invocation(
-                                    InvocationFailure::returned(err.to_string()),
-                                ));
-                            }
-                        }
-                    }
+                HookLane::WireOnly { .. } => {
                     let wire = encoded_wire.as_ref().expect("wire payload encoded");
-                    if (codec_mask & wire.codec) == 0 {
-                        let incoming_codec = wire.codec;
-                        drop_unclaimed_entries(&logger, std::iter::once(entry));
-                        drop_hook_slice(&logger, hooks);
-                        return Err(DispatchError::WireCodecUnsupported {
-                            incoming_codec,
-                            bucket_codec_mask: codec_mask,
-                        });
-                    }
                     Self::invoke_entry_plain(
                         entry,
                         LaneSelect::Wire,
@@ -1948,6 +1952,33 @@ impl Context {
             if !entry_ref.is_eligible(routing) {
                 continue;
             }
+            if !entry_ref.live.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            if let HookLane::WireOnly { codec_mask, .. } = &entry_ref.lane {
+                let codec_mask = *codec_mask;
+                if encoded_wire.is_none() {
+                    let enc = encoder.take().expect("lazy wire encoder runs at most once");
+                    match enc(&args) {
+                        Ok(payload) => encoded_wire = Some(payload),
+                        Err(err) => {
+                            drop_hook_slice(&logger, hooks);
+                            return Err(DispatchError::Invocation(
+                                InvocationFailure::returned(err.to_string()),
+                            ));
+                        }
+                    }
+                }
+                let wire = encoded_wire.as_ref().expect("wire payload encoded");
+                if (codec_mask & wire.codec) == 0 {
+                    let incoming_codec = wire.codec;
+                    drop_hook_slice(&logger, hooks);
+                    return Err(DispatchError::WireCodecUnsupported {
+                        incoming_codec,
+                        bucket_codec_mask: codec_mask,
+                    });
+                }
+            }
             if !claim_entry::<E>(&self.root, event, entry_ref) {
                 continue;
             }
@@ -1993,8 +2024,7 @@ impl Context {
                         _ => unreachable!("semantic adapter role determines callback value"),
                     }
                 }
-                HookLane::WireOnly { codec_mask, .. } => {
-                    let codec_mask = *codec_mask;
+                HookLane::WireOnly { .. } => {
                     let role = match entry.lane.wire_kind().unwrap() {
                         HookKind::Plain { role, .. } => *role,
                         HookKind::WirePrefix { .. } => super::ListenerRole::Responder,
@@ -2004,29 +2034,7 @@ impl Context {
                             unreachable!("preflight excludes Around from query")
                         }
                     };
-                    if encoded_wire.is_none() {
-                        let enc = encoder.take().expect("lazy wire encoder runs at most once");
-                        match enc(&args) {
-                            Ok(payload) => encoded_wire = Some(payload),
-                            Err(err) => {
-                                drop_unclaimed_entries(&logger, std::iter::once(entry));
-                                drop_hook_slice(&logger, hooks);
-                                return Err(DispatchError::Invocation(
-                                    InvocationFailure::returned(err.to_string()),
-                                ));
-                            }
-                        }
-                    }
                     let wire = encoded_wire.as_ref().expect("wire payload encoded");
-                    if (codec_mask & wire.codec) == 0 {
-                        let incoming_codec = wire.codec;
-                        drop_unclaimed_entries(&logger, std::iter::once(entry));
-                        drop_hook_slice(&logger, hooks);
-                        return Err(DispatchError::WireCodecUnsupported {
-                            incoming_codec,
-                            bucket_codec_mask: codec_mask,
-                        });
-                    }
                     let registration = entry.id.clone();
                     let value = match Self::invoke_entry_plain(
                         entry,
@@ -2332,6 +2340,10 @@ impl Context {
             next = Box::new(move |carrier| {
                 Box::pin(async move {
                     let hook = hook.take();
+                    if !hook.live.load(std::sync::atomic::Ordering::Acquire) {
+                        drop_unclaimed_entries(&logger, std::iter::once(hook));
+                        return downstream(carrier).await;
+                    }
                     let (exec_lane, lane_select, wire_codec_mask) = match &hook.lane {
                         HookLane::NativeOnly(_) => (CarrierLane::Native, LaneSelect::Native, None),
                         HookLane::WireOnly { codec_mask, .. } => {
@@ -2355,18 +2367,58 @@ impl Context {
                                 .payload
                                 .downcast::<E::Args>()
                                 .expect("Native carrier carries E::Args");
-                            let wire = (step_transcoder.encode_args)(&native)
-                                .map_err(|f| DispatchError::Invocation(f.correlate(hook.id.clone())))?;
-                            Box::new(wire)
+                            match (step_transcoder.encode_args)(&native) {
+                                Ok(wire) => Box::new(wire),
+                                Err(f) => {
+                                    let mut failure = f.correlate(hook.id.clone());
+                                    drop_unclaimed_entries(&logger, std::iter::once(hook));
+                                    uncalled.begin();
+                                    let tail_panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                        drop(downstream)
+                                    }))
+                                    .err();
+                                    for diagnostic in uncalled
+                                        .finish()
+                                        .into_iter()
+                                        .chain(tail_panic.map(panic_message))
+                                    {
+                                        failure.diagnostic.push_str(
+                                            "; uncalled waterfall continuation destruction panicked: ",
+                                        );
+                                        failure.diagnostic.push_str(&diagnostic);
+                                    }
+                                    return Err(DispatchError::Invocation(failure));
+                                }
+                            }
                         }
                         (CarrierLane::Wire, CarrierLane::Native) => {
                             let wire = *carrier
                                 .payload
                                 .downcast::<OpaqueWirePayload>()
                                 .expect("Wire carrier carries OpaqueWirePayload");
-                            let native = (step_transcoder.decode_args)(wire)
-                                .map_err(|f| DispatchError::Invocation(f.correlate(hook.id.clone())))?;
-                            Box::new(native)
+                            match (step_transcoder.decode_args)(wire) {
+                                Ok(native) => Box::new(native),
+                                Err(f) => {
+                                    let mut failure = f.correlate(hook.id.clone());
+                                    drop_unclaimed_entries(&logger, std::iter::once(hook));
+                                    uncalled.begin();
+                                    let tail_panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                        drop(downstream)
+                                    }))
+                                    .err();
+                                    for diagnostic in uncalled
+                                        .finish()
+                                        .into_iter()
+                                        .chain(tail_panic.map(panic_message))
+                                    {
+                                        failure.diagnostic.push_str(
+                                            "; uncalled waterfall continuation destruction panicked: ",
+                                        );
+                                        failure.diagnostic.push_str(&diagnostic);
+                                    }
+                                    return Err(DispatchError::Invocation(failure));
+                                }
+                            }
                         }
                     };
                     if let Some(bucket_codec_mask) = wire_codec_mask {

@@ -310,20 +310,34 @@ impl CoreStreamAnchor {
         let cap_ref = ctx.borrow_portable_capability(&capability)?;
         let token = NEXT_FIBER_CAP_TOKEN.fetch_add(1, Ordering::Relaxed);
         let cleanup_fiber = fiber_id.clone();
-        let _ = ctx.core_context().effect_sync(move || {
-            let removed = {
-                let mut cache = fiber_stream_capabilities().lock();
-                if cache.get(&cleanup_fiber).is_some_and(|e| e.token == token) {
-                    cache.remove(&cleanup_fiber)
-                } else {
-                    None
-                }
-            };
-            drop(removed);
-            Ok::<(), std::convert::Infallible>(())
-        });
+        let disposed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let disposed_cb = Arc::clone(&disposed);
+        ctx.core_context()
+            .effect_sync(move || {
+                let removed = {
+                    let mut cache = fiber_stream_capabilities().lock();
+                    disposed_cb.store(true, Ordering::Release);
+                    if cache.get(&cleanup_fiber).is_some_and(|e| e.token == token) {
+                        cache.remove(&cleanup_fiber)
+                    } else {
+                        None
+                    }
+                };
+                drop(removed);
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .map_err(|_| {
+                CordisStreamError::Capability(PortableCapabilityError::StaleGeneration)
+            })?;
         let previous = {
             let mut cache = fiber_stream_capabilities().lock();
+            if disposed.load(Ordering::Acquire) {
+                drop(cache);
+                drop(capability);
+                return Err(CordisStreamError::Capability(
+                    PortableCapabilityError::StaleGeneration,
+                ));
+            }
             cache.insert(fiber_id, FiberCapabilityEntry { token, capability })
         };
         drop(previous);
