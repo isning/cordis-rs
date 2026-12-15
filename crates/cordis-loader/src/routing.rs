@@ -1189,25 +1189,35 @@ impl PluginResolver for UnifiedArtifactResolver {
                         Ok(Some(prepared))
                     }
                     JsExecutionTier::V8Compatibility => {
+                        let v8_handler = self.v8_js_handler.read().clone();
+                        let js_handler = if v8_handler.is_none() {
+                            self.js_handler.read().clone()
+                        } else {
+                            None
+                        };
+                        if v8_handler.is_none() && js_handler.is_none() {
+                            return Err(ArtifactRoutingError::JsHandlerMissing {
+                                path: path.clone(),
+                            });
+                        }
                         let domain = self.v8_domain_manager.get_or_mount_domain(effective_id);
-                        if let Some(v8_handler) = self.v8_js_handler.read().clone() {
-                            let prepared = v8_handler(domain, &path, request).map_err(|err| {
-                                ArtifactRoutingError::JsLoad {
+                        let result = if let Some(v8_handler) = v8_handler {
+                            v8_handler(Arc::clone(&domain), &path, request)
+                        } else if let Some(handler) = js_handler {
+                            handler(&path, request)
+                        } else {
+                            unreachable!("handler presence verified above")
+                        };
+                        match result {
+                            Ok(prepared) => Ok(Some(prepared)),
+                            Err(err) => {
+                                domain.unregister_plugin(effective_id);
+                                Err(ArtifactRoutingError::JsLoad {
                                     path: path.clone(),
                                     message: err.to_string(),
-                                }
-                            })?;
-                            return Ok(Some(prepared));
+                                })
+                            }
                         }
-                        if let Some(handler) = self.js_handler.read().clone() {
-                            let prepared =
-                                handler(&path, request).map_err(|err| ArtifactRoutingError::JsLoad {
-                                    path: path.clone(),
-                                    message: err.to_string(),
-                                })?;
-                            return Ok(Some(prepared));
-                        }
-                        Err(ArtifactRoutingError::JsHandlerMissing { path: path.clone() })
                     }
                 }
             }
@@ -1754,6 +1764,60 @@ export function setup() {}
         assert_eq!(
             domains[0].mounted_plugins(),
             vec!["js.node_a".to_owned(), "js.web_t059_b".to_owned()]
+        );
+    }
+
+    #[test]
+    fn v8_missing_or_failing_handler_avoids_premature_mount_and_leaked_registration() {
+        let dir = tempfile::TempDir::new().expect("create tempdir");
+        let v8_js = dir.path().join("node_fail.mjs");
+        std::fs::write(&v8_js, "// @cordis-runtime node
+export function setup() {}
+")
+            .expect("write node_fail.mjs");
+
+        // (a) Missing handler returns JsHandlerMissing without mounting the V8 domain.
+        let resolver = UnifiedArtifactResolver::new().expect("create resolver");
+        resolver.register_artifact_path("js.v8_missing", &v8_js);
+        let mut entry = PluginEntry::new(serde_json::json!({}));
+        entry.key = Some("js.v8_missing".to_owned());
+        let err = resolver
+            .resolve(PluginRequest::from_entry(&entry))
+            .err()
+            .expect("missing V8 handler must error");
+        assert!(
+            matches!(err, ArtifactRoutingError::JsHandlerMissing { .. }),
+            "expected JsHandlerMissing, got {err:?}"
+        );
+        assert_eq!(resolver.v8_domain_manager().mount_count(), 0);
+        assert!(!resolver.v8_domain_manager().is_mounted());
+
+        // (b) Failing V8 handler unregisters effective_id from domain.mounted_plugins.
+        let observed: Arc<parking_lot::Mutex<Option<Arc<V8CompatibilityDomain>>>> = Arc::new(parking_lot::Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+        resolver.register_v8_handler(move |domain, _path, _req| {
+            *observed_clone.lock() = Some(domain);
+            Err::<PreparedPlugin, _>(std::io::Error::other("simulated v8 load failure"))
+        });
+        resolver.register_artifact_path("js.v8_fail", &v8_js);
+        let mut fail_entry = PluginEntry::new(serde_json::json!({}));
+        fail_entry.key = Some("js.v8_fail".to_owned());
+        let err = resolver
+            .resolve(PluginRequest::from_entry(&fail_entry))
+            .err()
+            .expect("failing V8 handler must error");
+        assert!(
+            matches!(err, ArtifactRoutingError::JsLoad { .. }),
+            "expected JsLoad, got {err:?}"
+        );
+        let domain = observed
+            .lock()
+            .clone()
+            .expect("v8 handler should have received domain");
+        assert!(
+            domain.mounted_plugins().is_empty(),
+            "failed V8 load must unregister plugin, found {:?}",
+            domain.mounted_plugins()
         );
     }
 }
