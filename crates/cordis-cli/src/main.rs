@@ -2,6 +2,7 @@
 
 mod bundle;
 mod wasm_config;
+mod tls_audit;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -585,6 +586,8 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
     let mut host_compat: Option<String> = None;
     let mut release = false;
     let mut wasm_cfg = WasmBuildConfig::default();
+    let mut shared_std = false;
+    let mut shared_runtime = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -618,6 +621,18 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
                     return Err("option '--release' does not take a value".to_owned());
                 }
                 release = true;
+            }
+            "--shared-std" => {
+                if inline.is_some() {
+                    return Err("option '--shared-std' does not take a value".to_owned());
+                }
+                shared_std = true;
+            }
+            "--shared-runtime" => {
+                if inline.is_some() {
+                    return Err("option '--shared-runtime' does not take a value".to_owned());
+                }
+                shared_runtime = true;
             }
             "--" if inline.is_none() => {
                 if let Some(extra) = args.get(i + 1) {
@@ -736,6 +751,9 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
             built_artifact_path.display()
         )
     })?;
+    if target == "native" && (shared_std || shared_runtime) {
+        bundle::audit_native_safe_unload_artifact(&artifact_bytes)?;
+    }
     let digest = sha256_bytes(&artifact_bytes);
 
     let bundle_path = canon_bundle_dir.join("cordis.bundle.json");

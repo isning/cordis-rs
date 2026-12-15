@@ -25,7 +25,8 @@ use cordis_plugin_abi::core_bridge::{
     NativeBridgeOps, NativeBridgeService, ROLE_AROUND, ROLE_MAPPER, ROLE_OBSERVER, ROLE_RESPONDER,
 };
 use cordis_plugin_abi::stabby_v1::{
-    ABI_VERSION, AbiBytesResult, AbiDerivedContextResult, AbiHandleResult, AbiHostContext,
+    ABI_FLAG_SAFE_UNLOAD, ABI_VERSION, AbiBytesResult, AbiDerivedContextResult, AbiHandleResult,
+    AbiHostContext,
     AbiHostVtable, AbiNativeServiceLease, AbiOwnedBytes, AbiPluginDescriptor, AbiPubResult,
     AbiRealmMapping, AbiStatus, AbiTypeReport, ENTRY_SYMBOL, EventCallbackFn, PluginEntryFn,
     PortableDispatchFn, into_bytes_future, into_status_future, stabby::future::DynFuture,
@@ -45,7 +46,7 @@ use crate::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, ForeignWireDispatchError,
     PluginExecutor,
 };
-use crate::library_staging::{StagedLibrary, stage_dynamic_library};
+use crate::library_staging::{StagedFileLease, stage_dynamic_library_lease};
 
 /// Single `'static` fingerprint cache for static host `AbiTypeReport`s.
 static STATIC_TYPE_REPORT_CACHE: LazyLock<AbiTypeReportCache> =
@@ -65,6 +66,25 @@ pub enum StabbyUnloadPolicy {
     /// TLS destructor hazards across Rust `cdylib`s and repeated hot reloads).
     #[default]
     RetainMapping,
+}
+
+impl StabbyUnloadPolicy {
+    /// Resolves the effective unload policy by gating [`Self::UnloadOnDrop`]
+    /// strictly on [`ABI_FLAG_SAFE_UNLOAD`].
+    ///
+    /// Standalone `cdylib`s (statically linking `std`) and legacy plugins omit
+    /// `ABI_FLAG_SAFE_UNLOAD` and therefore always fall back to
+    /// [`Self::RetainMapping`] so `dlclose` never triggers UAF on Rust TLS
+    /// destructors.
+    #[inline]
+    pub const fn effective_for_flags(self, descriptor_flags: u32) -> Self {
+        match self {
+            Self::UnloadOnDrop if (descriptor_flags & ABI_FLAG_SAFE_UNLOAD) != 0 => {
+                Self::UnloadOnDrop
+            }
+            Self::UnloadOnDrop | Self::RetainMapping => Self::RetainMapping,
+        }
+    }
 }
 
 /// Structured error returned when loading, validating, or running a `stabby`
@@ -138,7 +158,7 @@ struct StabbyLoadedLibrary {
     type_report_cache: AbiTypeReportCache,
     descriptor: AbiPluginDescriptor,
     library: Option<libloading::Library>,
-    staged: Option<StagedLibrary>,
+    staged: Option<Arc<StagedFileLease>>,
     policy: StabbyUnloadPolicy,
     path: PathBuf,
 }
@@ -155,7 +175,7 @@ impl Drop for StabbyLoadedLibrary {
             if let Some(lib) = self.library.take() {
                 std::mem::forget(lib);
             }
-            if let Some(staged) = self.staged.as_mut() {
+            if let Some(staged) = self.staged.as_ref() {
                 staged.retain_on_drop();
             }
         }
@@ -167,7 +187,7 @@ impl Drop for StabbyLoadedLibrary {
 ///
 /// Wraps directly into `cordis_core::event::WireBytes::Owned(Arc::new(...))`
 /// for zero-copy cross-ABI event payloads.
-struct HostOwnedAbiBytes {
+pub struct HostOwnedAbiBytes {
     // Field drop order is guaranteed by Rust: `bytes` drops FIRST, then
     // `_library_lease` drops SECOND so the guest `.so` stays mapped until
     // `bytes.drop_fn` returns.
@@ -175,9 +195,50 @@ struct HostOwnedAbiBytes {
     _library_lease: Option<Arc<StabbyLoadedLibrary>>,
 }
 
+impl HostOwnedAbiBytes {
+    /// Borrows the underlying guest-owned bytes without copying.
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    /// Length of the byte payload.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Returns `true` if the byte payload is empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Returns `true` if the backing buffer pointer is 16-byte aligned.
+    #[inline]
+    pub fn is_aligned_16(&self) -> bool {
+        self.bytes.is_aligned_16()
+    }
+
+    /// Wraps this lease-guarded buffer into [`WireBytes::Owned`] without copying.
+    #[inline]
+    pub fn into_wire_bytes(self) -> WireBytes {
+        WireBytes::Owned(Arc::new(self))
+    }
+}
+
 impl AsRef<[u8]> for HostOwnedAbiBytes {
     #[inline]
     fn as_ref(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+impl std::ops::Deref for HostOwnedAbiBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
         self.bytes.as_slice()
     }
 }
@@ -204,16 +265,79 @@ impl StabbyExecutor {
 
     /// Loads and ABI-verifies a `stabby` `cdylib` plugin with an explicit
     /// unload policy.
+    ///
+    /// [`StabbyUnloadPolicy::UnloadOnDrop`] is strictly gated on the plugin
+    /// advertising [`ABI_FLAG_SAFE_UNLOAD`] in its descriptor; plugins without
+    /// that flag automatically fall back to [`StabbyUnloadPolicy::RetainMapping`].
     pub fn load_with_policy(
         path: impl AsRef<Path>,
         policy: StabbyUnloadPolicy,
     ) -> Result<Self, StabbyLoadError> {
         let path_buf = path.as_ref().to_path_buf();
-        let staged = stage_dynamic_library(&path_buf)?;
+        let staged = stage_dynamic_library_lease(&path_buf)?;
+        Self::load_from_staged_lease(path_buf, staged, policy)
+    }
 
+    /// Loads and ABI-verifies a `stabby` `cdylib` plugin directly from an
+    /// already-staged [`Arc<StagedFileLease>`] without performing a redundant
+    /// copy (single-stage loading).
+    ///
+    /// Sharing the [`Arc<StagedFileLease>`] between the caller (e.g.
+    /// `HotReloadController`) and `StabbyLoadedLibrary` ensures rollback safety
+    /// and coordinates file cleanup with `UnloadOnDrop` vs `RetainMapping`.
+    pub fn load_with_staged_lease(
+        lease: Arc<StagedFileLease>,
+        policy: StabbyUnloadPolicy,
+    ) -> Result<Self, StabbyLoadError> {
+        let display_path = lease.path().to_path_buf();
+        Self::load_from_staged_lease(display_path, lease, policy)
+    }
+
+    /// Asynchronous variant of [`Self::load`] that offloads staging I/O and
+    /// `dlopen` onto `tokio::task::spawn_blocking`.
+    pub async fn load_async(path: impl AsRef<Path>) -> Result<Self, StabbyLoadError> {
+        Self::load_with_policy_async(path, StabbyUnloadPolicy::default()).await
+    }
+
+    /// Asynchronous variant of [`Self::load_with_policy`] that offloads
+    /// staging I/O and `dlopen` onto `tokio::task::spawn_blocking`.
+    pub async fn load_with_policy_async(
+        path: impl AsRef<Path>,
+        policy: StabbyUnloadPolicy,
+    ) -> Result<Self, StabbyLoadError> {
+        let path_buf = path.as_ref().to_path_buf();
+        let path_for_err = path_buf.clone();
+        tokio::task::spawn_blocking(move || Self::load_with_policy(&path_buf, policy))
+            .await
+            .map_err(|err| StabbyLoadError::LibraryLoad {
+                path: path_for_err,
+                detail: format!("blocking load task failed: {err}"),
+            })?
+    }
+
+    /// Asynchronous variant of [`Self::load_with_staged_lease`] that offloads
+    /// `dlopen` and ABI canary verification onto `tokio::task::spawn_blocking`.
+    pub async fn load_with_staged_lease_async(
+        lease: Arc<StagedFileLease>,
+        policy: StabbyUnloadPolicy,
+    ) -> Result<Self, StabbyLoadError> {
+        let path_for_err = lease.path().to_path_buf();
+        tokio::task::spawn_blocking(move || Self::load_with_staged_lease(lease, policy))
+            .await
+            .map_err(|err| StabbyLoadError::LibraryLoad {
+                path: path_for_err,
+                detail: format!("blocking load task failed: {err}"),
+            })?
+    }
+
+    fn load_from_staged_lease(
+        path_buf: PathBuf,
+        staged: Arc<StagedFileLease>,
+        requested_policy: StabbyUnloadPolicy,
+    ) -> Result<Self, StabbyLoadError> {
         struct RetainOnErrorGuard {
             library: Option<libloading::Library>,
-            staged: Option<StagedLibrary>,
+            staged: Option<Arc<StagedFileLease>>,
             policy: StabbyUnloadPolicy,
         }
         impl Drop for RetainOnErrorGuard {
@@ -222,7 +346,7 @@ impl StabbyExecutor {
                     if let Some(lib) = self.library.take() {
                         std::mem::forget(lib);
                     }
-                    if let Some(staged) = self.staged.as_mut() {
+                    if let Some(staged) = self.staged.as_ref() {
                         staged.retain_on_drop();
                     }
                 }
@@ -238,10 +362,13 @@ impl StabbyExecutor {
                 detail: err.to_string(),
             }
         })?;
+        // Before verifying `ABI_FLAG_SAFE_UNLOAD`, conservatively retain on
+        // post-`dlopen` validation failure so static initializers / TLS
+        // destructors never fault on `dlclose`.
         let mut lib_guard = RetainOnErrorGuard {
             library: Some(library),
             staged: Some(staged),
-            policy,
+            policy: StabbyUnloadPolicy::RetainMapping,
         };
 
         let entry_name = String::from_utf8_lossy(ENTRY_SYMBOL).into_owned();
@@ -275,13 +402,16 @@ impl StabbyExecutor {
             });
         }
 
+        let effective_policy = requested_policy.effective_for_flags(descriptor.flags);
+        lib_guard.policy = effective_policy;
+
         Ok(Self {
             library: Arc::new(StabbyLoadedLibrary {
                 type_report_cache: AbiTypeReportCache::new(),
                 descriptor,
                 library: lib_guard.library.take(),
                 staged: lib_guard.staged.take(),
-                policy,
+                policy: effective_policy,
                 path: path_buf,
             }),
             native_abi_table: Arc::new(NativeAbiTable::new()),
@@ -309,6 +439,37 @@ impl StabbyExecutor {
     /// Returns the plugin's capability/lifecycle flags (`AbiPluginDescriptor::flags`).
     pub fn descriptor_flags(&self) -> u32 {
         self.library.descriptor.flags
+    }
+
+    /// Returns `true` if the loaded plugin advertises [`ABI_FLAG_SAFE_UNLOAD`].
+    pub fn is_safe_unload(&self) -> bool {
+        (self.library.descriptor.flags & ABI_FLAG_SAFE_UNLOAD) != 0
+    }
+
+    /// Returns the effective unload policy enforced for this loaded library
+    /// after applying [`ABI_FLAG_SAFE_UNLOAD`] gating.
+    pub fn effective_unload_policy(&self) -> StabbyUnloadPolicy {
+        self.library.policy
+    }
+
+    /// Returns the shared [`Arc<StagedFileLease>`] backing this loaded library, if any.
+    pub fn staged_lease(&self) -> Option<&Arc<StagedFileLease>> {
+        self.library.staged.as_ref()
+    }
+
+    /// Returns the current strong reference count keeping this loaded library mapped.
+    pub fn library_lease_count(&self) -> usize {
+        Arc::strong_count(&self.library)
+    }
+
+    /// Wraps a guest-allocated [`AbiOwnedBytes`] inside a [`HostOwnedAbiBytes`]
+    /// holding a lease on this loaded library so the `.so`/`.dylib`/`.dll` stays
+    /// mapped until `AbiOwnedBytes::drop` completes.
+    pub fn wrap_owned_bytes(&self, bytes: AbiOwnedBytes) -> HostOwnedAbiBytes {
+        HostOwnedAbiBytes {
+            bytes,
+            _library_lease: Some(Arc::clone(&self.library)),
+        }
     }
 
     /// Returns the filesystem path from which this library was loaded.

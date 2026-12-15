@@ -9,14 +9,17 @@
 //!   previous mapping instead of loading the newly written binary.
 //!
 //! Staging copies each library into a unique private temporary directory
-//! (`0o700` on Unix) using atomic `create_new(true)` + `sync_all()` before
-//! handing the staged path to `libloading::Library::new`.
+//! (`0o700` on Unix) using atomic `create_new(true)` (without redundant
+//! temporary-file `fsync` / `sync_all()`) and returns a rollback-safe
+//! `Arc<StagedFileLease>` that deletes the staged file and directory only when
+//! the final `Arc` drops and `retain` was not set.
 
 use std::ffi::OsString;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static STAGE_NONCE: AtomicU64 = AtomicU64::new(0);
@@ -125,8 +128,73 @@ fn open_regular_source_file(source: &Path) -> io::Result<File> {
     Ok(src_file)
 }
 
+/// Shared, rollback-safe lease over a uniquely staged dynamic library file
+/// (and optional private staging directory).
+///
+/// Held jointly by `HotReloadController` (in its active slot and rollback
+/// scope) and `StabbyLoadedLibrary`:
+/// - If a reload fails before commit, dropping the failed generation's lease
+///   deletes the temporary staged file cleanly while the active generation's
+///   lease keeps the live file intact for rollback.
+/// - On commit under `UnloadOnDrop` (`ABI_FLAG_SAFE_UNLOAD`), once `dlclose`
+///   completes and the final `Arc<StagedFileLease>` drops, `Drop` removes
+///   `path` (and `dir_to_remove` via `remove_dir_all` if set).
+/// - Under `RetainMapping`, `StabbyLoadedLibrary` calls [`Self::retain_on_drop`]
+///   so the still-mapped backing file is never unlinked.
+#[derive(Debug)]
+pub struct StagedFileLease {
+    path: PathBuf,
+    dir_to_remove: Option<PathBuf>,
+    retain: AtomicBool,
+}
+
+impl StagedFileLease {
+    /// Creates a new shared [`StagedFileLease`] owning `path` and an optional
+    /// per-load staging directory `dir_to_remove`.
+    pub fn new(path: PathBuf, dir_to_remove: Option<PathBuf>) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            dir_to_remove,
+            retain: AtomicBool::new(false),
+        })
+    }
+
+    /// Path to the immutable staged copy passed to `libloading::Library::new`.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Optional per-load staging directory removed via `remove_dir_all` on drop.
+    pub fn dir_to_remove(&self) -> Option<&Path> {
+        self.dir_to_remove.as_deref()
+    }
+
+    /// Marks this staged file as retained on disk so a leaked `RetainMapping`
+    /// library never loses its backing file.
+    pub fn retain_on_drop(&self) {
+        self.retain.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if [`Self::retain_on_drop`] has been called on this lease.
+    pub fn is_retained(&self) -> bool {
+        self.retain.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for StagedFileLease {
+    fn drop(&mut self) {
+        if self.retain.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = std::fs::remove_file(&self.path);
+        if let Some(ref dir) = self.dir_to_remove {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 /// Guard owning a uniquely staged copy of a dynamic library and its private
-/// parent directory.
+/// parent directory via [`StagedFileLease`].
 ///
 /// Unless [`Self::retain_on_drop`] is called (for `RetainMapping` loads where
 /// the OS mapping intentionally stays alive for process lifetime), dropping
@@ -134,38 +202,35 @@ fn open_regular_source_file(source: &Path) -> io::Result<File> {
 /// Callers MUST ensure the corresponding `libloading::Library` is dropped
 /// before this guard is dropped.
 pub(crate) struct StagedLibrary {
-    stage_dir: PathBuf,
-    staged_path: PathBuf,
-    retain: bool,
+    lease: Arc<StagedFileLease>,
 }
 
 impl StagedLibrary {
     /// Path to the immutable staged copy passed to `libloading::Library::new`.
     pub(crate) fn path(&self) -> &Path {
-        &self.staged_path
+        self.lease.path()
     }
 
     /// Retain the staged file on disk when this guard drops so a leaked
     /// `RetainMapping` library never loses its backing file.
     pub(crate) fn retain_on_drop(&mut self) {
-        self.retain = true;
+        self.lease.retain_on_drop();
     }
-}
 
-impl Drop for StagedLibrary {
-    fn drop(&mut self) {
-        if self.retain {
-            return;
-        }
-        let _ = std::fs::remove_file(&self.staged_path);
-        let _ = std::fs::remove_dir(&self.stage_dir);
-    }
 }
 
 /// Validates that `source` refers to an existing regular file and copies it
 /// into a freshly created private staging directory (`0o700` on Unix) with an
-/// atomic `create_new(true)` file creation and `sync_all()`.
+/// atomic `create_new(true)` file creation (no redundant temporary `sync_all`).
 pub(crate) fn stage_dynamic_library(source: &Path) -> io::Result<StagedLibrary> {
+    let lease = stage_dynamic_library_lease(source)?;
+    Ok(StagedLibrary { lease })
+}
+
+/// Validates that `source` refers to an existing regular file and copies it
+/// into a freshly created private staging directory (`0o700` on Unix),
+/// returning a shared [`Arc<StagedFileLease>`].
+pub(crate) fn stage_dynamic_library_lease(source: &Path) -> io::Result<Arc<StagedFileLease>> {
     let mut src_file = open_regular_source_file(source)?;
 
     let pid = std::process::id();
@@ -210,13 +275,9 @@ pub(crate) fn stage_dynamic_library(source: &Path) -> io::Result<StagedLibrary> 
         .unwrap_or_else(|| OsString::from(format!("plugin{}", std::env::consts::DLL_SUFFIX)));
     let staged_path = stage_dir.join(file_name);
 
-    // Construct the guard before opening/copying so any error below cleans up
+    // Construct the lease before opening/copying so any error below cleans up
     // the partially created file and private directory automatically.
-    let staged = StagedLibrary {
-        stage_dir,
-        staged_path,
-        retain: false,
-    };
+    let lease = StagedFileLease::new(staged_path, Some(stage_dir));
 
     let mut open_opts = OpenOptions::new();
     open_opts.write(true).create_new(true);
@@ -226,9 +287,8 @@ pub(crate) fn stage_dynamic_library(source: &Path) -> io::Result<StagedLibrary> 
         open_opts.mode(0o700);
     }
 
-    let mut dst_file = open_opts.open(&staged.staged_path)?;
+    let mut dst_file = open_opts.open(lease.path())?;
     io::copy(&mut src_file, &mut dst_file)?;
-    dst_file.sync_all()?;
 
     #[cfg(unix)]
     {
@@ -237,7 +297,7 @@ pub(crate) fn stage_dynamic_library(source: &Path) -> io::Result<StagedLibrary> 
     }
 
     drop(dst_file);
-    Ok(staged)
+    Ok(lease)
 }
 
 #[cfg(test)]
@@ -303,6 +363,34 @@ mod tests {
         // Clean up after verifying retention behavior in test.
         let _ = std::fs::remove_file(&staged_path);
         let _ = std::fs::remove_dir(&stage_dir);
+    }
+
+    #[test]
+    fn shared_lease_deletes_only_when_last_arc_drops() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("libshared.so");
+        std::fs::write(&src, b"shared-lease-bytes").expect("write source");
+
+        let lease_a = stage_dynamic_library_lease(&src).expect("stage library lease");
+        let lease_b = Arc::clone(&lease_a);
+        let staged_path = lease_a.path().to_path_buf();
+        let stage_dir = staged_path.parent().expect("parent dir").to_path_buf();
+
+        drop(lease_a);
+        assert!(
+            staged_path.exists(),
+            "file must remain while second lease clone is alive"
+        );
+
+        drop(lease_b);
+        assert!(
+            !staged_path.exists(),
+            "file must be removed once final lease drops"
+        );
+        assert!(
+            !stage_dir.exists(),
+            "stage dir must be removed once final lease drops"
+        );
     }
 
     #[test]

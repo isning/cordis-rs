@@ -1097,6 +1097,8 @@ version = "0.6.1"
 dependencies = [
  "cordis-permissions",
  "cordis-plugin-abi",
+ "object 0.36.7",
+ "rustc-demangle",
  "semver",
  "serde",
  "serde_json",

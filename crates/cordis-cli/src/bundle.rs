@@ -292,3 +292,11 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     }
     format!("sha256:{hex}")
 }
+
+/// Runs the post-link TLS destructor symbol audit on a native `SAFE_UNLOAD`
+/// (`--shared-std` / `--shared-runtime`) artifact before bundling.
+pub fn audit_native_safe_unload_artifact(
+    bytes: &[u8],
+) -> Result<crate::tls_audit::TlsAuditReport, String> {
+    crate::tls_audit::audit_binary_bytes(bytes).map_err(|e| e.to_string())
+}
