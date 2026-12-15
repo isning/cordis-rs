@@ -3,10 +3,10 @@
 //! This leaf crate reads ordinary `package.json` bytes and freezes the package
 //! identity, entry declarations, dependency declarations, ordered `exports`
 //! targets, and caller-selected application metadata. It can then prepare the
-//! exact package-internal ESM graph and publish prepared targets through one
-//! immutable [`PreparedTargetCatalog`] implementing Loader's ordinary
-//! synchronous resolver seam. It does not execute JavaScript or resolve
-//! external packages.
+//! exact package-internal ESM graph and pure target-identity metadata. Loader's
+//! synchronous resolver adapter lives in `cordis-loader::package_catalog` so
+//! this crate remains a pure Level 0 package parser with zero runtime or loader
+//! dependencies.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -22,9 +22,8 @@ mod catalog;
 mod graph;
 
 pub use catalog::{
-    CatalogBuildError, CatalogFingerprint, CatalogResolveError, PreparedTargetBinding,
-    PreparedTargetCatalog, PreparedTargetCatalogBuilder, PreparedTargetIdentity, TargetFailure,
-    TargetOccurrencePreparer, TargetPhase, TargetTerminalState,
+    CatalogBuildError, CatalogFingerprint, CatalogResolveError, PreparedTargetIdentity,
+    TargetFailure, TargetPhase, TargetTerminalState,
 };
 
 pub use graph::{
@@ -37,6 +36,11 @@ pub use graph::{
 pub struct Sha256Digest([u8; 32]);
 
 impl Sha256Digest {
+    /// Construct a [`Sha256Digest`] from a raw 32-byte SHA-256 digest.
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     /// Hash the exact bytes supplied by the package source.
     pub fn of(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())

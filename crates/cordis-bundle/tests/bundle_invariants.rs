@@ -478,25 +478,30 @@ fn local_mirror_and_url_policy_enforce_ssrf_and_confinement() {
         IpAddr::V6(Ipv6Addr::LOCALHOST),
         IpAddr::V6("fc00::1".parse().unwrap()),
         IpAddr::V6("fe80::1".parse().unwrap()),
+        IpAddr::V4(Ipv4Addr::new(0, 1, 2, 3)),
+        IpAddr::V4(Ipv4Addr::new(192, 0, 0, 1)),
         IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()),
         IpAddr::V6("::ffff:10.0.0.1".parse().unwrap()),
+        IpAddr::V6("fec0::1".parse().unwrap()),
+        IpAddr::V6("100::1".parse().unwrap()),
+        IpAddr::V6("64:ff9b:1::1".parse().unwrap()),
     ] {
         assert!(is_non_public_ip(ip), "expected {ip} to be non-public");
         assert!(
             PublicIpOnlyPolicy
-                .check_connect("example.test", 443, &[SocketAddr::new(ip, 443)])
+                .check_connect("example.test", 443, true, &[SocketAddr::new(ip, 443)])
                 .is_err()
         );
     }
     let public_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
     assert!(
         PublicIpOnlyPolicy
-            .check_connect("example.com", 443, &[public_addr])
+            .check_connect("example.com", 443, true, &[public_addr])
             .is_ok()
     );
     assert!(
         DenyAllUrlPolicy
-            .check_connect("example.com", 443, &[public_addr])
+            .check_connect("example.com", 443, true, &[public_addr])
             .is_err()
     );
 }
@@ -520,8 +525,10 @@ mod http_fetch_tests {
             &self,
             _host: &str,
             _port: u16,
+            is_https: bool,
             addrs: &[SocketAddr],
         ) -> Result<(), FetchError> {
+            assert!(!is_https, "test server uses plaintext http://");
             self.0.fetch_add(1, Ordering::SeqCst);
             if addrs.iter().all(|a| a.ip().is_loopback()) {
                 Ok(())
@@ -540,7 +547,7 @@ mod http_fetch_tests {
         let addr = listener.local_addr().unwrap();
 
         let server = thread::spawn(move || {
-            for _ in 0..3 {
+            for _ in 0..5 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut req_buf = [0u8; 1024];
                 let n = stream.read(&mut req_buf).unwrap_or(0);
@@ -561,6 +568,15 @@ mod http_fetch_tests {
                     );
                     let _ = stream.write_all(head.as_bytes());
                     let _ = stream.write_all(&body);
+                } else if req.starts_with("GET /bad-chunk-line ") {
+                    let long_ext = "a".repeat(5000);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5;{long_ext}\r\nhello\r\n0\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if req.starts_with("GET /bad-chunk-crlf ") {
+                    let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhelloXX0\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes());
                 }
             }
         });
@@ -588,6 +604,24 @@ mod http_fetch_tests {
             .fetch(&format!("http://{addr}/big"), 32)
             .unwrap_err();
         assert!(matches!(err, FetchError::TooLarge { max_bytes: 32, .. }));
+
+        // 4. Oversized chunk header line (> 4096 bytes) fails closed with InvalidData.
+        let err = fetcher
+            .fetch(&format!("http://{addr}/bad-chunk-line"), 1024)
+            .unwrap_err();
+        assert!(
+            matches!(err, FetchError::Io { ref source, .. } if source.kind() == std::io::ErrorKind::InvalidData),
+            "expected InvalidData for oversized chunk header line, got {err:?}"
+        );
+
+        // 5. Malformed chunk payload terminator (!= CRLF) fails closed with InvalidData.
+        let err = fetcher
+            .fetch(&format!("http://{addr}/bad-chunk-crlf"), 1024)
+            .unwrap_err();
+        assert!(
+            matches!(err, FetchError::Io { ref source, .. } if source.kind() == std::io::ErrorKind::InvalidData),
+            "expected InvalidData for bad chunk CRLF, got {err:?}"
+        );
 
         server.join().unwrap();
     }

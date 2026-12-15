@@ -292,7 +292,7 @@ mod publication;
 mod realm;
 mod slot;
 
-#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+#[cfg(feature = "internal-api")]
 pub use lanes::*;
 pub use publication::*;
 pub use realm::*;

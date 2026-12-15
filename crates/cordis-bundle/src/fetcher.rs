@@ -114,7 +114,13 @@ pub enum FetchError {
 /// caller connects directly to the validated `SocketAddr`s.
 pub trait UrlAccessPolicy: Send + Sync {
     /// Validates whether connecting to `(host, port)` via the resolved `addrs` is permitted.
-    fn check_connect(&self, host: &str, port: u16, addrs: &[SocketAddr]) -> Result<(), FetchError>;
+    fn check_connect(
+        &self,
+        host: &str,
+        port: u16,
+        is_https: bool,
+        addrs: &[SocketAddr],
+    ) -> Result<(), FetchError>;
 }
 
 /// Fail-closed policy that denies every outbound network connection.
@@ -122,7 +128,13 @@ pub trait UrlAccessPolicy: Send + Sync {
 pub struct DenyAllUrlPolicy;
 
 impl UrlAccessPolicy for DenyAllUrlPolicy {
-    fn check_connect(&self, host: &str, port: u16, _addrs: &[SocketAddr]) -> Result<(), FetchError> {
+    fn check_connect(
+        &self,
+        host: &str,
+        port: u16,
+        _is_https: bool,
+        _addrs: &[SocketAddr],
+    ) -> Result<(), FetchError> {
         Err(FetchError::Denied {
             url: format!("{host}:{port}"),
             reason: "outbound network access is disabled by policy".to_owned(),
@@ -139,7 +151,13 @@ impl UrlAccessPolicy for DenyAllUrlPolicy {
 pub struct PublicIpOnlyPolicy;
 
 impl UrlAccessPolicy for PublicIpOnlyPolicy {
-    fn check_connect(&self, host: &str, port: u16, addrs: &[SocketAddr]) -> Result<(), FetchError> {
+    fn check_connect(
+        &self,
+        host: &str,
+        port: u16,
+        _is_https: bool,
+        addrs: &[SocketAddr],
+    ) -> Result<(), FetchError> {
         if addrs.is_empty() {
             return Err(FetchError::Denied {
                 url: format!("{host}:{port}"),
@@ -169,7 +187,7 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
 }
 
 fn is_non_public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
+    let [a, b, c, _] = ip.octets();
     ip.is_private()
         || ip.is_loopback()
         || ip.is_link_local()
@@ -177,8 +195,12 @@ fn is_non_public_v4(ip: Ipv4Addr) -> bool {
         || ip.is_documentation()
         || ip.is_unspecified()
         || ip.is_multicast()
+        // "This network" (0.0.0.0/8)
+        || a == 0
         // Shared Address Space / CGNAT (100.64.0.0/10)
         || (a == 100 && (64..=127).contains(&b))
+        // IETF Protocol Assignments (192.0.0.0/24)
+        || (a == 192 && b == 0 && c == 0)
         // Benchmarking (198.18.0.0/15)
         || (a == 198 && (18..=19).contains(&b))
         // Reserved / Future use (240.0.0.0/4)
@@ -189,7 +211,8 @@ fn is_non_public_v6(ip: Ipv6Addr) -> bool {
     if let Some(mapped) = ip.to_ipv4_mapped() {
         return is_non_public_v4(mapped);
     }
-    let seg0 = ip.segments()[0];
+    let segs = ip.segments();
+    let seg0 = segs[0];
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
@@ -197,6 +220,12 @@ fn is_non_public_v6(ip: Ipv6Addr) -> bool {
         || (seg0 & 0xfe00) == 0xfc00
         // Link-local unicast (fe80::/10)
         || (seg0 & 0xffc0) == 0xfe80
+        // Deprecated site-local (fec0::/10)
+        || (seg0 & 0xffc0) == 0xfec0
+        // Discard-Only Address Block (100::/64)
+        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+        // Local-use NAT64 (64:ff9b:1::/48)
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
 }
 
 /// Synchronous, bounded runtime archive fetcher.
@@ -566,7 +595,9 @@ impl RuntimeFetcher for HttpRuntimeFetcher {
                     .collect();
 
             // Enforce SSRF policy on resolved addresses BEFORE connecting.
-            self.policy.check_connect(&parsed.host, parsed.port, &addrs)?;
+            let is_https = parsed.scheme == "https";
+            self.policy
+                .check_connect(&parsed.host, parsed.port, is_https, &addrs)?;
 
             // Connect directly to validated SocketAddrs (prevents DNS rebinding).
             let tcp = connect_validated_addrs(&addrs, self.connect_timeout, &current_url)?;
@@ -828,12 +859,15 @@ fn read_chunked_bounded<R: io::Read>(
     url: &str,
 ) -> Result<Vec<u8>, FetchError> {
     use io::{BufRead as _, Read as _};
+    const MAX_CHUNK_LINE_BYTES: usize = 4096;
     let mut buf_reader = io::BufReader::new(reader);
     let mut out = Vec::new();
     let mut line = String::new();
     loop {
         line.clear();
         let n = buf_reader
+            .by_ref()
+            .take(MAX_CHUNK_LINE_BYTES as u64)
             .read_line(&mut line)
             .map_err(|source| FetchError::Io {
                 url: url.to_owned(),
@@ -845,6 +879,15 @@ fn read_chunked_bounded<R: io::Read>(
                 source: io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "unexpected EOF in chunked response",
+                ),
+            });
+        }
+        if !line.ends_with('\n') {
+            return Err(FetchError::Io {
+                url: url.to_owned(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "chunk header line exceeded maximum length or lacked newline terminator",
                 ),
             });
         }
@@ -870,7 +913,7 @@ fn read_chunked_bounded<R: io::Read>(
                 url: url.to_owned(),
                 source,
             })?;
-        // Consume trailing CRLF after chunk payload.
+        // Consume and verify trailing CRLF after chunk payload.
         let mut crlf = [0u8; 2];
         buf_reader
             .read_exact(&mut crlf)
@@ -878,6 +921,15 @@ fn read_chunked_bounded<R: io::Read>(
                 url: url.to_owned(),
                 source,
             })?;
+        if crlf != *b"\r\n" {
+            return Err(FetchError::Io {
+                url: url.to_owned(),
+                source: io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid chunk payload terminator; expected CRLF",
+                ),
+            });
+        }
     }
     Ok(out)
 }

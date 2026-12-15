@@ -370,14 +370,19 @@ impl PermissionUrlPolicy {
 }
 
 impl UrlAccessPolicy for PermissionUrlPolicy {
-    fn check_connect(&self, host: &str, port: u16, addrs: &[SocketAddr]) -> Result<(), FetchError> {
+    fn check_connect(
+        &self,
+        host: &str,
+        port: u16,
+        is_https: bool,
+        addrs: &[SocketAddr],
+    ) -> Result<(), FetchError> {
         if addrs.is_empty() {
             return Err(FetchError::Denied {
                 url: format!("{host}:{port}"),
                 reason: "DNS resolution returned no addresses".to_owned(),
             });
         }
-        let is_https = port == 443;
         for addr in addrs {
             let target = NetConnectTarget::new(host)
                 .with_port(port)
