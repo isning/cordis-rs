@@ -2060,6 +2060,13 @@ fn expand_cordis_service(
     };
     let into_portable_endpoint_body = if is_portable {
         quote! {
+            struct __CordisPortableState {
+                svc: #service_ident,
+                host_perm: ::core::option::Option<
+                    ::cordis_plugin_sdk::permissions::OwnedHostPermissionCheck,
+                >,
+            }
+
             extern "C" fn __cordis_portable_dispatch(
                 state: *mut ::core::ffi::c_void,
                 codec: u8,
@@ -2107,6 +2114,18 @@ fn expand_cordis_service(
                             }
                         });
                     }
+                    if payload_len > ::cordis_plugin_sdk::portable_codec::MAX_PORTABLE_PAYLOAD_BYTES {
+                        return into_bytes_future(async move {
+                            AbiBytesResult::Err {
+                                code: "cordis/payload-too-large".to_owned().into(),
+                                message: ::std::format!(
+                                    "portable payload of {payload_len} bytes exceeds limit of {} bytes",
+                                    ::cordis_plugin_sdk::portable_codec::MAX_PORTABLE_PAYLOAD_BYTES
+                                )
+                                .into(),
+                            }
+                        });
+                    }
                     let method_bytes = if method_len == 0 {
                         &[][..]
                     } else {
@@ -2126,9 +2145,24 @@ fn expand_cordis_service(
                     } else {
                         unsafe { ::core::slice::from_raw_parts(payload_ptr, payload_len) }.to_vec()
                     };
-                    let svc = unsafe { &*(state as *const #service_ident) }.clone();
+                    let state_ref = unsafe { &*(state as *const __CordisPortableState) };
+                    let svc = state_ref.svc.clone();
+                    let call_perm = state_ref
+                        .host_perm
+                        .as_ref()
+                        .and_then(::cordis_plugin_sdk::permissions::OwnedHostPermissionCheck::clone_owned);
                     let caught = ::cordis_plugin_sdk::__private::CatchPanicFuture::new(async move {
-                        svc.dispatch_portable(&method, wire_codec, &payload).await
+                        let _perm_guard = call_perm;
+                        let run = svc.dispatch_portable(&method, wire_codec, &payload);
+                        if let ::core::option::Option::Some(ref perm) = _perm_guard {
+                            ::cordis_plugin_sdk::permissions::with_host_permission_check(
+                                perm.raw(),
+                                run,
+                            )
+                            .await
+                        } else {
+                            run.await
+                        }
                     });
                     into_bytes_future(async move {
                         match caught.await {
@@ -2170,7 +2204,7 @@ fn expand_cordis_service(
                     ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
                         if !state.is_null() {
                             unsafe {
-                                drop(::std::boxed::Box::from_raw(state as *mut #service_ident));
+                                drop(::std::boxed::Box::from_raw(state as *mut __CordisPortableState));
                             }
                         }
                     }))
@@ -2179,8 +2213,10 @@ fn expand_cordis_service(
                 }
             }
 
-            let raw = ::std::boxed::Box::into_raw(::std::boxed::Box::new(self))
-                as *mut ::core::ffi::c_void;
+            let raw = ::std::boxed::Box::into_raw(::std::boxed::Box::new(__CordisPortableState {
+                svc: self,
+                host_perm: ::cordis_plugin_sdk::permissions::OwnedHostPermissionCheck::capture_current(),
+            })) as *mut ::core::ffi::c_void;
             ::core::option::Option::Some((raw, __cordis_portable_dispatch, __cordis_portable_drop))
         }
     } else {

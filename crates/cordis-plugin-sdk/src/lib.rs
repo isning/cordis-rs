@@ -1958,7 +1958,17 @@ impl PortableTransport for StabbyPortableTransport {
             )
             .await;
             match res {
-                cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok { payload, .. } => {
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok { codec, payload } => {
+                    if codec != self.codec.to_abi_tag() {
+                        return Err(PluginError::with_code(
+                            "cordis/codec-mismatch",
+                            format!(
+                                "portable service `{}.{method}` returned codec tag {codec}, expected {}",
+                                self.service_name,
+                                self.codec.to_abi_tag()
+                            ),
+                        ));
+                    }
                     Ok(AlignedBytes16::from_abi_owned_bytes(payload))
                 }
                 cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss => Err(PluginError::with_code(
@@ -2002,7 +2012,7 @@ impl PortableTransport for WasmPortableTransport {
         payload: AlignedBytes16,
     ) -> Result<AlignedBytes16, PluginError> {
         let ctx_id = self.ctx_handle.handle_id()?;
-        let (_resp_codec, bytes) = crate::wasm_host::call_service(
+        let (resp_codec, bytes) = crate::wasm_host::call_service(
             ctx_id,
             &self.service_name,
             &self.service_name,
@@ -2010,6 +2020,15 @@ impl PortableTransport for WasmPortableTransport {
             method,
             payload.as_slice(),
         )?;
+        if resp_codec != self.codec {
+            return Err(PluginError::with_code(
+                "cordis/codec-mismatch",
+                format!(
+                    "portable service `{}.{method}` returned codec {resp_codec:?}, expected {:?}",
+                    self.service_name, self.codec
+                ),
+            ));
+        }
         Ok(AlignedBytes16::from_vec(bytes))
     }
 
@@ -2078,7 +2097,17 @@ impl PortableTransport for CoreBridgePortableTransport {
                 )
                 .await;
             match res {
-                cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok { payload, .. } => {
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok { codec, payload } => {
+                    if codec != self.codec.to_abi_tag() {
+                        return Err(PluginError::with_code(
+                            "cordis/codec-mismatch",
+                            format!(
+                                "portable service `{}.{method}` returned codec tag {codec}, expected {}",
+                                self.service_name,
+                                self.codec.to_abi_tag()
+                            ),
+                        ));
+                    }
                     Ok(AlignedBytes16::from_abi_owned_bytes(payload))
                 }
                 cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss => Err(PluginError::with_code(
@@ -3119,6 +3148,11 @@ impl Context {
                 + Sync,
         >;
 
+        struct DynPortableState {
+            handler: DynPortableHandler,
+            host_perm: Option<crate::permissions::OwnedHostPermissionCheck>,
+        }
+
         extern "C" fn trampoline(
             state: *mut core::ffi::c_void,
             codec: u8,
@@ -3171,25 +3205,55 @@ impl Context {
                             message: "invalid payload pointer or length exceeds isize::MAX".into(),
                         }
                     });
+                } else if payload_len > crate::portable_codec::MAX_PORTABLE_PAYLOAD_BYTES {
+                    return cordis_plugin_abi::stabby_v1::into_bytes_future(async move {
+                        cordis_plugin_abi::stabby_v1::AbiBytesResult::Err {
+                            code: "cordis/payload-too-large".into(),
+                            message: format!(
+                                "portable payload of {payload_len} bytes exceeds limit of {} bytes",
+                                crate::portable_codec::MAX_PORTABLE_PAYLOAD_BYTES
+                            )
+                            .into(),
+                        }
+                    });
                 } else {
                     let bytes = unsafe { core::slice::from_raw_parts(payload_ptr, payload_len) };
                     AlignedBytes16::from_slice(bytes)
                 };
-                let handler_ref = unsafe { &*(state as *const DynPortableHandler) };
-                let fut = (handler_ref)(codec, method, payload);
+                let state_ref = unsafe { &*(state as *const DynPortableState) };
+                let call_perm = state_ref
+                    .host_perm
+                    .as_ref()
+                    .and_then(crate::permissions::OwnedHostPermissionCheck::clone_owned);
+                let fut = if let Some(ref perm) = call_perm {
+                    crate::permissions::with_host_permission_check_sync(perm.raw(), || {
+                        (state_ref.handler)(codec, method, payload)
+                    })
+                } else {
+                    (state_ref.handler)(codec, method, payload)
+                };
+                let caught = crate::__private::CatchPanicFuture::new(fut);
                 cordis_plugin_abi::stabby_v1::into_bytes_future(async move {
-                    match crate::__private::CatchPanicFuture::new(fut).await {
-                        Ok(Ok(bytes)) => cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
-                            codec,
-                            payload: bytes.into_abi_owned_bytes(),
-                        },
-                        Ok(Err(err)) => cordis_plugin_abi::stabby_v1::AbiBytesResult::Err {
-                            code: err.code.as_deref().unwrap_or("cordis/error").into(),
-                            message: err.message.into(),
-                        },
-                        Err(diag) => cordis_plugin_abi::stabby_v1::AbiBytesResult::Panicked {
-                            diagnostic: diag.into(),
-                        },
+                    let _perm_guard = call_perm;
+                    let run = async move {
+                        match caught.await {
+                            Ok(Ok(bytes)) => cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
+                                codec,
+                                payload: bytes.into_abi_owned_bytes(),
+                            },
+                            Ok(Err(err)) => cordis_plugin_abi::stabby_v1::AbiBytesResult::Err {
+                                code: err.code.as_deref().unwrap_or("cordis/error").into(),
+                                message: err.message.into(),
+                            },
+                            Err(diag) => cordis_plugin_abi::stabby_v1::AbiBytesResult::Panicked {
+                                diagnostic: diag.into(),
+                            },
+                        }
+                    };
+                    if let Some(ref perm) = _perm_guard {
+                        crate::permissions::with_host_permission_check(perm.raw(), run).await
+                    } else {
+                        run.await
                     }
                 })
             })) {
@@ -3209,7 +3273,7 @@ impl Context {
             if !state.is_null() {
                 if let Err(payload) =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                        drop(Box::from_raw(state as *mut DynPortableHandler));
+                        drop(Box::from_raw(state as *mut DynPortableState));
                     }))
                 {
                     crate::__private::drop_panic_payload(payload);
@@ -3217,10 +3281,21 @@ impl Context {
             }
         }
 
+        let host_perm = match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { .. } => None,
+            ContextBackend::Stabby(host) => {
+                unsafe { crate::permissions::RawHostPermissionCheck::from_host(host) }
+                    .and_then(crate::permissions::OwnedHostPermissionCheck::from_raw)
+            }
+        };
         let boxed: DynPortableHandler = Box::new(move |codec, method, payload| {
             Box::pin(handler(codec, method, payload))
         });
-        let raw_state = Box::into_raw(Box::new(boxed)) as *mut core::ffi::c_void;
+        let raw_state = Box::into_raw(Box::new(DynPortableState {
+            handler: boxed,
+            host_perm,
+        })) as *mut core::ffi::c_void;
 
         match &self.backend {
             #[cfg(feature = "host-static")]
@@ -4803,22 +4878,53 @@ impl Context {
                                     "invalid payload pointer or length exceeds isize::MAX",
                                 )
                             });
+                        } else if payload_len > crate::portable_codec::MAX_PORTABLE_PAYLOAD_BYTES {
+                            return cordis_plugin_abi::stabby_v1::into_status_future(async move {
+                                cordis_plugin_abi::stabby_v1::AbiStatus::err(
+                                    "cordis/payload-too-large",
+                                    format!(
+                                        "wire prefix event payload of {payload_len} bytes exceeds limit of {} bytes",
+                                        crate::portable_codec::MAX_PORTABLE_PAYLOAD_BYTES
+                                    ),
+                                )
+                            });
                         } else {
                             let bytes =
                                 unsafe { core::slice::from_raw_parts(payload_ptr, payload_len) };
                             AlignedBytes16::from_slice(bytes)
                         };
                         let tag = (has_origin_tag != 0).then_some(origin_tag);
-                        let handler_ref = unsafe { &*(state as *const ErasedPrefixHandler) };
-                        let fut = (handler_ref)(event_name, codec, payload, tag);
+                        let state_ref = unsafe { &*(state as *const PrefixListenerState) };
+                        let call_perm = state_ref
+                            .host_perm
+                            .as_ref()
+                            .and_then(crate::permissions::OwnedHostPermissionCheck::clone_owned);
+                        let fut = if let Some(ref perm) = call_perm {
+                            crate::permissions::with_host_permission_check_sync(perm.raw(), || {
+                                (state_ref.handler)(event_name, codec, payload, tag)
+                            })
+                        } else {
+                            (state_ref.handler)(event_name, codec, payload, tag)
+                        };
+                        let caught = crate::__private::CatchPanicFuture::new(fut);
                         cordis_plugin_abi::stabby_v1::into_status_future(async move {
-                            match crate::__private::CatchPanicFuture::new(fut).await {
-                                Ok(Ok(())) => cordis_plugin_abi::stabby_v1::AbiStatus::Ok,
-                                Ok(Err(err)) => cordis_plugin_abi::stabby_v1::AbiStatus::Err {
-                                    code: err.code.as_deref().unwrap_or("cordis/error").into(),
-                                    message: err.message.into(),
-                                },
-                                Err(diag) => cordis_plugin_abi::stabby_v1::AbiStatus::panicked(diag),
+                            let _perm_guard = call_perm;
+                            let run = async move {
+                                match caught.await {
+                                    Ok(Ok(())) => cordis_plugin_abi::stabby_v1::AbiStatus::Ok,
+                                    Ok(Err(err)) => cordis_plugin_abi::stabby_v1::AbiStatus::Err {
+                                        code: err.code.as_deref().unwrap_or("cordis/error").into(),
+                                        message: err.message.into(),
+                                    },
+                                    Err(diag) => {
+                                        cordis_plugin_abi::stabby_v1::AbiStatus::panicked(diag)
+                                    }
+                                }
+                            };
+                            if let Some(ref perm) = _perm_guard {
+                                crate::permissions::with_host_permission_check(perm.raw(), run).await
+                            } else {
+                                run.await
                             }
                         })
                     })) {
@@ -4831,21 +4937,31 @@ impl Context {
                         }
                     }
                 }
+                struct PrefixListenerState {
+                    handler: ErasedPrefixHandler,
+                    host_perm: Option<crate::permissions::OwnedHostPermissionCheck>,
+                }
                 extern "C" fn drop_state(state: *mut core::ffi::c_void) {
                     if !state.is_null() {
                         if let Err(payload) =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                                drop(Box::from_raw(state as *mut ErasedPrefixHandler));
+                                drop(Box::from_raw(state as *mut PrefixListenerState));
                             }))
                         {
                             crate::__private::drop_panic_payload(payload);
                         }
                     }
                 }
+                let host_perm =
+                    unsafe { crate::permissions::RawHostPermissionCheck::from_host(host) }
+                        .and_then(crate::permissions::OwnedHostPermissionCheck::from_raw);
                 let erased: ErasedPrefixHandler = Box::new(move |name, codec, payload, tag| {
                     Box::pin(handler(name, codec, payload, tag))
                 });
-                let raw_state = Box::into_raw(Box::new(erased)) as *mut core::ffi::c_void;
+                let raw_state = Box::into_raw(Box::new(PrefixListenerState {
+                    handler: erased,
+                    host_perm,
+                })) as *mut core::ffi::c_void;
                 let Some(vtable) = (unsafe { host_vtable(host) }) else {
                     drop_state(raw_state);
                     return Err(PluginError::with_code(

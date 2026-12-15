@@ -431,10 +431,16 @@ impl Drop for AbiAlignedBytes16 {
 
 enum AlignedBytes16Backing {
     AlignedVec(rkyv::util::AlignedVec<16>),
+    OwnedVec(Vec<u8>),
+    #[cfg(feature = "host-static")]
+    SharedSlice(Arc<[u8]>),
     #[cfg(not(target_arch = "wasm32"))]
     AbiOwned(cordis_plugin_abi::stabby_v1::AbiOwnedBytes),
     Ffi(AbiAlignedBytes16),
-    Shared(Arc<dyn AsRef<[u8]> + Send + Sync>),
+    /// Erased external `WireBytes::Owned` buffer whose `AsRef<[u8]>` impl is
+    /// not guaranteed pointer-stable/immutable by the type system.
+    #[cfg(feature = "host-static")]
+    ErasedShared(Arc<dyn AsRef<[u8]> + Send + Sync>),
 }
 
 impl AlignedBytes16Backing {
@@ -442,10 +448,26 @@ impl AlignedBytes16Backing {
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::AlignedVec(vec) => vec.as_slice(),
+            Self::OwnedVec(vec) => vec.as_slice(),
+            #[cfg(feature = "host-static")]
+            Self::SharedSlice(slice) => slice.as_ref(),
             #[cfg(not(target_arch = "wasm32"))]
             Self::AbiOwned(bytes) => bytes.as_slice(),
             Self::Ffi(abi) => abi.as_slice(),
-            Self::Shared(shared) => (**shared).as_ref(),
+            #[cfg(feature = "host-static")]
+            Self::ErasedShared(shared) => (**shared).as_ref(),
+        }
+    }
+
+    #[inline]
+    fn is_trusted_immutable(&self) -> bool {
+        #[cfg(feature = "host-static")]
+        {
+            !matches!(self, Self::ErasedShared(_))
+        }
+        #[cfg(not(feature = "host-static"))]
+        {
+            true
         }
     }
 }
@@ -531,7 +553,7 @@ impl AlignedBytes16 {
         if vec.is_empty() {
             Self::empty()
         } else if (vec.as_ptr() as usize).is_multiple_of(16) {
-            Self(Arc::new(AlignedBytes16Backing::Shared(Arc::new(vec))))
+            Self(Arc::new(AlignedBytes16Backing::OwnedVec(vec)))
         } else {
             Self::from_slice(&vec)
         }
@@ -572,7 +594,7 @@ impl AlignedBytes16 {
                 if slice.is_empty() {
                     Self::empty()
                 } else if (slice.as_ptr() as usize).is_multiple_of(16) {
-                    Self(Arc::new(AlignedBytes16Backing::Shared(arc)))
+                    Self(Arc::new(AlignedBytes16Backing::ErasedShared(arc)))
                 } else {
                     Self::from_slice(slice)
                 }
@@ -581,7 +603,7 @@ impl AlignedBytes16 {
                 if arc.is_empty() {
                     Self::empty()
                 } else if (arc.as_ptr() as usize).is_multiple_of(16) {
-                    Self(Arc::new(AlignedBytes16Backing::Shared(Arc::new(arc))))
+                    Self(Arc::new(AlignedBytes16Backing::SharedSlice(arc)))
                 } else {
                     Self::from_slice(&arc)
                 }
@@ -674,6 +696,9 @@ impl AlignedBytes16 {
     }
 
     pub(crate) fn into_ffi_abi(self) -> AbiAlignedBytes16 {
+        if !self.0.is_trusted_immutable() {
+            return Self::from_slice(self.as_slice()).into_ffi_abi();
+        }
         let slice = self.as_slice();
         let ptr = slice.as_ptr();
         let len = slice.len();
@@ -801,8 +826,17 @@ where
     #[inline]
     #[must_use]
     pub fn get(&self) -> &T::Archived {
-        // SAFETY: `backing` is immutable, 16-byte aligned, and validated in `Self::access`.
-        unsafe { rkyv::access_unchecked::<T::Archived>(self.backing.as_slice()) }
+        if self.backing.0.is_trusted_immutable() {
+            // SAFETY: `backing` is a concrete immutable, pointer-stable, 16-byte-aligned
+            // buffer validated in `Self::access`.
+            unsafe { rkyv::access_unchecked::<T::Archived>(self.backing.as_slice()) }
+        } else {
+            // `ErasedShared` wraps an arbitrary `dyn AsRef<[u8]>` whose `as_ref()` cannot
+            // be trusted to return the same slice across calls; re-validate safely without
+            // `unsafe` while preserving zero-copy pointer access for honest buffers.
+            rkyv::access::<T::Archived, rkyv::rancor::Error>(self.backing.as_slice())
+                .expect("erased WireBytes::Owned backing became invalid after ArchivedView::access")
+        }
     }
 
     /// Returns a reference to the underlying 16-byte-aligned backing buffer.
