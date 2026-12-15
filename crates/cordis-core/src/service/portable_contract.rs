@@ -229,9 +229,34 @@ pub enum ValuePacketError {
     Cycle,
 }
 
+/// Flat wire frame for zero-tree-validation portable RPCs.
+///
+/// Pure-value RPCs (`transfer_count == 0`) bypass `ValuePacket` tree validation
+/// and dictionary allocations completely while [`crate::events::WireBytes`]
+/// preserves zero-copy aligned or host-owned byte buffers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortableWireFrame {
+    /// Target method name within the portable service contract.
+    pub method: std::borrow::Cow<'static, str>,
+    /// Opaque wire-codec identifier negotiated by executors.
+    pub codec: u8,
+    /// Zero-copy wire payload bytes.
+    pub payload: crate::events::WireBytes,
+    /// Number of transferred or borrowed capability claims attached to the call.
+    /// `0` denotes a pure-value RPC eligible for the zero-spawn inline path.
+    pub transfer_count: usize,
+}
+
 /// Future returned by a portable Service endpoint.
 pub type PortableServiceFuture =
     Pin<Box<dyn Future<Output = Result<ValuePacket, PortableServiceFailure>> + Send>>;
+
+/// Future returned by a portable Service endpoint for a flat wire-frame call.
+pub type PortableFrameFuture =
+    Pin<Box<dyn Future<Output = Result<PortableWireFrame, PortableServiceFailure>> + Send>>;
+
+/// Result of invoking a portable Service via the flat wire-frame path.
+pub type PortableFrameResult = Result<PortableWireFrame, PortableServiceError>;
 
 /// Move-only destination adapter reservation for one claim-bearing call.
 pub struct PortableCallReservation {
@@ -539,6 +564,16 @@ impl Drop for PortableWait {
 pub trait PortableServiceEndpoint: Send + Sync + 'static {
     /// Invoke the provider callback.
     fn invoke(&self, request: ValuePacket) -> PortableServiceFuture;
+
+    /// Invoke the provider callback with a flat wire frame, bypassing
+    /// `ValuePacket` tree validation and allocation.
+    fn invoke_frame(&self, _frame: PortableWireFrame) -> PortableFrameFuture {
+        Box::pin(std::future::ready(Err(PortableServiceFailure {
+            code: "portable-wire-frame-unsupported".into(),
+            message: "this endpoint does not implement flat wire-frame invocation".into(),
+            receipt: None,
+        })))
+    }
 
     /// Reserve destination adapter state before Core commits authority.
     /// The default rejects reservations. Value-only calls use Self::invoke.

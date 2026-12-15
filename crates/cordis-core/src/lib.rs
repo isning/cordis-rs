@@ -163,7 +163,10 @@ pub mod __internal {
     #[cfg(feature = "experimental-foreign")]
     pub use crate::service::PortableCallReservation;
     #[cfg(feature = "experimental-foreign")]
-    pub use crate::service::{PortableExecutionDomain, portable_endpoint};
+    pub use crate::service::{
+        PortableExecutionDomain, PortableFrameFuture, PortableFrameResult, PortableWireFrame,
+        portable_endpoint,
+    };
     use crate::{Context, FiberHandle, FiberId, FiberState, Plugin, PreparedChange};
     /// Allocate one opaque Registry grouping identity for a foreign callback.
     pub fn fresh_foreign_registry_identity() -> ForeignRegistryIdentity {

@@ -70,7 +70,7 @@ impl Cleanup {
 impl Drop for Cleanup {
     fn drop(&mut self) {
         if self.complete_on_drop {
-            self.completion.complete();
+            self.completion.signal();
         }
     }
 }
@@ -92,20 +92,24 @@ impl ExecutedCleanup {
             hook.reached.notify_one();
             hook.proceed.notified().await;
         }
-        self.completion.complete();
+        self.completion.signal();
         self.outcome.take().expect("cleanup outcome finishes once")
     }
 }
 
 impl Drop for ExecutedCleanup {
     fn drop(&mut self) {
-        self.completion.complete();
+        self.completion.signal();
     }
 }
 
-struct CleanupCompletion {
-    completed: AtomicBool,
-    retained: tokio::sync::watch::Sender<bool>,
+/// Race-free, idempotent, lazily-allocated completion signal for one cleanup
+/// occurrence. Avoids allocating a `tokio::sync::Notify` or taking the waiter
+/// mutex on the 99.99% fast path where no caller awaits the receipt.
+pub(crate) struct CleanupCompletion {
+    done: AtomicBool,
+    has_waiter: AtomicBool,
+    waiter: parking_lot::Mutex<Option<Arc<tokio::sync::Notify>>>,
     #[cfg(feature = "experimental-foreign")]
     on_complete: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -114,10 +118,10 @@ struct CleanupCompletion {
 
 impl CleanupCompletion {
     fn new() -> Arc<Self> {
-        let (retained, _) = tokio::sync::watch::channel(false);
         Arc::new(Self {
-            completed: AtomicBool::new(false),
-            retained,
+            done: AtomicBool::new(false),
+            has_waiter: AtomicBool::new(false),
+            waiter: parking_lot::Mutex::new(None),
             #[cfg(feature = "experimental-foreign")]
             on_complete: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -125,17 +129,54 @@ impl CleanupCompletion {
         })
     }
 
-    fn complete(&self) {
-        if !self.completed.swap(true, Ordering::AcqRel) {
-            self.retained.send_replace(true);
-            #[cfg(feature = "experimental-foreign")]
-            {
-                let callback = self.on_complete.lock().take();
-                if let Some(callback) = callback {
-                    callback();
-                }
+    /// Idempotently mark completion and wake any registered waiters.
+    ///
+    /// Uses a Dekker `SeqCst` handshake (`done.swap(true, SeqCst)` followed by
+    /// `has_waiter.load(SeqCst)`) paired with `wait()` (`has_waiter.store(true, SeqCst)`
+    /// followed by `done.load(SeqCst)` under the `waiter` lock) so the fast path
+    /// takes zero locks and performs zero allocations while guaranteeing zero
+    /// lost wakeups.
+    pub(crate) fn signal(&self) {
+        if self.done.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if self.has_waiter.load(Ordering::SeqCst) {
+            let notify = self.waiter.lock().clone();
+            if let Some(notify) = notify {
+                notify.notify_waiters();
             }
         }
+        #[cfg(feature = "experimental-foreign")]
+        {
+            let callback = self.on_complete.lock().take();
+            if let Some(callback) = callback {
+                callback();
+            }
+        }
+    }
+
+    pub(crate) async fn wait(&self) {
+        if self.done.load(Ordering::Acquire) {
+            return;
+        }
+        let notify = {
+            let mut guard = self.waiter.lock();
+            let notify = guard
+                .get_or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+                .clone();
+            self.has_waiter.store(true, Ordering::SeqCst);
+            notify
+        };
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        {
+            let _guard = self.waiter.lock();
+            notified.as_mut().enable();
+            if self.done.load(Ordering::SeqCst) {
+                return;
+            }
+        }
+        notified.await;
     }
 }
 
@@ -155,15 +196,7 @@ pub(crate) struct EffectTestCompletionHook {
 impl EffectCleanupReceipt {
     /// Wait for the retained exactly-once cleanup-return acknowledgement.
     pub async fn wait(self) {
-        let mut receiver = self.completion.retained.subscribe();
-        if *receiver.borrow_and_update() {
-            return;
-        }
-        while receiver.changed().await.is_ok() {
-            if *receiver.borrow_and_update() {
-                return;
-            }
-        }
+        self.completion.wait().await;
     }
 
     // Only Core-owned bookkeeping may be attached. Completion can run from
@@ -171,7 +204,7 @@ impl EffectCleanupReceipt {
     #[cfg(feature = "experimental-foreign")]
     pub(crate) fn on_complete(&self, callback: impl FnOnce() + Send + 'static) {
         let mut slot = self.completion.on_complete.lock();
-        if self.completion.completed.load(Ordering::Acquire) {
+        if self.completion.done.load(Ordering::SeqCst) {
             drop(slot);
             callback();
         } else {
@@ -1283,7 +1316,7 @@ mod tests {
 
         hook.reached.notified().await;
         assert!(
-            !receipt.completion.completed.load(Ordering::Acquire),
+            !receipt.completion.done.load(Ordering::Acquire),
             "the read-only receipt must remain pending until execute_cleanup returns"
         );
         assert!(!waiter.is_finished());
@@ -1776,5 +1809,77 @@ mod tests {
         };
         assert_eq!(failure.kind(), EffectFailureKind::ReturnedError);
         assert_eq!(failure.diagnostic(), "issue55 reentrant cleanup error");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cleanup_completion_fast_path_skips_waiter_allocation_and_is_idempotent() {
+        let completion = super::CleanupCompletion::new();
+        assert!(!completion.done.load(Ordering::SeqCst));
+        assert!(!completion.has_waiter.load(Ordering::SeqCst));
+        assert!(completion.waiter.lock().is_none());
+
+        #[cfg(feature = "experimental-foreign")]
+        let callback_count = {
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let receipt = super::EffectCleanupReceipt {
+                completion: completion.clone(),
+            };
+            let count_cb = count.clone();
+            receipt.on_complete(move || {
+                count_cb.fetch_add(1, Ordering::SeqCst);
+            });
+            count
+        };
+
+        // Fast-path signal (and idempotent duplicate signal) must never allocate `Notify`.
+        completion.signal();
+        completion.signal();
+        assert!(completion.done.load(Ordering::SeqCst));
+        assert!(!completion.has_waiter.load(Ordering::SeqCst));
+        assert!(completion.waiter.lock().is_none());
+
+        #[cfg(feature = "experimental-foreign")]
+        assert_eq!(callback_count.load(Ordering::SeqCst), 1);
+
+        // Waiting after signal hits the fast path without allocating `Notify`.
+        completion.wait().await;
+        assert!(completion.waiter.lock().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cleanup_completion_dekker_stress_zero_lost_wakeups() {
+        use std::time::Duration;
+
+        for _ in 0..2_000 {
+            let completion = super::CleanupCompletion::new();
+            let c_wait_1 = completion.clone();
+            let c_wait_2 = completion.clone();
+            let c_sig = completion.clone();
+
+            let w1 = tokio::spawn(async move {
+                c_wait_1.wait().await;
+            });
+            let w2 = tokio::spawn(async move {
+                c_wait_2.wait().await;
+            });
+            let s = tokio::spawn(async move {
+                c_sig.signal();
+                // Idempotent duplicate signal must remain safe under contention.
+                c_sig.signal();
+            });
+
+            let joined = tokio::time::timeout(Duration::from_secs(5), async {
+                let (r1, r2, r3) = tokio::join!(w1, w2, s);
+                r1.unwrap();
+                r2.unwrap();
+                r3.unwrap();
+            })
+            .await;
+            assert!(
+                joined.is_ok(),
+                "lost wakeup detected in CleanupCompletion Dekker handshake"
+            );
+            assert!(completion.done.load(Ordering::SeqCst));
+        }
     }
 }

@@ -1715,6 +1715,252 @@ impl crate::gated::PublishStep for PortableInvocationAdmission<'_> {
     }
 }
 
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+struct GuardedFrameFuture {
+    fut: PortableFrameFuture,
+    _wait: PortableWait,
+}
+
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+fn drop_guarded_frame_future(fut: GuardedFrameFuture) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        drop(fut);
+    })) {
+        let diagnostic =
+            crate::contained::consume_panic_payload(payload, "non-string panic payload");
+        crate::contained::report_text(
+            None,
+            format!("cordis: portable Service callback drop panicked: {diagnostic}"),
+        );
+    }
+}
+
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+enum CallSlot {
+    Idle {
+        fut: GuardedFrameFuture,
+        waker: Option<std::task::Waker>,
+    },
+    Polling,
+    Done,
+    Aborted,
+}
+
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+struct InlineCallState {
+    slot: Mutex<CallSlot>,
+    poll_finished: Mutex<Option<Arc<tokio::sync::Notify>>>,
+}
+
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+impl InlineCallState {
+    fn new_polling() -> Arc<Self> {
+        Arc::new(Self {
+            slot: Mutex::new(CallSlot::Polling),
+            poll_finished: Mutex::new(None),
+        })
+    }
+
+    fn notify_poll_finished(&self) {
+        let notify = self.poll_finished.lock().clone();
+        if let Some(notify) = notify {
+            notify.notify_waiters();
+        }
+    }
+}
+
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+enum InlineCallFuture {
+    Ready(Option<PortableFrameResult>),
+    Active {
+        state: Arc<InlineCallState>,
+        provider: Arc<Fiber>,
+        token: crate::effect::DisposableToken,
+        completion: crate::effect::EffectCleanupReceipt,
+        service_name: ServiceName,
+        detached: bool,
+    },
+    WaitingCompletion {
+        wait_fut: Pin<Box<dyn Future<Output = ()> + Send>>,
+        result: Option<PortableFrameResult>,
+    },
+    Spawned(Pin<Box<dyn Future<Output = PortableFrameResult> + Send>>),
+}
+
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+impl Future for InlineCallFuture {
+    type Output = PortableFrameResult;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        loop {
+            match this {
+                Self::Ready(res) => {
+                    return std::task::Poll::Ready(
+                        res.take().expect("InlineCallFuture polled after completion"),
+                    );
+                }
+                Self::WaitingCompletion { wait_fut, result } => {
+                    match wait_fut.as_mut().poll(cx) {
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                        std::task::Poll::Ready(()) => {
+                            let res = result
+                                .take()
+                                .expect("InlineCallFuture polled after completion");
+                            *this = Self::Ready(None);
+                            return std::task::Poll::Ready(res);
+                        }
+                    }
+                }
+                Self::Spawned(fut) => return fut.as_mut().poll(cx),
+                Self::Active {
+                    state,
+                    provider,
+                    token,
+                    completion,
+                    service_name,
+                    ..
+                } => {
+                    let mut fut = {
+                        let mut slot = state.slot.lock();
+                        match std::mem::replace(&mut *slot, CallSlot::Polling) {
+                            CallSlot::Idle { fut, .. } => fut,
+                            CallSlot::Aborted => {
+                                *slot = CallSlot::Aborted;
+                                drop(slot);
+                                let wait_fut = Box::pin(completion.clone().wait());
+                                let err = Err(PortableServiceError::StaleOccurrence {
+                                    service: service_name.clone(),
+                                });
+                                *this = Self::WaitingCompletion {
+                                    wait_fut,
+                                    result: Some(err),
+                                };
+                                continue;
+                            }
+                            CallSlot::Done => {
+                                *slot = CallSlot::Done;
+                                unreachable!("Active InlineCallFuture observed Done slot");
+                            }
+                            CallSlot::Polling => {
+                                unreachable!("Active InlineCallFuture polled re-entrantly");
+                            }
+                        }
+                    };
+
+                    // Poll inline on the caller's task stack without holding `slot` lock.
+                    let poll_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        fut.fut.as_mut().poll(cx)
+                    }));
+
+                    if let Ok(std::task::Poll::Pending) = poll_result {
+                        let mut slot = state.slot.lock();
+                        match *slot {
+                            CallSlot::Polling => {
+                                *slot = CallSlot::Idle {
+                                    fut,
+                                    waker: Some(cx.waker().clone()),
+                                };
+                                return std::task::Poll::Pending;
+                            }
+                            CallSlot::Aborted => {
+                                drop(slot);
+                                // Drop `fut` (and `_wait`) strictly before transitioning
+                                // `Aborted -> Done` and signaling `poll_finished`.
+                                drop_guarded_frame_future(fut);
+                                {
+                                    let mut slot = state.slot.lock();
+                                    *slot = CallSlot::Done;
+                                }
+                                state.notify_poll_finished();
+                                let wait_fut = Box::pin(completion.clone().wait());
+                                let err = Err(PortableServiceError::StaleOccurrence {
+                                    service: service_name.clone(),
+                                });
+                                *this = Self::WaitingCompletion {
+                                    wait_fut,
+                                    result: Some(err),
+                                };
+                                continue;
+                            }
+                            CallSlot::Idle { .. } | CallSlot::Done => {
+                                unreachable!("unexpected CallSlot state after Pending poll");
+                            }
+                        }
+                    }
+
+                    let res: PortableFrameResult = match poll_result {
+                        Ok(std::task::Poll::Ready(Ok(frame))) => Ok(frame),
+                        Ok(std::task::Poll::Ready(Err(failure))) => {
+                            Err(PortableServiceError::from(failure))
+                        }
+                        Err(payload) => Err(PortableServiceError::ProviderPanicked {
+                            diagnostic: crate::contained::consume_panic_payload(
+                                payload,
+                                "non-string panic payload",
+                            ),
+                        }),
+                        Ok(std::task::Poll::Pending) => unreachable!(),
+                    };
+
+                    // Always drop `fut` (and `_wait`) inside `catch_unwind` strictly
+                    // before transitioning `Polling | Aborted -> Done` and waking
+                    // any racing provider `dispose()`.
+                    drop_guarded_frame_future(fut);
+                    let was_aborted = {
+                        let mut slot = state.slot.lock();
+                        matches!(
+                            std::mem::replace(&mut *slot, CallSlot::Done),
+                            CallSlot::Aborted
+                        )
+                    };
+                    if was_aborted {
+                        state.notify_poll_finished();
+                    }
+
+                    if let Some(cleanup) = provider.remove_disposable(*token) {
+                        drop(cleanup);
+                        *this = Self::Ready(None);
+                        return std::task::Poll::Ready(res);
+                    }
+
+                    // Rare race: provider drain already claimed the disposable token.
+                    let wait_fut = Box::pin(completion.clone().wait());
+                    *this = Self::WaitingCompletion {
+                        wait_fut,
+                        result: Some(res),
+                    };
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+impl Drop for InlineCallFuture {
+    fn drop(&mut self) {
+        if let Self::Active {
+            detached, state, ..
+        } = self
+            && !*detached
+            && !matches!(*state.slot.lock(), CallSlot::Aborted | CallSlot::Done)
+        {
+            *detached = true;
+            let moved = std::mem::replace(self, Self::Ready(None));
+            // Caller cancellation abandons only the result; never drop an
+            // admitted provider future inline. Detach onto Cordis's completion
+            // runtime so the provider future finishes naturally or is stopped
+            // by provider teardown.
+            crate::effect::detach_cleanup(async move {
+                let _ = moved.await;
+            });
+        }
+    }
+}
+
 /// Generation-bound reference to one exact portable Service occurrence.
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
 pub struct PortableServiceRef {
@@ -1768,6 +2014,364 @@ impl PortableServiceRef {
         self.invoke_call(crate::capability::PortableCallEnvelope::new(request))
             .await
             .map_err(|failure| failure.error)
+    }
+
+    /// Invoke the exact retained provider occurrence with a flat wire frame.
+    ///
+    /// Pure-value calls (`frame.transfer_count == 0`) run inline on the
+    /// caller's task via an abortable `CallSlot` (zero `tokio::spawn`, zero
+    /// `ValuePacket` tree validation). Calls with `frame.transfer_count > 0`
+    /// use the spawned bilateral lifecycle path.
+    pub fn invoke_frame(
+        &self,
+        frame: PortableWireFrame,
+    ) -> impl Future<Output = PortableFrameResult> + Send + 'static + use<> {
+        if frame.transfer_count > 0 {
+            return self.invoke_frame_spawned(frame);
+        }
+        let (_, target) = match self.root.services.visible_portable(
+            self.key,
+            &self.name,
+            &self.contract,
+            Some(&self.occurrence),
+            &self.consumer,
+            &self.generation,
+        ) {
+            Ok(target) => target,
+            Err(error) => return InlineCallFuture::Ready(Some(Err(error))),
+        };
+        let Some(provider) = target.provider.upgrade() else {
+            return InlineCallFuture::Ready(Some(Err(PortableServiceError::StaleOccurrence {
+                service: self.name.clone(),
+            })));
+        };
+        let Some(consumer) = self.consumer.upgrade() else {
+            return InlineCallFuture::Ready(Some(Err(PortableServiceError::StaleGeneration)));
+        };
+        let wait = match self
+            .root
+            .capabilities
+            .wait_graph
+            .reserve(&self.consumer_domain, [target.domain.clone()])
+        {
+            Ok(wait) => wait,
+            Err(()) => {
+                return InlineCallFuture::Ready(Some(Err(
+                    PortableServiceError::ExecutionDomainReentryUnsupported {
+                        service: self.name.clone(),
+                    },
+                )));
+            }
+        };
+
+        // Initialize `CallSlot::Polling` BEFORE `push_gated_portable_call` so
+        // any concurrent provider `dispose()` racing between admission and
+        // `endpoint.invoke_frame(frame)` sees `Polling`, marks `Aborted`, and
+        // blocks on `poll_finished` until `invoke_frame` finishes or unwinds.
+        let state = InlineCallState::new_polling();
+        let cleanup_state = state.clone();
+        let cleanup = crate::effect::normalized_async_cleanup(move || async move {
+            let notify = {
+                let mut slot = cleanup_state.slot.lock();
+                match std::mem::replace(&mut *slot, CallSlot::Aborted) {
+                    CallSlot::Idle { fut, waker } => {
+                        drop(slot);
+                        // Drop `fut` (and its embedded `PortableWait`) inside
+                        // `catch_unwind` FIRST, then wake any parked caller task.
+                        drop_guarded_frame_future(fut);
+                        if let Some(waker) = waker {
+                            waker.wake();
+                        }
+                        return;
+                    }
+                    CallSlot::Polling => cleanup_state
+                        .poll_finished
+                        .lock()
+                        .get_or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+                        .clone(),
+                    CallSlot::Done => {
+                        *slot = CallSlot::Done;
+                        return;
+                    }
+                    CallSlot::Aborted => {
+                        return;
+                    }
+                }
+            };
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            {
+                let slot = cleanup_state.slot.lock();
+                if matches!(*slot, CallSlot::Done) {
+                    return;
+                }
+                notified.as_mut().enable();
+            }
+            notified.await;
+        });
+        let completion = cleanup.completion_receipt();
+        let mut admission = PortableInvocationAdmission {
+            store: &self.root.services,
+            key: self.key,
+            name: &self.name,
+            contract: &self.contract,
+            occurrence: &self.occurrence,
+            provider_generation: &target.provider_generation,
+            consumer: &consumer,
+            endpoint: None,
+            claims: None,
+            claim_refused: false,
+        };
+        #[cfg(test)]
+        probe_portable_admission(&self.root.services);
+        let (token, _) = match crate::gated::push_gated_portable_call(
+            crate::gated::ExactGeneration {
+                fiber: &consumer,
+                generation: &self.generation,
+            },
+            crate::gated::ExactGeneration {
+                fiber: &provider,
+                generation: &target.provider_generation,
+            },
+            &[],
+            &[],
+            cleanup,
+            &mut admission,
+        ) {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                use crate::gated::TransferGatedError::*;
+                let error = match error {
+                    CallerInactive => PortableServiceError::StaleGeneration,
+                    DestinationInactive | PublishRefused | ProviderInactive | SourceInactive
+                    | SourceObligationLost => PortableServiceError::StaleOccurrence {
+                        service: self.name.clone(),
+                    },
+                };
+                drop(admission);
+                drop(wait);
+                return InlineCallFuture::Ready(Some(Err(error)));
+            }
+        };
+        let endpoint = admission
+            .endpoint
+            .take()
+            .expect("successful portable callback admission captures its endpoint");
+        drop(admission);
+
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            endpoint.invoke_frame(frame)
+        })) {
+            Ok(fut) => {
+                let guarded = GuardedFrameFuture { fut, _wait: wait };
+                let mut slot = state.slot.lock();
+                match *slot {
+                    CallSlot::Polling => {
+                        *slot = CallSlot::Idle {
+                            fut: guarded,
+                            waker: None,
+                        };
+                        drop(slot);
+                        InlineCallFuture::Active {
+                            state,
+                            provider,
+                            token,
+                            completion,
+                            service_name: self.name.clone(),
+                            detached: false,
+                        }
+                    }
+                    CallSlot::Aborted => {
+                        drop(slot);
+                        drop_guarded_frame_future(guarded);
+                        {
+                            let mut slot = state.slot.lock();
+                            *slot = CallSlot::Done;
+                        }
+                        state.notify_poll_finished();
+                        InlineCallFuture::WaitingCompletion {
+                            wait_fut: Box::pin(completion.wait()),
+                            result: Some(Err(PortableServiceError::StaleOccurrence {
+                                service: self.name.clone(),
+                            })),
+                        }
+                    }
+                    CallSlot::Idle { .. } | CallSlot::Done => {
+                        unreachable!("unexpected CallSlot state during invoke_frame installation");
+                    }
+                }
+            }
+            Err(payload) => {
+                let diagnostic =
+                    crate::contained::consume_panic_payload(payload, "non-string panic payload");
+                drop(wait);
+                let was_aborted = {
+                    let mut slot = state.slot.lock();
+                    matches!(
+                        std::mem::replace(&mut *slot, CallSlot::Done),
+                        CallSlot::Aborted
+                    )
+                };
+                if was_aborted {
+                    state.notify_poll_finished();
+                }
+                let err = Err(PortableServiceError::ProviderPanicked { diagnostic });
+                if let Some(cleanup) = provider.remove_disposable(token) {
+                    drop(cleanup);
+                    InlineCallFuture::Ready(Some(err))
+                } else {
+                    InlineCallFuture::WaitingCompletion {
+                        wait_fut: Box::pin(completion.wait()),
+                        result: Some(err),
+                    }
+                }
+            }
+        }
+    }
+
+    fn invoke_frame_spawned(&self, frame: PortableWireFrame) -> InlineCallFuture {
+        let root = self.root.clone();
+        let consumer_weak = self.consumer.clone();
+        let generation = self.generation.clone();
+        let key = self.key;
+        let name = self.name.clone();
+        let contract = self.contract.clone();
+        let occurrence = self.occurrence.clone();
+        let consumer_domain = self.consumer_domain.clone();
+        InlineCallFuture::Spawned(Box::pin(async move {
+            let (_, target) = root.services.visible_portable(
+                key,
+                &name,
+                &contract,
+                Some(&occurrence),
+                &consumer_weak,
+                &generation,
+            )?;
+            let Some(provider) = target.provider.upgrade() else {
+                return Err(PortableServiceError::StaleOccurrence { service: name });
+            };
+            let Some(consumer) = consumer_weak.upgrade() else {
+                return Err(PortableServiceError::StaleGeneration);
+            };
+            let wait = root
+                .capabilities
+                .wait_graph
+                .reserve(&consumer_domain, [target.domain.clone()])
+                .map_err(|()| PortableServiceError::ExecutionDomainReentryUnsupported {
+                    service: name.clone(),
+                })?;
+            let slot = Arc::new(Mutex::new(PortableInvocationSlot::Pending));
+            let parked = Arc::new(tokio::sync::Notify::new());
+            let cleanup_slot = slot.clone();
+            let cleanup_parked = parked.clone();
+            let cleanup = crate::effect::normalized_async_cleanup(move || async move {
+                loop {
+                    let notified = cleanup_parked.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let running = {
+                        let mut slot = cleanup_slot.lock();
+                        match std::mem::replace(&mut *slot, PortableInvocationSlot::Done) {
+                            PortableInvocationSlot::Running(task) => Some(task),
+                            PortableInvocationSlot::Pending => {
+                                *slot = PortableInvocationSlot::Pending;
+                                None
+                            }
+                            PortableInvocationSlot::Done => return,
+                        }
+                    };
+                    if let Some(task) = running {
+                        task.abort();
+                        crate::contained::contain_join("portable Service callback", None, task)
+                            .await;
+                        return;
+                    }
+                    notified.await;
+                }
+            });
+            let completion = cleanup.completion_receipt();
+            let mut admission = PortableInvocationAdmission {
+                store: &root.services,
+                key,
+                name: &name,
+                contract: &contract,
+                occurrence: &occurrence,
+                provider_generation: &target.provider_generation,
+                consumer: &consumer,
+                endpoint: None,
+                claims: None,
+                claim_refused: false,
+            };
+            let (token, _) = match crate::gated::push_gated_portable_call(
+                crate::gated::ExactGeneration {
+                    fiber: &consumer,
+                    generation: &generation,
+                },
+                crate::gated::ExactGeneration {
+                    fiber: &provider,
+                    generation: &target.provider_generation,
+                },
+                &[],
+                &[],
+                cleanup,
+                &mut admission,
+            ) {
+                Ok(admitted) => admitted,
+                Err(error) => {
+                    drop(admission);
+                    use crate::gated::TransferGatedError::*;
+                    let error = match error {
+                        CallerInactive => PortableServiceError::StaleGeneration,
+                        DestinationInactive | PublishRefused | ProviderInactive | SourceInactive
+                        | SourceObligationLost => {
+                            PortableServiceError::StaleOccurrence { service: name }
+                        }
+                    };
+                    return Err(error);
+                }
+            };
+            let endpoint = admission
+                .endpoint
+                .take()
+                .expect("successful portable callback admission captures its endpoint");
+            drop(admission);
+            let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+            let (settled_tx, settled_rx) = tokio::sync::oneshot::channel();
+            let task = crate::effect::spawn_completion(async move {
+                let _wait = wait;
+                let result = match crate::contained::catch_contained(async move {
+                    endpoint.invoke_frame(frame).await
+                })
+                .await
+                {
+                    Ok(Ok(response)) => Ok(response),
+                    Ok(Err(error)) => Err(PortableServiceError::from(error)),
+                    Err(diagnostic) => Err(PortableServiceError::ProviderPanicked { diagnostic }),
+                };
+                let _ = result_tx.send(result);
+                let _ = settled_tx.send(());
+            });
+            *slot.lock() = PortableInvocationSlot::Running(task);
+            parked.notify_waiters();
+
+            let retirement = PortableInvocationRetirement {
+                owner: provider,
+                token,
+                completion,
+                settled: Some(settled_rx),
+                started: false,
+            };
+            let result = result_rx
+                .await
+                .map_err(|_| PortableServiceError::StaleOccurrence {
+                    service: name.clone(),
+                });
+            retirement.finish().await;
+            match result {
+                Ok(inner) => inner,
+                Err(error) => Err(error),
+            }
+        }))
     }
 
     /// Admit one move-only capability-bearing call and invoke the exact
