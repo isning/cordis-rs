@@ -28,8 +28,8 @@ use parking_lot::Mutex as SyncMutex;
 use thiserror::Error;
 
 use crate::dual_lane::{
-    CodecId, CodecRequest, CodecResponse, CodecServiceError, CodecSet, bind_codec_service,
-    default_portable_contract, provide_codec_service,
+    CodecId, CodecRequest, CodecResponse, CodecServiceError, CodecSet, MAX_PORTABLE_PAYLOAD_BYTES,
+    bind_codec_service, default_portable_contract, provide_codec_service,
 };
 use crate::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
@@ -468,7 +468,7 @@ unsafe extern "C" fn native_c_abi_host_call(
         }
         let req_bytes: &[u8] = if req_len == 0 {
             &[]
-        } else if req_ptr.is_null() || req_len > isize::MAX as usize {
+        } else if req_ptr.is_null() || req_len > MAX_PORTABLE_PAYLOAD_BYTES {
             return STATUS_INVALID_ARGUMENT;
         } else {
             // SAFETY: Guest passed a valid buffer `(req_ptr, req_len)`.
@@ -541,7 +541,7 @@ unsafe extern "C" fn native_c_abi_host_call(
                                 }
 
                                 if (resp_len > 0 && resp_ptr.is_null())
-                                    || resp_len > isize::MAX as usize
+                                    || resp_len > MAX_PORTABLE_PAYLOAD_BYTES
                                 {
                                     return Err(PortableServiceFailure {
                                         code: "cordis/c-abi-invalid-response".into(),

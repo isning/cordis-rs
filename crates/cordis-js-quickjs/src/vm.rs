@@ -1559,19 +1559,27 @@ impl LightweightJsVm {
     /// Runs all registered `ctx.onDispose(...)` callbacks and optional global
     /// `dispose()` function, then clears VM state and releases tracked memory.
     pub fn dispose(&mut self) -> Result<(), QuickJsError> {
+        let mut first_err: Option<QuickJsError> = None;
         let callbacks: Vec<JsFunction> = std::mem::take(&mut self.dispose_handlers);
         for cb in &callbacks {
             self.begin_execution();
-            let _ = self.invoke_js_fn(cb, Vec::new())?;
+            if let Err(err) = self.invoke_js_fn(cb, Vec::new())
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
-        if self.has_function("dispose") {
-            let _ = self.call_function("dispose", Vec::new())?;
+        if self.has_function("dispose")
+            && let Err(err) = self.call_function("dispose", Vec::new())
+            && first_err.is_none()
+        {
+            first_err = Some(err);
         }
         self.services.clear();
         self.event_handlers.clear();
         self.globals.clear();
         self.memory.used_bytes = 0;
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 
     fn begin_execution(&mut self) {
@@ -2108,16 +2116,23 @@ impl LightweightJsVm {
                     && let Some(slot) = Self::get_binding_mut(scopes, &mut self.globals, obj_name)
                 {
                     match (slot, &idx_val) {
-                        (JsValue::Array(arr), JsValue::Number(n)) if *n >= 0.0 => {
+                        (JsValue::Array(arr), JsValue::Number(n))
+                            if n.is_finite() && *n >= 0.0 =>
+                        {
                             let idx = *n as usize;
                             if idx >= arr.len() {
-                                let extra = (idx + 1).saturating_sub(arr.len());
+                                let Some(new_len) = idx.checked_add(1) else {
+                                    return Err(QuickJsError::Runtime(
+                                        "array index out of range".to_owned(),
+                                    ));
+                                };
+                                let extra = new_len.saturating_sub(arr.len());
                                 let pad_bytes = extra
                                     .saturating_sub(1)
                                     .saturating_mul(JsValue::Undefined.approx_bytes());
                                 let added = pad_bytes.saturating_add(rhs.approx_bytes());
                                 self.memory.try_alloc(added)?;
-                                arr.resize(idx + 1, JsValue::Undefined);
+                                arr.resize(new_len, JsValue::Undefined);
                                 arr[idx] = rhs.clone();
                             } else {
                                 let old_bytes = arr[idx].approx_bytes();

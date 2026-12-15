@@ -815,6 +815,7 @@ impl ForeignInstance for StabbyInstance {
                 codec_cache: Arc::new(PortableCodecCache::new()),
                 next_realm_id: Arc::new(AtomicU64::new(1)),
                 realm_id: 0,
+                _realm_cache_guard: None,
                 lib_keepalive_registered: Arc::new(Mutex::new(false)),
                 _library: Arc::clone(&library),
             });
@@ -914,6 +915,17 @@ impl GenerationHandleTable {
     }
 }
 
+struct RealmCacheGuard {
+    codec_cache: Arc<PortableCodecCache>,
+    realm_id: u64,
+}
+
+impl Drop for RealmCacheGuard {
+    fn drop(&mut self) {
+        self.codec_cache.invalidate_realm(self.realm_id);
+    }
+}
+
 struct StabbyHostBridge {
     context: ForeignContext,
     scope: HostAsyncScope,
@@ -924,25 +936,25 @@ struct StabbyHostBridge {
     codec_cache: Arc<PortableCodecCache>,
     next_realm_id: Arc<AtomicU64>,
     realm_id: u64,
+    _realm_cache_guard: Option<Arc<RealmCacheGuard>>,
     lib_keepalive_registered: Arc<Mutex<bool>>,
     // Keep the loaded cdylib alive until after all retained publications drop.
     _library: Arc<StabbyLoadedLibrary>,
 }
 
-impl Drop for StabbyHostBridge {
-    fn drop(&mut self) {
-        if self.realm_id != 0 {
-            self.codec_cache.invalidate_realm(self.realm_id);
-        }
-    }
-}
-
 impl StabbyHostBridge {
     fn derive_child(&self, context: ForeignContext, new_realm: bool) -> Arc<Self> {
-        let realm_id = if new_realm {
-            self.next_realm_id.fetch_add(1, Ordering::Relaxed)
+        let (realm_id, realm_cache_guard) = if new_realm {
+            let id = self.next_realm_id.fetch_add(1, Ordering::Relaxed);
+            (
+                id,
+                Some(Arc::new(RealmCacheGuard {
+                    codec_cache: Arc::clone(&self.codec_cache),
+                    realm_id: id,
+                })),
+            )
         } else {
-            self.realm_id
+            (self.realm_id, self._realm_cache_guard.clone())
         };
         Arc::new(Self {
             context,
@@ -954,6 +966,7 @@ impl StabbyHostBridge {
             codec_cache: Arc::clone(&self.codec_cache),
             next_realm_id: Arc::clone(&self.next_realm_id),
             realm_id,
+            _realm_cache_guard: realm_cache_guard,
             lib_keepalive_registered: Arc::clone(&self.lib_keepalive_registered),
             _library: Arc::clone(&self._library),
         })
@@ -3731,6 +3744,7 @@ mod tests {
             codec_cache: Arc::new(PortableCodecCache::new()),
             next_realm_id: Arc::new(AtomicU64::new(1)),
             realm_id: 0,
+            _realm_cache_guard: None,
             lib_keepalive_registered: Arc::new(Mutex::new(false)),
             _library: dummy_library,
         })

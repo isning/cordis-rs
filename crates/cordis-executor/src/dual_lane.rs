@@ -1151,11 +1151,12 @@ impl PortableCodecCache {
             && service_ref.contract() == contract
         {
             let provider_codecs = CodecSet::from_mask(service_ref.codec_mask());
-            let negotiated_codec = consumer_codecs.negotiate(&provider_codecs)?;
-            return Ok(BoundCodecService {
-                service_ref: Arc::clone(service_ref),
-                negotiated_codec,
-            });
+            if let Ok(negotiated_codec) = consumer_codecs.negotiate(&provider_codecs) {
+                return Ok(BoundCodecService {
+                    service_ref: Arc::clone(service_ref),
+                    negotiated_codec,
+                });
+            }
         }
         let bound = bind_codec_service_sync(context, name, contract, consumer_codecs)?;
         self.entries
