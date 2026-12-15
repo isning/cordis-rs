@@ -1200,6 +1200,12 @@ impl PluginResolver for UnifiedArtifactResolver {
                                 path: path.clone(),
                             });
                         }
+                        let already_registered = self
+                            .v8_domain_manager
+                            .current_domain()
+                            .is_some_and(|d| {
+                                d.mounted_plugins().iter().any(|id| id == effective_id)
+                            });
                         let domain = self.v8_domain_manager.get_or_mount_domain(effective_id);
                         let result = if let Some(v8_handler) = v8_handler {
                             v8_handler(Arc::clone(&domain), &path, request)
@@ -1211,7 +1217,9 @@ impl PluginResolver for UnifiedArtifactResolver {
                         match result {
                             Ok(prepared) => Ok(Some(prepared)),
                             Err(err) => {
-                                domain.unregister_plugin(effective_id);
+                                if !already_registered {
+                                    domain.unregister_plugin(effective_id);
+                                }
                                 Err(ArtifactRoutingError::JsLoad {
                                     path: path.clone(),
                                     message: err.to_string(),
@@ -1818,6 +1826,80 @@ export function setup() {}
             domain.mounted_plugins().is_empty(),
             "failed V8 load must unregister plugin, found {:?}",
             domain.mounted_plugins()
+        );
+    }
+
+    #[test]
+    fn v8_failed_reload_preserves_already_registered_plugin() {
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use cordis_core::{Context, Plugin};
+
+        struct NoopV8Plugin;
+        impl Plugin for NoopV8Plugin {
+            type Config = ();
+            type Input = ();
+            type PrepareError = Infallible;
+            type ApplyError = Infallible;
+
+            fn prepare(&self, _: ()) -> Result<(), Infallible> {
+                Ok(())
+            }
+
+            async fn apply(&self, _: Context, _: &()) -> Result<(), Infallible> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::TempDir::new().expect("create tempdir");
+        let v8_js = dir.path().join("node_reload.mjs");
+        std::fs::write(&v8_js, "// @cordis-runtime node
+export function setup() {}
+")
+            .expect("write node_reload.mjs");
+
+        let resolver = UnifiedArtifactResolver::new().expect("create resolver");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        resolver.register_v8_handler(move |_domain, _path, _req| {
+            let attempt = calls_clone.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                let plugin = NoopV8Plugin;
+                let input = plugin.prepare(()).expect("prepare noop");
+                Ok(PreparedPlugin::from_input(plugin, input))
+            } else {
+                Err(std::io::Error::other("simulated reload failure"))
+            }
+        });
+
+        resolver.register_artifact_path("js.v8_reload", &v8_js);
+        let mut entry = PluginEntry::new(serde_json::json!({}));
+        entry.key = Some("js.v8_reload".to_owned());
+
+        // First resolve succeeds and registers `js.v8_reload` in the V8 domain.
+        let _initial = resolver
+            .resolve(PluginRequest::from_entry(&entry))
+            .expect("initial V8 resolve should succeed")
+            .expect("initial V8 plugin");
+        let domain = resolver
+            .v8_domain_manager()
+            .current_domain()
+            .expect("V8 domain must be mounted");
+        assert_eq!(domain.mounted_plugins(), vec!["js.v8_reload".to_owned()]);
+
+        // Second resolve (hot-reload candidate) fails; active registration must remain intact.
+        let err = resolver
+            .resolve(PluginRequest::from_entry(&entry))
+            .err()
+            .expect("second V8 resolve must fail");
+        assert!(
+            matches!(err, ArtifactRoutingError::JsLoad { .. }),
+            "expected JsLoad, got {err:?}"
+        );
+        assert_eq!(
+            domain.mounted_plugins(),
+            vec!["js.v8_reload".to_owned()],
+            "failed reload must preserve already-registered plugin in V8 domain"
         );
     }
 }
