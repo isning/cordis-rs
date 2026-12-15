@@ -74,17 +74,20 @@ impl JsValue {
     pub fn approx_bytes(&self) -> usize {
         match self {
             Self::Undefined | Self::Null | Self::Bool(_) | Self::Number(_) => 16,
-            Self::String(s) => 24 + s.len(),
-            Self::Bytes(b) => 24 + b.len(),
-            Self::Array(items) => {
-                24 + items.iter().map(Self::approx_bytes).sum::<usize>()
-            }
-            Self::Object(map) => {
-                32 + map
+            Self::String(s) => 24usize.saturating_add(s.len()),
+            Self::Bytes(b) => 24usize.saturating_add(b.len()),
+            Self::Array(items) => 24usize.saturating_add(
+                items
                     .iter()
-                    .map(|(k, v)| 32 + k.len() + v.approx_bytes())
-                    .sum::<usize>()
-            }
+                    .fold(0usize, |acc, item| acc.saturating_add(item.approx_bytes())),
+            ),
+            Self::Object(map) => 32usize.saturating_add(map.iter().fold(0usize, |acc, (k, v)| {
+                acc.saturating_add(
+                    32usize
+                        .saturating_add(k.len())
+                        .saturating_add(v.approx_bytes()),
+                )
+            })),
             Self::Function(f) => f.approx_bytes(),
         }
     }
@@ -1807,24 +1810,31 @@ impl LightweightJsVm {
         args: Vec<JsValue>,
     ) -> Result<JsValue, QuickJsError> {
         self.tick()?;
+        let captured_bytes: usize = func.captured.iter().fold(0usize, |acc, (k, v)| {
+            acc.saturating_add(k.len().saturating_add(v.approx_bytes()))
+        });
+        self.memory.try_alloc(captured_bytes)?;
         let mut frame = func.captured.clone();
-        let mut uncharged_captured: usize = frame
-            .iter()
-            .map(|(k, v)| k.len() + v.approx_bytes())
-            .sum();
-        let mut param_bytes = 0usize;
+        let mut charged = captured_bytes;
         for (idx, param) in func.params.iter().enumerate() {
             let val = args.get(idx).cloned().unwrap_or(JsValue::Undefined);
-            let bytes = param.len() + val.approx_bytes();
-            if let Err(err) = self.memory.try_alloc(bytes) {
-                self.memory.release(param_bytes);
-                return Err(err);
+            let new_bytes = param.len().saturating_add(val.approx_bytes());
+            let old_bytes = frame
+                .get(param)
+                .map_or(0, |prev| param.len().saturating_add(prev.approx_bytes()));
+            if new_bytes >= old_bytes {
+                let delta = new_bytes - old_bytes;
+                if let Err(err) = self.memory.try_alloc(delta) {
+                    self.memory.release(charged);
+                    return Err(err);
+                }
+                charged = charged.saturating_add(delta);
+            } else {
+                let delta = old_bytes - new_bytes;
+                self.memory.release(delta);
+                charged = charged.saturating_sub(delta);
             }
-            param_bytes += bytes;
-            if let Some(prev) = frame.insert(param.clone(), val) {
-                uncharged_captured =
-                    uncharged_captured.saturating_sub(param.len() + prev.approx_bytes());
-            }
+            frame.insert(param.clone(), val);
         }
         let mut scopes = vec![frame];
         let outcome = (|| -> Result<JsValue, QuickJsError> {
@@ -1842,14 +1852,48 @@ impl LightweightJsVm {
             Ok(ret)
         })();
         if let Some(popped) = scopes.pop() {
-            let remaining: usize = popped
-                .iter()
-                .map(|(k, v)| k.len() + v.approx_bytes())
-                .sum();
-            self.memory
-                .release(remaining.saturating_sub(uncharged_captured));
+            let remaining: usize = popped.iter().fold(0usize, |acc, (k, v)| {
+                acc.saturating_add(k.len().saturating_add(v.approx_bytes()))
+            });
+            self.memory.release(remaining);
         }
         outcome
+    }
+
+    fn capture_scopes(
+        &mut self,
+        scopes: &[HashMap<String, JsValue>],
+    ) -> Result<HashMap<String, JsValue>, QuickJsError> {
+        let mut captured: HashMap<String, JsValue> = HashMap::new();
+        let mut transient_bytes = 0usize;
+        let res = (|| -> Result<(), QuickJsError> {
+            for scope in scopes {
+                for (k, v) in scope {
+                    let new_bytes = 32usize
+                        .saturating_add(k.len())
+                        .saturating_add(v.approx_bytes());
+                    let old_bytes = captured.get(k).map_or(0, |prev| {
+                        32usize
+                            .saturating_add(k.len())
+                            .saturating_add(prev.approx_bytes())
+                    });
+                    if new_bytes >= old_bytes {
+                        let delta = new_bytes - old_bytes;
+                        self.memory.try_alloc(delta)?;
+                        transient_bytes = transient_bytes.saturating_add(delta);
+                    } else {
+                        let delta = old_bytes - new_bytes;
+                        self.memory.release(delta);
+                        transient_bytes = transient_bytes.saturating_sub(delta);
+                    }
+                    captured.insert(k.clone(), v.clone());
+                }
+            }
+            Ok(())
+        })();
+        self.memory.release(transient_bytes);
+        res?;
+        Ok(captured)
     }
 
     fn set_binding(
@@ -1960,12 +2004,7 @@ impl LightweightJsVm {
                 Ok(ControlFlow::None(JsValue::Undefined))
             }
             Stmt::FnDecl { name, params, body } => {
-                let mut captured = HashMap::new();
-                for scope in scopes.iter() {
-                    for (k, v) in scope {
-                        captured.insert(k.clone(), v.clone());
-                    }
-                }
+                let captured = self.capture_scopes(scopes)?;
                 let func = JsValue::Function(JsFunction {
                     name: Some(name.clone()),
                     params: params.clone(),
@@ -2090,27 +2129,54 @@ impl LightweightJsVm {
             Expr::Ident(name) => Ok(self.get_binding(scopes, name)),
             Expr::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    let val = self.eval_expr(item, scopes)?;
-                    out.push(val);
-                }
+                let mut transient_bytes = 0usize;
+                let res = (|| -> Result<(), QuickJsError> {
+                    for item in items {
+                        let val = self.eval_expr(item, scopes)?;
+                        let bytes = val.approx_bytes();
+                        self.memory.try_alloc(bytes)?;
+                        transient_bytes = transient_bytes.saturating_add(bytes);
+                        out.push(val);
+                    }
+                    Ok(())
+                })();
+                self.memory.release(transient_bytes);
+                res?;
                 Ok(JsValue::Array(out))
             }
             Expr::Object(entries) => {
-                let mut map = HashMap::with_capacity(entries.len());
-                for (k, v_expr) in entries {
-                    let val = self.eval_expr(v_expr, scopes)?;
-                    map.insert(k.clone(), val);
-                }
+                let mut map: HashMap<String, JsValue> = HashMap::with_capacity(entries.len());
+                let mut transient_bytes = 0usize;
+                let res = (|| -> Result<(), QuickJsError> {
+                    for (k, v_expr) in entries {
+                        let val = self.eval_expr(v_expr, scopes)?;
+                        let new_bytes = 32usize
+                            .saturating_add(k.len())
+                            .saturating_add(val.approx_bytes());
+                        let old_bytes = map.get(k).map_or(0, |prev| {
+                            32usize
+                                .saturating_add(k.len())
+                                .saturating_add(prev.approx_bytes())
+                        });
+                        if new_bytes >= old_bytes {
+                            let delta = new_bytes - old_bytes;
+                            self.memory.try_alloc(delta)?;
+                            transient_bytes = transient_bytes.saturating_add(delta);
+                        } else {
+                            let delta = old_bytes - new_bytes;
+                            self.memory.release(delta);
+                            transient_bytes = transient_bytes.saturating_sub(delta);
+                        }
+                        map.insert(k.clone(), val);
+                    }
+                    Ok(())
+                })();
+                self.memory.release(transient_bytes);
+                res?;
                 Ok(JsValue::Object(map))
             }
             Expr::Function { params, body } => {
-                let mut captured = HashMap::new();
-                for scope in scopes.iter() {
-                    for (k, v) in scope {
-                        captured.insert(k.clone(), v.clone());
-                    }
-                }
+                let captured = self.capture_scopes(scopes)?;
                 Ok(JsValue::Function(JsFunction {
                     name: None,
                     params: params.clone(),
@@ -2760,5 +2826,71 @@ mod tests {
             matches!(err, QuickJsError::MemoryLimitExceeded { .. }),
             "unexpected error for onDispose closure retention: {err:?}"
         );
+    }
+
+    #[test]
+    fn reassigning_captured_closure_var_preserves_memory_accounting() {
+        let limits = QuickJsResourceLimits {
+            memory_limit_bytes: 32 * 1024,
+            ..QuickJsResourceLimits::default()
+        };
+        let mut vm = LightweightJsVm::new("capture-reassign-test", limits);
+        vm.eval(
+            "let keep = null; { let buf = new Uint8Array(8192); keep = () => { buf = 0; return buf; }; }",
+        )
+        .expect("define closure with captured Uint8Array");
+        let before = vm.memory_usage_bytes();
+        assert!(before >= 8192, "closure capture should be accounted for: {before}");
+
+        // Reassigning the captured variable inside the closure must not underflow
+        // or drop the accounted usage of `keep`.
+        assert!(matches!(
+            vm.eval("keep()").expect("invoke closure"),
+            JsValue::Number(n) if n == 0.0
+        ));
+        let after = vm.memory_usage_bytes();
+        assert_eq!(after, before, "memory usage must remain balanced across closure invocation");
+
+        // Subsequent allocations still enforce memory_limit_bytes.
+        let err = vm
+            .eval("let extra = new Uint8Array(28000);")
+            .expect_err("allocation exceeding limit after closure call must fail");
+        assert!(
+            matches!(err, QuickJsError::MemoryLimitExceeded { .. }),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn transient_array_and_object_literal_cloning_enforces_memory_limit() {
+        let limits = QuickJsResourceLimits {
+            memory_limit_bytes: 32 * 1024,
+            ..QuickJsResourceLimits::default()
+        };
+        let mut vm = LightweightJsVm::new("literal-peak-test", limits);
+        vm.eval("let a = new Uint8Array(8192);")
+            .expect("allocate base buffer");
+
+        let err = vm
+            .eval("[a, a, a, a, a]")
+            .expect_err("array literal exceeding memory limit must fail");
+        assert!(
+            matches!(err, QuickJsError::MemoryLimitExceeded { .. }),
+            "unexpected error for array literal: {err:?}"
+        );
+
+        let err = vm
+            .eval("let o = { k1: a, k2: a, k3: a, k4: a, k5: a };")
+            .expect_err("object literal exceeding memory limit must fail");
+        assert!(
+            matches!(err, QuickJsError::MemoryLimitExceeded { .. }),
+            "unexpected error for object literal: {err:?}"
+        );
+
+        // Transient charges must be released on error so small subsequent evals succeed.
+        assert!(matches!(
+            vm.eval("1 + 2").expect("subsequent eval succeeds"),
+            JsValue::Number(n) if (n - 3.0).abs() < f64::EPSILON
+        ));
     }
 }
