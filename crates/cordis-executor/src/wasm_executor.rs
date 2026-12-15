@@ -1418,7 +1418,7 @@ impl WasmStoreState {
         let dual_codec = wit_codec_to_dual(codec);
         let wire_payload = OpaqueWirePayload {
             codec: dual_codec.to_bit(),
-            bytes: WireBytes::Shared(Arc::from(payload)),
+            bytes: WireBytes::Owned(Arc::new(payload)),
             origin_tag,
         };
         Ok((target_ctx, routing, dual_codec, wire_payload))
@@ -1756,7 +1756,7 @@ impl wit_host::Host for WasmStoreState {
                                 let reply_codec = wit_codec_to_dual(reply.codec);
                                 Ok(Some(OpaqueWirePayload {
                                     codec: reply_codec.to_bit(),
-                                    bytes: WireBytes::Shared(Arc::from(reply.payload)),
+                                    bytes: WireBytes::Owned(Arc::new(reply.payload)),
                                     origin_tag: payload.origin_tag,
                                 }))
                             }
@@ -1784,7 +1784,7 @@ impl wit_host::Host for WasmStoreState {
                                 let reply_codec = wit_codec_to_dual(reply.codec);
                                 Ok(OpaqueWirePayload {
                                     codec: reply_codec.to_bit(),
-                                    bytes: WireBytes::Shared(Arc::from(reply.payload)),
+                                    bytes: WireBytes::Owned(Arc::new(reply.payload)),
                                     origin_tag: payload.origin_tag,
                                 })
                             }
@@ -3340,28 +3340,35 @@ impl Drop for EpochTickerGuard {
     }
 }
 
-fn load_or_compile_component_sync(
+fn load_or_compile_artifact_sync<T>(
     engine: &Engine,
+    kind: WasmArtifactKind,
     wasm_bytes: &[u8],
     cwasm_cache_dir: Option<&Path>,
     cwasm_stats: &CwasmCacheStats,
-) -> Result<Arc<Component>, WasmLoadError> {
-    if let Some(cache_dir) = cwasm_cache_dir {
+    deserialize: impl FnOnce(&Engine, &Path) -> Result<T, wasmtime::Error>,
+    compile: impl FnOnce(&Engine, &[u8]) -> Result<T, WasmLoadError>,
+    serialize: impl FnOnce(&T) -> Result<Vec<u8>, wasmtime::Error>,
+) -> Result<Arc<T>, WasmLoadError> {
+    let cache_path = cwasm_cache_dir.map(|cache_dir| {
+        let key = cwasm_cache_key(engine, kind, wasm_bytes);
+        cache_dir.join(format!("{}.cwasm", hex_encode_32(&key)))
+    });
+
+    if let (Some(cache_dir), Some(cache_path)) = (cwasm_cache_dir, cache_path.as_ref()) {
         match validate_cwasm_cache_dir_impl(cache_dir) {
             Ok(()) => {
-                let key = cwasm_cache_key(engine, WasmArtifactKind::Component, wasm_bytes);
-                let cache_path = cache_dir.join(format!("{}.cwasm", hex_encode_32(&key)));
                 if cache_path.exists() {
-                    match validate_cwasm_cache_file_impl(&cache_path) {
+                    match validate_cwasm_cache_file_impl(cache_path) {
                         Ok(()) => {
                             // SAFETY: `cache_dir` and `cache_path` were validated for
                             // owner-only permissions (`0o700` / `0o600`), non-symlink,
                             // and matching EUID, and the cache key binds
                             // `engine.precompile_compatibility_hash()` + `wasm_bytes`.
-                            match unsafe { Component::deserialize_file(engine, &cache_path) } {
-                                Ok(component) => {
+                            match deserialize(engine, cache_path) {
+                                Ok(artifact) => {
                                     cwasm_stats.hits.fetch_add(1, Ordering::Relaxed);
-                                    return Ok(Arc::new(component));
+                                    return Ok(Arc::new(artifact));
                                 }
                                 Err(_) => {
                                     cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
@@ -3386,82 +3393,16 @@ fn load_or_compile_component_sync(
         }
     }
 
-    let component = Component::new(engine, wasm_bytes)
-        .map_err(|e| WasmLoadError::Engine(format!("{e:#}")))?;
+    let artifact = compile(engine, wasm_bytes)?;
 
-    if let Some(cache_dir) = cwasm_cache_dir {
-        let key = cwasm_cache_key(engine, WasmArtifactKind::Component, wasm_bytes);
-        let cache_path = cache_dir.join(format!("{}.cwasm", hex_encode_32(&key)));
-        if let Ok(serialized) = component.serialize() {
-            if write_cwasm_atomic(cache_dir, &cache_path, &serialized).is_err() {
-                cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+    if let (Some(cache_dir), Some(cache_path)) = (cwasm_cache_dir, cache_path.as_ref())
+        && let Ok(serialized) = serialize(&artifact)
+        && write_cwasm_atomic(cache_dir, cache_path, &serialized).is_err()
+    {
+        cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
     }
 
-    Ok(Arc::new(component))
-}
-
-fn load_or_compile_module_sync(
-    engine: &Engine,
-    wasm_bytes: &[u8],
-    cwasm_cache_dir: Option<&Path>,
-    cwasm_stats: &CwasmCacheStats,
-) -> Result<Arc<Module>, WasmLoadError> {
-    if let Some(cache_dir) = cwasm_cache_dir {
-        match validate_cwasm_cache_dir_impl(cache_dir) {
-            Ok(()) => {
-                let key = cwasm_cache_key(engine, WasmArtifactKind::CoreModule, wasm_bytes);
-                let cache_path = cache_dir.join(format!("{}.cwasm", hex_encode_32(&key)));
-                if cache_path.exists() {
-                    match validate_cwasm_cache_file_impl(&cache_path) {
-                        Ok(()) => {
-                            // SAFETY: `cache_dir` and `cache_path` were validated for
-                            // owner-only permissions (`0o700` / `0o600`), non-symlink,
-                            // and matching EUID, and the cache key binds
-                            // `engine.precompile_compatibility_hash()` + `wasm_bytes`.
-                            match unsafe { Module::deserialize_file(engine, &cache_path) } {
-                                Ok(module) => {
-                                    cwasm_stats.hits.fetch_add(1, Ordering::Relaxed);
-                                    return Ok(Arc::new(module));
-                                }
-                                Err(_) => {
-                                    cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                } else {
-                    cwasm_stats.misses.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            Err(_) => {
-                if cache_dir.exists() {
-                    cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    cwasm_stats.misses.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-    }
-
-    let module = Module::new(engine, wasm_bytes)
-        .map_err(|e| WasmLoadError::InvalidBinary(format!("core wasm compile failed: {e:#}")))?;
-
-    if let Some(cache_dir) = cwasm_cache_dir {
-        let key = cwasm_cache_key(engine, WasmArtifactKind::CoreModule, wasm_bytes);
-        let cache_path = cache_dir.join(format!("{}.cwasm", hex_encode_32(&key)));
-        if let Ok(serialized) = module.serialize() {
-            if write_cwasm_atomic(cache_dir, &cache_path, &serialized).is_err() {
-                cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    Ok(Arc::new(module))
+    Ok(Arc::new(artifact))
 }
 
 /// Executor hosting standard Wasm Components (`cordis:plugin@0.2.0`) and
@@ -3712,7 +3653,16 @@ impl WasmtimeExecutor {
         let cache_dir = self.cwasm_cache_dir.clone();
         let stats = Arc::clone(&self.cwasm_stats);
         let compiled = tokio::task::spawn_blocking(move || {
-            load_or_compile_component_sync(&engine, &bytes, cache_dir.as_deref(), &stats)
+            load_or_compile_artifact_sync(
+                &engine,
+                WasmArtifactKind::Component,
+                &bytes,
+                cache_dir.as_deref(),
+                &stats,
+                |eng, path| unsafe { Component::deserialize_file(eng, path) },
+                |eng, b| Component::new(eng, b).map_err(|e| WasmLoadError::Engine(format!("{e:#}"))),
+                Component::serialize,
+            )
         })
         .await
         .map_err(|e| WasmLoadError::Engine(format!("wasm precompile task failed: {e}")))??;
@@ -3743,7 +3693,19 @@ impl WasmtimeExecutor {
         let cache_dir = self.cwasm_cache_dir.clone();
         let stats = Arc::clone(&self.cwasm_stats);
         let compiled = tokio::task::spawn_blocking(move || {
-            load_or_compile_module_sync(&engine, &bytes, cache_dir.as_deref(), &stats)
+            load_or_compile_artifact_sync(
+                &engine,
+                WasmArtifactKind::CoreModule,
+                &bytes,
+                cache_dir.as_deref(),
+                &stats,
+                |eng, path| unsafe { Module::deserialize_file(eng, path) },
+                |eng, b| {
+                    Module::new(eng, b)
+                        .map_err(|e| WasmLoadError::InvalidBinary(format!("core wasm compile failed: {e:#}")))
+                },
+                Module::serialize,
+            )
         })
         .await
         .map_err(|e| WasmLoadError::Engine(format!("core wasm precompile task failed: {e}")))??;

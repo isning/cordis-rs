@@ -1450,6 +1450,10 @@ impl LightweightJsVm {
         self.cached_config = JsValue::from_json(&config);
     }
 
+    pub(crate) fn cached_config(&self) -> &JsValue {
+        &self.cached_config
+    }
+
     /// Attaches a host service bridge callback for `ctx.call(name, payload)`.
     pub fn set_host_service_call(&mut self, callback: Arc<HostServiceCallFn>) {
         self.host_service_call = Some(callback);
@@ -1621,6 +1625,16 @@ impl LightweightJsVm {
         Ok(())
     }
 
+    fn pop_scope_and_release(&mut self, scopes: &mut Vec<HashMap<String, JsValue>>) {
+        if let Some(popped) = scopes.pop() {
+            let released: usize = popped
+                .iter()
+                .map(|(k, v)| k.len() + v.approx_bytes())
+                .sum();
+            self.memory.release(released);
+        }
+    }
+
     fn invoke_js_fn(
         &mut self,
         func: &JsFunction,
@@ -1628,28 +1642,48 @@ impl LightweightJsVm {
     ) -> Result<JsValue, QuickJsError> {
         self.tick()?;
         let mut frame = func.captured.clone();
-        let mut frame_bytes = 0usize;
+        let mut uncharged_captured: usize = frame
+            .iter()
+            .map(|(k, v)| k.len() + v.approx_bytes())
+            .sum();
+        let mut param_bytes = 0usize;
         for (idx, param) in func.params.iter().enumerate() {
             let val = args.get(idx).cloned().unwrap_or(JsValue::Undefined);
             let bytes = param.len() + val.approx_bytes();
-            self.memory.try_alloc(bytes)?;
-            frame_bytes += bytes;
-            frame.insert(param.clone(), val);
-        }
-        let mut scopes = vec![frame];
-        let mut ret = JsValue::Undefined;
-        for stmt in &func.body {
-            match self.exec_stmt(stmt, &mut scopes)? {
-                ControlFlow::None(_) => {}
-                ControlFlow::Return(v) => {
-                    ret = v;
-                    break;
-                }
-                ControlFlow::Break | ControlFlow::Continue => break,
+            if let Err(err) = self.memory.try_alloc(bytes) {
+                self.memory.release(param_bytes);
+                return Err(err);
+            }
+            param_bytes += bytes;
+            if let Some(prev) = frame.insert(param.clone(), val) {
+                uncharged_captured =
+                    uncharged_captured.saturating_sub(param.len() + prev.approx_bytes());
             }
         }
-        self.memory.release(frame_bytes);
-        Ok(ret)
+        let mut scopes = vec![frame];
+        let outcome = (|| -> Result<JsValue, QuickJsError> {
+            let mut ret = JsValue::Undefined;
+            for stmt in &func.body {
+                match self.exec_stmt(stmt, &mut scopes)? {
+                    ControlFlow::None(_) => {}
+                    ControlFlow::Return(v) => {
+                        ret = v;
+                        break;
+                    }
+                    ControlFlow::Break | ControlFlow::Continue => break,
+                }
+            }
+            Ok(ret)
+        })();
+        if let Some(popped) = scopes.pop() {
+            let remaining: usize = popped
+                .iter()
+                .map(|(k, v)| k.len() + v.approx_bytes())
+                .sum();
+            self.memory
+                .release(remaining.saturating_sub(uncharged_captured));
+        }
+        outcome
     }
 
     fn set_binding(
@@ -1718,6 +1752,19 @@ impl LightweightJsVm {
             .unwrap_or(JsValue::Undefined)
     }
 
+    fn get_binding_ref<'a>(
+        scopes: &'a [HashMap<String, JsValue>],
+        globals: &'a HashMap<String, JsValue>,
+        name: &str,
+    ) -> Option<&'a JsValue> {
+        for scope in scopes.iter().rev() {
+            if let Some(val) = scope.get(name) {
+                return Some(val);
+            }
+        }
+        globals.get(name)
+    }
+
     fn get_binding_mut<'a>(
         scopes: &'a mut [HashMap<String, JsValue>],
         globals: &'a mut HashMap<String, JsValue>,
@@ -1764,24 +1811,21 @@ impl LightweightJsVm {
             }
             Stmt::Block(stmts) => {
                 scopes.push(HashMap::new());
-                let mut result = ControlFlow::None(JsValue::Undefined);
-                for s in stmts {
-                    match self.exec_stmt(s, scopes)? {
-                        ControlFlow::None(v) => result = ControlFlow::None(v),
-                        flow => {
-                            result = flow;
-                            break;
+                let outcome = (|| -> Result<ControlFlow, QuickJsError> {
+                    let mut result = ControlFlow::None(JsValue::Undefined);
+                    for s in stmts {
+                        match self.exec_stmt(s, scopes)? {
+                            ControlFlow::None(v) => result = ControlFlow::None(v),
+                            flow => {
+                                result = flow;
+                                break;
+                            }
                         }
                     }
-                }
-                if let Some(popped) = scopes.pop() {
-                    let released: usize = popped
-                        .iter()
-                        .map(|(k, v)| k.len() + v.approx_bytes())
-                        .sum();
-                    self.memory.release(released);
-                }
-                Ok(result)
+                    Ok(result)
+                })();
+                self.pop_scope_and_release(scopes);
+                outcome
             }
             Stmt::If {
                 cond,
@@ -1814,37 +1858,34 @@ impl LightweightJsVm {
                 body,
             } => {
                 scopes.push(HashMap::new());
-                if let Some(init_stmt) = init {
-                    let _ = self.exec_stmt(init_stmt, scopes)?;
-                }
-                let mut ret_flow = ControlFlow::None(JsValue::Undefined);
-                loop {
-                    self.tick()?;
-                    if let Some(cond_expr) = cond
-                        && !self.eval_expr(cond_expr, scopes)?.is_truthy()
-                    {
-                        break;
+                let outcome = (|| -> Result<ControlFlow, QuickJsError> {
+                    if let Some(init_stmt) = init {
+                        let _ = self.exec_stmt(init_stmt, scopes)?;
                     }
-                    match self.exec_stmt(body, scopes)? {
-                        ControlFlow::None(_) | ControlFlow::Continue => {}
-                        ControlFlow::Break => break,
-                        ControlFlow::Return(v) => {
-                            ret_flow = ControlFlow::Return(v);
+                    let mut ret_flow = ControlFlow::None(JsValue::Undefined);
+                    loop {
+                        self.tick()?;
+                        if let Some(cond_expr) = cond
+                            && !self.eval_expr(cond_expr, scopes)?.is_truthy()
+                        {
                             break;
                         }
+                        match self.exec_stmt(body, scopes)? {
+                            ControlFlow::None(_) | ControlFlow::Continue => {}
+                            ControlFlow::Break => break,
+                            ControlFlow::Return(v) => {
+                                ret_flow = ControlFlow::Return(v);
+                                break;
+                            }
+                        }
+                        if let Some(upd) = update {
+                            let _ = self.eval_expr(upd, scopes)?;
+                        }
                     }
-                    if let Some(upd) = update {
-                        let _ = self.eval_expr(upd, scopes)?;
-                    }
-                }
-                if let Some(popped) = scopes.pop() {
-                    let released: usize = popped
-                        .iter()
-                        .map(|(k, v)| k.len() + v.approx_bytes())
-                        .sum();
-                    self.memory.release(released);
-                }
-                Ok(ret_flow)
+                    Ok(ret_flow)
+                })();
+                self.pop_scope_and_release(scopes);
+                outcome
             }
             Stmt::Return(expr) => {
                 let val = match expr {
@@ -2034,13 +2075,23 @@ impl LightweightJsVm {
                 value,
             } => {
                 let rhs = self.eval_expr(value, scopes)?;
-                if let Expr::Ident(obj_name) = object.as_ref() {
-                    let mut current = self.get_binding(scopes, obj_name);
-                    if let JsValue::Object(ref mut map) = current {
-                        map.insert(property.clone(), rhs.clone());
-                        self.set_binding(scopes, obj_name.clone(), current, false)?;
-                        return Ok(rhs);
+                if let Expr::Ident(obj_name) = object.as_ref()
+                    && obj_name != "ctx"
+                    && obj_name != "cordis"
+                    && let Some(JsValue::Object(map)) =
+                        Self::get_binding_mut(scopes, &mut self.globals, obj_name)
+                {
+                    let old_bytes = map
+                        .get(property)
+                        .map_or(0, |v| property.len() + v.approx_bytes());
+                    let new_bytes = property.len() + rhs.approx_bytes();
+                    if new_bytes > old_bytes {
+                        self.memory.try_alloc(new_bytes - old_bytes)?;
+                    } else {
+                        self.memory.release(old_bytes - new_bytes);
                     }
+                    map.insert(property.clone(), rhs.clone());
+                    return Ok(rhs);
                 }
                 Ok(rhs)
             }
@@ -2051,24 +2102,46 @@ impl LightweightJsVm {
             } => {
                 let idx_val = self.eval_expr(index, scopes)?;
                 let rhs = self.eval_expr(value, scopes)?;
-                if let Expr::Ident(obj_name) = object.as_ref() {
-                    let mut current = self.get_binding(scopes, obj_name);
-                    match (&mut current, &idx_val) {
+                if let Expr::Ident(obj_name) = object.as_ref()
+                    && obj_name != "ctx"
+                    && obj_name != "cordis"
+                    && let Some(slot) = Self::get_binding_mut(scopes, &mut self.globals, obj_name)
+                {
+                    match (slot, &idx_val) {
                         (JsValue::Array(arr), JsValue::Number(n)) if *n >= 0.0 => {
                             let idx = *n as usize;
                             if idx >= arr.len() {
                                 let extra = (idx + 1).saturating_sub(arr.len());
-                                self.memory.try_alloc(extra.saturating_mul(24))?;
+                                let pad_bytes = extra
+                                    .saturating_sub(1)
+                                    .saturating_mul(JsValue::Undefined.approx_bytes());
+                                let added = pad_bytes.saturating_add(rhs.approx_bytes());
+                                self.memory.try_alloc(added)?;
                                 arr.resize(idx + 1, JsValue::Undefined);
-                                self.memory.release(extra.saturating_mul(24));
+                                arr[idx] = rhs.clone();
+                            } else {
+                                let old_bytes = arr[idx].approx_bytes();
+                                let new_bytes = rhs.approx_bytes();
+                                if new_bytes > old_bytes {
+                                    self.memory.try_alloc(new_bytes - old_bytes)?;
+                                } else {
+                                    self.memory.release(old_bytes - new_bytes);
+                                }
+                                arr[idx] = rhs.clone();
                             }
-                            arr[idx] = rhs.clone();
-                            self.set_binding(scopes, obj_name.clone(), current, false)?;
                             return Ok(rhs);
                         }
                         (JsValue::Object(map), _) => {
-                            map.insert(idx_val.to_js_string(), rhs.clone());
-                            self.set_binding(scopes, obj_name.clone(), current, false)?;
+                            let key = idx_val.to_js_string();
+                            let old_bytes =
+                                map.get(&key).map_or(0, |v| key.len() + v.approx_bytes());
+                            let new_bytes = key.len() + rhs.approx_bytes();
+                            if new_bytes > old_bytes {
+                                self.memory.try_alloc(new_bytes - old_bytes)?;
+                            } else {
+                                self.memory.release(old_bytes - new_bytes);
+                            }
+                            map.insert(key, rhs.clone());
                             return Ok(rhs);
                         }
                         _ => {}
@@ -2077,8 +2150,7 @@ impl LightweightJsVm {
                 Ok(rhs)
             }
             Expr::Member { object, property } => {
-                let obj = self.eval_expr(object, scopes)?;
-                Ok(match obj {
+                let read_member = |obj: &JsValue| match obj {
                     JsValue::Object(map) => {
                         map.get(property).cloned().unwrap_or(JsValue::Undefined)
                     }
@@ -2092,12 +2164,19 @@ impl LightweightJsVm {
                         JsValue::Number(s.len() as f64)
                     }
                     _ => JsValue::Undefined,
-                })
+                };
+                if let Expr::Ident(name) = object.as_ref()
+                    && name != "ctx"
+                    && name != "cordis"
+                {
+                    return Ok(Self::get_binding_ref(scopes, &self.globals, name)
+                        .map_or(JsValue::Undefined, read_member));
+                }
+                let obj = self.eval_expr(object, scopes)?;
+                Ok(read_member(&obj))
             }
             Expr::Index { object, index } => {
-                let obj = self.eval_expr(object, scopes)?;
-                let idx = self.eval_expr(index, scopes)?;
-                Ok(match (obj, idx) {
+                let read_index = |obj: &JsValue, idx: JsValue| match (obj, idx) {
                     (JsValue::Array(arr), JsValue::Number(n)) if n >= 0.0 => {
                         arr.get(n as usize).cloned().unwrap_or(JsValue::Undefined)
                     }
@@ -2110,7 +2189,18 @@ impl LightweightJsVm {
                         .cloned()
                         .unwrap_or(JsValue::Undefined),
                     _ => JsValue::Undefined,
-                })
+                };
+                if let Expr::Ident(name) = object.as_ref()
+                    && name != "ctx"
+                    && name != "cordis"
+                {
+                    let idx = self.eval_expr(index, scopes)?;
+                    return Ok(Self::get_binding_ref(scopes, &self.globals, name)
+                        .map_or(JsValue::Undefined, |obj| read_index(obj, idx)));
+                }
+                let obj = self.eval_expr(object, scopes)?;
+                let idx = self.eval_expr(index, scopes)?;
+                Ok(read_index(&obj, idx))
             }
             Expr::New { ctor, args } => {
                 let mut eval_args = Vec::with_capacity(args.len());

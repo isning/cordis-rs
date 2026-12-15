@@ -394,7 +394,7 @@ where
             let scope = context.event_scope().map_err(|_| STATUS_UNAVAILABLE)?;
             let wire_payload = OpaqueWirePayload {
                 codec: cordis_plugin_abi::c_abi_v1::CODEC_BIT_JSON,
-                bytes: WireBytes::Shared(Arc::from(payload_bytes)),
+                bytes: WireBytes::Owned(Arc::new(payload_bytes)),
                 origin_tag: None,
             };
             context

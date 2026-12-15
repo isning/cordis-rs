@@ -657,6 +657,9 @@ impl CodecId {
 }
 
 /// Bitmask of all known `c_abi_v1::CODEC_BIT_*` wire codecs (`0x01..=0x08`).
+/// Hard upper bound (16 MiB) on portable RPC / wire event payload copies across FFI.
+pub(crate) const MAX_PORTABLE_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+
 pub(crate) const KNOWN_CODEC_BITS: u8 = c_abi_v1::CODEC_BIT_RKYV
     | c_abi_v1::CODEC_BIT_CBOR
     | c_abi_v1::CODEC_BIT_JSON
@@ -1104,9 +1107,9 @@ pub fn bind_codec_service_sync(
 }
 
 /// Per-`(realm_key, ServiceName)` cache storing
-/// `(ServicePublicationId, PortableServiceRef, CodecId)` and invalidating
+/// `(ServicePublicationId, Arc<PortableServiceRef>)` and invalidating
 /// automatically on `PortableServiceError::StaleOccurrence`.
-type CodecCacheEntry = (ServicePublicationId, Arc<PortableServiceRef>, CodecId);
+type CodecCacheEntry = (ServicePublicationId, Arc<PortableServiceRef>);
 
 #[derive(Default)]
 /// Per-executor cache of negotiated [`BoundCodecService`] handles keyed by `(realm_key, service_name)`.
@@ -1140,17 +1143,18 @@ impl PortableCodecCache {
         contract: &PortableContract,
         consumer_codecs: &CodecSet,
     ) -> Result<BoundCodecService, CodecServiceError> {
-        if let Some((_, service_ref, codec)) = self
+        if let Some((_, service_ref)) = self
             .entries
             .read()
             .get(&realm_key)
             .and_then(|realm| realm.get(name))
             && service_ref.contract() == contract
-            && consumer_codecs.contains(*codec)
         {
+            let provider_codecs = CodecSet::from_mask(service_ref.codec_mask());
+            let negotiated_codec = consumer_codecs.negotiate(&provider_codecs)?;
             return Ok(BoundCodecService {
                 service_ref: Arc::clone(service_ref),
-                negotiated_codec: *codec,
+                negotiated_codec,
             });
         }
         let bound = bind_codec_service_sync(context, name, contract, consumer_codecs)?;
@@ -1163,7 +1167,6 @@ impl PortableCodecCache {
                 (
                     bound.service_ref.publication_id(),
                     Arc::clone(&bound.service_ref),
-                    bound.negotiated_codec,
                 ),
             );
         Ok(bound)
@@ -1179,7 +1182,7 @@ impl PortableCodecCache {
         let mut guard = self.entries.write();
         if let Some(realm) = guard.get_mut(&realm_key) {
             let should_remove = match (realm.get(name), stale_pub_id) {
-                (Some((cached_id, _, _)), Some(stale)) => cached_id == stale,
+                (Some((cached_id, _)), Some(stale)) => cached_id == stale,
                 (Some(_), None) => true,
                 (None, _) => false,
             };

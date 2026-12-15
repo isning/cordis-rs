@@ -246,20 +246,22 @@ impl QuickJsPluginRuntime {
         config: serde_json::Value,
     ) -> Result<JsValue, QuickJsError> {
         let mut vm = self.vm.lock();
-        vm.set_config(config.clone());
+        vm.set_config(config);
         let top = vm.eval(source)?;
-        let ctx_val = {
+        let entry_fn = if vm.has_function("setup") {
+            Some("setup")
+        } else if vm.has_function("apply") {
+            Some("apply")
+        } else {
+            None
+        };
+        if let Some(entry_fn) = entry_fn {
+            let cfg_val = vm.cached_config().clone();
             let mut obj = HashMap::new();
             obj.insert("pluginId".to_owned(), JsValue::String(self.plugin_id.clone()));
-            obj.insert("config".to_owned(), JsValue::from_json(&config));
-            JsValue::Object(obj)
-        };
-        let cfg_val = JsValue::from_json(&config);
-        if vm.has_function("setup") {
-            return vm.call_function("setup", vec![ctx_val, cfg_val]);
-        }
-        if vm.has_function("apply") {
-            return vm.call_function("apply", vec![ctx_val, cfg_val]);
+            obj.insert("config".to_owned(), cfg_val.clone());
+            let ctx_val = JsValue::Object(obj);
+            return vm.call_function(entry_fn, vec![ctx_val, cfg_val]);
         }
         Ok(top)
     }
@@ -547,24 +549,39 @@ impl Plugin for QuickJsPlugin {
         }
 
         let plugin_id = input.plugin_id.clone();
+        let plugin_id_for_effect = plugin_id.clone();
         self.mounted_runtimes
             .write()
             .insert(plugin_id.clone(), Arc::clone(&runtime));
 
         let mounted_ref = Arc::clone(&self.mounted_runtimes);
         let runtime_ref = Arc::clone(&runtime);
-        let _ = ctx.effect_sync(move || {
+        if let Err(err) = ctx.effect_sync(move || {
             {
                 let mut mounted = mounted_ref.write();
                 if mounted
-                    .get(&plugin_id)
+                    .get(&plugin_id_for_effect)
                     .is_some_and(|current| Arc::ptr_eq(current, &runtime_ref))
+                {
+                    mounted.remove(&plugin_id_for_effect);
+                }
+            }
+            let _ = runtime_ref.dispose();
+        }) {
+            {
+                let mut mounted = self.mounted_runtimes.write();
+                if mounted
+                    .get(&plugin_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &runtime))
                 {
                     mounted.remove(&plugin_id);
                 }
             }
-            let _ = runtime_ref.dispose();
-        });
+            let _ = runtime.dispose();
+            return Err(QuickJsError::Runtime(format!(
+                "failed to register QuickJS disposal effect: {err}"
+            )));
+        }
 
         Ok(())
     }

@@ -41,10 +41,10 @@ use crate::async_boundary::{
     BoundaryError, BoundaryPhase, HostAsyncScope, PanicSafeFuture, catch_boundary_panic,
 };
 use crate::dual_lane::{
-    AbiTypeReportCache, CodecId, CodecRequest, CodecResponse, CodecSet, MultiLanePublicationGuard,
-    NativeAbiContract, NativeAbiTable, PortableCodecCache, default_portable_contract,
-    listener_options_from_flags, make_codec_portable_endpoint, validate_codec_mask,
-    validate_single_codec_mask,
+    AbiTypeReportCache, CodecId, CodecRequest, CodecResponse, CodecSet, MAX_PORTABLE_PAYLOAD_BYTES,
+    MultiLanePublicationGuard, NativeAbiContract, NativeAbiTable, PortableCodecCache,
+    bind_codec_service_sync, default_portable_contract, listener_options_from_flags,
+    make_codec_portable_endpoint, validate_codec_mask, validate_single_codec_mask,
 };
 use crate::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, ForeignWireDispatchError,
@@ -929,6 +929,14 @@ struct StabbyHostBridge {
     _library: Arc<StabbyLoadedLibrary>,
 }
 
+impl Drop for StabbyHostBridge {
+    fn drop(&mut self) {
+        if self.realm_id != 0 {
+            self.codec_cache.invalidate_realm(self.realm_id);
+        }
+    }
+}
+
 impl StabbyHostBridge {
     fn derive_child(&self, context: ForeignContext, new_realm: bool) -> Arc<Self> {
         let realm_id = if new_realm {
@@ -1332,6 +1340,18 @@ fn register_wire_event_on_foreign(
                                         }
                                     });
                                 };
+                                if payload_len > MAX_PORTABLE_PAYLOAD_BYTES {
+                                    return into_bytes_future(async move {
+                                        AbiBytesResult::Err {
+                                            code: StabbyString::from(
+                                                "cordis/payload-too-large".to_owned(),
+                                            ),
+                                            message: StabbyString::from(format!(
+                                                "around next_fn payload of {payload_len} bytes exceeds limit of {MAX_PORTABLE_PAYLOAD_BYTES} bytes"
+                                            )),
+                                        }
+                                    });
+                                }
                                 let bytes = match unsafe { slice_from_ffi(payload_ptr, payload_len) }
                                 {
                                     Ok(b) => b.to_vec(),
@@ -1375,14 +1395,14 @@ fn register_wire_event_on_foreign(
                                 };
                                 let next_payload = OpaqueWirePayload {
                                     codec: codec_bit,
-                                    bytes: WireBytes::Shared(Arc::from(bytes)),
+                                    bytes: WireBytes::Owned(Arc::new(bytes)),
                                     origin_tag: entry.origin_tag,
                                 };
                                 into_bytes_future(async move {
                                     match next_fn.call(next_payload).await {
                                         Ok(out) => AbiBytesResult::Ok {
                                             codec: wire_bit_to_abi_codec(out.codec),
-                                            payload: AbiOwnedBytes::from_slice(
+                                            payload: AbiOwnedBytes::from_slice_aligned_16(
                                                 out.bytes.as_slice(),
                                             ),
                                         },
@@ -1492,7 +1512,7 @@ fn emit_wire_event_on_core(
         };
         let wire_payload = OpaqueWirePayload {
             codec: codec_bit,
-            bytes: WireBytes::Shared(Arc::from(payload)),
+            bytes: WireBytes::Owned(Arc::new(payload)),
             origin_tag: None,
         };
         match ctx.emit_wire(event_name, routing, wire_payload).await {
@@ -1523,13 +1543,13 @@ fn query_wire_event_on_core(
         };
         let wire_payload = OpaqueWirePayload {
             codec: codec_bit,
-            bytes: WireBytes::Shared(Arc::from(payload)),
+            bytes: WireBytes::Owned(Arc::new(payload)),
             origin_tag: None,
         };
         match ctx.query_wire(event_name, routing, wire_payload).await {
             Ok(QueryOutcome::Answer(out)) => AbiBytesResult::Ok {
                 codec: wire_bit_to_abi_codec(out.codec),
-                payload: AbiOwnedBytes::from_slice(out.bytes.as_slice()),
+                payload: AbiOwnedBytes::from_slice_aligned_16(out.bytes.as_slice()),
             },
             Ok(QueryOutcome::Miss) => AbiBytesResult::Miss,
             Err(e) => map_wire_dispatch_err_bytes("cordis/event-query", e),
@@ -1558,7 +1578,7 @@ fn waterfall_wire_event_on_core(
         };
         let wire_payload = OpaqueWirePayload {
             codec: codec_bit,
-            bytes: WireBytes::Shared(Arc::from(payload)),
+            bytes: WireBytes::Owned(Arc::new(payload)),
             origin_tag: None,
         };
         match ctx
@@ -1569,7 +1589,7 @@ fn waterfall_wire_event_on_core(
         {
             Ok(out) => AbiBytesResult::Ok {
                 codec: wire_bit_to_abi_codec(out.codec),
-                payload: AbiOwnedBytes::from_slice(out.bytes.as_slice()),
+                payload: AbiOwnedBytes::from_slice_aligned_16(out.bytes.as_slice()),
             },
             Err(e) => map_wire_dispatch_err_bytes("cordis/event-waterfall", e),
         }
@@ -1589,15 +1609,11 @@ impl CoreService for SharedNativeAbiTable {
 
 struct RuntimeNativeBridge {
     native_abi_table: Arc<NativeAbiTable>,
-    codec_cache: Arc<PortableCodecCache>,
 }
 
 impl RuntimeNativeBridge {
     fn new(native_abi_table: Arc<NativeAbiTable>) -> Self {
-        Self {
-            native_abi_table,
-            codec_cache: Arc::new(PortableCodecCache::new()),
-        }
+        Self { native_abi_table }
     }
 }
 
@@ -1788,21 +1804,8 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         dispatch: PortableDispatchFn,
         drop_fn: extern "C" fn(*mut c_void),
     ) -> Result<(), String> {
-        let mut state_guard = DropGuestOnErr::new(state, drop_fn);
-        let codec_mask = validate_codec_mask(codec_mask)?;
-        let fctx = ForeignContext::try_new(ctx.clone()).map_err(|e| e.to_string())?;
-        fctx.validate().map_err(|e| e.to_string())?;
-        let _ = fctx.bind_portable_execution_domain(
-            cordis_core::__internal::PortableExecutionDomain::reentrant(),
-        );
-        let contract = default_portable_contract(name)?;
-        let endpoint =
-            build_portable_endpoint_for_ffi(codec_mask, state_guard.disarm(), dispatch, drop_fn, None);
-        let payload = MultiLanePayload::new().with_portable(contract, codec_mask, endpoint);
-        let _publication = fctx
-            .provide_multi_lane(ServiceName::from(name.to_owned()), payload)
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        self.provide_dynamic_portable(ctx, name, name, codec_mask, state, dispatch, drop_fn)
+            .map(|_| ())
     }
 
     fn lookup_native(
@@ -1849,7 +1852,6 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         let ctx = ctx.clone();
         let name = name.to_owned();
         let method = method.to_owned();
-        let cache = Arc::clone(&self.codec_cache);
         into_bytes_future(async move {
             if let Err(msg) = validate_single_codec_mask(codec_mask) {
                 return AbiBytesResult::Err {
@@ -1873,19 +1875,25 @@ impl NativeBridgeOps for RuntimeNativeBridge {
                 };
             };
             let codecs = CodecSet::from_mask(codec_mask);
-            match cache
-                .call_with_invalidation(
-                    0,
-                    &fctx,
-                    &ServiceName::from(name),
-                    &contract,
-                    &codecs,
-                    &method,
-                    payload,
-                )
-                .await
-            {
-                Ok((negotiated, resp_bytes)) => AbiBytesResult::Ok {
+            // Resolve directly on `fctx` so callers in isolated `ServiceRealm`s
+            // never read or poison a shared root-keyed `PortableCodecCache`.
+            let bound = match bind_codec_service_sync(
+                &fctx,
+                &ServiceName::from(name),
+                &contract,
+                &codecs,
+            ) {
+                Ok(bound) => bound,
+                Err(err) => {
+                    return AbiBytesResult::Err {
+                        code: StabbyString::from("cordis/service-call".to_owned()),
+                        message: StabbyString::from(err.to_string()),
+                    };
+                }
+            };
+            let negotiated = bound.codec();
+            match bound.call(&method, payload).await {
+                Ok(resp_bytes) => AbiBytesResult::Ok {
                     codec: negotiated.to_abi_byte(),
                     payload: AbiOwnedBytes::from_vec(resp_bytes),
                 },
@@ -2643,6 +2651,16 @@ extern "C" fn host_call_portable_service(
                 });
             }
         };
+        if payload_len > MAX_PORTABLE_PAYLOAD_BYTES {
+            return into_bytes_future(async move {
+                AbiBytesResult::Err {
+                    code: StabbyString::from("cordis/payload-too-large".to_owned()),
+                    message: StabbyString::from(format!(
+                        "portable payload of {payload_len} bytes exceeds limit of {MAX_PORTABLE_PAYLOAD_BYTES} bytes"
+                    )),
+                }
+            });
+        }
         let payload = match unsafe { slice_from_ffi(payload_ptr, payload_len) } {
             Ok(bytes) => bytes.to_vec(),
             Err(()) => {
@@ -2916,6 +2934,14 @@ fn parse_ffi_wire_event_args(
     let Ok(event_name) = std::str::from_utf8(event_bytes) else {
         return Err(("cordis/invalid-utf8", "invalid event name UTF-8".to_owned()));
     };
+    if payload_len > MAX_PORTABLE_PAYLOAD_BYTES {
+        return Err((
+            "cordis/payload-too-large",
+            format!(
+                "event payload of {payload_len} bytes exceeds limit of {MAX_PORTABLE_PAYLOAD_BYTES} bytes"
+            ),
+        ));
+    }
     let payload = match unsafe { slice_from_ffi(payload_ptr, payload_len) } {
         Ok(bytes) => bytes.to_vec(),
         Err(()) => {
@@ -2951,7 +2977,7 @@ fn parse_ffi_wire_event_args(
         routing,
         wire_payload: OpaqueWirePayload {
             codec: codec_bit,
-            bytes: WireBytes::Shared(Arc::from(payload)),
+            bytes: WireBytes::Owned(Arc::new(payload)),
             origin_tag: (has_origin_tag != 0).then_some(origin_tag),
         },
     })
@@ -3045,7 +3071,7 @@ extern "C" fn host_query_event(
             {
                 Ok(QueryOutcome::Answer(out)) => AbiBytesResult::Ok {
                     codec: wire_bit_to_abi_codec(out.codec),
-                    payload: AbiOwnedBytes::from_slice(out.bytes.as_slice()),
+                    payload: AbiOwnedBytes::from_slice_aligned_16(out.bytes.as_slice()),
                 },
                 Ok(QueryOutcome::Miss) => AbiBytesResult::Miss,
                 Err(ForeignWireDispatchError::StaleGeneration) => AbiBytesResult::Err {
@@ -3113,7 +3139,7 @@ extern "C" fn host_waterfall_event(
             {
                 Ok(out) => AbiBytesResult::Ok {
                     codec: wire_bit_to_abi_codec(out.codec),
-                    payload: AbiOwnedBytes::from_slice(out.bytes.as_slice()),
+                    payload: AbiOwnedBytes::from_slice_aligned_16(out.bytes.as_slice()),
                 },
                 Err(ForeignWireDispatchError::StaleGeneration) => AbiBytesResult::Err {
                     code: StabbyString::from("cordis/stale-generation".to_owned()),
@@ -3462,6 +3488,24 @@ extern "C" fn host_stream_send(
                 AbiStatus::err(
                     "cordis/codec-unsupported",
                     format!("unsupported stream codec tag `{codec}`"),
+                )
+            });
+        }
+        let max_frame_bytes = match host_stream_registry().tx_max_frame_bytes(tx_handle) {
+            Ok(limit) => limit,
+            Err(err) => {
+                return into_status_future(async move {
+                    AbiStatus::err("cordis/stream-send-failed", err.to_string())
+                });
+            }
+        };
+        if payload_len > max_frame_bytes {
+            return into_status_future(async move {
+                AbiStatus::err(
+                    "cordis/stream-send-failed",
+                    format!(
+                        "stream frame size {payload_len} bytes exceeds max_frame_bytes limit ({max_frame_bytes})"
+                    ),
                 )
             });
         }

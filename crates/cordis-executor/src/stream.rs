@@ -1068,6 +1068,14 @@ impl HostStreamRegistry {
         Ok(rx_handle)
     }
 
+    pub(crate) fn tx_max_frame_bytes(&self, tx_handle: u64) -> Result<usize, CordisStreamError> {
+        self.tx_table
+            .lock()
+            .get(&tx_handle)
+            .map(|entry| entry.max_frame_bytes)
+            .ok_or(CordisStreamError::InvalidHandle(tx_handle))
+    }
+
     pub(crate) async fn send(
         &self,
         tx_handle: u64,
