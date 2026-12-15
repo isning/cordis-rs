@@ -4,13 +4,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use cordis_bundle::{MAX_BUNDLE_MANIFEST_BYTES, safe_fs};
 use cordis_permissions::{
     PermissionChecker, PermissionError, PermissionGrant, PermissionLockEntry, PermissionLockfile,
-    PermissionPolicyConfig, PermissionPreset, PermissionUpgradeDiff,
+    PermissionPolicyConfig, PermissionPolicyInterner, PermissionPreset, PermissionUpgradeDiff,
+    PluginAuthority,
 };
-use cordis_plugin_abi::v1::PermissionEntitlements;
-use cordis_plugin_sdk::permissions::ContainerDirs;
+use cordis_permissions_contract::{
+    ContainerDirs, FsScopeRule, PermissionEntitlements, validate_plugin_id,
+};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -86,9 +90,9 @@ pub struct HostPermissionsConfig {
     /// Global allowed environment variable keys.
     #[serde(default)]
     pub allow_env: BTreeSet<String>,
-    /// Global allowed extra filesystem roots.
-    #[serde(default)]
-    pub allow_paths: BTreeSet<PathBuf>,
+    /// Global allowed extra filesystem scope rules (read/write).
+    #[serde(default, deserialize_with = "deserialize_fs_scope_rules")]
+    pub allow_paths: BTreeSet<FsScopeRule>,
     /// Global private/loopback IP override (default `false`).
     #[serde(default)]
     pub allow_private_net: bool,
@@ -122,15 +126,43 @@ pub struct PluginPermissionOverride {
     /// Additional allowed environment variables.
     #[serde(default)]
     pub allow_env: BTreeSet<String>,
-    /// Additional allowed extra filesystem roots.
-    #[serde(default)]
-    pub allow_paths: BTreeSet<PathBuf>,
+    /// Additional allowed extra filesystem scope rules (read/write).
+    #[serde(default, deserialize_with = "deserialize_fs_scope_rules")]
+    pub allow_paths: BTreeSet<FsScopeRule>,
     /// Optional per-plugin private IP override.
     #[serde(default)]
     pub allow_private_net: Option<bool>,
     /// Optional per-plugin private/loopback listen bind override.
     #[serde(default)]
     pub allow_private_listen: Option<bool>,
+}
+
+/// Accepts either structured `{ mode = "read"|"write", path = "..." }` tables or
+/// shorthand string paths (defaulting to read-only `FsScopeRule::read`) in `cordis.toml`.
+fn deserialize_fs_scope_rules<'de, D>(deserializer: D) -> Result<BTreeSet<FsScopeRule>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RuleOrPath {
+        Rule(FsScopeRule),
+        Path(PathBuf),
+    }
+
+    let items = Vec::<RuleOrPath>::deserialize(deserializer)?;
+    let mut set = BTreeSet::new();
+    for item in items {
+        match item {
+            RuleOrPath::Rule(rule) => {
+                set.insert(rule);
+            }
+            RuleOrPath::Path(path) => {
+                set.insert(FsScopeRule::read(path));
+            }
+        }
+    }
+    Ok(set)
 }
 
 impl HostPermissionsConfig {
@@ -142,14 +174,12 @@ impl HostPermissionsConfig {
 
     /// Reads and parses `[permissions]` from a `cordis.toml` file on disk.
     pub fn from_toml_file(path: &Path) -> Result<Self, PermissionHostError> {
-        let raw = read_bounded_utf8_file_nofollow(
-            path,
-            crate::bundle_routing::MAX_BUNDLE_MANIFEST_BYTES,
-        )
-        .map_err(|source| PermissionHostError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let raw = read_bounded_utf8_file_nofollow(path, MAX_BUNDLE_MANIFEST_BYTES).map_err(
+            |source| PermissionHostError::Io {
+                path: path.to_path_buf(),
+                source,
+            },
+        )?;
         Self::from_toml_str(&raw)
     }
 
@@ -210,22 +240,20 @@ impl HostPermissionStore {
         policy: HostPermissionsConfig,
     ) -> Result<Self, PermissionHostError> {
         let lockfile_path = lockfile_path.into();
-        let lockfile: PermissionLockfile = match read_bounded_utf8_file_nofollow(
-            &lockfile_path,
-            crate::bundle_routing::MAX_BUNDLE_MANIFEST_BYTES,
-        ) {
-            Ok(raw) => serde_json::from_str(&raw)?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => PermissionLockfile::new(),
-            Err(source) => {
-                return Err(PermissionHostError::Io {
-                    path: lockfile_path,
-                    source,
-                });
-            }
-        };
-        if lockfile.version != 1 {
+        let lockfile: PermissionLockfile =
+            match read_bounded_utf8_file_nofollow(&lockfile_path, MAX_BUNDLE_MANIFEST_BYTES) {
+                Ok(raw) => serde_json::from_str(&raw)?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => PermissionLockfile::new(),
+                Err(source) => {
+                    return Err(PermissionHostError::Io {
+                        path: lockfile_path,
+                        source,
+                    });
+                }
+            };
+        if lockfile.schema_version != 1 {
             return Err(PermissionHostError::UnsupportedLockfileVersion(
-                lockfile.version,
+                lockfile.schema_version,
             ));
         }
         for (key, entry) in &lockfile.plugins {
@@ -266,8 +294,6 @@ impl HostPermissionStore {
     /// Persists the lockfile atomically to disk via `tempfile::NamedTempFile`
     /// (`0o600`, `sync_all`, automatic cleanup on error, cross-platform atomic persist, and
     /// parent-directory `fsync` on Unix).
-    ///
-    /// Assumes single-writer ownership of the backing lockfile path.
     pub fn save(&self) -> Result<(), PermissionHostError> {
         use std::io::Write as _;
 
@@ -322,7 +348,7 @@ impl HostPermissionStore {
         artifact_digest: impl Into<String>,
         entitlements: &PermissionEntitlements,
     ) -> Result<PermissionLockEntry, PermissionHostError> {
-        cordis_plugin_abi::v1::validate_plugin_id(plugin_id).map_err(|reason| {
+        validate_plugin_id(plugin_id).map_err(|reason| {
             PermissionHostError::Compile(PermissionError::InvalidManifest {
                 plugin_id: plugin_id.to_owned(),
                 reason: reason.to_owned(),
@@ -351,10 +377,6 @@ impl HostPermissionStore {
     }
 
     /// Evaluates a plugin hot-reload against the persisted lockfile and `cordis.toml` policy.
-    ///
-    /// If the new artifact requests any permission, host, or env key not already approved in the
-    /// lockfile, this returns [`PermissionHostError::PrivilegeEscalationBlocked`] so the host
-    /// keeps the previous generation active until an operator explicitly re-approves.
     pub fn evaluate_hot_reload_upgrade(
         &self,
         plugin_id: &str,
@@ -371,12 +393,7 @@ impl HostPermissionStore {
         )
     }
 
-    /// Evaluates a plugin hot-reload against the persisted lockfile, falling back to an optional
-    /// `previous_baseline` captured from the currently mounted slot when the plugin was mounted
-    /// purely under `cordis.toml` without a lockfile entry.
-    ///
-    /// Validates `plugin_id` and `entitlements` first so malformed manifests fail with
-    /// [`PermissionHostError::Compile`] rather than misreporting privilege escalation.
+    /// Evaluates a plugin hot-reload against the persisted lockfile and optional baseline.
     pub fn evaluate_hot_reload_upgrade_with_baseline(
         &self,
         plugin_id: &str,
@@ -396,8 +413,7 @@ impl HostPermissionStore {
     }
 
     /// Evaluates a plugin hot-reload against the persisted lockfile, optional baseline lock entry,
-    /// and optional previously compiled [`PermissionGrant`] (which closes `optional -> required`
-    /// promotion escalations under `PermissionPreset::Trusted` when no lockfile entry exists).
+    /// and optional previously compiled [`PermissionGrant`].
     pub fn evaluate_hot_reload_upgrade_with_grant(
         &self,
         plugin_id: &str,
@@ -407,7 +423,7 @@ impl HostPermissionStore {
         previous_baseline: Option<&PermissionLockEntry>,
         previous_grant: Option<&PermissionGrant>,
     ) -> Result<PermissionChecker, PermissionHostError> {
-        cordis_plugin_abi::v1::validate_plugin_id(plugin_id).map_err(|reason| {
+        validate_plugin_id(plugin_id).map_err(|reason| {
             PermissionHostError::Compile(PermissionError::InvalidManifest {
                 plugin_id: plugin_id.to_owned(),
                 reason: reason.to_owned(),
@@ -447,9 +463,6 @@ impl HostPermissionStore {
             });
         }
         let policy = self.policy.effective_policy_for(plugin_id);
-        // Apply permission shrinkage on upgrade: `diff_upgrade` above already verified that
-        // every normalized permission/host/env/path in `requested` is covered by the existing
-        // lockfile entry, so the normalized intersection is `requested` itself.
         let narrowed_lock = has_lock_entry.then(|| requested.clone());
         let grant = PermissionGrant::compile(
             plugin_id,
@@ -461,35 +474,7 @@ impl HostPermissionStore {
         if !has_lock_entry
             && let Some(prev) = previous_grant
         {
-            let mut grant_diff = PermissionUpgradeDiff {
-                added_permissions: grant
-                    .granted_permissions
-                    .difference(&prev.granted_permissions)
-                    .cloned()
-                    .collect(),
-                added_hosts: grant
-                    .granted_hosts
-                    .difference(&prev.granted_hosts)
-                    .cloned()
-                    .collect(),
-                added_env: grant
-                    .granted_env
-                    .difference(&prev.granted_env)
-                    .cloned()
-                    .collect(),
-                added_paths: grant
-                    .granted_paths
-                    .difference(&prev.granted_paths)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect(),
-                escalated_private_ips: grant.allow_private_net && !prev.allow_private_net,
-                escalated_private_listen: grant.allow_private_listen && !prev.allow_private_listen,
-            };
-            for wp in grant.granted_write_paths.difference(&prev.granted_write_paths) {
-                grant_diff
-                    .added_paths
-                    .insert(format!("fs:write:{}", wp.to_string_lossy()));
-            }
+            let grant_diff = prev.diff_upgrade(&grant);
             if grant_diff.requires_reapproval() {
                 return Err(PermissionHostError::PrivilegeEscalationBlocked {
                     plugin_id: plugin_id.to_owned(),
@@ -518,6 +503,27 @@ impl HostPermissionStore {
             container_dirs,
         )?;
         Ok(PermissionChecker::new(grant))
+    }
+
+    /// Compiles an interned [`PluginAuthority`] via `interner` for zero-duplication host authority
+    /// sharing across plugin instances.
+    pub fn compile_authority(
+        &self,
+        interner: &Arc<PermissionPolicyInterner>,
+        plugin_id: &str,
+        entitlements: &PermissionEntitlements,
+        container_dirs: ContainerDirs,
+    ) -> Result<Arc<PluginAuthority>, PermissionHostError> {
+        let effective = self.policy.effective_policy_for(plugin_id);
+        let lock_entry = self.lockfile.plugins.get(plugin_id);
+        let authority = interner.compile_authority(
+            plugin_id,
+            entitlements,
+            lock_entry,
+            &effective,
+            container_dirs,
+        )?;
+        Ok(Arc::new(authority))
     }
 }
 
@@ -566,7 +572,7 @@ pub(crate) fn ensure_native_load_allowed(
 /// Unified native-load gate evaluating both `permission_store` and an attached
 /// `PermissionChecker` independently (fail-closed: deny overrides allow).
 pub(crate) fn ensure_native_load_allowed_for(
-    permission_store: Option<&std::sync::Arc<parking_lot::RwLock<HostPermissionStore>>>,
+    permission_store: Option<&Arc<parking_lot::RwLock<HostPermissionStore>>>,
     checker: Option<&PermissionChecker>,
     effective_id: &str,
     resource: &Path,
@@ -578,9 +584,9 @@ pub(crate) fn ensure_native_load_allowed_for(
     if let Some(checker) = checker {
         let grant = checker.grant();
         ensure_native_load_allowed_parts(
-            grant.preset,
-            grant.denied_permissions.iter().map(String::as_str),
-            &grant.plugin_id,
+            grant.preset(),
+            grant.denied_permissions().iter().map(String::as_str),
+            grant.plugin_id(),
             resource,
         )?;
     }
@@ -591,7 +597,12 @@ pub(crate) fn ensure_native_load_allowed_for(
 pub use cordis_permissions::lock_entry_from_entitlements;
 
 fn read_bounded_utf8_file_nofollow(path: &Path, max_bytes: u64) -> std::io::Result<String> {
-    let bytes = crate::bundle_routing::read_regular_file_bounded_nofollow(path, max_bytes)?;
+    let bytes = safe_fs::read_regular_file_bounded_nofollow(path, max_bytes).map_err(|err| {
+        match err {
+            cordis_bundle::SafeFsError::Io { source, .. } => source,
+            other => std::io::Error::new(std::io::ErrorKind::InvalidInput, other.to_string()),
+        }
+    })?;
     String::from_utf8(bytes)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }

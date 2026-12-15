@@ -1145,6 +1145,7 @@ name = "cordis-executor"
 version = "0.6.1"
 dependencies = [
  "ciborium",
+ "cordis-bundle",
  "cordis-core",
  "cordis-permissions",
  "cordis-plugin-abi",
@@ -1210,30 +1211,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "cordis-js-quickjs"
-version = "0.6.1"
-dependencies = [
- "cordis-core",
- "cordis-permissions",
- "cordis-plugin-abi",
- "cordis-plugin-sdk",
- "parking_lot",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
 name = "cordis-loader"
 version = "0.6.1"
 dependencies = [
  "ciborium",
+ "cordis-bundle",
  "cordis-core",
  "cordis-executor",
- "cordis-js-quickjs",
  "cordis-permissions",
+ "cordis-permissions-contract",
  "cordis-plugin-abi",
  "cordis-plugin-sdk",
  "futures",
@@ -8347,6 +8333,8 @@ dependencies = [
 name = "stabby-interop-contract"
 version = "0.1.0"
 dependencies = [
+ "cordis-core",
+ "cordis-plugin-abi",
  "cordis-plugin-sdk",
  "serde",
  "serde_json",

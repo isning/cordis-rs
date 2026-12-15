@@ -7,25 +7,27 @@
 //! - minimal `extern "C"` native shared libraries (`CAbiCdylib`),
 //! - Wasm Components targeting `cordis:plugin@0.2.0` (`WasmComponent`),
 //! - C-symbol Core Wasm modules targeting `c_abi_v1` (`CoreWasmModule`), and
-//! - JS/V8 packages via an injectable handler (`JsPackage`).
+//! - JS/TS packages via the lazy-loaded `embedded_bun` domain or custom handler (`JsPackage`).
 
 use std::collections::HashMap;
 use std::error::Error;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use cordis_bundle::{SafeRelPath, WasmBundleExtension, safe_fs};
 use cordis_core::{InjectSpec, Plugin, PreparedPlugin};
 use cordis_executor::{
-    CAbiDefinition, CAbiExecutor, CAbiUnloadPolicy, CodecId, NativeAbiTable, RuntimeDeps,
-    RuntimeStore, StabbyExecutor, StabbyUnloadPolicy, StagedFileLease, WasmArtifactKind,
-    WasmComponentDefinition, WasmtimeExecutor, detect_wasm_artifact_kind,
+    CAbiDefinition, CAbiExecutor, CAbiUnloadPolicy, CodecId, ExecutorMetrics, NativeAbiTable,
+    RuntimeDeps, RuntimeStore, StabbyExecutor, StabbyUnloadPolicy, StagedFileLease,
+    WasmArtifactKind, WasmComponentDefinition, WasmtimeExecutor, detect_wasm_artifact_kind,
 };
-pub use cordis_js_quickjs::{
-    JsExecutionTier, LazyV8DomainManager, QuickJsDefinition, QuickJsExecutor,
-    V8CompatibilityDomain, detect_js_execution_tier,
+use cordis_permissions::{
+    PermissionChecker, PermissionGrant, PermissionPolicyInterner, PermissionPreset,
+    PluginAuthority, SharedPermissionRules,
 };
-use cordis_permissions::PermissionChecker;
+use cordis_permissions_contract::validate_plugin_id;
 use cordis_plugin_abi::c_abi_v1;
 use cordis_plugin_abi::stabby_v1;
 use cordis_plugin_sdk::permissions::ContainerDirs;
@@ -125,19 +127,42 @@ pub enum ArtifactRoutingError {
         /// Diagnostic message.
         message: String,
     },
-    /// Encountered a JS package without a registered JS/V8 artifact handler.
-    #[error("no JS/V8 handler registered for JS artifact `{path}`")]
-    JsHandlerMissing {
-        /// JS artifact path.
+    /// Encountered a JS/TS package when no `embedded_bun` domain or JS handler is available.
+    #[error("JS/TS runtime unavailable for `{path}`: {reason}")]
+    JsRuntimeUnavailable {
+        /// JS/TS artifact path.
         path: PathBuf,
+        /// Reason the JS/TS runtime could not be started or is unconfigured.
+        reason: String,
     },
-    /// The registered JS/V8 artifact handler returned an error.
+    /// The registered JS/TS artifact handler returned an error.
     #[error("JS plugin load failed for `{path}`: {message}")]
     JsLoad {
         /// JS artifact path.
         path: PathBuf,
         /// Diagnostic message.
         message: String,
+    },
+    /// Failed to serialize plugin configuration JSON into wire bytes.
+    #[error("failed to serialize config for plugin `{key}`: {source}")]
+    ConfigSerialize {
+        /// Resolve key.
+        key: String,
+        /// Underlying JSON serialization error.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// Invalid service dependency entry in `inject`.
+    #[error("invalid inject specification: {reason}")]
+    InvalidInject {
+        /// Diagnostic reason.
+        reason: String,
+    },
+    /// Artifact declared `runtime_deps` but no host `RuntimeStore` was configured.
+    #[error("artifact `{path}` declares runtime_deps but no host RuntimeStore is configured")]
+    RuntimeStoreMissing {
+        /// Artifact path.
+        path: PathBuf,
     },
     /// A registered static Rust plugin factory returned an error.
     #[error("static plugin `{key}` preparation failed: {message}")]
@@ -699,17 +724,137 @@ type StaticFactoryFn =
 type JsArtifactHandlerFn = dyn Fn(&Path, PluginRequest<'_>) -> Result<PreparedPlugin, Box<dyn Error + Send + Sync>>
     + Send
     + Sync;
-type V8ArtifactHandlerFn = dyn Fn(
-        Arc<V8CompatibilityDomain>,
-        &Path,
-        PluginRequest<'_>,
-    ) -> Result<PreparedPlugin, Box<dyn Error + Send + Sync>>
-    + Send
-    + Sync;
+/// Host-owned shared runtime environment injected into [`UnifiedArtifactResolver`].
+///
+/// Owns the canonical [`PermissionPolicyInterner`], [`ExecutorMetrics`], optional
+/// [`RuntimeStore`], optional [`HostPermissionStore`] + container root, and lazy
+/// `embedded_bun` runtime domain state (starting 0 JS domains until a JS/TS plugin is loaded).
+pub struct HostRuntimeEnv {
+    permission_interner: Arc<PermissionPolicyInterner>,
+    metrics: Arc<ExecutorMetrics>,
+    default_preset: PermissionPreset,
+    runtime_store: RwLock<Option<Arc<RuntimeStore>>>,
+    permission_config: RwLock<Option<PermissionStoreConfig>>,
+    #[cfg(all(feature = "embedded-bun", target_os = "linux"))]
+    embedded_bun_domain: RwLock<
+        Option<Arc<cordis_executor::LazyRuntimeDomain<cordis_executor::embedded_bun::Domain>>>,
+    >,
+    js_domains_started: AtomicUsize,
+}
+
+type PermissionStoreConfig = (Arc<RwLock<HostPermissionStore>>, PathBuf);
+
+impl HostRuntimeEnv {
+    /// Creates a fail-closed default [`HostRuntimeEnv`] with `PermissionPreset::Restricted`,
+    /// no preopen container dirs, no `RuntimeStore`, and 0 `embedded_bun` domains started.
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            permission_interner: PermissionPolicyInterner::new(),
+            metrics: Arc::new(ExecutorMetrics::new()),
+            default_preset: PermissionPreset::Restricted,
+            runtime_store: RwLock::new(None),
+            permission_config: RwLock::new(None),
+            #[cfg(all(feature = "embedded-bun", target_os = "linux"))]
+            embedded_bun_domain: RwLock::new(None),
+            js_domains_started: AtomicUsize::new(0),
+        })
+    }
+
+    /// Returns the host-owned [`PermissionPolicyInterner`].
+    #[must_use]
+    pub fn permission_interner(&self) -> &Arc<PermissionPolicyInterner> {
+        &self.permission_interner
+    }
+
+    /// Returns the host-owned [`ExecutorMetrics`].
+    #[must_use]
+    pub fn metrics(&self) -> &Arc<ExecutorMetrics> {
+        &self.metrics
+    }
+
+    /// Returns the default fail-closed [`PermissionPreset`] (`PermissionPreset::Restricted`).
+    #[must_use]
+    pub const fn default_preset(&self) -> PermissionPreset {
+        self.default_preset
+    }
+
+    /// Configures or replaces the host [`RuntimeStore`].
+    pub fn set_runtime_store(&self, store: Arc<RuntimeStore>) {
+        *self.runtime_store.write() = Some(store);
+    }
+
+    /// Returns the configured [`RuntimeStore`], if any.
+    #[must_use]
+    pub fn runtime_store(&self) -> Option<Arc<RuntimeStore>> {
+        self.runtime_store.read().clone()
+    }
+
+    /// Configures or replaces the host [`HostPermissionStore`] and container root.
+    pub fn set_permission_store(
+        &self,
+        store: Arc<RwLock<HostPermissionStore>>,
+        container_root: impl Into<PathBuf>,
+    ) {
+        *self.permission_config.write() = Some((store, container_root.into()));
+    }
+
+    /// Returns the configured [`HostPermissionStore`] and container root, if any.
+    #[must_use]
+    pub fn permission_config(&self) -> Option<PermissionStoreConfig> {
+        self.permission_config.read().clone()
+    }
+
+    /// Attaches a lazy `embedded_bun` runtime domain manager (`0` domains started until first use).
+    #[cfg(all(feature = "embedded-bun", target_os = "linux"))]
+    pub fn set_embedded_bun_domain(
+        &self,
+        domain: Arc<cordis_executor::LazyRuntimeDomain<cordis_executor::embedded_bun::Domain>>,
+    ) {
+        *self.embedded_bun_domain.write() = Some(domain);
+    }
+
+    /// Returns the configured lazy `embedded_bun` runtime domain manager, if any.
+    #[cfg(all(feature = "embedded-bun", target_os = "linux"))]
+    #[must_use]
+    pub fn embedded_bun_domain(
+        &self,
+    ) -> Option<Arc<cordis_executor::LazyRuntimeDomain<cordis_executor::embedded_bun::Domain>>> {
+        self.embedded_bun_domain.read().clone()
+    }
+
+    /// Returns the number of `embedded_bun` runtime domains currently started (`0` when no
+    /// JS/TS plugins have been loaded).
+    #[must_use]
+    pub fn embedded_bun_domains_started(&self) -> usize {
+        let mut count = self.js_domains_started.load(Ordering::Acquire);
+        #[cfg(all(feature = "embedded-bun", target_os = "linux"))]
+        if let Some(domain) = self.embedded_bun_domain.read().as_ref()
+            && domain.is_started()
+        {
+            count = count.max(1);
+        }
+        count
+    }
+
+    /// Compiles a default fail-closed [`PluginAuthority`] (`PermissionPreset::Restricted`,
+    /// empty `ContainerDirs` with no host preopens) interned in this host environment.
+    #[must_use]
+    pub fn default_restricted_authority(&self, plugin_id: &str) -> Arc<PluginAuthority> {
+        let slot = self
+            .permission_interner
+            .intern(SharedPermissionRules::default());
+        Arc::new(PluginAuthority::from_grant(PermissionGrant::from_slot(
+            plugin_id,
+            ContainerDirs::new("", "", ""),
+            slot,
+        )))
+    }
+}
 
 /// Unified [`PluginResolver`] that routes declarative Loader plan entries to
 /// static Rust factories, `StabbyExecutor`, `CAbiExecutor`, `WasmtimeExecutor`
-/// (both Wasm Components and Core Wasm modules), and an optional JS/V8 handler.
+/// (both Wasm Components and Core Wasm modules), and the lazy `embedded_bun` JS/TS lane.
 pub struct UnifiedArtifactResolver {
     static_factories: RwLock<HashMap<String, Arc<StaticFactoryFn>>>,
     artifact_paths: RwLock<HashMap<String, PathBuf>>,
@@ -719,23 +864,22 @@ pub struct UnifiedArtifactResolver {
     native_abi_table: Arc<NativeAbiTable>,
     c_abi_executor: Arc<CAbiExecutor>,
     wasm_executor: Arc<WasmtimeExecutor>,
-    quickjs_executor: Arc<QuickJsExecutor>,
-    v8_domain_manager: Arc<LazyV8DomainManager>,
     js_handler: RwLock<Option<Arc<JsArtifactHandlerFn>>>,
-    v8_js_handler: RwLock<Option<Arc<V8ArtifactHandlerFn>>>,
     stabby_unload_policy: StabbyUnloadPolicy,
     c_abi_unload_policy: CAbiUnloadPolicy,
     bundle_policy: RwLock<BundleSelectionPolicy>,
-    permission_config: RwLock<Option<PermissionStoreConfig>>,
-    runtime_store: RwLock<Option<Arc<RuntimeStore>>>,
+    host_env: Arc<HostRuntimeEnv>,
 }
-
-type PermissionStoreConfig = (Arc<RwLock<HostPermissionStore>>, PathBuf);
 
 impl UnifiedArtifactResolver {
     /// Construct a new unified resolver with shared `NativeAbiTable`,
-    /// `CAbiExecutor`, and `WasmtimeExecutor` instances.
+    /// `CAbiExecutor`, `WasmtimeExecutor`, and a default fail-closed [`HostRuntimeEnv`].
     pub fn new() -> Result<Self, ArtifactRoutingError> {
+        Self::with_host_env(HostRuntimeEnv::new())
+    }
+
+    /// Construct a new unified resolver backed by an explicit host-owned [`HostRuntimeEnv`].
+    pub fn with_host_env(host_env: Arc<HostRuntimeEnv>) -> Result<Self, ArtifactRoutingError> {
         let wasm_executor = WasmtimeExecutor::new().map_err(|err| {
             ArtifactRoutingError::WasmEngineInit {
                 message: err.to_string(),
@@ -750,28 +894,49 @@ impl UnifiedArtifactResolver {
             native_abi_table: Arc::new(NativeAbiTable::new()),
             c_abi_executor: Arc::new(CAbiExecutor::new()),
             wasm_executor: Arc::new(wasm_executor),
-            quickjs_executor: Arc::new(QuickJsExecutor::new()),
-            v8_domain_manager: Arc::new(LazyV8DomainManager::new()),
             js_handler: RwLock::new(None),
-            v8_js_handler: RwLock::new(None),
             stabby_unload_policy: StabbyUnloadPolicy::RetainMapping,
             c_abi_unload_policy: CAbiUnloadPolicy::RetainMapping,
             bundle_policy: RwLock::new(BundleSelectionPolicy::PreferWasm),
-            permission_config: RwLock::new(None),
-            runtime_store: RwLock::new(None),
+            host_env,
         })
+    }
+
+    /// Return the shared host-owned [`HostRuntimeEnv`].
+    #[must_use]
+    pub fn host_env(&self) -> &Arc<HostRuntimeEnv> {
+        &self.host_env
+    }
+
+    /// Return the host-owned [`PermissionPolicyInterner`].
+    #[must_use]
+    pub fn permission_interner(&self) -> &Arc<PermissionPolicyInterner> {
+        self.host_env.permission_interner()
+    }
+
+    /// Return the host-owned [`ExecutorMetrics`].
+    #[must_use]
+    pub fn executor_metrics(&self) -> &Arc<ExecutorMetrics> {
+        self.host_env.metrics()
+    }
+
+    /// Return the number of `embedded_bun` runtime domains started (`0` when no JS/TS plugins
+    /// have been loaded).
+    #[must_use]
+    pub fn embedded_bun_domains_started(&self) -> usize {
+        self.host_env.embedded_bun_domains_started()
     }
 
     /// Attach a hash-addressed [`RuntimeStore`] for `runtime_deps` preloading before native `dlopen`.
     #[must_use]
     pub fn with_runtime_store(self, store: Arc<RuntimeStore>) -> Self {
-        *self.runtime_store.write() = Some(store);
+        self.host_env.set_runtime_store(store);
         self
     }
 
     /// Return the configured [`RuntimeStore`], if any.
     pub fn runtime_store(&self) -> Option<Arc<RuntimeStore>> {
-        self.runtime_store.read().clone()
+        self.host_env.runtime_store()
     }
 
     /// Override the multi-target `cordis.bundle.json` selection preference (`PreferWasm` vs `PreferNative`).
@@ -805,7 +970,7 @@ impl UnifiedArtifactResolver {
         store: Arc<RwLock<HostPermissionStore>>,
         container_root: impl Into<PathBuf>,
     ) {
-        *self.permission_config.write() = Some((store, container_root.into()));
+        self.host_env.set_permission_store(store, container_root);
     }
 
     /// Override the unload policy applied to loaded `stabby` shared libraries.
@@ -892,7 +1057,7 @@ impl UnifiedArtifactResolver {
         self.artifact_target_abis.write().remove(key);
     }
 
-    /// Register a custom JS artifact handler override invoked whenever a
+    /// Register a custom JS/TS artifact handler invoked whenever a
     /// `.js`/`.mjs`/`.cjs` file or `package.json` directory is resolved.
     pub fn register_js_handler<F, E>(&self, handler: F)
     where
@@ -902,32 +1067,6 @@ impl UnifiedArtifactResolver {
         *self.js_handler.write() = Some(Arc::new(move |path, req| {
             handler(path, req).map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)
         }));
-    }
-
-    /// Register a Tier 2 Node/`WebT059`/V8 compatibility handler invoked lazily
-    /// with the host's singleton [`V8CompatibilityDomain`] whenever a plugin
-    /// explicitly declares V8/Node compatibility.
-    pub fn register_v8_handler<F, E>(&self, handler: F)
-    where
-        F: Fn(Arc<V8CompatibilityDomain>, &Path, PluginRequest<'_>) -> Result<PreparedPlugin, E>
-            + Send
-            + Sync
-            + 'static,
-        E: Error + Send + Sync + 'static,
-    {
-        *self.v8_js_handler.write() = Some(Arc::new(move |domain, path, req| {
-            handler(domain, path, req).map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)
-        }));
-    }
-
-    /// Return the default Tier 1 low-footprint [`QuickJsExecutor`].
-    pub fn quickjs_executor(&self) -> &Arc<QuickJsExecutor> {
-        &self.quickjs_executor
-    }
-
-    /// Return the lazy singleton Tier 2 [`LazyV8DomainManager`].
-    pub fn v8_domain_manager(&self) -> &Arc<LazyV8DomainManager> {
-        &self.v8_domain_manager
     }
 
     /// Return the shared zero-serialization [`NativeAbiTable`].
@@ -948,9 +1087,7 @@ impl UnifiedArtifactResolver {
     /// Total live foreign instances/stores currently held across dynamic
     /// executors (`WasmtimeExecutor` + `CAbiExecutor`).
     pub fn live_foreign_count(&self) -> usize {
-        self.wasm_executor.live_store_count()
-            + self.c_abi_executor.live_instance_count()
-            + self.quickjs_executor.live_instance_count()
+        self.wasm_executor.live_store_count() + self.c_abi_executor.live_instance_count()
     }
 
     fn resolve_artifact_path(&self, request: &PluginRequest<'_>) -> Option<PathBuf> {
@@ -973,18 +1110,28 @@ impl UnifiedArtifactResolver {
         None
     }
 
-    fn build_inject_spec(entries: &[InjectEntry]) -> InjectSpec {
+    /// Validates and builds a [`cordis_core::InjectSpec`] from declarative [`InjectEntry`] items.
+    pub fn try_build_inject_spec(
+        entries: &[InjectEntry],
+    ) -> Result<InjectSpec, ArtifactRoutingError> {
         let mut spec = InjectSpec::none();
         for entry in entries {
-            match entry {
+            let name = match entry {
                 InjectEntry::Required(name) | InjectEntry::Configured { service: name, .. } => {
-                    spec = spec.require(name.clone());
+                    name.as_str()
                 }
+            };
+            if name.trim().is_empty() || name.contains(' ') {
+                return Err(ArtifactRoutingError::InvalidInject {
+                    reason: format!(
+                        "inject service name `{name}` must be non-empty and contain no NUL bytes"
+                    ),
+                });
             }
+            spec = spec.require(name.to_owned());
         }
-        spec
+        Ok(spec)
     }
-
 }
 
 impl PluginResolver for UnifiedArtifactResolver {
@@ -1018,9 +1165,10 @@ impl PluginResolver for UnifiedArtifactResolver {
         let selected_target_abi: Option<(String, String)>;
         let mut bundle_plugin_id: Option<String> = None;
         let mut selected_runtime_deps: Option<RuntimeDeps> = None;
+        let mut selected_wasm_ext: Option<WasmBundleExtension> = None;
 
         let bundle_policy = *self.bundle_policy.read();
-        let (permission_store, container_root) = match self.permission_config.read().clone() {
+        let (permission_store, container_root) = match self.host_env.permission_config() {
             Some((store, root)) => (Some(store), Some(root)),
             None => (None, None),
         };
@@ -1033,8 +1181,9 @@ impl PluginResolver for UnifiedArtifactResolver {
             let bundle = HostBundleManifest::from_file(&bundle_file)?;
             let selected = bundle.select_artifact(bundle_dir, bundle_policy)?;
             if let (Some(store), Some(container_root)) = (&permission_store, &container_root) {
-                compiled_checker = Some(prepare_container_and_checker(
+                compiled_checker = Some(prepare_container_and_checker_with_interner(
                     store,
+                    self.host_env.permission_interner(),
                     container_root,
                     &bundle.plugin_id,
                     &bundle.permissions,
@@ -1043,6 +1192,7 @@ impl PluginResolver for UnifiedArtifactResolver {
             bundle_plugin_id = Some(bundle.plugin_id);
             selected_runtime_deps = selected.artifact.runtime_deps.clone();
             selected_target_abi = Some((selected.artifact.target, selected.artifact.abi));
+            selected_wasm_ext = selected.wasm_extension;
             verified_bytes = Some(selected.bytes);
             selected.resolved_path
         } else {
@@ -1064,7 +1214,13 @@ impl PluginResolver for UnifiedArtifactResolver {
         if let Some((ref target, ref abi)) = selected_target_abi {
             validate_bundle_target_matches_kind(target, abi, kind, &path)?;
         }
-        let config_bytes = serde_json::to_vec(request.config()).unwrap_or_else(|_| b"{}".to_vec());
+        let config_bytes =
+            serde_json::to_vec(request.config()).map_err(|source| {
+                ArtifactRoutingError::ConfigSerialize {
+                    key: key.clone(),
+                    source,
+                }
+            })?;
 
         let registered_plugin_id = self.artifact_plugin_ids.read().get(&key).cloned();
         let effective_id = bundle_plugin_id
@@ -1092,7 +1248,7 @@ impl PluginResolver for UnifiedArtifactResolver {
                 let load_path = staged
                     .as_ref()
                     .map_or(path.as_path(), StagedNativeArtifact::path);
-                let runtime_store = self.runtime_store.read().clone();
+                let runtime_store = self.host_env.runtime_store();
                 let prepared = prepare_stabby_executor(
                     StabbyLoadSource::Path(load_path),
                     &path,
@@ -1109,6 +1265,9 @@ impl PluginResolver for UnifiedArtifactResolver {
                 Ok(Some(prepared))
             }
             ArtifactKind::CAbiCdylib => {
+                if selected_runtime_deps.is_some() && self.host_env.runtime_store().is_none() {
+                    return Err(ArtifactRoutingError::RuntimeStoreMissing { path });
+                }
                 let staged = verified_bytes
                     .as_deref()
                     .map(|bytes| stage_verified_native_bytes(bytes, &path))
@@ -1120,7 +1279,7 @@ impl PluginResolver for UnifiedArtifactResolver {
                     .with_config_bytes(config_bytes)
                     .with_unload_policy(self.c_abi_unload_policy);
                 if !request.inject().is_empty() {
-                    def = def.with_inject(Self::build_inject_spec(request.inject()));
+                    def = def.with_inject(Self::try_build_inject_spec(request.inject())?);
                 }
                 let plugin = self
                     .c_abi_executor
@@ -1138,6 +1297,7 @@ impl PluginResolver for UnifiedArtifactResolver {
                 let compiled_checker = ensure_default_checker(
                     compiled_checker,
                     permission_store.as_ref(),
+                    self.host_env.permission_interner(),
                     container_root.as_deref(),
                     effective_id,
                 )?;
@@ -1151,10 +1311,23 @@ impl PluginResolver for UnifiedArtifactResolver {
                 })?
                 .with_config(CodecId::Json, config_bytes);
                 if let Some(checker) = compiled_checker {
-                    def = def.with_permission_checker(checker);
+                    let container_dirs = checker.grant().container_dirs().clone();
+                    let authority = Arc::new(PluginAuthority::new(checker));
+                    def = def.with_authority(authority);
+                    if !container_dirs.data_dir.as_os_str().is_empty() {
+                        def = def.with_container_dirs(container_dirs);
+                    }
+                } else {
+                    // Fail-closed default: `PermissionPreset::Restricted` with no preopen dirs.
+                    def = def.with_authority(
+                        self.host_env.default_restricted_authority(effective_id),
+                    );
+                }
+                if let Some(ref ext) = selected_wasm_ext {
+                    def = def.with_bundle_extension(ext);
                 }
                 if !request.inject().is_empty() {
-                    def = def.with_inject(vec![Self::build_inject_spec(request.inject())]);
+                    def = def.with_inject(vec![Self::try_build_inject_spec(request.inject())?]);
                 }
                 let prepared = self.wasm_executor.prepare_plugin(def).map_err(|err| {
                     ArtifactRoutingError::WasmLoad {
@@ -1165,86 +1338,18 @@ impl PluginResolver for UnifiedArtifactResolver {
                 Ok(Some(prepared))
             }
             ArtifactKind::JsPackage => {
-                let bundle_hint = selected_target_abi
-                    .as_ref()
-                    .map(|(t, a)| (t.as_str(), a.as_str()));
-                let tier = detect_js_execution_tier(&path, request.config(), bundle_hint);
-                match tier {
-                    JsExecutionTier::QuickJsDefault => {
-                        if let Some(handler) = self.js_handler.read().clone() {
-                            let prepared =
-                                handler(&path, request).map_err(|err| ArtifactRoutingError::JsLoad {
-                                    path: path.clone(),
-                                    message: err.to_string(),
-                                })?;
-                            return Ok(Some(prepared));
-                        }
-                        let compiled_checker = ensure_default_checker(
-                            compiled_checker,
-                            permission_store.as_ref(),
-                            container_root.as_deref(),
-                            effective_id,
-                        )?;
-                        let mut def = QuickJsDefinition::from_path(effective_id, &path)
-                            .map_err(|err| ArtifactRoutingError::JsLoad {
-                                path: path.clone(),
-                                message: err.to_string(),
-                            })?
-                            .with_config(request.config().clone());
-                        if let Some(checker) = compiled_checker {
-                            def = def.with_permission_checker(checker);
-                        }
-                        if !request.inject().is_empty() {
-                            def = def.with_inject(Self::build_inject_spec(request.inject()));
-                        }
-                        let prepared = self.quickjs_executor.prepare_plugin(def).map_err(|err| {
-                            ArtifactRoutingError::JsLoad {
-                                path: path.clone(),
-                                message: err.to_string(),
-                            }
+                if let Some(handler) = self.js_handler.read().clone() {
+                    let prepared =
+                        handler(&path, request).map_err(|err| ArtifactRoutingError::JsLoad {
+                            path: path.clone(),
+                            message: err.to_string(),
                         })?;
-                        Ok(Some(prepared))
-                    }
-                    JsExecutionTier::V8Compatibility => {
-                        let v8_handler = self.v8_js_handler.read().clone();
-                        let js_handler = if v8_handler.is_none() {
-                            self.js_handler.read().clone()
-                        } else {
-                            None
-                        };
-                        if v8_handler.is_none() && js_handler.is_none() {
-                            return Err(ArtifactRoutingError::JsHandlerMissing {
-                                path: path.clone(),
-                            });
-                        }
-                        let already_registered = self
-                            .v8_domain_manager
-                            .current_domain()
-                            .is_some_and(|d| {
-                                d.mounted_plugins().iter().any(|id| id == effective_id)
-                            });
-                        let domain = self.v8_domain_manager.get_or_mount_domain(effective_id);
-                        let result = if let Some(v8_handler) = v8_handler {
-                            v8_handler(Arc::clone(&domain), &path, request)
-                        } else if let Some(handler) = js_handler {
-                            handler(&path, request)
-                        } else {
-                            unreachable!("handler presence verified above")
-                        };
-                        match result {
-                            Ok(prepared) => Ok(Some(prepared)),
-                            Err(err) => {
-                                if !already_registered {
-                                    domain.unregister_plugin(effective_id);
-                                }
-                                Err(ArtifactRoutingError::JsLoad {
-                                    path: path.clone(),
-                                    message: err.to_string(),
-                                })
-                            }
-                        }
-                    }
+                    return Ok(Some(prepared));
                 }
+                Err(ArtifactRoutingError::JsRuntimeUnavailable {
+                    path,
+                    reason: "no embedded_bun domain or JS handler configured; JS/TS plugins require the lazy embedded_bun runtime".to_owned(),
+                })
             }
         }
     }
@@ -1253,6 +1358,7 @@ impl PluginResolver for UnifiedArtifactResolver {
 fn ensure_default_checker(
     compiled_checker: Option<Arc<PermissionChecker>>,
     permission_store: Option<&Arc<parking_lot::RwLock<HostPermissionStore>>>,
+    interner: &Arc<PermissionPolicyInterner>,
     container_root: Option<&Path>,
     effective_id: &str,
 ) -> Result<Option<Arc<PermissionChecker>>, ArtifactRoutingError> {
@@ -1260,9 +1366,10 @@ fn ensure_default_checker(
         return Ok(compiled_checker);
     }
     if let (Some(store), Some(container_root)) = (permission_store, container_root) {
-        let default_entitlements = cordis_plugin_abi::v1::PermissionEntitlements::default();
-        return Ok(Some(prepare_container_and_checker(
+        let default_entitlements = cordis_permissions_contract::PermissionEntitlements::default();
+        return Ok(Some(prepare_container_and_checker_with_interner(
             store,
+            interner,
             container_root,
             effective_id,
             &default_entitlements,
@@ -1297,7 +1404,12 @@ pub(crate) fn prepare_stabby_executor(
                 message: format!("failed to preload runtime_deps: {err}"),
             }
         })?),
-        _ => None,
+        (Some(_), None) => {
+            return Err(ArtifactRoutingError::RuntimeStoreMissing {
+                path: display_path.to_path_buf(),
+            });
+        }
+        (None, _) => None,
     };
     let loaded_exec = match (source, preloaded) {
         (StabbyLoadSource::Path(load_path), Some(preloaded)) => {
@@ -1323,16 +1435,9 @@ pub(crate) fn prepare_stabby_executor(
     );
     let mut plugin = exec.as_plugin();
     if !inject.is_empty() {
-        let mut spec = InjectSpec::none();
+        let mut spec = UnifiedArtifactResolver::try_build_inject_spec(inject)?;
         for name in exec.inject() {
             spec = spec.require(name);
-        }
-        for entry in inject {
-            match entry {
-                InjectEntry::Required(name) | InjectEntry::Configured { service: name, .. } => {
-                    spec = spec.require(name.clone());
-                }
-            }
         }
         plugin = plugin.with_inject(spec);
     }
@@ -1346,33 +1451,94 @@ pub(crate) fn prepare_stabby_executor(
     Ok(PreparedPlugin::from_input(plugin, input))
 }
 
-/// Creates and returns per-plugin container directories (`data`, `cache`, `tmp`)
-/// under `container_root/<plugin_id>`.
+/// Validates `plugin_id` internally and creates confined (`O_NOFOLLOW`, `0o700`) per-plugin
+/// container directories (`data`, `cache`, `tmp`) under `container_root/<plugin_id>`.
 pub(crate) fn prepare_container_dirs(
     container_root: &Path,
     plugin_id: &str,
 ) -> Result<ContainerDirs, (PathBuf, std::io::Error)> {
-    let base = container_root.join(plugin_id);
-    let dirs = ContainerDirs {
-        data_dir: base.join("data"),
-        cache_dir: base.join("cache"),
-        tmp_dir: base.join("tmp"),
-    };
-    for dir in [&dirs.data_dir, &dirs.cache_dir, &dirs.tmp_dir] {
-        std::fs::create_dir_all(dir).map_err(|source| (dir.clone(), source))?;
+    validate_plugin_id(plugin_id).map_err(|reason| {
+        (
+            container_root.to_path_buf(),
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid plugin_id `{plugin_id}`: {reason}"),
+            ),
+        )
+    })?;
+    let plugin_seg = SafeRelPath::parse(plugin_id).map_err(|err| {
+        (
+            container_root.to_path_buf(),
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string()),
+        )
+    })?;
+    if plugin_seg.as_path().components().count() != 1 {
+        return Err((
+            container_root.to_path_buf(),
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("plugin_id `{plugin_id}` must be a single path segment"),
+            ),
+        ));
     }
-    Ok(dirs)
+    safe_fs::create_private_dir_all(container_root)
+        .map_err(|source| (container_root.to_path_buf(), source))?;
+    let mk_sub = |sub: &str| -> Result<PathBuf, (PathBuf, std::io::Error)> {
+        let rel = SafeRelPath::parse(&format!("{plugin_id}/{sub}")).map_err(|err| {
+            (
+                container_root.to_path_buf(),
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string()),
+            )
+        })?;
+        safe_fs::mkdir_confined(container_root, &rel).map_err(|err| match err {
+            safe_fs::SafeFsError::Io { path, source } => (path, source),
+            other => (
+                container_root.join(plugin_id).join(sub),
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, other.to_string()),
+            ),
+        })
+    };
+    Ok(ContainerDirs {
+        data_dir: mk_sub("data")?,
+        cache_dir: mk_sub("cache")?,
+        tmp_dir: mk_sub("tmp")?,
+    })
 }
 
-/// Validates `plugin_id`, creates its container directories, and compiles a
+/// Validates `plugin_id`, creates its confined container directories, and compiles a
+/// [`PermissionChecker`] from `store` and `entitlements` (interned via `interner`).
+pub(crate) fn prepare_container_and_checker_with_interner(
+    store: &RwLock<HostPermissionStore>,
+    interner: &Arc<PermissionPolicyInterner>,
+    container_root: &Path,
+    plugin_id: &str,
+    entitlements: &cordis_permissions_contract::PermissionEntitlements,
+) -> Result<Arc<PermissionChecker>, ArtifactRoutingError> {
+    validate_plugin_id(plugin_id).map_err(|reason| {
+        ArtifactRoutingError::Permission(PermissionHostError::Compile(
+            cordis_permissions::PermissionError::InvalidManifest {
+                plugin_id: plugin_id.to_owned(),
+                reason: reason.to_owned(),
+            },
+        ))
+    })?;
+    let dirs = prepare_container_dirs(container_root, plugin_id)
+        .map_err(|(path, source)| ArtifactRoutingError::Io { path, source })?;
+    let authority = store
+        .read()
+        .compile_authority(interner, plugin_id, entitlements, dirs)?;
+    Ok(Arc::clone(authority.checker_arc()))
+}
+
+/// Validates `plugin_id`, creates its confined container directories, and compiles a
 /// [`PermissionChecker`] from `store` and `entitlements`.
 pub(crate) fn prepare_container_and_checker(
     store: &RwLock<HostPermissionStore>,
     container_root: &Path,
     plugin_id: &str,
-    entitlements: &cordis_plugin_abi::v1::PermissionEntitlements,
+    entitlements: &cordis_permissions_contract::PermissionEntitlements,
 ) -> Result<Arc<PermissionChecker>, ArtifactRoutingError> {
-    cordis_plugin_abi::v1::validate_plugin_id(plugin_id).map_err(|reason| {
+    validate_plugin_id(plugin_id).map_err(|reason| {
         ArtifactRoutingError::Permission(PermissionHostError::Compile(
             cordis_permissions::PermissionError::InvalidManifest {
                 plugin_id: plugin_id.to_owned(),
@@ -1675,307 +1841,53 @@ CORDIS_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg_ptr,
         drop(prepared_bundle);
     }
 
-    #[tokio::test]
-    async fn js_tier_routing_defaults_to_quickjs_with_zero_v8_and_lazily_mounts_singleton_v8() {
-        use std::convert::Infallible;
-        use parking_lot::Mutex;
-
-        struct NoopV8Plugin;
-        impl Plugin for NoopV8Plugin {
-            type Config = ();
-            type Input = ();
-            type PrepareError = Infallible;
-            type ApplyError = Infallible;
-
-            fn prepare(&self, _: ()) -> Result<(), Infallible> {
-                Ok(())
-            }
-
-            async fn apply(&self, _: Context, _: &()) -> Result<(), Infallible> {
-                Ok(())
-            }
-        }
-
+    #[test]
+    fn js_routing_returns_unavailable_with_zero_embedded_bun_domains_started() {
         let dir = tempfile::TempDir::new().expect("create tempdir");
-        let default_js = dir.path().join("default_plugin.mjs");
-        std::fs::write(
-            &default_js,
-            r#"
-            export function setup(ctx, cfg) {
-                ctx.provide("double", (req) => req.n * 2);
-            }
-            "#,
-        )
-        .expect("write default_plugin.mjs");
-
-        let v8_a = dir.path().join("node_a.mjs");
-        std::fs::write(&v8_a, "// @cordis-runtime node
-export function setup() {}
-")
-            .expect("write node_a.mjs");
-
-        let v8_b = dir.path().join("web_t059_b.mjs");
-        std::fs::write(&v8_b, "// @cordis-runtime web-t059
-export function setup() {}
-")
-            .expect("write web_t059_b.mjs");
+        let js_file = dir.path().join("plugin.mjs");
+        std::fs::write(&js_file, "export default { name: 'demo' };").expect("write js");
 
         let resolver = UnifiedArtifactResolver::new().expect("create resolver");
-        let observed_domains: Arc<Mutex<Vec<Arc<V8CompatibilityDomain>>>> =
-            Arc::new(Mutex::new(Vec::new()));
-        let observed_clone = Arc::clone(&observed_domains);
-        resolver.register_v8_handler(move |domain, _path, _req| {
-            observed_clone.lock().push(domain);
-            let plugin = NoopV8Plugin;
-            let input = plugin.prepare(())?;
-            Ok::<_, Infallible>(PreparedPlugin::from_input(plugin, input))
-        });
+        assert_eq!(resolver.embedded_bun_domains_started(), 0);
+        resolver.register_artifact_path("js.demo", &js_file);
 
-        resolver.register_artifact_path("js.default", &default_js);
-        resolver.register_artifact_path("js.node_a", &v8_a);
-        resolver.register_artifact_path("js.web_t059_b", &v8_b);
-
-        // 1. Default JS plugin routes to QuickJsExecutor with ZERO V8 domains mounted.
-        assert_eq!(resolver.v8_domain_manager().mount_count(), 0);
-        let mut entry_default = PluginEntry::new(serde_json::json!({}));
-        entry_default.key = Some("js.default".to_owned());
-        let prepared_default = resolver
-            .resolve(PluginRequest::from_entry(&entry_default))
-            .expect("resolve default JS")
-            .expect("prepared default JS");
-        assert_eq!(resolver.v8_domain_manager().mount_count(), 0);
-        assert!(!resolver.v8_domain_manager().is_mounted());
-
-        let root = Context::new();
-        let scope = root
-            .spawn(prepared_default)
-            .await
-            .expect("spawn default QuickJS plugin");
-        assert_eq!(resolver.quickjs_executor().live_instance_count(), 1);
-        let rt = resolver
-            .quickjs_executor()
-            .get_mounted_runtime("js.default")
-            .expect("mounted QuickJS runtime");
-        let doubled = rt
-            .invoke_service("double", serde_json::json!({ "n": 21 }))
-            .expect("invoke QuickJS service");
-        assert_eq!(doubled, serde_json::json!(42));
-        drop(rt);
-        scope.dispose().await.expect("dispose QuickJS scope");
-        assert_eq!(resolver.quickjs_executor().live_instance_count(), 0);
-
-        // 2. First explicit Node/V8-compat plugin lazily mounts exactly 1 shared V8CompatibilityDomain.
-        let mut entry_a = PluginEntry::new(serde_json::json!({}));
-        entry_a.key = Some("js.node_a".to_owned());
-        let _prep_a = resolver
-            .resolve(PluginRequest::from_entry(&entry_a))
-            .expect("resolve node_a")
-            .expect("prepared node_a");
-        assert!(resolver.v8_domain_manager().is_mounted());
-        assert_eq!(resolver.v8_domain_manager().mount_count(), 1);
-
-        // 3. Second WebT059/V8-compat plugin reuses the exact same singleton domain.
-        let mut entry_b = PluginEntry::new(serde_json::json!({}));
-        entry_b.key = Some("js.web_t059_b".to_owned());
-        let _prep_b = resolver
-            .resolve(PluginRequest::from_entry(&entry_b))
-            .expect("resolve web_t059_b")
-            .expect("prepared web_t059_b");
-        assert_eq!(resolver.v8_domain_manager().mount_count(), 1);
-
-        let domains = observed_domains.lock();
-        assert_eq!(domains.len(), 2);
-        assert!(Arc::ptr_eq(&domains[0], &domains[1]));
-        assert_eq!(
-            domains[0].mounted_plugins(),
-            vec!["js.node_a".to_owned(), "js.web_t059_b".to_owned()]
+        let mut entry = PluginEntry::new(serde_json::json!({}));
+        entry.key = Some("js.demo".to_owned());
+        let err = match resolver.resolve(PluginRequest::from_entry(&entry)) {
+            Err(err) => err,
+            Ok(_) => panic!("unconfigured JS runtime must fail closed with JsRuntimeUnavailable"),
+        };
+        assert!(
+            matches!(err, ArtifactRoutingError::JsRuntimeUnavailable { .. }),
+            "expected JsRuntimeUnavailable, got {err:?}"
         );
+        assert_eq!(resolver.embedded_bun_domains_started(), 0);
     }
 
     #[test]
-    fn v8_missing_or_failing_handler_avoids_premature_mount_and_leaked_registration() {
-        let dir = tempfile::TempDir::new().expect("create tempdir");
-        let v8_js = dir.path().join("node_fail.mjs");
-        std::fs::write(&v8_js, "// @cordis-runtime node
-export function setup() {}
-")
-            .expect("write node_fail.mjs");
+    fn host_runtime_env_defaults_fail_closed_and_prepare_container_dirs_rejects_traversal() {
+        let env = HostRuntimeEnv::new();
+        assert_eq!(env.default_preset(), PermissionPreset::Restricted);
+        assert_eq!(env.embedded_bun_domains_started(), 0);
+        assert!(env.runtime_store().is_none());
 
-        // (a) Missing handler returns JsHandlerMissing without mounting the V8 domain.
-        let resolver = UnifiedArtifactResolver::new().expect("create resolver");
-        resolver.register_artifact_path("js.v8_missing", &v8_js);
-        let mut entry = PluginEntry::new(serde_json::json!({}));
-        entry.key = Some("js.v8_missing".to_owned());
-        let err = resolver
-            .resolve(PluginRequest::from_entry(&entry))
-            .err()
-            .expect("missing V8 handler must error");
-        assert!(
-            matches!(err, ArtifactRoutingError::JsHandlerMissing { .. }),
-            "expected JsHandlerMissing, got {err:?}"
-        );
-        assert_eq!(resolver.v8_domain_manager().mount_count(), 0);
-        assert!(!resolver.v8_domain_manager().is_mounted());
+        let auth = env.default_restricted_authority("plugin.demo");
+        assert_eq!(auth.checker().grant().preset(), PermissionPreset::Restricted);
+        assert!(auth.container_dirs().data_dir.as_os_str().is_empty());
 
-        // (b) Failing V8 handler unregisters effective_id from domain.mounted_plugins.
-        let observed: Arc<parking_lot::Mutex<Option<Arc<V8CompatibilityDomain>>>> = Arc::new(parking_lot::Mutex::new(None));
-        let observed_clone = Arc::clone(&observed);
-        resolver.register_v8_handler(move |domain, _path, _req| {
-            *observed_clone.lock() = Some(domain);
-            Err::<PreparedPlugin, _>(std::io::Error::other("simulated v8 load failure"))
-        });
-        resolver.register_artifact_path("js.v8_fail", &v8_js);
-        let mut fail_entry = PluginEntry::new(serde_json::json!({}));
-        fail_entry.key = Some("js.v8_fail".to_owned());
-        let err = resolver
-            .resolve(PluginRequest::from_entry(&fail_entry))
-            .err()
-            .expect("failing V8 handler must error");
-        assert!(
-            matches!(err, ArtifactRoutingError::JsLoad { .. }),
-            "expected JsLoad, got {err:?}"
-        );
-        let domain = observed
-            .lock()
-            .clone()
-            .expect("v8 handler should have received domain");
-        assert!(
-            domain.mounted_plugins().is_empty(),
-            "failed V8 load must unregister plugin, found {:?}",
-            domain.mounted_plugins()
-        );
-    }
+        let root = tempfile::TempDir::new().expect("tempdir");
+        assert!(prepare_container_dirs(root.path(), "../escape").is_err());
+        assert!(prepare_container_dirs(root.path(), "a/b").is_err());
+        let dirs = prepare_container_dirs(root.path(), "valid.plugin")
+            .expect("valid plugin_id must create confined container dirs");
+        assert!(dirs.data_dir.is_dir());
+        assert!(dirs.cache_dir.is_dir());
+        assert!(dirs.tmp_dir.is_dir());
 
-    #[test]
-    fn v8_failed_reload_preserves_already_registered_plugin() {
-        use std::convert::Infallible;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use cordis_core::{Context, Plugin};
-
-        struct NoopV8Plugin;
-        impl Plugin for NoopV8Plugin {
-            type Config = ();
-            type Input = ();
-            type PrepareError = Infallible;
-            type ApplyError = Infallible;
-
-            fn prepare(&self, _: ()) -> Result<(), Infallible> {
-                Ok(())
-            }
-
-            async fn apply(&self, _: Context, _: &()) -> Result<(), Infallible> {
-                Ok(())
-            }
-        }
-
-        let dir = tempfile::TempDir::new().expect("create tempdir");
-        let v8_js = dir.path().join("node_reload.mjs");
-        std::fs::write(&v8_js, "// @cordis-runtime node
-export function setup() {}
-")
-            .expect("write node_reload.mjs");
-
-        let resolver = UnifiedArtifactResolver::new().expect("create resolver");
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_clone = Arc::clone(&calls);
-        resolver.register_v8_handler(move |_domain, _path, _req| {
-            let attempt = calls_clone.fetch_add(1, Ordering::SeqCst);
-            if attempt == 0 {
-                let plugin = NoopV8Plugin;
-                let input = plugin.prepare(()).expect("prepare noop");
-                Ok(PreparedPlugin::from_input(plugin, input))
-            } else {
-                Err(std::io::Error::other("simulated reload failure"))
-            }
-        });
-
-        resolver.register_artifact_path("js.v8_reload", &v8_js);
-        let mut entry = PluginEntry::new(serde_json::json!({}));
-        entry.key = Some("js.v8_reload".to_owned());
-
-        // First resolve succeeds and registers `js.v8_reload` in the V8 domain.
-        let _initial = resolver
-            .resolve(PluginRequest::from_entry(&entry))
-            .expect("initial V8 resolve should succeed")
-            .expect("initial V8 plugin");
-        let domain = resolver
-            .v8_domain_manager()
-            .current_domain()
-            .expect("V8 domain must be mounted");
-        assert_eq!(domain.mounted_plugins(), vec!["js.v8_reload".to_owned()]);
-
-        // Second resolve (hot-reload candidate) fails; active registration must remain intact.
-        let err = resolver
-            .resolve(PluginRequest::from_entry(&entry))
-            .err()
-            .expect("second V8 resolve must fail");
-        assert!(
-            matches!(err, ArtifactRoutingError::JsLoad { .. }),
-            "expected JsLoad, got {err:?}"
-        );
-        assert_eq!(
-            domain.mounted_plugins(),
-            vec!["js.v8_reload".to_owned()],
-            "failed reload must preserve already-registered plugin in V8 domain"
-        );
-    }
-
-    #[test]
-    fn staged_js_with_registered_v8_target_abi_routes_to_v8_tier() {
-        use std::convert::Infallible;
-        use cordis_core::{Context, Plugin};
-
-        struct NoopV8Plugin;
-        impl Plugin for NoopV8Plugin {
-            type Config = ();
-            type Input = ();
-            type PrepareError = Infallible;
-            type ApplyError = Infallible;
-
-            fn prepare(&self, _: ()) -> Result<(), Infallible> {
-                Ok(())
-            }
-
-            async fn apply(&self, _: Context, _: &()) -> Result<(), Infallible> {
-                Ok(())
-            }
-        }
-
-        let dir = tempfile::TempDir::new().expect("create tempdir");
-        // Plain JS file without any `@cordis-runtime node` comment; tier must come from target/ABI hint.
-        let staged_js = dir.path().join("staged_v8_bundle.mjs");
-        std::fs::write(&staged_js, "export function setup() {}
-")
-            .expect("write staged_v8_bundle.mjs");
-
-        let resolver = UnifiedArtifactResolver::new().expect("create resolver");
-        let v8_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let v8_called_clone = Arc::clone(&v8_called);
-        resolver.register_v8_handler(move |_domain, _path, _req| {
-            v8_called_clone.store(true, std::sync::atomic::Ordering::SeqCst);
-            let plugin = NoopV8Plugin;
-            let input = plugin.prepare(())?;
-            Ok::<_, Infallible>(PreparedPlugin::from_input(plugin, input))
-        });
-
-        resolver.register_artifact_path("js.staged_v8", &staged_js);
-        resolver.register_target_abi("js.staged_v8", ("js-v8".to_owned(), "v8".to_owned()));
-
-        let mut entry = PluginEntry::new(serde_json::json!({}));
-        entry.key = Some("js.staged_v8".to_owned());
-        let _prepared = resolver
-            .resolve(PluginRequest::from_entry(&entry))
-            .expect("resolve staged V8 JS")
-            .expect("prepared staged V8 JS");
-
-        assert!(
-            v8_called.load(std::sync::atomic::Ordering::SeqCst),
-            "registered (js-v8, v8) target/ABI hint must route to V8Compatibility tier"
-        );
-        let domain = resolver
-            .v8_domain_manager()
-            .current_domain()
-            .expect("V8 domain should be mounted");
-        assert_eq!(domain.mounted_plugins(), vec!["js.staged_v8".to_owned()]);
+        let bad_inject = vec![InjectEntry::Required(String::new())];
+        assert!(matches!(
+            UnifiedArtifactResolver::try_build_inject_spec(&bad_inject),
+            Err(ArtifactRoutingError::InvalidInject { .. })
+        ));
     }
 }

@@ -25,6 +25,7 @@ use std::any::Any;
 use std::collections::HashMap;
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
 use std::future::Future;
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
 use std::hash::Hash;
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
 use std::pin::Pin;
@@ -291,6 +292,7 @@ mod publication;
 mod realm;
 mod slot;
 
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
 pub use lanes::*;
 pub use publication::*;
 pub use realm::*;

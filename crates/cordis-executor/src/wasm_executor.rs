@@ -11,7 +11,7 @@ use std::hash::Hash as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex as StdMutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use sha2::Digest as _;
@@ -27,7 +27,7 @@ use cordis_core::service::{
 };
 use cordis_core::{InjectSpec, Plugin, PreparedChange, PreparedPlugin};
 use cordis_permissions::{ContainerDirKind, ContainerDirs, PermissionChecker, PluginAuthority};
-use parking_lot::Mutex as SyncMutex;
+use parking_lot::{Condvar, Mutex as SyncMutex};
 use thiserror::Error;
 // Wasmtime `Store` async invocations require holding exclusive store access across `.await`.
 #[allow(clippy::disallowed_types)]
@@ -3567,6 +3567,7 @@ pub struct WasmComponentInstance {
     mirrored_epoch: Arc<AtomicU64>,
     soft_yield_ticks: u64,
     execution_semaphore: Arc<Semaphore>,
+    #[allow(clippy::disallowed_types)]
     component_slots: Arc<SyncMutex<Vec<Weak<AsyncMutex<WasmSlotState>>>>>,
     definition: WasmComponentDefinition,
     live_slot: SharedLiveSlot,
@@ -3984,7 +3985,7 @@ impl ForeignInstance for WasmComponentInstance {
 }
 
 struct EpochTickerGuard {
-    stop: Arc<(StdMutex<bool>, Condvar)>,
+    stop: Arc<(SyncMutex<bool>, Condvar)>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -3994,7 +3995,7 @@ impl EpochTickerGuard {
         mirrored_epoch: Arc<AtomicU64>,
         interval: Duration,
     ) -> Result<Self, WasmLoadError> {
-        let stop = Arc::new((StdMutex::new(false), Condvar::new()));
+        let stop = Arc::new((SyncMutex::new(false), Condvar::new()));
         let stop_bg = Arc::clone(&stop);
         let engine_weak = Arc::downgrade(engine);
         let interval = interval.max(Duration::from_millis(1));
@@ -4003,7 +4004,7 @@ impl EpochTickerGuard {
             .spawn(move || {
                 let (lock, cvar) = &*stop_bg;
                 let mut next_tick = Instant::now() + interval;
-                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut stopped = lock.lock();
                 while !*stopped {
                     let now = Instant::now();
                     if now >= next_tick {
@@ -4014,13 +4015,10 @@ impl EpochTickerGuard {
                         mirrored_epoch.fetch_add(1, Ordering::AcqRel);
                         engine.increment_epoch();
                         next_tick = Instant::now() + interval;
-                        stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        stopped = lock.lock();
                     } else {
                         let wait = next_tick.saturating_duration_since(now);
-                        let (guard, _) = cvar
-                            .wait_timeout(stopped, wait)
-                            .unwrap_or_else(|e| e.into_inner());
-                        stopped = guard;
+                        cvar.wait_for(&mut stopped, wait);
                     }
                 }
             })
@@ -4035,7 +4033,8 @@ impl EpochTickerGuard {
 impl Drop for EpochTickerGuard {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.stop;
-        if let Ok(mut stopped) = lock.lock() {
+        {
+            let mut stopped = lock.lock();
             *stopped = true;
             cvar.notify_all();
         }
@@ -4142,6 +4141,7 @@ pub struct WasmtimeExecutor {
     _epoch_ticker: Arc<EpochTickerGuard>,
     execution_semaphore: Arc<Semaphore>,
     max_concurrent_executions: usize,
+    #[allow(clippy::disallowed_types)]
     #[allow(clippy::disallowed_types)]
     component_slots: Arc<SyncMutex<Vec<Weak<AsyncMutex<WasmSlotState>>>>>,
 }

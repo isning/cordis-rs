@@ -2125,6 +2125,8 @@ impl<E: PluginExecutor> Plugin for ForeignPlugin<E> {
                 .instantiate(definition)
                 .await
                 .map_err(ForeignPluginError::Instantiate)?;
+            // Held across `.await` during foreign instance activation and cleanup.
+            #[allow(clippy::disallowed_types)]
             let slot = Arc::new(tokio::sync::Mutex::new(Some(instance)));
             // Acquire the exclusive activation guard BEFORE registering the
             // Core cleanup effect so cancellation or panic during `activate`
@@ -2194,6 +2196,8 @@ struct LazyDomainState<D> {
 ///
 /// Zero runtime domains are started until the first [`DomainLease`] is acquired.
 pub struct LazyRuntimeDomain<D: RuntimeDomain> {
+    // Held across `.await` while starting the lazy runtime domain once.
+    #[allow(clippy::disallowed_types)]
     state: Arc<tokio::sync::Mutex<LazyDomainState<D>>>,
     started: Arc<std::sync::atomic::AtomicBool>,
     leases: Arc<std::sync::atomic::AtomicUsize>,
@@ -2208,6 +2212,7 @@ impl<D: RuntimeDomain> Default for LazyRuntimeDomain<D> {
 impl<D: RuntimeDomain> LazyRuntimeDomain<D> {
     /// Create an unstarted lazy runtime domain container.
     #[must_use]
+    #[allow(clippy::disallowed_types)]
     pub fn new() -> Self {
         Self {
             state: Arc::new(tokio::sync::Mutex::new(LazyDomainState { domain: None })),

@@ -6,7 +6,9 @@ use cordis_core::event::{
     DispatchError, ListenerOptions, OpaqueWirePayload, QueryOutcome, Routing, WireBytes,
     observer_sync,
 };
-use cordis_core::{Context, Plugin, PreparedPlugin, Service, WireCodecId, WireCodecMask};
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+use cordis_core::Service;
+use cordis_core::{Context, Plugin, PreparedPlugin, WireCodecId, WireCodecMask};
 use parking_lot::Mutex;
 use std::convert::Infallible;
 use std::sync::Arc;

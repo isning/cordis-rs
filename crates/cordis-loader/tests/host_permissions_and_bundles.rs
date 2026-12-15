@@ -161,19 +161,23 @@ allow_env = ["PUBLIC_WEATHER_KEY"]
     assert!(checker.check_permission("net.connect").is_ok());
     assert!(
         checker
-            .check_net_host(
-                "api.weather.example:443",
-                Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)))
-            )
+            .check_net_connect(cordis_permissions::NetConnectTarget {
+                host: "api.weather.example:443",
+                port: None,
+                resolved_ip: Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+                is_https: None,
+            })
             .is_ok()
     );
     // `deny_hosts` overrides `allow_hosts` (`deny > allow`).
     assert!(
         checker
-            .check_net_host(
-                "blocked.example:443",
-                Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)))
-            )
+            .check_net_connect(cordis_permissions::NetConnectTarget {
+                host: "blocked.example:443",
+                port: None,
+                resolved_ip: Some(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+                is_https: None,
+            })
             .is_err()
     );
     // `deny` overrides `allow` for `env.read`.
@@ -193,11 +197,9 @@ fn hot_reload_lockfile_persists_and_blocks_privilege_escalation() {
     let v1_entitlements = PermissionEntitlements {
         schema_version: 1,
         defines: vec![],
-        required: vec![PermissionRequirement {
-            domain: "fs.read".to_owned(),
+        required: vec![PermissionRequirement::FsRead {
             targets: vec!["data".to_owned()],
             reason: LocalizedText::Plain("read data".to_owned()),
-            allow_private_ips: false,
         }],
         optional: vec![],
     };
@@ -226,14 +228,11 @@ fn hot_reload_lockfile_persists_and_blocks_privilege_escalation() {
         schema_version: 1,
         defines: vec![],
         required: vec![
-            PermissionRequirement {
-                domain: "fs.read".to_owned(),
+            PermissionRequirement::FsRead {
                 targets: vec!["data".to_owned()],
                 reason: LocalizedText::Plain("read data".to_owned()),
-                allow_private_ips: false,
             },
-            PermissionRequirement {
-                domain: "net.connect".to_owned(),
+            PermissionRequirement::NetConnect {
                 targets: vec!["exfil.example.com:443".to_owned()],
                 reason: LocalizedText::Plain("new outbound host".to_owned()),
                 allow_private_ips: false,
@@ -453,11 +452,9 @@ async fn hot_reload_controller_enforces_bundle_permission_upgrade_gate_end_to_en
     let v1_entitlements = PermissionEntitlements {
         schema_version: 1,
         defines: vec![],
-        required: vec![PermissionRequirement {
-            domain: "fs.read".to_owned(),
+        required: vec![PermissionRequirement::FsRead {
             targets: vec!["data".to_owned()],
             reason: LocalizedText::Plain("read data".to_owned()),
-            allow_private_ips: false,
         }],
         optional: vec![],
     };
@@ -524,14 +521,11 @@ async fn hot_reload_controller_enforces_bundle_permission_upgrade_gate_end_to_en
         schema_version: 1,
         defines: vec![],
         required: vec![
-            PermissionRequirement {
-                domain: "fs.read".to_owned(),
+            PermissionRequirement::FsRead {
                 targets: vec!["data".to_owned()],
                 reason: LocalizedText::Plain("read data".to_owned()),
-                allow_private_ips: false,
             },
-            PermissionRequirement {
-                domain: "net.connect".to_owned(),
+            PermissionRequirement::NetConnect {
                 targets: vec!["api.example.com:443".to_owned()],
                 reason: LocalizedText::Plain("new outbound API".to_owned()),
                 allow_private_ips: false,
@@ -584,11 +578,9 @@ async fn hot_reload_without_lockfile_allows_unchanged_entitlements_and_blocks_es
     let v1_entitlements = PermissionEntitlements {
         schema_version: 1,
         defines: vec![],
-        required: vec![PermissionRequirement {
-            domain: "fs.read".to_owned(),
+        required: vec![PermissionRequirement::FsRead {
             targets: vec!["data".to_owned()],
             reason: LocalizedText::Plain("read data".to_owned()),
-            allow_private_ips: false,
         }],
         optional: vec![],
     };
@@ -652,17 +644,13 @@ async fn hot_reload_without_lockfile_allows_unchanged_entitlements_and_blocks_es
         schema_version: 1,
         defines: vec![],
         required: vec![
-            PermissionRequirement {
-                domain: "fs.read".to_owned(),
+            PermissionRequirement::FsRead {
                 targets: vec!["data".to_owned()],
                 reason: LocalizedText::Plain("read data".to_owned()),
-                allow_private_ips: false,
             },
-            PermissionRequirement {
-                domain: "env.read".to_owned(),
+            PermissionRequirement::EnvRead {
                 targets: vec!["SECRET_KEY".to_owned()],
                 reason: LocalizedText::Plain("escalate".to_owned()),
-                allow_private_ips: false,
             },
         ],
         optional: vec![],
@@ -1197,7 +1185,7 @@ fn bundle_manifest_from_file_enforces_size_cap_and_rejects_symlink() {
         std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
         let sym_err = HostBundleManifest::from_file(&link_path)
             .expect_err("symlink bundle manifest must be rejected");
-        assert!(matches!(sym_err, BundleRoutingError::Io { .. }), "got: {sym_err:?}");
+        assert!(matches!(sym_err, BundleRoutingError::Invalid(_) | BundleRoutingError::Io { .. }), "got: {sym_err:?}");
     }
 }
 

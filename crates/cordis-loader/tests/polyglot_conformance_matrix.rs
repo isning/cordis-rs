@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use cordis_core::event::{Event as CoreEvent, observer};
 use cordis_core::service::{PortableContract, ServiceName};
 use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
 use cordis_executor::{
@@ -22,13 +21,6 @@ use cordis_loader::outcome::EntryOutcome;
 use cordis_loader::plan::{InjectEntry, IsolateEntry, LoadPlanBuilder, PluginEntry, RealmPolicy};
 use cordis_loader::routing::{ArtifactKind, UnifiedArtifactResolver, detect_artifact_kind};
 use parking_lot::Mutex;
-
-struct BridgedEmitTestEvent;
-impl CoreEvent for BridgedEmitTestEvent {
-    const NAME: &'static str = "__cordis/bridged_emit_event";
-    type Args = (String, Vec<u8>);
-    type Output = ();
-}
 
 /// Generic portable echo provider used for Static Rust and JS-handler lanes.
 struct EchoProviderExec {
@@ -647,14 +639,20 @@ async fn unified_plan_routes_all_artifact_lanes_and_drains_cleanly() {
     let observed_events = Arc::new(Mutex::new(Vec::<String>::new()));
     let obs_c = Arc::clone(&observed_events);
     let obs_reg = root
-        .on::<BridgedEmitTestEvent, _>(observer(move |_, (name, _)| {
-            let obs_c = Arc::clone(&obs_c);
-            async move {
-                obs_c.lock().push(name);
-                Ok::<(), Infallible>(())
-            }
-        }))
-        .expect("register event observer");
+        .on_wire_prefix_with(
+            "",
+            cordis_core::WireCodecMask::ALL,
+            move |_, name, _| {
+                let obs_c = Arc::clone(&obs_c);
+                let name = name.to_owned();
+                async move {
+                    obs_c.lock().push(name);
+                    Ok::<Option<cordis_core::event::OpaqueWirePayload>, Infallible>(None)
+                }
+            },
+            cordis_core::event::ListenerOptions::default().global(),
+        )
+        .expect("register wire event observer");
 
     let outcome = plan.load(&root, &resolver).await;
     assert_eq!(outcome.entries().len(), 6);

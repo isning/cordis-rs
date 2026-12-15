@@ -2,11 +2,13 @@
 //!
 //! Mounts **1,000 active plugins** simultaneously in a single `cordis-core` `Context` host:
 //! - **350 Static Rust** plugins (services + event observers)
-//! - **250 Native** plugins (`StabbyExecutor` backed by a `RuntimeStore` `PreloadedRuntime` lease)
-//! - **120 Wasm** plugins (`WasmtimeExecutor` with `Weak<Component>` dedup, tight `WasmResourceLimits`, and `epoch_interruption`)
-//! - **280 QuickJS-tier** plugins (`QuickJsExecutor` with **0** V8 compatibility domains started)
+//! - **250 Native Stabby** plugins (`StabbyExecutor` backed by a `RuntimeStore` `PreloadedRuntime` lease)
+//! - **120 Live Wasm** plugins (`WasmtimeExecutor` with `Weak<Component>` dedup, tight `WasmResourceLimits`, and `epoch_interruption`)
+//! - **160 Hibernated Wasm** plugins (loaded in batches of 16, hibernated immediately via `hibernate_idle_plugins`)
+//! - **120 Native C-ABI** plugins (`CAbiExecutor` sharing 1 `Arc<LoadedCAbiLibrary>`)
+//! - **0 `embedded_bun` domains started**
 //!
-//! Runs high-frequency cross-plugin RPC calls and event dispatches across all 4 tiers,
+//! Runs high-frequency cross-plugin RPC calls and event dispatches across all lanes,
 //! reads live `/proc/self/status` `VmRSS` on Linux, asserts steady-state `VmRSS < 100 MB`
 //! (`102,400 KiB`), and prints the exact measured `VmRSS` in MiB.
 
@@ -25,22 +27,24 @@ use cordis_core::event::{
 use cordis_core::service::{PortableContract, Service, ServiceName};
 use cordis_core::{Context as CoreContext, FiberState, Plugin, PreparedPlugin};
 use cordis_executor::{
-    AbiHashInputs, CodecId, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin,
-    NativeAbiTable, PluginExecutor, RuntimeArchive, RuntimeDeps, RuntimeStore, StabbyExecutor,
-    StabbyUnloadPolicy, WasmComponentDefinition, WasmResourceLimits, WasmtimeExecutor,
-    bind_codec_service, install_native_bridge,
+    AbiHashInputs, CAbiDefinition, CAbiExecutor, CAbiUnloadPolicy, CodecId, CodecSet,
+    ForeignContext, ForeignInstance, ForeignPlugin, NativeAbiTable, PluginExecutor, RuntimeArchive,
+    RuntimeDeps, RuntimeStore, StabbyExecutor, StabbyUnloadPolicy, StagePolicy,
+    WasmComponentDefinition, WasmResourceLimits, WasmtimeExecutor, bind_codec_service,
+    install_native_bridge,
 };
-use cordis_js_quickjs::{
-    LazyV8DomainManager, QuickJsDefinition, QuickJsExecutor, QuickJsResourceLimits,
-};
+use cordis_loader::routing::HostRuntimeEnv;
 use parking_lot::Mutex;
 use serde_json::json;
 
 const STATIC_COUNT: usize = 350;
 const NATIVE_COUNT: usize = 250;
-const WASM_COUNT: usize = 120;
-const QUICKJS_COUNT: usize = 280;
-const TOTAL_PLUGINS: usize = STATIC_COUNT + NATIVE_COUNT + WASM_COUNT + QUICKJS_COUNT;
+const WASM_LIVE_COUNT: usize = 120;
+const WASM_HIBERNATED_COUNT: usize = 160;
+const WASM_HIBERNATE_BATCH: usize = 16;
+const C_ABI_COUNT: usize = 120;
+const TOTAL_PLUGINS: usize =
+    STATIC_COUNT + NATIVE_COUNT + WASM_LIVE_COUNT + WASM_HIBERNATED_COUNT + C_ABI_COUNT;
 const RSS_BUDGET_KIB: u64 = 100 * 1024; // 100 MiB = 102,400 KiB
 
 // --- Static Rust plugin & service ---
@@ -169,27 +173,33 @@ impl PluginExecutor for HostBridgeExecutor {
 fn build_dedup_wit_component() -> Vec<u8> {
     let wat_src = r#"
 (component
-  (import "cordis:plugin/types@0.2.0" (instance $types
-    (type $d-codec (enum "rkyv" "cbor" "json" "postcard"))
+  (import "cordis:plugin/types@0.3.0" (instance $types
+    (type $d-codec (enum "json" "cbor" "rkyv" "postcard"))
     (export "codec" (type $i-codec (eq $d-codec)))
+    (type $d-status-code (enum
+      "ok" "invalid-arg" "not-found" "permission-denied" "timeout" "cancelled"
+      "backpressure-full" "quota-exceeded" "draining" "internal" "abi-mismatch"
+      "unavailable" "codec-unsupported" "polled-after-completion" "codec-changed"
+    ))
+    (export "status-code" (type $i-status-code (eq $d-status-code)))
     (type $d-event-role (enum "observer" "responder" "mapper" "around"))
     (export "event-role" (type $i-event-role (eq $d-event-role)))
     (type $d-close-reason (enum "dispose" "rollback" "cancel" "trap"))
     (export "close-reason" (type $i-close-reason (eq $d-close-reason)))
-    (type $d-capability-grant (record (field "name" string) (field "scope" string)))
-    (export "capability-grant" (type $i-capability-grant (eq $d-capability-grant)))
     (type $d-service-envelope (record (field "codec" $i-codec) (field "method" string) (field "payload" (list u8))))
     (export "service-envelope" (type $i-service-envelope (eq $d-service-envelope)))
     (type $d-event-envelope (record (field "codec" $i-codec) (field "event-name" string) (field "payload" (list u8))))
     (export "event-envelope" (type $i-event-envelope (eq $d-event-envelope)))
-    (type $d-plugin-error (record (field "code" string) (field "message" string)))
+    (type $d-plugin-error (record (field "status" $i-status-code) (field "code" string) (field "message" string)))
     (export "plugin-error" (type $i-plugin-error (eq $d-plugin-error)))
     (type $d-plugin-descriptor (record
       (field "id" string)
       (field "name" string)
       (field "version" string)
       (field "codecs" (list $i-codec))
-      (field "required-capabilities" (list $i-capability-grant))
+      (field "inject" (list string))
+      (field "permissions-json" string)
+      (field "locales" string)
     ))
     (export "plugin-descriptor" (type $i-plugin-descriptor (eq $d-plugin-descriptor)))
   ))
@@ -197,32 +207,35 @@ fn build_dedup_wit_component() -> Vec<u8> {
   (alias export $types "codec" (type $t-codec))
   (alias export $types "event-role" (type $t-event-role))
   (alias export $types "close-reason" (type $t-close-reason))
-  (alias export $types "capability-grant" (type $t-capability-grant))
   (alias export $types "service-envelope" (type $t-service-envelope))
   (alias export $types "event-envelope" (type $t-event-envelope))
   (alias export $types "plugin-error" (type $t-plugin-error))
   (alias export $types "plugin-descriptor" (type $t-plugin-descriptor))
 
-  (import "cordis:plugin/host@0.2.0" (instance $host
+  (import "cordis:plugin/host@0.3.0" (instance $host
     (export "codec" (type $h-codec (eq $t-codec)))
-    (export "event-role" (type $h-event-role (eq $t-event-role)))
     (export "service-envelope" (type $h-service-envelope (eq $t-service-envelope)))
     (export "event-envelope" (type $h-event-envelope (eq $t-event-envelope)))
     (export "plugin-error" (type $h-plugin-error (eq $t-plugin-error)))
 
-    (export "provide-service" (func
-      (param "ctx-handle" u64)
+    (export "registration" (type $h-reg (sub resource)))
+    (export "context" (type $h-ctx (sub resource)))
+
+    (export "[method]context.provide-service" (func
+      (param "self" (borrow $h-ctx))
       (param "service-name" string)
-      (param "contract-id" string)
+      (param "contract-fingerprint" u64)
       (param "codecs" (list $h-codec))
       (param "callback-id" u32)
-      (result (result u64 (error $h-plugin-error)))
+      (result (result (own $h-reg) (error $h-plugin-error)))
     ))
   ))
 
+  (alias export $host "context" (type $t-ctx))
+
   (core module $mem_mod
-    (memory (export "memory") 1)
-    (global $bump (mut i32) (i32.const 2048))
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
 
     (func (export "cabi_realloc") (param $old i32) (param $old_len i32) (param $align i32) (param $new_len i32) (result i32)
       (local $ptr i32)
@@ -235,42 +248,45 @@ fn build_dedup_wit_component() -> Vec<u8> {
   (alias core export $mem_inst "memory" (core memory $mem))
   (alias core export $mem_inst "cabi_realloc" (core func $realloc))
 
-  (alias export $host "provide-service" (func $f_provide_service))
+  (alias export $host "[method]context.provide-service" (func $f_provide_service))
   (core func $c_provide_service (canon lower (func $f_provide_service) (memory $mem) (realloc $realloc)))
 
   (core module $guest_mod
-    (import "env" "memory" (memory 1))
-    (import "host" "provide-service" (func $host_provide_service (param i64 i32 i32 i32 i32 i32 i32 i32 i32)))
+    (import "env" "memory" (memory 2))
+    (import "host" "provide-service" (func $host_provide_service (param i32 i32 i32 i64 i32 i32 i32 i32)))
 
     (global $calls (mut i32) (i32.const 0))
 
-    (data (i32.const 0) "gate-wasm-svc")
-    (data (i32.const 20) "Gate Wasm Svc")
-    (data (i32.const 40) "0.2.0")
-    (data (i32.const 140) "gate.v1")
-    (data (i32.const 160) "\02")
-    (data (i32.const 180) "pong")
+    (data (i32.const 0) "gate-wasm-plugin")
+    (data (i32.const 20) "Gate Wasm Plugin")
+    (data (i32.const 40) "0.3.0")
+    (data (i32.const 160) "\00")
+    (data (i32.const 180) "ping")
 
     (func (export "descriptor") (result i32)
       (i32.store (i32.const 600) (i32.const 0))
-      (i32.store (i32.const 604) (i32.const 13))
+      (i32.store (i32.const 604) (i32.const 16))
       (i32.store (i32.const 608) (i32.const 20))
-      (i32.store (i32.const 612) (i32.const 13))
+      (i32.store (i32.const 612) (i32.const 16))
       (i32.store (i32.const 616) (i32.const 40))
       (i32.store (i32.const 620) (i32.const 5))
       (i32.store (i32.const 624) (i32.const 160))
       (i32.store (i32.const 628) (i32.const 1))
-      (i32.store (i32.const 632) (i32.const 500))
+      (i32.store (i32.const 632) (i32.const 0))
       (i32.store (i32.const 636) (i32.const 0))
+      (i32.store (i32.const 640) (i32.const 0))
+      (i32.store (i32.const 644) (i32.const 0))
+      (i32.store (i32.const 648) (i32.const 0))
+      (i32.store (i32.const 652) (i32.const 0))
       (i32.const 600)
     )
 
     ;; Uses the passed config UTF-8 bytes directly as the unique service name!
-    (func (export "activate") (param $codec i32) (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+    (func (export "activate") (param $ctx i32) (param $codec i32) (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
       (call $host_provide_service
-        (i64.const 0)
+        (local.get $ctx)
         (local.get $cfg_ptr) (local.get $cfg_len)
-        (i32.const 140) (i32.const 7)
+        (i64.const 0)
         (i32.const 160) (i32.const 1)
         (i32.const 1)
         (i32.const 800))
@@ -314,6 +330,11 @@ fn build_dedup_wit_component() -> Vec<u8> {
       (i32.store8 (i32.const 1100) (i32.const 0))
       (i32.const 1100)
     )
+
+    (func (export "rehydrate") (result i32)
+      (i32.store8 (i32.const 1120) (i32.const 0))
+      (i32.const 1120)
+    )
   )
 
   (core instance $guest_inst (instantiate $guest_mod
@@ -326,7 +347,7 @@ fn build_dedup_wit_component() -> Vec<u8> {
   (func $l_descriptor (result $t-plugin-descriptor)
     (canon lift (core func $guest_inst "descriptor") (memory $mem) (realloc $realloc))
   )
-  (func $l_activate (param "config-codec" $t-codec) (param "config" (list u8)) (result (result (error $t-plugin-error)))
+  (func $l_activate (param "ctx" (own $t-ctx)) (param "config-codec" $t-codec) (param "config" (list u8)) (result (result (error $t-plugin-error)))
     (canon lift (core func $guest_inst "activate") (memory $mem) (realloc $realloc))
   )
   (func $l_invoke_service (param "callback-id" u32) (param "request" $t-service-envelope) (result (result $t-service-envelope (error $t-plugin-error)))
@@ -338,8 +359,12 @@ fn build_dedup_wit_component() -> Vec<u8> {
   (func $l_dispose (param "reason" $t-close-reason) (result (result (error $t-plugin-error)))
     (canon lift (core func $guest_inst "dispose") (memory $mem) (realloc $realloc))
   )
+  (func $l_rehydrate (result (result (error $t-plugin-error)))
+    (canon lift (core func $guest_inst "rehydrate") (memory $mem) (realloc $realloc))
+  )
 
   (instance $guest_export
+    (export "context" (type $t-ctx))
     (export "codec" (type $t-codec))
     (export "close-reason" (type $t-close-reason))
     (export "service-envelope" (type $t-service-envelope))
@@ -351,8 +376,9 @@ fn build_dedup_wit_component() -> Vec<u8> {
     (export "invoke-service" (func $l_invoke_service))
     (export "invoke-event" (func $l_invoke_event))
     (export "dispose" (func $l_dispose))
+    (export "rehydrate" (func $l_rehydrate))
   )
-  (export "cordis:plugin/guest@0.2.0" (instance $guest_export))
+  (export "cordis:plugin/guest@0.3.0" (instance $guest_export))
 )
 "#;
     wat::parse_str(wat_src).expect("valid dedup WIT component WAT")
@@ -402,6 +428,14 @@ fn provider_so_path() -> PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
         build_executor_fixture("stabby-provider-fixture", "stabby_provider_fixture")
+    })
+    .clone()
+}
+
+fn c_abi_so_path() -> PathBuf {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        build_executor_fixture("c-abi-rss-fixture", "c_abi_rss_fixture")
     })
     .clone()
 }
@@ -500,13 +534,14 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
     let abi_hash = AbiHashInputs {
         rustc_version: "rustc 1.98.1".to_owned(),
         std_svh: "gate-shared".to_owned(),
-        target_triple: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+        target_triple: cordis_bundle::TargetTriple::host(),
         panic_mode: "unwind".to_owned(),
         sdk_lockfile_sha256: "f".repeat(64),
     }
     .compute_abi_hash();
     let mut rt_arch = RuntimeArchive::new(&abi_hash).unwrap();
-    rt_arch.add_file(&std_name, std_bytes).unwrap();
+    let std_rel = cordis_bundle::SafeRelPath::parse(&std_name).unwrap();
+    rt_arch.add_file(std_rel.clone(), std_bytes).unwrap();
     let (rt_bytes, rt_sha) = rt_arch.encode().unwrap();
     let rt_mirror = tmp.path().join("shared_rt.cordisrt");
     fs::write(&rt_mirror, &rt_bytes).unwrap();
@@ -514,11 +549,12 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
         abi_hash,
         bundle_sha256: rt_sha,
         soname: std_soname,
-        filename: std_name,
+        filename: std_rel,
         sdk_soname: None,
         sdk_filename: None,
         url: Some(format!("file://{}", rt_mirror.display())),
     };
+    store.install_verified_bytes(&rt_deps, &rt_bytes).expect("install shared native runtime");
     let preloaded_rt = store.preload(&rt_deps).expect("preload shared native runtime");
 
     let shared_native_table = Arc::new(NativeAbiTable::new());
@@ -575,7 +611,7 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
     }
 
     // =========================================================================
-    // Tier 3: 120 Wasm plugins (Weak<Component> dedup + tight StoreLimits + epoch_interruption)
+    // Tier 3: 120 Live Wasm plugins (Weak<Component> dedup + tight StoreLimits + epoch_interruption)
     // =========================================================================
     let wasm_limits = WasmResourceLimits {
         max_memory_bytes: 256 * 1024, // 256 KiB tight cap per Wasm plugin
@@ -592,65 +628,99 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
         WasmtimeExecutor::with_limits(wasm_limits).expect("create WasmtimeExecutor"),
     );
     let shared_wasm_bytes = build_dedup_wit_component();
-    for i in 0..WASM_COUNT {
+    for i in 0..WASM_LIVE_COUNT {
         let svc_name = format!("wasm.s{i:03}");
         let def = WasmComponentDefinition::from_bytes(
-            format!("gate.wasm.{i:03}"),
-            format!("gate.wasm.{i:03}"),
+            format!("gate.wasm.live.{i:03}"),
+            format!("gate.wasm.live.{i:03}"),
             shared_wasm_bytes.clone(),
         )
         .expect("create WasmComponentDefinition")
+        .with_hibernatable(false)
         .with_config(CodecId::Json, svc_name.into_bytes());
         let prepared = wasm_exec
             .prepare_plugin(def)
-            .expect("prepare Wasm component");
-        let fiber = root.spawn(prepared).await.expect("spawn Wasm plugin");
+            .expect("prepare live Wasm component");
+        let fiber = root.spawn(prepared).await.expect("spawn live Wasm plugin");
         assert_eq!(fiber.ready().await.unwrap(), FiberState::Active);
         handles.push(fiber);
     }
+
+    // =========================================================================
+    // Tier 4: 160 Hibernated Wasm plugins (16/batch, hibernate immediately)
+    // =========================================================================
+    for batch_start in (0..WASM_HIBERNATED_COUNT).step_by(WASM_HIBERNATE_BATCH) {
+        let batch_end = (batch_start + WASM_HIBERNATE_BATCH).min(WASM_HIBERNATED_COUNT);
+        for i in batch_start..batch_end {
+            let svc_name = format!("wasm.h{i:03}");
+            let def = WasmComponentDefinition::from_bytes(
+                format!("gate.wasm.hib.{i:03}"),
+                format!("gate.wasm.hib.{i:03}"),
+                shared_wasm_bytes.clone(),
+            )
+            .expect("create hibernatable WasmComponentDefinition")
+            .with_hibernatable(true)
+            .with_config(CodecId::Json, svc_name.into_bytes());
+            let prepared = wasm_exec
+                .prepare_plugin(def)
+                .expect("prepare hibernatable Wasm component");
+            let fiber = root
+                .spawn(prepared)
+                .await
+                .expect("spawn hibernatable Wasm plugin");
+            assert_eq!(fiber.ready().await.unwrap(), FiberState::Active);
+            handles.push(fiber);
+        }
+        let evicted = wasm_exec.hibernate_idle_plugins(Duration::ZERO).await;
+        assert_eq!(
+            evicted,
+            batch_end - batch_start,
+            "every plugin in the hibernatable batch must hibernate immediately"
+        );
+    }
+    assert_eq!(
+        wasm_exec.hibernated_plugin_count(),
+        WASM_HIBERNATED_COUNT,
+        "all 160 hibernatable Wasm plugins must be in hibernated state"
+    );
     // Verify Weak<Component> deduplication compiled the shared Wasm component exactly once!
     assert_eq!(
         wasm_exec.cached_component_count(),
         1,
-        "all 120 Wasm plugins must share 1 deduplicated Weak<Component>"
+        "all 280 Wasm plugins (120 live + 160 hibernated) must share 1 deduplicated Weak<Component>"
     );
 
     // =========================================================================
-    // Tier 4: 280 QuickJS-tier plugins (0 V8 compatibility domains started!)
+    // Tier 5: 120 C-ABI plugins (shared Arc<LoadedCAbiLibrary>) + 0 embedded_bun domains
     // =========================================================================
-    let qjs_limits = QuickJsResourceLimits {
-        memory_limit_bytes: 256 * 1024,
-        max_execution_steps: 50_000,
-        max_execution_time: Duration::from_millis(250),
-    };
-    let quickjs_exec = Arc::new(QuickJsExecutor::with_default_limits(qjs_limits));
-    let v8_manager = LazyV8DomainManager::new();
-    for i in 0..QUICKJS_COUNT {
-        let def = QuickJsDefinition::from_source(
-            format!("gate.qjs.{i:03}"),
-            format!(
-                r#"
-                const id = {i};
-                export function apply(ctx) {{
-                    ctx.emit("gate.qjs.ready", id);
-                }}
-                "#
-            ),
+    let c_abi_exec = Arc::new(CAbiExecutor::new());
+    let shared_c_abi_lib = CAbiExecutor::load_library(
+        c_abi_so_path(),
+        StagePolicy::StageCopy,
+        CAbiUnloadPolicy::RetainMapping,
+    )
+    .expect("load shared C-ABI fixture once");
+    for i in 0..C_ABI_COUNT {
+        let def = CAbiDefinition::from_loaded(
+            format!("gate.cabi.{i:03}"),
+            Arc::clone(&shared_c_abi_lib),
         )
-        .with_limits(qjs_limits);
-        let prepared = quickjs_exec
+        .with_config_bytes(b"{}".to_vec());
+        let prepared = c_abi_exec
             .prepare_plugin(def)
-            .expect("prepare QuickJS plugin");
-        let fiber = root.spawn(prepared).await.expect("spawn QuickJS plugin");
+            .expect("prepare C-ABI plugin");
+        let fiber = root.spawn(prepared).await.expect("spawn C-ABI plugin");
         assert_eq!(fiber.ready().await.unwrap(), FiberState::Active);
         handles.push(fiber);
     }
 
+    let host_env = HostRuntimeEnv::new();
     assert_eq!(handles.len(), TOTAL_PLUGINS);
-    assert_eq!(quickjs_exec.live_instance_count(), QUICKJS_COUNT);
-    assert!(
-        !v8_manager.is_mounted(),
-        "Default <100MB profile MUST start 0 V8 compatibility domains"
+    assert_eq!(c_abi_exec.live_instance_count(), C_ABI_COUNT);
+    assert_eq!(
+        host_env.embedded_bun_domains_started(),
+        0,
+        "Default <100MB profile MUST start 0 embedded_bun domains"
     );
 
     // =========================================================================
@@ -679,7 +749,7 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
             "sdk.interop.query",
             Routing::Unscoped,
             OpaqueWirePayload {
-                codec: cordis_plugin_abi::c_abi_v1::CODEC_BIT_JSON,
+                codec: cordis_core::WireCodecId::from_bit(cordis_plugin_abi::c_abi_v1::CODEC_JSON).expect("valid JSON codec"),
                 bytes: WireBytes::Shared(Arc::from(&br#"{"text":"ping:42"}"#[..])),
                 origin_tag: None,
             },
@@ -692,11 +762,12 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
     );
 
     // 4. Cross-plugin RPC into Wasm services (all 120 Wasm plugins x 2 calls = 240 Wasm RPCs)
-    let wasm_contract =
-        PortableContract::new("cordis.portable", "codec-v1", "gate.v1", "1.0.0", [0u8; 32])
-            .expect("valid PortableContract");
-    for i in 0..WASM_COUNT {
-        let svc_name = ServiceName::from(format!("wasm.s{i:03}"));
+    for i in 0..WASM_LIVE_COUNT {
+        let svc_str = format!("wasm.s{i:03}");
+        let wasm_contract =
+            PortableContract::new("cordis.portable", "codec-v1", &svc_str, "1.0.0", [0u8; 32])
+                .expect("valid PortableContract");
+        let svc_name = ServiceName::from(svc_str);
         let bound = bind_codec_service(
             &foreign_ctx,
             &svc_name,
@@ -722,8 +793,9 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
         let rss_kib = read_proc_self_vm_rss_kib();
         let rss_mib = rss_kib as f64 / 1024.0;
         println!(
-            "[1,000-Plugin RSS Gate] active_plugins={} (350 static + 250 native + 120 wasm + 280 quickjs, 0 V8) | VmRSS = {} KiB ({:.2} MiB) | Budget < 100.00 MiB",
+            "[1,000-Plugin RSS Gate] active_plugins={} (350 static + 250 stabby + 120 live wasm + 160 hibernated wasm + 120 c-abi, {} embedded_bun) | VmRSS = {} KiB ({:.2} MiB) | Budget < 100.00 MiB",
             handles.len(),
+            host_env.embedded_bun_domains_started(),
             rss_kib,
             rss_mib
         );

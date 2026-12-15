@@ -13,10 +13,12 @@ readme = "README.md"
 [features]
 default = []
 internal-api = ["dep:futures", "dep:parking_lot", "dep:tokio"]
+embedded-bun = ["polyglot-routing", "cordis-executor/embedded-bun"]
 polyglot-routing = [
+    "dep:cordis-bundle",
     "dep:cordis-executor",
-    "dep:cordis-js-quickjs",
     "dep:cordis-permissions",
+    "dep:cordis-permissions-contract",
     "dep:cordis-plugin-abi",
     "dep:cordis-plugin-sdk",
     "dep:object",
@@ -30,10 +32,11 @@ polyglot-routing = [
 ]
 
 [dependencies]
+cordis-bundle = { workspace = true, optional = true }
 cordis-core = { workspace = true, features = ["internal-api"] }
 cordis-executor = { workspace = true, features = ["experimental-foreign"], optional = true }
-cordis-js-quickjs = { workspace = true, optional = true }
 cordis-permissions = { workspace = true, optional = true }
+cordis-permissions-contract = { workspace = true, features = ["serde"], optional = true }
 cordis-plugin-abi = { workspace = true, optional = true }
 cordis-plugin-sdk = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }

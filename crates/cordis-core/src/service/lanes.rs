@@ -1,3 +1,4 @@
+#[cfg(any(feature = "internal-api", feature = "experimental-foreign"))]
 use super::*;
 
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
