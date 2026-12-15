@@ -563,8 +563,8 @@ pub(crate) fn ensure_native_load_allowed(
     )
 }
 
-/// Unified native-load gate checking `permission_store` first, falling back to an
-/// already-compiled `PermissionChecker` when no store is attached.
+/// Unified native-load gate evaluating both `permission_store` and an attached
+/// `PermissionChecker` independently (fail-closed: deny overrides allow).
 pub(crate) fn ensure_native_load_allowed_for(
     permission_store: Option<&std::sync::Arc<parking_lot::RwLock<HostPermissionStore>>>,
     checker: Option<&PermissionChecker>,
@@ -573,18 +573,18 @@ pub(crate) fn ensure_native_load_allowed_for(
 ) -> Result<(), PermissionHostError> {
     if let Some(store) = permission_store {
         let policy = store.read().effective_policy_for(effective_id);
-        ensure_native_load_allowed(&policy, effective_id, resource)
-    } else if let Some(checker) = checker {
+        ensure_native_load_allowed(&policy, effective_id, resource)?;
+    }
+    if let Some(checker) = checker {
         let grant = checker.grant();
         ensure_native_load_allowed_parts(
             grant.preset,
             grant.denied_permissions.iter().map(String::as_str),
             &grant.plugin_id,
             resource,
-        )
-    } else {
-        Ok(())
+        )?;
     }
+    Ok(())
 }
 
 /// Converts a plugin's declarative [`PermissionEntitlements`] into a [`PermissionLockEntry`].

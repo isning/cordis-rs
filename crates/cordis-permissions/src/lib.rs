@@ -434,7 +434,9 @@ fn hash_permission_rules(rules: &SharedPermissionRules) -> u64 {
 impl Drop for SharedPermissionRules {
     fn drop(&mut self) {
         let hash = hash_permission_rules(self);
+        let ptr_key = (self as *const SharedPermissionRules) as usize;
         GLOBAL_RULES_INTERNER.reclaim_bucket_nonblocking(hash);
+        GLOBAL_COMPILED_RULES_CACHE.reclaim_entry_nonblocking(ptr_key);
     }
 }
 
@@ -1092,42 +1094,118 @@ pub struct PermissionAuditItem {
     pub granted: bool,
 }
 
-/// Unified fail-closed runtime permission checker shared by Wasmtime/WASI P2
-/// and `deno_core` JS executors.
-#[derive(Clone, Debug)]
-pub struct PermissionChecker {
-    grant: PermissionGrant,
-    compiled_granted_hosts: Box<[CompiledHostRule]>,
-    compiled_denied_hosts: Box<[CompiledHostRule]>,
-    compiled_granted_listen: Box<[CompiledHostRule]>,
-    compiled_denied_listen: Box<[CompiledHostRule]>,
+#[derive(Debug)]
+struct CompiledHostRules {
+    granted_hosts: Box<[CompiledHostRule]>,
+    denied_hosts: Box<[CompiledHostRule]>,
+    granted_listen: Box<[CompiledHostRule]>,
+    denied_listen: Box<[CompiledHostRule]>,
 }
 
-impl PermissionChecker {
-    /// Constructs a checker backed by an immutable [`PermissionGrant`].
-    pub fn new(grant: PermissionGrant) -> Self {
-        let compiled_granted_hosts =
-            compile_host_rules(grant.granted_hosts.iter().map(String::as_str));
-        let compiled_denied_hosts =
-            compile_host_rules(grant.denied_hosts.iter().map(String::as_str));
-        let compiled_granted_listen = compile_host_rules(
-            grant
+impl CompiledHostRules {
+    fn compile(rules: &SharedPermissionRules) -> Self {
+        let granted_hosts = compile_host_rules(rules.granted_hosts.iter().map(String::as_str));
+        let denied_hosts = compile_host_rules(rules.denied_hosts.iter().map(String::as_str));
+        let granted_listen = compile_host_rules(
+            rules
                 .granted_permissions
                 .iter()
                 .filter_map(|p| p.strip_prefix("net:listen:")),
         );
-        let compiled_denied_listen = compile_host_rules(
-            grant
+        let denied_listen = compile_host_rules(
+            rules
                 .denied_permissions
                 .iter()
                 .filter_map(|p| p.strip_prefix("net:listen:")),
         );
         Self {
+            granted_hosts,
+            denied_hosts,
+            granted_listen,
+            denied_listen,
+        }
+    }
+}
+
+type CompiledHostRulesCacheEntry = (Weak<SharedPermissionRules>, Weak<CompiledHostRules>);
+
+#[derive(Debug, Default)]
+struct CompiledHostRulesCache {
+    entries: Mutex<HashMap<usize, CompiledHostRulesCacheEntry>>,
+}
+
+impl CompiledHostRulesCache {
+    fn get_or_compile(&self, rules: &Arc<SharedPermissionRules>) -> Arc<CompiledHostRules> {
+        let key = Arc::as_ptr(rules) as usize;
+        {
+            let table = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((weak_rules, weak_compiled)) = table.get(&key)
+                && weak_rules
+                    .upgrade()
+                    .is_some_and(|live| Arc::ptr_eq(&live, rules))
+                && let Some(compiled) = weak_compiled.upgrade()
+            {
+                return compiled;
+            }
+        }
+
+        let compiled = Arc::new(CompiledHostRules::compile(rules));
+        let mut table = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((weak_rules, weak_compiled)) = table.get(&key)
+            && weak_rules
+                .upgrade()
+                .is_some_and(|live| Arc::ptr_eq(&live, rules))
+            && let Some(existing) = weak_compiled.upgrade()
+        {
+            return existing;
+        }
+        if table.len() >= 64 {
+            table.retain(|_, (weak_rules, weak_compiled)| {
+                weak_rules.strong_count() > 0 && weak_compiled.strong_count() > 0
+            });
+        }
+        table.insert(key, (Arc::downgrade(rules), Arc::downgrade(&compiled)));
+        compiled
+    }
+
+    fn reclaim_entry_nonblocking(&self, key: usize) {
+        if let Ok(mut table) = self.entries.try_lock() {
+            let remove = table
+                .get(&key)
+                .is_some_and(|(weak_rules, weak_compiled)| {
+                    weak_rules.strong_count() == 0 || weak_compiled.strong_count() == 0
+                });
+            if remove {
+                table.remove(&key);
+            }
+        }
+    }
+}
+
+static GLOBAL_COMPILED_RULES_CACHE: LazyLock<CompiledHostRulesCache> =
+    LazyLock::new(CompiledHostRulesCache::default);
+
+/// Unified fail-closed runtime permission checker shared by Wasmtime/WASI P2
+/// and `deno_core` JS executors.
+#[derive(Clone, Debug)]
+pub struct PermissionChecker {
+    grant: PermissionGrant,
+    compiled_rules: Arc<CompiledHostRules>,
+}
+
+impl PermissionChecker {
+    /// Constructs a checker backed by an immutable [`PermissionGrant`].
+    pub fn new(grant: PermissionGrant) -> Self {
+        let compiled_rules = GLOBAL_COMPILED_RULES_CACHE.get_or_compile(&grant.rules);
+        Self {
             grant,
-            compiled_granted_hosts,
-            compiled_denied_hosts,
-            compiled_granted_listen,
-            compiled_denied_listen,
+            compiled_rules,
         }
     }
 
@@ -1258,7 +1336,7 @@ impl PermissionChecker {
         }
 
         if self
-            .compiled_denied_listen
+            .compiled_rules.denied_listen
             .iter()
             .any(|rule| rule.matches_deny(&bare_host, effective_port))
         {
@@ -1273,7 +1351,7 @@ impl PermissionChecker {
         if let Some(ip) = resolved_ip {
             let canonical_ip = canonicalize_ip_addr(ip);
             if self
-                .compiled_denied_listen
+                .compiled_rules.denied_listen
                 .iter()
                 .any(|rule| rule.matches_ip_deny(canonical_ip, effective_port))
             {
@@ -1301,7 +1379,7 @@ impl PermissionChecker {
         }
 
         if self
-            .compiled_granted_listen
+            .compiled_rules.granted_listen
             .iter()
             .any(|rule| rule.matches_allow(&bare_host, effective_port))
         {
@@ -1401,7 +1479,7 @@ impl PermissionChecker {
             if let Some(ip) = resolved_ip {
                 let canonical_ip = canonicalize_ip_addr(ip);
                 if self
-                    .compiled_denied_hosts
+                    .compiled_rules.denied_hosts
                     .iter()
                     .any(|rule| rule.matches_ip_deny(canonical_ip, None))
                 {
@@ -1472,7 +1550,7 @@ impl PermissionChecker {
         }
 
         if self
-            .compiled_denied_hosts
+            .compiled_rules.denied_hosts
             .iter()
             .any(|rule| rule.matches_deny(&bare_host, target_port))
         {
@@ -1487,7 +1565,7 @@ impl PermissionChecker {
         if let Some(ip) = resolved_ip {
             let canonical_ip = canonicalize_ip_addr(ip);
             if self
-                .compiled_denied_hosts
+                .compiled_rules.denied_hosts
                 .iter()
                 .any(|rule| rule.matches_ip_deny(canonical_ip, target_port))
             {
@@ -1501,7 +1579,7 @@ impl PermissionChecker {
         }
 
         if self
-            .compiled_granted_hosts
+            .compiled_rules.granted_hosts
             .iter()
             .any(|rule| rule.matches_allow(&bare_host, target_port))
         {
@@ -2393,5 +2471,69 @@ mod interning_tests {
         assert_eq!(interner.sweep(), 1);
         assert_eq!(interner.total_slot_count(), 0);
         assert_eq!(interner.bucket_count(), 0);
+    }
+
+    #[test]
+    fn compiled_host_rules_are_deduplicated_cloned_o1_and_reclaimed_on_drop() {
+        let entitlements = PermissionEntitlements::default();
+        let mut policy = PermissionPolicyConfig::default();
+        policy.preset = PermissionPreset::Standard;
+        policy
+            .allow_hosts
+            .insert("api.dedup.example.com".to_owned());
+        policy.allow.insert("net:listen:127.0.0.1:8080".to_owned());
+        policy
+            .deny
+            .insert("net:https:blocked.dedup.example.com".to_owned());
+
+        let dirs = |i: usize| ContainerDirs {
+            data_dir: PathBuf::from(format!("/tmp/cordis-dedup-{i}/data")),
+            cache_dir: PathBuf::from(format!("/tmp/cordis-dedup-{i}/cache")),
+            tmp_dir: PathBuf::from(format!("/tmp/cordis-dedup-{i}/tmp")),
+        };
+
+        let checkers: Vec<PermissionChecker> = (0..128)
+            .map(|i| {
+                let grant = PermissionGrant::compile(
+                    format!("org.dedup.plugin.{i}"),
+                    &entitlements,
+                    None,
+                    &policy,
+                    dirs(i),
+                )
+                .expect("compile grant");
+                PermissionChecker::new(grant)
+            })
+            .collect();
+
+        let first_compiled = Arc::clone(&checkers[0].compiled_rules);
+        let weak_compiled = Arc::downgrade(&first_compiled);
+        let rules_ptr = Arc::as_ptr(checkers[0].rules()) as usize;
+
+        for checker in &checkers[1..] {
+            assert!(
+                Arc::ptr_eq(&first_compiled, &checker.compiled_rules),
+                "all checkers sharing interned SharedPermissionRules must share one CompiledHostRules"
+            );
+        }
+        let cloned = checkers[0].clone();
+        assert!(Arc::ptr_eq(&first_compiled, &cloned.compiled_rules));
+        drop(cloned);
+        drop(first_compiled);
+        drop(checkers);
+
+        assert!(
+            weak_compiled.upgrade().is_none(),
+            "CompiledHostRules Arc must drop once all checkers drop"
+        );
+        let cache_has_entry = GLOBAL_COMPILED_RULES_CACHE
+            .entries
+            .lock()
+            .unwrap()
+            .contains_key(&rules_ptr);
+        assert!(
+            !cache_has_entry,
+            "SharedPermissionRules::drop must reclaim its weak cache entry"
+        );
     }
 }

@@ -1118,19 +1118,12 @@ impl PluginResolver for UnifiedArtifactResolver {
                 Ok(Some(PreparedPlugin::from_input(plugin, input)))
             }
             ArtifactKind::WasmComponent | ArtifactKind::CoreWasmModule => {
-                if compiled_checker.is_none()
-                    && let (Some(store), Some(container_root)) =
-                        (&permission_store, &container_root)
-                {
-                    let default_entitlements =
-                        cordis_plugin_abi::v1::PermissionEntitlements::default();
-                    compiled_checker = Some(prepare_container_and_checker(
-                        store,
-                        container_root,
-                        effective_id,
-                        &default_entitlements,
-                    )?);
-                }
+                let compiled_checker = ensure_default_checker(
+                    compiled_checker,
+                    permission_store.as_ref(),
+                    container_root.as_deref(),
+                    effective_id,
+                )?;
                 let mut def = match verified_bytes {
                     Some(bytes) => WasmComponentDefinition::from_bytes(&key, &key, bytes),
                     None => WasmComponentDefinition::from_file(&key, &key, &path),
@@ -1155,19 +1148,6 @@ impl PluginResolver for UnifiedArtifactResolver {
                 Ok(Some(prepared))
             }
             ArtifactKind::JsPackage => {
-                if compiled_checker.is_none()
-                    && let (Some(store), Some(container_root)) =
-                        (&permission_store, &container_root)
-                {
-                    let default_entitlements =
-                        cordis_plugin_abi::v1::PermissionEntitlements::default();
-                    compiled_checker = Some(prepare_container_and_checker(
-                        store,
-                        container_root,
-                        effective_id,
-                        &default_entitlements,
-                    )?);
-                }
                 let bundle_hint = selected_target_abi
                     .as_ref()
                     .map(|(t, a)| (t.as_str(), a.as_str()));
@@ -1182,6 +1162,12 @@ impl PluginResolver for UnifiedArtifactResolver {
                                 })?;
                             return Ok(Some(prepared));
                         }
+                        let compiled_checker = ensure_default_checker(
+                            compiled_checker,
+                            permission_store.as_ref(),
+                            container_root.as_deref(),
+                            effective_id,
+                        )?;
                         let mut def = QuickJsDefinition::from_path(effective_id, &path)
                             .map_err(|err| ArtifactRoutingError::JsLoad {
                                 path: path.clone(),
@@ -1227,6 +1213,27 @@ impl PluginResolver for UnifiedArtifactResolver {
             }
         }
     }
+}
+
+fn ensure_default_checker(
+    compiled_checker: Option<Arc<PermissionChecker>>,
+    permission_store: Option<&Arc<parking_lot::RwLock<HostPermissionStore>>>,
+    container_root: Option<&Path>,
+    effective_id: &str,
+) -> Result<Option<Arc<PermissionChecker>>, ArtifactRoutingError> {
+    if compiled_checker.is_some() {
+        return Ok(compiled_checker);
+    }
+    if let (Some(store), Some(container_root)) = (permission_store, container_root) {
+        let default_entitlements = cordis_plugin_abi::v1::PermissionEntitlements::default();
+        return Ok(Some(prepare_container_and_checker(
+            store,
+            container_root,
+            effective_id,
+            &default_entitlements,
+        )?));
+    }
+    Ok(None)
 }
 
 pub(crate) enum StabbyLoadSource<'a> {
