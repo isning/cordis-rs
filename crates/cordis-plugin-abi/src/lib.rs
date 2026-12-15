@@ -1288,68 +1288,44 @@ pub mod stabby_v1 {
             }
         }
 
-        /// Wraps a standard `std::task::Waker` into an FFI-safe `FfiWaker`.
-        pub fn from_waker(waker: &core::task::Waker) -> Self {
-            fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
-                if let Err(secondary) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
-                {
-                    core::mem::forget(secondary);
-                }
+        extern "C" fn wake_waker(data: *const c_void) {
+            if data.is_null() {
+                return;
             }
-            extern "C" fn wake_waker(data: *const c_void) {
-                if data.is_null() {
-                    return;
-                }
-                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let w = unsafe { &*(data as *const core::task::Waker) };
-                    w.wake_by_ref();
-                })) {
-                    drop_panic_payload(payload);
-                }
-            }
-            extern "C" fn clone_waker(data: *const c_void) -> FfiWaker {
-                if data.is_null() {
-                    return FfiWaker::noop();
-                }
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let w = unsafe { &*(data as *const core::task::Waker) };
-                    FfiWaker::from_waker(w)
-                })) {
-                    Ok(w) => w,
-                    Err(payload) => {
-                        drop_panic_payload(payload);
-                        FfiWaker::noop()
-                    }
-                }
-            }
-            extern "C" fn drop_waker(data: *const c_void) {
-                if data.is_null() {
-                    return;
-                }
-                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                    drop(Box::from_raw(data as *mut core::task::Waker));
-                })) {
-                    drop_panic_payload(payload);
-                }
-            }
-            let boxed = Box::new(waker.clone());
-            Self {
-                data: Box::into_raw(boxed) as *const c_void,
-                wake_fn: wake_waker,
-                clone_fn: clone_waker,
-                drop_fn: drop_waker,
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let w = unsafe { &*(data as *const core::task::Waker) };
+                w.wake_by_ref();
+            })) {
+                drop_panic_payload(payload);
             }
         }
 
-        /// Converts this `FfiWaker` back into a standard `std::task::Waker`.
-        pub fn into_waker(self) -> core::task::Waker {
-            use core::task::{RawWaker, RawWakerVTable, Waker};
+        extern "C" fn clone_waker(data: *const c_void) -> FfiWaker {
+            if data.is_null() {
+                return FfiWaker::noop();
+            }
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let w = unsafe { &*(data as *const core::task::Waker) };
+                FfiWaker::from_waker(w)
+            })) {
+                Ok(w) => w,
+                Err(payload) => {
+                    drop_panic_payload(payload);
+                    FfiWaker::noop()
+                }
+            }
+        }
+
+        const OWNED_WAKER_VTABLE: core::task::RawWakerVTable = {
+            use core::task::{RawWaker, RawWakerVTable};
 
             unsafe fn raw_clone(ptr: *const ()) -> RawWaker {
                 let w = unsafe { &*(ptr as *const FfiWaker) };
                 let cloned = Box::new((w.clone_fn)(w.data));
-                RawWaker::new(Box::into_raw(cloned) as *const (), &VTABLE)
+                RawWaker::new(
+                    Box::into_raw(cloned) as *const (),
+                    &FfiWaker::OWNED_WAKER_VTABLE,
+                )
             }
             unsafe fn raw_wake(ptr: *const ()) {
                 let w = unsafe { Box::from_raw(ptr as *mut FfiWaker) };
@@ -1365,12 +1341,96 @@ pub mod stabby_v1 {
                 }
             }
 
-            static VTABLE: RawWakerVTable =
-                RawWakerVTable::new(raw_clone, raw_wake, raw_wake_by_ref, raw_drop);
+            RawWakerVTable::new(raw_clone, raw_wake, raw_wake_by_ref, raw_drop)
+        };
+
+        const BORROWED_WAKER_VTABLE: core::task::RawWakerVTable = {
+            use core::task::{RawWaker, RawWakerVTable};
+
+            unsafe fn raw_clone(ptr: *const ()) -> RawWaker {
+                let w = unsafe { &*(ptr as *const FfiWaker) };
+                let cloned = Box::new((w.clone_fn)(w.data));
+                RawWaker::new(
+                    Box::into_raw(cloned) as *const (),
+                    &FfiWaker::OWNED_WAKER_VTABLE,
+                )
+            }
+            unsafe fn raw_wake(ptr: *const ()) {
+                let w = unsafe { &*(ptr as *const FfiWaker) };
+                (w.wake_fn)(w.data);
+            }
+            unsafe fn raw_wake_by_ref(ptr: *const ()) {
+                let w = unsafe { &*(ptr as *const FfiWaker) };
+                (w.wake_fn)(w.data);
+            }
+            unsafe fn raw_drop(_ptr: *const ()) {}
+
+            RawWakerVTable::new(raw_clone, raw_wake, raw_wake_by_ref, raw_drop)
+        };
+
+        /// Wraps a standard `std::task::Waker` into an FFI-safe `FfiWaker`.
+        pub fn from_waker(waker: &core::task::Waker) -> Self {
+            extern "C" fn drop_waker(data: *const c_void) {
+                if data.is_null() {
+                    return;
+                }
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                    drop(Box::from_raw(data as *mut core::task::Waker));
+                })) {
+                    drop_panic_payload(payload);
+                }
+            }
+            let boxed = Box::new(waker.clone());
+            Self {
+                data: Box::into_raw(boxed) as *const c_void,
+                wake_fn: Self::wake_waker,
+                clone_fn: Self::clone_waker,
+                drop_fn: drop_waker,
+            }
+        }
+
+        /// Creates a stack-borrowed `FfiWaker` referencing `waker` without
+        /// heap allocation or `Waker::clone()`. Any clone promotes via
+        /// `clone_waker` to an owned `FfiWaker::from_waker`.
+        ///
+        /// # Safety
+        /// `waker` must remain alive for the entire synchronous duration in
+        /// which the returned `FfiWaker` is polled.
+        unsafe fn from_waker_borrowed(waker: &core::task::Waker) -> Self {
+            extern "C" fn noop_drop(_: *const c_void) {}
+            Self {
+                data: (waker as *const core::task::Waker).cast::<c_void>(),
+                wake_fn: Self::wake_waker,
+                clone_fn: Self::clone_waker,
+                drop_fn: noop_drop,
+            }
+        }
+
+        /// Borrows `self` as a `ManuallyDrop<Waker>` without heap allocation.
+        /// Clones created from the returned waker promote to an owned
+        /// `Box<FfiWaker>` backed by `OWNED_WAKER_VTABLE`.
+        fn as_borrowed_waker(&self) -> core::mem::ManuallyDrop<core::task::Waker> {
+            use core::task::{RawWaker, Waker};
+            let raw = RawWaker::new(
+                (self as *const FfiWaker).cast::<()>(),
+                &Self::BORROWED_WAKER_VTABLE,
+            );
+            // SAFETY: `BORROWED_WAKER_VTABLE` never frees `self`, promotes clones
+            // to owned `OWNED_WAKER_VTABLE` wakers, and `ManuallyDrop` ensures
+            // callers only borrow `&Waker` while `self` is alive on the stack.
+            core::mem::ManuallyDrop::new(unsafe { Waker::from_raw(raw) })
+        }
+
+        /// Converts this `FfiWaker` back into a standard `std::task::Waker`.
+        pub fn into_waker(self) -> core::task::Waker {
+            use core::task::{RawWaker, Waker};
 
             let boxed = Box::new(self);
-            let raw = RawWaker::new(Box::into_raw(boxed) as *const (), &VTABLE);
-            // SAFETY: `VTABLE` properly clones, wakes, and drops the boxed `FfiWaker`.
+            let raw = RawWaker::new(
+                Box::into_raw(boxed) as *const (),
+                &Self::OWNED_WAKER_VTABLE,
+            );
+            // SAFETY: `OWNED_WAKER_VTABLE` properly clones, wakes, and drops the boxed `FfiWaker`.
             unsafe { Waker::from_raw(raw) }
         }
     }
@@ -1431,11 +1491,12 @@ pub mod stabby_v1 {
                     return 2;
                 }
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let waker = waker;
                     // SAFETY: `state` was created by `Box::into_raw(Box::new(future))`
                     // and is never moved before `drop_impl` drops it in place.
                     let fut = unsafe { Pin::new_unchecked(&mut *(state as *mut F)) };
-                    let std_waker = waker.into_waker();
-                    let mut cx = TaskContext::from_waker(&std_waker);
+                    let task_waker = waker.as_borrowed_waker();
+                    let mut cx = TaskContext::from_waker(&task_waker);
                     match fut.poll(&mut cx) {
                         Poll::Pending => 0u8,
                         Poll::Ready(val) => {
@@ -1482,7 +1543,9 @@ pub mod stabby_v1 {
                 !self.state.is_null(),
                 "FfiFuture polled after completion or panic"
             );
-            let ffi_waker = FfiWaker::from_waker(cx.waker());
+            // SAFETY: `ffi_waker` is only used synchronously during `(self.poll_fn)(...)`
+            // while `cx.waker()` stays alive; any clone promotes to an owned `FfiWaker`.
+            let ffi_waker = unsafe { FfiWaker::from_waker_borrowed(cx.waker()) };
             let mut out = core::mem::MaybeUninit::<T>::uninit();
             let ready = (self.poll_fn)(self.state, ffi_waker, &mut out);
             match ready {
@@ -1714,6 +1777,111 @@ pub mod stabby_v1 {
                 other => panic!("expected Poll::Ready(AbiBytesResult::Panicked), got {other:?}"),
             }
             assert!(bytes_dropped.load(Ordering::SeqCst));
+        }
+
+        struct CountingWakerStats {
+            clones: AtomicUsize,
+            wakes: AtomicUsize,
+            drops: AtomicUsize,
+        }
+
+        fn make_counting_waker(stats: Arc<CountingWakerStats>) -> core::task::Waker {
+            use core::task::{RawWaker, RawWakerVTable, Waker};
+
+            unsafe fn raw_clone(ptr: *const ()) -> RawWaker {
+                let stats = unsafe { &*(ptr as *const CountingWakerStats) };
+                stats.clones.fetch_add(1, Ordering::SeqCst);
+                unsafe { Arc::increment_strong_count(ptr as *const CountingWakerStats) };
+                RawWaker::new(ptr, &VTABLE)
+            }
+            unsafe fn raw_wake(ptr: *const ()) {
+                let stats = unsafe { Arc::from_raw(ptr as *const CountingWakerStats) };
+                stats.wakes.fetch_add(1, Ordering::SeqCst);
+                stats.drops.fetch_add(1, Ordering::SeqCst);
+            }
+            unsafe fn raw_wake_by_ref(ptr: *const ()) {
+                let stats = unsafe { &*(ptr as *const CountingWakerStats) };
+                stats.wakes.fetch_add(1, Ordering::SeqCst);
+            }
+            unsafe fn raw_drop(ptr: *const ()) {
+                let stats = unsafe { Arc::from_raw(ptr as *const CountingWakerStats) };
+                stats.drops.fetch_add(1, Ordering::SeqCst);
+            }
+
+            static VTABLE: RawWakerVTable =
+                RawWakerVTable::new(raw_clone, raw_wake, raw_wake_by_ref, raw_drop);
+
+            let raw = RawWaker::new(Arc::into_raw(stats) as *const (), &VTABLE);
+            unsafe { Waker::from_raw(raw) }
+        }
+
+        #[test]
+        fn ffi_future_ready_poll_does_not_clone_waker() {
+            let stats = Arc::new(CountingWakerStats {
+                clones: AtomicUsize::new(0),
+                wakes: AtomicUsize::new(0),
+                drops: AtomicUsize::new(0),
+            });
+            let waker = make_counting_waker(Arc::clone(&stats));
+            let mut cx = TaskContext::from_waker(&waker);
+            let mut fut = FfiFuture::new(core::future::ready(42u32));
+
+            assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(42));
+            assert_eq!(stats.clones.load(Ordering::SeqCst), 0);
+            assert_eq!(stats.wakes.load(Ordering::SeqCst), 0);
+            drop(waker);
+            assert_eq!(stats.drops.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn ffi_future_pending_cloned_waker_outlives_borrowed_poll() {
+            struct StoreWakerOnce {
+                stored: Arc<std::sync::Mutex<Option<core::task::Waker>>>,
+                polled: bool,
+            }
+            impl Future for StoreWakerOnce {
+                type Output = u32;
+                fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<u32> {
+                    if !self.polled {
+                        self.polled = true;
+                        *self.stored.lock().unwrap() = Some(cx.waker().clone());
+                        Poll::Pending
+                    } else {
+                        Poll::Ready(99)
+                    }
+                }
+            }
+
+            let stats = Arc::new(CountingWakerStats {
+                clones: AtomicUsize::new(0),
+                wakes: AtomicUsize::new(0),
+                drops: AtomicUsize::new(0),
+            });
+            let stored = Arc::new(std::sync::Mutex::new(None));
+            let mut fut = FfiFuture::new(StoreWakerOnce {
+                stored: Arc::clone(&stored),
+                polled: false,
+            });
+
+            {
+                let stack_waker = make_counting_waker(Arc::clone(&stats));
+                let mut cx = TaskContext::from_waker(&stack_waker);
+                assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+            }
+            // `stack_waker` is now dropped; waking the stored clone must still
+            // safely wake the original underlying waker without UAF.
+            let cloned_waker = stored.lock().unwrap().take().expect("waker was stored");
+            assert_eq!(stats.clones.load(Ordering::SeqCst), 1);
+            assert_eq!(stats.wakes.load(Ordering::SeqCst), 0);
+            cloned_waker.wake();
+            assert_eq!(stats.wakes.load(Ordering::SeqCst), 1);
+
+            let second_waker = make_counting_waker(Arc::clone(&stats));
+            let mut cx2 = TaskContext::from_waker(&second_waker);
+            assert_eq!(Pin::new(&mut fut).poll(&mut cx2), Poll::Ready(99));
+            drop(second_waker);
+            // 2 initial wakers + 1 promoted clone = 3 drops total.
+            assert_eq!(stats.drops.load(Ordering::SeqCst), 3);
         }
     }
 }
