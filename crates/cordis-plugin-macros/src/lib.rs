@@ -2083,7 +2083,7 @@ fn expand_cordis_service(
                                     ),
                                 );
                             };
-                            svc.dispatch_portable(&method, wire_codec, payload.as_slice()).await
+                            svc.dispatch_portable_aligned(&method, wire_codec, payload).await
                         }
                     },
                 )
@@ -2106,6 +2106,7 @@ fn expand_cordis_service(
     let mut ffi_client_methods = Vec::new();
     let mut portable_client_methods = Vec::new();
     let mut portable_dispatch_arms = Vec::new();
+    let mut portable_dispatch_aligned_arms = Vec::new();
     let mut service_report_methods: Vec<(String, proc_macro2::TokenStream)> = Vec::new();
 
     for item in &mut clean_trait.items {
@@ -2428,39 +2429,52 @@ fn expand_cordis_service(
                 ),
             ));
         }
-        let (portable_encode_args, portable_decode_args) = match portable_owned_tys.len() {
-            0 => (
-                quote! { <() as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&(), __codec) },
-                quote! {
-                    <() as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire(
-                        __cordis_codec,
-                        __cordis_args_bytes,
-                    )?;
-                },
-            ),
-            1 => {
-                let ty0 = &portable_owned_tys[0];
-                let enc0 = &portable_encode_exprs[0];
-                let pat0 = &arg_pats[0];
-                (
-                    quote! { <#ty0 as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&(#enc0), __codec) },
+        let (portable_encode_args, portable_decode_args, portable_decode_args_aligned) =
+            match portable_owned_tys.len() {
+                0 => (
+                    quote! { <() as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&(), __codec) },
                     quote! {
-                        let #pat0: #ty0 = <#ty0 as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire(__cordis_codec, __cordis_args_bytes)?;
+                        <() as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire(
+                            __cordis_codec,
+                            __cordis_args_bytes,
+                        )?;
                     },
-                )
-            }
-            _ => {
-                let tys = &portable_owned_tys;
-                let encs = &portable_encode_exprs;
-                let pats = &arg_pats;
-                (
-                    quote! { <(#(#tys),*) as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&(#(#encs),*), __codec) },
                     quote! {
-                        let (#(#pats),*): (#(#tys),*) = <(#(#tys),*) as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire(__cordis_codec, __cordis_args_bytes)?;
+                        <() as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire(
+                            __cordis_codec,
+                            __cordis_args_aligned.as_slice(),
+                        )?;
                     },
-                )
-            }
-        };
+                ),
+                1 => {
+                    let ty0 = &portable_owned_tys[0];
+                    let enc0 = &portable_encode_exprs[0];
+                    let pat0 = &arg_pats[0];
+                    (
+                        quote! { <#ty0 as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&(#enc0), __codec) },
+                        quote! {
+                            let #pat0: #ty0 = <#ty0 as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire(__cordis_codec, __cordis_args_bytes)?;
+                        },
+                        quote! {
+                            let #pat0: #ty0 = <#ty0 as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire_aligned(__cordis_codec, __cordis_args_aligned)?;
+                        },
+                    )
+                }
+                _ => {
+                    let tys = &portable_owned_tys;
+                    let encs = &portable_encode_exprs;
+                    let pats = &arg_pats;
+                    (
+                        quote! { <(#(#tys),*) as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&(#(#encs),*), __codec) },
+                        quote! {
+                            let (#(#pats),*): (#(#tys),*) = <(#(#tys),*) as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire(__cordis_codec, __cordis_args_bytes)?;
+                        },
+                        quote! {
+                            let (#(#pats),*): (#(#tys),*) = <(#(#tys),*) as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire(__cordis_codec, __cordis_args_aligned.as_slice())?;
+                        },
+                    )
+                }
+            };
 
         if is_async {
             // Rewrite user trait method to return `impl Future<Output = Ret> + Send`
@@ -2525,6 +2539,28 @@ fn expand_cordis_service(
                             ::core::result::Result::Ok(__encoded)
                         }
                     });
+                    portable_dispatch_aligned_arms.push(quote! {
+                        #method_name_str => {
+                            #portable_decode_args_aligned
+                            let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
+                            let mut __guard = ::core::option::Option::None;
+                            let __wire: ::cordis_plugin_sdk::PluginResult<::cordis_plugin_sdk::CordisStreamWireHandle> = match __res {
+                                ::core::result::Result::Ok(__rx) => match __rx.into_wire_handle_guarded(__cordis_codec) {
+                                    ::core::result::Result::Ok((__h, __g)) => {
+                                        __guard = ::core::option::Option::Some(__g);
+                                        ::core::result::Result::Ok(__h)
+                                    }
+                                    ::core::result::Result::Err(__e) => ::core::result::Result::Err(__e),
+                                },
+                                ::core::result::Result::Err(__e) => ::core::result::Result::Err(__e),
+                            };
+                            let __encoded = <::cordis_plugin_sdk::PluginResult<::cordis_plugin_sdk::CordisStreamWireHandle> as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__wire, __cordis_codec)?;
+                            if let ::core::option::Option::Some(__g) = __guard.take() {
+                                __g.disarm();
+                            }
+                            ::core::result::Result::Ok(__encoded)
+                        }
+                    });
                 } else {
                     portable_client_methods.push(quote! {
                         fn #method_ident<'__cordis>(
@@ -2550,6 +2586,16 @@ fn expand_cordis_service(
                     portable_dispatch_arms.push(quote! {
                         #method_name_str => {
                             #portable_decode_args
+                            let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
+                            let (__wire, __guard) = __res.into_wire_handle_guarded(__cordis_codec)?;
+                            let __encoded = <::cordis_plugin_sdk::CordisStreamWireHandle as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__wire, __cordis_codec)?;
+                            __guard.disarm();
+                            ::core::result::Result::Ok(__encoded)
+                        }
+                    });
+                    portable_dispatch_aligned_arms.push(quote! {
+                        #method_name_str => {
+                            #portable_decode_args_aligned
                             let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
                             let (__wire, __guard) = __res.into_wire_handle_guarded(__cordis_codec)?;
                             let __encoded = <::cordis_plugin_sdk::CordisStreamWireHandle as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__wire, __cordis_codec)?;
@@ -2595,6 +2641,13 @@ fn expand_cordis_service(
                 portable_dispatch_arms.push(quote! {
                     #method_name_str => {
                         #portable_decode_args
+                        let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
+                        <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__res, __cordis_codec)
+                    }
+                });
+                portable_dispatch_aligned_arms.push(quote! {
+                    #method_name_str => {
+                        #portable_decode_args_aligned
                         let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
                         <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__res, __cordis_codec)
                     }
@@ -2660,9 +2713,11 @@ fn expand_cordis_service(
                             if __cordis_data.is_null() {
                                 return ::core::result::Result::Err("null service endpoint data");
                             }
-                            let __cordis_state = ::std::sync::Arc::clone(unsafe {
-                                &*(__cordis_data as *const ::std::sync::Arc<#provider_state_ident>)
-                            });
+                            let __cordis_state = unsafe {
+                                let __ptr = __cordis_data as *const #provider_state_ident;
+                                ::std::sync::Arc::increment_strong_count(__ptr);
+                                ::std::sync::Arc::from_raw(__ptr)
+                            };
                             #(#ffi_callee_reconstruct)*
                             let __cordis_body = async move {
                                 let __cordis_perm = __cordis_state.host_perm.as_ref().map(|__p| __p.raw());
@@ -2804,6 +2859,13 @@ fn expand_cordis_service(
                     <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__res, __cordis_codec)
                 }
             });
+            portable_dispatch_aligned_arms.push(quote! {
+                #method_name_str => {
+                    #portable_decode_args_aligned
+                    let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*);
+                    <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__res, __cordis_codec)
+                }
+            });
 
             erased_methods.push(quote! {
                 fn #method_ident(&self, #(#arg_decls),*) -> #ret_ty;
@@ -2851,7 +2913,7 @@ fn expand_cordis_service(
                                 return ::core::result::Result::Err("invalid service endpoint or output slot");
                             }
                             let __cordis_state = unsafe {
-                                &*(__cordis_data as *const ::std::sync::Arc<#provider_state_ident>)
+                                &*(__cordis_data as *const #provider_state_ident)
                             };
                             let mut __cordis_res = ::core::option::Option::None;
                             {
@@ -3126,6 +3188,34 @@ fn expand_cordis_service(
                 })
             }
 
+            /// Dispatches a portable wire call from a 16-byte-aligned payload
+            /// buffer, avoiding realignment copies for single-argument payloads.
+            #[doc(hidden)]
+            pub fn dispatch_portable_aligned<'__cordis>(
+                &'__cordis self,
+                __cordis_method: &'__cordis str,
+                __cordis_codec: ::cordis_plugin_sdk::WireCodec,
+                __cordis_args_aligned: ::cordis_plugin_sdk::AlignedBytes16,
+            ) -> ::cordis_plugin_sdk::BoxFuture<
+                '__cordis,
+                ::core::result::Result<
+                    ::cordis_plugin_sdk::AlignedBytes16,
+                    ::cordis_plugin_sdk::PluginError,
+                >,
+            > {
+                ::std::boxed::Box::pin(async move {
+                    match __cordis_method {
+                        #(#portable_dispatch_aligned_arms,)*
+                        other => ::core::result::Result::Err(
+                            ::cordis_plugin_sdk::PluginError::with_code(
+                                "cordis/unknown-method",
+                                ::std::format!("unknown method `{other}` on service `{}`", #service_name),
+                            ),
+                        ),
+                    }
+                })
+            }
+
             #(#wrapper_methods)*
         }
 
@@ -3198,11 +3288,12 @@ fn expand_cordis_service(
                         if data.is_null() {
                             return ::core::ptr::null_mut();
                         }
-                        let arc = unsafe {
-                            &*(data as *const ::std::sync::Arc<#provider_state_ident>)
-                        };
-                        ::std::boxed::Box::into_raw(::std::boxed::Box::new(::std::sync::Arc::clone(arc)))
-                            as *mut ::core::ffi::c_void
+                        unsafe {
+                            ::std::sync::Arc::increment_strong_count(
+                                data as *const #provider_state_ident,
+                            );
+                        }
+                        data
                     })) {
                         ::core::result::Result::Ok(ptr) => ptr,
                         ::core::result::Result::Err(payload) => {
@@ -3217,8 +3308,8 @@ fn expand_cordis_service(
                         ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
                             if !data.is_null() {
                                 unsafe {
-                                    drop(::std::boxed::Box::from_raw(
-                                        data as *mut ::std::sync::Arc<#provider_state_ident>,
+                                    drop(::std::sync::Arc::from_raw(
+                                        data as *const #provider_state_ident,
                                     ));
                                 }
                             }
@@ -3251,8 +3342,7 @@ fn expand_cordis_service(
                     inner: self.inner,
                     host_perm: ::cordis_plugin_sdk::permissions::OwnedHostPermissionCheck::capture_current(),
                 });
-                let data = ::std::boxed::Box::into_raw(::std::boxed::Box::new(__cordis_state))
-                    as *mut ::core::ffi::c_void;
+                let data = ::std::sync::Arc::into_raw(__cordis_state) as *mut ::core::ffi::c_void;
                 let ep = ::std::boxed::Box::into_raw(::std::boxed::Box::new(#raw_endpoint_ident {
                     data,
                     vtable: &#vtable_static_ident as *const #vtable_ident,

@@ -105,11 +105,13 @@ fn decode_stream_item<T: CordisPortableCodec + 'static>(
 ) -> PluginResult<T> {
     if TypeId::of::<T>() == TypeId::of::<AlignedBytes16>() {
         crate::portable_codec::check_payload_size(bytes.as_slice())?;
-        let boxed: Box<dyn Any> = Box::new(bytes);
-        return boxed
-            .downcast::<T>()
-            .map(|b| *b)
-            .map_err(|_| PluginError::with_code("cordis/stream-type", "AlignedBytes16 cast failed"));
+        let mut slot = Some(bytes);
+        return (&mut slot as &mut dyn Any)
+            .downcast_mut::<Option<T>>()
+            .and_then(Option::take)
+            .ok_or_else(|| {
+                PluginError::with_code("cordis/stream-type", "AlignedBytes16 cast failed")
+            });
     }
     T::decode_wire_aligned(codec, bytes)
 }

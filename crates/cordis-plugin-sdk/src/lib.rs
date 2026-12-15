@@ -3325,16 +3325,6 @@ impl Context {
         F: Fn(u8, String, AlignedBytes16) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = PluginResult<AlignedBytes16>> + Send + 'static,
     {
-        type DynPortableHandler = Box<
-            dyn Fn(
-                    u8,
-                    String,
-                    AlignedBytes16,
-                ) -> Pin<Box<dyn Future<Output = PluginResult<AlignedBytes16>> + Send>>
-                + Send
-                + Sync,
-        >;
-
         let host_perm = match &self.backend {
             #[cfg(feature = "host-static")]
             ContextBackend::Core { .. } => None,
@@ -3343,13 +3333,10 @@ impl Context {
                     .and_then(crate::permissions::OwnedHostPermissionCheck::from_raw)
             }
         };
-        let boxed: DynPortableHandler = Box::new(move |codec, method, payload| {
-            Box::pin(handler(codec, method, payload))
-        });
         let (raw_state, trampoline, drop_state) = crate::__private::make_portable_endpoint(
-            boxed,
+            handler,
             host_perm,
-            |h, codec, method, payload| (h)(codec, method, payload),
+            |h, codec, method, payload| h(codec, method, payload),
         );
 
         match &self.backend {
@@ -4052,23 +4039,42 @@ impl Context {
         Fut: Future<Output = PluginResult> + Send + 'static,
     {
         let handler = Arc::new(handler);
-        self.register_bridged_event(
-            E::NAME,
-            cordis_plugin_abi::c_abi_v1::ROLE_OBSERVER,
-            listener_options_flags(options),
-            SERDE_EVENT_CODEC_MASK,
-            move |codec: u8, payload: AlignedBytes16, _next| {
-                let handler = Arc::clone(&handler);
-                async move {
-                    let args: E::Args = decode_serde_event(codec, &payload)?;
-                    handler(args).await?;
-                    Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
-                        codec,
-                        payload: cordis_plugin_abi::stabby_v1::AbiOwnedBytes::EMPTY,
-                    })
-                }
-            },
-        )
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, .. } => {
+                let listener = cordis_core::event::observer(
+                    move |_ctx: cordis_core::Context,
+                          payload: cordis_core::event::OpaqueWirePayload| {
+                        let handler = Arc::clone(&handler);
+                        async move {
+                            let wire_codec = wire_codec_from_mask(payload.codec)?;
+                            let aligned = AlignedBytes16::from_wire_bytes(payload.bytes);
+                            let args: E::Args =
+                                decode_serde_event(wire_codec.to_abi_tag(), aligned.as_slice())?;
+                            handler(args).await
+                        }
+                    },
+                );
+                register_core_wire_listener(inner, E::NAME, SERDE_EVENT_CODEC_MASK, listener, options)
+            }
+            ContextBackend::Stabby(_) => self.register_bridged_event(
+                E::NAME,
+                cordis_plugin_abi::c_abi_v1::ROLE_OBSERVER,
+                listener_options_flags(options),
+                SERDE_EVENT_CODEC_MASK,
+                move |codec: u8, payload: AlignedBytes16, _next| {
+                    let handler = Arc::clone(&handler);
+                    async move {
+                        let args: E::Args = decode_serde_event(codec, &payload)?;
+                        handler(args).await?;
+                        Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
+                            codec,
+                            payload: cordis_plugin_abi::stabby_v1::AbiOwnedBytes::EMPTY,
+                        })
+                    }
+                },
+            ),
+        }
     }
 
     /// Registers a synchronous cross-boundary `Observer` event listener.
@@ -4209,29 +4215,53 @@ impl Context {
         Fut: Future<Output = PluginResult> + Send + 'static,
     {
         let handler = Arc::new(handler);
-        self.register_bridged_event(
-            E::NAME,
-            cordis_plugin_abi::c_abi_v1::ROLE_OBSERVER,
-            listener_options_flags(options),
-            PORTABLE_EVENT_CODEC_MASK,
-            move |codec: u8, payload: AlignedBytes16, _next| {
-                let handler = Arc::clone(&handler);
-                async move {
-                    let wire_codec = WireCodec::from_abi_tag(codec).ok_or_else(|| {
-                        PluginError::with_code(
-                            cordis_plugin_abi::c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED,
-                            format!("unsupported portable event codec tag {codec}"),
-                        )
-                    })?;
-                    let args: E::Args = E::Args::decode_wire_aligned(wire_codec, payload)?;
-                    handler(args).await?;
-                    Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
-                        codec,
-                        payload: cordis_plugin_abi::stabby_v1::AbiOwnedBytes::EMPTY,
-                    })
-                }
-            },
-        )
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, .. } => {
+                let listener = cordis_core::event::observer(
+                    move |_ctx: cordis_core::Context,
+                          payload: cordis_core::event::OpaqueWirePayload| {
+                        let handler = Arc::clone(&handler);
+                        async move {
+                            let wire_codec = wire_codec_from_mask(payload.codec)?;
+                            let aligned = AlignedBytes16::from_wire_bytes(payload.bytes);
+                            let args: E::Args = E::Args::decode_wire_aligned(wire_codec, aligned)?;
+                            handler(args).await
+                        }
+                    },
+                );
+                register_core_wire_listener(
+                    inner,
+                    E::NAME,
+                    PORTABLE_EVENT_CODEC_MASK,
+                    listener,
+                    options,
+                )
+            }
+            ContextBackend::Stabby(_) => self.register_bridged_event(
+                E::NAME,
+                cordis_plugin_abi::c_abi_v1::ROLE_OBSERVER,
+                listener_options_flags(options),
+                PORTABLE_EVENT_CODEC_MASK,
+                move |codec: u8, payload: AlignedBytes16, _next| {
+                    let handler = Arc::clone(&handler);
+                    async move {
+                        let wire_codec = WireCodec::from_abi_tag(codec).ok_or_else(|| {
+                            PluginError::with_code(
+                                cordis_plugin_abi::c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED,
+                                format!("unsupported portable event codec tag {codec}"),
+                            )
+                        })?;
+                        let args: E::Args = E::Args::decode_wire_aligned(wire_codec, payload)?;
+                        handler(args).await?;
+                        Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
+                            codec,
+                            payload: cordis_plugin_abi::stabby_v1::AbiOwnedBytes::EMPTY,
+                        })
+                    }
+                },
+            ),
+        }
     }
 
     /// Registers a synchronous multi-codec `Observer` listener for
@@ -4269,28 +4299,62 @@ impl Context {
         Fut: Future<Output = PluginResult<Option<E::Output>>> + Send + 'static,
     {
         let handler = Arc::new(handler);
-        self.register_bridged_event(
-            E::NAME,
-            cordis_plugin_abi::c_abi_v1::ROLE_RESPONDER,
-            listener_options_flags(options),
-            SERDE_EVENT_CODEC_MASK,
-            move |codec: u8, payload: AlignedBytes16, _next| {
-                let handler = Arc::clone(&handler);
-                async move {
-                    let args: E::Args = decode_serde_event(codec, &payload)?;
-                    match handler(args).await? {
-                        Some(out) => {
-                            let bytes = encode_serde_event(codec, &out)?;
-                            Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
-                                codec,
-                                payload: cordis_plugin_abi::stabby_v1::AbiOwnedBytes::from_vec(bytes),
-                            })
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, .. } => {
+                let listener = cordis_core::event::responder::<cordis_core::event::WireEvent, _>(
+                    move |_ctx: cordis_core::Context,
+                          payload: cordis_core::event::OpaqueWirePayload| {
+                        let handler = Arc::clone(&handler);
+                        async move {
+                            let wire_codec = wire_codec_from_mask(payload.codec)?;
+                            let codec_tag = wire_codec.to_abi_tag();
+                            let aligned = AlignedBytes16::from_wire_bytes(payload.bytes);
+                            let args: E::Args = decode_serde_event(codec_tag, aligned.as_slice())?;
+                            match handler(args).await? {
+                                Some(out) => {
+                                    let bytes = encode_serde_event(codec_tag, &out)?;
+                                    Ok::<_, PluginError>(Some(
+                                        cordis_core::event::OpaqueWirePayload {
+                                            codec: payload.codec,
+                                            bytes: AlignedBytes16::from_vec(bytes)
+                                                .into_wire_bytes(),
+                                            origin_tag: payload.origin_tag,
+                                        },
+                                    ))
+                                }
+                                None => Ok(None),
+                            }
                         }
-                        None => Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss),
+                    },
+                );
+                register_core_wire_listener(inner, E::NAME, SERDE_EVENT_CODEC_MASK, listener, options)
+            }
+            ContextBackend::Stabby(_) => self.register_bridged_event(
+                E::NAME,
+                cordis_plugin_abi::c_abi_v1::ROLE_RESPONDER,
+                listener_options_flags(options),
+                SERDE_EVENT_CODEC_MASK,
+                move |codec: u8, payload: AlignedBytes16, _next| {
+                    let handler = Arc::clone(&handler);
+                    async move {
+                        let args: E::Args = decode_serde_event(codec, &payload)?;
+                        match handler(args).await? {
+                            Some(out) => {
+                                let bytes = encode_serde_event(codec, &out)?;
+                                Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
+                                    codec,
+                                    payload: cordis_plugin_abi::stabby_v1::AbiOwnedBytes::from_vec(
+                                        bytes,
+                                    ),
+                                })
+                            }
+                            None => Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss),
+                        }
                     }
-                }
-            },
-        )
+                },
+            ),
+        }
     }
 
     /// Registers a synchronous cross-boundary `Responder` event listener.
@@ -4327,24 +4391,49 @@ impl Context {
         Fut: Future<Output = PluginResult<E::Args>> + Send + 'static,
     {
         let handler = Arc::new(handler);
-        self.register_bridged_event(
-            E::NAME,
-            cordis_plugin_abi::c_abi_v1::ROLE_MAPPER,
-            listener_options_flags(options),
-            SERDE_EVENT_CODEC_MASK,
-            move |codec: u8, payload: AlignedBytes16, _next| {
-                let handler = Arc::clone(&handler);
-                async move {
-                    let args: E::Args = decode_serde_event(codec, &payload)?;
-                    let mapped = handler(args).await?;
-                    let bytes = encode_serde_event(codec, &mapped)?;
-                    Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
-                        codec,
-                        payload: cordis_plugin_abi::stabby_v1::AbiOwnedBytes::from_vec(bytes),
-                    })
-                }
-            },
-        )
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, .. } => {
+                let listener = cordis_core::event::mapper::<cordis_core::event::WireEvent, _>(
+                    move |_ctx: cordis_core::Context,
+                          payload: cordis_core::event::OpaqueWirePayload| {
+                        let handler = Arc::clone(&handler);
+                        async move {
+                            let wire_codec = wire_codec_from_mask(payload.codec)?;
+                            let codec_tag = wire_codec.to_abi_tag();
+                            let aligned = AlignedBytes16::from_wire_bytes(payload.bytes);
+                            let args: E::Args = decode_serde_event(codec_tag, aligned.as_slice())?;
+                            let mapped = handler(args).await?;
+                            let bytes = encode_serde_event(codec_tag, &mapped)?;
+                            Ok::<_, PluginError>(cordis_core::event::OpaqueWirePayload {
+                                codec: payload.codec,
+                                bytes: AlignedBytes16::from_vec(bytes).into_wire_bytes(),
+                                origin_tag: payload.origin_tag,
+                            })
+                        }
+                    },
+                );
+                register_core_wire_listener(inner, E::NAME, SERDE_EVENT_CODEC_MASK, listener, options)
+            }
+            ContextBackend::Stabby(_) => self.register_bridged_event(
+                E::NAME,
+                cordis_plugin_abi::c_abi_v1::ROLE_MAPPER,
+                listener_options_flags(options),
+                SERDE_EVENT_CODEC_MASK,
+                move |codec: u8, payload: AlignedBytes16, _next| {
+                    let handler = Arc::clone(&handler);
+                    async move {
+                        let args: E::Args = decode_serde_event(codec, &payload)?;
+                        let mapped = handler(args).await?;
+                        let bytes = encode_serde_event(codec, &mapped)?;
+                        Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
+                            codec,
+                            payload: cordis_plugin_abi::stabby_v1::AbiOwnedBytes::from_vec(bytes),
+                        })
+                    }
+                },
+            ),
+        }
     }
 
     /// Registers a synchronous cross-boundary `Mapper` event listener.
@@ -4382,27 +4471,62 @@ impl Context {
         Fut: Future<Output = PluginResult<E::Output>> + Send + 'static,
     {
         let handler = Arc::new(handler);
-        self.register_bridged_event(
-            E::NAME,
-            cordis_plugin_abi::c_abi_v1::ROLE_AROUND,
-            listener_options_flags(options),
-            SERDE_EVENT_CODEC_MASK,
-            move |codec: u8, payload: AlignedBytes16, next| {
-                let handler = Arc::clone(&handler);
-                async move {
-                    let args: E::Args = decode_serde_event(codec, &payload)?;
-                    let sdk_next = next.ok_or_else(|| {
-                        PluginError::with_code("cordis/event-around", "missing next continuation")
-                    })?;
-                    let out = handler(args, SdkNext::new(sdk_next, codec)).await?;
-                    let bytes = encode_serde_event(codec, &out)?;
-                    Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
-                        codec,
-                        payload: cordis_plugin_abi::stabby_v1::AbiOwnedBytes::from_vec(bytes),
-                    })
-                }
-            },
-        )
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, .. } => {
+                let listener = cordis_core::event::around::<cordis_core::event::WireEvent, _>(
+                    move |_ctx: cordis_core::Context,
+                          payload: cordis_core::event::OpaqueWirePayload,
+                          next: cordis_core::event::Next<cordis_core::event::WireEvent>| {
+                        let handler = Arc::clone(&handler);
+                        async move {
+                            let wire_codec = wire_codec_from_mask(payload.codec)?;
+                            let codec_tag = wire_codec.to_abi_tag();
+                            let aligned = AlignedBytes16::from_wire_bytes(payload.bytes);
+                            let args: E::Args = decode_serde_event(codec_tag, aligned.as_slice())?;
+                            let sdk_next = SdkNext::from_core(
+                                next,
+                                codec_tag,
+                                payload.codec,
+                                payload.origin_tag,
+                            );
+                            let out = handler(args, sdk_next).await?;
+                            let bytes = encode_serde_event(codec_tag, &out)?;
+                            Ok::<_, PluginError>(cordis_core::event::OpaqueWirePayload {
+                                codec: payload.codec,
+                                bytes: AlignedBytes16::from_vec(bytes).into_wire_bytes(),
+                                origin_tag: payload.origin_tag,
+                            })
+                        }
+                    },
+                );
+                register_core_wire_listener(inner, E::NAME, SERDE_EVENT_CODEC_MASK, listener, options)
+            }
+            ContextBackend::Stabby(_) => self.register_bridged_event(
+                E::NAME,
+                cordis_plugin_abi::c_abi_v1::ROLE_AROUND,
+                listener_options_flags(options),
+                SERDE_EVENT_CODEC_MASK,
+                move |codec: u8, payload: AlignedBytes16, next| {
+                    let handler = Arc::clone(&handler);
+                    async move {
+                        let args: E::Args = decode_serde_event(codec, &payload)?;
+                        let sdk_next = next.ok_or_else(|| {
+                            PluginError::with_code(
+                                "cordis/event-around",
+                                "missing next continuation",
+                            )
+                        })?;
+                        let out = handler(args, SdkNext::new(sdk_next, codec)).await?;
+                        let bytes = encode_serde_event(codec, &out)?;
+                        Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
+                            codec,
+                            payload: cordis_plugin_abi::stabby_v1::AbiOwnedBytes::from_vec(bytes),
+                        })
+                    }
+                },
+            ),
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -4463,42 +4587,10 @@ impl Context {
         self.run_event_with_codec_retry(E::NAME, SERDE_EVENT_CODEC_MASK, |codec| {
             let args = &args;
             async move {
-                let payload = encode_serde_event(codec, args)?;
-                let status = match &self.backend {
-                    #[cfg(feature = "host-static")]
-                    ContextBackend::Core { inner, .. } => {
-                        let bridge = inner
-                            .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
-                            .map_err(|e| {
-                                PluginError::with_code("cordis/bridge-missing", e.to_string())
-                            })?;
-                        bridge
-                            .ops()
-                            .emit_event(inner, E::NAME, scoped, codec, payload)
-                            .await
-                    }
-                    ContextBackend::Stabby(host) => {
-                        let Some(vtable) = (unsafe { host_vtable(host) }) else {
-                            return Err(PluginError::with_code(
-                                "cordis/invalid-host",
-                                "null host vtable",
-                            ));
-                        };
-                        (vtable.emit_event)(
-                            host.host_data,
-                            E::NAME.as_ptr(),
-                            E::NAME.len(),
-                            u8::from(scoped),
-                            codec,
-                            payload.as_ptr(),
-                            payload.len(),
-                            0u8,
-                            0u64,
-                        )
-                        .await
-                    }
-                };
-                abi_status_to_result(status)
+                let wire_codec = wire_codec_from_abi_tag(codec)?;
+                let payload = AlignedBytes16::from_vec(encode_serde_event(codec, args)?);
+                self.emit_wire_tagged(E::NAME, scoped, wire_codec, payload, None)
+                    .await
             }
         })
         .await
@@ -4563,44 +4655,15 @@ impl Context {
         self.run_event_with_codec_retry(E::NAME, SERDE_EVENT_CODEC_MASK, |codec| {
             let args = &args;
             async move {
-                let payload = encode_serde_event(codec, args)?;
-                let res = match &self.backend {
-                    #[cfg(feature = "host-static")]
-                    ContextBackend::Core { inner, .. } => {
-                        let bridge = inner
-                            .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
-                            .map_err(|e| {
-                                PluginError::with_code("cordis/bridge-missing", e.to_string())
-                            })?;
-                        bridge
-                            .ops()
-                            .query_event(inner, E::NAME, scoped, codec, payload)
-                            .await
-                    }
-                    ContextBackend::Stabby(host) => {
-                        let Some(vtable) = (unsafe { host_vtable(host) }) else {
-                            return Err(PluginError::with_code(
-                                "cordis/invalid-host",
-                                "null host vtable",
-                            ));
-                        };
-                        (vtable.query_event)(
-                            host.host_data,
-                            E::NAME.as_ptr(),
-                            E::NAME.len(),
-                            u8::from(scoped),
-                            codec,
-                            payload.as_ptr(),
-                            payload.len(),
-                            0u8,
-                            0u64,
-                        )
-                        .await
-                    }
-                };
-                match abi_bytes_to_aligned(res)? {
+                let wire_codec = wire_codec_from_abi_tag(codec)?;
+                let payload = AlignedBytes16::from_vec(encode_serde_event(codec, args)?);
+                match self
+                    .query_wire_tagged(E::NAME, scoped, wire_codec, payload, None)
+                    .await?
+                {
                     Some((resp_codec, aligned)) => {
-                        let out: E::Output = decode_serde_event(resp_codec, aligned.as_slice())?;
+                        let out: E::Output =
+                            decode_serde_event(resp_codec.to_abi_tag(), aligned.as_slice())?;
                         Ok(event::QueryOutcome::Answer(out))
                     }
                     None => Ok(event::QueryOutcome::Miss),
@@ -4623,50 +4686,12 @@ impl Context {
         self.run_event_with_codec_retry(E::NAME, SERDE_EVENT_CODEC_MASK, |codec| {
             let args = &args;
             async move {
-                let payload = encode_serde_event(codec, args)?;
-                let res = match &self.backend {
-                    #[cfg(feature = "host-static")]
-                    ContextBackend::Core { inner, .. } => {
-                        let bridge = inner
-                            .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
-                            .map_err(|e| {
-                                PluginError::with_code("cordis/bridge-missing", e.to_string())
-                            })?;
-                        bridge
-                            .ops()
-                            .waterfall_event(inner, E::NAME, scoped, codec, payload)
-                            .await
-                    }
-                    ContextBackend::Stabby(host) => {
-                        let Some(vtable) = (unsafe { host_vtable(host) }) else {
-                            return Err(PluginError::with_code(
-                                "cordis/invalid-host",
-                                "null host vtable",
-                            ));
-                        };
-                        (vtable.waterfall_event)(
-                            host.host_data,
-                            E::NAME.as_ptr(),
-                            E::NAME.len(),
-                            u8::from(scoped),
-                            codec,
-                            payload.as_ptr(),
-                            payload.len(),
-                            0u8,
-                            0u64,
-                        )
-                        .await
-                    }
-                };
-                match abi_bytes_to_aligned(res)? {
-                    Some((resp_codec, aligned)) => {
-                        decode_serde_event(resp_codec, aligned.as_slice())
-                    }
-                    None => Err(PluginError::with_code(
-                        "cordis/event-miss",
-                        "waterfall returned miss",
-                    )),
-                }
+                let wire_codec = wire_codec_from_abi_tag(codec)?;
+                let payload = AlignedBytes16::from_vec(encode_serde_event(codec, args)?);
+                let (resp_codec, aligned) = self
+                    .waterfall_wire_tagged(E::NAME, scoped, wire_codec, payload, None)
+                    .await?;
+                decode_serde_event(resp_codec.to_abi_tag(), aligned.as_slice())
             }
         })
         .await
@@ -5464,11 +5489,59 @@ impl Drop for RawNextInvoker {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn wire_codec_from_abi_tag(codec: u8) -> PluginResult<WireCodec> {
+    WireCodec::from_abi_tag(codec).ok_or_else(|| {
+        PluginError::with_code(
+            cordis_plugin_abi::c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED,
+            format!("unsupported event codec tag {codec}"),
+        )
+    })
+}
+
+#[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+fn wire_codec_from_mask(mask: u8) -> PluginResult<WireCodec> {
+    WireCodec::select_from_mask(mask).ok_or_else(|| {
+        PluginError::with_code(
+            cordis_plugin_abi::c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED,
+            format!("unsupported wire event codec bitmask {mask}"),
+        )
+    })
+}
+
+#[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+fn register_core_wire_listener<L>(
+    inner: &cordis_core::Context,
+    event_name: &str,
+    codec_mask: u8,
+    listener: L,
+    options: event::ListenerOptions,
+) -> Result<(), PluginError>
+where
+    L: cordis_core::event::Listener<cordis_core::event::WireEvent>,
+{
+    inner
+        .on_wire_with(event_name, codec_mask, listener, options)
+        .map(|_| ())
+        .map_err(|e| PluginError::with_code("cordis/event-register", e.to_string()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum SdkNextInner {
+    #[cfg(feature = "host-static")]
+    Core {
+        next: cordis_core::event::Next<cordis_core::event::WireEvent>,
+        codec_bit: u8,
+        origin_tag: Option<u64>,
+    },
+    Stabby(RawNextInvoker),
+}
+
 /// Single-use continuation handle passed to cross-boundary `Around` event
 /// listeners registered via [`Context::on_around`].
 #[cfg(not(target_arch = "wasm32"))]
 pub struct SdkNext<E: event::Event> {
-    raw: RawNextInvoker,
+    inner: SdkNextInner,
     codec: u8,
     _marker: core::marker::PhantomData<fn(E::Args) -> E::Output>,
 }
@@ -5477,28 +5550,68 @@ pub struct SdkNext<E: event::Event> {
 impl<E: event::Event> SdkNext<E> {
     fn new(raw: RawNextInvoker, codec: u8) -> Self {
         Self {
-            raw,
+            inner: SdkNextInner::Stabby(raw),
+            codec,
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    #[cfg(feature = "host-static")]
+    fn from_core(
+        next: cordis_core::event::Next<cordis_core::event::WireEvent>,
+        codec: u8,
+        codec_bit: u8,
+        origin_tag: Option<u64>,
+    ) -> Self {
+        Self {
+            inner: SdkNextInner::Core {
+                next,
+                codec_bit,
+                origin_tag,
+            },
             codec,
             _marker: core::marker::PhantomData,
         }
     }
 
     /// Invokes the remainder of the waterfall pipeline with `args`.
-    pub async fn call(mut self, args: E::Args) -> PluginResult<E::Output>
+    pub async fn call(self, args: E::Args) -> PluginResult<E::Output>
     where
         E::Args: serde::Serialize,
         E::Output: serde::de::DeserializeOwned,
     {
         let payload = encode_serde_event(self.codec, &args)?;
-        let ctx = core::mem::replace(&mut self.raw.ctx, core::ptr::null_mut());
-        self.raw.drop_next = None;
-        let res = (self.raw.call)(ctx, self.codec, payload.as_ptr(), payload.len()).await;
-        match abi_bytes_to_aligned(res)? {
-            Some((codec, aligned)) => decode_serde_event(codec, aligned.as_slice()),
-            None => Err(PluginError::with_code(
-                "cordis/event-miss",
-                "waterfall continuation returned miss",
-            )),
+        match self.inner {
+            #[cfg(feature = "host-static")]
+            SdkNextInner::Core {
+                next,
+                codec_bit,
+                origin_tag,
+            } => {
+                let out = next
+                    .call(cordis_core::event::OpaqueWirePayload {
+                        codec: codec_bit,
+                        bytes: AlignedBytes16::from_vec(payload).into_wire_bytes(),
+                        origin_tag,
+                    })
+                    .await
+                    .map_err(|e| PluginError::with_code("cordis/event-around", e.to_string()))?;
+                let out_codec = wire_codec_from_mask(out.codec)?;
+                let aligned = AlignedBytes16::from_wire_bytes(out.bytes);
+                decode_serde_event(out_codec.to_abi_tag(), aligned.as_slice())
+            }
+            SdkNextInner::Stabby(mut raw) => {
+                let ctx = core::mem::replace(&mut raw.ctx, core::ptr::null_mut());
+                raw.drop_next = None;
+                let res = (raw.call)(ctx, self.codec, payload.as_ptr(), payload.len()).await;
+                match abi_bytes_to_aligned(res)? {
+                    Some((codec, aligned)) => decode_serde_event(codec, aligned.as_slice()),
+                    None => Err(PluginError::with_code(
+                        "cordis/event-miss",
+                        "waterfall continuation returned miss",
+                    )),
+                }
+            }
         }
     }
 }
