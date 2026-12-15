@@ -232,10 +232,13 @@ pub fn register_service_callback(handler: WasmServiceHandler) -> u32 {
 
 /// Remove a previously registered guest-side Portable Service handler.
 pub fn unregister_service_callback(callback_id: u32) {
-    let mut map = service_callbacks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    map.remove(&callback_id);
+    let removed = {
+        let mut map = service_callbacks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(&callback_id)
+    };
+    drop(removed);
 }
 
 /// Register a guest-side Event listener handler and return its `callback_id`.
@@ -248,8 +251,11 @@ pub fn register_event_callback(handler: WasmEventHandler) -> u32 {
 
 /// Remove a previously registered guest-side Event listener handler.
 pub fn unregister_event_callback(callback_id: u32) {
-    let mut map = event_callbacks().lock().unwrap_or_else(|e| e.into_inner());
-    map.remove(&callback_id);
+    let removed = {
+        let mut map = event_callbacks().lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&callback_id)
+    };
+    drop(removed);
 }
 
 /// Register a guest-local async cleanup closure to be drained on `dispose`.
@@ -386,14 +392,18 @@ pub async fn drain_cleanups_async() {
     for cleanup in cleanups.into_iter().rev() {
         cleanup().await;
     }
-    service_callbacks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    event_callbacks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    let services = {
+        let mut map = service_callbacks()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *map)
+    };
+    let events = {
+        let mut map = event_callbacks().lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *map)
+    };
+    drop(services);
+    drop(events);
 }
 
 /// Synchronously drain all guest-local cleanups during WIT `guest::dispose`.

@@ -552,3 +552,103 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
     .unwrap();
     assert_eq!(fiber_hits.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn waterfall_with_wire_codec_enforces_wire_prefix_codec_mask() {
+    struct PrefixedWaterfallEvent;
+    impl cordis_core::event::Event for PrefixedWaterfallEvent {
+        const NAME: &'static str = "wf/transform";
+        type Args = u32;
+        type Output = u32;
+    }
+
+    let root = Context::new();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_cb = hits.clone();
+    let _reg = root
+        .on_wire_prefix_with(
+            "wf/",
+            0b0000_0001,
+            move |_ctx, _name, payload| {
+                hits_cb.fetch_add(1, Ordering::SeqCst);
+                async move { Ok::<_, Infallible>(Some(payload)) }
+            },
+            ListenerOptions::default().once(),
+        )
+        .unwrap();
+
+    let bad_transcoder = cordis_core::event::WireTranscoder::<u32, u32>::new(
+        |v: &u32| {
+            Ok::<_, Infallible>(OpaqueWirePayload {
+                codec: 0b0000_0010,
+                bytes: WireBytes::Shared(Arc::from(v.to_le_bytes().as_slice())),
+                origin_tag: None,
+            })
+        },
+        |w: OpaqueWirePayload| Ok::<_, Infallible>(u32::from_le_bytes(w.bytes.as_slice().try_into().unwrap())),
+        |v: &u32| {
+            Ok::<_, Infallible>(OpaqueWirePayload {
+                codec: 0b0000_0010,
+                bytes: WireBytes::Shared(Arc::from(v.to_le_bytes().as_slice())),
+                origin_tag: None,
+            })
+        },
+        |w: OpaqueWirePayload| Ok::<_, Infallible>(u32::from_le_bytes(w.bytes.as_slice().try_into().unwrap())),
+    );
+
+    let err = root
+        .waterfall_with_wire_codec::<PrefixedWaterfallEvent, _, _, Infallible>(
+            Routing::Unscoped,
+            7,
+            bad_transcoder,
+            |x| async move { Ok(x + 1) },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DispatchError::WireCodecUnsupported {
+                incoming_codec: 0b0000_0010,
+                bucket_codec_mask: 0b0000_0001,
+            }
+        ),
+        "expected WireCodecUnsupported, got {err:?}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "mismatched codec must not invoke WirePrefix hook"
+    );
+
+    // Because the rejected codec did not consume the `once` hook, a matching codec succeeds.
+    let good_transcoder = cordis_core::event::WireTranscoder::<u32, u32>::new(
+        |v: &u32| {
+            Ok::<_, Infallible>(OpaqueWirePayload {
+                codec: 0b0000_0001,
+                bytes: WireBytes::Shared(Arc::from(v.to_le_bytes().as_slice())),
+                origin_tag: None,
+            })
+        },
+        |w: OpaqueWirePayload| Ok::<_, Infallible>(u32::from_le_bytes(w.bytes.as_slice().try_into().unwrap())),
+        |v: &u32| {
+            Ok::<_, Infallible>(OpaqueWirePayload {
+                codec: 0b0000_0001,
+                bytes: WireBytes::Shared(Arc::from(v.to_le_bytes().as_slice())),
+                origin_tag: None,
+            })
+        },
+        |w: OpaqueWirePayload| Ok::<_, Infallible>(u32::from_le_bytes(w.bytes.as_slice().try_into().unwrap())),
+    );
+    let out = root
+        .waterfall_with_wire_codec::<PrefixedWaterfallEvent, _, _, Infallible>(
+            Routing::Unscoped,
+            7,
+            good_transcoder,
+            |x| async move { Ok(x + 1) },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out, 8);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}

@@ -210,9 +210,26 @@ fn stream_contract() -> PortableContract {
 /// generation-scoped `effect_sync` cleanup directly onto the owning Fiber so
 /// Fiber disposal/restart still deterministically tears down the stream, and
 /// disarm the effect on explicit early close to prevent effect accumulation.
+/// Cache of one shared `PortableCapabilityOwned` per Fiber generation so
+/// opening and closing streams on reentrant domains (Static / Stabby) is O(1)
+/// in `PortableCapabilityOccurrence` and Fiber disposables instead of leaking
+/// a new capability occurrence per stream.
+struct FiberCapabilityEntry {
+    token: u64,
+    capability: PortableCapabilityOwned,
+}
+
+static FIBER_STREAM_CAPABILITIES: OnceLock<
+    Mutex<HashMap<cordis_core::FiberId, FiberCapabilityEntry>>,
+> = OnceLock::new();
+static NEXT_FIBER_CAP_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn fiber_stream_capabilities() -> &'static Mutex<HashMap<cordis_core::FiberId, FiberCapabilityEntry>> {
+    FIBER_STREAM_CAPABILITIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub(crate) enum CoreStreamAnchor {
     Portable {
-        _capability: PortableCapabilityOwned,
         _tx: PortableStreamSender,
         _rx: PortableStreamReceiver,
     },
@@ -245,17 +262,80 @@ impl CoreStreamAnchor {
         Self::open_on_foreign_context(&fctx, initial_credit, on_close)
     }
 
-    pub(crate) fn open_on_foreign_context(
+    pub(crate) fn open_generation_effect(
         ctx: &ForeignContext,
-        initial_credit: usize,
         on_close: Box<dyn FnOnce() + Send + Sync>,
     ) -> Result<Self, CordisStreamError> {
+        let on_close = Arc::new(Mutex::new(Some(on_close)));
+        let effect = ctx
+            .core_context()
+            .effect_sync(move || {
+                if let Some(f) = on_close.lock().take() {
+                    f();
+                }
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .map_err(|_| {
+                CordisStreamError::Capability(PortableCapabilityError::StaleGeneration)
+            })?;
+        Ok(Self::GenerationEffect {
+            effect: Some(effect),
+        })
+    }
+
+    fn borrow_or_issue_shared_capability(
+        ctx: &ForeignContext,
+    ) -> Result<cordis_core::__internal::PortableCapabilityRef, CordisStreamError> {
+        let fiber_id = ctx
+            .fiber_projection()
+            .map_err(|_| CordisStreamError::Capability(PortableCapabilityError::StaleGeneration))?
+            .fiber_id()
+            .clone();
+        // Fast path: borrow the cached capability for this Fiber generation.
+        {
+            let cache = fiber_stream_capabilities().lock();
+            if let Some(entry) = cache.get(&fiber_id)
+                && let Ok(cap_ref) = ctx.borrow_portable_capability(&entry.capability)
+            {
+                return Ok(cap_ref);
+            }
+        }
+        // Slow path: issue one capability for this generation and register a
+        // generation-scoped cleanup to evict the cache entry on disposal/restart.
         let capability = ctx.issue_portable_capability(
             stream_contract(),
             Arc::new(|packet| Box::pin(async move { Ok(packet) }))
                 as Arc<dyn PortableCapabilityEndpoint>,
         )?;
         let cap_ref = ctx.borrow_portable_capability(&capability)?;
+        let token = NEXT_FIBER_CAP_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let cleanup_fiber = fiber_id.clone();
+        let _ = ctx.core_context().effect_sync(move || {
+            let removed = {
+                let mut cache = fiber_stream_capabilities().lock();
+                if cache.get(&cleanup_fiber).is_some_and(|e| e.token == token) {
+                    cache.remove(&cleanup_fiber)
+                } else {
+                    None
+                }
+            };
+            drop(removed);
+            Ok::<(), std::convert::Infallible>(())
+        });
+        let previous = {
+            let mut cache = fiber_stream_capabilities().lock();
+            cache.insert(fiber_id, FiberCapabilityEntry { token, capability })
+        };
+        drop(previous);
+        Ok(cap_ref)
+    }
+
+    pub(crate) fn open_on_foreign_context(
+        ctx: &ForeignContext,
+        initial_credit: usize,
+        on_close: Box<dyn FnOnce() + Send + Sync>,
+    ) -> Result<Self, CordisStreamError> {
+        let cap_ref = Self::borrow_or_issue_shared_capability(ctx)?;
         let on_close = Arc::new(Mutex::new(Some(on_close)));
         let on_close_portable = Arc::clone(&on_close);
         let cleanup = PortableCapabilityCleanup::new(move || {
@@ -268,11 +348,7 @@ impl CoreStreamAnchor {
             }
         });
         match cap_ref.open_stream_with_cleanup(initial_credit, cleanup) {
-            Ok((tx, rx)) => Ok(Self::Portable {
-                _capability: capability,
-                _tx: tx,
-                _rx: rx,
-            }),
+            Ok((tx, rx)) => Ok(Self::Portable { _tx: tx, _rx: rx }),
             Err(PortableCapabilityError::ExecutionDomainReentryUnsupported) => {
                 // Serialized executors (e.g. Wasmtime) cannot borrow a capability
                 // back into their own generation; bind a generation-scoped cleanup
@@ -827,6 +903,27 @@ impl HostStreamRegistry {
         initial_credit: u32,
         limits: CordisStreamLimits,
     ) -> Result<(u64, u64), CordisStreamError> {
+        self.open_wire_stream_inner(ctx, initial_credit, limits, false)
+    }
+
+    /// Open a generation-bound wire stream for a serialized execution domain
+    /// (such as Wasmtime) without issuing a doomed `PortableCapabilityOwned`.
+    pub(crate) fn open_wire_stream_for_serialized_domain(
+        &self,
+        ctx: &ForeignContext,
+        initial_credit: u32,
+        limits: CordisStreamLimits,
+    ) -> Result<(u64, u64), CordisStreamError> {
+        self.open_wire_stream_inner(ctx, initial_credit, limits, true)
+    }
+
+    fn open_wire_stream_inner(
+        &self,
+        ctx: &ForeignContext,
+        initial_credit: u32,
+        limits: CordisStreamLimits,
+        serialized_domain: bool,
+    ) -> Result<(u64, u64), CordisStreamError> {
         let owner = ctx
             .fiber_projection()
             .map_err(|_| CordisStreamError::Capability(PortableCapabilityError::StaleGeneration))?
@@ -843,25 +940,26 @@ impl HostStreamRegistry {
 
         let close_q = Arc::clone(&queue);
         let cleanup_state = Arc::clone(&anchor_state);
-        let anchor = CoreStreamAnchor::open_on_foreign_context(
-            ctx,
-            initial_credit as usize,
-            Box::new(move || {
-                close_q.close();
-                let (taken_anchor, removed_tx, removed_rx) = {
-                    let mut state = cleanup_state.lock();
-                    state.closed = true;
-                    let taken_anchor = state.anchor.take();
-                    let reg = host_stream_registry();
-                    let removed_tx = reg.tx_table.lock().remove(&tx_handle);
-                    let removed_rx = reg.rx_table.lock().remove(&rx_handle);
-                    (taken_anchor, removed_tx, removed_rx)
-                };
-                drop(taken_anchor);
-                drop(removed_tx);
-                drop(removed_rx);
-            }),
-        )?;
+        let on_close: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+            close_q.close();
+            let (taken_anchor, removed_tx, removed_rx) = {
+                let mut state = cleanup_state.lock();
+                state.closed = true;
+                let taken_anchor = state.anchor.take();
+                let reg = host_stream_registry();
+                let removed_tx = reg.tx_table.lock().remove(&tx_handle);
+                let removed_rx = reg.rx_table.lock().remove(&rx_handle);
+                (taken_anchor, removed_tx, removed_rx)
+            };
+            drop(taken_anchor);
+            drop(removed_tx);
+            drop(removed_rx);
+        });
+        let anchor = if serialized_domain {
+            CoreStreamAnchor::open_generation_effect(ctx, on_close)?
+        } else {
+            CoreStreamAnchor::open_on_foreign_context(ctx, initial_credit as usize, on_close)?
+        };
 
         let tx_entry = Arc::new(HostTxEntry {
             queue: Arc::clone(&queue),

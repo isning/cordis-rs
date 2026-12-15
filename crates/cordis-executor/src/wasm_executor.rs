@@ -2146,7 +2146,7 @@ impl wit_host::Host for WasmStoreState {
         }
         let limits = CordisStreamLimits::default();
         let reg = host_stream_registry();
-        match reg.open_wire_stream(&self.context, initial_credit, limits) {
+        match reg.open_wire_stream_for_serialized_domain(&self.context, initial_credit, limits) {
             Ok((tx_handle, rx_handle)) => {
                 let mut open = self.open_streams.lock();
                 if self.stream_cancelled.load(Ordering::Acquire) {

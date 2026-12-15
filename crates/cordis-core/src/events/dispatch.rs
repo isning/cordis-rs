@@ -227,7 +227,7 @@ struct CarrierPayload {
 }
 
 type CarrierFuture =
-    Pin<Box<dyn Future<Output = Result<CarrierPayload, InvocationFailure>> + Send>>;
+    Pin<Box<dyn Future<Output = Result<CarrierPayload, DispatchError>> + Send>>;
 type CarrierNext = Box<dyn FnOnce(CarrierPayload) -> CarrierFuture + Send>;
 
 #[derive(Clone, Copy)]
@@ -2280,15 +2280,15 @@ impl Context {
                             .payload
                             .downcast::<OpaqueWirePayload>()
                             .expect("Wire carrier carries OpaqueWirePayload");
-                        (tail_transcoder.decode_args)(wire)?
+                        (tail_transcoder.decode_args)(wire).map_err(DispatchError::Invocation)?
                     }
                 };
                 let future = std::panic::catch_unwind(AssertUnwindSafe(|| tail(native_args)))
-                    .map_err(|panic| InvocationFailure::panic(panic_message(panic)))?;
+                    .map_err(|panic| DispatchError::Invocation(InvocationFailure::panic(panic_message(panic))))?;
                 let result = AssertUnwindSafe(future)
                     .catch_unwind()
                     .await
-                    .map_err(|panic| InvocationFailure::panic(panic_message(panic)))?;
+                    .map_err(|panic| DispatchError::Invocation(InvocationFailure::panic(panic_message(panic))))?;
                 match result {
                     Ok(output) => Ok(CarrierPayload {
                         lane: CarrierLane::Native,
@@ -2297,8 +2297,8 @@ impl Context {
                     Err(error) => std::panic::catch_unwind(AssertUnwindSafe(|| {
                         InvocationFailure::returned(error.to_string())
                     }))
-                    .map_err(|panic| InvocationFailure::panic(panic_message(panic)))
-                    .and_then(Err),
+                    .map_err(|panic| DispatchError::Invocation(InvocationFailure::panic(panic_message(panic))))
+                    .and_then(|f| Err(DispatchError::Invocation(f))),
                 }
             })
         });
@@ -2332,20 +2332,21 @@ impl Context {
             next = Box::new(move |carrier| {
                 Box::pin(async move {
                     let hook = hook.take();
-                    if !claim_entry::<E>(&root, &event, &hook) {
-                        drop_unclaimed_entries(&logger, std::iter::once(hook));
-                        return downstream(carrier).await;
-                    }
-                    let (exec_lane, lane_select) = match &hook.lane {
-                        HookLane::NativeOnly(_) => (CarrierLane::Native, LaneSelect::Native),
-                        HookLane::WireOnly { .. } => (CarrierLane::Wire, LaneSelect::Wire),
+                    let (exec_lane, lane_select, wire_codec_mask) = match &hook.lane {
+                        HookLane::NativeOnly(_) => (CarrierLane::Native, LaneSelect::Native, None),
+                        HookLane::WireOnly { codec_mask, .. } => {
+                            (CarrierLane::Wire, LaneSelect::Wire, Some(*codec_mask))
+                        }
                         // Dual hooks stay in the current carrier lane with 0 transcoding!
-                        HookLane::Dual { .. } => match carrier.lane {
-                            CarrierLane::Native => (CarrierLane::Native, LaneSelect::Native),
-                            CarrierLane::Wire => (CarrierLane::Wire, LaneSelect::Wire),
+                        HookLane::Dual { codec_mask, .. } => match carrier.lane {
+                            CarrierLane::Native => (CarrierLane::Native, LaneSelect::Native, None),
+                            CarrierLane::Wire => {
+                                (CarrierLane::Wire, LaneSelect::Wire, Some(*codec_mask))
+                            }
                         },
                     };
-                    // Lazily transcode args ONLY on actual lane transition.
+                    // Lazily transcode args ONLY on actual lane transition, before claiming
+                    // a `once` hook so a rejected wire codec does not consume it.
                     let exec_payload: ErasedPayload = match (carrier.lane, exec_lane) {
                         (CarrierLane::Native, CarrierLane::Native)
                         | (CarrierLane::Wire, CarrierLane::Wire) => carrier.payload,
@@ -2355,7 +2356,7 @@ impl Context {
                                 .downcast::<E::Args>()
                                 .expect("Native carrier carries E::Args");
                             let wire = (step_transcoder.encode_args)(&native)
-                                .map_err(|f| f.correlate(hook.id.clone()))?;
+                                .map_err(|f| DispatchError::Invocation(f.correlate(hook.id.clone())))?;
                             Box::new(wire)
                         }
                         (CarrierLane::Wire, CarrierLane::Native) => {
@@ -2364,10 +2365,36 @@ impl Context {
                                 .downcast::<OpaqueWirePayload>()
                                 .expect("Wire carrier carries OpaqueWirePayload");
                             let native = (step_transcoder.decode_args)(wire)
-                                .map_err(|f| f.correlate(hook.id.clone()))?;
+                                .map_err(|f| DispatchError::Invocation(f.correlate(hook.id.clone())))?;
                             Box::new(native)
                         }
                     };
+                    if let Some(bucket_codec_mask) = wire_codec_mask {
+                        let incoming_codec = exec_payload
+                            .downcast_ref::<OpaqueWirePayload>()
+                            .expect("Wire lane carries OpaqueWirePayload")
+                            .codec;
+                        if (bucket_codec_mask & incoming_codec) == 0 {
+                            drop_unclaimed_entries(&logger, std::iter::once(hook));
+                            uncalled.begin();
+                            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                drop(downstream);
+                            }));
+                            let _ = uncalled.finish();
+                            return Err(DispatchError::WireCodecUnsupported {
+                                incoming_codec,
+                                bucket_codec_mask,
+                            });
+                        }
+                    }
+                    if !claim_entry::<E>(&root, &event, &hook) {
+                        drop_unclaimed_entries(&logger, std::iter::once(hook));
+                        return downstream(CarrierPayload {
+                            lane: exec_lane,
+                            payload: exec_payload,
+                        })
+                        .await;
+                    }
 
                     let is_wire_prefix = matches!(
                         lane_select.kind(&hook.lane).unwrap(),
@@ -2438,19 +2465,31 @@ impl Context {
                                     );
                                     failure.diagnostic.push_str(&diagnostic);
                                 }
-                                Err(failure)
+                                Err(DispatchError::Invocation(failure))
                             }
                         }
                     } else {
                         let out_transcoder = step_transcoder.clone();
                         let registration = hook.id.clone();
+                        let side_err: Arc<parking_lot::Mutex<Option<DispatchError>>> =
+                            Arc::new(parking_lot::Mutex::new(None));
+                        let side_err_inner = Arc::clone(&side_err);
                         let around_next = NextFn(Box::new(move |next_args| {
                             Box::pin(async move {
-                                let down_out = downstream(CarrierPayload {
+                                let down_out = match downstream(CarrierPayload {
                                     lane: exec_lane,
                                     payload: next_args,
                                 })
-                                .await?;
+                                .await
+                                {
+                                    Ok(out) => out,
+                                    Err(DispatchError::Invocation(failure)) => return Err(failure),
+                                    Err(other) => {
+                                        let msg = other.to_string();
+                                        *side_err_inner.lock() = Some(other);
+                                        return Err(InvocationFailure::returned(msg));
+                                    }
+                                };
                                 // Lazily transcode output ONLY on lane mismatch returning to Around.
                                 match (down_out.lane, exec_lane) {
                                     (CarrierLane::Native, CarrierLane::Native)
@@ -2478,13 +2517,22 @@ impl Context {
                                 }
                             })
                         }));
-                        let out = Context::invoke_entry_around(
+                        let out = match Context::invoke_entry_around(
                             hook,
                             lane_select,
                             exec_payload,
                             around_next,
                         )
-                        .await?;
+                        .await
+                        {
+                            Ok(out) => out,
+                            Err(failure) => {
+                                if let Some(other) = side_err.lock().take() {
+                                    return Err(other);
+                                }
+                                return Err(DispatchError::Invocation(failure));
+                            }
+                        };
                         Ok(CarrierPayload {
                             lane: exec_lane,
                             payload: out,
@@ -2498,8 +2546,7 @@ impl Context {
             lane: CarrierLane::Native,
             payload: Box::new(args),
         })
-        .await
-        .map_err(DispatchError::Invocation)?;
+        .await?;
 
         match final_out.lane {
             CarrierLane::Native => Ok(*final_out
