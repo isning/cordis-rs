@@ -910,11 +910,9 @@ impl ForeignContext {
         payload: cordis_core::event::OpaqueWirePayload,
     ) -> Result<(), ForeignWireDispatchError> {
         self.capability
-            .validate()
-            .map_err(|_| ForeignWireDispatchError::StaleGeneration)?;
-        self.context
             .emit_wire(event, routing, payload)
             .await
+            .map_err(|_| ForeignWireDispatchError::StaleGeneration)?
             .map_err(ForeignWireDispatchError::Dispatch)
     }
 
@@ -926,11 +924,9 @@ impl ForeignContext {
         payload: cordis_core::event::OpaqueWirePayload,
     ) -> Result<QueryOutcome<cordis_core::event::OpaqueWirePayload>, ForeignWireDispatchError> {
         self.capability
-            .validate()
-            .map_err(|_| ForeignWireDispatchError::StaleGeneration)?;
-        self.context
             .query_wire(event, routing, payload)
             .await
+            .map_err(|_| ForeignWireDispatchError::StaleGeneration)?
             .map_err(ForeignWireDispatchError::Dispatch)
     }
 
@@ -948,11 +944,9 @@ impl ForeignContext {
         Err: Error + 'static,
     {
         self.capability
-            .validate()
-            .map_err(|_| ForeignWireDispatchError::StaleGeneration)?;
-        self.context
             .waterfall_wire(event, routing, payload, tail)
             .await
+            .map_err(|_| ForeignWireDispatchError::StaleGeneration)?
             .map_err(ForeignWireDispatchError::Dispatch)
     }
 

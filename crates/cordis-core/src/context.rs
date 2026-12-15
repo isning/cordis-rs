@@ -494,6 +494,73 @@ impl ForeignContextCapability {
         ))
     }
 
+    /// Dispatch a wire-encoded notification through this exact generation.
+    #[doc(hidden)]
+    pub async fn emit_wire(
+        &self,
+        event: impl Into<String>,
+        routing: crate::event::Routing,
+        payload: crate::event::OpaqueWirePayload,
+    ) -> Result<Result<(), crate::event::DispatchError>, StaleForeignGeneration> {
+        let (context, generation) = self.semantic_context()?;
+        context
+            .emit_wire_in_generation(event, routing, payload, &generation)
+            .await
+    }
+
+    /// Dispatch a wire-encoded query through this exact generation.
+    #[doc(hidden)]
+    pub async fn query_wire(
+        &self,
+        event: impl Into<String>,
+        routing: crate::event::Routing,
+        payload: crate::event::OpaqueWirePayload,
+    ) -> Result<
+        Result<
+            crate::event::QueryOutcome<crate::event::OpaqueWirePayload>,
+            crate::event::DispatchError,
+        >,
+        StaleForeignGeneration,
+    > {
+        let (context, generation) = self.semantic_context()?;
+        context
+            .query_wire_in_generation(event, routing, payload, &generation)
+            .await
+    }
+
+    /// Dispatch a wire-encoded waterfall through this exact generation.
+    #[doc(hidden)]
+    pub async fn waterfall_wire<F, Fut, Err>(
+        &self,
+        event: impl Into<String>,
+        routing: crate::event::Routing,
+        payload: crate::event::OpaqueWirePayload,
+        tail: F,
+    ) -> Result<
+        Result<crate::event::OpaqueWirePayload, crate::event::DispatchError>,
+        StaleForeignGeneration,
+    >
+    where
+        F: FnOnce(crate::event::OpaqueWirePayload) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<crate::event::OpaqueWirePayload, Err>>
+            + Send
+            + 'static,
+        Err: std::error::Error + 'static,
+    {
+        let (context, generation) = match self.semantic_context() {
+            Ok(parts) => parts,
+            Err(error) => {
+                crate::contained::contain("uncalled waterfall tail destruction", None, || {
+                    drop(tail)
+                });
+                return Err(error);
+            }
+        };
+        context
+            .waterfall_wire_in_generation(event, routing, payload, tail, &generation)
+            .await
+    }
+
     /// Query the authoritative EventStore through this exact generation.
     #[doc(hidden)]
     pub async fn query<E>(

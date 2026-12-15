@@ -933,6 +933,35 @@ impl Context {
             .map_err(|_| crate::context::StaleForeignGeneration)
     }
 
+    #[cfg(feature = "internal-api")]
+    fn preflight_wire_generation(
+        &self,
+        event: &EventName,
+        routing: &Routing,
+        operation: EventOperation,
+        incoming_codec_bit: u8,
+        generation: &crate::fiber::GenerationId,
+    ) -> Result<Result<PreflightSnapshot, DispatchError>, crate::context::StaleForeignGeneration>
+    {
+        if let Routing::Scoped(scope) = routing
+            && !scope.belongs_to(&self.root.scope_membership)
+        {
+            return Ok(Err(DispatchError::ForeignScope));
+        }
+        self.fiber
+            .commit_generation_operation(generation, || {
+                self.root.events.preflight(
+                    event,
+                    &EventContract::Wire,
+                    routing,
+                    operation,
+                    None,
+                    Some(incoming_codec_bit),
+                )
+            })
+            .map_err(|_| crate::context::StaleForeignGeneration)
+    }
+
     #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
     fn preflight_portable_generation(
         &self,
@@ -1671,6 +1700,49 @@ impl Context {
         result
     }
 
+    #[cfg(feature = "internal-api")]
+    pub(crate) async fn emit_wire_in_generation(
+        &self,
+        event: impl Into<String>,
+        routing: Routing,
+        payload: OpaqueWirePayload,
+        generation: &crate::fiber::GenerationId,
+    ) -> Result<Result<(), DispatchError>, crate::context::StaleForeignGeneration> {
+        let event = EventName::dynamic(event.into());
+        let snapshot = self.preflight_wire_generation(
+            &event,
+            &routing,
+            EventOperation::Emit,
+            payload.codec,
+            generation,
+        )?;
+        let result = match snapshot {
+            Ok(snapshot) => {
+                self.emit_inner::<WireEvent>(
+                    &event,
+                    snapshot.hooks,
+                    &routing,
+                    None,
+                    LaneSelect::Wire,
+                    payload,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        self.publish_dispatch_completion::<WireEvent>(
+            &event,
+            EventOperation::Emit,
+            &routing,
+            if result.is_ok() {
+                super::DispatchOutcomeKind::Completed
+            } else {
+                super::DispatchOutcomeKind::Failed
+            },
+        );
+        Ok(result)
+    }
+
     /// Deliver a parallel wire-originated notification to `WireOnly` and
     /// `Dual::wire` listeners (skipping `NativeOnly` listeners).
     pub async fn emit_parallel_wire(
@@ -2150,6 +2222,47 @@ impl Context {
         };
         self.publish_dispatch_completion::<WireEvent>(&event, EventOperation::Query, &routing, outcome);
         result
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub(crate) async fn query_wire_in_generation(
+        &self,
+        event: impl Into<String>,
+        routing: Routing,
+        payload: OpaqueWirePayload,
+        generation: &crate::fiber::GenerationId,
+    ) -> Result<
+        Result<QueryOutcome<OpaqueWirePayload>, DispatchError>,
+        crate::context::StaleForeignGeneration,
+    > {
+        let event = EventName::dynamic(event.into());
+        let snapshot = self.preflight_wire_generation(
+            &event,
+            &routing,
+            EventOperation::Query,
+            payload.codec,
+            generation,
+        )?;
+        let result = match snapshot {
+            Ok(snapshot) => {
+                self.query_inner::<WireEvent>(
+                    &event,
+                    snapshot.hooks,
+                    &routing,
+                    LaneSelect::Wire,
+                    payload,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        let outcome = match &result {
+            Ok(QueryOutcome::Answer(_)) => super::DispatchOutcomeKind::Answered,
+            Ok(QueryOutcome::Miss) => super::DispatchOutcomeKind::Missed,
+            Err(_) => super::DispatchOutcomeKind::Failed,
+        };
+        self.publish_dispatch_completion::<WireEvent>(&event, EventOperation::Query, &routing, outcome);
+        Ok(result)
     }
 
     async fn query_with_name<E>(
@@ -2757,6 +2870,65 @@ impl Context {
             },
         );
         result
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub(crate) async fn waterfall_wire_in_generation<F, Fut, Err>(
+        &self,
+        event: impl Into<String>,
+        routing: Routing,
+        payload: OpaqueWirePayload,
+        tail: F,
+        generation: &crate::fiber::GenerationId,
+    ) -> Result<Result<OpaqueWirePayload, DispatchError>, crate::context::StaleForeignGeneration>
+    where
+        F: FnOnce(OpaqueWirePayload) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<OpaqueWirePayload, Err>> + Send + 'static,
+        Err: Error + 'static,
+    {
+        let event = EventName::dynamic(event.into());
+        let snapshot = match self.preflight_wire_generation(
+            &event,
+            &routing,
+            EventOperation::Waterfall,
+            payload.codec,
+            generation,
+        ) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.drop_uncalled_waterfall_tail(tail);
+                return Err(error);
+            }
+        };
+        let result = match snapshot {
+            Ok(snapshot) => {
+                self.waterfall_inner::<WireEvent, F, Fut, Err>(
+                    &event,
+                    snapshot.hooks,
+                    &routing,
+                    LaneSelect::Wire,
+                    payload,
+                    tail,
+                    |error| InvocationFailure::returned(error.to_string()),
+                )
+                .await
+            }
+            Err(error) => {
+                self.drop_uncalled_waterfall_tail(tail);
+                Err(error)
+            }
+        };
+        self.publish_dispatch_completion::<WireEvent>(
+            &event,
+            EventOperation::Waterfall,
+            &routing,
+            if result.is_ok() {
+                super::DispatchOutcomeKind::Completed
+            } else {
+                super::DispatchOutcomeKind::Failed
+            },
+        );
+        Ok(result)
     }
 
     async fn waterfall_with_name<E, F, Fut, Err>(

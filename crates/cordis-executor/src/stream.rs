@@ -184,12 +184,14 @@ impl<Item> BoundedCreditQueue<Item> {
     }
 
     pub(crate) fn close(&self) {
-        let mut state = self.state.lock();
-        state.closed = true;
-        state.queue.clear();
-        drop(state);
+        let drained = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            std::mem::take(&mut state.queue)
+        };
         self.item_notify.notify_waiters();
         self.credit_notify.notify_waiters();
+        drop(drained);
     }
 }
 
