@@ -785,6 +785,8 @@ impl Fiber {
                         realm: crate::ServiceRealm::new(root.realm_membership.clone(), slot.realm),
                         previous: (old == FiberState::Active).then(|| id.clone()),
                         current: (next == FiberState::Active).then_some(id),
+                        #[cfg(feature = "experimental-foreign")]
+                        portable: (next == FiberState::Active).then_some(slot.portable).flatten(),
                     },
                 );
             }

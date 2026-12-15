@@ -161,6 +161,11 @@ pub enum RuntimeObservation {
         previous: Option<ServicePublicationId>,
         /// Currently visible exact publication, if any.
         current: Option<ServicePublicationId>,
+        /// Published Portable contract and supported wire codec bitmask when
+        /// the currently visible occurrence exposes a Portable lane.
+        #[cfg(feature = "experimental-foreign")]
+        #[doc(hidden)]
+        portable: Option<(crate::service::PortableContract, u8)>,
     },
     /// One exact Event listener occurrence registered or unregistered.
     #[non_exhaustive]
@@ -196,6 +201,21 @@ pub enum RuntimeObservation {
         /// Semantic completion outcome.
         outcome: DispatchOutcomeKind,
     },
+}
+
+impl RuntimeObservation {
+    /// Returns the published Portable contract and supported wire codec bitmask
+    /// when this is a [`RuntimeObservation::ServiceVisibility`] transition whose
+    /// currently visible occurrence exposes a Portable lane.
+    #[cfg(feature = "experimental-foreign")]
+    pub fn portable_descriptor(&self) -> Option<(&crate::service::PortableContract, u8)> {
+        match self {
+            Self::ServiceVisibility { portable, .. } => {
+                portable.as_ref().map(|(contract, mask)| (contract, *mask))
+            }
+            _ => None,
+        }
+    }
 }
 
 pub(crate) type ObservationCallback = Arc<

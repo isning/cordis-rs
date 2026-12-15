@@ -1126,6 +1126,17 @@ impl PortableCodecCache {
         }
     }
 
+    /// Evict all cached entries associated with `realm_key` (e.g. when a derived
+    /// context handle is dropped).
+    pub fn invalidate_realm(&self, realm_key: u64) {
+        self.entries.write().retain(|(k, _), _| *k != realm_key);
+    }
+
+    /// Clear all cached entries across every realm key (e.g. on Wasm hibernation).
+    pub fn clear(&self) {
+        self.entries.write().clear();
+    }
+
     /// Invoke a portable service using the cache, invalidating and retrying once
     /// if the cached `ServiceOccurrenceId` has become stale (`StaleOccurrence`).
     pub async fn call_with_invalidation(

@@ -586,7 +586,7 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
         fuel_budget: None,
         fuel_async_yield_interval: None,
         epoch_deadline_ticks: Some(200),
-            allocation_mode: Default::default(),
+        allocation_mode: Default::default(),
     };
     let wasm_exec = Arc::new(
         WasmtimeExecutor::with_limits(wasm_limits).expect("create WasmtimeExecutor"),

@@ -83,6 +83,7 @@ pub mod event {
     pub struct ListenerOptions {
         global: bool,
         prepend: bool,
+        once: bool,
     }
 
     #[cfg(not(feature = "host-static"))]
@@ -93,6 +94,7 @@ pub mod event {
             Self {
                 global: false,
                 prepend: false,
+                once: false,
             }
         }
 
@@ -110,6 +112,13 @@ pub mod event {
             self
         }
 
+        /// Marks the listener as one-shot (unregisters after its first invocation).
+        #[must_use]
+        pub const fn once(mut self) -> Self {
+            self.once = true;
+            self
+        }
+
         /// Returns `true` if the listener is global.
         #[must_use]
         pub const fn is_global(self) -> bool {
@@ -120,6 +129,12 @@ pub mod event {
         #[must_use]
         pub const fn is_prepend(self) -> bool {
             self.prepend
+        }
+
+        /// Returns `true` if the listener is one-shot.
+        #[must_use]
+        pub const fn is_once(self) -> bool {
+            self.once
         }
     }
 
@@ -1148,6 +1163,17 @@ pub trait CordisServiceContract: Clone + Send + Sync + 'static {
         None
     }
 
+    /// Dispatches a portable wire invocation for guest-side dispatch (such as
+    /// `wasm32` `invoke-service` callbacks) when [`Self::PORTABLE_ENABLED`] is `true`.
+    fn dispatch_portable_contract<'a>(
+        &'a self,
+        _method: &'a str,
+        _codec: WireCodec,
+        _payload: &'a [u8],
+    ) -> Option<BoxFuture<'a, PluginResult<AlignedBytes16>>> {
+        None
+    }
+
     /// Converts this service handle into a raw `Portable` dispatch endpoint
     /// `(state, dispatch_fn, drop_fn)` when [`Self::PORTABLE_ENABLED`] is `true`.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1285,6 +1311,7 @@ enum ServicePublicationInner<S: CordisServiceBound> {
     #[cfg(target_arch = "wasm32")]
     Wasm {
         pub_id: u64,
+        callback_id: u32,
         removed: std::sync::atomic::AtomicBool,
         _marker: core::marker::PhantomData<fn() -> S>,
     },
@@ -1323,10 +1350,11 @@ impl<S: CordisServiceBound> ServicePublicationHandle<S> {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn from_wasm(pub_id: u64) -> Self {
+    fn from_wasm(pub_id: u64, callback_id: u32) -> Self {
         Self {
             inner: ServicePublicationInner::Wasm {
                 pub_id,
+                callback_id,
                 removed: std::sync::atomic::AtomicBool::new(false),
                 _marker: core::marker::PhantomData,
             },
@@ -1417,11 +1445,15 @@ impl<S: CordisServiceBound> ServicePublicationHandle<S> {
             }
             #[cfg(target_arch = "wasm32")]
             ServicePublicationInner::Wasm {
-                pub_id, removed, ..
+                pub_id,
+                callback_id,
+                removed,
+                ..
             } => {
                 if removed.swap(true, std::sync::atomic::Ordering::AcqRel) {
                     return Ok(());
                 }
+                crate::wasm_host::unregister_service_callback(callback_id);
                 crate::wasm_host::unpublish_service(pub_id)
                     .map_err(|e| ServiceError::Bridge(e.to_string()))
             }
@@ -1963,11 +1995,13 @@ impl PortableTransport for WasmPortableTransport {
         method: &str,
         payload: AlignedBytes16,
     ) -> Result<AlignedBytes16, PluginError> {
-        let bytes = crate::wasm_host::call_service(
-            self.ctx_handle.id,
+        let ctx_id = self.ctx_handle.handle_id()?;
+        let (_resp_codec, bytes) = crate::wasm_host::call_service(
+            ctx_id,
             &self.service_name,
-            method,
+            &self.service_name,
             self.codec,
+            method,
             payload.as_slice(),
         )?;
         Ok(AlignedBytes16::from_vec(bytes))
@@ -2441,7 +2475,8 @@ impl Context {
             }
             #[cfg(target_arch = "wasm32")]
             ContextBackend::Wasm { .. } => {
-                crate::wasm_host::log(level as u8, target, message);
+                // `cordis:plugin/host@0.2.0` has no WIT `log` import; no-op local fallback.
+                let _ = (level, target, message);
             }
         }
     }
@@ -2490,7 +2525,10 @@ impl Context {
                 }
             }
             #[cfg(target_arch = "wasm32")]
-            ContextBackend::Wasm { .. } => crate::wasm_host::caller_plugin_id(),
+            ContextBackend::Wasm { .. } => {
+                // Non-WIT local fallback: read ambient caller TLS if bound, else fail-closed `None`.
+                crate::permissions::current_caller_plugin_id()
+            }
         }
     }
 
@@ -2514,7 +2552,10 @@ impl Context {
                 ) == 1
             }
             #[cfg(target_arch = "wasm32")]
-            ContextBackend::Wasm { .. } => crate::wasm_host::caller_has_permission(permission_id),
+            ContextBackend::Wasm { .. } => {
+                // Non-WIT local fallback: check ambient caller TLS (fail-closed `false`).
+                crate::permissions::current_caller_has_permission(permission_id)
+            }
         }
     }
 
@@ -2566,15 +2607,9 @@ impl Context {
             }
             #[cfg(target_arch = "wasm32")]
             ContextBackend::Wasm { .. } => {
-                let kind_tag = match kind {
-                    ContainerDirKind::Data => 0u8,
-                    ContainerDirKind::Cache => 1u8,
-                    ContainerDirKind::Tmp => 2u8,
-                };
-                if let Some(path) = crate::wasm_host::container_dir(kind_tag)
-                    && !path.is_empty()
-                {
-                    return Ok(std::path::PathBuf::from(path));
+                // Non-WIT local fallback: check ambient container dir TLS; otherwise fail closed.
+                if let Some(dir) = crate::permissions::current_container_dir(kind) {
+                    return Ok(dir);
                 }
             }
         }
@@ -2683,8 +2718,11 @@ impl Context {
                 }
             }
             #[cfg(target_arch = "wasm32")]
-            ContextBackend::Wasm { .. } => {
-                let _ = cleanup;
+            ContextBackend::Wasm { ctx_handle } => {
+                if ctx_handle.handle_id().is_err() {
+                    return Err(SdkEffectRegistrationError::InactiveContext);
+                }
+                crate::wasm_host::register_cleanup(Box::new(move || Box::pin(cleanup())));
                 Ok(SdkEffectRegistration::host_owned())
             }
         }
@@ -2753,8 +2791,11 @@ impl Context {
                 }
             }
             #[cfg(target_arch = "wasm32")]
-            ContextBackend::Wasm { .. } => {
-                let _ = cleanup;
+            ContextBackend::Wasm { ctx_handle } => {
+                if ctx_handle.handle_id().is_err() {
+                    return Err(SdkEffectRegistrationError::InactiveContext);
+                }
+                crate::wasm_host::register_sync_cleanup(Box::new(cleanup));
                 Ok(SdkEffectRegistration::host_owned())
             }
         }
@@ -2863,6 +2904,19 @@ impl Context {
         crate::stream::open_stream_on_context(self, initial_credit)
     }
 
+    /// Opens a typed, credit-flow-controlled, generation-bound stream pair with
+    /// an explicit [`WireCodec`] for cross-ABI (`Stabby` / `Wasm`) transport.
+    pub fn open_stream_with_codec<T>(
+        &self,
+        initial_credit: usize,
+        codec: WireCodec,
+    ) -> PluginResult<(CordisStreamTx<T>, CordisStreamRx<T>)>
+    where
+        T: CordisPortableCodec + Send + Sync + 'static,
+    {
+        crate::stream::open_stream_on_context_with_codec(self, initial_credit, codec)
+    }
+
     /// Publishes a typed `#[cordis_service]` into this context's active service
     /// realm for the current generation.
     pub fn provide<S: CordisServiceBound>(
@@ -2965,17 +3019,67 @@ impl Context {
             }
             #[cfg(target_arch = "wasm32")]
             ContextBackend::Wasm { ctx_handle } => {
-                let _ = service;
-                let codecs = [
-                    WireCodec::Rkyv,
-                    WireCodec::Postcard,
-                    WireCodec::Cbor,
-                    WireCodec::Json,
-                ];
-                let pub_id =
-                    crate::wasm_host::provide_service(ctx_handle.id, S::SERVICE_NAME, &codecs)
-                        .map_err(|e| ServiceError::Bridge(e.to_string()))?;
-                Ok(ServicePublicationHandle::from_wasm(pub_id))
+                let ctx_id = ctx_handle
+                    .handle_id()
+                    .map_err(|e| ServiceError::Bridge(e.to_string()))?;
+                if !S::PORTABLE_ENABLED {
+                    return Err(ServiceError::Bridge(format!(
+                        "service `{}` must enable `#[cordis_service(portable)]` to be provided on wasm32",
+                        S::SERVICE_NAME
+                    )));
+                }
+                let mut codecs = Vec::new();
+                if (S::PORTABLE_CODEC_MASK & cordis_plugin_abi::c_abi_v1::CODEC_BIT_RKYV) != 0 {
+                    codecs.push(WireCodec::Rkyv);
+                }
+                if (S::PORTABLE_CODEC_MASK & cordis_plugin_abi::c_abi_v1::CODEC_BIT_POSTCARD) != 0 {
+                    codecs.push(WireCodec::Postcard);
+                }
+                if (S::PORTABLE_CODEC_MASK & cordis_plugin_abi::c_abi_v1::CODEC_BIT_CBOR) != 0 {
+                    codecs.push(WireCodec::Cbor);
+                }
+                if (S::PORTABLE_CODEC_MASK & cordis_plugin_abi::c_abi_v1::CODEC_BIT_JSON) != 0 {
+                    codecs.push(WireCodec::Json);
+                }
+                if codecs.is_empty() {
+                    codecs.extend_from_slice(&[
+                        WireCodec::Rkyv,
+                        WireCodec::Postcard,
+                        WireCodec::Cbor,
+                        WireCodec::Json,
+                    ]);
+                }
+                let svc = Arc::new(service);
+                let callback_id = crate::wasm_host::register_service_callback(Arc::new(
+                    move |method, codec, payload| {
+                        let svc = Arc::clone(&svc);
+                        Box::pin(async move {
+                            match svc.dispatch_portable_contract(&method, codec, &payload) {
+                                Some(fut) => fut.await,
+                                None => Err(PluginError::with_code(
+                                    "cordis/portable-disabled",
+                                    format!(
+                                        "service `{}` does not support portable dispatch",
+                                        S::SERVICE_NAME
+                                    ),
+                                )),
+                            }
+                        })
+                    },
+                ));
+                match crate::wasm_host::provide_service(
+                    ctx_id,
+                    S::SERVICE_NAME,
+                    S::SERVICE_NAME,
+                    &codecs,
+                    callback_id,
+                ) {
+                    Ok(pub_id) => Ok(ServicePublicationHandle::from_wasm(pub_id, callback_id)),
+                    Err(e) => {
+                        crate::wasm_host::unregister_service_callback(callback_id);
+                        Err(ServiceError::Bridge(e.to_string()))
+                    }
+                }
             }
         }
     }
@@ -3014,67 +3118,79 @@ impl Context {
             'static,
             cordis_plugin_abi::stabby_v1::AbiBytesResult,
         > {
-            if state.is_null() {
-                return cordis_plugin_abi::stabby_v1::into_bytes_future(async {
-                    cordis_plugin_abi::stabby_v1::AbiBytesResult::Err {
-                        code: "cordis/invalid-state".into(),
-                        message: "null dynamic portable service state".into(),
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if state.is_null() {
+                    return cordis_plugin_abi::stabby_v1::into_bytes_future(async {
+                        cordis_plugin_abi::stabby_v1::AbiBytesResult::Err {
+                            code: "cordis/invalid-state".into(),
+                            message: "null dynamic portable service state".into(),
+                        }
+                    });
+                }
+                let method = if method_len == 0 {
+                    String::new()
+                } else if method_ptr.is_null() || method_len > isize::MAX as usize {
+                    return cordis_plugin_abi::stabby_v1::into_bytes_future(async {
+                        cordis_plugin_abi::stabby_v1::AbiBytesResult::Err {
+                            code: "cordis/invalid-argument".into(),
+                            message: "invalid method pointer or length exceeds isize::MAX".into(),
+                        }
+                    });
+                } else {
+                    let bytes = unsafe { core::slice::from_raw_parts(method_ptr, method_len) };
+                    match core::str::from_utf8(bytes) {
+                        Ok(s) => s.to_owned(),
+                        Err(e) => {
+                            return cordis_plugin_abi::stabby_v1::into_bytes_future(async move {
+                                cordis_plugin_abi::stabby_v1::AbiBytesResult::Err {
+                                    code: "cordis/invalid-utf8".into(),
+                                    message: e.to_string().into(),
+                                }
+                            });
+                        }
                     }
-                });
+                };
+                let payload = if payload_len == 0 {
+                    AlignedBytes16::empty()
+                } else if payload_ptr.is_null() || payload_len > isize::MAX as usize {
+                    return cordis_plugin_abi::stabby_v1::into_bytes_future(async {
+                        cordis_plugin_abi::stabby_v1::AbiBytesResult::Err {
+                            code: "cordis/invalid-argument".into(),
+                            message: "invalid payload pointer or length exceeds isize::MAX".into(),
+                        }
+                    });
+                } else {
+                    let bytes = unsafe { core::slice::from_raw_parts(payload_ptr, payload_len) };
+                    AlignedBytes16::from_slice(bytes)
+                };
+                let handler_ref = unsafe { &*(state as *const DynPortableHandler) };
+                let fut = (handler_ref)(codec, method, payload);
+                cordis_plugin_abi::stabby_v1::into_bytes_future(async move {
+                    match crate::__private::CatchPanicFuture::new(fut).await {
+                        Ok(Ok(bytes)) => cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
+                            codec,
+                            payload: bytes.into_abi_owned_bytes(),
+                        },
+                        Ok(Err(err)) => cordis_plugin_abi::stabby_v1::AbiBytesResult::Err {
+                            code: err.code.as_deref().unwrap_or("cordis/error").into(),
+                            message: err.message.into(),
+                        },
+                        Err(diag) => cordis_plugin_abi::stabby_v1::AbiBytesResult::Panicked {
+                            diagnostic: diag.into(),
+                        },
+                    }
+                })
+            })) {
+                Ok(fut) => fut,
+                Err(payload) => {
+                    let diag = crate::__private::normalize_and_drop_panic(payload);
+                    cordis_plugin_abi::stabby_v1::into_bytes_future(async move {
+                        cordis_plugin_abi::stabby_v1::AbiBytesResult::Panicked {
+                            diagnostic: diag.into(),
+                        }
+                    })
+                }
             }
-            let method = if method_len == 0 {
-                String::new()
-            } else if method_ptr.is_null() {
-                return cordis_plugin_abi::stabby_v1::into_bytes_future(async {
-                    cordis_plugin_abi::stabby_v1::AbiBytesResult::Err {
-                        code: "cordis/invalid-argument".into(),
-                        message: "null method pointer with non-zero length".into(),
-                    }
-                });
-            } else {
-                let bytes = unsafe { core::slice::from_raw_parts(method_ptr, method_len) };
-                match core::str::from_utf8(bytes) {
-                    Ok(s) => s.to_owned(),
-                    Err(e) => {
-                        return cordis_plugin_abi::stabby_v1::into_bytes_future(async move {
-                            cordis_plugin_abi::stabby_v1::AbiBytesResult::Err {
-                                code: "cordis/invalid-utf8".into(),
-                                message: e.to_string().into(),
-                            }
-                        });
-                    }
-                }
-            };
-            let payload = if payload_len == 0 {
-                AlignedBytes16::empty()
-            } else if payload_ptr.is_null() {
-                return cordis_plugin_abi::stabby_v1::into_bytes_future(async {
-                    cordis_plugin_abi::stabby_v1::AbiBytesResult::Err {
-                        code: "cordis/invalid-argument".into(),
-                        message: "null payload pointer with non-zero length".into(),
-                    }
-                });
-            } else {
-                let bytes = unsafe { core::slice::from_raw_parts(payload_ptr, payload_len) };
-                AlignedBytes16::from_slice(bytes)
-            };
-            let handler_ref = unsafe { &*(state as *const DynPortableHandler) };
-            let fut = (handler_ref)(codec, method, payload);
-            cordis_plugin_abi::stabby_v1::into_bytes_future(async move {
-                match crate::__private::CatchPanicFuture::new(fut).await {
-                    Ok(Ok(bytes)) => cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
-                        codec,
-                        payload: bytes.into_abi_owned_bytes(),
-                    },
-                    Ok(Err(err)) => cordis_plugin_abi::stabby_v1::AbiBytesResult::Err {
-                        code: err.code.as_deref().unwrap_or("cordis/error").into(),
-                        message: err.message.into(),
-                    },
-                    Err(diag) => cordis_plugin_abi::stabby_v1::AbiBytesResult::Panicked {
-                        diagnostic: diag.into(),
-                    },
-                }
-            })
         }
 
         extern "C" fn drop_state(state: *mut core::ffi::c_void) {
@@ -3279,6 +3395,7 @@ impl Context {
                 if !S::PORTABLE_ENABLED {
                     return None;
                 }
+                let ctx_id = ctx_handle.handle_id().ok()?;
                 let consumer_codecs = [
                     WireCodec::Rkyv,
                     WireCodec::Postcard,
@@ -3286,11 +3403,12 @@ impl Context {
                     WireCodec::Json,
                 ];
                 let codec = crate::wasm_host::negotiate_service_codec(
-                    ctx_handle.id,
+                    ctx_id,
+                    S::SERVICE_NAME,
                     S::SERVICE_NAME,
                     &consumer_codecs,
                 )
-                .ok()??;
+                .ok()?;
                 let transport: Arc<dyn PortableTransport> = Arc::new(WasmPortableTransport {
                     ctx_handle: Arc::clone(ctx_handle),
                     service_name: S::SERVICE_NAME.to_owned(),
@@ -3405,14 +3523,16 @@ impl Context {
             }
             #[cfg(target_arch = "wasm32")]
             ContextBackend::Wasm { ctx_handle } => {
-                let derived_id =
-                    crate::wasm_host::with_isolated_service(ctx_handle.id, service_name)
-                        .unwrap_or(0);
+                let handle = match ctx_handle
+                    .handle_id()
+                    .and_then(|id| crate::wasm_host::with_isolated_service(id, service_name))
+                {
+                    Ok(derived_id) => crate::wasm_host::WasmContextHandle::derived(derived_id),
+                    Err(_) => crate::wasm_host::WasmContextHandle::invalid(),
+                };
                 Self {
                     backend: ContextBackend::Wasm {
-                        ctx_handle: Arc::new(crate::wasm_host::WasmContextHandle::derived(
-                            derived_id,
-                        )),
+                        ctx_handle: Arc::new(handle),
                     },
                 }
             }
@@ -3512,6 +3632,9 @@ impl Context {
             }
             #[cfg(target_arch = "wasm32")]
             ContextBackend::Wasm { ctx_handle } => {
+                let ctx_id = ctx_handle
+                    .handle_id()
+                    .map_err(|e| SdkRealmMappingError::Invalid(e.to_string()))?;
                 let mut pairs = Vec::new();
                 for (k, r) in realms {
                     let sdk_realm: SdkServiceRealm = r.into();
@@ -3527,8 +3650,13 @@ impl Context {
                     }
                     pairs.push((k.into(), id));
                 }
-                let derived_id = crate::wasm_host::with_service_realms(ctx_handle.id, &pairs)
+                let derived_id = crate::wasm_host::with_service_realms(ctx_id, &pairs)
                     .map_err(|e| SdkRealmMappingError::Invalid(e.to_string()))?;
+                if derived_id == 0 {
+                    return Err(SdkRealmMappingError::Invalid(
+                        "host returned null derived context".to_owned(),
+                    ));
+                }
                 Ok(Self {
                     backend: ContextBackend::Wasm {
                         ctx_handle: Arc::new(crate::wasm_host::WasmContextHandle::derived(
@@ -3561,7 +3689,10 @@ impl Context {
             }
             #[cfg(target_arch = "wasm32")]
             ContextBackend::Wasm { ctx_handle } => {
-                let id = crate::wasm_host::scope(ctx_handle.id).unwrap_or(0);
+                let id = ctx_handle
+                    .handle_id()
+                    .and_then(crate::wasm_host::scope)
+                    .unwrap_or(0);
                 SdkScope::from_wasm(id)
             }
         }
@@ -3596,12 +3727,16 @@ impl Context {
             }
             #[cfg(target_arch = "wasm32")]
             ContextBackend::Wasm { ctx_handle } => {
-                let derived_id = crate::wasm_host::with_child_scope(ctx_handle.id).unwrap_or(0);
+                let handle = match ctx_handle
+                    .handle_id()
+                    .and_then(crate::wasm_host::with_child_scope)
+                {
+                    Ok(derived_id) => crate::wasm_host::WasmContextHandle::derived(derived_id),
+                    Err(_) => crate::wasm_host::WasmContextHandle::invalid(),
+                };
                 Self {
                     backend: ContextBackend::Wasm {
-                        ctx_handle: Arc::new(crate::wasm_host::WasmContextHandle::derived(
-                            derived_id,
-                        )),
+                        ctx_handle: Arc::new(handle),
                     },
                 }
             }
@@ -4552,7 +4687,9 @@ impl Context {
                         move |_ctx, event_name, wire| {
                             let handler = Arc::clone(&handler);
                             let name = event_name.to_owned();
-                            let codec = wire.codec;
+                            let codec = WireCodec::select_from_mask(wire.codec)
+                                .map(WireCodec::to_abi_tag)
+                                .unwrap_or(wire.codec);
                             let origin_tag = wire.origin_tag;
                             let aligned = AlignedBytes16::from_wire_bytes(wire.bytes);
                             async move {
@@ -4591,66 +4728,76 @@ impl Context {
                     'static,
                     cordis_plugin_abi::stabby_v1::AbiStatus,
                 > {
-                    if state.is_null() {
-                        return cordis_plugin_abi::stabby_v1::into_status_future(async {
-                            cordis_plugin_abi::stabby_v1::AbiStatus::err(
-                                "cordis/invalid-state",
-                                "null wire prefix listener state",
-                            )
-                        });
-                    }
-                    let event_name = if name_len == 0 {
-                        String::new()
-                    } else if name_ptr.is_null() {
-                        return cordis_plugin_abi::stabby_v1::into_status_future(async {
-                            cordis_plugin_abi::stabby_v1::AbiStatus::err(
-                                "cordis/invalid-argument",
-                                "null event name pointer with non-zero length",
-                            )
-                        });
-                    } else {
-                        let bytes = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
-                        match core::str::from_utf8(bytes) {
-                            Ok(s) => s.to_owned(),
-                            Err(e) => {
-                                return cordis_plugin_abi::stabby_v1::into_status_future(
-                                    async move {
-                                        cordis_plugin_abi::stabby_v1::AbiStatus::err(
-                                            "cordis/invalid-utf8",
-                                            e.to_string(),
-                                        )
-                                    },
-                                );
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if state.is_null() {
+                            return cordis_plugin_abi::stabby_v1::into_status_future(async {
+                                cordis_plugin_abi::stabby_v1::AbiStatus::err(
+                                    "cordis/invalid-state",
+                                    "null wire prefix listener state",
+                                )
+                            });
+                        }
+                        let event_name = if name_len == 0 {
+                            String::new()
+                        } else if name_ptr.is_null() || name_len > isize::MAX as usize {
+                            return cordis_plugin_abi::stabby_v1::into_status_future(async {
+                                cordis_plugin_abi::stabby_v1::AbiStatus::err(
+                                    "cordis/invalid-argument",
+                                    "invalid event name pointer or length exceeds isize::MAX",
+                                )
+                            });
+                        } else {
+                            let bytes = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
+                            match core::str::from_utf8(bytes) {
+                                Ok(s) => s.to_owned(),
+                                Err(e) => {
+                                    return cordis_plugin_abi::stabby_v1::into_status_future(
+                                        async move {
+                                            cordis_plugin_abi::stabby_v1::AbiStatus::err(
+                                                "cordis/invalid-utf8",
+                                                e.to_string(),
+                                            )
+                                        },
+                                    );
+                                }
                             }
+                        };
+                        let payload = if payload_len == 0 {
+                            AlignedBytes16::empty()
+                        } else if payload_ptr.is_null() || payload_len > isize::MAX as usize {
+                            return cordis_plugin_abi::stabby_v1::into_status_future(async {
+                                cordis_plugin_abi::stabby_v1::AbiStatus::err(
+                                    "cordis/invalid-argument",
+                                    "invalid payload pointer or length exceeds isize::MAX",
+                                )
+                            });
+                        } else {
+                            let bytes =
+                                unsafe { core::slice::from_raw_parts(payload_ptr, payload_len) };
+                            AlignedBytes16::from_slice(bytes)
+                        };
+                        let tag = (has_origin_tag != 0).then_some(origin_tag);
+                        let handler_ref = unsafe { &*(state as *const ErasedPrefixHandler) };
+                        let fut = (handler_ref)(event_name, codec, payload, tag);
+                        cordis_plugin_abi::stabby_v1::into_status_future(async move {
+                            match crate::__private::CatchPanicFuture::new(fut).await {
+                                Ok(Ok(())) => cordis_plugin_abi::stabby_v1::AbiStatus::Ok,
+                                Ok(Err(err)) => cordis_plugin_abi::stabby_v1::AbiStatus::Err {
+                                    code: err.code.as_deref().unwrap_or("cordis/error").into(),
+                                    message: err.message.into(),
+                                },
+                                Err(diag) => cordis_plugin_abi::stabby_v1::AbiStatus::panicked(diag),
+                            }
+                        })
+                    })) {
+                        Ok(fut) => fut,
+                        Err(payload) => {
+                            let diag = crate::__private::normalize_and_drop_panic(payload);
+                            cordis_plugin_abi::stabby_v1::into_status_future(async move {
+                                cordis_plugin_abi::stabby_v1::AbiStatus::panicked(diag)
+                            })
                         }
-                    };
-                    let payload = if payload_len == 0 {
-                        AlignedBytes16::empty()
-                    } else if payload_ptr.is_null() {
-                        return cordis_plugin_abi::stabby_v1::into_status_future(async {
-                            cordis_plugin_abi::stabby_v1::AbiStatus::err(
-                                "cordis/invalid-argument",
-                                "null payload pointer with non-zero length",
-                            )
-                        });
-                    } else {
-                        let bytes =
-                            unsafe { core::slice::from_raw_parts(payload_ptr, payload_len) };
-                        AlignedBytes16::from_slice(bytes)
-                    };
-                    let tag = (has_origin_tag != 0).then_some(origin_tag);
-                    let handler_ref = unsafe { &*(state as *const ErasedPrefixHandler) };
-                    let fut = (handler_ref)(event_name, codec, payload, tag);
-                    cordis_plugin_abi::stabby_v1::into_status_future(async move {
-                        match crate::__private::CatchPanicFuture::new(fut).await {
-                            Ok(Ok(())) => cordis_plugin_abi::stabby_v1::AbiStatus::Ok,
-                            Ok(Err(err)) => cordis_plugin_abi::stabby_v1::AbiStatus::Err {
-                                code: err.code.as_deref().unwrap_or("cordis/error").into(),
-                                message: err.message.into(),
-                            },
-                            Err(diag) => cordis_plugin_abi::stabby_v1::AbiStatus::panicked(diag),
-                        }
-                    })
+                    }
                 }
                 extern "C" fn drop_state(state: *mut core::ffi::c_void) {
                     if !state.is_null() {
@@ -4676,6 +4823,9 @@ impl Context {
                 }
                 if options.is_prepend() {
                     flags |= cordis_plugin_abi::c_abi_v1::LISTENER_FLAG_PREPEND;
+                }
+                if options.is_once() {
+                    flags |= cordis_plugin_abi::c_abi_v1::LISTENER_FLAG_ONCE;
                 }
                 let status = (vtable.on_wire_prefix)(
                     host.host_data,
@@ -4758,14 +4908,17 @@ impl Context {
                 }
             }
             #[cfg(target_arch = "wasm32")]
-            ContextBackend::Wasm { ctx_handle } => crate::wasm_host::emit_event(
-                ctx_handle.id,
-                event_name,
-                scoped,
-                codec,
-                payload.as_slice(),
-                origin_tag,
-            ),
+            ContextBackend::Wasm { ctx_handle } => {
+                let ctx_id = ctx_handle.handle_id()?;
+                crate::wasm_host::emit_event(
+                    ctx_id,
+                    event_name,
+                    scoped,
+                    codec,
+                    payload.as_slice(),
+                    origin_tag,
+                )
+            }
         }
     }
 
@@ -4846,15 +4999,16 @@ impl Context {
             }
             #[cfg(target_arch = "wasm32")]
             ContextBackend::Wasm { ctx_handle } => {
+                let ctx_id = ctx_handle.handle_id()?;
                 let out = crate::wasm_host::query_event(
-                    ctx_handle.id,
+                    ctx_id,
                     event_name,
                     scoped,
                     codec,
                     payload.as_slice(),
                     origin_tag,
                 )?;
-                Ok(out.map(|bytes| (codec, AlignedBytes16::from_vec(bytes))))
+                Ok(out.map(|(resp_codec, bytes)| (resp_codec, AlignedBytes16::from_vec(bytes))))
             }
         }
     }
@@ -4932,15 +5086,16 @@ impl Context {
             }
             #[cfg(target_arch = "wasm32")]
             ContextBackend::Wasm { ctx_handle } => {
-                let bytes = crate::wasm_host::waterfall_event(
-                    ctx_handle.id,
+                let ctx_id = ctx_handle.handle_id()?;
+                let (resp_codec, bytes) = crate::wasm_host::waterfall_event(
+                    ctx_id,
                     event_name,
                     scoped,
                     codec,
                     payload.as_slice(),
                     origin_tag,
                 )?;
-                Ok((codec, AlignedBytes16::from_vec(bytes)))
+                Ok((resp_codec, AlignedBytes16::from_vec(bytes)))
             }
         }
     }
@@ -5288,6 +5443,9 @@ fn listener_options_flags(options: event::ListenerOptions) -> u8 {
     }
     if options.is_prepend() {
         flags |= cordis_plugin_abi::c_abi_v1::LISTENER_FLAG_PREPEND;
+    }
+    if options.is_once() {
+        flags |= cordis_plugin_abi::c_abi_v1::LISTENER_FLAG_ONCE;
     }
     flags
 }
@@ -6516,5 +6674,109 @@ mod tests {
         };
         drop(bad_vec);
         assert!(!DROP_CALLED.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn stream_rx_from_abi_errors_gracefully_without_panicking() {
+        // 1. Error status from host/provider -> errored CordisStreamRx, no panic
+        let err_abi = cordis_plugin_abi::stabby_v1::AbiStreamPairResult::err(
+            "cordis/test-stream-err",
+            "simulated failure",
+        );
+        let mut rx = <CordisStreamRx<u32> as CordisFfiTransfer>::from_abi(err_abi);
+        let first = rx.recv().await.expect_err("first recv should return stored error");
+        assert_eq!(first.code.as_deref(), Some("cordis/test-stream-err"));
+        assert!(rx.recv().await.unwrap().is_none(), "subsequent recv should yield EOF");
+
+        // 2. Ok status with missing ambient consumer Context -> errored CordisStreamRx, no panic
+        let ok_no_ctx = cordis_plugin_abi::stabby_v1::AbiStreamPairResult::ok(
+            cordis_plugin_abi::c_abi_v1::CODEC_JSON as u64,
+            42,
+        );
+        let mut rx2 = <CordisStreamRx<u32> as CordisFfiTransfer>::from_abi(ok_no_ctx);
+        let err = rx2.recv().await.expect_err("missing consumer context must return error");
+        assert_eq!(err.code.as_deref(), Some("cordis/stream-context-missing"));
+    }
+
+    #[tokio::test]
+    async fn stream_rx_closed_handle_rejects_into_wire_handle_and_aligned_bytes_zero_copy_roundtrip() {
+        let core_ctx = cordis_core::Context::new();
+        let sdk_ctx = Context::from_core(core_ctx);
+        let (_tx, rx) = sdk_ctx.open_stream::<u32>(2).unwrap();
+        rx.close().unwrap();
+        let err = rx
+            .into_wire_handle(WireCodec::Json)
+            .expect_err("closed stream receiver must reject into_wire_handle");
+        assert_eq!(err.code.as_deref(), Some("cordis/stream-closed"));
+
+        let original = AlignedBytes16::from_slice(b"cordis-zero-copy-bytes");
+        for codec in [
+            WireCodec::Rkyv,
+            WireCodec::Cbor,
+            WireCodec::Json,
+            WireCodec::Postcard,
+        ] {
+            let encoded = original.encode_wire(codec).unwrap();
+            let decoded = AlignedBytes16::decode_wire_aligned(codec, encoded).unwrap();
+            assert_eq!(decoded.as_slice(), original.as_slice());
+        }
+    }
+
+    #[tokio::test]
+    async fn wire_prefix_normalizes_core_codec_tag_and_listener_flags_include_once() {
+        let opts = event::ListenerOptions::default().global().prepend().once();
+        let flags = listener_options_flags(opts);
+        assert_ne!(flags & cordis_plugin_abi::c_abi_v1::LISTENER_FLAG_GLOBAL, 0);
+        assert_ne!(flags & cordis_plugin_abi::c_abi_v1::LISTENER_FLAG_PREPEND, 0);
+        assert_ne!(flags & cordis_plugin_abi::c_abi_v1::LISTENER_FLAG_ONCE, 0);
+
+        let core_ctx = cordis_core::Context::new();
+        let sdk_ctx = Context::from_core(core_ctx);
+        let seen_codecs = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+        let seen_clone = Arc::clone(&seen_codecs);
+        sdk_ctx
+            .on_wire_prefix_with(
+                "review.codec.",
+                event::ListenerOptions::default(),
+                cordis_plugin_abi::c_abi_v1::CODEC_BIT_JSON
+                    | cordis_plugin_abi::c_abi_v1::CODEC_BIT_POSTCARD,
+                move |_name, codec, _payload, _tag| {
+                    let seen = Arc::clone(&seen_clone);
+                    async move {
+                        seen.lock().push(codec);
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap();
+
+        sdk_ctx
+            .emit_wire_tagged(
+                "review.codec.json",
+                false,
+                WireCodec::Json,
+                AlignedBytes16::from_slice(b"{}"),
+                None,
+            )
+            .await
+            .unwrap();
+        sdk_ctx
+            .emit_wire_tagged(
+                "review.codec.postcard",
+                false,
+                WireCodec::Postcard,
+                AlignedBytes16::from_slice(&[1, 2]),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *seen_codecs.lock(),
+            vec![
+                cordis_plugin_abi::c_abi_v1::CODEC_JSON,
+                cordis_plugin_abi::c_abi_v1::CODEC_POSTCARD,
+            ]
+        );
     }
 }

@@ -1507,6 +1507,11 @@ impl ServiceStore {
                                 service: name.as_str().to_owned(),
                                 realm: *key,
                                 occurrence: slot.occurrence_id.clone(),
+                                #[cfg(feature = "experimental-foreign")]
+                                portable: slot
+                                    .portable
+                                    .as_ref()
+                                    .map(|lane| (lane.contract.clone(), lane.codec_mask)),
                             }
                         })
                     })
@@ -1575,6 +1580,8 @@ pub(crate) struct ServiceVisibilityOccurrence {
     pub(crate) service: String,
     pub(crate) realm: RealmKey,
     pub(crate) occurrence: ServiceOccurrenceId,
+    #[cfg(feature = "experimental-foreign")]
+    pub(crate) portable: Option<(PortableContract, u8)>,
 }
 
 pub(crate) struct ServiceOccurrenceSnapshot {
@@ -2744,6 +2751,8 @@ impl ExecutorLocalServicePublication {
                         self.occurrence.clone(),
                     )),
                     current: None,
+                    #[cfg(feature = "experimental-foreign")]
+                    portable: None,
                 },
             );
         }
@@ -2785,7 +2794,7 @@ impl crate::context::ForeignContextCapability {
                 native: None,
                 executor_local: None,
                 portable: Some(Box::new(PortableLaneSlot {
-                    contract,
+                    contract: contract.clone(),
                     codec_mask: 0,
                     domain,
                     endpoint,
@@ -2829,6 +2838,7 @@ impl crate::context::ForeignContextCapability {
                     realm: ServiceRealm::new(root.realm_membership.clone(), key),
                     previous: None,
                     current: Some(crate::observation::ServicePublicationId(occurrence)),
+                    portable: Some((contract, 0)),
                 });
         }
         Ok(PortableServicePublication { _cleanup: cleanup })
@@ -2999,6 +3009,8 @@ impl crate::context::ForeignContextCapability {
                     realm: ServiceRealm::new(root.realm_membership.clone(), key),
                     previous: None,
                     current: Some(crate::observation::ServicePublicationId(occurrence.clone())),
+                    #[cfg(feature = "experimental-foreign")]
+                    portable: None,
                 });
         }
         Ok(ExecutorLocalServicePublication {
@@ -3163,6 +3175,8 @@ impl<S: Service> ServicePublication<S> {
                         self.occurrence.clone(),
                     )),
                     current: None,
+                    #[cfg(feature = "experimental-foreign")]
+                    portable: None,
                 },
             );
         }
@@ -3274,6 +3288,8 @@ impl Context {
                     realm: ServiceRealm::new(self.root.realm_membership.clone(), key),
                     previous: None,
                     current: Some(crate::observation::ServicePublicationId(occurrence.clone())),
+                    #[cfg(feature = "experimental-foreign")]
+                    portable: None,
                 },
             );
         }
@@ -3627,6 +3643,8 @@ impl MultiLaneServicePublication {
                         self.occurrence.clone(),
                     )),
                     current: None,
+                    #[cfg(feature = "experimental-foreign")]
+                    portable: None,
                 },
             );
         }
@@ -3775,6 +3793,10 @@ impl Context {
         let cleanup_owner = Arc::downgrade(&fiber);
         let cleanup_name = name.clone();
         let cleanup_occurrence = occurrence.clone();
+        #[cfg(feature = "experimental-foreign")]
+        let portable_meta = portable_slot
+            .as_ref()
+            .map(|lane| (lane.contract.clone(), lane.codec_mask));
         let mut step = ServiceSlotPublish {
             root: &self.root,
             owner: &fiber,
@@ -3846,6 +3868,8 @@ impl Context {
                     realm: ServiceRealm::new(self.root.realm_membership.clone(), key),
                     previous: None,
                     current: Some(crate::observation::ServicePublicationId(occurrence.clone())),
+                    #[cfg(feature = "experimental-foreign")]
+                    portable: portable_meta,
                 },
             );
         }

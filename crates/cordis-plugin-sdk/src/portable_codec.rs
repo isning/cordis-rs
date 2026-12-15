@@ -1770,11 +1770,9 @@ impl CordisPortableCodec for AlignedBytes16 {
     fn encode_wire(&self, codec: WireCodec) -> Result<AlignedBytes16, PluginError> {
         match codec {
             WireCodec::Rkyv => Ok(self.clone()),
-            WireCodec::Cbor => encode_cbor(&self.as_slice().to_vec()).map(AlignedBytes16::from_vec),
-            WireCodec::Json => encode_json(&self.as_slice().to_vec()).map(AlignedBytes16::from_vec),
-            WireCodec::Postcard => {
-                encode_postcard(&self.as_slice().to_vec()).map(AlignedBytes16::from_vec)
-            }
+            WireCodec::Cbor => encode_cbor(&self.as_slice()).map(AlignedBytes16::from_vec),
+            WireCodec::Json => encode_json(&self.as_slice()).map(AlignedBytes16::from_vec),
+            WireCodec::Postcard => encode_postcard(&self.as_slice()).map(AlignedBytes16::from_vec),
         }
     }
 

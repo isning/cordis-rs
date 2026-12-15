@@ -2083,14 +2083,17 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         unsafe impl Sync for OwnedDynPortableState {}
         impl Drop for OwnedDynPortableState {
             fn drop(&mut self) {
-                (self.drop_fn)(self.ptr);
+                let _ = catch_boundary_panic(BoundaryPhase::Dispose, || (self.drop_fn)(self.ptr));
             }
         }
         let owned_state = Arc::new(OwnedDynPortableState { ptr: state, drop_fn });
-        let codecs = CodecSet::from_mask(codec_mask);
-        if codecs.to_mask() == 0 {
-            return Err("portable service must support at least one wire codec".to_owned());
+        if codec_mask == 0 || (codec_mask & !0x0F) != 0 {
+            return Err(format!(
+                "invalid portable service codec_mask 0x{codec_mask:02x}: must be non-zero with only known codec bits (0x01..=0x08)"
+            ));
         }
+        let codecs = CodecSet::from_mask(codec_mask);
+        let validated_mask = codecs.to_mask();
         let fctx = ForeignContext::try_new(ctx.clone()).map_err(|e| e.to_string())?;
         fctx.validate().map_err(|e| e.to_string())?;
         let _ = fctx.bind_portable_execution_domain(
@@ -2147,15 +2150,12 @@ impl NativeBridgeOps for RuntimeNativeBridge {
                 }
             })
         });
-        let payload = MultiLanePayload::new().with_portable(contract, codec_mask, endpoint);
+        let payload = MultiLanePayload::new().with_portable(contract, validated_mask, endpoint);
         let pub_guard = fctx
             .provide_multi_lane(ServiceName::new(name.to_owned()), payload)
             .map_err(|e| e.to_string())?;
-        let guard_slot = Arc::new(Mutex::new(Some(pub_guard)));
-        let unpublish_slot = Arc::clone(&guard_slot);
         Ok(Box::new(move || {
-            drop(unpublish_slot.lock().take());
-            Ok(())
+            pub_guard.remove().map_err(|e| e.to_string())
         }))
     }
 
@@ -2172,11 +2172,18 @@ impl NativeBridgeOps for RuntimeNativeBridge {
 
     fn register_native_stream_rx(
         &self,
-        _ctx: &cordis_core::Context,
+        ctx: &cordis_core::Context,
         rx: Arc<dyn WireStreamRxOps>,
         preferred_codec: u8,
     ) -> Result<u64, String> {
-        Ok(host_stream_registry().register_native_rx(rx, preferred_codec))
+        host_stream_registry()
+            .register_native_rx(
+                ctx,
+                rx,
+                preferred_codec,
+                CordisStreamLimits::default().max_frame_bytes,
+            )
+            .map_err(|e| e.to_string())
     }
 
     fn stream_recv(
@@ -2968,20 +2975,33 @@ extern "C" fn host_on_wire_prefix(
     struct OwnedWirePrefixState {
         ptr: *mut c_void,
         drop_fn: extern "C" fn(*mut c_void),
+        // Last field: dropped AFTER `Drop::drop` finishes invoking `drop_fn`.
+        _library: Option<Arc<StabbyLoadedLibrary>>,
     }
     unsafe impl Send for OwnedWirePrefixState {}
     unsafe impl Sync for OwnedWirePrefixState {}
     impl Drop for OwnedWirePrefixState {
         fn drop(&mut self) {
-            (self.drop_fn)(self.ptr);
+            let _ = catch_boundary_panic(BoundaryPhase::Dispose, || (self.drop_fn)(self.ptr));
         }
     }
-    let owned = Arc::new(OwnedWirePrefixState { ptr: state, drop_fn });
+    let mut owned = OwnedWirePrefixState {
+        ptr: state,
+        drop_fn,
+        _library: None,
+    };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
             return c_abi_v1::STATUS_INVALID_ARGUMENT;
         };
+        owned._library = Some(Arc::clone(&bridge._library));
         if bridge.context.validate().is_err() {
+            return c_abi_v1::STATUS_UNAVAILABLE;
+        }
+        if codec_mask == 0 || (codec_mask & !0x0F) != 0 {
+            return c_abi_v1::STATUS_INVALID_ARGUMENT;
+        }
+        if bridge.ensure_library_keepalive().is_err() {
             return c_abi_v1::STATUS_UNAVAILABLE;
         }
         let Ok(prefix_bytes) = (unsafe { slice_from_ffi(prefix_ptr, prefix_len) }) else {
@@ -3000,13 +3020,12 @@ extern "C" fn host_on_wire_prefix(
         if (flags & c_abi_v1::LISTENER_FLAG_ONCE) != 0 {
             opts = opts.once();
         }
-        let library_keepalive = Arc::clone(&bridge._library);
+        let owned = Arc::new(owned);
         let reg = bridge.context.on_wire_prefix_with(
             prefix.to_owned(),
             codec_mask,
             move |_ctx, event_name, payload: OpaqueWirePayload| {
                 let owned = Arc::clone(&owned);
-                let _keep = library_keepalive.clone();
                 let event_name = event_name.to_owned();
                 async move {
                     let codec_tag = wire_bit_to_abi_codec(payload.codec);
@@ -3658,11 +3677,7 @@ extern "C" fn host_stream_open(
             );
         }
         let limits = CordisStreamLimits::default();
-        match host_stream_registry().open_wire_stream(
-            &bridge.context,
-            initial_credit,
-            limits.max_frame_bytes,
-        ) {
+        match host_stream_registry().open_wire_stream(&bridge.context, initial_credit, limits) {
             Ok((tx_handle, rx_handle)) => AbiStreamPairResult::ok(tx_handle, rx_handle),
             Err(err) => AbiStreamPairResult::err("cordis/stream-open-failed", err.to_string()),
         }

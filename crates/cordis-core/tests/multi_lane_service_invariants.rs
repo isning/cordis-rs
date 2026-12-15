@@ -113,7 +113,8 @@ async fn multi_lane_publication_and_atomic_set_share_occurrence_and_preserve_cod
     assert_eq!(p_ref2.publication_id(), pub_id);
     assert_eq!(p_ref2.codec_mask(), 0b0000_0111);
 
-    // Public RuntimeObservation::ServiceVisibility carries no codec_mask metadata.
+    // Public RuntimeObservation::ServiceVisibility exposes portable_descriptor()
+    // under `experimental-foreign` while remaining non-exhaustive and zero-serde.
     // Wait briefly for detached observation delivery.
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
@@ -127,7 +128,7 @@ async fn multi_lane_publication_and_atomic_set_share_occurrence_and_preserve_cod
                         current: Some(id),
                         ..
                     } if service == MultiSvc::NAME && *id == pub_id
-                )
+                ) && obs.portable_descriptor() == Some((&p_c, 0b0000_0101))
             });
             if found {
                 break;
@@ -136,7 +137,7 @@ async fn multi_lane_publication_and_atomic_set_share_occurrence_and_preserve_cod
         }
     })
     .await
-    .expect("ServiceVisibility observation delivered");
+    .expect("ServiceVisibility observation delivered with portable_descriptor");
 
     publication.remove().unwrap();
     assert!(matches!(

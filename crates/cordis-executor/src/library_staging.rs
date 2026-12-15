@@ -315,11 +315,35 @@ fn direct_immutable_library_lease(source: &Path) -> io::Result<Arc<StagedFileLea
     }
     check_readonly_metadata(source, &sym_meta)?;
 
-    // Open and re-verify metadata on the descriptor so non-readable or
-    // concurrently replaced files are rejected before `dlopen`.
+    // Open with `O_NOFOLLOW` on Unix and re-verify metadata + device/inode identity
+    // on the descriptor so symlinks or concurrently replaced files are rejected
+    // before `dlopen`.
+    #[cfg(unix)]
+    let src_file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(source)?
+    };
+    #[cfg(not(unix))]
     let src_file = open_regular_source_file(source)?;
+
     let fd_meta = src_file.metadata()?;
     check_readonly_metadata(source, &fd_meta)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if sym_meta.dev() != fd_meta.dev() || sym_meta.ino() != fd_meta.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "direct immutable library path changed concurrently during validation: {}",
+                    source.display()
+                ),
+            ));
+        }
+    }
     drop(src_file);
 
     let lease = StagedFileLease::new(source.to_path_buf(), None);

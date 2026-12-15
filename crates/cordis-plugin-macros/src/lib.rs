@@ -1857,6 +1857,29 @@ fn extract_stream_rx_item_type(ty: &Type) -> Option<Type> {
     None
 }
 
+fn type_contains_stream_rx(ty: &Type) -> bool {
+    match ty {
+        Type::Path(tp) => tp.path.segments.iter().any(|seg| {
+            if seg.ident == "CordisStreamRx" {
+                return true;
+            }
+            if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
+                return args.args.iter().any(|arg| {
+                    matches!(arg, syn::GenericArgument::Type(inner) if type_contains_stream_rx(inner))
+                });
+            }
+            false
+        }),
+        Type::Reference(tr) => type_contains_stream_rx(&tr.elem),
+        Type::Slice(ts) => type_contains_stream_rx(&ts.elem),
+        Type::Array(ta) => type_contains_stream_rx(&ta.elem),
+        Type::Tuple(tt) => tt.elems.iter().any(type_contains_stream_rx),
+        Type::Group(tg) => type_contains_stream_rx(&tg.elem),
+        Type::Paren(tp) => type_contains_stream_rx(&tp.elem),
+        _ => false,
+    }
+}
+
 /// If `ty` is `CordisStreamRx<T>` or `PluginResult<CordisStreamRx<T>>` /
 /// `Result<CordisStreamRx<T>, PluginError>`, returns `(is_plugin_result, T)`.
 fn extract_stream_rx_return(ty: &Type) -> Option<(bool, Type)> {
@@ -2245,6 +2268,12 @@ fn expand_cordis_service(
                     // - `&[T]` -> (*const T, usize)
                     // - `&T` -> *const T
                     // - owned `T` -> *mut MaybeUninit<T::Abi>
+                    if type_contains_stream_rx(ty) {
+                        return Err(syn::Error::new_spanned(
+                            ty,
+                            "`CordisStreamRx<T>` is only supported as a `#[cordis_service]` async method return type, not in parameter position",
+                        ));
+                    }
                     if let Type::Reference(type_ref) = ty
                         && type_ref.mutability.is_some()
                     {
@@ -2566,11 +2595,22 @@ fn expand_cordis_service(
                         #method_name_str => {
                             #portable_decode_args
                             let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
+                            let mut __guard = ::core::option::Option::None;
                             let __wire: ::cordis_plugin_sdk::PluginResult<::cordis_plugin_sdk::CordisStreamWireHandle> = match __res {
-                                ::core::result::Result::Ok(__rx) => __rx.into_wire_handle(__cordis_codec),
+                                ::core::result::Result::Ok(__rx) => match __rx.into_wire_handle_guarded(__cordis_codec) {
+                                    ::core::result::Result::Ok((__h, __g)) => {
+                                        __guard = ::core::option::Option::Some(__g);
+                                        ::core::result::Result::Ok(__h)
+                                    }
+                                    ::core::result::Result::Err(__e) => ::core::result::Result::Err(__e),
+                                },
                                 ::core::result::Result::Err(__e) => ::core::result::Result::Err(__e),
                             };
-                            <::cordis_plugin_sdk::PluginResult<::cordis_plugin_sdk::CordisStreamWireHandle> as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__wire, __cordis_codec)
+                            let __encoded = <::cordis_plugin_sdk::PluginResult<::cordis_plugin_sdk::CordisStreamWireHandle> as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__wire, __cordis_codec)?;
+                            if let ::core::option::Option::Some(__g) = __guard.take() {
+                                __g.disarm();
+                            }
+                            ::core::result::Result::Ok(__encoded)
                         }
                     });
                 } else {
@@ -2599,8 +2639,10 @@ fn expand_cordis_service(
                         #method_name_str => {
                             #portable_decode_args
                             let __res: #ret_ty = self.inner.#method_ident(#(#portable_call_args),*).await;
-                            let __wire = __res.into_wire_handle(__cordis_codec)?;
-                            <::cordis_plugin_sdk::CordisStreamWireHandle as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__wire, __cordis_codec)
+                            let (__wire, __guard) = __res.into_wire_handle_guarded(__cordis_codec)?;
+                            let __encoded = <::cordis_plugin_sdk::CordisStreamWireHandle as ::cordis_plugin_sdk::CordisPortableCodec>::encode_wire(&__wire, __cordis_codec)?;
+                            __guard.disarm();
+                            ::core::result::Result::Ok(__encoded)
                         }
                     });
                 }
@@ -3214,6 +3256,27 @@ fn expand_cordis_service(
                 transport: ::std::sync::Arc<dyn ::cordis_plugin_sdk::PortableTransport>,
             ) -> ::core::option::Option<Self> {
                 ::core::option::Option::Some(Self::from_portable_transport(transport))
+            }
+
+            fn dispatch_portable_contract<'__cordis>(
+                &'__cordis self,
+                method: &'__cordis str,
+                codec: ::cordis_plugin_sdk::WireCodec,
+                payload: &'__cordis [u8],
+            ) -> ::core::option::Option<
+                ::cordis_plugin_sdk::BoxFuture<
+                    '__cordis,
+                    ::core::result::Result<
+                        ::cordis_plugin_sdk::AlignedBytes16,
+                        ::cordis_plugin_sdk::PluginError,
+                    >,
+                >,
+            > {
+                if #is_portable {
+                    ::core::option::Option::Some(self.dispatch_portable(method, codec, payload))
+                } else {
+                    ::core::option::Option::None
+                }
             }
 
             #[cfg(not(target_arch = "wasm32"))]

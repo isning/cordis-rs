@@ -61,6 +61,27 @@ impl CordisPortableCodec for CordisStreamWireHandle {
     }
 }
 
+/// RAII guard for an exported [`CordisStreamWireHandle`] that closes the
+/// underlying host stream handle on drop unless disarmed via [`Self::disarm`].
+pub struct ExportedStreamHandleGuard {
+    close_fn: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ExportedStreamHandleGuard {
+    /// Disarm this guard once the wire handle has been encoded and handed off.
+    pub fn disarm(mut self) {
+        self.close_fn = None;
+    }
+}
+
+impl Drop for ExportedStreamHandleGuard {
+    fn drop(&mut self) {
+        if let Some(close_fn) = self.close_fn.take() {
+            close_fn();
+        }
+    }
+}
+
 fn wire_codec_to_abi_tag(codec: WireCodec) -> u8 {
     match codec {
         WireCodec::Rkyv => cordis_plugin_abi::c_abi_v1::CODEC_RKYV,
@@ -145,7 +166,9 @@ impl<T> NativeBoundedQueue<T> {
 
     pub(crate) async fn send(&self, item: T) -> PluginResult<()> {
         loop {
-            let notified = {
+            let notified = self.credit_notify.notified();
+            tokio::pin!(notified);
+            {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.closed || state.sender_finished {
                     return Err(PluginError::with_code(
@@ -160,15 +183,17 @@ impl<T> NativeBoundedQueue<T> {
                     self.item_notify.notify_one();
                     return Ok(());
                 }
-                self.credit_notify.notified()
-            };
+                notified.as_mut().enable();
+            }
             notified.await;
         }
     }
 
     pub(crate) async fn recv(&self) -> PluginResult<Option<T>> {
         loop {
-            let notified = {
+            let notified = self.item_notify.notified();
+            tokio::pin!(notified);
+            {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(item) = state.queue.pop_front() {
                     return Ok(Some(item));
@@ -176,8 +201,8 @@ impl<T> NativeBoundedQueue<T> {
                 if state.closed || state.sender_finished {
                     return Ok(None);
                 }
-                self.item_notify.notified()
-            };
+                notified.as_mut().enable();
+            }
             notified.await;
         }
     }
@@ -411,6 +436,21 @@ where
         }
     }
 
+    /// Configure the [`WireCodec`] used when encoding items across `Stabby` or
+    /// `Wasm` stream boundaries.
+    #[must_use]
+    pub fn with_codec(mut self, codec: WireCodec) -> Self {
+        match &mut self.backend {
+            #[cfg(feature = "host-static")]
+            StreamTxBackend::CoreNative { .. } => {}
+            #[cfg(not(target_arch = "wasm32"))]
+            StreamTxBackend::Stabby { codec: c, .. } => *c = codec,
+            #[cfg(target_arch = "wasm32")]
+            StreamTxBackend::Wasm { codec: c, .. } => *c = codec,
+        }
+        self
+    }
+
     /// Gracefully finish the sending half of the stream.
     pub fn finish(self) {
         drop(self);
@@ -479,6 +519,9 @@ enum StreamRxBackend<T> {
         closed: AtomicBool,
         _marker: PhantomData<fn() -> T>,
     },
+    Errored {
+        error: Option<PluginError>,
+    },
 }
 
 /// Typed, credit-flow-controlled stream receiver created by [`Context::open_stream`]
@@ -492,10 +535,52 @@ impl<T> CordisStreamRx<T>
 where
     T: CordisPortableCodec + Send + Sync + 'static,
 {
+    fn errored(error: PluginError) -> Self {
+        Self {
+            backend: StreamRxBackend::Errored { error: Some(error) },
+            _marker: PhantomData,
+        }
+    }
+
+    /// Returns the configured [`WireCodec`] on `Stabby`, `Wasm`, or host-bridged
+    /// stream receivers, or `None` on zero-serialization `CoreNative`/errored streams.
+    #[must_use]
+    pub fn codec(&self) -> Option<WireCodec> {
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            StreamRxBackend::CoreNative { .. } => None,
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            StreamRxBackend::CoreHostHandle { codec, .. } => Some(*codec),
+            #[cfg(not(target_arch = "wasm32"))]
+            StreamRxBackend::Stabby { codec, .. } => Some(*codec),
+            #[cfg(target_arch = "wasm32")]
+            StreamRxBackend::Wasm { codec, .. } => Some(*codec),
+            StreamRxBackend::Errored { .. } => None,
+        }
+    }
+
+    /// Configure the preferred [`WireCodec`] associated with this stream
+    /// receiver on `Stabby`, `Wasm`, or host-bridged backends.
+    #[must_use]
+    pub fn with_codec(mut self, codec: WireCodec) -> Self {
+        match &mut self.backend {
+            #[cfg(feature = "host-static")]
+            StreamRxBackend::CoreNative { .. } => {}
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            StreamRxBackend::CoreHostHandle { codec: c, .. } => *c = codec,
+            #[cfg(not(target_arch = "wasm32"))]
+            StreamRxBackend::Stabby { codec: c, .. } => *c = codec,
+            #[cfg(target_arch = "wasm32")]
+            StreamRxBackend::Wasm { codec: c, .. } => *c = codec,
+            StreamRxBackend::Errored { .. } => {}
+        }
+        self
+    }
+
     /// Receive the next typed item, returning `Ok(None)` on clean EOF or
     /// provider Fiber disposal/restart.
     pub async fn recv(&mut self) -> PluginResult<Option<T>> {
-        match &self.backend {
+        match &mut self.backend {
             #[cfg(feature = "host-static")]
             StreamRxBackend::CoreNative { queue, .. } => queue.recv().await,
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
@@ -573,6 +658,10 @@ where
                     None => Ok(None),
                 }
             }
+            StreamRxBackend::Errored { error } => match error.take() {
+                Some(err) => Err(err),
+                None => Ok(None),
+            },
         }
     }
 
@@ -647,6 +736,10 @@ where
                 }
                 crate::wasm_host::stream_grant(*rx_handle, credit.min(u32::MAX as usize) as u32)
             }
+            StreamRxBackend::Errored { .. } => Err(PluginError::with_code(
+                "cordis/stream-closed",
+                "stream receiver is errored or closed",
+            )),
         }
     }
 
@@ -706,13 +799,27 @@ where
                 }
                 Ok(())
             }
+            StreamRxBackend::Errored { .. } => Ok(()),
         }
     }
 
     /// Transfer ownership of this stream receiver into a wire/FFI handle for
     /// cross-boundary handoff (`Portable`, `Stabby`, or `Wasm`).
-    pub fn into_wire_handle(self, _codec: WireCodec) -> PluginResult<CordisStreamWireHandle> {
-        match &self.backend {
+    pub fn into_wire_handle(self, codec: WireCodec) -> PluginResult<CordisStreamWireHandle> {
+        let (handle, guard) = self.into_wire_handle_guarded(codec)?;
+        guard.disarm();
+        Ok(handle)
+    }
+
+    /// Transfer ownership of this stream receiver into a wire/FFI handle
+    /// paired with an [`ExportedStreamHandleGuard`] that closes the handle if
+    /// dropped before [`ExportedStreamHandleGuard::disarm`] is called.
+    pub fn into_wire_handle_guarded(
+        mut self,
+        codec: WireCodec,
+    ) -> PluginResult<(CordisStreamWireHandle, ExportedStreamHandleGuard)> {
+        let codec_tag = wire_codec_to_abi_tag(codec);
+        match &mut self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             StreamRxBackend::CoreNative {
                 queue,
@@ -720,23 +827,52 @@ where
                 _anchor,
                 transferred,
             } => {
-                let bridge = ctx
+                if transferred.swap(true, Ordering::AcqRel) {
+                    return Err(PluginError::with_code(
+                        "cordis/stream-closed",
+                        "stream receiver is already closed or transferred",
+                    ));
+                }
+                let bridge = match ctx
                     .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
-                    .map_err(|e| PluginError::with_code("cordis/bridge-missing", e.to_string()))?;
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        transferred.store(false, Ordering::Release);
+                        return Err(PluginError::with_code("cordis/bridge-missing", e.to_string()));
+                    }
+                };
                 let adapter = Arc::new(NativeWireRxAdapter {
                     queue: Arc::clone(queue),
                     _anchor: Arc::clone(_anchor),
                 });
-                let codec_tag = wire_codec_to_abi_tag(_codec);
-                let rx_handle = bridge
+                let rx_handle = match bridge
                     .ops()
                     .register_native_stream_rx(ctx, adapter, codec_tag)
-                    .map_err(|e| PluginError::with_code("cordis/stream-export-failed", e))?;
-                transferred.store(true, Ordering::Release);
-                Ok(CordisStreamWireHandle {
-                    rx_handle,
-                    codec: codec_tag,
-                })
+                {
+                    Ok(h) => h,
+                    Err(e) => {
+                        transferred.store(false, Ordering::Release);
+                        return Err(PluginError::with_code("cordis/stream-export-failed", e));
+                    }
+                };
+                let close_ctx = ctx.clone();
+                let guard = ExportedStreamHandleGuard {
+                    close_fn: Some(Box::new(move || {
+                        if let Ok(bridge) = close_ctx
+                            .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                        {
+                            let _ = bridge.ops().stream_close(&close_ctx, rx_handle);
+                        }
+                    })),
+                };
+                Ok((
+                    CordisStreamWireHandle {
+                        rx_handle,
+                        codec: codec_tag,
+                    },
+                    guard,
+                ))
             }
             #[cfg(all(feature = "host-static", target_arch = "wasm32"))]
             StreamRxBackend::CoreNative { .. } => Err(PluginError::with_code(
@@ -745,43 +881,96 @@ where
             )),
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             StreamRxBackend::CoreHostHandle {
+                ctx,
                 rx_handle,
-                codec: c,
                 closed,
                 ..
             } => {
-                closed.store(true, Ordering::Release);
-                Ok(CordisStreamWireHandle {
-                    rx_handle: *rx_handle,
-                    codec: wire_codec_to_abi_tag(*c),
-                })
+                if closed.swap(true, Ordering::AcqRel) {
+                    return Err(PluginError::with_code(
+                        "cordis/stream-closed",
+                        "stream receiver is already closed or transferred",
+                    ));
+                }
+                let h = *rx_handle;
+                let close_ctx = ctx.clone();
+                let guard = ExportedStreamHandleGuard {
+                    close_fn: Some(Box::new(move || {
+                        if let Ok(bridge) = close_ctx
+                            .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                        {
+                            let _ = bridge.ops().stream_close(&close_ctx, h);
+                        }
+                    })),
+                };
+                Ok((
+                    CordisStreamWireHandle {
+                        rx_handle: h,
+                        codec: codec_tag,
+                    },
+                    guard,
+                ))
             }
             #[cfg(not(target_arch = "wasm32"))]
             StreamRxBackend::Stabby {
+                host,
                 rx_handle,
-                codec: c,
                 closed,
                 ..
             } => {
-                closed.store(true, Ordering::Release);
-                Ok(CordisStreamWireHandle {
-                    rx_handle: *rx_handle,
-                    codec: wire_codec_to_abi_tag(*c),
-                })
+                if closed.swap(true, Ordering::AcqRel) {
+                    return Err(PluginError::with_code(
+                        "cordis/stream-closed",
+                        "stream receiver is already closed or transferred",
+                    ));
+                }
+                let h = *rx_handle;
+                let close_host = host.clone();
+                let guard = ExportedStreamHandleGuard {
+                    close_fn: Some(Box::new(move || {
+                        if let Some(vtable) = unsafe { crate::host_vtable(&close_host) } {
+                            let _ = (vtable.stream_close)(close_host.host_data, h);
+                        }
+                    })),
+                };
+                Ok((
+                    CordisStreamWireHandle {
+                        rx_handle: h,
+                        codec: codec_tag,
+                    },
+                    guard,
+                ))
             }
             #[cfg(target_arch = "wasm32")]
             StreamRxBackend::Wasm {
-                rx_handle,
-                codec: c,
-                closed,
-                ..
+                rx_handle, closed, ..
             } => {
-                closed.store(true, Ordering::Release);
-                Ok(CordisStreamWireHandle {
-                    rx_handle: *rx_handle,
-                    codec: wire_codec_to_abi_tag(*c),
-                })
+                if closed.swap(true, Ordering::AcqRel) {
+                    return Err(PluginError::with_code(
+                        "cordis/stream-closed",
+                        "stream receiver is already closed or transferred",
+                    ));
+                }
+                let h = *rx_handle;
+                let guard = ExportedStreamHandleGuard {
+                    close_fn: Some(Box::new(move || {
+                        let _ = crate::wasm_host::stream_close(h);
+                    })),
+                };
+                Ok((
+                    CordisStreamWireHandle {
+                        rx_handle: h,
+                        codec: codec_tag,
+                    },
+                    guard,
+                ))
             }
+            StreamRxBackend::Errored { error } => Err(error.take().unwrap_or_else(|| {
+                PluginError::with_code(
+                    "cordis/stream-closed",
+                    "stream receiver is errored or closed",
+                )
+            })),
         }
     }
 
@@ -844,15 +1033,18 @@ where
                 _marker: PhantomData,
             }),
             #[cfg(target_arch = "wasm32")]
-            ContextBackend::Wasm { .. } => Ok(Self {
-                backend: StreamRxBackend::Wasm {
-                    rx_handle: handle.rx_handle,
-                    codec,
-                    closed: AtomicBool::new(false),
+            ContextBackend::Wasm { ctx_handle } => {
+                let _ = ctx_handle.handle_id()?;
+                Ok(Self {
+                    backend: StreamRxBackend::Wasm {
+                        rx_handle: handle.rx_handle,
+                        codec,
+                        closed: AtomicBool::new(false),
+                        _marker: PhantomData,
+                    },
                     _marker: PhantomData,
-                },
-                _marker: PhantomData,
-            }),
+                })
+            }
         }
     }
 }
@@ -909,6 +1101,7 @@ impl<T> Drop for CordisStreamRx<T> {
                     let _ = crate::wasm_host::stream_close(*rx_handle);
                 }
             }
+            StreamRxBackend::Errored { .. } => {}
         }
     }
 }
@@ -923,7 +1116,8 @@ where
         <cordis_plugin_abi::stabby_v1::AbiStreamPairResult as cordis_plugin_abi::stabby_v1::stabby::abi::IStable>::REPORT;
 
     fn into_abi(self) -> Self::Abi {
-        match self.into_wire_handle(WireCodec::Rkyv) {
+        let codec = self.codec().unwrap_or(WireCodec::Rkyv);
+        match self.into_wire_handle(codec) {
             Ok(h) => cordis_plugin_abi::stabby_v1::AbiStreamPairResult::ok(h.codec as u64, h.rx_handle),
             Err(err) => cordis_plugin_abi::stabby_v1::AbiStreamPairResult::err(
                 err.code.as_deref().unwrap_or("cordis/stream-export-failed"),
@@ -933,20 +1127,46 @@ where
     }
 
     fn from_abi(abi: Self::Abi) -> Self {
-        let handle = CordisStreamWireHandle {
-            rx_handle: abi.rx_handle,
-            codec: abi.tx_handle as u8,
-        };
-        Self::from_wire_handle(None, handle)
-            .expect("CordisStreamRx::from_abi requires a live consumer Context and valid handle")
+        match abi.status {
+            cordis_plugin_abi::stabby_v1::AbiStatus::Ok => {
+                let handle = CordisStreamWireHandle {
+                    rx_handle: abi.rx_handle,
+                    codec: abi.tx_handle as u8,
+                };
+                match Self::from_wire_handle(None, handle) {
+                    Ok(rx) => rx,
+                    Err(err) => Self::errored(err),
+                }
+            }
+            cordis_plugin_abi::stabby_v1::AbiStatus::Err { code, message } => {
+                Self::errored(PluginError::with_code(code.as_str(), message.as_str()))
+            }
+            cordis_plugin_abi::stabby_v1::AbiStatus::Panicked { diagnostic } => {
+                Self::errored(PluginError::with_code("cordis/panic", diagnostic.as_str()))
+            }
+        }
     }
 }
 
 /// Open a generation-bound, credit-flow-controlled `(CordisStreamTx<T>, CordisStreamRx<T>)`
-/// pair on `ctx`.
+/// pair on `ctx` using the default wire codec ([`WireCodec::Rkyv`]).
 pub(crate) fn open_stream_on_context<T>(
     ctx: &Context,
     initial_credit: usize,
+) -> PluginResult<(CordisStreamTx<T>, CordisStreamRx<T>)>
+where
+    T: CordisPortableCodec + Send + Sync + 'static,
+{
+    open_stream_on_context_with_codec(ctx, initial_credit, WireCodec::Rkyv)
+}
+
+/// Open a generation-bound, credit-flow-controlled `(CordisStreamTx<T>, CordisStreamRx<T>)`
+/// pair on `ctx` with an explicit [`WireCodec`] for cross-ABI (`Stabby` / `Wasm`)
+/// transport.
+pub(crate) fn open_stream_on_context_with_codec<T>(
+    ctx: &Context,
+    initial_credit: usize,
+    codec: WireCodec,
 ) -> PluginResult<(CordisStreamTx<T>, CordisStreamRx<T>)>
 where
     T: CordisPortableCodec + Send + Sync + 'static,
@@ -1020,7 +1240,7 @@ where
                         backend: StreamTxBackend::Stabby {
                             host: host.clone(),
                             tx_handle: res.tx_handle,
-                            codec: WireCodec::Rkyv,
+                            codec,
                             closed: AtomicBool::new(false),
                             _marker: PhantomData,
                         },
@@ -1030,7 +1250,7 @@ where
                         backend: StreamRxBackend::Stabby {
                             host: host.clone(),
                             rx_handle: res.rx_handle,
-                            codec: WireCodec::Rkyv,
+                            codec,
                             closed: AtomicBool::new(false),
                             _marker: PhantomData,
                         },
@@ -1047,24 +1267,26 @@ where
         }
         #[cfg(target_arch = "wasm32")]
         ContextBackend::Wasm { ctx_handle } => {
+            let _ = ctx_handle.handle_id()?;
             let (tx_handle, rx_handle) = crate::wasm_host::stream_open(
-                ctx_handle.id,
                 initial_credit.min(u32::MAX as usize) as u32,
             )?;
             Ok((
                 CordisStreamTx {
                     backend: StreamTxBackend::Wasm {
                         tx_handle,
-                        codec: WireCodec::Rkyv,
+                        codec,
                         closed: AtomicBool::new(false),
+                        _marker: PhantomData,
                     },
                     _marker: PhantomData,
                 },
                 CordisStreamRx {
                     backend: StreamRxBackend::Wasm {
                         rx_handle,
-                        codec: WireCodec::Rkyv,
+                        codec,
                         closed: AtomicBool::new(false),
+                        _marker: PhantomData,
                     },
                     _marker: PhantomData,
                 },

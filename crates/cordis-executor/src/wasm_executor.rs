@@ -20,7 +20,9 @@ use cordis_core::event::{
     DispatchError, ListenerOptions, OpaqueWirePayload, QueryOutcome, Routing, WireBytes, mapper,
     observer, responder,
 };
-use cordis_core::service::{PortableContract, PortableServiceFailure, ServiceName};
+use cordis_core::service::{
+    MultiLaneServicePublication, PortableContract, PortableServiceFailure, ServiceName,
+};
 use cordis_core::{InjectSpec, Plugin, PreparedChange, PreparedPlugin};
 use cordis_permissions::PermissionChecker;
 use parking_lot::Mutex as SyncMutex;
@@ -28,7 +30,7 @@ use thiserror::Error;
 // Wasmtime `Store` async invocations require holding exclusive store access across `.await`.
 #[allow(clippy::disallowed_types)]
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use cordis_plugin_abi::c_abi_v1::{
     CODEC_CBOR, CODEC_JSON, CODEC_MASK_POLYGLOT, CODEC_POSTCARD, CODEC_RKYV,
     ERR_CODE_EVENT_CODEC_CHANGED, HANDLE_KIND_DERIVED_CONTEXT, HANDLE_KIND_SCOPE,
@@ -710,6 +712,11 @@ struct WasmHibernationBlueprint {
     live_slot: Weak<AsyncMutex<WasmSlotState>>,
     retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
     codec_cache: Arc<PortableCodecCache>,
+    next_handle_id: Arc<AtomicU64>,
+    publications: Arc<SyncMutex<HashMap<u64, MultiLaneServicePublication>>>,
+    open_streams: Arc<SyncMutex<Vec<(u64, u64)>>>,
+    stream_cancel: Arc<Notify>,
+    stream_cancelled: Arc<AtomicBool>,
     live_stores: Arc<AtomicUsize>,
     derived_context_count: Arc<AtomicUsize>,
     limits: WasmResourceLimits,
@@ -908,8 +915,11 @@ async fn ensure_live_component_store<'a>(
             retained: Arc::clone(&bp.retained),
             next_listener_id: AtomicU32::new(0),
             codec_cache: Arc::clone(&bp.codec_cache),
-            next_handle_id: AtomicU64::new(1),
-            publications: SyncMutex::new(HashMap::new()),
+            next_handle_id: Arc::clone(&bp.next_handle_id),
+            publications: Arc::clone(&bp.publications),
+            open_streams: Arc::clone(&bp.open_streams),
+            stream_cancel: Arc::clone(&bp.stream_cancel),
+            stream_cancelled: Arc::clone(&bp.stream_cancelled),
             realm_handles: SyncMutex::new(HashMap::new()),
             scope_handles: SyncMutex::new(HashMap::new()),
             derived_contexts: SyncMutex::new(HashMap::new()),
@@ -995,8 +1005,11 @@ struct WasmStoreState {
     retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
     next_listener_id: AtomicU32,
     codec_cache: Arc<PortableCodecCache>,
-    next_handle_id: AtomicU64,
-    publications: SyncMutex<HashMap<u64, Box<dyn Any + Send + Sync>>>,
+    next_handle_id: Arc<AtomicU64>,
+    publications: Arc<SyncMutex<HashMap<u64, MultiLaneServicePublication>>>,
+    open_streams: Arc<SyncMutex<Vec<(u64, u64)>>>,
+    stream_cancel: Arc<Notify>,
+    stream_cancelled: Arc<AtomicBool>,
     realm_handles: SyncMutex<HashMap<u64, cordis_core::ServiceRealm>>,
     scope_handles: SyncMutex<HashMap<u64, cordis_core::event::Scope>>,
     derived_contexts: SyncMutex<HashMap<u64, ForeignContext>>,
@@ -1105,13 +1118,19 @@ fn abi_tag_to_wit_codec(tag: u8) -> WitCodec {
 
 impl Drop for WasmStoreState {
     fn drop(&mut self) {
-        let remaining = self.derived_contexts.get_mut().len();
-        self.derived_contexts.get_mut().clear();
-        if remaining > 0 {
+        let drained_ctx_ids: Vec<u64> = self
+            .derived_contexts
+            .get_mut()
+            .drain()
+            .map(|(id, _)| id)
+            .collect();
+        if !drained_ctx_ids.is_empty() {
             self.derived_context_count
-                .fetch_sub(remaining, Ordering::AcqRel);
+                .fetch_sub(drained_ctx_ids.len(), Ordering::AcqRel);
+            for ctx_id in drained_ctx_ids {
+                self.codec_cache.invalidate_realm(ctx_id);
+            }
         }
-        self.publications.get_mut().clear();
         self.realm_handles.get_mut().clear();
         self.scope_handles.get_mut().clear();
         self.live_stores.fetch_sub(1, Ordering::AcqRel);
@@ -1276,7 +1295,7 @@ impl wit_host::Host for WasmStoreState {
                         break candidate;
                     }
                 };
-                self.publications.lock().insert(pub_id, Box::new(pub_guard));
+                self.publications.lock().insert(pub_id, pub_guard);
                 Ok(Ok(pub_id))
             }
             Err(err) => Ok(Err(plugin_err(
@@ -1291,7 +1310,14 @@ impl wit_host::Host for WasmStoreState {
         pub_handle: u64,
     ) -> wasmtime::Result<Result<(), WitPluginError>> {
         let removed = self.publications.lock().remove(&pub_handle);
-        drop(removed);
+        if let Some(pub_guard) = removed
+            && let Err(err) = pub_guard.remove()
+        {
+            return Ok(Err(plugin_err(
+                "cordis/unpublish-failed",
+                err.to_string(),
+            )));
+        }
         Ok(Ok(()))
     }
 
@@ -2099,6 +2125,7 @@ impl wit_host::Host for WasmStoreState {
             HANDLE_KIND_DERIVED_CONTEXT | _ => {
                 if self.derived_contexts.lock().remove(&handle_id).is_some() {
                     self.derived_context_count.fetch_sub(1, Ordering::AcqRel);
+                    self.codec_cache.invalidate_realm(handle_id);
                 }
             }
         }
@@ -2109,22 +2136,21 @@ impl wit_host::Host for WasmStoreState {
         &mut self,
         initial_credit: u32,
     ) -> wasmtime::Result<Result<WitStreamPair, WitPluginError>> {
-        if self.context.validate().is_err() {
+        if self.stream_cancelled.load(Ordering::Acquire) || self.context.validate().is_err() {
             return Ok(Err(plugin_err(
                 "cordis/stale-generation",
                 "plugin generation is closed",
             )));
         }
         let limits = CordisStreamLimits::default();
-        match host_stream_registry().open_wire_stream(
-            &self.context,
-            initial_credit,
-            limits.max_frame_bytes,
-        ) {
-            Ok((tx_handle, rx_handle)) => Ok(Ok(WitStreamPair {
-                tx_handle,
-                rx_handle,
-            })),
+        match host_stream_registry().open_wire_stream(&self.context, initial_credit, limits) {
+            Ok((tx_handle, rx_handle)) => {
+                self.open_streams.lock().push((tx_handle, rx_handle));
+                Ok(Ok(WitStreamPair {
+                    tx_handle,
+                    rx_handle,
+                }))
+            }
             Err(err) => Ok(Err(plugin_err(
                 "cordis/stream-open-failed",
                 err.to_string(),
@@ -2138,7 +2164,7 @@ impl wit_host::Host for WasmStoreState {
         codec: WitCodec,
         payload: Vec<u8>,
     ) -> wasmtime::Result<Result<(), WitPluginError>> {
-        if self.context.validate().is_err() {
+        if self.stream_cancelled.load(Ordering::Acquire) || self.context.validate().is_err() {
             return Ok(Err(plugin_err(
                 "cordis/stale-generation",
                 "plugin generation is closed",
@@ -2146,12 +2172,27 @@ impl wit_host::Host for WasmStoreState {
         }
         let owned = AbiOwnedBytes::from_slice_aligned_16(&payload);
         let codec_tag = wit_codec_to_abi_tag(codec);
-        match host_stream_registry().send(tx_handle, codec_tag, owned).await {
-            Ok(()) => Ok(Ok(())),
-            Err(err) => Ok(Err(plugin_err(
-                "cordis/stream-send-failed",
-                err.to_string(),
+        let mut cancel = std::pin::pin!(self.stream_cancel.notified());
+        cancel.as_mut().enable();
+        if self.stream_cancelled.load(Ordering::Acquire) {
+            return Ok(Err(plugin_err(
+                "cordis/stream-cancelled",
+                "wasm instance is closing",
+            )));
+        }
+        tokio::select! {
+            biased;
+            _ = cancel => Ok(Err(plugin_err(
+                "cordis/stream-cancelled",
+                "wasm instance is closing",
             ))),
+            res = host_stream_registry().send(tx_handle, codec_tag, owned) => match res {
+                Ok(()) => Ok(Ok(())),
+                Err(err) => Ok(Err(plugin_err(
+                    "cordis/stream-send-failed",
+                    err.to_string(),
+                ))),
+            },
         }
     }
 
@@ -2159,22 +2200,37 @@ impl wit_host::Host for WasmStoreState {
         &mut self,
         rx_handle: u64,
     ) -> wasmtime::Result<Result<Option<WitStreamFrame>, WitPluginError>> {
-        if self.context.validate().is_err() {
+        if self.stream_cancelled.load(Ordering::Acquire) || self.context.validate().is_err() {
             return Ok(Err(plugin_err(
                 "cordis/stale-generation",
                 "plugin generation is closed",
             )));
         }
-        match host_stream_registry().recv(rx_handle).await {
-            Ok(Some((codec_tag, owned))) => Ok(Ok(Some(WitStreamFrame {
-                codec: abi_tag_to_wit_codec(codec_tag),
-                payload: owned.as_slice().to_vec(),
-            }))),
-            Ok(None) => Ok(Ok(None)),
-            Err(err) => Ok(Err(plugin_err(
-                "cordis/stream-recv-failed",
-                err.to_string(),
+        let mut cancel = std::pin::pin!(self.stream_cancel.notified());
+        cancel.as_mut().enable();
+        if self.stream_cancelled.load(Ordering::Acquire) {
+            return Ok(Err(plugin_err(
+                "cordis/stream-cancelled",
+                "wasm instance is closing",
+            )));
+        }
+        tokio::select! {
+            biased;
+            _ = cancel => Ok(Err(plugin_err(
+                "cordis/stream-cancelled",
+                "wasm instance is closing",
             ))),
+            res = host_stream_registry().recv(rx_handle) => match res {
+                Ok(Some((codec_tag, owned))) => Ok(Ok(Some(WitStreamFrame {
+                    codec: abi_tag_to_wit_codec(codec_tag),
+                    payload: owned.as_slice().to_vec(),
+                }))),
+                Ok(None) => Ok(Ok(None)),
+                Err(err) => Ok(Err(plugin_err(
+                    "cordis/stream-recv-failed",
+                    err.to_string(),
+                ))),
+            },
         }
     }
 
@@ -2183,7 +2239,7 @@ impl wit_host::Host for WasmStoreState {
         rx_handle: u64,
         credit: u32,
     ) -> wasmtime::Result<Result<(), WitPluginError>> {
-        if self.context.validate().is_err() {
+        if self.stream_cancelled.load(Ordering::Acquire) || self.context.validate().is_err() {
             return Ok(Err(plugin_err(
                 "cordis/stale-generation",
                 "plugin generation is closed",
@@ -2202,6 +2258,9 @@ impl wit_host::Host for WasmStoreState {
         &mut self,
         handle: u64,
     ) -> wasmtime::Result<Result<(), WitPluginError>> {
+        self.open_streams
+            .lock()
+            .retain(|&(_, rx)| rx != handle);
         match host_stream_registry().close(handle) {
             Ok(()) => Ok(Ok(())),
             Err(err) => Ok(Err(plugin_err(
@@ -3209,6 +3268,9 @@ pub struct WasmComponentInstance {
     live_slot: SharedLiveSlot,
     core_live_slot: SharedCoreLiveSlot,
     retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
+    open_streams: Arc<SyncMutex<Vec<(u64, u64)>>>,
+    stream_cancel: Arc<Notify>,
+    stream_cancelled: Arc<AtomicBool>,
 }
 
 impl ForeignInstance for WasmComponentInstance {
@@ -3225,6 +3287,17 @@ impl ForeignInstance for WasmComponentInstance {
         let live_stores = Arc::clone(&self.live_stores);
         let derived_context_count = Arc::clone(&self.derived_context_count);
         let mut limits = self.limits.clone();
+        let pooling_mem_err = if matches!(limits.allocation_mode, WasmAllocationMode::Pooling { .. })
+            && let Some(cap) = self.definition.max_memory_bytes
+            && cap > limits.max_memory_bytes
+        {
+            Some(WasmLoadError::Engine(format!(
+                "plugin max_memory_bytes ({cap}) exceeds Pooling executor max_memory_bytes ({})",
+                limits.max_memory_bytes
+            )))
+        } else {
+            None
+        };
         if let Some(cap) = self.definition.max_memory_bytes {
             limits.max_memory_bytes = cap;
         }
@@ -3242,8 +3315,14 @@ impl ForeignInstance for WasmComponentInstance {
         let live_slot = Arc::clone(&self.live_slot);
         let core_live_slot = Arc::clone(&self.core_live_slot);
         let retained = Arc::clone(&self.retained);
+        let open_streams = Arc::clone(&self.open_streams);
+        let stream_cancel = Arc::clone(&self.stream_cancel);
+        let stream_cancelled = Arc::clone(&self.stream_cancelled);
 
         Box::pin(async move {
+            if let Some(err) = pooling_mem_err {
+                return Err(err);
+            }
             let _ = context.bind_portable_execution_domain(
                 cordis_core::__internal::PortableExecutionDomain::serialized(),
             );
@@ -3301,6 +3380,8 @@ impl ForeignInstance for WasmComponentInstance {
                 armed: true,
             };
             let codec_cache = Arc::new(PortableCodecCache::new());
+            let next_handle_id = Arc::new(AtomicU64::new(1));
+            let publications = Arc::new(SyncMutex::new(HashMap::new()));
             let state = WasmStoreState {
                 generation_id,
                 context: context.clone(),
@@ -3309,8 +3390,11 @@ impl ForeignInstance for WasmComponentInstance {
                 retained: Arc::clone(&retained),
                 next_listener_id: AtomicU32::new(0),
                 codec_cache: Arc::clone(&codec_cache),
-                next_handle_id: AtomicU64::new(1),
-                publications: SyncMutex::new(HashMap::new()),
+                next_handle_id: Arc::clone(&next_handle_id),
+                publications: Arc::clone(&publications),
+                open_streams: Arc::clone(&open_streams),
+                stream_cancel: Arc::clone(&stream_cancel),
+                stream_cancelled: Arc::clone(&stream_cancelled),
                 realm_handles: SyncMutex::new(HashMap::new()),
                 scope_handles: SyncMutex::new(HashMap::new()),
                 derived_contexts: SyncMutex::new(HashMap::new()),
@@ -3418,6 +3502,11 @@ impl ForeignInstance for WasmComponentInstance {
                     live_slot: Arc::downgrade(&live_slot),
                     retained,
                     codec_cache,
+                    next_handle_id,
+                    publications,
+                    open_streams,
+                    stream_cancel,
+                    stream_cancelled,
                     live_stores,
                     derived_context_count,
                     limits,
@@ -3449,6 +3538,18 @@ impl ForeignInstance for WasmComponentInstance {
 
     fn close(self) -> ExecutorFuture<'static, Result<(), Self::Error>> {
         Box::pin(async move {
+            // Cancel and close all streams owned by this instance BEFORE awaiting
+            // `self.live_slot.lock()` so blocked `stream_send`/`stream_recv` calls
+            // unwind immediately and never stall Fiber disposal.
+            self.stream_cancelled.store(true, Ordering::Release);
+            self.stream_cancel.notify_waiters();
+            let streams_to_close = std::mem::take(&mut *self.open_streams.lock());
+            let reg = host_stream_registry();
+            for (tx_handle, rx_handle) in streams_to_close {
+                let _ = reg.close(rx_handle);
+                let _ = reg.close(tx_handle);
+            }
+
             let drained = std::mem::take(&mut *self.retained.lock());
             drop(drained);
             let slot_state = {
@@ -3715,13 +3816,19 @@ impl WasmtimeExecutor {
         {
             let mut pool = wasmtime::PoolingAllocationConfig::default();
             pool.total_component_instances(max_concurrent_instances);
-            pool.total_core_instances(max_concurrent_instances);
+            pool.total_core_instances(max_concurrent_instances.saturating_mul(8));
             pool.total_memories(max_memories);
             pool.total_tables(max_tables);
             pool.total_stacks(max_concurrent_instances);
             pool.max_memory_size(limits.max_memory_bytes);
             pool.table_elements(limits.max_table_elements as usize);
             config.allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(pool));
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        if matches!(limits.allocation_mode, WasmAllocationMode::Pooling { .. }) {
+            return Err(WasmLoadError::Engine(
+                "WasmAllocationMode::Pooling is only supported on 64-bit targets".to_owned(),
+            ));
         }
         let engine = Arc::new(
             Engine::new(&config).map_err(|e| WasmLoadError::Engine(e.to_string()))?,
@@ -3959,6 +4066,7 @@ impl WasmtimeExecutor {
             if let WasmSlotState::Live(ref mut live) = *state
                 && let Some(bp) = live.hibernation_blueprint.take()
             {
+                bp.codec_cache.clear();
                 *state = WasmSlotState::Hibernated(bp);
                 evicted += 1;
             }
@@ -4025,6 +4133,17 @@ impl PluginExecutor for WasmtimeExecutor {
 
     fn prepare(&self, config: Self::Config) -> Result<Self::Definition, Self::Error> {
         let _kind = detect_wasm_artifact_kind(&config.wasm_bytes)?;
+        if matches!(
+            self.limits.allocation_mode,
+            WasmAllocationMode::Pooling { .. }
+        ) && let Some(cap) = config.max_memory_bytes
+            && cap > self.limits.max_memory_bytes
+        {
+            return Err(WasmLoadError::Engine(format!(
+                "plugin max_memory_bytes ({cap}) exceeds Pooling executor max_memory_bytes ({})",
+                self.limits.max_memory_bytes
+            )));
+        }
         Ok(config)
     }
 
@@ -4065,6 +4184,9 @@ impl PluginExecutor for WasmtimeExecutor {
                 #[allow(clippy::disallowed_types)]
                 core_live_slot: Arc::new(AsyncMutex::new(None)),
                 retained: Arc::new(SyncMutex::new(Vec::new())),
+                open_streams: Arc::new(SyncMutex::new(Vec::new())),
+                stream_cancel: Arc::new(Notify::new()),
+                stream_cancelled: Arc::new(AtomicBool::new(false)),
             })
         })
     }
