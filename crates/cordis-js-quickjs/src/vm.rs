@@ -49,6 +49,26 @@ pub struct JsFunction {
     pub captured: HashMap<String, JsValue>,
 }
 
+impl JsFunction {
+    /// Estimates heap/structural memory footprint in bytes including captured lexical bindings.
+    pub fn approx_bytes(&self) -> usize {
+        let params_bytes = self
+            .params
+            .iter()
+            .fold(0usize, |acc, p| acc.saturating_add(p.len()));
+        let captured_bytes = self.captured.iter().fold(0usize, |acc, (k, v)| {
+            acc.saturating_add(
+                32usize
+                    .saturating_add(k.len())
+                    .saturating_add(v.approx_bytes()),
+            )
+        });
+        64usize
+            .saturating_add(params_bytes)
+            .saturating_add(captured_bytes)
+    }
+}
+
 impl JsValue {
     /// Estimates heap/structural memory footprint in bytes for memory-limit accounting.
     pub fn approx_bytes(&self) -> usize {
@@ -65,7 +85,7 @@ impl JsValue {
                     .map(|(k, v)| 32 + k.len() + v.approx_bytes())
                     .sum::<usize>()
             }
-            Self::Function(f) => 64 + f.params.iter().map(String::len).sum::<usize>(),
+            Self::Function(f) => f.approx_bytes(),
         }
     }
 
@@ -2513,7 +2533,16 @@ impl LightweightJsVm {
                         ));
                     }
                 };
-                self.memory.try_alloc(64 + name.len())?;
+                let new_bytes = name.len().saturating_add(func.approx_bytes());
+                let old_bytes = self
+                    .services
+                    .get(&name)
+                    .map_or(0, |old| name.len().saturating_add(old.approx_bytes()));
+                if new_bytes >= old_bytes {
+                    self.memory.try_alloc(new_bytes - old_bytes)?;
+                } else {
+                    self.memory.release(old_bytes - new_bytes);
+                }
                 self.services.insert(name, func);
                 Ok(JsValue::Undefined)
             }
@@ -2551,7 +2580,8 @@ impl LightweightJsVm {
                         ));
                     }
                 };
-                self.memory.try_alloc(64 + event.len())?;
+                self.memory
+                    .try_alloc(event.len().saturating_add(func.approx_bytes()))?;
                 self.event_handlers.entry(event).or_default().push(func);
                 Ok(JsValue::Undefined)
             }
@@ -2579,7 +2609,7 @@ impl LightweightJsVm {
                         ));
                     }
                 };
-                self.memory.try_alloc(64)?;
+                self.memory.try_alloc(func.approx_bytes())?;
                 self.dispose_handlers.push(func);
                 Ok(JsValue::Undefined)
             }
@@ -2697,6 +2727,38 @@ mod tests {
         assert!(
             matches!(err, QuickJsError::Parse(ref msg) if msg.contains("maximum nesting depth exceeded")),
             "unexpected error for nested postfix chain: {err:?}"
+        );
+    }
+
+    #[test]
+    fn closure_captured_bytes_are_charged_to_memory_tracker() {
+        let limits = QuickJsResourceLimits {
+            memory_limit_bytes: 32 * 1024,
+            ..QuickJsResourceLimits::default()
+        };
+
+        // Capturing a block-scoped Uint8Array in closures retained in an array must hit the limit.
+        let mut vm_arr = LightweightJsVm::new("closure-arr-oom", limits.clone());
+        let err = vm_arr
+            .eval(
+                "let keep = []; for (let i = 0; i < 8; i++) { let buf = new Uint8Array(8192); keep.push(() => buf); }",
+            )
+            .expect_err("captured closure array retention must exceed memory limit");
+        assert!(
+            matches!(err, QuickJsError::MemoryLimitExceeded { .. }),
+            "unexpected error for array closure retention: {err:?}"
+        );
+
+        // Capturing a block-scoped Uint8Array in closures retained via ctx.onDispose must hit the limit.
+        let mut vm_dispose = LightweightJsVm::new("closure-dispose-oom", limits);
+        let err = vm_dispose
+            .eval(
+                "for (let i = 0; i < 8; i++) { let buf = new Uint8Array(8192); ctx.onDispose(() => buf); }",
+            )
+            .expect_err("captured closure onDispose retention must exceed memory limit");
+        assert!(
+            matches!(err, QuickJsError::MemoryLimitExceeded { .. }),
+            "unexpected error for onDispose closure retention: {err:?}"
         );
     }
 }
