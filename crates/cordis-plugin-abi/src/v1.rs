@@ -1,22 +1,30 @@
-//! Frozen Cordis Plugin ABI v1 contracts: version/capability negotiation,
-//! unified status codes, W3C Trace Context, host-stamped caller identity,
-//! `LocalizedText` i18n, and iOS/Android-style declarative permission manifests.
+//! Canonical zero-`serde` Cordis Plugin ABI v1 semantic contract.
+//!
+//! Defines the single source of truth for ABI negotiation, status codes,
+//! structured outcomes/errors, wire codecs (`WireCodec`, `CodecMask`),
+//! cross-boundary limits (`BoundaryLimits`), contract fingerprints
+//! (`ContractFingerprint`), W3C trace context (`W3cTraceContext`), call
+//! metadata (`CallMeta`), and host capability contracts.
+//!
+//! All pure permission/manifest DTOs and validators are re-exported from
+//! [`cordis_permissions_contract`] (with `serde` disabled).
 
-use std::collections::BTreeMap;
+use core::fmt;
 
-use serde::{Deserialize, Serialize};
+use crate::bytes::AbiStr;
+
+pub use cordis_permissions_contract::{
+    CallerPermissionCheck, ContainerDirKind, ContainerDirs, FsAccessMode, FsScopeRule,
+    LocalizedText, MAX_LOCALIZED_TEXT_CHARS, PERMISSIONS_SCHEMA_VERSION, PermissionDefinition,
+    PermissionEntitlements, PermissionId, PermissionLevel, PermissionRequirement,
+    RESERVED_PERMISSION_NAMESPACES, is_reserved_permission_namespace, sanitize_localized_display,
+    validate_custom_permission_id, validate_plugin_id, validate_relative_locales_path,
+};
 
 /// Frozen ABI v1 major version.
 pub const ABI_MAJOR: u16 = 1;
 /// Frozen ABI v1 minor version (additive, backward-compatible).
 pub const ABI_MINOR: u16 = 0;
-
-/// Permission entitlement manifest schema version.
-pub const PERMISSIONS_SCHEMA_VERSION: u32 = 1;
-
-/// Maximum displayed character count for plugin-supplied localized text
-/// in approval prompts (anti-spoofing guard).
-pub const MAX_LOCALIZED_TEXT_CHARS: usize = 256;
 
 /// Capability bitmask constants negotiated during plugin load handshake.
 pub mod caps {
@@ -42,9 +50,11 @@ pub mod caps {
         | CAP_PERMISSIONS;
 }
 
-/// Unified ABI v1 status/error codes shared across `stabby`, WIT, and C ABI.
+/// Unified ABI v1 status/error codes shared 1-to-1 across `stabby`, thin-waist
+/// C ABI, and WIT Component Model.
 #[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(not(target_arch = "wasm32"), stabby::stabby)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AbiStatusCode {
     /// Operation succeeded.
     Ok = 0,
@@ -68,10 +78,18 @@ pub enum AbiStatusCode {
     Internal = 9,
     /// ABI version, struct size, required capability, or service fingerprint mismatch.
     AbiMismatch = 10,
+    /// Service, stream, or host capability is currently unavailable.
+    Unavailable = 11,
+    /// Requested wire codec is unsupported by the peer or listener set.
+    CodecUnsupported = 12,
+    /// An [`AbiFuture`](crate::future::AbiFuture) was polled again after completion.
+    PolledAfterCompletion = 13,
+    /// Event or service codec mask narrowed concurrently; caller should re-negotiate and retry once.
+    CodecChanged = 14,
 }
 
 impl AbiStatusCode {
-    /// Convert a raw `u32` ABI status code into `AbiStatusCode`.
+    /// Convert a raw `u32` ABI status code into [`AbiStatusCode`].
     #[must_use]
     pub const fn from_u32(raw: u32) -> Option<Self> {
         match raw {
@@ -86,6 +104,10 @@ impl AbiStatusCode {
             8 => Some(Self::Draining),
             9 => Some(Self::Internal),
             10 => Some(Self::AbiMismatch),
+            11 => Some(Self::Unavailable),
+            12 => Some(Self::CodecUnsupported),
+            13 => Some(Self::PolledAfterCompletion),
+            14 => Some(Self::CodecChanged),
             _ => None,
         }
     }
@@ -93,59 +115,401 @@ impl AbiStatusCode {
     /// Return whether callers should treat this status as retryable by default.
     #[must_use]
     pub const fn is_retryable(self) -> bool {
-        matches!(self, Self::Timeout | Self::BackpressureFull | Self::Draining)
+        matches!(self, Self::Timeout | Self::BackpressureFull | Self::Draining | Self::CodecChanged)
+    }
+
+    /// Canonical machine-readable error code string for this status.
+    #[must_use]
+    pub const fn default_code(self) -> &'static str {
+        match self {
+            Self::Ok => "cordis/ok",
+            Self::InvalidArg => "cordis/invalid-arg",
+            Self::NotFound => "cordis/not-found",
+            Self::PermissionDenied => "cordis/permission-denied",
+            Self::Timeout => "cordis/timeout",
+            Self::Cancelled => "cordis/cancelled",
+            Self::BackpressureFull => "cordis/backpressure-full",
+            Self::QuotaExceeded => "cordis/quota-exceeded",
+            Self::Draining => "cordis/draining",
+            Self::Internal => "cordis/internal",
+            Self::AbiMismatch => "cordis/abi-mismatch",
+            Self::Unavailable => "cordis/unavailable",
+            Self::CodecUnsupported => "cordis/codec-unsupported",
+            Self::PolledAfterCompletion => "cordis/polled-after-completion",
+            Self::CodecChanged => "cordis/event-codec-changed",
+        }
     }
 }
 
-/// Validate a plugin identifier against path-traversal and namespace-squatting
-/// attacks (`^[a-z0-9][a-z0-9._-]{0,63}$`, no `..`, `/`, or `\`).
-///
-/// NOTE: Keep acceptance rules aligned with `cordis_plugin_macros::validate_plugin_id_str`
-/// (which intentionally avoids depending on `cordis-plugin-abi` to keep the proc-macro
-/// build graph free of `serde`/`stabby` and preserve span-specific compile diagnostics).
-pub fn validate_plugin_id(id: &str) -> Result<(), &'static str> {
-    if id.is_empty() || id.len() > 64 {
-        return Err("plugin_id must be 1..=64 ASCII characters");
-    }
-    let bytes = id.as_bytes();
-    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
-        return Err("plugin_id must start with lowercase ASCII letter or digit");
-    }
-    if matches!(bytes[bytes.len() - 1], b'.' | b'-') {
-        return Err("plugin_id must not end with '.' or '-'");
-    }
-    if id.contains("..") {
-        return Err("plugin_id must not contain '..'");
-    }
-    if !bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err("plugin_id may only contain [a-z0-9._-]");
-    }
-    Ok(())
+/// Structured cross-boundary error carried inside [`AbiOutcome::Err`].
+#[repr(C)]
+#[cfg_attr(not(target_arch = "wasm32"), stabby::stabby)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AbiError {
+    /// Canonical status code.
+    pub status: AbiStatusCode,
+    /// Machine-readable error code (e.g. `"cordis/permission-denied"`).
+    pub code: AbiStr,
+    /// Human-readable diagnostic message.
+    pub message: AbiStr,
 }
 
-/// Validates a third-party custom permission ID (`<namespace>:<action>`).
+impl AbiError {
+    /// Constructs a new [`AbiError`].
+    #[must_use]
+    pub fn new(status: AbiStatusCode, code: impl Into<AbiStr>, message: impl Into<AbiStr>) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Constructs a [`AbiStatusCode::PolledAfterCompletion`] error.
+    #[must_use]
+    pub fn polled_after_completion() -> Self {
+        Self::new(
+            AbiStatusCode::PolledAfterCompletion,
+            AbiStatusCode::PolledAfterCompletion.default_code(),
+            "AbiFuture polled after completion",
+        )
+    }
+
+    /// Constructs an [`AbiStatusCode::InvalidArg`] error.
+    #[must_use]
+    pub fn invalid_arg(message: impl Into<AbiStr>) -> Self {
+        Self::new(
+            AbiStatusCode::InvalidArg,
+            AbiStatusCode::InvalidArg.default_code(),
+            message,
+        )
+    }
+
+    /// Constructs an [`AbiStatusCode::NotFound`] error.
+    #[must_use]
+    pub fn not_found(message: impl Into<AbiStr>) -> Self {
+        Self::new(
+            AbiStatusCode::NotFound,
+            AbiStatusCode::NotFound.default_code(),
+            message,
+        )
+    }
+
+    /// Constructs an [`AbiStatusCode::PermissionDenied`] error.
+    #[must_use]
+    pub fn permission_denied(message: impl Into<AbiStr>) -> Self {
+        Self::new(
+            AbiStatusCode::PermissionDenied,
+            AbiStatusCode::PermissionDenied.default_code(),
+            message,
+        )
+    }
+
+    /// Constructs an [`AbiStatusCode::Unavailable`] error.
+    #[must_use]
+    pub fn unavailable(message: impl Into<AbiStr>) -> Self {
+        Self::new(
+            AbiStatusCode::Unavailable,
+            AbiStatusCode::Unavailable.default_code(),
+            message,
+        )
+    }
+
+    /// Constructs an [`AbiStatusCode::CodecUnsupported`] error.
+    #[must_use]
+    pub fn codec_unsupported(message: impl Into<AbiStr>) -> Self {
+        Self::new(
+            AbiStatusCode::CodecUnsupported,
+            AbiStatusCode::CodecUnsupported.default_code(),
+            message,
+        )
+    }
+
+    /// Constructs an [`AbiStatusCode::Internal`] error.
+    #[must_use]
+    pub fn internal(message: impl Into<AbiStr>) -> Self {
+        Self::new(
+            AbiStatusCode::Internal,
+            AbiStatusCode::Internal.default_code(),
+            message,
+        )
+    }
+
+    /// Ensures both `code` and `message` buffers are host-owned (anti-`dlclose` UAF).
+    #[must_use]
+    pub fn ensure_host_owned(&self) -> Self {
+        Self {
+            status: self.status,
+            code: self.code.ensure_host_owned(),
+            message: self.message.ensure_host_owned(),
+        }
+    }
+}
+
+impl fmt::Display for AbiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{:?}:{}] {}", self.status, self.code, self.message)
+    }
+}
+
+impl std::error::Error for AbiError {}
+
+/// Unified structured outcome returned by synchronous and asynchronous FFI calls.
+#[repr(C, u8)]
+#[cfg_attr(not(target_arch = "wasm32"), stabby::stabby)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AbiOutcome<T> {
+    /// Operation succeeded with value `T`.
+    Ok(T),
+    /// Operation failed with a structured [`AbiError`].
+    Err(AbiError),
+    /// Guest or host callback panicked; payload was safely caught and normalized.
+    Panicked(AbiStr),
+}
+
+impl<T> AbiOutcome<T> {
+    /// Returns `true` if the outcome is [`Self::Ok`].
+    #[must_use]
+    pub const fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok(_))
+    }
+
+    /// Returns `true` if the outcome is [`Self::Err`].
+    #[must_use]
+    pub const fn is_err(&self) -> bool {
+        matches!(self, Self::Err(_))
+    }
+
+    /// Returns `true` if the outcome is [`Self::Panicked`].
+    #[must_use]
+    pub const fn is_panicked(&self) -> bool {
+        matches!(self, Self::Panicked(_))
+    }
+
+    /// Converts this outcome into a standard `Result<T, AbiError>`, turning
+    /// [`Self::Panicked`] into an [`AbiStatusCode::Internal`] error with code
+    /// `"cordis/panic"`.
+    pub fn into_result(self) -> Result<T, AbiError> {
+        match self {
+            Self::Ok(v) => Ok(v),
+            Self::Err(e) => Err(e),
+            Self::Panicked(msg) => Err(AbiError::new(AbiStatusCode::Internal, "cordis/panic", msg)),
+        }
+    }
+
+    /// Transforms the `Ok` value while preserving `Err` and `Panicked`.
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> AbiOutcome<U> {
+        match self {
+            Self::Ok(v) => AbiOutcome::Ok(f(v)),
+            Self::Err(e) => AbiOutcome::Err(e),
+            Self::Panicked(p) => AbiOutcome::Panicked(p),
+        }
+    }
+}
+
+/// FFI-safe poll result returned by [`AbiFuture`](crate::future::AbiFuture).
+#[repr(C, u8)]
+#[cfg_attr(not(target_arch = "wasm32"), stabby::stabby)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AbiPoll<T> {
+    /// The future is not yet ready; its waker has been registered.
+    Pending,
+    /// The future completed with an [`AbiOutcome<T>`].
+    Ready(AbiOutcome<T>),
+}
+
+/// Canonical Cordis v1 concrete wire codec bit identifier.
 ///
-/// Rejects reserved built-in namespaces (`cordis`, `fs`, `net`, `env`, `sys`, `wasi`)
-/// and invalid identifier characters.
-pub fn validate_permission_id(id: &str) -> Result<(), &'static str> {
-    let Some((ns, action)) = id.split_once(':') else {
-        return Err("custom permission id must have '<namespace>:<action>' format");
+/// Maps cleanly to `cordis_core::WireCodecId` under the `core-bridge` feature.
+#[repr(u8)]
+#[cfg_attr(not(target_arch = "wasm32"), stabby::stabby)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WireCodec {
+    /// Universal self-describing text format (`JSON`, bit 0).
+    Json = 1 << 0,
+    /// Universal compact binary format (`CBOR`, bit 1).
+    Cbor = 1 << 1,
+    /// Zero-copy Rust-to-Rust format (`rkyv`, bit 2).
+    Rkyv = 1 << 2,
+    /// Compact universal binary wire format (`postcard`, bit 3).
+    Postcard = 1 << 3,
+}
+
+impl WireCodec {
+    /// Parses a single-bit mask into a [`WireCodec`], rejecting zero, multi-bit
+    /// masks, and unknown bits (`count_ones() != 1` or bit `> 0x08`).
+    #[must_use]
+    pub const fn from_single_bit(bit: u8) -> Option<Self> {
+        if bit.count_ones() != 1 {
+            return None;
+        }
+        match bit {
+            0x01 => Some(Self::Json),
+            0x02 => Some(Self::Cbor),
+            0x04 => Some(Self::Rkyv),
+            0x08 => Some(Self::Postcard),
+            _ => None,
+        }
+    }
+
+    /// Returns the single-bit mask value (`1 << n`).
+    #[must_use]
+    pub const fn bit(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns a [`CodecMask`] containing only this codec.
+    #[must_use]
+    pub const fn into_mask(self) -> CodecMask {
+        CodecMask(self as u8)
+    }
+
+    /// Returns the canonical lowercase codec name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Cbor => "cbor",
+            Self::Rkyv => "rkyv",
+            Self::Postcard => "postcard",
+        }
+    }
+}
+
+/// Validated bitmask of supported [`WireCodec`] values (upper nibble `> 0x0F`
+/// is strictly forbidden).
+#[repr(transparent)]
+#[cfg_attr(not(target_arch = "wasm32"), stabby::stabby)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CodecMask(u8);
+
+impl CodecMask {
+    /// Valid bit mask covering all 4 v1 wire codecs (`0x0F`).
+    pub const ALL_BITS: u8 =
+        (WireCodec::Json as u8) | (WireCodec::Cbor as u8) | (WireCodec::Rkyv as u8) | (WireCodec::Postcard as u8);
+
+    /// Empty codec mask (no codecs supported).
+    pub const EMPTY: Self = Self(0);
+    /// Mask enabling all four v1 wire codecs (`Json | Cbor | Rkyv | Postcard`).
+    pub const ALL: Self = Self(Self::ALL_BITS);
+    /// Mask enabling universal polyglot codecs (`Json | Cbor`).
+    pub const POLYGLOT: Self = Self((WireCodec::Json as u8) | (WireCodec::Cbor as u8));
+
+    /// Constructs a validated [`CodecMask`], returning `None` if any unknown
+    /// upper bit (`> 0x0F`) is set.
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        if (bits & !Self::ALL_BITS) != 0 {
+            None
+        } else {
+            Some(Self(bits))
+        }
+    }
+
+    /// Constructs a [`CodecMask`] containing a single [`WireCodec`].
+    #[must_use]
+    pub const fn from_codec(codec: WireCodec) -> Self {
+        Self(codec.bit())
+    }
+
+    /// Returns the raw validated bitmask (`0x00..=0x0F`).
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns `true` if no codecs are set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns `true` if `codec` is present in this mask.
+    #[must_use]
+    pub const fn contains(self, codec: WireCodec) -> bool {
+        (self.0 & codec.bit()) != 0
+    }
+
+    /// Returns the union of two codec masks.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Returns the intersection of two codec masks.
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// Selects the highest-priority codec from `preferred` supported by `self`.
+    #[must_use]
+    pub fn negotiate(self, preferred: &[WireCodec]) -> Option<WireCodec> {
+        preferred.iter().copied().find(|&c| self.contains(c))
+    }
+}
+
+/// Unified cross-boundary payload and recursion limits (single source of truth
+/// across `cordis-plugin-sdk`, `cordis-executor`, and `cordis-loader`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BoundaryLimits {
+    /// Maximum service request/response payload size in bytes (16 MiB).
+    pub max_payload_bytes: usize,
+    /// Maximum event payload size in bytes (4 MiB).
+    pub max_event_payload_bytes: usize,
+    /// Maximum error diagnostic length in bytes (64 KiB).
+    pub max_error_message_bytes: usize,
+    /// Maximum CBOR / Postcard / JSON container nesting depth (64).
+    pub max_nesting_depth: usize,
+    /// Maximum service/event/method identifier length in bytes (256).
+    pub max_identifier_bytes: usize,
+}
+
+impl BoundaryLimits {
+    /// Canonical Cordis v1 cross-boundary limits.
+    pub const DEFAULT: Self = Self {
+        max_payload_bytes: 16 * 1024 * 1024,
+        max_event_payload_bytes: 4 * 1024 * 1024,
+        max_error_message_bytes: 64 * 1024,
+        max_nesting_depth: 64,
+        max_identifier_bytes: 256,
     };
-    if action.contains(':') {
-        return Err("custom permission id must contain exactly one ':'");
+}
+
+impl Default for BoundaryLimits {
+    fn default() -> Self {
+        Self::DEFAULT
     }
-    validate_plugin_id(ns)?;
-    validate_plugin_id(action)?;
-    const RESERVED: &[&str] = &["cordis", "fs", "net", "env", "sys", "wasi"];
-    if RESERVED.iter().any(|prefix| {
-        ns == *prefix || ns.strip_prefix(*prefix).is_some_and(|rest| rest.starts_with('.'))
-    }) {
-        return Err("custom permission namespace cannot use a reserved built-in prefix");
+}
+
+/// Deterministic 64-bit schema fingerprint carried across service publication
+/// and invocation boundaries (replacing redundant string `contract_id` copies).
+#[repr(transparent)]
+#[cfg_attr(not(target_arch = "wasm32"), stabby::stabby)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ContractFingerprint(pub u64);
+
+impl ContractFingerprint {
+    /// Computes a deterministic 64-bit FNV-1a fingerprint from a schema/contract
+    /// descriptor string at compile time or runtime.
+    #[must_use]
+    pub const fn from_schema(schema: &str) -> Self {
+        let bytes = schema.as_bytes();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut i = 0;
+        while i < bytes.len() {
+            hash ^= bytes[i] as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+            i += 1;
+        }
+        Self(hash)
     }
-    Ok(())
+
+    /// Returns the raw `u64` fingerprint value.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
 }
 
 /// Negotiate ABI version and capability bitmask between host and plugin.
@@ -175,522 +539,55 @@ pub const fn negotiate_abi(
 }
 
 /// Standard W3C Trace Context propagated across plugin boundaries.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct W3cTraceContext {
     /// W3C `traceparent` header value.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traceparent: Option<String>,
     /// W3C `tracestate` header value.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracestate: Option<String>,
 }
 
 /// Per-call metadata carried across every Cordis plugin boundary.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CallMeta {
     /// Optional relative deadline in milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline_ms: Option<u64>,
     /// W3C Trace Context for distributed tracing.
-    #[serde(default)]
     pub trace: W3cTraceContext,
     /// Host-stamped direct caller plugin ID (read-only for callee; ignored and
     /// overwritten by the host on outbound calls to prevent spoofing).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_plugin_id: Option<String>,
 }
 
-/// Dedicated per-plugin sandbox container subdirectory kinds (iOS App Container model).
-#[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ContainerDirKind {
-    /// Persistent plugin data (`${DATA_DIR}/plugins/<plugin_id>/data`).
-    Data = 0,
-    /// Purgeable cache (`${DATA_DIR}/plugins/<plugin_id>/cache`).
-    Cache = 1,
-    /// Ephemeral scratch directory (`${DATA_DIR}/plugins/<plugin_id>/tmp`).
-    Tmp = 2,
+/// Canonical Host Capability Contract summarizing the negotiated runtime
+/// version, capability mask, wire codecs, and safety limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostCapabilityContract {
+    /// Host ABI major version.
+    pub abi_major: u16,
+    /// Host ABI minor version.
+    pub abi_minor: u16,
+    /// Supported host capability bitmask (`caps::CAP_*`).
+    pub capabilities: u64,
+    /// Supported wire codecs.
+    pub codecs: CodecMask,
+    /// Enforced boundary payload/depth limits.
+    pub limits: BoundaryLimits,
 }
 
-/// Localized text field accepting either a plain string or a BCP 47 locale map
-/// (e.g. `{ "default": "...", "zh-CN": "..." }`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum LocalizedText {
-    /// Single-language plain text (equivalent to `"default"`).
-    Plain(String),
-    /// BCP 47 language-tag map with `"default"` fallback.
-    Map(BTreeMap<String, String>),
+impl HostCapabilityContract {
+    /// Default v1 host capability contract supporting all v1 capabilities and codecs.
+    pub const V1_DEFAULT: Self = Self {
+        abi_major: ABI_MAJOR,
+        abi_minor: ABI_MINOR,
+        capabilities: caps::CAP_ALL_V1,
+        codecs: CodecMask::ALL,
+        limits: BoundaryLimits::DEFAULT,
+    };
 }
 
-impl LocalizedText {
-    /// Construct a plain single-language `LocalizedText`.
-    #[must_use]
-    pub fn plain(text: impl Into<String>) -> Self {
-        Self::Plain(text.into())
-    }
-
-    /// Resolve the best display string for `locale` using deterministic BCP 47
-    /// fallback: exact match (case-insensitive, `_` normalized to `-`) ->
-    /// primary language prefix -> `"default"` -> `"en"` -> first entry.
-    #[must_use]
-    pub fn resolve(&self, locale: &str) -> String {
-        let raw = match self {
-            Self::Plain(s) => s.as_str(),
-            Self::Map(map) => {
-                let norm_locale = locale.trim().replace('_', "-").to_ascii_lowercase();
-                let primary = norm_locale.split('-').next().unwrap_or("");
-                let lookup_ci = |needle: &str| -> Option<&str> {
-                    if needle.is_empty() {
-                        return None;
-                    }
-                    map.iter()
-                        .find(|(k, _)| k.trim().replace('_', "-").eq_ignore_ascii_case(needle))
-                        .map(|(_, v)| v.as_str())
-                };
-                map.get(locale)
-                    .map(String::as_str)
-                    .or_else(|| lookup_ci(&norm_locale))
-                    .or_else(|| lookup_ci(primary))
-                    .or_else(|| map.get("default").map(String::as_str))
-                    .or_else(|| map.get("en").map(String::as_str))
-                    .or_else(|| map.values().next().map(String::as_str))
-                    .unwrap_or("")
-            }
-        };
-        sanitize_localized_display(raw)
-    }
-}
-
-/// Strip ASCII/Unicode control characters, Unicode Bidi spoofing/zero-width
-/// format characters, and ANSI CSI/OSC escape sequences, and truncate to
-/// `MAX_LOCALIZED_TEXT_CHARS` to prevent approval-prompt spoofing.
-#[must_use]
-pub fn sanitize_localized_display(input: &str) -> String {
-    let mut out = String::with_capacity(input.len().min(MAX_LOCALIZED_TEXT_CHARS));
-    let mut chars = input.chars().peekable();
-    let mut count = 0usize;
-
-    while let Some(ch) = chars.next() {
-        if count >= MAX_LOCALIZED_TEXT_CHARS {
-            break;
-        }
-        if ch == '\x1b' {
-            // Skip ANSI CSI (`\x1b[...final`) or OSC (`\x1b]...(\x07|\x1b\\)`)
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for c in chars.by_ref() {
-                        if ('@'..='~').contains(&c) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(c) = chars.next() {
-                        if c == '\x07' || (c == '\x1b' && chars.peek() == Some(&'\\')) {
-                            if c == '\x1b' {
-                                chars.next();
-                            }
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        if matches!(
-            ch,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        ) {
-            continue;
-        }
-        if ch.is_control() {
-            if matches!(ch, '\n' | '\r' | '\t') && !out.ends_with(' ') {
-                out.push(' ');
-                count += 1;
-            }
-            continue;
-        }
-        out.push(ch);
-        count += 1;
-    }
-    out.trim().to_owned()
-}
-
-/// Protection level for Android-style third-party custom permission definitions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PermissionLevel {
-    /// Low-risk capability; auto-granted under standard policies.
-    Normal,
-    /// High-risk capability; denied by default under `strict` and requires approval under `prompt`.
-    Dangerous,
-}
-
-/// Third-party custom permission defined by a provider plugin (`<plugin_id>:<name>`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PermissionDefinition {
-    /// Short permission name (namespaced automatically as `<plugin_id>:<name>`).
-    pub name: String,
-    /// Protection level (`normal` or `dangerous`).
-    pub level: PermissionLevel,
-    /// Localized user-facing description.
-    pub description: LocalizedText,
-}
-
-/// Permission request declared in a plugin's `required` or `optional` entitlements.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PermissionRequirement {
-    /// Coarse domain (`fs.read`, `fs.write`, `net.connect`, `net.listen`, `env.read`, `sys.exec`, `custom`).
-    pub domain: String,
-    /// Target patterns (paths, `host:port`, env keys, executable names, or `<provider>:<perm>`).
-    pub targets: Vec<String>,
-    /// Localized justification displayed during approval prompts.
-    pub reason: LocalizedText,
-    /// Optional override for `net.connect` permitting private/loopback IP ranges (default `false`).
-    #[serde(default)]
-    pub allow_private_ips: bool,
-}
-
-/// Complete declarative permission entitlements manifest (`schema_version = 1`),
-/// shared identically between Rust `AbiHeader` and JS `package.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PermissionEntitlements {
-    /// Manifest schema version (must be `PERMISSIONS_SCHEMA_VERSION`).
-    #[serde(default = "default_schema_version")]
-    pub schema_version: u32,
-    /// Custom permissions defined by this plugin under `<plugin_id>:*`.
-    #[serde(default)]
-    pub defines: Vec<PermissionDefinition>,
-    /// Mandatory permissions; plugin fails to load if any is denied.
-    #[serde(default)]
-    pub required: Vec<PermissionRequirement>,
-    /// Optional permissions; plugin degrades gracefully if denied.
-    #[serde(default)]
-    pub optional: Vec<PermissionRequirement>,
-}
-
-const fn default_schema_version() -> u32 {
-    PERMISSIONS_SCHEMA_VERSION
-}
-
-impl Default for PermissionEntitlements {
+impl Default for HostCapabilityContract {
     fn default() -> Self {
-        Self {
-            schema_version: PERMISSIONS_SCHEMA_VERSION,
-            defines: Vec::new(),
-            required: Vec::new(),
-            optional: Vec::new(),
-        }
-    }
-}
-
-impl PermissionEntitlements {
-    /// Validate manifest invariants for `plugin_id`:
-    /// - `plugin_id` is valid (`validate_plugin_id`)
-    /// - `schema_version == 1`
-    /// - `defines` names contain no `:` (prevents namespace squatting of `cordis:*` or other plugins)
-    /// - `fs.*` targets contain no `..` or `*`
-    /// - `env.read` targets contain no `*`
-    pub fn validate(&self, plugin_id: &str) -> Result<(), String> {
-        validate_plugin_id(plugin_id).map_err(str::to_owned)?;
-        if self.schema_version != PERMISSIONS_SCHEMA_VERSION {
-            return Err(format!(
-                "unsupported permissions schema_version: {} (expected {})",
-                self.schema_version, PERMISSIONS_SCHEMA_VERSION
-            ));
-        }
-        let mut seen_defines = std::collections::HashSet::<&str>::new();
-        for def in &self.defines {
-            if def.name.is_empty() || def.name.contains(':') || validate_plugin_id(&def.name).is_err() {
-                return Err(format!(
-                    "invalid custom permission name '{}' for plugin '{}': must be a valid short identifier without ':'",
-                    def.name, plugin_id
-                ));
-            }
-            if !seen_defines.insert(def.name.as_str()) {
-                return Err(format!(
-                    "duplicate custom permission name '{}' for plugin '{}'",
-                    def.name, plugin_id
-                ));
-            }
-            let full_id = format!("{plugin_id}:{}", def.name);
-            validate_permission_id(&full_id).map_err(|e| {
-                format!(
-                    "invalid namespaced custom permission '{full_id}' for plugin '{plugin_id}': {e}"
-                )
-            })?;
-        }
-        for req in self.required.iter().chain(self.optional.iter()) {
-            match req.domain.as_str() {
-                "fs.read" | "fs.write" => {
-                    if req.targets.is_empty() {
-                        return Err(format!("domain '{}' requires at least one target", req.domain));
-                    }
-                    for t in &req.targets {
-                        if t.is_empty() || t.contains('\0') || t.contains("..") || t.contains('*') {
-                            return Err(format!(
-                                "invalid {} target '{}': empty, NUL, '..', and '*' are forbidden",
-                                req.domain, t
-                            ));
-                        }
-                    }
-                }
-                "env.read" => {
-                    if req.targets.is_empty() {
-                        return Err("domain 'env.read' requires at least one target".to_owned());
-                    }
-                    for t in &req.targets {
-                        if t.is_empty() || t.contains('\0') || t.contains('*') {
-                            return Err(format!(
-                                "invalid env.read target '{}': empty, NUL, and wildcards are forbidden",
-                                t
-                            ));
-                        }
-                    }
-                }
-                "net.connect" | "net.listen" => {
-                    if req.targets.is_empty() {
-                        return Err(format!("domain '{}' requires at least one target", req.domain));
-                    }
-                    for t in &req.targets {
-                        let Some((host, port_str)) = t.rsplit_once(':') else {
-                            return Err(format!(
-                                "invalid {} target '{}': explicit host:port required",
-                                req.domain, t
-                            ));
-                        };
-                        let port_ok = !port_str.is_empty()
-                            && port_str.bytes().all(|b| b.is_ascii_digit())
-                            && port_str.parse::<u16>().is_ok_and(|p| p > 0);
-                        let host_ok = if host.starts_with('[') || host.ends_with(']') {
-                            host.strip_prefix('[')
-                                .and_then(|s| s.strip_suffix(']'))
-                                .is_some_and(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok())
-                        } else {
-                            !host.is_empty()
-                                && host.len() <= 253
-                                && !host.contains("..")
-                                && host.split('.').all(|label| {
-                                    !label.is_empty()
-                                        && label.len() <= 63
-                                        && !label.starts_with('-')
-                                        && !label.ends_with('-')
-                                        && label
-                                            .bytes()
-                                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                                })
-                        };
-                        if !host_ok || !port_ok {
-                            return Err(format!(
-                                "invalid {} target '{}': explicit non-wildcard host (or bracketed IPv6) and valid numeric port (1..=65535) required",
-                                req.domain, t
-                            ));
-                        }
-                    }
-                }
-                "sys.exec" => {
-                    if req.targets.is_empty() {
-                        return Err("domain 'sys.exec' requires at least one target".to_owned());
-                    }
-                    for t in &req.targets {
-                        if t.is_empty() || t.contains('\0') || t.contains('*') {
-                            return Err(format!("invalid target '{t}' in domain sys.exec"));
-                        }
-                    }
-                }
-                "custom" => {
-                    if req.targets.is_empty() {
-                        return Err("domain 'custom' requires at least one target".to_owned());
-                    }
-                    for t in &req.targets {
-                        validate_permission_id(t).map_err(|e| {
-                            format!("invalid custom permission target '{t}': {e}")
-                        })?;
-                    }
-                }
-                other if other.contains(':') => {
-                    validate_permission_id(other).map_err(|e| {
-                        format!("invalid custom permission domain '{other}': {e}")
-                    })?;
-                    for t in &req.targets {
-                        if t.is_empty() || t.contains('\0') || t.contains('*') {
-                            return Err(format!("invalid target in domain {}", req.domain));
-                        }
-                    }
-                }
-                other => {
-                    return Err(format!("unknown permission domain '{other}'"));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn net_entitlements_reject_signed_port_and_unbracketed_ipv6() {
-        let make = |target: &str| PermissionEntitlements {
-            schema_version: PERMISSIONS_SCHEMA_VERSION,
-            defines: vec![],
-            required: vec![PermissionRequirement {
-                domain: "net.connect".to_owned(),
-                targets: vec![target.to_owned()],
-                allow_private_ips: false,
-                reason: LocalizedText::plain("test"),
-            }],
-            optional: vec![],
-        };
-
-        assert!(make("example.com:443").validate("demo.plugin").is_ok());
-        assert!(make("[::1]:8080").validate("demo.plugin").is_ok());
-        assert!(make("[2001:db8::1]:443").validate("demo.plugin").is_ok());
-
-        // Signed port and zero port must be rejected.
-        assert!(make("example.com:+80").validate("demo.plugin").is_err());
-        assert!(make("example.com:0").validate("demo.plugin").is_err());
-        // Unbracketed IPv6 and malformed bracketed IPv6 must be rejected.
-        assert!(make("::1:8080").validate("demo.plugin").is_err());
-        assert!(make("[not-an-ip]:8080").validate("demo.plugin").is_err());
-        assert!(make("[::1:8080").validate("demo.plugin").is_err());
-    }
-
-    #[test]
-    fn plugin_id_validation_blocks_path_traversal() {
-        assert!(validate_plugin_id("plugin-db").is_ok());
-        assert!(validate_plugin_id("cordis.cache_v1").is_ok());
-        assert!(validate_plugin_id("../etc").is_err());
-        assert!(validate_plugin_id("a/b").is_err());
-        assert!(validate_plugin_id("a..b").is_err());
-        assert!(validate_plugin_id("UpperCase").is_err());
-        assert!(validate_plugin_id("").is_err());
-    }
-
-    #[test]
-    fn abi_negotiation_enforces_major_minor_and_required_caps() {
-        let negotiated = negotiate_abi(
-            ABI_MAJOR,
-            ABI_MINOR,
-            caps::CAP_ALL_V1,
-            1,
-            0,
-            caps::CAP_RPC | caps::CAP_PERMISSIONS,
-            caps::CAP_STREAMS | (1 << 60),
-        )
-        .expect("compatible v1 plugin negotiates");
-        assert_eq!(
-            negotiated,
-            caps::CAP_RPC | caps::CAP_PERMISSIONS | caps::CAP_STREAMS
-        );
-
-        assert_eq!(
-            negotiate_abi(1, 0, caps::CAP_ALL_V1, 2, 0, caps::CAP_RPC, 0),
-            Err(AbiStatusCode::AbiMismatch)
-        );
-        assert_eq!(
-            negotiate_abi(1, 0, caps::CAP_RPC, 1, 0, caps::CAP_STREAMS, 0),
-            Err(AbiStatusCode::AbiMismatch)
-        );
-    }
-
-    #[test]
-    fn localized_text_resolves_bcp47_and_strips_ansi_spoofing() {
-        let mut map = BTreeMap::new();
-        map.insert("default".into(), "Default desc".into());
-        map.insert("zh".into(), "中文主语言".into());
-        map.insert("zh-CN".into(), "\x1b[31m允许写入\x1b[0m\n业务表".into());
-        let txt = LocalizedText::Map(map);
-        assert_eq!(txt.resolve("zh-CN"), "允许写入 业务表");
-        assert_eq!(txt.resolve("zh-TW"), "中文主语言");
-        assert_eq!(txt.resolve("fr-FR"), "Default desc");
-    }
-
-    #[test]
-    fn entitlements_validation_blocks_namespace_squatting_and_wildcards() {
-        let mut ent = PermissionEntitlements::default();
-        ent.defines.push(PermissionDefinition {
-            name: "cordis:admin".into(),
-            level: PermissionLevel::Dangerous,
-            description: LocalizedText::plain("spoof"),
-        });
-        assert!(ent.validate("plugin-db").is_err());
-
-        let valid = PermissionEntitlements {
-            schema_version: 1,
-            defines: vec![PermissionDefinition {
-                name: "sql.write".into(),
-                level: PermissionLevel::Dangerous,
-                description: LocalizedText::plain("Allow SQL write"),
-            }],
-            required: vec![PermissionRequirement {
-                domain: "net.connect".into(),
-                targets: vec!["api.openai.com:443".into()],
-                reason: LocalizedText::plain("Call OpenAI"),
-                allow_private_ips: false,
-            }],
-            optional: vec![],
-        };
-        assert!(valid.validate("plugin-db").is_ok());
-    }
-
-    #[test]
-    fn entitlements_validation_rejects_duplicate_define_names() {
-        let ent = PermissionEntitlements {
-            schema_version: PERMISSIONS_SCHEMA_VERSION,
-            defines: vec![
-                PermissionDefinition {
-                    name: "sql.write".into(),
-                    level: PermissionLevel::Dangerous,
-                    description: LocalizedText::plain("First"),
-                },
-                PermissionDefinition {
-                    name: "sql.write".into(),
-                    level: PermissionLevel::Normal,
-                    description: LocalizedText::plain("Duplicate"),
-                },
-            ],
-            required: vec![],
-            optional: vec![],
-        };
-        assert!(ent.validate("plugin-db").is_err());
-    }
-
-    #[test]
-    fn net_entitlements_enforce_strict_ascii_hostname_labels() {
-        let make = |target: &str| PermissionEntitlements {
-            schema_version: PERMISSIONS_SCHEMA_VERSION,
-            defines: vec![],
-            required: vec![PermissionRequirement {
-                domain: "net.connect".to_owned(),
-                targets: vec![target.to_owned()],
-                allow_private_ips: false,
-                reason: LocalizedText::plain("test"),
-            }],
-            optional: vec![],
-        };
-
-        // Valid hostnames, IPv4, and bracketed IPv6 pass.
-        assert!(make("api.example-1.com:443").validate("demo.plugin").is_ok());
-        assert!(make("127.0.0.1:8080").validate("demo.plugin").is_ok());
-        assert!(make("[2001:db8::1]:443").validate("demo.plugin").is_ok());
-
-        // '@', '/', Unicode Bidi/control chars, leading/trailing '-', and '..' must be rejected.
-        assert!(make("user@example.com:443").validate("demo.plugin").is_err());
-        assert!(make("example.com/path:443").validate("demo.plugin").is_err());
-        assert!(make("exam\u{202E}ple.com:443").validate("demo.plugin").is_err());
-        assert!(make("-bad.example.com:443").validate("demo.plugin").is_err());
-        assert!(make("bad-.example.com:443").validate("demo.plugin").is_err());
-        assert!(make("a..b.com:443").validate("demo.plugin").is_err());
+        Self::V1_DEFAULT
     }
 }
