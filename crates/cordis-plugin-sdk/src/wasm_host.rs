@@ -10,11 +10,15 @@
 //! - Consolidates guest callback and cleanup tables into [`WasmPluginRuntime`]
 //!   passing [`AbiBytes`] end-to-end.
 
-use std::cell::RefCell;
+#[cfg(target_arch = "wasm32")]
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+#[cfg(target_arch = "wasm32")]
 use std::rc::Rc;
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context as TaskContext, Poll, RawWaker, RawWakerVTable, Waker};
 
@@ -390,127 +394,111 @@ impl WasmContextResource {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal `< 4 KiB` single-threaded WasmExecutor (zero tokio)
+// Minimal `< 4 KiB` cooperative WasmExecutor (zero tokio)
 // ---------------------------------------------------------------------------
+//
+// On `wasm32`, single-threaded `Rc`/`Cell`/`RefCell` keeps footprint tiny.
+// On non-`wasm32` hosts, `Arc<AtomicBool>` and `Arc<FastMutex<VecDeque<...>>>`
+// ensure `std::task::Waker` is genuinely `Send + Sync` sound across threads.
 
-struct WasmTask {
-    future: RefCell<Option<BoxFuture<'static, ()>>>,
-}
+#[cfg(target_arch = "wasm32")]
+mod exec_impl {
+    use super::*;
 
-struct ReadyQueue {
-    queue: RefCell<VecDeque<Rc<WasmTask>>>,
-}
+    pub(super) struct WasmTask {
+        pub(super) future: RefCell<Option<BoxFuture<'static, ()>>>,
+    }
 
-impl ReadyQueue {
-    fn new() -> Self {
-        Self {
-            queue: RefCell::new(VecDeque::new()),
+    pub(super) struct ReadyQueue {
+        queue: RefCell<VecDeque<Rc<WasmTask>>>,
+    }
+
+    impl ReadyQueue {
+        pub(super) fn new() -> Self {
+            Self {
+                queue: RefCell::new(VecDeque::new()),
+            }
+        }
+
+        pub(super) fn push(&self, task: Rc<WasmTask>) {
+            self.queue.borrow_mut().push_back(task);
+        }
+
+        pub(super) fn pop(&self) -> Option<Rc<WasmTask>> {
+            self.queue.borrow_mut().pop_front()
         }
     }
 
-    fn push(&self, task: Rc<WasmTask>) {
-        self.queue.borrow_mut().push_back(task);
+    struct TaskWakeData {
+        queue: Rc<ReadyQueue>,
+        task: Rc<WasmTask>,
     }
 
-    fn pop(&self) -> Option<Rc<WasmTask>> {
-        self.queue.borrow_mut().pop_front()
-    }
-}
+    fn task_waker(queue: &Rc<ReadyQueue>, task: &Rc<WasmTask>) -> Waker {
+        unsafe fn clone_fn(ptr: *const ()) -> RawWaker {
+            let data = unsafe { &*(ptr as *const TaskWakeData) };
+            let cloned = Box::into_raw(Box::new(TaskWakeData {
+                queue: Rc::clone(&data.queue),
+                task: Rc::clone(&data.task),
+            })) as *const ();
+            RawWaker::new(cloned, &VTABLE)
+        }
+        unsafe fn wake_fn(ptr: *const ()) {
+            let data = unsafe { Box::from_raw(ptr as *mut TaskWakeData) };
+            data.queue.push(data.task);
+        }
+        unsafe fn wake_by_ref_fn(ptr: *const ()) {
+            let data = unsafe { &*(ptr as *const TaskWakeData) };
+            data.queue.push(Rc::clone(&data.task));
+        }
+        unsafe fn drop_fn(ptr: *const ()) {
+            unsafe { drop(Box::from_raw(ptr as *mut TaskWakeData)) };
+        }
+        static VTABLE: RawWakerVTable =
+            RawWakerVTable::new(clone_fn, wake_fn, wake_by_ref_fn, drop_fn);
 
-struct TaskWakeData {
-    queue: Rc<ReadyQueue>,
-    task: Rc<WasmTask>,
-}
-
-fn task_waker(queue: &Rc<ReadyQueue>, task: &Rc<WasmTask>) -> Waker {
-    unsafe fn clone_fn(ptr: *const ()) -> RawWaker {
-        let data = unsafe { &*(ptr as *const TaskWakeData) };
-        let cloned = Box::into_raw(Box::new(TaskWakeData {
-            queue: Rc::clone(&data.queue),
-            task: Rc::clone(&data.task),
+        let data = Box::into_raw(Box::new(TaskWakeData {
+            queue: Rc::clone(queue),
+            task: Rc::clone(task),
         })) as *const ();
-        RawWaker::new(cloned, &VTABLE)
-    }
-    unsafe fn wake_fn(ptr: *const ()) {
-        let data = unsafe { Box::from_raw(ptr as *mut TaskWakeData) };
-        data.queue.push(data.task);
-    }
-    unsafe fn wake_by_ref_fn(ptr: *const ()) {
-        let data = unsafe { &*(ptr as *const TaskWakeData) };
-        data.queue.push(Rc::clone(&data.task));
-    }
-    unsafe fn drop_fn(ptr: *const ()) {
-        unsafe { drop(Box::from_raw(ptr as *mut TaskWakeData)) };
-    }
-    static VTABLE: RawWakerVTable =
-        RawWakerVTable::new(clone_fn, wake_fn, wake_by_ref_fn, drop_fn);
-
-    let data = Box::into_raw(Box::new(TaskWakeData {
-        queue: Rc::clone(queue),
-        task: Rc::clone(task),
-    })) as *const ();
-    // SAFETY: `VTABLE` upholds all `RawWakerVTable` ownership invariants.
-    unsafe { Waker::from_raw(RawWaker::new(data, &VTABLE)) }
-}
-
-/// Minimal single-threaded cooperative executor for `wasm32` plugins.
-///
-/// Supports nested reentrant `block_on` and real `Waker`-driven local tasks.
-/// If the ready queue drains while the root future is still `Pending`, fails
-/// fast with `cordis/wasm-pending-deadlock` instead of spinning forever.
-#[derive(Clone)]
-pub struct WasmExecutor {
-    ready: Rc<ReadyQueue>,
-}
-
-impl Default for WasmExecutor {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl WasmExecutor {
-    /// Creates a fresh single-threaded [`WasmExecutor`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            ready: Rc::new(ReadyQueue::new()),
-        }
+        // SAFETY: `wasm32` is single-threaded and `VTABLE` upholds all ownership invariants.
+        unsafe { Waker::from_raw(RawWaker::new(data, &VTABLE)) }
     }
 
-    /// Spawns a background future onto this executor's local ready queue.
-    pub fn spawn(&self, future: BoxFuture<'static, ()>) {
+    pub(super) type SharedQueue = Rc<ReadyQueue>;
+
+    pub(super) fn new_queue() -> SharedQueue {
+        Rc::new(ReadyQueue::new())
+    }
+
+    pub(super) fn spawn_task(ready: &SharedQueue, future: BoxFuture<'static, ()>) {
         let task = Rc::new(WasmTask {
             future: RefCell::new(Some(future)),
         });
-        self.ready.push(task);
+        ready.push(task);
     }
 
-    /// Polls `future` to completion while draining ready spawned tasks.
-    ///
-    /// Returns `Err(PluginError::with_code("cordis/wasm-pending-deadlock", ...))`
-    /// if no tasks remain ready and `future` is still `Pending`.
-    pub fn block_on<T>(&self, future: impl Future<Output = T>) -> PluginResult<T> {
+    pub(super) fn block_on<T>(ready: &SharedQueue, future: impl Future<Output = T>) -> PluginResult<T> {
         let mut root = Box::pin(future);
-        let root_woken = Rc::new(std::cell::Cell::new(true));
+        let root_woken = Rc::new(Cell::new(true));
 
         let root_waker = {
             unsafe fn clone_fn(ptr: *const ()) -> RawWaker {
-                let flag = unsafe { Rc::from_raw(ptr as *const std::cell::Cell<bool>) };
+                let flag = unsafe { Rc::from_raw(ptr as *const Cell<bool>) };
                 let cloned = Rc::clone(&flag);
                 let _ = Rc::into_raw(flag);
                 RawWaker::new(Rc::into_raw(cloned) as *const (), &ROOT_VTABLE)
             }
             unsafe fn wake_fn(ptr: *const ()) {
-                let flag = unsafe { Rc::from_raw(ptr as *const std::cell::Cell<bool>) };
+                let flag = unsafe { Rc::from_raw(ptr as *const Cell<bool>) };
                 flag.set(true);
             }
             unsafe fn wake_by_ref_fn(ptr: *const ()) {
-                let flag = unsafe { &*(ptr as *const std::cell::Cell<bool>) };
+                let flag = unsafe { &*(ptr as *const Cell<bool>) };
                 flag.set(true);
             }
             unsafe fn drop_fn(ptr: *const ()) {
-                unsafe { drop(Rc::from_raw(ptr as *const std::cell::Cell<bool>)) };
+                unsafe { drop(Rc::from_raw(ptr as *const Cell<bool>)) };
             }
             static ROOT_VTABLE: RawWakerVTable =
                 RawWakerVTable::new(clone_fn, wake_fn, wake_by_ref_fn, drop_fn);
@@ -518,7 +506,7 @@ impl WasmExecutor {
                 Rc::into_raw(Rc::clone(&root_woken)) as *const (),
                 &ROOT_VTABLE,
             );
-            // SAFETY: `ROOT_VTABLE` properly manages `Rc<Cell<bool>>`.
+            // SAFETY: `wasm32` is single-threaded and `ROOT_VTABLE` properly manages `Rc<Cell<bool>>`.
             unsafe { Waker::from_raw(raw) }
         };
 
@@ -530,11 +518,11 @@ impl WasmExecutor {
                 }
             }
 
-            if let Some(task) = self.ready.pop() {
+            if let Some(task) = ready.pop() {
                 let mut slot = task.future.borrow_mut();
                 if let Some(mut fut) = slot.take() {
                     drop(slot);
-                    let waker = task_waker(&self.ready, &task);
+                    let waker = task_waker(ready, &task);
                     let mut cx = TaskContext::from_waker(&waker);
                     if fut.as_mut().poll(&mut cx).is_pending() {
                         *task.future.borrow_mut() = Some(fut);
@@ -550,6 +538,186 @@ impl WasmExecutor {
                 ));
             }
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod exec_impl {
+    use super::*;
+    use crate::sync_lock::FastMutex;
+
+    pub(super) struct WasmTask {
+        pub(super) future: FastMutex<Option<BoxFuture<'static, ()>>>,
+    }
+
+    pub(super) struct ReadyQueue {
+        queue: FastMutex<VecDeque<Arc<WasmTask>>>,
+    }
+
+    impl ReadyQueue {
+        pub(super) fn new() -> Self {
+            Self {
+                queue: FastMutex::new(VecDeque::new()),
+            }
+        }
+
+        pub(super) fn push(&self, task: Arc<WasmTask>) {
+            self.queue.lock().push_back(task);
+        }
+
+        pub(super) fn pop(&self) -> Option<Arc<WasmTask>> {
+            self.queue.lock().pop_front()
+        }
+    }
+
+    struct TaskWakeData {
+        queue: Arc<ReadyQueue>,
+        task: Arc<WasmTask>,
+    }
+
+    fn task_waker(queue: &Arc<ReadyQueue>, task: &Arc<WasmTask>) -> Waker {
+        unsafe fn clone_fn(ptr: *const ()) -> RawWaker {
+            let data = unsafe { &*(ptr as *const TaskWakeData) };
+            let cloned = Box::into_raw(Box::new(TaskWakeData {
+                queue: Arc::clone(&data.queue),
+                task: Arc::clone(&data.task),
+            })) as *const ();
+            RawWaker::new(cloned, &VTABLE)
+        }
+        unsafe fn wake_fn(ptr: *const ()) {
+            let data = unsafe { Box::from_raw(ptr as *mut TaskWakeData) };
+            data.queue.push(data.task);
+        }
+        unsafe fn wake_by_ref_fn(ptr: *const ()) {
+            let data = unsafe { &*(ptr as *const TaskWakeData) };
+            data.queue.push(Arc::clone(&data.task));
+        }
+        unsafe fn drop_fn(ptr: *const ()) {
+            unsafe { drop(Box::from_raw(ptr as *mut TaskWakeData)) };
+        }
+        static VTABLE: RawWakerVTable =
+            RawWakerVTable::new(clone_fn, wake_fn, wake_by_ref_fn, drop_fn);
+
+        let data = Box::into_raw(Box::new(TaskWakeData {
+            queue: Arc::clone(queue),
+            task: Arc::clone(task),
+        })) as *const ();
+        // SAFETY: `TaskWakeData` holds `Send + Sync` `Arc`s and `VTABLE` upholds all invariants.
+        unsafe { Waker::from_raw(RawWaker::new(data, &VTABLE)) }
+    }
+
+    pub(super) type SharedQueue = Arc<ReadyQueue>;
+
+    pub(super) fn new_queue() -> SharedQueue {
+        Arc::new(ReadyQueue::new())
+    }
+
+    pub(super) fn spawn_task(ready: &SharedQueue, future: BoxFuture<'static, ()>) {
+        let task = Arc::new(WasmTask {
+            future: FastMutex::new(Some(future)),
+        });
+        ready.push(task);
+    }
+
+    pub(super) fn block_on<T>(ready: &SharedQueue, future: impl Future<Output = T>) -> PluginResult<T> {
+        let mut root = Box::pin(future);
+        let root_woken = Arc::new(AtomicBool::new(true));
+
+        let root_waker = {
+            unsafe fn clone_fn(ptr: *const ()) -> RawWaker {
+                let flag = unsafe { Arc::from_raw(ptr as *const AtomicBool) };
+                let cloned = Arc::clone(&flag);
+                let _ = Arc::into_raw(flag);
+                RawWaker::new(Arc::into_raw(cloned) as *const (), &ROOT_VTABLE)
+            }
+            unsafe fn wake_fn(ptr: *const ()) {
+                let flag = unsafe { Arc::from_raw(ptr as *const AtomicBool) };
+                flag.store(true, Ordering::Release);
+            }
+            unsafe fn wake_by_ref_fn(ptr: *const ()) {
+                let flag = unsafe { &*(ptr as *const AtomicBool) };
+                flag.store(true, Ordering::Release);
+            }
+            unsafe fn drop_fn(ptr: *const ()) {
+                unsafe { drop(Arc::from_raw(ptr as *const AtomicBool)) };
+            }
+            static ROOT_VTABLE: RawWakerVTable =
+                RawWakerVTable::new(clone_fn, wake_fn, wake_by_ref_fn, drop_fn);
+            let raw = RawWaker::new(
+                Arc::into_raw(Arc::clone(&root_woken)) as *const (),
+                &ROOT_VTABLE,
+            );
+            // SAFETY: `Arc<AtomicBool>` is `Send + Sync` and `ROOT_VTABLE` manages refcounts soundly.
+            unsafe { Waker::from_raw(raw) }
+        };
+
+        loop {
+            if root_woken.swap(false, Ordering::AcqRel) {
+                let mut cx = TaskContext::from_waker(&root_waker);
+                if let Poll::Ready(val) = root.as_mut().poll(&mut cx) {
+                    return Ok(val);
+                }
+            }
+
+            if let Some(task) = ready.pop() {
+                let fut_opt = task.future.lock().take();
+                if let Some(mut fut) = fut_opt {
+                    let waker = task_waker(ready, &task);
+                    let mut cx = TaskContext::from_waker(&waker);
+                    if fut.as_mut().poll(&mut cx).is_pending() {
+                        *task.future.lock() = Some(fut);
+                    }
+                }
+                continue;
+            }
+
+            if !root_woken.load(Ordering::Acquire) {
+                return Err(PluginError::with_code(
+                    "cordis/wasm-pending-deadlock",
+                    "WasmExecutor ready queue drained while future remained Pending",
+                ));
+            }
+        }
+    }
+}
+
+/// Minimal cooperative executor for `wasm32` plugins (with `Send + Sync`
+/// `Waker` backing on native hosts).
+///
+/// Supports nested reentrant `block_on` and real `Waker`-driven local tasks.
+/// If the ready queue drains while the root future is still `Pending`, fails
+/// fast with `cordis/wasm-pending-deadlock` instead of spinning forever.
+#[derive(Clone)]
+pub struct WasmExecutor {
+    ready: exec_impl::SharedQueue,
+}
+
+impl Default for WasmExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WasmExecutor {
+    /// Creates a fresh [`WasmExecutor`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            ready: exec_impl::new_queue(),
+        }
+    }
+
+    /// Spawns a background future onto this executor's ready queue.
+    pub fn spawn(&self, future: BoxFuture<'static, ()>) {
+        exec_impl::spawn_task(&self.ready, future);
+    }
+
+    /// Polls `future` to completion while draining ready spawned tasks.
+    ///
+    /// Returns `Err(PluginError::with_code("cordis/wasm-pending-deadlock", ...))`
+    /// if no tasks remain ready and `future` is still `Pending`.
+    pub fn block_on<T>(&self, future: impl Future<Output = T>) -> PluginResult<T> {
+        exec_impl::block_on(&self.ready, future)
     }
 }
 

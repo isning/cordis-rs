@@ -198,9 +198,22 @@ pub struct CordisStreamTx<T> {
 
 impl<T> Drop for CordisStreamTx<T> {
     fn drop(&mut self) {
-        #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
-        if let StreamTxBackend::Native { queue, .. } = &self.backend {
-            queue.close();
+        match &self.backend {
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            StreamTxBackend::Native { queue, .. } => {
+                queue.close();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            StreamTxBackend::Stabby {
+                host, tx_handle, ..
+            } => {
+                if !host.is_null() {
+                    // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
+                    let vt = unsafe { &*host.vtable };
+                    let _ = (vt.stream_close)(host.host_data, *tx_handle);
+                }
+            }
+            StreamTxBackend::Wasm { .. } | StreamTxBackend::_Phantom(_) => {}
         }
     }
 }
@@ -343,6 +356,28 @@ pub struct CordisStreamRx<T> {
     backend: StreamRxBackend<T>,
 }
 
+impl<T> Drop for CordisStreamRx<T> {
+    fn drop(&mut self) {
+        match &self.backend {
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            StreamRxBackend::Native { queue } => {
+                queue.close();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            StreamRxBackend::Stabby {
+                host, rx_handle, ..
+            } => {
+                if !host.is_null() {
+                    // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
+                    let vt = unsafe { &*host.vtable };
+                    let _ = (vt.stream_close)(host.host_data, *rx_handle);
+                }
+            }
+            StreamRxBackend::Wasm { .. } | StreamRxBackend::_Phantom(_) => {}
+        }
+    }
+}
+
 impl<T> CordisStreamRx<T> {
     #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
     pub(crate) fn from_native(queue: Arc<NativeBoundedQueue<T>>) -> Self {
@@ -451,8 +486,9 @@ impl<T> CordisStreamRx<T> {
     }
 
     /// Closes this stream receiver and genuinely propagates any host/transport error (`AP-52`).
-    pub fn close(self) -> PluginResult<()> {
-        match self.backend {
+    pub fn close(mut self) -> PluginResult<()> {
+        let backend = core::mem::replace(&mut self.backend, StreamRxBackend::_Phantom(PhantomData));
+        match backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             StreamRxBackend::Native { queue } => {
                 queue.close();
@@ -488,16 +524,21 @@ impl<T: 'static> CordisFfiTransfer for CordisStreamRx<T> {
     type Abi = AbiStreamRxHandle;
     const ABI_LAYOUT_TAG: &'static str = "CordisStreamRx:AbiStreamRxHandle";
 
-    fn into_abi(self) -> PluginResult<Self::Abi> {
-        match self.backend {
+    fn into_abi(mut self) -> PluginResult<Self::Abi> {
+        let backend = core::mem::replace(&mut self.backend, StreamRxBackend::_Phantom(PhantomData));
+        match backend {
             #[cfg(not(target_arch = "wasm32"))]
             StreamRxBackend::Stabby {
                 rx_handle, codec, ..
             } => Ok(AbiStreamRxHandle::new(rx_handle, codec)),
-            _ => Err(PluginError::with_status(
-                AbiStatusCode::InvalidArg,
-                "cannot convert non-Stabby CordisStreamRx directly to AbiStreamRxHandle",
-            )),
+            other => {
+                // Restore non-Stabby backend so `Drop` still closes it cleanly.
+                self.backend = other;
+                Err(PluginError::with_status(
+                    AbiStatusCode::InvalidArg,
+                    "cannot convert non-Stabby CordisStreamRx directly to AbiStreamRxHandle",
+                ))
+            }
         }
     }
 

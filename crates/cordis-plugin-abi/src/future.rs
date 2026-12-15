@@ -69,20 +69,30 @@ extern "C" fn std_waker_wake(data: *const c_void) {
     if data.is_null() {
         return;
     }
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `data` was created by `Box::into_raw(Box::new(waker))`.
         let waker = unsafe { &*(data as *const Waker) };
         waker.wake_by_ref();
-    }));
+    })) {
+        drop_panic_payload(payload);
+    }
 }
 
 extern "C" fn std_waker_clone(data: *const c_void) -> *const c_void {
     if data.is_null() {
         return core::ptr::null();
     }
-    // SAFETY: `data` was created by `Box::into_raw(Box::new(waker))`.
-    let waker = unsafe { &*(data as *const Waker) };
-    Box::into_raw(Box::new(waker.clone())) as *const c_void
+    match catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `data` was created by `Box::into_raw(Box::new(waker))`.
+        let waker = unsafe { &*(data as *const Waker) };
+        Box::into_raw(Box::new(waker.clone())) as *const c_void
+    })) {
+        Ok(ptr) => ptr,
+        Err(payload) => {
+            drop_panic_payload(payload);
+            core::ptr::null()
+        }
+    }
 }
 
 extern "C" fn std_waker_drop(data: *const c_void) {
@@ -293,6 +303,12 @@ impl<T: Send + stabby::IStable + 'static> AbiFuture<T> {
     #[must_use]
     pub fn err(error: AbiError) -> Self {
         Self::ready(AbiOutcome::Err(error))
+    }
+
+    /// Creates an immediately ready [`AbiFuture<T>`] resolving to `AbiOutcome::Panicked`.
+    #[must_use]
+    pub fn panicked(message: impl Into<String>) -> Self {
+        Self::ready(AbiOutcome::Panicked(AbiStr::from_string(message.into())))
     }
 }
 

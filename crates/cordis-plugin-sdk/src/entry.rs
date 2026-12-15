@@ -170,7 +170,15 @@ where
     where
         P::Config: DeserializeOwned,
     {
-        stabby_plugin_apply::<P>(host, config_json)
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stabby_plugin_apply::<P>(host, config_json)
+        })) {
+            Ok(fut) => fut,
+            Err(payload) => {
+                let msg = cordis_plugin_abi::future::normalize_and_drop_panic(payload);
+                AbiFuture::panicked(msg)
+            }
+        }
     }
 
     AbiOutcome::Ok(StabbyPluginEntry {

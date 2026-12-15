@@ -307,3 +307,146 @@ fn cordis_service_supports_raw_identifier_trait_names() {
     let svc = RawMatchService::new(RawIdentImpl);
     assert_eq!(svc.ping(), 7);
 }
+
+#[tokio::test]
+async fn service_publication_handle_set_republishes_through_native_bridge() {
+    use cordis_plugin_abi::bytes::AbiBytes;
+    use cordis_plugin_abi::core_bridge::{
+        NativeBridgeOps, NativeBridgeService, ProvideServiceRequest, UnpublishFn,
+    };
+    use cordis_plugin_abi::future::AbiFuture;
+    use cordis_plugin_abi::stabby_v1::{
+        AbiEnvelope, AbiNativeServiceLease, AbiOwnedPtr, AbiTypeReport,
+        EventCallbackFn,
+    };
+    use cordis_plugin_abi::v1::{AbiError, AbiStatusCode, CodecMask, WireCodec};
+
+    struct MockBridge {
+        provide_count: Arc<AtomicUsize>,
+        unpub_count: Arc<AtomicUsize>,
+    }
+
+    impl NativeBridgeOps for MockBridge {
+        fn provide_service(
+            &self,
+            _ctx: &cordis_core::Context,
+            request: ProvideServiceRequest,
+        ) -> Result<UnpublishFn, AbiError> {
+            assert_eq!(request.name, "sdk.test.calc");
+            assert!(
+                request.static_native.is_some(),
+                "static plugin publication must populate static_native lane"
+            );
+            assert!(
+                request.native_abi.is_none(),
+                "static plugin publication must not fabricate cross-cdylib Arc<S> native_abi lane"
+            );
+            self.provide_count.fetch_add(1, Ordering::SeqCst);
+            let unpub_count = Arc::clone(&self.unpub_count);
+            Ok(Box::new(move || {
+                unpub_count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }))
+        }
+
+        fn lookup_native(
+            &self,
+            _ctx: &cordis_core::Context,
+            _name: &str,
+            _abi_report: &AbiTypeReport,
+        ) -> Result<AbiNativeServiceLease, AbiError> {
+            Err(AbiError::new(
+                AbiStatusCode::NotFound,
+                "cordis/not-found",
+                "not found",
+            ))
+        }
+
+        fn register_event(
+            &self,
+            _ctx: &cordis_core::Context,
+            _event_name: &str,
+            _role: u8,
+            _flags: u8,
+            _codec_mask: CodecMask,
+            _state: AbiOwnedPtr,
+            _callback: EventCallbackFn,
+        ) -> Result<u64, AbiError> {
+            Ok(1)
+        }
+
+        fn emit_event(
+            &self,
+            _ctx: &cordis_core::Context,
+            _event_name: &str,
+            _scoped: bool,
+            _codec: WireCodec,
+            _payload: AbiBytes,
+            _origin_tag: Option<u64>,
+        ) -> AbiFuture<()> {
+            AbiFuture::ok(())
+        }
+
+        fn query_event(
+            &self,
+            _ctx: &cordis_core::Context,
+            _event_name: &str,
+            _scoped: bool,
+            _codec: WireCodec,
+            _payload: AbiBytes,
+            _origin_tag: Option<u64>,
+        ) -> AbiFuture<cordis_plugin_abi::stabby_v1::stabby::option::Option<AbiEnvelope>> {
+            AbiFuture::ok(cordis_plugin_abi::stabby_v1::stabby::option::Option::None())
+        }
+
+        fn waterfall_event(
+            &self,
+            _ctx: &cordis_core::Context,
+            _event_name: &str,
+            _scoped: bool,
+            _codec: WireCodec,
+            _payload: AbiBytes,
+            _origin_tag: Option<u64>,
+        ) -> AbiFuture<AbiEnvelope> {
+            AbiFuture::err(AbiError::new(
+                AbiStatusCode::Unavailable,
+                "cordis/unused",
+                "unused in test",
+            ))
+        }
+    }
+
+    let provide_count = Arc::new(AtomicUsize::new(0));
+    let unpub_count = Arc::new(AtomicUsize::new(0));
+
+    let root = cordis_core::Context::new();
+    let _bridge_pub = root
+        .provide(Arc::new(NativeBridgeService::new(Arc::new(MockBridge {
+            provide_count: Arc::clone(&provide_count),
+            unpub_count: Arc::clone(&unpub_count),
+        }))))
+        .unwrap();
+
+    let sdk_ctx = Context::from_core(root.clone());
+    let handle = sdk_ctx
+        .provide(CalculatorService::new(CalcImpl {
+            tag: "v1".to_owned(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }))
+        .unwrap();
+    assert_eq!(provide_count.load(Ordering::SeqCst), 1);
+    assert_eq!(unpub_count.load(Ordering::SeqCst), 0);
+
+    // `set()` must unpublish the previous bridged occurrence and republish through the bridge.
+    handle
+        .set(CalculatorService::new(CalcImpl {
+            tag: "v2".to_owned(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }))
+        .unwrap();
+    assert_eq!(provide_count.load(Ordering::SeqCst), 2);
+    assert_eq!(unpub_count.load(Ordering::SeqCst), 1);
+
+    handle.remove().unwrap();
+    assert_eq!(unpub_count.load(Ordering::SeqCst), 2);
+}

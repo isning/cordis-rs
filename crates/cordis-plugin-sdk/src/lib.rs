@@ -229,6 +229,137 @@ mod tests {
             ServiceReturn::from_err(PluginError::new("svc fail"));
         assert!(svc_err.unwrap_err().to_string().contains("svc fail"));
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wasm_executor_cross_thread_waker_wake() {
+        let exec = WasmExecutor::new();
+        let spawned_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spawned_done_clone = std::sync::Arc::clone(&spawned_done);
+
+        struct CrossThreadWake(bool);
+        impl Future for CrossThreadWake {
+            type Output = u32;
+            fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+                if !self.0 {
+                    self.0 = true;
+                    let waker = cx.waker().clone();
+                    // Wake from a separate OS thread to verify Send+Sync soundness.
+                    std::thread::spawn(move || waker.wake())
+                        .join()
+                        .expect("waker thread panicked");
+                    Poll::Pending
+                } else {
+                    Poll::Ready(99)
+                }
+            }
+        }
+
+        exec.spawn(Box::pin(async move {
+            let v = CrossThreadWake(false).await;
+            assert_eq!(v, 99);
+            spawned_done_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        struct WaitSpawned {
+            done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            root_step: CrossThreadWake,
+        }
+        impl Future for WaitSpawned {
+            type Output = u32;
+            fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+                if !self.done.load(std::sync::atomic::Ordering::SeqCst) {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                Pin::new(&mut self.root_step).poll(cx)
+            }
+        }
+
+        let out = exec
+            .block_on(WaitSpawned {
+                done: std::sync::Arc::clone(&spawned_done),
+                root_step: CrossThreadWake(false),
+            })
+            .expect("should complete");
+        assert_eq!(out, 99);
+        assert!(spawned_done.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stabby_apply_trampoline_catches_prepare_panic() {
+        struct PanickingPreparePlugin;
+        impl CordisPluginEntry for PanickingPreparePlugin {
+            const NAME: &'static str = "test.panicking.prepare";
+            const VERSION: &'static str = "0.1.0";
+            type Config = ();
+
+            fn prepare(_config: Self::Config) -> Result<Self::Config, ConfigError> {
+                panic!("boom inside prepare");
+            }
+
+            fn apply(
+                _ctx: Context,
+                _prepared: Self::Config,
+            ) -> BoxFuture<'static, PluginResult<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let entry = match crate::entry::make_stabby_entry::<PanickingPreparePlugin>(
+            cordis_plugin_abi::stabby_v1::ABI_VERSION,
+        ) {
+            cordis_plugin_abi::v1::AbiOutcome::Ok(e) => e,
+            _ => panic!("expected Ok entry"),
+        };
+        let fut = (entry.apply)(
+            cordis_plugin_abi::stabby_v1::AbiHostContext {
+                host_data: core::ptr::null_mut(),
+                vtable: core::ptr::null(),
+            },
+            AbiBytes::from_slice(b"null"),
+        );
+        let exec = WasmExecutor::new();
+        let outcome = exec.block_on(fut).expect("future should resolve");
+        match outcome {
+            cordis_plugin_abi::v1::AbiOutcome::Panicked(msg) => {
+                assert!(msg.as_str().contains("boom inside prepare"));
+            }
+            other => panic!("expected AbiOutcome::Panicked, got {other:?}"),
+        }
+    }
+
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    #[test]
+    fn cordis_stream_rx_drop_wakes_blocked_sender() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let queue = NativeBoundedQueue::<u32>::new(
+                core::num::NonZeroU32::new(1).unwrap(),
+            );
+            let tx = CordisStreamTx::from_native(std::sync::Arc::clone(&queue), None);
+            let rx = CordisStreamRx::from_native(queue);
+
+            // Fill the single credit slot so the next send blocks waiting for credit/close.
+            tx.send(1).await.expect("first send fits in credit");
+
+            let send_task = tokio::spawn(async move { tx.send(2).await });
+            tokio::task::yield_now().await;
+
+            // Dropping `rx` must close the queue and wake the blocked sender.
+            drop(rx);
+
+            let res = tokio::time::timeout(std::time::Duration::from_secs(2), send_task)
+                .await
+                .expect("sender did not wake when CordisStreamRx was dropped")
+                .expect("sender task panicked");
+            assert!(res.is_err(), "blocked send should fail once rx is dropped");
+        });
+    }
 }
 
 /// Internal mutex abstraction: uses `parking_lot::Mutex` when compiled with

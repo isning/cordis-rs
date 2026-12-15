@@ -40,9 +40,7 @@ use crate::wasm_host::{
 use crate::stream::NativeBoundedQueue;
 
 #[cfg(not(target_arch = "wasm32"))]
-use cordis_plugin_abi::stabby_v1::{
-    AbiEnvelope, AbiHostContext, AbiOwnedPtr, AbiRealmMapping, AbiTypeReport,
-};
+use cordis_plugin_abi::stabby_v1::{AbiEnvelope, AbiHostContext, AbiOwnedPtr, AbiRealmMapping};
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_plugin_abi::v1::AbiOutcome;
 
@@ -77,11 +75,55 @@ pub trait CordisService: Send + Sync + 'static {
 // ServicePublicationHandle<S>
 // ---------------------------------------------------------------------------
 
+#[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+enum StaticPublicationSlot {
+    /// Holds a `cordis_core::service::ServicePublication<S>` for direct static publication.
+    Direct(Box<dyn Any + Send + Sync>),
+    /// Holds the unpublish callback returned by `NativeBridgeService::provide_service`.
+    Bridged(cordis_plugin_abi::core_bridge::UnpublishFn),
+}
+
+#[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+fn provide_static_slot<S: CordisService + cordis_core::Service>(
+    ctx: &cordis_core::Context,
+    service: S,
+) -> Result<StaticPublicationSlot, ServiceError> {
+    let svc_arc = Arc::new(service);
+    if let Ok(bridge) = ctx.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>() {
+        let req = cordis_plugin_abi::core_bridge::ProvideServiceRequest {
+            name: S::SERVICE_NAME.to_owned(),
+            contract_fingerprint: S::CONTRACT_FINGERPRINT,
+            static_native: Some(cordis_plugin_abi::core_bridge::StaticNativeLaneSpec {
+                type_id: core::any::TypeId::of::<S>(),
+                value: Arc::clone(&svc_arc) as Arc<dyn Any + Send + Sync>,
+            }),
+            native_abi: None,
+            portable: {
+                let (mask, state, dispatch) = build_portable_dispatch_parts(&svc_arc);
+                dispatch.map(|dispatch| cordis_plugin_abi::core_bridge::PortableLaneSpec {
+                    codec_mask: mask,
+                    state,
+                    dispatch,
+                })
+            },
+        };
+        let unpub = bridge
+            .ops()
+            .provide_service(ctx, req)
+            .map_err(|e| ServiceError::new(e.message.as_str()))?;
+        return Ok(StaticPublicationSlot::Bridged(unpub));
+    }
+    let pub_handle = ctx
+        .provide(svc_arc)
+        .map_err(|e| ServiceError::new(e.to_string()))?;
+    Ok(StaticPublicationSlot::Direct(Box::new(pub_handle)))
+}
+
 enum PublicationBackend<S: CordisService> {
     #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
     Static {
         ctx: cordis_core::Context,
-        slot: parking_lot::Mutex<Option<Box<dyn Any + Send + Sync>>>,
+        slot: parking_lot::Mutex<Option<StaticPublicationSlot>>,
         _marker: PhantomData<S>,
     },
     #[cfg(not(target_arch = "wasm32"))]
@@ -115,20 +157,30 @@ impl<S: CordisService> ServicePublicationHandle<S> {
         match &self.backend {
             PublicationBackend::Static { ctx, slot, .. } => {
                 let mut guard = slot.lock();
-                if let Some(existing) = guard
-                    .as_ref()
-                    .and_then(|b| b.downcast_ref::<cordis_core::service::ServicePublication<S>>())
-                {
-                    existing
-                        .set(Arc::new(service))
-                        .map_err(|e| ServiceError::new(e.to_string()))?;
-                    return Ok(());
+                match guard.take() {
+                    Some(StaticPublicationSlot::Direct(boxed)) => {
+                        if let Ok(existing) =
+                            boxed.downcast::<cordis_core::service::ServicePublication<S>>()
+                        {
+                            existing
+                                .set(Arc::new(service))
+                                .map_err(|e| ServiceError::new(e.to_string()))?;
+                            *guard = Some(StaticPublicationSlot::Direct(existing));
+                            return Ok(());
+                        }
+                        *guard = Some(provide_static_slot(ctx, service)?);
+                        Ok(())
+                    }
+                    Some(StaticPublicationSlot::Bridged(old_unpub)) => {
+                        old_unpub().map_err(|e| ServiceError::new(e.message.as_str()))?;
+                        *guard = Some(provide_static_slot(ctx, service)?);
+                        Ok(())
+                    }
+                    None => {
+                        *guard = Some(provide_static_slot(ctx, service)?);
+                        Ok(())
+                    }
                 }
-                let pub_handle = ctx
-                    .provide(Arc::new(service))
-                    .map_err(|e| ServiceError::new(e.to_string()))?;
-                *guard = Some(Box::new(pub_handle));
-                Ok(())
             }
             PublicationBackend::Stabby { host, pub_id, .. } => {
                 let old_id = pub_id.lock().take();
@@ -200,21 +252,20 @@ impl<S: CordisService> ServicePublicationHandle<S> {
         match &self.backend {
             PublicationBackend::Static { slot, .. } => {
                 let mut guard = slot.lock();
-                if let Some(boxed) = guard.take() {
-                    match boxed.downcast::<cordis_core::service::ServicePublication<S>>() {
-                        Ok(pub_handle) => {
+                match guard.take() {
+                    Some(StaticPublicationSlot::Direct(boxed)) => {
+                        if let Ok(pub_handle) =
+                            boxed.downcast::<cordis_core::service::ServicePublication<S>>()
+                        {
                             pub_handle
                                 .remove()
                                 .map_err(|e| ServiceError::new(e.to_string()))?;
                         }
-                        Err(boxed) => {
-                            if let Ok(unpub) =
-                                boxed.downcast::<cordis_plugin_abi::core_bridge::UnpublishFn>()
-                            {
-                                (*unpub)().map_err(|e| ServiceError::new(e.message.as_str()))?;
-                            }
-                        }
                     }
+                    Some(StaticPublicationSlot::Bridged(unpub)) => {
+                        unpub().map_err(|e| ServiceError::new(e.message.as_str()))?;
+                    }
+                    None => {}
                 }
                 Ok(())
             }
@@ -588,22 +639,30 @@ fn build_portable_dispatch_parts<S: CordisService>(
         codec: WireCodec,
         payload: AbiBytes,
     ) -> cordis_plugin_abi::future::AbiFuture<AbiEnvelope> {
-        if state.is_null() {
-            return cordis_plugin_abi::future::AbiFuture::err(
-                cordis_plugin_abi::v1::AbiError::invalid_arg("null portable service state"),
-            );
-        }
-        // SAFETY: `state` was allocated via `AbiOwnedPtr::new(PortableState { ... })`.
-        let st = unsafe { &*(state as *const PortableState) };
-        let fut = st
-            .dispatch
-            .dispatch_portable(method.as_str().to_owned(), codec, payload);
-        cordis_plugin_abi::future::AbiFuture::new(async move {
-            match fut.await {
-                Ok(bytes) => AbiOutcome::Ok(AbiEnvelope::new(codec, bytes)),
-                Err(err) => AbiOutcome::Err(err.to_abi_error()),
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if state.is_null() {
+                return cordis_plugin_abi::future::AbiFuture::err(
+                    cordis_plugin_abi::v1::AbiError::invalid_arg("null portable service state"),
+                );
             }
-        })
+            // SAFETY: `state` was allocated via `AbiOwnedPtr::new(PortableState { ... })`.
+            let st = unsafe { &*(state as *const PortableState) };
+            let fut = st
+                .dispatch
+                .dispatch_portable(method.as_str().to_owned(), codec, payload);
+            cordis_plugin_abi::future::AbiFuture::new(async move {
+                match fut.await {
+                    Ok(bytes) => AbiOutcome::Ok(AbiEnvelope::new(codec, bytes)),
+                    Err(err) => AbiOutcome::Err(err.to_abi_error()),
+                }
+            })
+        })) {
+            Ok(fut) => fut,
+            Err(payload) => {
+                let msg = cordis_plugin_abi::future::normalize_and_drop_panic(payload);
+                cordis_plugin_abi::future::AbiFuture::panicked(msg)
+            }
+        }
     }
 
     if let Some(disp) = svc_arc.as_portable_dispatch() {
@@ -651,22 +710,22 @@ fn publish_stabby_service<S: CordisService>(
     let svc_arc = Arc::new(service);
     let (portable_mask, portable_state, portable_fn) = build_portable_dispatch_parts(&svc_arc);
 
+    if portable_fn.is_none() {
+        return Err(ServiceError::new(format!(
+            "service `{}` must be marked `#[cordis_service(portable)]` to publish across a cdylib boundary",
+            S::SERVICE_NAME
+        )));
+    }
+
     // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
     let vt = unsafe { &*host.vtable };
-    let native_report = AbiTypeReport {
-        type_name: AbiStr::from(S::SERVICE_NAME),
-        fingerprint: S::CONTRACT_FINGERPRINT,
-        size: core::mem::size_of::<Arc<S>>(),
-        align: core::mem::align_of::<Arc<S>>(),
-    };
-    let native_state = AbiOwnedPtr::new(svc_arc);
 
     match (vt.provide_service)(
         host.host_data,
         AbiStr::from(S::SERVICE_NAME),
         S::CONTRACT_FINGERPRINT,
-        cordis_plugin_abi::stabby_v1::stabby::option::Option::Some(native_report),
-        native_state,
+        cordis_plugin_abi::stabby_v1::stabby::option::Option::None(),
+        AbiOwnedPtr::null(),
         portable_mask,
         portable_state,
         portable_fn,
@@ -837,60 +896,11 @@ impl Context {
     ) -> Result<ServicePublicationHandle<S>, ServiceError> {
         match &self.backend {
             ContextBackend::Static(ctx) => {
-                let svc_arc = Arc::new(service);
-                if let Ok(bridge) =
-                    ctx.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
-                {
-                    let native_report = AbiTypeReport {
-                        type_name: AbiStr::from(S::SERVICE_NAME),
-                        fingerprint: S::CONTRACT_FINGERPRINT,
-                        size: core::mem::size_of::<Arc<S>>(),
-                        align: core::mem::align_of::<Arc<S>>(),
-                    };
-                    let req = cordis_plugin_abi::core_bridge::ProvideServiceRequest {
-                        name: S::SERVICE_NAME.to_owned(),
-                        contract_fingerprint: S::CONTRACT_FINGERPRINT,
-                        static_native: Some(
-                            cordis_plugin_abi::core_bridge::StaticNativeLaneSpec {
-                                type_id: core::any::TypeId::of::<S>(),
-                                value: Arc::clone(&svc_arc) as Arc<dyn Any + Send + Sync>,
-                            },
-                        ),
-                        native_abi: Some(cordis_plugin_abi::core_bridge::NativeLaneSpec {
-                            abi_report: native_report,
-                            state: AbiOwnedPtr::new(Arc::clone(&svc_arc)),
-                            library_keepalive: None,
-                        }),
-                        portable: {
-                            let (mask, state, dispatch) = build_portable_dispatch_parts(&svc_arc);
-                            dispatch.map(|dispatch| {
-                                cordis_plugin_abi::core_bridge::PortableLaneSpec {
-                                    codec_mask: mask,
-                                    state,
-                                    dispatch,
-                                }
-                            })
-                        },
-                    };
-                    let unpub = bridge
-                        .ops()
-                        .provide_service(ctx, req)
-                        .map_err(|e| ServiceError::new(e.message.as_str()))?;
-                    return Ok(ServicePublicationHandle {
-                        backend: PublicationBackend::Static {
-                            ctx: ctx.clone(),
-                            slot: parking_lot::Mutex::new(Some(Box::new(unpub))),
-                            _marker: PhantomData,
-                        },
-                    });
-                }
-                let pub_handle = ctx
-                    .provide(svc_arc)
-                    .map_err(|e| ServiceError::new(e.to_string()))?;
+                let slot = provide_static_slot(ctx, service)?;
                 Ok(ServicePublicationHandle {
                     backend: PublicationBackend::Static {
                         ctx: ctx.clone(),
-                        slot: parking_lot::Mutex::new(Some(Box::new(pub_handle))),
+                        slot: parking_lot::Mutex::new(Some(slot)),
                         _marker: PhantomData,
                     },
                 })
@@ -960,36 +970,16 @@ impl Context {
                 Err(static_err) => {
                     if let Ok(bridge) =
                         ctx.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
-                    {
-                        let native_report = AbiTypeReport {
-                            type_name: AbiStr::from(S::SERVICE_NAME),
-                            fingerprint: S::CONTRACT_FINGERPRINT,
-                            size: core::mem::size_of::<Arc<S>>(),
-                            align: core::mem::align_of::<Arc<S>>(),
-                        };
-                        if let Ok(lease) =
-                            bridge
-                                .ops()
-                                .lookup_native(ctx, S::SERVICE_NAME, &native_report)
-                            && !lease.endpoint_ptr().is_null()
-                        {
-                            // SAFETY: `lookup_native` verified `AbiTypeReport` (service name,
-                            // contract fingerprint, size, align) matching `Arc<S>` stored in
-                            // `AbiOwnedPtr::new(Arc<S>)`.
-                            let arc_ref = unsafe { &*(lease.endpoint_ptr() as *const Arc<S>) };
-                            return Ok(Arc::clone(arc_ref));
-                        }
-                        if bridge.ops().portable_service_codec_mask(ctx, S::SERVICE_NAME)
+                        && bridge.ops().portable_service_codec_mask(ctx, S::SERVICE_NAME)
                             != CodecMask::EMPTY
-                        {
-                            let transport: Arc<dyn PortableTransport> =
-                                Arc::new(StaticBridgePortableTransport {
-                                    ctx: ctx.clone(),
-                                    bridge,
-                                });
-                            if let Some(facade) = S::from_portable(transport) {
-                                return Ok(facade);
-                            }
+                    {
+                        let transport: Arc<dyn PortableTransport> =
+                            Arc::new(StaticBridgePortableTransport {
+                                ctx: ctx.clone(),
+                                bridge,
+                            });
+                        if let Some(facade) = S::from_portable(transport) {
+                            return Ok(facade);
                         }
                     }
                     Err(ServiceError::new(static_err.to_string()))
@@ -1015,34 +1005,15 @@ impl Context {
         &self,
         host: &AbiHostContext,
     ) -> Result<Arc<S>, ServiceError> {
-        if !host.is_null() {
-            // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-            let vt = unsafe { &*host.vtable };
-            let native_report = AbiTypeReport {
-                type_name: AbiStr::from(S::SERVICE_NAME),
-                fingerprint: S::CONTRACT_FINGERPRINT,
-                size: core::mem::size_of::<Arc<S>>(),
-                align: core::mem::align_of::<Arc<S>>(),
-            };
-            if let AbiOutcome::Ok(lease) = (vt.lookup_native_service)(
-                host.host_data,
-                AbiStr::from(S::SERVICE_NAME),
-                native_report,
-            ) && !lease.endpoint_ptr().is_null()
-            {
-                // SAFETY: `lookup_native_service` verified `AbiTypeReport` (service name,
-                // contract fingerprint, size, align) matching `Arc<S>` stored in
-                // `AbiOwnedPtr::new(Arc<S>)`.
-                let arc_ref = unsafe { &*(lease.endpoint_ptr() as *const Arc<S>) };
-                return Ok(Arc::clone(arc_ref));
-            }
+        if host.is_null() {
+            return Err(ServiceError::new("null AbiHostContext"));
         }
         let transport: Arc<dyn PortableTransport> = Arc::new(StabbyPortableTransport {
             host: host.clone(),
         });
         S::from_portable(transport).ok_or_else(|| {
             ServiceError::new(format!(
-                "service `{}` is not portable and cannot be resolved over portable transport",
+                "service `{}` is not portable and cannot resolve non-portable Rust `Arc<S>` across a cdylib boundary",
                 S::SERVICE_NAME
             ))
         })
@@ -1094,18 +1065,28 @@ impl Context {
                 extern "C" fn run_async_cleanup(
                     ptr: *mut core::ffi::c_void,
                 ) -> cordis_plugin_abi::future::AbiFuture<()> {
-                    if ptr.is_null() {
-                        return cordis_plugin_abi::future::AbiFuture::ok(());
-                    }
-                    // SAFETY: `ptr` was allocated via `AbiOwnedPtr::new(Mutex<Option<BoxedAsync>>)`.
-                    let slot = unsafe { &*(ptr as *const crate::sync_lock::FastMutex<Option<BoxedAsync>>) };
-                    let f = slot.lock().take();
-                    match f {
-                        Some(cb) => cordis_plugin_abi::future::AbiFuture::new(async move {
-                            cb().await;
-                            AbiOutcome::Ok(())
-                        }),
-                        None => cordis_plugin_abi::future::AbiFuture::ok(()),
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if ptr.is_null() {
+                            return cordis_plugin_abi::future::AbiFuture::ok(());
+                        }
+                        // SAFETY: `ptr` was allocated via `AbiOwnedPtr::new(FastMutex<Option<BoxedAsync>>)`.
+                        let slot = unsafe {
+                            &*(ptr as *const crate::sync_lock::FastMutex<Option<BoxedAsync>>)
+                        };
+                        let f = slot.lock().take();
+                        match f {
+                            Some(cb) => cordis_plugin_abi::future::AbiFuture::new(async move {
+                                cb().await;
+                                AbiOutcome::Ok(())
+                            }),
+                            None => cordis_plugin_abi::future::AbiFuture::ok(()),
+                        }
+                    })) {
+                        Ok(fut) => fut,
+                        Err(payload) => {
+                            let msg = cordis_plugin_abi::future::normalize_and_drop_panic(payload);
+                            cordis_plugin_abi::future::AbiFuture::panicked(msg)
+                        }
                     }
                 }
                 // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
@@ -1153,10 +1134,16 @@ impl Context {
                     if ptr.is_null() {
                         return;
                     }
-                    // SAFETY: `ptr` was allocated via `AbiOwnedPtr::new(Mutex<Option<BoxedSync>>)`.
-                    let slot = unsafe { &*(ptr as *const crate::sync_lock::FastMutex<Option<BoxedSync>>) };
-                    if let Some(cb) = slot.lock().take() {
-                        cb();
+                    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // SAFETY: `ptr` was allocated via `AbiOwnedPtr::new(FastMutex<Option<BoxedSync>>)`.
+                        let slot = unsafe {
+                            &*(ptr as *const crate::sync_lock::FastMutex<Option<BoxedSync>>)
+                        };
+                        if let Some(cb) = slot.lock().take() {
+                            cb();
+                        }
+                    })) {
+                        cordis_plugin_abi::future::drop_panic_payload(payload);
                     }
                 }
                 // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
@@ -1214,10 +1201,13 @@ impl Context {
                     let _ = tx.send(Some(out));
                 });
                 let abort = handle.abort_handle();
-                let _ = ctx.effect(move || async move {
+                if let Err(e) = ctx.effect(move || async move {
                     handle.abort();
                     let _ = handle.await;
-                });
+                }) {
+                    abort.abort();
+                    return Err(PluginError::new(e.to_string()));
+                }
                 Ok(TaskHandle {
                     rx,
                     cancel: TaskCancel::Tokio(abort),
