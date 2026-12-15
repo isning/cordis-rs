@@ -148,20 +148,37 @@ fn inspect_package_json_tier(pkg: &serde_json::Value) -> Option<JsExecutionTier>
 
 /// Resolves the entrypoint `.js`/`.mjs`/`.cjs` file for a JS package directory.
 pub fn resolve_package_entry(dir: &Path) -> Option<std::path::PathBuf> {
-    let pkg_path = dir.join("package.json");
+    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+        return None;
+    };
+    let pkg_path = canon_dir.join("package.json");
     if let Ok(raw) = std::fs::read_to_string(&pkg_path)
         && let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&raw)
         && let Some(main) = pkg.get("main").and_then(|v| v.as_str())
     {
-        let candidate = dir.join(main);
-        if candidate.is_file() {
-            return Some(candidate);
+        let main_rel = Path::new(main);
+        let has_unsafe_component = main_rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+                    | std::path::Component::ParentDir
+            )
+        });
+        if !has_unsafe_component
+            && let Ok(canon_candidate) = std::fs::canonicalize(canon_dir.join(main_rel))
+            && canon_candidate.starts_with(&canon_dir)
+            && canon_candidate.is_file()
+        {
+            return Some(canon_candidate);
         }
     }
     for default_name in ["index.mjs", "index.js", "index.cjs"] {
-        let candidate = dir.join(default_name);
-        if candidate.is_file() {
-            return Some(candidate);
+        if let Ok(canon_candidate) = std::fs::canonicalize(canon_dir.join(default_name))
+            && canon_candidate.starts_with(&canon_dir)
+            && canon_candidate.is_file()
+        {
+            return Some(canon_candidate);
         }
     }
     None
@@ -327,5 +344,58 @@ impl LazyV8DomainManager {
 
         domain.register_plugin(plugin_id);
         domain
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_package_entry_contains_traversal_and_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "cordis-r4-c1-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let pkg_dir = base.join("pkg");
+        let src_dir = pkg_dir.join("src");
+        std::fs::create_dir_all(&src_dir).expect("create temp dirs");
+
+        let outside = base.join("outside.js");
+        std::fs::write(&outside, "export default 1;").expect("write outside");
+
+        // Reject `..` traversal in `main`.
+        std::fs::write(pkg_dir.join("package.json"), r#"{"main":"../outside.js"}"#)
+            .expect("write pkg");
+        assert!(resolve_package_entry(&pkg_dir).is_none());
+
+        // Reject absolute path in `main`.
+        let abs_json = serde_json::json!({ "main": outside.to_string_lossy() }).to_string();
+        std::fs::write(pkg_dir.join("package.json"), abs_json).expect("write abs pkg");
+        assert!(resolve_package_entry(&pkg_dir).is_none());
+
+        // Reject symlink escaping package directory.
+        #[cfg(unix)]
+        {
+            let link_path = pkg_dir.join("escape.js");
+            std::os::unix::fs::symlink(&outside, &link_path).expect("create symlink");
+            std::fs::write(pkg_dir.join("package.json"), r#"{"main":"escape.js"}"#)
+                .expect("write symlink pkg");
+            assert!(resolve_package_entry(&pkg_dir).is_none());
+            let _ = std::fs::remove_file(&link_path);
+        }
+
+        // Allow valid relative `main` inside the package directory.
+        let valid_entry = src_dir.join("entry.js");
+        std::fs::write(&valid_entry, "export default 42;").expect("write valid entry");
+        std::fs::write(pkg_dir.join("package.json"), r#"{"main":"./src/entry.js"}"#)
+            .expect("write valid pkg");
+        let resolved = resolve_package_entry(&pkg_dir).expect("valid entry should resolve");
+        assert_eq!(resolved, std::fs::canonicalize(&valid_entry).unwrap());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

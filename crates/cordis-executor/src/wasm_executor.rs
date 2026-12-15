@@ -2099,7 +2099,28 @@ impl wit_host::Host for WasmStoreState {
                 "plugin generation is closed",
             )));
         }
-        let owned = AbiOwnedBytes::from_slice_aligned_16(&payload);
+        let max_frame_bytes = match host_stream_registry().tx_max_frame_bytes(tx_handle) {
+            Ok(limit) => limit,
+            Err(err) => {
+                return Ok(Err(plugin_err(
+                    "cordis/stream-send-failed",
+                    err.to_string(),
+                )));
+            }
+        };
+        if payload.len() > max_frame_bytes {
+            return Ok(Err(plugin_err(
+                "cordis/stream-send-failed",
+                format!(
+                    "stream frame size {} bytes exceeds max_frame_bytes limit ({max_frame_bytes})",
+                    payload.len()
+                ),
+            )));
+        }
+        let owned = match codec {
+            WitCodec::Rkyv => AbiOwnedBytes::from_slice_aligned_16(&payload),
+            _ => AbiOwnedBytes::from_vec(payload),
+        };
         let codec_tag = wit_codec_to_abi_tag(codec);
         let mut cancel = std::pin::pin!(self.stream_cancel.notified());
         cancel.as_mut().enable();

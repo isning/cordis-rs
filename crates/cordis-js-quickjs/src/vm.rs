@@ -693,14 +693,22 @@ pub enum Expr {
 // Recursive-Descent Parser
 // ---------------------------------------------------------------------------
 
+const MAX_PARSE_DEPTH: usize = 64;
+const MAX_CALL_DEPTH: usize = 32;
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
     fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     fn peek(&self) -> &Token {
@@ -762,6 +770,18 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, QuickJsError> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(QuickJsError::Parse(
+                "maximum nesting depth exceeded".to_owned(),
+            ));
+        }
+        self.depth += 1;
+        let res = self.parse_stmt_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, QuickJsError> {
         match self.peek() {
             Token::Export => {
                 self.advance();
@@ -925,6 +945,18 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, QuickJsError> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(QuickJsError::Parse(
+                "maximum nesting depth exceeded".to_owned(),
+            ));
+        }
+        self.depth += 1;
+        let res = self.parse_expr_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_expr_inner(&mut self) -> Result<Expr, QuickJsError> {
         // Check for single-param arrow function: `x => ...`
         if let Token::Ident(param) = self.peek().clone()
             && matches!(self.peek_at(1), Token::Arrow)
@@ -1369,6 +1401,7 @@ pub struct LightweightJsVm {
     total_steps: u64,
     exec_start: Instant,
     exec_steps: u64,
+    call_depth: usize,
 }
 
 impl std::fmt::Debug for LightweightJsVm {
@@ -1404,6 +1437,7 @@ impl LightweightJsVm {
             total_steps: 0,
             exec_start: Instant::now(),
             exec_steps: 0,
+            call_depth: 0,
         }
     }
 
@@ -1644,6 +1678,22 @@ impl LightweightJsVm {
     }
 
     fn invoke_js_fn(
+        &mut self,
+        func: &JsFunction,
+        args: Vec<JsValue>,
+    ) -> Result<JsValue, QuickJsError> {
+        if self.call_depth >= MAX_CALL_DEPTH {
+            return Err(QuickJsError::Runtime(
+                "maximum call stack size exceeded".to_owned(),
+            ));
+        }
+        self.call_depth += 1;
+        let result = self.invoke_js_fn_inner(func, args);
+        self.call_depth -= 1;
+        result
+    }
+
+    fn invoke_js_fn_inner(
         &mut self,
         func: &JsFunction,
         args: Vec<JsValue>,
@@ -2467,5 +2517,49 @@ impl LightweightJsVm {
                 "ctx.{other} is not a function"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parser_rejects_excessive_nesting_depth() {
+        let mut vm = LightweightJsVm::new("depth-parse-test", QuickJsResourceLimits::default());
+        let deep_expr = format!("{}1{}", "(".repeat(MAX_PARSE_DEPTH + 10), ")".repeat(MAX_PARSE_DEPTH + 10));
+        let err = vm.eval(&deep_expr).expect_err("deep expr must fail");
+        assert!(
+            matches!(err, QuickJsError::Parse(ref msg) if msg.contains("maximum nesting depth exceeded")),
+            "unexpected error: {err:?}"
+        );
+
+        let deep_blocks = format!("{}let x = 1;{}", "{".repeat(MAX_PARSE_DEPTH + 10), "}".repeat(MAX_PARSE_DEPTH + 10));
+        let err = vm.eval(&deep_blocks).expect_err("deep blocks must fail");
+        assert!(
+            matches!(err, QuickJsError::Parse(ref msg) if msg.contains("maximum nesting depth exceeded")),
+            "unexpected error: {err:?}"
+        );
+
+        assert!(matches!(vm.eval("(((1 + 2)))").expect("shallow expr"), JsValue::Number(n) if (n - 3.0).abs() < f64::EPSILON));
+    }
+
+    #[test]
+    fn vm_rejects_unbounded_recursion_and_recovers_call_depth() {
+        let mut vm = LightweightJsVm::new("depth-call-test", QuickJsResourceLimits::default());
+        vm.eval("function boom() { return boom(); } function ok() { return 7; }")
+            .expect("define functions");
+        let err = vm
+            .call_function("boom", Vec::new())
+            .expect_err("unbounded recursion must fail");
+        assert!(
+            matches!(err, QuickJsError::Runtime(ref msg) if msg.contains("maximum call stack size exceeded")),
+            "unexpected error: {err:?}"
+        );
+        // Verify call_depth was unwound cleanly after the error.
+        assert!(matches!(
+            vm.call_function("ok", Vec::new()).expect("subsequent call succeeds"),
+            JsValue::Number(n) if (n - 7.0).abs() < f64::EPSILON
+        ));
     }
 }
