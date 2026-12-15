@@ -1618,6 +1618,35 @@ pub mod core_bridge {
             library_keepalive: Option<Arc<dyn std::any::Any + Send + Sync>>,
         ) -> Result<(), String>;
 
+        /// Atomically publishes a static Rust `Native` lane together with an
+        /// `ExecutorLocal` (`NativeAbi`) lane and optional `Portable` lane into
+        /// one `ServiceSlot` under a single `ServiceOccurrenceId`.
+        ///
+        /// Returns an optional unpublish closure that withdraws all lanes atomically.
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        fn provide_service_multi_lane(
+            &self,
+            _ctx: &cordis_core::Context,
+            _name: &str,
+            _native_type_id: std::any::TypeId,
+            _native_value: Arc<dyn std::any::Any + Send + Sync>,
+            _abi_report: &AbiTypeReport,
+            endpoint_ptr: *mut c_void,
+            drop_fn: extern "C" fn(*mut c_void),
+            portable: Option<(
+                u8,
+                *mut c_void,
+                PortableDispatchFn,
+                extern "C" fn(*mut c_void),
+            )>,
+        ) -> Result<Box<dyn FnOnce() -> Result<(), String> + Send + Sync>, String> {
+            drop_fn(endpoint_ptr);
+            if let Some((_, p_state, _, p_drop)) = portable {
+                p_drop(p_state);
+            }
+            Err("multi-lane service bridge not implemented".to_owned())
+        }
+
         /// Optionally publishes a `Portable` lane alongside a static service.
         #[allow(clippy::too_many_arguments)]
         fn provide_portable(

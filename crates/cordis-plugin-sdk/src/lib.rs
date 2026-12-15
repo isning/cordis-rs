@@ -1223,6 +1223,11 @@ pub struct ServicePublicationHandle<S: CordisServiceBound> {
 enum ServicePublicationInner<S: CordisServiceBound> {
     #[cfg(feature = "host-static")]
     Core(cordis_core::service::ServicePublication<S>),
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    CoreMultiLane {
+        remove_fn: Option<Box<dyn FnOnce() -> Result<(), String> + Send + Sync>>,
+        _marker: core::marker::PhantomData<fn() -> S>,
+    },
     #[cfg(not(target_arch = "wasm32"))]
     Stabby {
         host: cordis_plugin_abi::stabby_v1::AbiHostContext,
@@ -1237,6 +1242,18 @@ impl<S: CordisServiceBound> ServicePublicationHandle<S> {
     fn from_core(pub_: cordis_core::service::ServicePublication<S>) -> Self {
         Self {
             inner: ServicePublicationInner::Core(pub_),
+        }
+    }
+
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    fn from_core_multi_lane(
+        remove_fn: Box<dyn FnOnce() -> Result<(), String> + Send + Sync>,
+    ) -> Self {
+        Self {
+            inner: ServicePublicationInner::CoreMultiLane {
+                remove_fn: Some(remove_fn),
+                _marker: core::marker::PhantomData,
+            },
         }
     }
 
@@ -1260,6 +1277,8 @@ impl<S: CordisServiceBound> ServicePublicationHandle<S> {
         match &self.inner {
             #[cfg(feature = "host-static")]
             ServicePublicationInner::Core(_) => None,
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            ServicePublicationInner::CoreMultiLane { .. } => None,
             ServicePublicationInner::Stabby { pub_id, .. } => Some(*pub_id),
         }
     }
@@ -1276,7 +1295,8 @@ impl<S: CordisServiceBound> ServicePublicationHandle<S> {
                 Ok(())
             }
             #[cfg(not(target_arch = "wasm32"))]
-            ServicePublicationInner::Stabby { .. } => Err(ServiceError::Bridge(
+            ServicePublicationInner::CoreMultiLane { .. }
+            | ServicePublicationInner::Stabby { .. } => Err(ServiceError::Bridge(
                 "in-place service replacement is only supported on static Core publications"
                     .to_owned(),
             )),
@@ -1292,6 +1312,13 @@ impl<S: CordisServiceBound> ServicePublicationHandle<S> {
             #[cfg(feature = "host-static")]
             ServicePublicationInner::Core(pub_) => {
                 pub_.remove()?;
+                Ok(())
+            }
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            ServicePublicationInner::CoreMultiLane { mut remove_fn, .. } => {
+                if let Some(f) = remove_fn.take() {
+                    f().map_err(ServiceError::Bridge)?;
+                }
                 Ok(())
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -2534,43 +2561,35 @@ impl Context {
             #[cfg(feature = "host-static")]
             ContextBackend::Core { inner, .. } => {
                 #[cfg(not(target_arch = "wasm32"))]
-                let bridged = service.clone();
-                #[cfg(not(target_arch = "wasm32"))]
-                let portable_clone = if S::PORTABLE_ENABLED {
-                    Some(service.clone())
-                } else {
-                    None
-                };
-                let publication = inner.provide(Arc::new(service))?;
-                #[cfg(not(target_arch = "wasm32"))]
                 if let Ok(bridge) =
                     inner.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
                 {
+                    let bridged = service.clone();
+                    let portable = if S::PORTABLE_ENABLED {
+                        service
+                            .clone()
+                            .into_portable_endpoint()
+                            .map(|(s, d, df)| (S::PORTABLE_CODEC_MASK, s, d, df))
+                    } else {
+                        None
+                    };
                     let (ptr, drop_fn) = bridged.into_native_endpoint();
-                    if let Err(err) = bridge.ops().provide_native(
-                        inner,
-                        S::SERVICE_NAME,
-                        S::ABI_REPORT,
-                        ptr,
-                        drop_fn,
-                        None,
-                    ) {
-                        let _ = publication.remove();
-                        return Err(ServiceError::Bridge(err));
-                    }
-                    if let Some(p_svc) = portable_clone
-                        && let Some((p_state, p_dispatch, p_drop)) = p_svc.into_portable_endpoint()
-                    {
-                        let _ = bridge.ops().provide_portable(
+                    let remove_fn = bridge
+                        .ops()
+                        .provide_service_multi_lane(
                             inner,
                             S::SERVICE_NAME,
-                            S::PORTABLE_CODEC_MASK,
-                            p_state,
-                            p_dispatch,
-                            p_drop,
-                        );
-                    }
+                            core::any::TypeId::of::<S>(),
+                            Arc::new(service) as Arc<dyn core::any::Any + Send + Sync>,
+                            S::ABI_REPORT,
+                            ptr,
+                            drop_fn,
+                            portable,
+                        )
+                        .map_err(ServiceError::Bridge)?;
+                    return Ok(ServicePublicationHandle::from_core_multi_lane(remove_fn));
                 }
+                let publication = inner.provide(Arc::new(service))?;
                 Ok(ServicePublicationHandle::from_core(publication))
             }
             #[cfg(not(target_arch = "wasm32"))]

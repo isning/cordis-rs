@@ -1129,6 +1129,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "libloading 0.8.9",
  "parking_lot",
+ "serde",
  "serde_json",
  "sha2",
  "stabby",
@@ -7465,16 +7466,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9776093b7ca170454ab1406954f7b7d97a57c51dc6c0642957fb2ef25c2d399"
 dependencies = [
  "bytecheck",
- "bytes",
  "hashbrown 0.17.1",
- "indexmap",
  "munge",
  "ptr_meta",
  "rancor",
  "rend",
  "rkyv_derive",
  "tinyvec",
- "uuid",
 ]
 
 [[package]]

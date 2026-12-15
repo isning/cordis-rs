@@ -422,7 +422,7 @@ async fn wasm_guest_activation_preserves_pending_convergence_events_and_service_
     // Typed global Responder event registered by WasmGuestPlugin answers from root
     let root_sdk = Context::from_core(root.clone());
     let answer = root_sdk
-        .query::<DualPingEvent>(Routing::Scoped(root.scope().clone()), "hello".to_owned())
+        .query::<DualPingEvent>(Routing::Scoped(root.scope().clone().into()), "hello".to_owned())
         .await
         .expect("query responder");
     assert!(

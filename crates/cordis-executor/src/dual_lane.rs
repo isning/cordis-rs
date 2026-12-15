@@ -11,15 +11,18 @@
 //!    core-owned `PortableServiceRef` occurrences.
 
 use crate::{ExecutorFuture, ForeignContext, ForeignHandleError};
+use cordis_core::observation::ServicePublicationId;
 use cordis_core::service::{
     ExecutorLocalContract, ExecutorLocalLookupError, ExecutorLocalPublishError,
     ExecutorLocalServicePublication, ExecutorLocalServiceRef, ExecutorLocalValue,
-    PortableContract, PortableServiceError, PortableServiceFailure,
-    PortableServicePublication, PortableServiceRef, PortableValueNode, ServiceName, ValuePacket,
+    MultiLanePayload, MultiLanePublishError, MultiLaneServicePublication, PortableContract,
+    PortableServiceEndpoint, PortableServiceError, PortableServiceFailure, PortableServiceRef,
+    PortableValueNode, ServiceName, ValuePacket,
 };
+use cordis_plugin_abi::c_abi_v1;
 use cordis_plugin_abi::stabby_v1::stabby::abi::report::{FieldReport, TyTy};
 use cordis_plugin_abi::stabby_v1::AbiTypeReport;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -126,7 +129,59 @@ fn canonicalize_abi_report(root: &AbiTypeReport) -> Result<String, NativeAbiErro
     Ok(out)
 }
 
-const CODEC_DISCOVERY_METHOD: &str = "__cordis/codecs";
+/// Canonical structural fingerprint of a `stabby` [`AbiTypeReport`].
+pub type ContractFingerprint = Arc<str>;
+
+/// Library- or host-scoped cache mapping `*const AbiTypeReport` pointers to
+/// their canonical [`ContractFingerprint`].
+///
+/// Storing one `AbiTypeReportCache` inside each `StabbyLoadedLibrary` ensures
+/// all cached pointers are dropped automatically on library unload, preventing
+/// `dlclose`/`dlopen` address-reuse collisions, while a single `'static` cache
+/// accelerates static host types.
+#[derive(Default)]
+pub struct AbiTypeReportCache {
+    entries: RwLock<HashMap<*const AbiTypeReport, ContractFingerprint>>,
+}
+
+// SAFETY: `*const AbiTypeReport` keys are opaque map keys pointing to `'static`
+// or library-lifetime `TypeReport` statics; they are never dereferenced after
+// lookup and the entire map is dropped before the owning library unloads.
+unsafe impl Send for AbiTypeReportCache {}
+unsafe impl Sync for AbiTypeReportCache {}
+
+impl AbiTypeReportCache {
+    /// Create an empty `AbiTypeReport` fingerprint cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the cached [`ContractFingerprint`] for `report`, computing and
+    /// inserting it on the first lookup.
+    pub fn get_or_compute(
+        &self,
+        report: &AbiTypeReport,
+    ) -> Result<ContractFingerprint, NativeAbiError> {
+        let key = report as *const AbiTypeReport;
+        if let Some(existing) = self.entries.read().get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        let canonical: ContractFingerprint = Arc::from(canonicalize_abi_report(report)?);
+        let mut guard = self.entries.write();
+        let entry = guard.entry(key).or_insert_with(|| Arc::clone(&canonical));
+        Ok(Arc::clone(entry))
+    }
+
+    /// Number of cached `AbiTypeReport` pointers.
+    pub fn len(&self) -> usize {
+        self.entries.read().len()
+    }
+
+    /// Whether the cache is empty.
+    pub fn is_empty(&self) -> bool {
+        self.entries.read().is_empty()
+    }
+}
 
 /// Exact contract coordinate for a zero-serialization native ABI Service,
 /// verified via `stabby`'s native structural [`AbiTypeReport`] without custom
@@ -155,6 +210,22 @@ impl NativeAbiContract {
             contract_id: contract_id.into(),
             abi_report: canonical,
         })
+    }
+
+    /// Construct a native ABI contract coordinate from a cached [`ContractFingerprint`]
+    /// without re-traversing the `AbiTypeReport` tree.
+    pub fn from_fingerprint(
+        abi_family: impl Into<String>,
+        abi_version: impl Into<String>,
+        contract_id: impl Into<String>,
+        fingerprint: &ContractFingerprint,
+    ) -> Self {
+        Self {
+            abi_family: abi_family.into(),
+            abi_version: abi_version.into(),
+            contract_id: contract_id.into(),
+            abi_report: fingerprint.as_ref().to_owned(),
+        }
     }
 
     /// Construct a native ABI contract coordinate from a trusted `stabby` [`AbiTypeReport`].
@@ -320,6 +391,125 @@ impl NativeAbiTable {
             endpoint: typed,
         })
     }
+
+    /// Stage an `ExecutorLocal` entry in this table for an atomic
+    /// `provide_multi_lane` publication. If dropped before [`StagedNativeAbiEntry::commit`],
+    /// the table entry and generation cleanup effect are rolled back automatically.
+    pub(crate) fn stage_entry<T: Send + Sync + 'static>(
+        self: &Arc<Self>,
+        context: &ForeignContext,
+        contract: &NativeAbiContract,
+        endpoint: Arc<T>,
+    ) -> Result<StagedNativeAbiEntry, NativeAbiError> {
+        let local_contract = contract.to_executor_local_contract();
+        let value = context
+            .bind_executor_local_value(local_contract.clone())
+            .map_err(|_| NativeAbiError::StaleGeneration)?;
+        let table = Arc::clone(self);
+        let cleanup_key = value.clone();
+        let cleanup_effect = context.effect(move || async move {
+            let removed = table.entries.lock().remove(&cleanup_key);
+            drop(removed);
+            Ok::<_, std::convert::Infallible>(())
+        })?;
+        self.entries
+            .lock()
+            .insert(value.clone(), endpoint as Arc<dyn Any + Send + Sync>);
+        Ok(StagedNativeAbiEntry {
+            local_contract,
+            value,
+            cleanup_effect: Some(cleanup_effect),
+            table: Arc::clone(self),
+            committed: false,
+        })
+    }
+}
+
+/// Staged `NativeAbiTable` entry paired with its generation cleanup effect,
+/// ready to be bundled into `cordis-core`'s atomic `provide_multi_lane`.
+pub(crate) struct StagedNativeAbiEntry {
+    local_contract: ExecutorLocalContract,
+    value: ExecutorLocalValue,
+    cleanup_effect: Option<cordis_core::effect::EffectRegistration>,
+    table: Arc<NativeAbiTable>,
+    committed: bool,
+}
+
+impl StagedNativeAbiEntry {
+    pub(crate) fn lane_parts(&self) -> (ExecutorLocalContract, ExecutorLocalValue) {
+        (self.local_contract.clone(), self.value.clone())
+    }
+
+    pub(crate) fn commit(mut self) -> CommittedNativeAbiEntry {
+        self.committed = true;
+        CommittedNativeAbiEntry {
+            value: self.value.clone(),
+            cleanup_effect: self.cleanup_effect.take(),
+            table: Arc::clone(&self.table),
+        }
+    }
+}
+
+impl Drop for StagedNativeAbiEntry {
+    fn drop(&mut self) {
+        if !self.committed {
+            let removed = self.table.entries.lock().remove(&self.value);
+            drop(removed);
+            if let Some(effect) = self.cleanup_effect.take() {
+                let _ = effect.disarm();
+            }
+        }
+    }
+}
+
+/// Committed `NativeAbiTable` entry bound to a `MultiLaneServicePublication`.
+///
+/// Dropping without calling [`Self::remove`] leaves generation-owned cleanup
+/// armed on the Fiber (matching `cordis-core::service::MultiLaneServicePublication`).
+pub(crate) struct CommittedNativeAbiEntry {
+    value: ExecutorLocalValue,
+    cleanup_effect: Option<cordis_core::effect::EffectRegistration>,
+    table: Arc<NativeAbiTable>,
+}
+
+impl CommittedNativeAbiEntry {
+    pub(crate) fn remove(mut self) {
+        let removed = self.table.entries.lock().remove(&self.value);
+        drop(removed);
+        if let Some(effect) = self.cleanup_effect.take() {
+            let _ = effect.disarm();
+        }
+    }
+}
+
+/// Atomic multi-lane service publication handle combining `cordis-core`'s
+/// `MultiLaneServicePublication` with an optional `NativeAbiTable` entry.
+pub(crate) struct MultiLanePublicationGuard {
+    publication: Option<MultiLaneServicePublication>,
+    native_entry: Option<CommittedNativeAbiEntry>,
+}
+
+impl MultiLanePublicationGuard {
+    pub(crate) fn new(
+        publication: MultiLaneServicePublication,
+        native_entry: Option<CommittedNativeAbiEntry>,
+    ) -> Self {
+        Self {
+            publication: Some(publication),
+            native_entry,
+        }
+    }
+
+    pub(crate) fn remove(mut self) -> Result<(), String> {
+        let res = match self.publication.take() {
+            Some(pub_handle) => pub_handle.remove().map_err(|e| e.to_string()),
+            None => Ok(()),
+        };
+        if let Some(entry) = self.native_entry.take() {
+            entry.remove();
+        }
+        res
+    }
 }
 
 /// Active publication handle for a `NativeAbi` endpoint.
@@ -418,6 +608,52 @@ impl CodecId {
             _ => None,
         }
     }
+
+    /// Single-bit `c_abi_v1::CODEC_BIT_*` capability mask for this codec.
+    pub const fn to_bit(self) -> u8 {
+        match self {
+            Self::Rkyv => c_abi_v1::CODEC_BIT_RKYV,
+            Self::Cbor => c_abi_v1::CODEC_BIT_CBOR,
+            Self::Json => c_abi_v1::CODEC_BIT_JSON,
+            Self::Postcard => c_abi_v1::CODEC_BIT_POSTCARD,
+        }
+    }
+
+    /// Wire codec tag (`c_abi_v1::CODEC_*`) for this codec.
+    pub const fn to_abi_byte(self) -> u8 {
+        match self {
+            Self::Rkyv => c_abi_v1::CODEC_RKYV,
+            Self::Cbor => c_abi_v1::CODEC_CBOR,
+            Self::Json => c_abi_v1::CODEC_JSON,
+            Self::Postcard => c_abi_v1::CODEC_POSTCARD,
+        }
+    }
+
+    /// Parse a wire codec tag (`c_abi_v1::CODEC_*`).
+    pub const fn from_abi_byte(byte: u8) -> Option<Self> {
+        match byte {
+            c_abi_v1::CODEC_RKYV => Some(Self::Rkyv),
+            c_abi_v1::CODEC_CBOR => Some(Self::Cbor),
+            c_abi_v1::CODEC_JSON => Some(Self::Json),
+            c_abi_v1::CODEC_POSTCARD => Some(Self::Postcard),
+            _ => None,
+        }
+    }
+
+    /// Parse a single-bit `c_abi_v1::CODEC_BIT_*` mask into a `CodecId`.
+    pub const fn from_bit(bit: u8) -> Option<Self> {
+        if bit & c_abi_v1::CODEC_BIT_RKYV != 0 {
+            Some(Self::Rkyv)
+        } else if bit & c_abi_v1::CODEC_BIT_POSTCARD != 0 {
+            Some(Self::Postcard)
+        } else if bit & c_abi_v1::CODEC_BIT_CBOR != 0 {
+            Some(Self::Cbor)
+        } else if bit & c_abi_v1::CODEC_BIT_JSON != 0 {
+            Some(Self::Json)
+        } else {
+            None
+        }
+    }
 }
 
 /// Ordered preference list of supported codecs.
@@ -475,27 +711,32 @@ impl CodecSet {
         })
     }
 
-    fn encode_wire(&self) -> Vec<u8> {
-        self.codecs
-            .iter()
-            .map(|codec| codec.as_str())
-            .collect::<Vec<_>>()
-            .join(",")
-            .into_bytes()
+    /// Pack this codec set into a `c_abi_v1::CODEC_BIT_*` bitmask for O(1)
+    /// advertisement in `cordis-core`'s `ServiceSlot`.
+    pub fn to_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        for &codec in &self.codecs {
+            mask |= codec.to_bit();
+        }
+        mask
     }
 
-    fn decode_wire(bytes: &[u8]) -> Result<Self, CodecServiceError> {
-        let text = std::str::from_utf8(bytes).map_err(|_| CodecServiceError::MalformedEnvelope {
-            reason: "codec discovery payload was not valid UTF-8".into(),
-        })?;
-        let mut codecs = Vec::new();
-        for part in text.split(',').filter(|s| !s.is_empty()) {
-            let codec = CodecId::parse(part).ok_or_else(|| CodecServiceError::MalformedEnvelope {
-                reason: format!("unknown codec identifier '{part}'"),
-            })?;
-            codecs.push(codec);
+    /// Unpack a `c_abi_v1::CODEC_BIT_*` bitmask into a priority-ordered [`CodecSet`].
+    pub fn from_mask(mask: u8) -> Self {
+        let mut codecs = Vec::with_capacity(4);
+        if mask & c_abi_v1::CODEC_BIT_RKYV != 0 {
+            codecs.push(CodecId::Rkyv);
         }
-        Ok(Self::new(codecs))
+        if mask & c_abi_v1::CODEC_BIT_POSTCARD != 0 {
+            codecs.push(CodecId::Postcard);
+        }
+        if mask & c_abi_v1::CODEC_BIT_CBOR != 0 {
+            codecs.push(CodecId::Cbor);
+        }
+        if mask & c_abi_v1::CODEC_BIT_JSON != 0 {
+            codecs.push(CodecId::Json);
+        }
+        Self { codecs }
     }
 }
 
@@ -646,17 +887,12 @@ fn decode_response_packet(packet: ValuePacket) -> Result<CodecResponse, CodecSer
     }
 }
 
-/// Publish a multi-codec `Portable` Service endpoint through core.
-///
-/// The provider's `supported_codecs` are advertised for bind-time negotiation
-/// and enforced on every call before `handler` is invoked.
-pub fn provide_codec_service<F>(
-    context: &ForeignContext,
-    name: ServiceName,
-    contract: PortableContract,
+/// Build a multi-codec [`PortableServiceEndpoint`] that validates the incoming
+/// codec against `supported_codecs` and enforces response codec parity.
+pub(crate) fn make_codec_portable_endpoint<F>(
     supported_codecs: CodecSet,
     handler: F,
-) -> Result<PortableServicePublication, PortableServiceError>
+) -> Arc<dyn PortableServiceEndpoint>
 where
     F: Fn(CodecRequest) -> ExecutorFuture<'static, Result<CodecResponse, PortableServiceFailure>>
         + Send
@@ -665,65 +901,79 @@ where
 {
     let supported = Arc::new(supported_codecs);
     let handler = Arc::new(handler);
-    context.provide_portable(
-        name,
-        contract,
-        cordis_core::__internal::portable_endpoint(move |packet: ValuePacket| {
-            let supported = Arc::clone(&supported);
-            let handler = Arc::clone(&handler);
-            async move {
-                let request = decode_request_packet(packet)?;
-                if request.method == CODEC_DISCOVERY_METHOD {
-                    if request.codec != CodecId::Json {
-                        return Err(PortableServiceFailure {
-                            code: "cordis/codec-unsupported".into(),
-                            message: format!(
-                                "codec discovery requires '{}' codec, got '{}'",
-                                CodecId::Json.as_str(),
-                                request.codec.as_str()
-                            ),
-                            receipt: None,
-                        });
-                    }
-                    return Ok(encode_response_packet(CodecResponse {
-                        codec: CodecId::Json,
-                        payload: supported.encode_wire(),
-                    }));
-                }
-                if !supported.contains(request.codec) {
-                    return Err(PortableServiceFailure {
-                        code: "cordis/codec-unsupported".into(),
-                        message: format!(
-                            "provider does not support codec '{}' (supported: {:?})",
-                            request.codec.as_str(),
-                            supported.as_slice()
-                        ),
-                        receipt: None,
-                    });
-                }
-                let expected_codec = request.codec;
-                let response = handler(request).await?;
-                if response.codec != expected_codec {
-                    return Err(PortableServiceFailure {
-                        code: "cordis/codec-mismatch".into(),
-                        message: format!(
-                            "handler returned codec '{}' for '{}' request",
-                            response.codec.as_str(),
-                            expected_codec.as_str()
-                        ),
-                        receipt: None,
-                    });
-                }
-                Ok(encode_response_packet(response))
+    cordis_core::__internal::portable_endpoint(move |packet: ValuePacket| {
+        let supported = Arc::clone(&supported);
+        let handler = Arc::clone(&handler);
+        async move {
+            let request = decode_request_packet(packet)?;
+            if !supported.contains(request.codec) {
+                return Err(PortableServiceFailure {
+                    code: "cordis/codec-unsupported".into(),
+                    message: format!(
+                        "provider does not support codec '{}' (supported: {:?})",
+                        request.codec.as_str(),
+                        supported.as_slice()
+                    ),
+                    receipt: None,
+                });
             }
-        }),
-    )
+            let expected_codec = request.codec;
+            let response = handler(request).await?;
+            if response.codec != expected_codec {
+                return Err(PortableServiceFailure {
+                    code: "cordis/codec-mismatch".into(),
+                    message: format!(
+                        "handler returned codec '{}' for '{}' request",
+                        response.codec.as_str(),
+                        expected_codec.as_str()
+                    ),
+                    receipt: None,
+                });
+            }
+            Ok(encode_response_packet(response))
+        }
+    })
+}
+
+/// Publish a multi-codec `Portable` Service endpoint through core's multi-lane
+/// `ServiceSlot`, advertising `supported_codecs.to_mask()` for O(1) bind-time
+/// codec negotiation with zero probe RPCs.
+pub fn provide_codec_service<F>(
+    context: &ForeignContext,
+    name: ServiceName,
+    contract: PortableContract,
+    supported_codecs: CodecSet,
+    handler: F,
+) -> Result<MultiLaneServicePublication, PortableServiceError>
+where
+    F: Fn(CodecRequest) -> ExecutorFuture<'static, Result<CodecResponse, PortableServiceFailure>>
+        + Send
+        + Sync
+        + 'static,
+{
+    let codec_mask = supported_codecs.to_mask();
+    let endpoint = make_codec_portable_endpoint(supported_codecs, handler);
+    let payload = MultiLanePayload::new().with_portable(contract, codec_mask, endpoint);
+    context.provide_multi_lane(name, payload).map_err(|err| match err {
+        MultiLanePublishError::InactiveContext => PortableServiceError::StaleGeneration,
+        MultiLanePublishError::ExecutionDomainUnbound => {
+            PortableServiceError::ExecutionDomainUnbound
+        }
+        MultiLanePublishError::DuplicatePublication { service } => {
+            PortableServiceError::DuplicatePublication { service }
+        }
+        MultiLanePublishError::ContractMismatch { service } => {
+            PortableServiceError::ContractMismatch { service }
+        }
+        _ => PortableServiceError::StaleGeneration,
+    })
 }
 
 /// Bound client handle for a multi-codec `Portable` Service with a negotiated
 /// `CodecId`.
+#[derive(Clone)]
 pub struct BoundCodecService {
-    service_ref: PortableServiceRef,
+    service_ref: Arc<PortableServiceRef>,
     negotiated_codec: CodecId,
 }
 
@@ -731,6 +981,11 @@ impl BoundCodecService {
     /// Return the codec negotiated at bind time.
     pub fn codec(&self) -> CodecId {
         self.negotiated_codec
+    }
+
+    /// Return the exact `ServicePublicationId` (`ServiceOccurrenceId`) of the bound provider.
+    pub fn publication_id(&self) -> ServicePublicationId {
+        self.service_ref.publication_id()
     }
 
     /// Invoke a method using the negotiated codec.
@@ -769,33 +1024,136 @@ impl BoundCodecService {
 }
 
 /// Resolve a `Portable` Service and negotiate the highest-priority mutually
-/// supported codec at bind time.
+/// supported codec in O(1) directly from `PortableServiceRef::codec_mask()`
+/// (zero synthetic probe RPCs).
 pub async fn bind_codec_service(
     context: &ForeignContext,
     name: &ServiceName,
     contract: &PortableContract,
     consumer_codecs: &CodecSet,
 ) -> Result<BoundCodecService, CodecServiceError> {
+    bind_codec_service_sync(context, name, contract, consumer_codecs)
+}
+
+/// Synchronous O(1) codec binding reading `PortableServiceRef::codec_mask()`.
+pub fn bind_codec_service_sync(
+    context: &ForeignContext,
+    name: &ServiceName,
+    contract: &PortableContract,
+    consumer_codecs: &CodecSet,
+) -> Result<BoundCodecService, CodecServiceError> {
     let service_ref = context.try_portable(name, contract)?;
-    let discovery_packet = encode_request_packet(CodecRequest {
-        codec: CodecId::Json,
-        method: CODEC_DISCOVERY_METHOD.into(),
-        payload: Vec::new(),
-    });
-    let raw = service_ref.invoke(discovery_packet).await?;
-    let response = decode_response_packet(raw)?;
-    if response.codec != CodecId::Json {
-        return Err(CodecServiceError::ResponseCodecMismatch {
-            expected: CodecId::Json,
-            actual: response.codec,
-        });
-    }
-    let provider_codecs = CodecSet::decode_wire(&response.payload)?;
+    let provider_codecs = CodecSet::from_mask(service_ref.codec_mask());
     let negotiated_codec = consumer_codecs.negotiate(&provider_codecs)?;
     Ok(BoundCodecService {
-        service_ref,
+        service_ref: Arc::new(service_ref),
         negotiated_codec,
     })
+}
+
+/// Per-`(realm_key, ServiceName)` cache storing
+/// `(ServicePublicationId, PortableServiceRef, CodecId)` and invalidating
+/// automatically on `PortableServiceError::StaleOccurrence`.
+#[derive(Default)]
+pub struct PortableCodecCache {
+    entries: RwLock<HashMap<(u64, ServiceName), (ServicePublicationId, Arc<PortableServiceRef>, CodecId)>>,
+}
+
+impl PortableCodecCache {
+    /// Create an empty portable codec cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of currently cached `(realm_key, ServiceName)` entries.
+    pub fn len(&self) -> usize {
+        self.entries.read().len()
+    }
+
+    /// Whether the cache is empty.
+    pub fn is_empty(&self) -> bool {
+        self.entries.read().is_empty()
+    }
+
+    /// Resolve a cached [`BoundCodecService`] or perform O(1) `codec_mask()`
+    /// negotiation and populate the cache.
+    pub fn get_or_bind(
+        &self,
+        realm_key: u64,
+        context: &ForeignContext,
+        name: &ServiceName,
+        contract: &PortableContract,
+        consumer_codecs: &CodecSet,
+    ) -> Result<BoundCodecService, CodecServiceError> {
+        let cache_key = (realm_key, name.clone());
+        if let Some((_, service_ref, codec)) = self.entries.read().get(&cache_key)
+            && service_ref.contract() == contract
+            && consumer_codecs.contains(*codec)
+        {
+            return Ok(BoundCodecService {
+                service_ref: Arc::clone(service_ref),
+                negotiated_codec: *codec,
+            });
+        }
+        let bound = bind_codec_service_sync(context, name, contract, consumer_codecs)?;
+        self.entries.write().insert(
+            cache_key,
+            (
+                bound.service_ref.publication_id(),
+                Arc::clone(&bound.service_ref),
+                bound.negotiated_codec,
+            ),
+        );
+        Ok(bound)
+    }
+
+    /// Invalidate a cached entry when `stale_pub_id` matches (or unconditionally if `None`).
+    pub fn invalidate(
+        &self,
+        realm_key: u64,
+        name: &ServiceName,
+        stale_pub_id: Option<&ServicePublicationId>,
+    ) {
+        let cache_key = (realm_key, name.clone());
+        let mut guard = self.entries.write();
+        let should_remove = match (guard.get(&cache_key), stale_pub_id) {
+            (Some((cached_id, _, _)), Some(stale)) => cached_id == stale,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if should_remove {
+            guard.remove(&cache_key);
+        }
+    }
+
+    /// Invoke a portable service using the cache, invalidating and retrying once
+    /// if the cached `ServiceOccurrenceId` has become stale (`StaleOccurrence`).
+    pub async fn call_with_invalidation(
+        &self,
+        realm_key: u64,
+        context: &ForeignContext,
+        name: &ServiceName,
+        contract: &PortableContract,
+        consumer_codecs: &CodecSet,
+        method: &str,
+        payload: Vec<u8>,
+    ) -> Result<(CodecId, Vec<u8>), CodecServiceError> {
+        let bound = self.get_or_bind(realm_key, context, name, contract, consumer_codecs)?;
+        let pub_id = bound.publication_id();
+        let codec = bound.codec();
+        match bound.call(method, payload.clone()).await {
+            Ok(resp) => Ok((codec, resp)),
+            Err(CodecServiceError::Service(PortableServiceError::StaleOccurrence { .. })) => {
+                self.invalidate(realm_key, name, Some(&pub_id));
+                let rebound =
+                    self.get_or_bind(realm_key, context, name, contract, consumer_codecs)?;
+                let new_codec = rebound.codec();
+                let resp = rebound.call(method, payload).await?;
+                Ok((new_codec, resp))
+            }
+            Err(err) => Err(err),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -847,11 +1205,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bind_codec_service_rejects_non_json_discovery_response_codec() {
+    async fn bind_codec_service_uses_o1_codec_mask_with_zero_probe_rpcs_and_invalidates_stale_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let root = Context::new();
         let captures = Arc::new(Mutex::new(Vec::new()));
         let mut handles = Vec::new();
-        for name in ["provider", "consumer"] {
+        for name in ["provider1", "provider2", "consumer"] {
             let plugin = ForeignPlugin::new(name, Arc::new(CaptureExecutor(Arc::clone(&captures))));
             let input = Plugin::prepare(&plugin, ()).unwrap();
             handles.push(
@@ -861,51 +1221,101 @@ mod tests {
             );
         }
         let contexts = captures.lock().clone();
-        let provider_ctx = contexts[0].clone();
-        let consumer_ctx = contexts[1].clone();
+        let provider1_ctx = contexts[0].clone();
+        let provider2_ctx = contexts[1].clone();
+        let consumer_ctx = contexts[2].clone();
 
-        let service_name = ServiceName::new("cordis.test.portable.bad_discovery_codec");
+        let service_name = ServiceName::new("cordis.test.portable.o1_mask_cache");
         let contract =
-            PortableContract::new("cordis.test", "dual", "bad_discovery", "1.0.0", [33; 32])
+            PortableContract::new("cordis.test", "dual", "o1_mask_cache", "1.0.0", [33; 32])
                 .unwrap();
 
-        let _pub = provider_ctx
-            .provide_portable(
-                service_name.clone(),
-                contract.clone(),
-                cordis_core::__internal::portable_endpoint(move |packet: ValuePacket| async move {
-                    let req = decode_request_packet(packet)?;
-                    assert_eq!(req.method, CODEC_DISCOVERY_METHOD);
-                    let wire = CodecSet::polyglot_default().encode_wire();
-                    Ok(encode_response_packet(CodecResponse {
-                        codec: CodecId::Cbor,
-                        payload: wire,
-                    }))
-                }),
+        let rpc_count = Arc::new(AtomicUsize::new(0));
+        let rpc_count_p1 = Arc::clone(&rpc_count);
+        let pub1 = provide_codec_service(
+            &provider1_ctx,
+            service_name.clone(),
+            contract.clone(),
+            CodecSet::new([CodecId::Cbor, CodecId::Json]),
+            move |req| {
+                let rpc_count = Arc::clone(&rpc_count_p1);
+                Box::pin(async move {
+                    rpc_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(CodecResponse {
+                        codec: req.codec,
+                        payload: b"v1".to_vec(),
+                    })
+                })
+            },
+        )
+        .unwrap();
+
+        let cache = PortableCodecCache::new();
+        let bound = cache
+            .get_or_bind(
+                0,
+                &consumer_ctx,
+                &service_name,
+                &contract,
+                &CodecSet::rust_default(),
             )
             .unwrap();
-
-        let err = match bind_codec_service(
-            &consumer_ctx,
-            &service_name,
-            &contract,
-            &CodecSet::polyglot_default(),
-        )
-        .await
-        {
-            Ok(_) => panic!("non-JSON discovery response must fail"),
-            Err(err) => err,
-        };
-        assert!(
-            matches!(
-                err,
-                CodecServiceError::ResponseCodecMismatch {
-                    expected: CodecId::Json,
-                    actual: CodecId::Cbor,
-                }
-            ),
-            "expected ResponseCodecMismatch(Json, Cbor), got {err:?}"
+        assert_eq!(bound.codec(), CodecId::Cbor);
+        assert_eq!(
+            rpc_count.load(Ordering::SeqCst),
+            0,
+            "O(1) codec_mask() bind must issue ZERO probe RPCs"
         );
+
+        let (codec1, resp1) = cache
+            .call_with_invalidation(
+                0,
+                &consumer_ctx,
+                &service_name,
+                &contract,
+                &CodecSet::rust_default(),
+                "ping",
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(codec1, CodecId::Cbor);
+        assert_eq!(resp1, b"v1");
+        assert_eq!(rpc_count.load(Ordering::SeqCst), 1);
+
+        // Replace provider with a new occurrence advertising only JSON:
+        // stale occurrence must invalidate the cache entry and re-bind transparently.
+        pub1.remove().unwrap();
+        let _pub2 = provide_codec_service(
+            &provider2_ctx,
+            service_name.clone(),
+            contract.clone(),
+            CodecSet::new([CodecId::Json]),
+            move |req| {
+                Box::pin(async move {
+                    Ok(CodecResponse {
+                        codec: req.codec,
+                        payload: b"v2".to_vec(),
+                    })
+                })
+            },
+        )
+        .unwrap();
+
+        let (codec2, resp2) = cache
+            .call_with_invalidation(
+                0,
+                &consumer_ctx,
+                &service_name,
+                &contract,
+                &CodecSet::rust_default(),
+                "ping",
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert_eq!(codec2, CodecId::Json);
+        assert_eq!(resp2, b"v2");
 
         for handle in handles {
             handle.dispose().await.unwrap();

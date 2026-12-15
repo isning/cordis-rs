@@ -36,7 +36,7 @@ use crate::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
 };
 use crate::library_staging::{StagedLibrary, stage_dynamic_library};
-use crate::stabby_executor::BridgedEmitEvent;
+use cordis_core::event::{DispatchError, OpaqueWirePayload, WireBytes};
 
 /// Function signature for guest allocator `cordis_alloc`.
 pub type CordisAllocFn = unsafe extern "C" fn(len: usize) -> *mut u8;
@@ -411,15 +411,20 @@ where
             let payload_bytes =
                 serde_json::to_vec(&payload_val).map_err(|_| STATUS_INVALID_ARGUMENT)?;
             let scope = context.event_scope().map_err(|_| STATUS_UNAVAILABLE)?;
+            let wire_payload = OpaqueWirePayload {
+                codec: cordis_plugin_abi::c_abi_v1::CODEC_BIT_JSON,
+                bytes: WireBytes::Shared(Arc::from(payload_bytes)),
+                origin_tag: None,
+            };
             context
-                .emit_routed::<BridgedEmitEvent>(
-                    Routing::Scoped(scope),
-                    (event_name, payload_bytes),
-                )
+                .emit_wire(event_name, Routing::Scoped(scope), wire_payload)
                 .await
                 .map_err(|err| match err {
-                    crate::ForeignHandleError::StaleGeneration => STATUS_UNAVAILABLE,
-                    crate::ForeignHandleError::Core(_) => STATUS_INTERNAL_ERROR,
+                    crate::ForeignWireDispatchError::StaleGeneration => STATUS_UNAVAILABLE,
+                    crate::ForeignWireDispatchError::Dispatch(
+                        DispatchError::WireCodecUnsupported { .. },
+                    ) => cordis_plugin_abi::c_abi_v1::STATUS_CODEC_UNSUPPORTED,
+                    crate::ForeignWireDispatchError::Dispatch(_) => STATUS_INTERNAL_ERROR,
                 })?;
             Ok(br#"{"ok":true}"#.to_vec())
         }

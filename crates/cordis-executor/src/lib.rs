@@ -23,6 +23,10 @@ mod foreign;
 #[cfg_attr(docsrs, doc(cfg(feature = "experimental-foreign")))]
 mod portable_native;
 
+#[cfg(feature = "experimental-foreign")]
+#[cfg_attr(docsrs, doc(cfg(feature = "experimental-foreign")))]
+mod stream;
+
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
 #[cfg_attr(docsrs, doc(cfg(feature = "experimental-foreign")))]
 mod c_abi_executor;
@@ -55,9 +59,10 @@ pub use async_boundary::{
 
 #[cfg(feature = "experimental-foreign")]
 pub use dual_lane::{
-    BoundCodecService, CodecId, CodecNegotiationError, CodecRequest, CodecResponse,
-    CodecServiceError, CodecSet, NativeAbiContract, NativeAbiError, NativeAbiPublication,
-    NativeAbiRef, NativeAbiTable, bind_codec_service, provide_codec_service,
+    AbiTypeReportCache, BoundCodecService, CodecId, CodecNegotiationError, CodecRequest,
+    CodecResponse, CodecServiceError, CodecSet, ContractFingerprint, NativeAbiContract,
+    NativeAbiError, NativeAbiPublication, NativeAbiRef, NativeAbiTable, PortableCodecCache,
+    bind_codec_service, bind_codec_service_sync, provide_codec_service,
 };
 
 #[cfg(feature = "experimental-foreign")]
@@ -65,6 +70,7 @@ pub use foreign::{
     ExecutorFuture, ForeignChildSpawnError, ForeignChildSpawnOutcome, ForeignContext,
     ForeignContextError, ForeignEventRegistrationError, ForeignFiberProjection,
     ForeignGenerationHandle, ForeignHandleError, ForeignInstance, ForeignMixinError,
+    ForeignWireDispatchError,
     ForeignMixinProjection, ForeignMixinRegistration, ForeignPlugin, ForeignPluginError,
     ForeignPortableEventRegistrationAttempt, ForeignPortableWaterfallProgress,
     ForeignPortableWaterfallSuspension, ForeignPortableWaterfallTail, PluginExecutor,
@@ -85,6 +91,11 @@ pub use portable_native::{
     NativePortableNext, NativePortableService, NativePortableServiceRef,
     NativePortableStartedOperation, NativePortableStreamReceiver, NativePortableStreamSender,
     NativePortableTerminalReceipt,
+};
+
+#[cfg(feature = "experimental-foreign")]
+pub use stream::{
+    CordisStreamError, CordisStreamHub, CordisStreamLimits, CordisStreamRx, CordisStreamTx,
 };
 
 /// Experimental same-process Bun actor.

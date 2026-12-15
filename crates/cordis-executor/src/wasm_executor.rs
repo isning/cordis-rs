@@ -6,11 +6,14 @@
 //! guarantees zero leaked Stores on trap, cancellation, or disposal.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
-use cordis_core::event::{ListenerOptions, QueryOutcome, Routing, mapper, observer, responder};
+use cordis_core::event::{
+    DispatchError, ListenerOptions, OpaqueWirePayload, QueryOutcome, Routing, WireBytes, mapper,
+    observer, responder,
+};
 use cordis_core::service::{PortableContract, PortableServiceFailure, ServiceName};
 use cordis_core::{InjectSpec, Plugin, PreparedChange, PreparedPlugin};
 use cordis_permissions::PermissionChecker;
@@ -20,9 +23,10 @@ use thiserror::Error;
 #[allow(clippy::disallowed_types)]
 use tokio::sync::Mutex as AsyncMutex;
 use cordis_plugin_abi::c_abi_v1::{
-    OP_CALL_SERVICE, OP_EMIT_EVENT, OP_PROVIDE_SERVICE, STATUS_INTERNAL_ERROR,
-    STATUS_INVALID_ARGUMENT, STATUS_OK, STATUS_UNAVAILABLE, SYMBOL_ALLOC, SYMBOL_ENTRY,
-    SYMBOL_FREE, SYMBOL_HOST_CALL, SYMBOL_SERVICE_DISPATCH,
+    CODEC_MASK_POLYGLOT, ERR_CODE_EVENT_CODEC_CHANGED, HANDLE_KIND_SCOPE,
+    HANDLE_KIND_SERVICE_REALM, OP_CALL_SERVICE, OP_EMIT_EVENT, OP_PROVIDE_SERVICE,
+    STATUS_INTERNAL_ERROR, STATUS_INVALID_ARGUMENT, STATUS_OK, STATUS_UNAVAILABLE, SYMBOL_ALLOC,
+    SYMBOL_ENTRY, SYMBOL_FREE, SYMBOL_HOST_CALL, SYMBOL_SERVICE_DISPATCH,
 };
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{
@@ -35,13 +39,11 @@ use crate::c_abi_executor::{codec_id_to_c_tag, dispatch_c_abi_host_op_async};
 use crate::sandbox::{ExecutorMetrics, WasmResourceLimits};
 
 use crate::dual_lane::{
-    CodecId, CodecRequest, CodecResponse, CodecSet, bind_codec_service, provide_codec_service,
+    CodecId, CodecRequest, CodecResponse, CodecSet, PortableCodecCache, provide_codec_service,
 };
 use crate::foreign::{
-    ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
-};
-use crate::stabby_executor::{
-    BridgedEmitEvent, BridgedEventError, BridgedQueryEvent, BridgedWaterfallEvent,
+    ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, ForeignWireDispatchError,
+    PluginExecutor,
 };
 
 mod wit_bindings {
@@ -57,9 +59,13 @@ mod wit_bindings {
 use wit_bindings::cordis::plugin::host as wit_host;
 use wit_bindings::cordis::plugin::types::{
     CloseReason as WitCloseReason, Codec as WitCodec, EventEnvelope as WitEventEnvelope,
-    EventRole as WitEventRole, PluginError as WitPluginError,
+    EventRole as WitEventRole, PluginError as WitPluginError, RealmMapping as WitRealmMapping,
     ServiceEnvelope as WitServiceEnvelope,
 };
+
+#[derive(Debug, Error)]
+#[error("{0}")]
+struct WasmEventError(String);
 
 /// Canonical WIT package coordinate for the fixed Cordis framework world.
 pub const CORDIS_WIT_PACKAGE: &str = "cordis:plugin@0.2.0";
@@ -521,6 +527,11 @@ struct WasmStoreState {
     live_slot: Weak<AsyncMutex<Option<WasmLiveStore>>>,
     retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
     next_listener_id: AtomicU32,
+    codec_cache: Arc<PortableCodecCache>,
+    next_handle_id: AtomicU64,
+    realm_handles: SyncMutex<HashMap<u64, cordis_core::ServiceRealm>>,
+    scope_handles: SyncMutex<HashMap<u64, cordis_core::event::Scope>>,
+    derived_contexts: SyncMutex<HashMap<u64, ForeignContext>>,
     live_stores: Arc<AtomicUsize>,
     limits: WasmResourceLimits,
     metrics: Arc<ExecutorMetrics>,
@@ -713,7 +724,10 @@ impl wit_host::Host for WasmStoreState {
             Err(err) => return Ok(Err(err)),
         };
         let name = ServiceName::new(service_name);
-        match bind_codec_service(&self.context, &name, &contract, &consumer_codecs).await {
+        match self
+            .codec_cache
+            .get_or_bind(0, &self.context, &name, &contract, &consumer_codecs)
+        {
             Ok(bound) => Ok(Ok(dual_codec_to_wit(bound.codec()))),
             Err(err) => Ok(Err(plugin_err(
                 "cordis/codec-negotiation-failed",
@@ -740,20 +754,21 @@ impl wit_host::Host for WasmStoreState {
             Err(err) => return Ok(Err(err)),
         };
         let name = ServiceName::new(service_name);
-        let bound = match bind_codec_service(&self.context, &name, &contract, &consumer_codecs)
+        match self
+            .codec_cache
+            .call_with_invalidation(
+                0,
+                &self.context,
+                &name,
+                &contract,
+                &consumer_codecs,
+                &method,
+                payload,
+            )
             .await
         {
-            Ok(bound) => bound,
-            Err(err) => {
-                return Ok(Err(plugin_err(
-                    "cordis/service-call-failed",
-                    err.to_string(),
-                )));
-            }
-        };
-        match bound.call_with_codec(dual_codec, method.clone(), payload).await {
-            Ok(reply_bytes) => Ok(Ok(WitServiceEnvelope {
-                codec,
+            Ok((used_codec, reply_bytes)) => Ok(Ok(WitServiceEnvelope {
+                codec: dual_codec_to_wit(used_codec),
                 method,
                 payload: reply_bytes,
             })),
@@ -776,17 +791,21 @@ impl wit_host::Host for WasmStoreState {
             return Ok(Err(err));
         }
         if self.context.validate().is_err() {
-            return Ok(Err(plugin_err("cordis/stale-generation", "plugin generation is closed")));
+            return Ok(Err(plugin_err(
+                "cordis/stale-generation",
+                "plugin generation is closed",
+            )));
         }
         let preferred_codecs: Vec<CodecId> = codecs.into_iter().map(wit_codec_to_dual).collect();
-        if !preferred_codecs.is_empty()
-            && !preferred_codecs
-                .iter()
-                .any(|c| matches!(c, CodecId::Json | CodecId::Cbor))
-        {
+        let codec_mask = if preferred_codecs.is_empty() {
+            CODEC_MASK_POLYGLOT
+        } else {
+            CodecSet::new(preferred_codecs.iter().copied()).to_mask()
+        };
+        if codec_mask == 0 {
             return Ok(Err(plugin_err(
                 "cordis/codec-unsupported",
-                "event subscriptions require at least one transcodable codec (json or cbor); rkyv and postcard are not transcodable on the bridged event bus",
+                "event subscription must advertise at least one codec",
             )));
         }
         let live_slot = self.live_slot.clone();
@@ -810,268 +829,264 @@ impl wit_host::Host for WasmStoreState {
 
         let reg_result: Result<Box<dyn Any + Send + Sync>, String> = match role {
             WitEventRole::Observer => {
-                let listener =
-                    observer(move |_ctx, (name, payload): (String, Vec<u8>)| {
-                        let live_slot = live_slot.clone();
-                        let limits = limits.clone();
-                        let metrics = Arc::clone(&metrics);
-                        let target_name = target_name.clone();
-                        let preferred_codecs = preferred_codecs.clone();
-                        async move {
-                            if name != target_name {
-                                return Ok::<(), BridgedEventError>(());
-                            }
-                            let Some(slot) = live_slot.upgrade() else {
-                                return Ok(());
-                            };
-                            let slot_id = Arc::as_ptr(&slot) as usize;
-                            if is_reentrant_wasm_slot(slot_id) {
-                                return Err(BridgedEventError(
-                                    "cordis/wasm-reentrant-call: reentrant event observer call into wasm store"
-                                        .into(),
-                                ));
-                            }
-                            let mut slot_guard = WasmSlotCancelGuard::new(slot.lock().await);
-                            let Some(live) = slot_guard.guard.as_mut() else {
-                                slot_guard.disarm();
-                                return Ok(());
-                            };
-                            refill_store_quotas(&mut live.store, &limits);
-                            let (codec, encoded) = match transcode_event_payload(
-                                CodecId::Json,
-                                &payload,
+                let listener = observer(move |_ctx, payload: OpaqueWirePayload| {
+                    let live_slot = live_slot.clone();
+                    let limits = limits.clone();
+                    let metrics = Arc::clone(&metrics);
+                    let target_name = target_name.clone();
+                    let preferred_codecs = preferred_codecs.clone();
+                    async move {
+                        let Some(slot) = live_slot.upgrade() else {
+                            return Ok::<(), WasmEventError>(());
+                        };
+                        let slot_id = Arc::as_ptr(&slot) as usize;
+                        if is_reentrant_wasm_slot(slot_id) {
+                            return Err(WasmEventError(
+                                "cordis/wasm-reentrant-call: reentrant event observer call into wasm store"
+                                    .into(),
+                            ));
+                        }
+                        let mut slot_guard = WasmSlotCancelGuard::new(slot.lock().await);
+                        let Some(live) = slot_guard.guard.as_mut() else {
+                            slot_guard.disarm();
+                            return Ok(());
+                        };
+                        refill_store_quotas(&mut live.store, &limits);
+                        let incoming_codec =
+                            CodecId::from_bit(payload.codec).unwrap_or(CodecId::Json);
+                        let (codec, encoded) = if preferred_codecs.is_empty()
+                            || preferred_codecs.contains(&incoming_codec)
+                        {
+                            (incoming_codec, payload.bytes.as_slice().to_vec())
+                        } else {
+                            match transcode_event_payload(
+                                incoming_codec,
+                                payload.bytes.as_slice(),
                                 &preferred_codecs,
                             ) {
                                 Ok(v) => v,
                                 Err(err) => {
                                     slot_guard.disarm();
-                                    return Err(BridgedEventError(format!(
+                                    return Err(WasmEventError(format!(
                                         "{}: {}",
                                         err.code, err.message
                                     )));
                                 }
-                            };
-                            let env = WitEventEnvelope {
-                                codec: dual_codec_to_wit(codec),
-                                event_name: name,
-                                payload: encoded,
-                            };
-                            match with_active_wasm_slot(
-                                slot_id,
-                                live.bindings
-                                    .cordis_plugin_guest()
-                                    .call_invoke_event(&mut live.store, callback_id, &env),
-                            )
-                            .await
-                            {
-                                Ok(Ok(_)) => {
-                                    slot_guard.disarm();
-                                    Ok(())
-                                }
-                                Ok(Err(err)) => {
-                                    slot_guard.disarm();
-                                    Err(BridgedEventError(err.message))
-                                }
-                                Err(trap) => {
-                                    metrics.record_trap();
-                                    *slot_guard.guard = None;
-                                    slot_guard.disarm();
-                                    Err(BridgedEventError(trap.to_string()))
-                                }
+                            }
+                        };
+                        let env = WitEventEnvelope {
+                            codec: dual_codec_to_wit(codec),
+                            event_name: target_name,
+                            payload: encoded,
+                        };
+                        match with_active_wasm_slot(
+                            slot_id,
+                            live.bindings
+                                .cordis_plugin_guest()
+                                .call_invoke_event(&mut live.store, callback_id, &env),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => {
+                                slot_guard.disarm();
+                                Ok(())
+                            }
+                            Ok(Err(err)) => {
+                                slot_guard.disarm();
+                                Err(WasmEventError(err.message))
+                            }
+                            Err(trap) => {
+                                metrics.record_trap();
+                                *slot_guard.guard = None;
+                                slot_guard.disarm();
+                                Err(WasmEventError(trap.to_string()))
                             }
                         }
-                    });
-                let reg = if global {
-                    self.context.on_with::<BridgedEmitEvent, _>(listener, opts)
-                } else {
-                    self.context.on::<BridgedEmitEvent, _>(listener)
-                };
-                reg.map(|r| Box::new(RetainedListener(Some(r))) as Box<dyn Any + Send + Sync>)
+                    }
+                });
+                self.context
+                    .on_wire_with(event_name, codec_mask, listener, opts)
+                    .map(|r| Box::new(RetainedListener(Some(r))) as Box<dyn Any + Send + Sync>)
                     .map_err(|e| e.to_string())
             }
             WitEventRole::Responder => {
-                let listener =
-                    responder(move |_ctx, (name, payload): (String, Vec<u8>)| {
-                        let live_slot = live_slot.clone();
-                        let limits = limits.clone();
-                        let metrics = Arc::clone(&metrics);
-                        let target_name = target_name.clone();
-                        let preferred_codecs = preferred_codecs.clone();
-                        async move {
-                            if name != target_name {
-                                return Ok::<Option<Vec<u8>>, BridgedEventError>(None);
-                            }
-                            let Some(slot) = live_slot.upgrade() else {
-                                return Ok(None);
-                            };
-                            let slot_id = Arc::as_ptr(&slot) as usize;
-                            if is_reentrant_wasm_slot(slot_id) {
-                                return Err(BridgedEventError(
-                                    "cordis/wasm-reentrant-call: reentrant event responder call into wasm store"
-                                        .into(),
-                                ));
-                            }
-                            let mut slot_guard = WasmSlotCancelGuard::new(slot.lock().await);
-                            let Some(live) = slot_guard.guard.as_mut() else {
-                                slot_guard.disarm();
-                                return Ok(None);
-                            };
-                            refill_store_quotas(&mut live.store, &limits);
-                            let (codec, encoded) = match transcode_event_payload(
-                                CodecId::Json,
-                                &payload,
+                let listener = responder(move |_ctx, payload: OpaqueWirePayload| {
+                    let live_slot = live_slot.clone();
+                    let limits = limits.clone();
+                    let metrics = Arc::clone(&metrics);
+                    let target_name = target_name.clone();
+                    let preferred_codecs = preferred_codecs.clone();
+                    async move {
+                        let Some(slot) = live_slot.upgrade() else {
+                            return Ok::<Option<OpaqueWirePayload>, WasmEventError>(None);
+                        };
+                        let slot_id = Arc::as_ptr(&slot) as usize;
+                        if is_reentrant_wasm_slot(slot_id) {
+                            return Err(WasmEventError(
+                                "cordis/wasm-reentrant-call: reentrant event responder call into wasm store"
+                                    .into(),
+                            ));
+                        }
+                        let mut slot_guard = WasmSlotCancelGuard::new(slot.lock().await);
+                        let Some(live) = slot_guard.guard.as_mut() else {
+                            slot_guard.disarm();
+                            return Ok(None);
+                        };
+                        refill_store_quotas(&mut live.store, &limits);
+                        let incoming_codec =
+                            CodecId::from_bit(payload.codec).unwrap_or(CodecId::Json);
+                        let (codec, encoded) = if preferred_codecs.is_empty()
+                            || preferred_codecs.contains(&incoming_codec)
+                        {
+                            (incoming_codec, payload.bytes.as_slice().to_vec())
+                        } else {
+                            match transcode_event_payload(
+                                incoming_codec,
+                                payload.bytes.as_slice(),
                                 &preferred_codecs,
                             ) {
                                 Ok(v) => v,
                                 Err(err) => {
                                     slot_guard.disarm();
-                                    return Err(BridgedEventError(format!(
+                                    return Err(WasmEventError(format!(
                                         "{}: {}",
                                         err.code, err.message
                                     )));
                                 }
-                            };
-                            let env = WitEventEnvelope {
-                                codec: dual_codec_to_wit(codec),
-                                event_name: name,
-                                payload: encoded,
-                            };
-                            match with_active_wasm_slot(
-                                slot_id,
-                                live.bindings
-                                    .cordis_plugin_guest()
-                                    .call_invoke_event(&mut live.store, callback_id, &env),
-                            )
-                            .await
-                            {
-                                Ok(Ok(Some(reply))) => {
-                                    slot_guard.disarm();
-                                    let (_, bus_reply) = transcode_event_payload(
-                                        wit_codec_to_dual(reply.codec),
-                                        &reply.payload,
-                                        &[CodecId::Json],
-                                    )
-                                    .map_err(|err| {
-                                        BridgedEventError(format!("{}: {}", err.code, err.message))
-                                    })?;
-                                    Ok(Some(bus_reply))
-                                }
-                                Ok(Ok(None)) => {
-                                    slot_guard.disarm();
-                                    Ok(None)
-                                }
-                                Ok(Err(err)) => {
-                                    slot_guard.disarm();
-                                    Err(BridgedEventError(err.message))
-                                }
-                                Err(trap) => {
-                                    metrics.record_trap();
-                                    *slot_guard.guard = None;
-                                    slot_guard.disarm();
-                                    Err(BridgedEventError(trap.to_string()))
-                                }
+                            }
+                        };
+                        let env = WitEventEnvelope {
+                            codec: dual_codec_to_wit(codec),
+                            event_name: target_name,
+                            payload: encoded,
+                        };
+                        match with_active_wasm_slot(
+                            slot_id,
+                            live.bindings
+                                .cordis_plugin_guest()
+                                .call_invoke_event(&mut live.store, callback_id, &env),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Some(reply))) => {
+                                slot_guard.disarm();
+                                let reply_codec = wit_codec_to_dual(reply.codec);
+                                Ok(Some(OpaqueWirePayload {
+                                    codec: reply_codec.to_bit(),
+                                    bytes: WireBytes::Shared(Arc::from(reply.payload)),
+                                    origin_tag: payload.origin_tag,
+                                }))
+                            }
+                            Ok(Ok(None)) => {
+                                slot_guard.disarm();
+                                Ok(None)
+                            }
+                            Ok(Err(err)) => {
+                                slot_guard.disarm();
+                                Err(WasmEventError(err.message))
+                            }
+                            Err(trap) => {
+                                metrics.record_trap();
+                                *slot_guard.guard = None;
+                                slot_guard.disarm();
+                                Err(WasmEventError(trap.to_string()))
                             }
                         }
-                    });
-                let reg = if global {
-                    self.context.on_with::<BridgedQueryEvent, _>(listener, opts)
-                } else {
-                    self.context.on::<BridgedQueryEvent, _>(listener)
-                };
-                reg.map(|r| Box::new(RetainedListener(Some(r))) as Box<dyn Any + Send + Sync>)
+                    }
+                });
+                self.context
+                    .on_wire_with(event_name, codec_mask, listener, opts)
+                    .map(|r| Box::new(RetainedListener(Some(r))) as Box<dyn Any + Send + Sync>)
                     .map_err(|e| e.to_string())
             }
             WitEventRole::Mapper => {
-                let listener =
-                    mapper(move |_ctx, (name, payload): (String, Vec<u8>)| {
-                        let live_slot = live_slot.clone();
-                        let limits = limits.clone();
-                        let metrics = Arc::clone(&metrics);
-                        let target_name = target_name.clone();
-                        let preferred_codecs = preferred_codecs.clone();
-                        async move {
-                            if name != target_name {
-                                return Ok::<(String, Vec<u8>), BridgedEventError>((name, payload));
-                            }
-                            let Some(slot) = live_slot.upgrade() else {
-                                return Ok((name, payload));
-                            };
-                            let slot_id = Arc::as_ptr(&slot) as usize;
-                            if is_reentrant_wasm_slot(slot_id) {
-                                return Err(BridgedEventError(
-                                    "cordis/wasm-reentrant-call: reentrant event mapper call into wasm store"
-                                        .into(),
-                                ));
-                            }
-                            let mut slot_guard = WasmSlotCancelGuard::new(slot.lock().await);
-                            let Some(live) = slot_guard.guard.as_mut() else {
-                                slot_guard.disarm();
-                                return Ok((name, payload));
-                            };
-                            refill_store_quotas(&mut live.store, &limits);
-                            let (codec, encoded) = match transcode_event_payload(
-                                CodecId::Json,
-                                &payload,
+                let listener = mapper(move |_ctx, payload: OpaqueWirePayload| {
+                    let live_slot = live_slot.clone();
+                    let limits = limits.clone();
+                    let metrics = Arc::clone(&metrics);
+                    let target_name = target_name.clone();
+                    let preferred_codecs = preferred_codecs.clone();
+                    async move {
+                        let Some(slot) = live_slot.upgrade() else {
+                            return Ok::<OpaqueWirePayload, WasmEventError>(payload);
+                        };
+                        let slot_id = Arc::as_ptr(&slot) as usize;
+                        if is_reentrant_wasm_slot(slot_id) {
+                            return Err(WasmEventError(
+                                "cordis/wasm-reentrant-call: reentrant event mapper call into wasm store"
+                                    .into(),
+                            ));
+                        }
+                        let mut slot_guard = WasmSlotCancelGuard::new(slot.lock().await);
+                        let Some(live) = slot_guard.guard.as_mut() else {
+                            slot_guard.disarm();
+                            return Ok(payload);
+                        };
+                        refill_store_quotas(&mut live.store, &limits);
+                        let incoming_codec =
+                            CodecId::from_bit(payload.codec).unwrap_or(CodecId::Json);
+                        let (codec, encoded) = if preferred_codecs.is_empty()
+                            || preferred_codecs.contains(&incoming_codec)
+                        {
+                            (incoming_codec, payload.bytes.as_slice().to_vec())
+                        } else {
+                            match transcode_event_payload(
+                                incoming_codec,
+                                payload.bytes.as_slice(),
                                 &preferred_codecs,
                             ) {
                                 Ok(v) => v,
                                 Err(err) => {
                                     slot_guard.disarm();
-                                    return Err(BridgedEventError(format!(
+                                    return Err(WasmEventError(format!(
                                         "{}: {}",
                                         err.code, err.message
                                     )));
                                 }
-                            };
-                            let env = WitEventEnvelope {
-                                codec: dual_codec_to_wit(codec),
-                                event_name: name.clone(),
-                                payload: encoded,
-                            };
-                            match with_active_wasm_slot(
-                                slot_id,
-                                live.bindings
-                                    .cordis_plugin_guest()
-                                    .call_invoke_event(&mut live.store, callback_id, &env),
-                            )
-                            .await
-                            {
-                                Ok(Ok(Some(reply))) => {
-                                    slot_guard.disarm();
-                                    let (_, bus_reply) = transcode_event_payload(
-                                        wit_codec_to_dual(reply.codec),
-                                        &reply.payload,
-                                        &[CodecId::Json],
-                                    )
-                                    .map_err(|err| {
-                                        BridgedEventError(format!("{}: {}", err.code, err.message))
-                                    })?;
-                                    Ok((name, bus_reply))
-                                }
-                                Ok(Ok(None)) => {
-                                    slot_guard.disarm();
-                                    Ok((name, payload))
-                                }
-                                Ok(Err(err)) => {
-                                    slot_guard.disarm();
-                                    Err(BridgedEventError(err.message))
-                                }
-                                Err(trap) => {
-                                    metrics.record_trap();
-                                    *slot_guard.guard = None;
-                                    slot_guard.disarm();
-                                    Err(BridgedEventError(trap.to_string()))
-                                }
+                            }
+                        };
+                        let env = WitEventEnvelope {
+                            codec: dual_codec_to_wit(codec),
+                            event_name: target_name,
+                            payload: encoded,
+                        };
+                        match with_active_wasm_slot(
+                            slot_id,
+                            live.bindings
+                                .cordis_plugin_guest()
+                                .call_invoke_event(&mut live.store, callback_id, &env),
+                        )
+                        .await
+                        {
+                            Ok(Ok(Some(reply))) => {
+                                slot_guard.disarm();
+                                let reply_codec = wit_codec_to_dual(reply.codec);
+                                Ok(OpaqueWirePayload {
+                                    codec: reply_codec.to_bit(),
+                                    bytes: WireBytes::Shared(Arc::from(reply.payload)),
+                                    origin_tag: payload.origin_tag,
+                                })
+                            }
+                            Ok(Ok(None)) => {
+                                slot_guard.disarm();
+                                Ok(payload)
+                            }
+                            Ok(Err(err)) => {
+                                slot_guard.disarm();
+                                Err(WasmEventError(err.message))
+                            }
+                            Err(trap) => {
+                                metrics.record_trap();
+                                *slot_guard.guard = None;
+                                slot_guard.disarm();
+                                Err(WasmEventError(trap.to_string()))
                             }
                         }
-                    });
-                let reg = if global {
-                    self.context
-                        .on_with::<BridgedWaterfallEvent, _>(listener, opts)
-                } else {
-                    self.context.on::<BridgedWaterfallEvent, _>(listener)
-                };
-                reg.map(|r| Box::new(RetainedListener(Some(r))) as Box<dyn Any + Send + Sync>)
+                    }
+                });
+                self.context
+                    .on_wire_with(event_name, codec_mask, listener, opts)
+                    .map(|r| Box::new(RetainedListener(Some(r))) as Box<dyn Any + Send + Sync>)
                     .map_err(|e| e.to_string())
             }
             WitEventRole::Around => Err("around role requires continuation support".into()),
@@ -1105,31 +1120,38 @@ impl wit_host::Host for WasmStoreState {
             return Ok(Err(err));
         }
         if self.context.validate().is_err() {
-            return Ok(Err(plugin_err("cordis/stale-generation", "plugin generation is closed")));
+            return Ok(Err(plugin_err(
+                "cordis/stale-generation",
+                "plugin generation is closed",
+            )));
         }
-        let (_, bus_payload) = match transcode_event_payload(
-            wit_codec_to_dual(codec),
-            &payload,
-            &[CodecId::Json],
-        ) {
-            Ok(v) => v,
-            Err(err) => return Ok(Err(err)),
-        };
         let Ok(scope) = self.context.event_scope() else {
             return Ok(Err(plugin_err(
                 "cordis/stale-generation",
                 "plugin generation is closed",
             )));
         };
+        let dual_codec = wit_codec_to_dual(codec);
+        let wire_payload = OpaqueWirePayload {
+            codec: dual_codec.to_bit(),
+            bytes: WireBytes::Shared(Arc::from(payload)),
+            origin_tag: None,
+        };
         match self
             .context
-            .emit_routed::<BridgedEmitEvent>(Routing::Scoped(scope), (event_name, bus_payload))
+            .emit_wire(event_name, Routing::Scoped(scope), wire_payload)
             .await
         {
             Ok(()) => Ok(Ok(())),
-            Err(crate::ForeignHandleError::StaleGeneration) => Ok(Err(plugin_err(
+            Err(ForeignWireDispatchError::StaleGeneration) => Ok(Err(plugin_err(
                 "cordis/stale-generation",
                 "plugin generation is closed",
+            ))),
+            Err(ForeignWireDispatchError::Dispatch(DispatchError::WireCodecUnsupported {
+                ..
+            })) => Ok(Err(plugin_err(
+                ERR_CODE_EVENT_CODEC_CHANGED,
+                "event bucket wire codec mask does not support incoming codec",
             ))),
             Err(err) => Ok(Err(plugin_err(
                 "cordis/event-emit-failed",
@@ -1148,38 +1170,41 @@ impl wit_host::Host for WasmStoreState {
             return Ok(Err(err));
         }
         if self.context.validate().is_err() {
-            return Ok(Err(plugin_err("cordis/stale-generation", "plugin generation is closed")));
+            return Ok(Err(plugin_err(
+                "cordis/stale-generation",
+                "plugin generation is closed",
+            )));
         }
-        let (_, bus_payload) = match transcode_event_payload(
-            wit_codec_to_dual(codec),
-            &payload,
-            &[CodecId::Json],
-        ) {
-            Ok(v) => v,
-            Err(err) => return Ok(Err(err)),
-        };
         let Ok(scope) = self.context.event_scope() else {
             return Ok(Err(plugin_err(
                 "cordis/stale-generation",
                 "plugin generation is closed",
             )));
         };
+        let dual_codec = wit_codec_to_dual(codec);
+        let wire_payload = OpaqueWirePayload {
+            codec: dual_codec.to_bit(),
+            bytes: WireBytes::Shared(Arc::from(payload)),
+            origin_tag: None,
+        };
         match self
             .context
-            .query_routed::<BridgedQueryEvent>(
-                Routing::Scoped(scope),
-                (event_name.clone(), bus_payload),
-            )
+            .query_wire(event_name.clone(), Routing::Scoped(scope), wire_payload)
             .await
         {
             Ok(QueryOutcome::Answer(reply)) => {
-                let (resp_codec, resp_bytes) = match transcode_event_payload(
-                    CodecId::Json,
-                    &reply,
-                    &[wit_codec_to_dual(codec)],
-                ) {
-                    Ok(v) => v,
-                    Err(err) => return Ok(Err(err)),
+                let reply_codec = CodecId::from_bit(reply.codec).unwrap_or(dual_codec);
+                let (resp_codec, resp_bytes) = if reply_codec == dual_codec {
+                    (reply_codec, reply.bytes.as_slice().to_vec())
+                } else {
+                    match transcode_event_payload(
+                        reply_codec,
+                        reply.bytes.as_slice(),
+                        &[dual_codec],
+                    ) {
+                        Ok(v) => v,
+                        Err(_) => (reply_codec, reply.bytes.as_slice().to_vec()),
+                    }
                 };
                 Ok(Ok(Some(WitEventEnvelope {
                     codec: dual_codec_to_wit(resp_codec),
@@ -1188,9 +1213,15 @@ impl wit_host::Host for WasmStoreState {
                 })))
             }
             Ok(_) => Ok(Ok(None)),
-            Err(crate::ForeignHandleError::StaleGeneration) => Ok(Err(plugin_err(
+            Err(ForeignWireDispatchError::StaleGeneration) => Ok(Err(plugin_err(
                 "cordis/stale-generation",
                 "plugin generation is closed",
+            ))),
+            Err(ForeignWireDispatchError::Dispatch(DispatchError::WireCodecUnsupported {
+                ..
+            })) => Ok(Err(plugin_err(
+                ERR_CODE_EVENT_CODEC_CHANGED,
+                "event bucket wire codec mask does not support incoming codec",
             ))),
             Err(err) => Ok(Err(plugin_err(
                 "cordis/event-query-failed",
@@ -1209,38 +1240,46 @@ impl wit_host::Host for WasmStoreState {
             return Ok(Err(err));
         }
         if self.context.validate().is_err() {
-            return Ok(Err(plugin_err("cordis/stale-generation", "plugin generation is closed")));
+            return Ok(Err(plugin_err(
+                "cordis/stale-generation",
+                "plugin generation is closed",
+            )));
         }
-        let (_, bus_payload) = match transcode_event_payload(
-            wit_codec_to_dual(codec),
-            &payload,
-            &[CodecId::Json],
-        ) {
-            Ok(v) => v,
-            Err(err) => return Ok(Err(err)),
-        };
         let Ok(scope) = self.context.event_scope() else {
             return Ok(Err(plugin_err(
                 "cordis/stale-generation",
                 "plugin generation is closed",
             )));
         };
+        let dual_codec = wit_codec_to_dual(codec);
+        let wire_payload = OpaqueWirePayload {
+            codec: dual_codec.to_bit(),
+            bytes: WireBytes::Shared(Arc::from(payload)),
+            origin_tag: None,
+        };
         match self
             .context
-            .waterfall_identity_routed::<BridgedWaterfallEvent>(
+            .waterfall_wire(
+                event_name.clone(),
                 Routing::Scoped(scope),
-                (event_name.clone(), bus_payload),
+                wire_payload,
+                |p| async move { Ok::<OpaqueWirePayload, std::convert::Infallible>(p) },
             )
             .await
         {
             Ok(reply) => {
-                let (resp_codec, resp_bytes) = match transcode_event_payload(
-                    CodecId::Json,
-                    &reply.0,
-                    &[wit_codec_to_dual(codec)],
-                ) {
-                    Ok(v) => v,
-                    Err(err) => return Ok(Err(err)),
+                let reply_codec = CodecId::from_bit(reply.codec).unwrap_or(dual_codec);
+                let (resp_codec, resp_bytes) = if reply_codec == dual_codec {
+                    (reply_codec, reply.bytes.as_slice().to_vec())
+                } else {
+                    match transcode_event_payload(
+                        reply_codec,
+                        reply.bytes.as_slice(),
+                        &[dual_codec],
+                    ) {
+                        Ok(v) => v,
+                        Err(_) => (reply_codec, reply.bytes.as_slice().to_vec()),
+                    }
                 };
                 Ok(Ok(WitEventEnvelope {
                     codec: dual_codec_to_wit(resp_codec),
@@ -1248,15 +1287,132 @@ impl wit_host::Host for WasmStoreState {
                     payload: resp_bytes,
                 }))
             }
-            Err(crate::ForeignHandleError::StaleGeneration) => Ok(Err(plugin_err(
+            Err(ForeignWireDispatchError::StaleGeneration) => Ok(Err(plugin_err(
                 "cordis/stale-generation",
                 "plugin generation is closed",
+            ))),
+            Err(ForeignWireDispatchError::Dispatch(DispatchError::WireCodecUnsupported {
+                ..
+            })) => Ok(Err(plugin_err(
+                ERR_CODE_EVENT_CODEC_CHANGED,
+                "event bucket wire codec mask does not support incoming codec",
             ))),
             Err(err) => Ok(Err(plugin_err(
                 "cordis/event-waterfall-failed",
                 err.to_string(),
             ))),
         }
+    }
+
+    async fn new_service_realm(&mut self) -> wasmtime::Result<Result<u64, WitPluginError>> {
+        match self.context.new_service_realm_checked() {
+            Ok(realm) => {
+                let id = self.next_handle_id.fetch_add(1, Ordering::Relaxed);
+                self.realm_handles.lock().insert(id, realm);
+                Ok(Ok(id))
+            }
+            Err(_) => Ok(Err(plugin_err(
+                "cordis/stale-generation",
+                "plugin generation is closed",
+            ))),
+        }
+    }
+
+    async fn with_isolated_service(
+        &mut self,
+        service_name: String,
+    ) -> wasmtime::Result<Result<u64, WitPluginError>> {
+        match self
+            .context
+            .with_isolated_service(ServiceName::new(service_name))
+        {
+            Ok(derived) => {
+                let id = self.next_handle_id.fetch_add(1, Ordering::Relaxed);
+                self.derived_contexts.lock().insert(id, derived);
+                Ok(Ok(id))
+            }
+            Err(_) => Ok(Err(plugin_err(
+                "cordis/stale-generation",
+                "plugin generation is closed",
+            ))),
+        }
+    }
+
+    async fn with_service_realms(
+        &mut self,
+        mappings: Vec<WitRealmMapping>,
+    ) -> wasmtime::Result<Result<u64, WitPluginError>> {
+        let mut resolved = Vec::with_capacity(mappings.len());
+        {
+            let realms = self.realm_handles.lock();
+            for m in mappings {
+                let Some(realm) = realms.get(&m.realm_handle) else {
+                    return Ok(Err(plugin_err(
+                        "cordis/invalid-handle",
+                        format!("unknown service realm handle {}", m.realm_handle),
+                    )));
+                };
+                resolved.push((ServiceName::new(m.service_name), realm.clone()));
+            }
+        }
+        match self.context.with_service_realms(resolved) {
+            Ok(Ok(derived)) => {
+                let id = self.next_handle_id.fetch_add(1, Ordering::Relaxed);
+                self.derived_contexts.lock().insert(id, derived);
+                Ok(Ok(id))
+            }
+            Ok(Err(err)) => Ok(Err(plugin_err(
+                "cordis/realm-mapping-error",
+                err.to_string(),
+            ))),
+            Err(_) => Ok(Err(plugin_err(
+                "cordis/stale-generation",
+                "plugin generation is closed",
+            ))),
+        }
+    }
+
+    async fn scope(&mut self) -> wasmtime::Result<Result<u64, WitPluginError>> {
+        match self.context.scope() {
+            Ok(scope) => {
+                let id = self.next_handle_id.fetch_add(1, Ordering::Relaxed);
+                self.scope_handles.lock().insert(id, scope);
+                Ok(Ok(id))
+            }
+            Err(_) => Ok(Err(plugin_err(
+                "cordis/stale-generation",
+                "plugin generation is closed",
+            ))),
+        }
+    }
+
+    async fn with_child_scope(&mut self) -> wasmtime::Result<Result<u64, WitPluginError>> {
+        match self.context.with_child_scope() {
+            Ok(derived) => {
+                let id = self.next_handle_id.fetch_add(1, Ordering::Relaxed);
+                self.derived_contexts.lock().insert(id, derived);
+                Ok(Ok(id))
+            }
+            Err(_) => Ok(Err(plugin_err(
+                "cordis/stale-generation",
+                "plugin generation is closed",
+            ))),
+        }
+    }
+
+    async fn drop_handle(&mut self, handle_kind: u8, handle_id: u64) -> wasmtime::Result<()> {
+        match handle_kind {
+            HANDLE_KIND_SERVICE_REALM => {
+                self.realm_handles.lock().remove(&handle_id);
+            }
+            HANDLE_KIND_SCOPE => {
+                self.scope_handles.lock().remove(&handle_id);
+            }
+            _ => {
+                self.derived_contexts.lock().remove(&handle_id);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2274,6 +2430,11 @@ impl ForeignInstance for WasmComponentInstance {
                 live_slot: Arc::downgrade(&live_slot),
                 retained,
                 next_listener_id: AtomicU32::new(0),
+                codec_cache: Arc::new(PortableCodecCache::new()),
+                next_handle_id: AtomicU64::new(1),
+                realm_handles: SyncMutex::new(HashMap::new()),
+                scope_handles: SyncMutex::new(HashMap::new()),
+                derived_contexts: SyncMutex::new(HashMap::new()),
                 live_stores,
                 limits: limits.clone(),
                 metrics: Arc::clone(&metrics),

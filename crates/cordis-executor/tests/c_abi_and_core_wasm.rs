@@ -10,16 +10,10 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cordis_core::event::{Event as CoreEvent, observer};
+use cordis_core::event::{ListenerOptions, OpaqueWirePayload, observer};
 use cordis_core::service::{PortableContract, ServiceName};
 use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
 
-struct BridgedEmitTestEvent;
-impl CoreEvent for BridgedEmitTestEvent {
-    const NAME: &'static str = "__cordis/bridged_emit_event";
-    type Args = (String, Vec<u8>);
-    type Output = ();
-}
 use cordis_executor::{
     CAbiDefinition, CAbiExecutor, CAbiLoadError, CAbiUnloadPolicy, CodecId, CodecRequest,
     CodecResponse, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
@@ -408,14 +402,21 @@ CORDIS_TEST_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg
     let observed_events = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
     let obs_clone = Arc::clone(&observed_events);
     let _obs_reg = root
-        .on::<BridgedEmitTestEvent, _>(observer(move |_, item| {
-            let obs_clone = Arc::clone(&obs_clone);
-            async move {
-                obs_clone.lock().push(item);
-                Ok::<(), std::convert::Infallible>(())
-            }
-        }))
-        .expect("register bridged emit observer");
+        .on_wire_with(
+            "c.started",
+            0x0F,
+            observer(move |_, item: OpaqueWirePayload| {
+                let obs_clone = Arc::clone(&obs_clone);
+                async move {
+                    obs_clone
+                        .lock()
+                        .push(("c.started".to_owned(), item.bytes.as_slice().to_vec()));
+                    Ok::<(), std::convert::Infallible>(())
+                }
+            }),
+            ListenerOptions::default(),
+        )
+        .expect("register wire emit observer");
 
     // Spawn Rust host math service
     let math_calls = Arc::new(AtomicUsize::new(0));
@@ -598,14 +599,21 @@ async fn wasmtime_executor_auto_routes_core_wasm_c_abi_and_releases_stores() {
     let observed_events = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
     let obs_clone = Arc::clone(&observed_events);
     let _obs_reg = root
-        .on::<BridgedEmitTestEvent, _>(observer(move |_, item| {
-            let obs_clone = Arc::clone(&obs_clone);
-            async move {
-                obs_clone.lock().push(item);
-                Ok::<(), std::convert::Infallible>(())
-            }
-        }))
-        .expect("register bridged emit observer");
+        .on_wire_with(
+            "corewasm.started",
+            0x0F,
+            observer(move |_, item: OpaqueWirePayload| {
+                let obs_clone = Arc::clone(&obs_clone);
+                async move {
+                    obs_clone
+                        .lock()
+                        .push(("corewasm.started".to_owned(), item.bytes.as_slice().to_vec()));
+                    Ok::<(), std::convert::Infallible>(())
+                }
+            }),
+            ListenerOptions::default(),
+        )
+        .expect("register wire emit observer");
 
     let math_calls = Arc::new(AtomicUsize::new(0));
     let math_plugin = ForeignPlugin::new(
@@ -731,14 +739,22 @@ async fn core_wasm_host_call_rejects_invalid_out_ptrs_before_emitting_event() {
     let observed_events = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
     let obs_clone = Arc::clone(&observed_events);
     let _obs_reg = root
-        .on::<BridgedEmitTestEvent, _>(observer(move |_, item| {
-            let obs_clone = Arc::clone(&obs_clone);
-            async move {
-                obs_clone.lock().push(item);
-                Ok::<(), std::convert::Infallible>(())
-            }
-        }))
-        .expect("register bridged emit observer");
+        .on_wire_with(
+            "corewasm.should_not_emit",
+            0x0F,
+            observer(move |_, item: OpaqueWirePayload| {
+                let obs_clone = Arc::clone(&obs_clone);
+                async move {
+                    obs_clone.lock().push((
+                        "corewasm.should_not_emit".to_owned(),
+                        item.bytes.as_slice().to_vec(),
+                    ));
+                    Ok::<(), std::convert::Infallible>(())
+                }
+            }),
+            ListenerOptions::default(),
+        )
+        .expect("register wire emit observer");
 
     let wasm_exec = WasmtimeExecutor::new().expect("create WasmtimeExecutor");
 

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cordis_core::event::{Event as CoreEvent, QueryOutcome, Routing, observer};
+use cordis_core::event::{ListenerOptions, OpaqueWirePayload, QueryOutcome, Routing, WireBytes, observer};
 use cordis_core::service::{PortableContract, ServiceName};
 use cordis_core::{Context, Plugin, PreparedPlugin};
 use cordis_executor::{
@@ -341,19 +341,6 @@ fn build_raw_wit_component(
     wat::parse_str(&wat_src).expect("raw WIT Wasm Component WAT must parse")
 }
 
-struct BridgedEmitTestEvent;
-impl CoreEvent for BridgedEmitTestEvent {
-    const NAME: &'static str = "__cordis/bridged_emit_event";
-    type Args = (String, Vec<u8>);
-    type Output = ();
-}
-
-struct BridgedQueryTestEvent;
-impl CoreEvent for BridgedQueryTestEvent {
-    const NAME: &'static str = "__cordis/bridged_query_event";
-    type Args = (String, Vec<u8>);
-    type Output = Vec<u8>;
-}
 
 #[derive(Clone, Default)]
 struct HostBridgeExecutor;
@@ -426,15 +413,20 @@ async fn wasm_component_lifecycle_services_and_events_cbor_and_json() {
     // Register a host observer to verify Wasm Component's `emit-event`.
     let saw_started = Arc::new(AtomicBool::new(false));
     let saw_started_clone = Arc::clone(&saw_started);
-    root.on::<BridgedEmitTestEvent, _>(observer(move |_ctx, (name, payload): (String, Vec<u8>)| {
-        let saw_started = Arc::clone(&saw_started_clone);
-        async move {
-            if name == "wasm.started" && payload == br#"{"started":true}"# {
-                saw_started.store(true, Ordering::SeqCst);
+    root.on_wire_with(
+        "wasm.started",
+        0x0F,
+        observer(move |_ctx, payload: OpaqueWirePayload| {
+            let saw_started = Arc::clone(&saw_started_clone);
+            async move {
+                if payload.bytes.as_slice() == br#"{"started":true}"# {
+                    saw_started.store(true, Ordering::SeqCst);
+                }
+                Ok::<(), std::convert::Infallible>(())
             }
-            Ok::<(), std::convert::Infallible>(())
-        }
-    }))
+        }),
+        ListenerOptions::default(),
+    )
     .expect("host observer registered");
 
     let executor = WasmtimeExecutor::new().expect("wasmtime executor created");
@@ -501,18 +493,25 @@ async fn wasm_component_lifecycle_services_and_events_cbor_and_json() {
         .expect("JSON service call succeeded");
     assert_eq!(json_reply, json_req);
 
-    // 3. Query Event answered by Wasm Component responder.
+    // 3. Query Event answered by Wasm Component responder via direct per-EventName wire bucket.
     let outcome = root
-        .query::<BridgedQueryTestEvent>(
+        .query_wire(
+            "wasm.ping",
             Routing::Scoped(root.scope().clone()),
-            ("wasm.ping".into(), br#"{"ping":1}"#.to_vec()),
+            OpaqueWirePayload {
+                codec: cordis_plugin_abi::c_abi_v1::CODEC_BIT_JSON,
+                bytes: WireBytes::Shared(Arc::from(br#"{"ping":1}"#.as_slice())),
+                origin_tag: None,
+            },
         )
         .await
         .expect("event query succeeded");
-    assert_eq!(
-        outcome,
-        QueryOutcome::Answer(br#"{"pong":"wasm"}"#.to_vec())
-    );
+    match outcome {
+        QueryOutcome::Answer(ans) => {
+            assert_eq!(ans.bytes.as_slice(), br#"{"pong":"wasm"}"#);
+        }
+        other => panic!("expected QueryOutcome::Answer, got {other:?}"),
+    }
 
     // 4. Dispose Fiber -> Store dropped cleanly with zero leaks.
     wasm_handle.dispose().await.expect("wasm fiber disposed");

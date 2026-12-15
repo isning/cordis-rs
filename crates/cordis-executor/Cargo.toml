@@ -20,6 +20,7 @@ cordis-core.workspace = true
 cordis-permissions.workspace = true
 cordis-plugin-abi = { workspace = true, features = ["core-bridge"] }
 parking_lot.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 stabby.workspace = true
 thiserror.workspace = true

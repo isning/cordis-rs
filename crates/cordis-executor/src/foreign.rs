@@ -442,68 +442,6 @@ impl ForeignContext {
             .event_scope()
             .map_err(|_| ForeignHandleError::StaleGeneration)
     }
-
-    /// Register a typed Event listener with options through this exact generation.
-    ///
-    /// Validates generation membership before and after registration; if the
-    /// generation became stale concurrently, the registration is immediately
-    /// removed and [`ForeignHandleError::StaleGeneration`] is returned.
-    pub(crate) fn on_with<E, L>(
-        &self,
-        listener: L,
-        options: ListenerOptions,
-    ) -> Result<ListenerRegistration, ForeignHandleError>
-    where
-        E: Event,
-        L: Listener<E>,
-    {
-        self.validate()?;
-        let registration = self
-            .context
-            .on_with::<E, L>(listener, options)
-            .map_err(|error| ForeignHandleError::Core(error.to_string()))?;
-        if self.validate().is_err() {
-            registration.remove();
-            return Err(ForeignHandleError::StaleGeneration);
-        }
-        Ok(registration)
-    }
-
-    /// Emit a typed Event through this exact generation with explicit routing.
-    pub(crate) async fn emit_routed<E>(
-        &self,
-        routing: Routing,
-        args: E::Args,
-    ) -> Result<(), ForeignHandleError>
-    where
-        E: Event,
-        E::Args: Clone,
-    {
-        self.validate()?;
-        self.context
-            .emit::<E>(routing, args)
-            .await
-            .map_err(|error| ForeignHandleError::Core(error.to_string()))
-    }
-
-    /// Query the authoritative EventStore through this exact generation with
-    /// explicit routing.
-    pub(crate) async fn query_routed<E>(
-        &self,
-        routing: Routing,
-        args: E::Args,
-    ) -> Result<QueryOutcome<E::Output>, ForeignHandleError>
-    where
-        E: Event,
-        E::Args: Clone,
-    {
-        self.capability
-            .query::<E>(routing, args)
-            .await
-            .map_err(|_| ForeignHandleError::StaleGeneration)?
-            .map_err(|error| ForeignHandleError::Core(error.to_string()))
-    }
-
     /// Run an identity-tailed waterfall through this exact generation with
     /// explicit routing.
     pub(crate) async fn waterfall_identity_routed<E>(
@@ -900,6 +838,163 @@ impl ForeignContext {
     #[doc(hidden)]
     pub fn new_service_realm(&self) -> cordis_core::ServiceRealm {
         self.context.new_service_realm()
+    }
+
+    /// Admit a child and attach it to this generation before returning to the
+    /// guest. Initial settlement belongs to Core and can suspend on guest work.
+    #[doc(hidden)]
+    /// Atomically publish multiple lanes (`Native`, `ExecutorLocal`, `Portable`)
+    /// under one `ServiceSlot` and `ServiceOccurrenceId`.
+    pub(crate) fn provide_multi_lane(
+        &self,
+        name: ServiceName,
+        payload: cordis_core::service::MultiLanePayload,
+    ) -> Result<
+        cordis_core::service::MultiLaneServicePublication,
+        cordis_core::service::MultiLanePublishError,
+    > {
+        self.capability.provide_multi_lane(name, payload)
+    }
+    /// Read `EventStore::wire_codec_mask` directly for `event` (single source of truth).
+    pub fn event_wire_codec_mask(&self, event: &str) -> u8 {
+        self.context.event_wire_codec_mask(event)
+    }
+
+    /// Register a wire-only listener directly into Core's per-`EventName` mixed bucket.
+    pub fn on_wire_with<L>(
+        &self,
+        event: impl Into<String>,
+        codec_mask: u8,
+        listener: L,
+        options: ListenerOptions,
+    ) -> Result<ListenerRegistration, ForeignHandleError>
+    where
+        L: Listener<cordis_core::event::WireEvent>,
+    {
+        self.validate()?;
+        self.context
+            .on_wire_with(event, codec_mask, listener, options)
+            .map_err(|error| ForeignHandleError::Core(error.to_string()))
+    }
+
+    /// Dispatch a wire-encoded notification event directly into Core's per-`EventName` mixed bucket.
+    pub async fn emit_wire(
+        &self,
+        event: impl Into<String>,
+        routing: Routing,
+        payload: cordis_core::event::OpaqueWirePayload,
+    ) -> Result<(), ForeignWireDispatchError> {
+        self.capability
+            .validate()
+            .map_err(|_| ForeignWireDispatchError::StaleGeneration)?;
+        self.context
+            .emit_wire(event, routing, payload)
+            .await
+            .map_err(ForeignWireDispatchError::Dispatch)
+    }
+
+    /// Dispatch a wire-encoded query event directly into Core's per-`EventName` mixed bucket.
+    pub async fn query_wire(
+        &self,
+        event: impl Into<String>,
+        routing: Routing,
+        payload: cordis_core::event::OpaqueWirePayload,
+    ) -> Result<QueryOutcome<cordis_core::event::OpaqueWirePayload>, ForeignWireDispatchError> {
+        self.capability
+            .validate()
+            .map_err(|_| ForeignWireDispatchError::StaleGeneration)?;
+        self.context
+            .query_wire(event, routing, payload)
+            .await
+            .map_err(ForeignWireDispatchError::Dispatch)
+    }
+
+    /// Dispatch a wire-encoded waterfall event directly into Core's per-`EventName` mixed bucket.
+    pub async fn waterfall_wire<F, Fut, Err>(
+        &self,
+        event: impl Into<String>,
+        routing: Routing,
+        payload: cordis_core::event::OpaqueWirePayload,
+        tail: F,
+    ) -> Result<cordis_core::event::OpaqueWirePayload, ForeignWireDispatchError>
+    where
+        F: FnOnce(cordis_core::event::OpaqueWirePayload) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<cordis_core::event::OpaqueWirePayload, Err>> + Send + 'static,
+        Err: Error + 'static,
+    {
+        self.capability
+            .validate()
+            .map_err(|_| ForeignWireDispatchError::StaleGeneration)?;
+        self.context
+            .waterfall_wire(event, routing, payload, tail)
+            .await
+            .map_err(ForeignWireDispatchError::Dispatch)
+    }
+
+    /// Generation-checked `ServiceRealm` allocation via C4's `ForeignContextCapability`.
+    pub fn new_service_realm_checked(
+        &self,
+    ) -> Result<cordis_core::ServiceRealm, ForeignHandleError> {
+        self.capability
+            .new_service_realm()
+            .map_err(|_| ForeignHandleError::StaleGeneration)
+    }
+
+    /// Generation-checked child context derivation with an isolated `ServiceRealm` for `name`.
+    pub fn with_isolated_service(&self, name: ServiceName) -> Result<Self, ForeignHandleError> {
+        let capability = self
+            .capability
+            .with_isolated_service(name.clone())
+            .map_err(|_| ForeignHandleError::StaleGeneration)?;
+        let context = self.context.with_isolated_service(name.as_str());
+        Ok(Self {
+            capability,
+            context,
+        })
+    }
+
+    /// Generation-checked child context derivation mapping explicit `(ServiceName, ServiceRealm)` pairs.
+    pub fn with_service_realms(
+        &self,
+        realms: Vec<(ServiceName, cordis_core::ServiceRealm)>,
+    ) -> Result<Result<Self, cordis_core::service::RealmMappingError>, ForeignHandleError> {
+        let capability = match self.capability.with_service_realms(realms.clone()) {
+            Ok(Ok(cap)) => cap,
+            Ok(Err(err)) => return Ok(Err(err)),
+            Err(_) => return Err(ForeignHandleError::StaleGeneration),
+        };
+        let core_realms: Vec<(String, cordis_core::ServiceRealm)> = realms
+            .into_iter()
+            .map(|(n, r)| (n.as_str().to_owned(), r))
+            .collect();
+        let context = match self.context.with_service_realms(core_realms) {
+            Ok(ctx) => ctx,
+            Err(err) => return Ok(Err(err)),
+        };
+        Ok(Ok(Self {
+            capability,
+            context,
+        }))
+    }
+
+    /// Generation-checked `Scope` projection via C4's `ForeignContextCapability`.
+    pub fn scope(&self) -> Result<cordis_core::event::Scope, ForeignHandleError> {
+        self.capability
+            .scope()
+            .map_err(|_| ForeignHandleError::StaleGeneration)
+    }
+
+    /// Generation-checked child context derivation with a fresh descendant `Scope`.
+    pub fn with_child_scope(&self) -> Result<Self, ForeignHandleError> {
+        let capability = self
+            .capability
+            .with_child_scope()
+            .map_err(|_| ForeignHandleError::StaleGeneration)?;
+        let context = self.context.with_child_scope();
+        Ok(Self {
+            capability,
+            context,
+        })
     }
 
     /// Admit a child and attach it to this generation before returning to the
@@ -1661,6 +1756,34 @@ pub enum ForeignHandleError {
     StaleGeneration,
     /// Core rejected a semantic operation while the generation was current.
     Core(String),
+}
+
+/// Structured error returned by wire-event dispatch on a [`ForeignContext`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ForeignWireDispatchError {
+    /// The issuing executor generation is no longer active.
+    StaleGeneration,
+    /// Core rejected or failed event dispatch (e.g. `DispatchError::WireCodecUnsupported`).
+    Dispatch(cordis_core::event::DispatchError),
+}
+
+impl std::fmt::Display for ForeignWireDispatchError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StaleGeneration => formatter.write_str("foreign handle generation is stale"),
+            Self::Dispatch(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl Error for ForeignWireDispatchError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::StaleGeneration => None,
+            Self::Dispatch(error) => Some(error),
+        }
+    }
 }
 
 /// Structured refusal to register one portable Event listener.
