@@ -34,7 +34,7 @@ use crate::resolver::{PluginRequest, PluginResolver};
 use crate::routing::{
     ArtifactKind, ArtifactRoutingError, StabbyLoadSource, UnifiedArtifactResolver,
     detect_artifact_kind, detect_artifact_kind_from_bytes, locate_bundle_file,
-    prepare_container_and_checker, prepare_container_dirs, prepare_stabby_executor,
+    ensure_default_checker, prepare_c_abi_executor, prepare_container_and_checker, prepare_container_dirs, prepare_stabby_executor,
     validate_bundle_target_matches_kind,
 };
 
@@ -1702,7 +1702,15 @@ fn prepare_staged_with_resolver(
             effective_id,
             staged_path,
         )?;
-        let authority = checker
+        let container_root = resolver.container_root();
+        let compiled_checker = ensure_default_checker(
+            checker,
+            permission_store,
+            resolver.host_env().permission_interner(),
+            container_root.as_deref(),
+            effective_id,
+        )?;
+        let authority = compiled_checker
             .map(|checker| Arc::new(cordis_permissions::PluginAuthority::new(checker)))
             .unwrap_or_else(|| resolver.host_env().default_restricted_authority(effective_id));
         let runtime_store = resolver.runtime_store();
@@ -1715,6 +1723,46 @@ fn prepare_staged_with_resolver(
             runtime_store.as_ref(),
             runtime_deps,
             config.clone(),
+            inject,
+        )?);
+    }
+
+    if artifact_kind == ArtifactKind::CAbiCdylib {
+        let effective_id = plugin_id.unwrap_or(key);
+        ensure_native_load_allowed_for(
+            permission_store,
+            checker.as_deref(),
+            effective_id,
+            staged_path,
+        )?;
+        let container_root = resolver.container_root();
+        let compiled_checker = ensure_default_checker(
+            checker,
+            permission_store,
+            resolver.host_env().permission_interner(),
+            container_root.as_deref(),
+            effective_id,
+        )?;
+        let authority = compiled_checker
+            .map(|checker| Arc::new(cordis_permissions::PluginAuthority::new(checker)))
+            .unwrap_or_else(|| resolver.host_env().default_restricted_authority(effective_id));
+        let config_bytes = serde_json::to_vec(config).map_err(|err| {
+            HotReloadError::Routing(ArtifactRoutingError::ConfigSerialize {
+                key: key.to_owned(),
+                source: err,
+            })
+        })?;
+        let runtime_store = resolver.runtime_store();
+        return Ok(prepare_c_abi_executor(
+            resolver.c_abi_executor(),
+            key,
+            staged_path,
+            staged_path,
+            policy.c_abi_unload_policy,
+            authority,
+            runtime_store.as_ref(),
+            runtime_deps,
+            config_bytes,
             inject,
         )?);
     }

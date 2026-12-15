@@ -910,7 +910,7 @@ impl CAbiExecutor {
     ) -> Result<Arc<LoadedCAbiLibrary>, CAbiLoadError> {
         let library_path = library_path.as_ref();
         let (lib, staged_lease) =
-            NativeLibraryLoader::load(library_path, stage_policy, None).map_err(|e| {
+            NativeLibraryLoader::load(library_path, stage_policy, preloaded_runtime.as_ref()).map_err(|e| {
                 CAbiLoadError::LibraryOpen {
                     path: library_path.to_path_buf(),
                     message: e.to_string(),

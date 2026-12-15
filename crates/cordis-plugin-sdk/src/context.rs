@@ -183,12 +183,12 @@ impl<S: CordisService> ServicePublicationHandle<S> {
                 }
             }
             PublicationBackend::Stabby { host, pub_id, .. } => {
-                let old_id = pub_id.lock().take();
-                if let Some(id) = old_id {
+                let mut guard = pub_id.lock();
+                if let Some(id) = guard.take() {
                     let _ = unpublish_stabby_service(host, id);
                 }
                 let new_id = publish_stabby_service(host, service)?;
-                *pub_id.lock() = Some(new_id);
+                *guard = Some(new_id);
                 Ok(())
             }
             PublicationBackend::Wasm {
@@ -216,12 +216,12 @@ impl<S: CordisService> ServicePublicationHandle<S> {
         match &self.backend {
             #[cfg(not(target_arch = "wasm32"))]
             PublicationBackend::Stabby { host, pub_id, .. } => {
-                let old_id = pub_id.lock().take();
-                if let Some(id) = old_id {
+                let mut guard = pub_id.lock();
+                if let Some(id) = guard.take() {
                     let _ = unpublish_stabby_service(host, id);
                 }
                 let new_id = publish_stabby_service(host, service)?;
-                *pub_id.lock() = Some(new_id);
+                *guard = Some(new_id);
                 Ok(())
             }
             PublicationBackend::Wasm {
@@ -270,7 +270,8 @@ impl<S: CordisService> ServicePublicationHandle<S> {
                 Ok(())
             }
             PublicationBackend::Stabby { host, pub_id, .. } => {
-                if let Some(id) = pub_id.lock().take() {
+                let mut guard = pub_id.lock();
+                if let Some(id) = guard.take() {
                     unpublish_stabby_service(host, id)?;
                 }
                 Ok(())
@@ -293,7 +294,8 @@ impl<S: CordisService> ServicePublicationHandle<S> {
         match &self.backend {
             #[cfg(not(target_arch = "wasm32"))]
             PublicationBackend::Stabby { host, pub_id, .. } => {
-                if let Some(id) = pub_id.lock().take() {
+                let mut guard = pub_id.lock();
+                if let Some(id) = guard.take() {
                     unpublish_stabby_service(host, id)?;
                 }
                 Ok(())

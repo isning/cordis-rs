@@ -322,7 +322,7 @@ async fn multi_target_bundle_routing_sha256_and_n_minus_1_golden_fixture() {
                 "triple": "wasm32-wasip2",
                 "entry": "artifacts/wasm/mod.wasm",
                 "artifact_digest": sha256_hex(wasm_bytes),
-                "required_caps": ["cordis:plugin/host@0.1.0"]
+                "required_caps": ["cordis:plugin/host@0.3.0"]
             },
             {
                 "target": "native",

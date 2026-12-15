@@ -24,9 +24,6 @@ pub const MAX_BUNDLE_SCHEMA_VERSION: u32 = BUNDLE_SCHEMA_VERSION;
 /// selection.
 pub const HOST_SUPPORTED_CAPS: &[&str] = &[
     "cordis.abi.v1",
-    "cordis:plugin/host@0.1.0",
-    "cordis:plugin/host@0.2.0",
-    "cordis:plugin@0.2.0",
     "cordis:plugin/host@0.3.0",
     "cordis:plugin@0.3.0",
 ];

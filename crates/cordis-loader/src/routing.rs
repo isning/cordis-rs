@@ -1074,6 +1074,10 @@ impl UnifiedArtifactResolver {
         &self.native_abi_table
     }
 
+    pub(crate) fn container_root(&self) -> Option<PathBuf> {
+        self.host_env.permission_config().map(|(_, root)| root)
+    }
+
     /// Return the shared [`CAbiExecutor`].
     pub fn c_abi_executor(&self) -> &Arc<CAbiExecutor> {
         &self.c_abi_executor
@@ -1276,21 +1280,6 @@ impl PluginResolver for UnifiedArtifactResolver {
                 Ok(Some(prepared))
             }
             ArtifactKind::CAbiCdylib => {
-                let preloaded_runtime = match (
-                    selected_runtime_deps.as_ref(),
-                    self.host_env.runtime_store(),
-                ) {
-                    (Some(deps), Some(store)) => Some(store.preload(deps).map_err(|err| {
-                        ArtifactRoutingError::CAbiLoad {
-                            path: path.clone(),
-                            message: format!("failed to preload runtime_deps: {err}"),
-                        }
-                    })?),
-                    (Some(_), None) => {
-                        return Err(ArtifactRoutingError::RuntimeStoreMissing { path });
-                    }
-                    (None, _) => None,
-                };
                 let compiled_checker = ensure_default_checker(
                     compiled_checker,
                     permission_store.as_ref(),
@@ -1298,6 +1287,9 @@ impl PluginResolver for UnifiedArtifactResolver {
                     container_root.as_deref(),
                     effective_id,
                 )?;
+                let authority = compiled_checker
+                    .map(|checker| Arc::new(PluginAuthority::new(checker)))
+                    .unwrap_or_else(|| self.host_env.default_restricted_authority(effective_id));
                 let staged = verified_bytes
                     .as_deref()
                     .map(|bytes| stage_verified_native_bytes(bytes, &path))
@@ -1305,33 +1297,23 @@ impl PluginResolver for UnifiedArtifactResolver {
                 let load_path = staged
                     .as_ref()
                     .map_or(path.as_path(), StagedNativeArtifact::path);
-                let mut def = CAbiDefinition::from_path(&key, load_path)
-                    .with_config_bytes(config_bytes)
-                    .with_unload_policy(self.c_abi_unload_policy);
-                if let Some(preloaded) = preloaded_runtime {
-                    def = def.with_preloaded_runtime(preloaded);
-                }
-                if let Some(checker) = compiled_checker {
-                    def = def.with_authority(Arc::new(PluginAuthority::new(checker)));
-                } else {
-                    def = def.with_authority(
-                        self.host_env.default_restricted_authority(effective_id),
-                    );
-                }
-                if !request.inject().is_empty() {
-                    def = def.with_inject(Self::try_build_inject_spec(request.inject())?);
-                }
-                let plugin = self
-                    .c_abi_executor
-                    .plugin(def.name.clone(), def.inject.clone());
-                let input = plugin.prepare(def).map_err(|err| ArtifactRoutingError::CAbiLoad {
-                    path: path.clone(),
-                    message: err.to_string(),
-                })?;
+                let runtime_store = self.host_env.runtime_store();
+                let prepared = prepare_c_abi_executor(
+                    &self.c_abi_executor,
+                    &key,
+                    load_path,
+                    &path,
+                    self.c_abi_unload_policy,
+                    authority,
+                    runtime_store.as_ref(),
+                    selected_runtime_deps.as_ref(),
+                    config_bytes,
+                    request.inject(),
+                )?;
                 // `CAbiExecutor` stages its own private copy during `prepare()` and closes
                 // the input before `dlopen`.
                 drop(staged);
-                Ok(Some(PreparedPlugin::from_input(plugin, input)))
+                Ok(Some(prepared))
             }
             ArtifactKind::WasmComponent | ArtifactKind::CoreWasmModule => {
                 let compiled_checker = ensure_default_checker(
@@ -1395,7 +1377,7 @@ impl PluginResolver for UnifiedArtifactResolver {
     }
 }
 
-fn ensure_default_checker(
+pub(crate) fn ensure_default_checker(
     compiled_checker: Option<Arc<PermissionChecker>>,
     permission_store: Option<&Arc<parking_lot::RwLock<HostPermissionStore>>>,
     interner: &Arc<PermissionPolicyInterner>,
@@ -1426,6 +1408,56 @@ pub(crate) enum StabbyLoadSource<'a> {
 /// Shared `StabbyExecutor` preparation used by both `UnifiedArtifactResolver`
 /// and `HotReloadController`, preserving `runtime_deps` preloading and
 /// `InjectSpec` merging across both paths.
+/// Shared `CAbiExecutor` preparation used by both `UnifiedArtifactResolver`
+/// and `HotReloadController`, preserving `runtime_deps` preloading, mandatory
+/// `PluginAuthority`, and `InjectSpec` handling across both paths.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_c_abi_executor(
+    c_abi_executor: &CAbiExecutor,
+    key: &str,
+    load_path: &Path,
+    display_path: &Path,
+    unload_policy: CAbiUnloadPolicy,
+    authority: Arc<PluginAuthority>,
+    runtime_store: Option<&Arc<RuntimeStore>>,
+    runtime_deps: Option<&RuntimeDeps>,
+    config_bytes: Vec<u8>,
+    inject: &[InjectEntry],
+) -> Result<PreparedPlugin, ArtifactRoutingError> {
+    let preloaded_runtime = match (runtime_deps, runtime_store) {
+        (Some(deps), Some(store)) => Some(store.preload(deps).map_err(|err| {
+            ArtifactRoutingError::CAbiLoad {
+                path: display_path.to_path_buf(),
+                message: format!("failed to preload runtime_deps: {err}"),
+            }
+        })?),
+        (Some(_), None) => {
+            return Err(ArtifactRoutingError::RuntimeStoreMissing {
+                path: display_path.to_path_buf(),
+            });
+        }
+        (None, _) => None,
+    };
+    let mut def = CAbiDefinition::from_path(key, load_path)
+        .with_config_bytes(config_bytes)
+        .with_unload_policy(unload_policy)
+        .with_authority(authority);
+    if let Some(runtime) = preloaded_runtime {
+        def = def.with_preloaded_runtime(runtime);
+    }
+    if !inject.is_empty() {
+        def = def.with_inject(UnifiedArtifactResolver::try_build_inject_spec(inject)?);
+    }
+    let plugin = c_abi_executor.plugin(def.name.clone(), def.inject.clone());
+    let input = plugin
+        .prepare(def)
+        .map_err(|err| ArtifactRoutingError::CAbiLoad {
+            path: display_path.to_path_buf(),
+            message: err.to_string(),
+        })?;
+    Ok(PreparedPlugin::from_input(plugin, input))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_stabby_executor(
     source: StabbyLoadSource<'_>,
