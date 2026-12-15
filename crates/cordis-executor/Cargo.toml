@@ -28,9 +28,13 @@ tokio.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libloading.workspace = true
+object = { version = "0.36.7", default-features = false, features = ["read_core", "elf", "macho", "pe"] }
 sha2.workspace = true
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
 
 [dev-dependencies]
 cordis-plugin-sdk = { path = "../cordis-plugin-sdk" }
@@ -130,4 +134,8 @@ required-features = ["experimental-foreign"]
 
 [[test]]
 name = "wasm_e4_invariants"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "s2_runtime_store_invariants"
 required-features = ["experimental-foreign"]

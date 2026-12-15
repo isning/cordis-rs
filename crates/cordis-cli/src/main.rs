@@ -2,6 +2,7 @@
 
 mod bundle;
 mod wasm_config;
+mod runtime;
 mod tls_audit;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,7 +24,8 @@ use serde::{Deserialize, Serialize};
 use wasm_config::WasmBuildConfig;
 
 const USAGE_NEW: &str = "usage: cordis new <plugin-id> [--template <rust|c>] [--out <dir>]";
-const USAGE_BUILD: &str = "usage: cordis build --target <wasm|native> [--manifest <dir|file>] [--out <dir>] [--release] [--artifact <file>] [--abi <abi>] [--host-compat <semver-req>]";
+const USAGE_BUILD: &str = "usage: cordis build --target <wasm|native> [--manifest <dir|file>] [--out <dir>] [--release] [--artifact <file>] [--abi <abi>] [--host-compat <semver-req>] [--shared-runtime|--shared-std] [--runtime-store <dir>] [--abi-hash <16-hex>] [--bundle-sha256 <64-hex>] [--std-soname <name>] [--sdk-soname <name>] [--runtime-url <url>]";
+const USAGE_RUNTIME: &str = "usage: cordis runtime <gc|fetch> --store <dir> [--keep <hash>]... [--manifest <cordis.bundle.json>]...";
 const USAGE_PLUGIN_INSPECT: &str =
     "usage: cordis plugin inspect <manifest-or-bundle.json> [--locale <bcp47>]";
 const USAGE_PERMS_DIFF: &str =
@@ -46,6 +48,15 @@ fn default_version() -> String {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if std::env::var(runtime::ENV_RUSTC_WRAPPER_ACTIVE).as_deref() == Ok("1") {
+        return match runtime::run_rustc_wrapper(&args) {
+            Ok(code) => code,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::from(1)
+            }
+        };
+    }
     match run(&args) {
         Ok(code) => code,
         Err(msg) => {
@@ -64,6 +75,8 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
     match args[0].as_str() {
         "new" => cmd_new(&args[1..]),
         "build" => cmd_build(&args[1..]),
+        "rustc-wrapper" => runtime::run_rustc_wrapper(&args[1..]),
+        "runtime" => cmd_runtime(&args[1..]),
         "plugin" => match args.get(1).map(String::as_str) {
             Some("-h" | "--help" | "help") => {
                 println!("{USAGE_PLUGIN_INSPECT}");
@@ -95,7 +108,9 @@ USAGE:
     cordis new <plugin-id> [--template <rust|c>] [--out <dir>]
     cordis build --target <wasm|native> [--manifest <dir|file>] [--out <dir>] [--release] [--artifact <file>] [--abi <abi>] [--host-compat <semver-req>]
     cordis plugin inspect <manifest-or-bundle.json> [--locale <bcp47>]
-    cordis perms diff <lock.json> <manifest-or-bundle.json> [--locale <bcp47>]"
+    cordis perms diff <lock.json> <manifest-or-bundle.json> [--locale <bcp47>]
+    cordis runtime <gc|fetch> --store <dir> [--keep <hash>]... [--manifest <cordis.bundle.json>]...
+    cordis rustc-wrapper <rustc> [args...]"
     );
 }
 
@@ -588,6 +603,12 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
     let mut wasm_cfg = WasmBuildConfig::default();
     let mut shared_std = false;
     let mut shared_runtime = false;
+    let mut runtime_store: Option<PathBuf> = None;
+    let mut abi_hash_opt: Option<String> = None;
+    let mut bundle_sha256_opt: Option<String> = None;
+    let mut std_soname_opt: Option<String> = None;
+    let mut sdk_soname_opt: Option<String> = None;
+    let mut runtime_url_opt: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -633,6 +654,29 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
                     return Err("option '--shared-runtime' does not take a value".to_owned());
                 }
                 shared_runtime = true;
+            }
+            "--runtime-store" => {
+                runtime_store = Some(PathBuf::from(take_opt_value(
+                    args,
+                    &mut i,
+                    inline,
+                    "--runtime-store",
+                )?));
+            }
+            "--abi-hash" => {
+                abi_hash_opt = Some(take_opt_value(args, &mut i, inline, "--abi-hash")?);
+            }
+            "--bundle-sha256" => {
+                bundle_sha256_opt = Some(take_opt_value(args, &mut i, inline, "--bundle-sha256")?);
+            }
+            "--std-soname" => {
+                std_soname_opt = Some(take_opt_value(args, &mut i, inline, "--std-soname")?);
+            }
+            "--sdk-soname" => {
+                sdk_soname_opt = Some(take_opt_value(args, &mut i, inline, "--sdk-soname")?);
+            }
+            "--runtime-url" => {
+                runtime_url_opt = Some(take_opt_value(args, &mut i, inline, "--runtime-url")?);
             }
             "--" if inline.is_none() => {
                 if let Some(extra) = args.get(i + 1) {
@@ -720,7 +764,21 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
                 "--abi '{custom}' is incompatible with Rust cargo build for target '{target}' (expected '{expected_abi}'; pass --artifact for prebuilt binaries)"
             ));
         }
-        build_rust_plugin(&plugin_dir, &target, release, &wasm_cfg)?
+        let shared_mode = if shared_runtime {
+            Some(runtime::SharedRuntimeMode::SharedRuntime)
+        } else if shared_std {
+            Some(runtime::SharedRuntimeMode::SharedStd)
+        } else {
+            None
+        };
+        build_rust_plugin(
+            &plugin_dir,
+            &target,
+            release,
+            &wasm_cfg,
+            shared_mode,
+            runtime_store.as_deref(),
+        )?
     } else if plugin_dir.join("Makefile").exists() && target == "native" {
         if let Some(ref custom) = abi_override
             && custom != "c-abi-v1"
@@ -796,6 +854,50 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
         }
     };
 
+    let runtime_deps = if target == "native" && (shared_std || shared_runtime) {
+        let abi_hash = abi_hash_opt.unwrap_or_else(|| {
+            runtime::AbiHashInputs {
+                rustc_version: env!("CARGO_PKG_VERSION").to_owned(),
+                std_svh: "shared".to_owned(),
+                target_triple: triple.clone(),
+                panic_mode: "unwind".to_owned(),
+                sdk_lockfile_sha256: runtime::sha256_hex(&artifact_bytes),
+            }
+            .compute_abi_hash()
+        });
+        let bundle_sha256 =
+            bundle_sha256_opt.unwrap_or_else(|| runtime::sha256_hex(&artifact_bytes));
+        let default_std_name = match std::env::consts::OS {
+            "macos" => format!("libstd-{abi_hash}.dylib"),
+            "windows" => format!("std-{abi_hash}.dll"),
+            _ => format!("libstd-{abi_hash}.so"),
+        };
+        let soname = std_soname_opt.unwrap_or_else(|| default_std_name.clone());
+        let filename = soname.clone();
+        let (sdk_soname, sdk_filename) = if shared_runtime {
+            let default_sdk = match std::env::consts::OS {
+                "macos" => format!("libcordis_plugin_sdk-{abi_hash}.dylib"),
+                "windows" => format!("cordis_plugin_sdk_{abi_hash}.dll"),
+                _ => format!("libcordis_plugin_sdk-{abi_hash}.so"),
+            };
+            let s = sdk_soname_opt.unwrap_or(default_sdk);
+            (Some(s.clone()), Some(s))
+        } else {
+            (None, None)
+        };
+        Some(runtime::RuntimeDeps {
+            abi_hash,
+            bundle_sha256,
+            soname,
+            filename,
+            sdk_soname,
+            sdk_filename,
+            url: runtime_url_opt,
+        })
+    } else {
+        None
+    };
+
     bundle.upsert_artifact(BundleArtifact {
         target: target.clone(),
         abi,
@@ -803,6 +905,7 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
         entry: rel_entry.clone(),
         artifact_digest: digest.clone(),
         required_caps,
+        runtime_deps,
     });
     if target == "wasm" && wasm_cfg != WasmBuildConfig::default() {
         bundle.extensions.extend(wasm_cfg.bundle_extensions());
@@ -1013,6 +1116,8 @@ fn build_rust_plugin(
     target: &str,
     release: bool,
     wasm_cfg: &WasmBuildConfig,
+    shared_mode: Option<runtime::SharedRuntimeMode>,
+    runtime_store: Option<&Path>,
 ) -> Result<(PathBuf, String, String, Vec<String>), String> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(plugin_dir)
@@ -1020,6 +1125,7 @@ fn build_rust_plugin(
     if release {
         cmd.arg("--release");
     }
+    let mut _wrapper_cfg_guard: Option<tempfile::NamedTempFile> = None;
     let (abi, triple, caps, profile_dir) = match target {
         "wasm" => {
             cmd.args(["--target", "wasm32-wasip2", "--features", "wasm"]);
@@ -1033,7 +1139,44 @@ fn build_rust_plugin(
             )
         }
         "native" => {
-            cmd.args(["--features", "native"]);
+            if let Some(mode) = shared_mode {
+                cmd.args(["--features", "native,cordis-plugin-sdk/shared-std"]);
+                let store_dir = runtime_store
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default();
+                let sdk_meta_dir = store_dir.join("sdk-meta");
+                let manifest = if mode == runtime::SharedRuntimeMode::SharedRuntime
+                    && sdk_meta_dir.join("manifest.json").is_file()
+                {
+                    let raw = fs::read_to_string(sdk_meta_dir.join("manifest.json"))
+                        .map_err(|e| format!("failed to read sdk-meta/manifest.json: {e}"))?;
+                    let parsed: runtime::SdkMetaManifest = serde_json::from_str(&raw)
+                        .map_err(|e| format!("invalid sdk-meta/manifest.json: {e}"))?;
+                    runtime::validate_sdk_meta_host(&parsed, &current_host_triple())?;
+                    Some(parsed)
+                } else {
+                    None
+                };
+                let cfg = runtime::RustcWrapperConfig {
+                    mode,
+                    store_dir,
+                    sdk_meta_dir,
+                    manifest,
+                };
+                let mut tmp = tempfile::NamedTempFile::new()
+                    .map_err(|e| format!("failed to create RUSTC_WRAPPER config: {e}"))?;
+                use std::io::Write as _;
+                let cfg_json = serde_json::to_vec(&cfg).map_err(|e| e.to_string())?;
+                tmp.write_all(&cfg_json).map_err(|e| e.to_string())?;
+                if let Ok(exe) = std::env::current_exe() {
+                    cmd.env("RUSTC_WRAPPER", exe);
+                    cmd.env(runtime::ENV_RUSTC_WRAPPER_CONFIG, tmp.path());
+                    cmd.env(runtime::ENV_RUSTC_WRAPPER_ACTIVE, "1");
+                }
+                _wrapper_cfg_guard = Some(tmp);
+            } else {
+                cmd.args(["--features", "native"]);
+            }
             let profile = if release { "release" } else { "debug" };
             (
                 "stabby-v1".to_owned(),
@@ -1884,4 +2027,373 @@ fn resolve_with_catalog(
 
 fn write_file(path: &Path, content: &str) -> Result<(), String> {
     fs::write(path, content).map_err(|e| format!("failed to write '{}': {e}", path.display()))
+}
+
+fn cmd_runtime(args: &[String]) -> Result<ExitCode, String> {
+    match args.first().map(String::as_str) {
+        Some("-h" | "--help" | "help") | None => {
+            println!("{USAGE_RUNTIME}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Some("gc") => cmd_runtime_gc(&args[1..]),
+        Some("fetch") => cmd_runtime_fetch(&args[1..]),
+        Some(other) => Err(format!("unknown runtime subcommand '{other}'. {USAGE_RUNTIME}")),
+    }
+}
+
+fn cmd_runtime_gc(args: &[String]) -> Result<ExitCode, String> {
+    let mut store: Option<PathBuf> = None;
+    let mut referenced: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut manifests: Vec<PathBuf> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_long_flag(&args[i]);
+        match flag {
+            "-h" | "--help" if inline.is_none() => {
+                println!("{USAGE_RUNTIME}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            "--store" => {
+                store = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--store")?));
+            }
+            "--keep" => {
+                referenced.insert(take_opt_value(args, &mut i, inline, "--keep")?);
+            }
+            "--manifest" => {
+                manifests.push(PathBuf::from(take_opt_value(
+                    args,
+                    &mut i,
+                    inline,
+                    "--manifest",
+                )?));
+            }
+            _ => return Err(format!("unknown option '{}'", args[i])),
+        }
+        i += 1;
+    }
+
+    let store_root = store.ok_or_else(|| format!("missing --store <dir>. {USAGE_RUNTIME}"))?;
+    for manifest_path in manifests {
+        let raw = fs::read_to_string(&manifest_path).map_err(|e| {
+            format!("failed to read bundle manifest '{}': {e}", manifest_path.display())
+        })?;
+        let bundle: BundleManifest = serde_json::from_str(&raw).map_err(|e| {
+            format!("failed to parse bundle manifest '{}': {e}", manifest_path.display())
+        })?;
+        for art in &bundle.artifacts {
+            if let Some(ref rd) = art.runtime_deps {
+                referenced.insert(rd.bundle_sha256.clone());
+                referenced.insert(format!("{}/{}", rd.abi_hash, rd.bundle_sha256));
+            }
+        }
+    }
+
+    let summary = runtime::gc_runtime_store(&store_root, &referenced)?;
+    println!(
+        "Runtime GC complete: preserved={}, removed={}, reclaimed_bytes={}",
+        summary.preserved.len(),
+        summary.removed.len(),
+        summary.reclaimed_bytes
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_runtime_fetch(args: &[String]) -> Result<ExitCode, String> {
+    let mut store: Option<PathBuf> = None;
+    let mut manifests: Vec<PathBuf> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_long_flag(&args[i]);
+        match flag {
+            "-h" | "--help" if inline.is_none() => {
+                println!("{USAGE_RUNTIME}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            "--store" => {
+                store = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--store")?));
+            }
+            "--manifest" => {
+                manifests.push(PathBuf::from(take_opt_value(
+                    args,
+                    &mut i,
+                    inline,
+                    "--manifest",
+                )?));
+            }
+            _ => return Err(format!("unknown option '{}'", args[i])),
+        }
+        i += 1;
+    }
+
+    let store_root = store.ok_or_else(|| format!("missing --store <dir>. {USAGE_RUNTIME}"))?;
+    if manifests.is_empty() {
+        return Err(format!("missing --manifest <cordis.bundle.json>. {USAGE_RUNTIME}"));
+    }
+    let mut fetched_count = 0usize;
+    for manifest_path in manifests {
+        let raw = fs::read_to_string(&manifest_path).map_err(|e| {
+            format!("failed to read bundle manifest '{}': {e}", manifest_path.display())
+        })?;
+        let bundle: BundleManifest = serde_json::from_str(&raw).map_err(|e| {
+            format!("failed to parse bundle manifest '{}': {e}", manifest_path.display())
+        })?;
+        for art in &bundle.artifacts {
+            if let Some(ref rd) = art.runtime_deps {
+                let installed = runtime::fetch_and_install_runtime(&store_root, rd)?;
+                println!("Verified runtime installed -> {}", installed.display());
+                fetched_count += 1;
+            }
+        }
+    }
+    println!("Runtime fetch complete: verified={fetched_count}");
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod s2_runtime_tests {
+    use super::*;
+    use crate::runtime::{
+        AbiHashInputs, RuntimeDeps, RustcWrapperConfig, SdkMetaCrateEntry, SdkMetaManifest,
+        SharedRuntimeMode, fetch_and_install_runtime, gc_runtime_store, rewrite_rustc_args,
+        sha256_hex, validate_sdk_meta_host,
+    };
+
+    fn sample_manifest() -> SdkMetaManifest {
+        let abi_hash = AbiHashInputs {
+            rustc_version: "rustc 1.98.1".to_owned(),
+            std_svh: "deadbeef12345678".to_owned(),
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            panic_mode: "unwind".to_owned(),
+            sdk_lockfile_sha256: "a".repeat(64),
+        }
+        .compute_abi_hash();
+        SdkMetaManifest {
+            host_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+            abi_hash: abi_hash.clone(),
+            bundle_sha256: "b".repeat(64),
+            rustc_version: "rustc 1.98.1".to_owned(),
+            std_soname: "libstd-deadbeef12345678.so".to_owned(),
+            sdk_soname: Some(format!("libcordis_plugin_sdk-{abi_hash}.so")),
+            sdk_import_lib: Some(format!("cordis_plugin_sdk_{abi_hash}.dll.lib")),
+            crates: vec![
+                SdkMetaCrateEntry {
+                    crate_name: "cordis_plugin_sdk".to_owned(),
+                    kind: "dylib".to_owned(),
+                    version: "0.6.1".to_owned(),
+                    features: vec!["cdylib-export".to_owned(), "shared-runtime".to_owned()],
+                    artifact_filename: format!("libcordis_plugin_sdk-{abi_hash}.so"),
+                },
+                SdkMetaCrateEntry {
+                    crate_name: "serde".to_owned(),
+                    kind: "rlib".to_owned(),
+                    version: "1.0.219".to_owned(),
+                    features: vec!["derive".to_owned()],
+                    artifact_filename: "libserde-11223344.rlib".to_owned(),
+                },
+                SdkMetaCrateEntry {
+                    crate_name: "cordis_plugin_macros".to_owned(),
+                    kind: "proc-macro".to_owned(),
+                    version: "0.6.1".to_owned(),
+                    features: vec!["cdylib-export".to_owned()],
+                    artifact_filename: "libcordis_plugin_macros-55667788.so".to_owned(),
+                },
+                SdkMetaCrateEntry {
+                    crate_name: "serde_derive".to_owned(),
+                    kind: "proc-macro".to_owned(),
+                    version: "1.0.219".to_owned(),
+                    features: vec![],
+                    artifact_filename: "libserde_derive-99aabbcc.so".to_owned(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn rustc_wrapper_rewrites_target_and_proc_macro_externs_and_injects_dual_search_paths() {
+        let manifest = sample_manifest();
+        let store_dir = PathBuf::from("/opt/cordis/runtimes/0123456789abcdef/bbb");
+        let sdk_meta_dir = store_dir.join("sdk-meta");
+        let cfg = RustcWrapperConfig {
+            mode: SharedRuntimeMode::SharedRuntime,
+            store_dir: store_dir.clone(),
+            sdk_meta_dir: sdk_meta_dir.clone(),
+            manifest: Some(manifest.clone()),
+        };
+
+        let raw_args: Vec<String> = vec![
+            "--crate-name",
+            "my_plugin",
+            "--crate-type",
+            "cdylib",
+            "--extern",
+            "cordis_plugin_sdk=/tmp/target/deps/libcordis_plugin_sdk-old.rlib",
+            "--extern",
+            "noprelude:serde=/tmp/target/deps/libserde-old.rlib",
+            "--extern=cordis_plugin_macros=/tmp/target/deps/libcordis_plugin_macros-old.so",
+            "--extern",
+            "serde_derive=/tmp/target/deps/libserde_derive-old.so",
+            "--extern",
+            "uuid=/tmp/target/deps/libuuid-keep.rlib",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let rewritten = rewrite_rustc_args(&raw_args, &cfg);
+
+        // Target dylib -> store_dir
+        assert!(rewritten.contains(&format!(
+            "cordis_plugin_sdk={}/libcordis_plugin_sdk-{}.so",
+            store_dir.display(),
+            manifest.abi_hash
+        )));
+        // Target rlib with modifier -> sdk_meta_dir
+        assert!(rewritten.contains(&format!(
+            "noprelude:serde={}/libserde-11223344.rlib",
+            sdk_meta_dir.display()
+        )));
+        // Proc-macros -> sdk_meta_dir
+        assert!(rewritten.contains(&format!(
+            "--extern=cordis_plugin_macros={}/libcordis_plugin_macros-55667788.so",
+            sdk_meta_dir.display()
+        )));
+        assert!(rewritten.contains(&format!(
+            "serde_derive={}/libserde_derive-99aabbcc.so",
+            sdk_meta_dir.display()
+        )));
+        // Unlisted third-party crate untouched
+        assert!(rewritten.contains(&"uuid=/tmp/target/deps/libuuid-keep.rlib".to_owned()));
+        // Dual `-L dependency=` paths injected
+        assert!(rewritten.contains(&format!("dependency={}", sdk_meta_dir.display())));
+        assert!(rewritten.contains(&format!("dependency={}", store_dir.display())));
+        // `-C prefer-dynamic` injected exactly once
+        assert_eq!(
+            rewritten.iter().filter(|a| a.as_str() == "prefer-dynamic").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn rustc_wrapper_skips_build_scripts_and_proc_macro_crate_builds_and_injects_macos_rpath() {
+        let manifest = sample_manifest();
+        let cfg = RustcWrapperConfig {
+            mode: SharedRuntimeMode::SharedRuntime,
+            store_dir: PathBuf::from("/store"),
+            sdk_meta_dir: PathBuf::from("/store/sdk-meta"),
+            manifest: Some(manifest),
+        };
+
+        let build_rs: Vec<String> = vec![
+            "--crate-name",
+            "build_script_build",
+            "--extern",
+            "serde=/old/libserde.rlib",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(rewrite_rustc_args(&build_rs, &cfg), build_rs);
+
+        let proc_macro_build: Vec<String> = vec![
+            "--crate-name",
+            "my_macros",
+            "--crate-type",
+            "proc-macro",
+            "--extern",
+            "serde=/old/libserde.rlib",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(rewrite_rustc_args(&proc_macro_build, &cfg), proc_macro_build);
+
+        let macos_cdylib: Vec<String> = vec![
+            "--crate-name",
+            "my_plugin",
+            "--crate-type",
+            "cdylib",
+            "--target",
+            "aarch64-apple-darwin",
+            "-C",
+            "prefer-dynamic",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let out = rewrite_rustc_args(&macos_cdylib, &cfg);
+        assert!(out.contains(&"link-arg=-Wl,-rpath,@loader_path".to_owned()));
+        assert_eq!(
+            out.iter().filter(|a| a.as_str() == "prefer-dynamic").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn host_triple_mismatch_fails_fast_directing_to_shared_std() {
+        let manifest = sample_manifest();
+        let err = validate_sdk_meta_host(&manifest, "aarch64-apple-darwin")
+            .expect_err("mismatched host triple must fail fast");
+        assert!(err.contains("--shared-std"));
+    }
+
+    #[test]
+    fn runtime_fetch_verifies_sha256_and_gc_reclaims_unreferenced_hashes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mirror_dir = tmp.path().join("mirror");
+        let store_dir = tmp.path().join("store");
+        fs::create_dir_all(&mirror_dir).unwrap();
+
+        let payload_a = b"shared-runtime-a-bytes".to_vec();
+        let sha_a = sha256_hex(&payload_a);
+        let file_a = mirror_dir.join("rt_a.bin");
+        fs::write(&file_a, &payload_a).unwrap();
+
+        let payload_b = b"shared-runtime-b-bytes".to_vec();
+        let sha_b = sha256_hex(&payload_b);
+        let file_b = mirror_dir.join("rt_b.bin");
+        fs::write(&file_b, &payload_b).unwrap();
+
+        let deps_a = RuntimeDeps {
+            abi_hash: "1111111111111111".to_owned(),
+            bundle_sha256: sha_a.clone(),
+            soname: "libstd-a.so".to_owned(),
+            filename: "libstd-a.so".to_owned(),
+            sdk_soname: None,
+            sdk_filename: None,
+            url: Some(format!("file://{}", file_a.display())),
+        };
+        let deps_b = RuntimeDeps {
+            abi_hash: "2222222222222222".to_owned(),
+            bundle_sha256: sha_b.clone(),
+            soname: "libstd-b.so".to_owned(),
+            filename: "libstd-b.so".to_owned(),
+            sdk_soname: None,
+            sdk_filename: None,
+            url: Some(format!("file://{}", file_b.display())),
+        };
+
+        // Tampered payload MUST be rejected before touching the store.
+        let mut tampered = deps_a.clone();
+        tampered.bundle_sha256 = "0".repeat(64);
+        let err = fetch_and_install_runtime(&store_dir, &tampered)
+            .expect_err("tampered payload must fail SHA-256 verification");
+        assert!(err.contains("SHA-256"));
+        assert!(!store_dir.join("runtimes/1111111111111111").exists());
+
+        // Valid fetch commits atomically into hash-addressed layout.
+        let dir_a = fetch_and_install_runtime(&store_dir, &deps_a).expect("fetch A");
+        let dir_b = fetch_and_install_runtime(&store_dir, &deps_b).expect("fetch B");
+        assert!(dir_a.join("libstd-a.so").is_file());
+        assert!(dir_b.join("libstd-b.so").is_file());
+
+        // GC keeping only A reclaims B while preserving A.
+        let mut keep = std::collections::HashSet::new();
+        keep.insert(sha_a.clone());
+        let summary = gc_runtime_store(&store_dir, &keep).expect("gc");
+        assert_eq!(summary.preserved, vec![format!("1111111111111111/{sha_a}")]);
+        assert_eq!(summary.removed, vec![format!("2222222222222222/{sha_b}")]);
+        assert!(dir_a.is_dir());
+        assert!(!dir_b.exists());
+    }
 }

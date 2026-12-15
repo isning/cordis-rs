@@ -47,6 +47,7 @@ use crate::foreign::{
     PluginExecutor,
 };
 use crate::library_staging::{StagedFileLease, stage_dynamic_library_lease};
+use crate::runtime_store::PreloadedRuntime;
 
 /// Single `'static` fingerprint cache for static host `AbiTypeReport`s.
 static STATIC_TYPE_REPORT_CACHE: LazyLock<AbiTypeReportCache> =
@@ -158,6 +159,9 @@ struct StabbyLoadedLibrary {
     type_report_cache: AbiTypeReportCache,
     descriptor: AbiPluginDescriptor,
     library: Option<libloading::Library>,
+    // Dropped AFTER `library` so plugin `dlclose` completes before shared runtime
+    // handles (`RTLD_LOCAL` libs / Windows `DLL_DIRECTORY_COOKIE`) are released.
+    preloaded_runtime: Option<Arc<PreloadedRuntime>>,
     staged: Option<Arc<StagedFileLease>>,
     policy: StabbyUnloadPolicy,
     path: PathBuf,
@@ -175,10 +179,48 @@ impl Drop for StabbyLoadedLibrary {
             if let Some(lib) = self.library.take() {
                 std::mem::forget(lib);
             }
+            if let Some(runtime) = self.preloaded_runtime.take() {
+                std::mem::forget(runtime);
+            }
             if let Some(staged) = self.staged.as_ref() {
                 staged.retain_on_drop();
             }
         }
+    }
+}
+
+fn open_platform_plugin_library(
+    staged_path: &Path,
+    use_shared_runtime_flags: bool,
+) -> Result<libloading::Library, String> {
+    #[cfg(target_os = "linux")]
+    {
+        if use_shared_runtime_flags {
+            return crate::runtime_store::dlopen_rtld_local(staged_path)
+                .map_err(|err| err.to_string());
+        }
+        // SAFETY: Caller validates exported ABI entry symbols immediately after load.
+        unsafe { libloading::Library::new(staged_path) }.map_err(|err| err.to_string())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if use_shared_runtime_flags {
+            // LOAD_LIBRARY_SEARCH_USER_DIRS (0x400) | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (0x1000)
+            const FLAGS: u32 = 0x0000_0400 | 0x0000_1000;
+            // SAFETY: Caller validates exported ABI entry symbols immediately after load.
+            let win_lib = unsafe {
+                libloading::os::windows::Library::load_with_flags(staged_path, FLAGS)
+            }
+            .map_err(|err| err.to_string())?;
+            return Ok(win_lib.into());
+        }
+        unsafe { libloading::Library::new(staged_path) }.map_err(|err| err.to_string())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = use_shared_runtime_flags;
+        // SAFETY: Caller validates exported ABI entry symbols immediately after load.
+        unsafe { libloading::Library::new(staged_path) }.map_err(|err| err.to_string())
     }
 }
 
@@ -275,7 +317,7 @@ impl StabbyExecutor {
     ) -> Result<Self, StabbyLoadError> {
         let path_buf = path.as_ref().to_path_buf();
         let staged = stage_dynamic_library_lease(&path_buf)?;
-        Self::load_from_staged_lease(path_buf, staged, policy)
+        Self::load_from_staged_lease(path_buf, staged, policy, None)
     }
 
     /// Loads and ABI-verifies a `stabby` `cdylib` plugin directly from an
@@ -290,7 +332,56 @@ impl StabbyExecutor {
         policy: StabbyUnloadPolicy,
     ) -> Result<Self, StabbyLoadError> {
         let display_path = lease.path().to_path_buf();
-        Self::load_from_staged_lease(display_path, lease, policy)
+        Self::load_from_staged_lease(display_path, lease, policy, None)
+    }
+
+    /// Loads and ABI-verifies a `stabby` `cdylib` plugin while holding an
+    /// active shared native runtime lease (`Arc<PreloadedRuntime>`).
+    ///
+    /// - On Linux: opens the plugin with `RTLD_NOW | RTLD_LOCAL` after the
+    ///   runtime store has preloaded `libstd` (and optional `cordis-plugin-sdk`)
+    ///   with `RTLD_NOW | RTLD_LOCAL`.
+    /// - On macOS: creates per-load `@loader_path` symlinks inside the private
+    ///   staging directory before opening.
+    /// - On Windows: opens with `LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`
+    ///   against the store directory registered via `AddDllDirectory`.
+    pub fn load_with_runtime(
+        path: impl AsRef<Path>,
+        policy: StabbyUnloadPolicy,
+        preloaded_runtime: Arc<PreloadedRuntime>,
+    ) -> Result<Self, StabbyLoadError> {
+        let path_buf = path.as_ref().to_path_buf();
+        let staged = stage_dynamic_library_lease(&path_buf)?;
+        Self::load_from_staged_lease(path_buf, staged, policy, Some(preloaded_runtime))
+    }
+
+    /// Loads a `stabby` `cdylib` from an already-staged [`Arc<StagedFileLease>`]
+    /// bound to an active [`Arc<PreloadedRuntime>`] lease.
+    pub fn load_with_staged_lease_and_runtime(
+        lease: Arc<StagedFileLease>,
+        policy: StabbyUnloadPolicy,
+        preloaded_runtime: Arc<PreloadedRuntime>,
+    ) -> Result<Self, StabbyLoadError> {
+        let display_path = lease.path().to_path_buf();
+        Self::load_from_staged_lease(display_path, lease, policy, Some(preloaded_runtime))
+    }
+
+    /// Asynchronous variant of [`Self::load_with_runtime`].
+    pub async fn load_with_runtime_async(
+        path: impl AsRef<Path>,
+        policy: StabbyUnloadPolicy,
+        preloaded_runtime: Arc<PreloadedRuntime>,
+    ) -> Result<Self, StabbyLoadError> {
+        let path_buf = path.as_ref().to_path_buf();
+        let path_for_err = path_buf.clone();
+        tokio::task::spawn_blocking(move || {
+            Self::load_with_runtime(&path_buf, policy, preloaded_runtime)
+        })
+        .await
+        .map_err(|err| StabbyLoadError::LibraryLoad {
+            path: path_for_err,
+            detail: format!("blocking load task failed: {err}"),
+        })?
     }
 
     /// Asynchronous variant of [`Self::load`] that offloads staging I/O and
@@ -334,9 +425,11 @@ impl StabbyExecutor {
         path_buf: PathBuf,
         staged: Arc<StagedFileLease>,
         requested_policy: StabbyUnloadPolicy,
+        preloaded_runtime: Option<Arc<PreloadedRuntime>>,
     ) -> Result<Self, StabbyLoadError> {
         struct RetainOnErrorGuard {
             library: Option<libloading::Library>,
+            preloaded_runtime: Option<Arc<PreloadedRuntime>>,
             staged: Option<Arc<StagedFileLease>>,
             policy: StabbyUnloadPolicy,
         }
@@ -346,6 +439,9 @@ impl StabbyExecutor {
                     if let Some(lib) = self.library.take() {
                         std::mem::forget(lib);
                     }
+                    if let Some(rt) = self.preloaded_runtime.take() {
+                        std::mem::forget(rt);
+                    }
                     if let Some(staged) = self.staged.as_ref() {
                         staged.retain_on_drop();
                     }
@@ -353,20 +449,32 @@ impl StabbyExecutor {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        if let Some(ref rt) = preloaded_runtime
+            && let Some(stage_dir) = staged.dir_to_remove()
+        {
+            rt.stage_macos_symlinks(stage_dir).map_err(|err| {
+                StabbyLoadError::LibraryLoad {
+                    path: path_buf.clone(),
+                    detail: err.to_string(),
+                }
+            })?;
+        }
+
         // SAFETY: Loading a dynamic library is inherently unsafe; we validate
         // the exported entrypoint via `StabbyLibrary::get_stabbied` before
         // invoking it.
-        let library = unsafe { libloading::Library::new(staged.path()) }.map_err(|err| {
-            StabbyLoadError::LibraryLoad {
+        let library = open_platform_plugin_library(staged.path(), preloaded_runtime.is_some())
+            .map_err(|detail| StabbyLoadError::LibraryLoad {
                 path: path_buf.clone(),
-                detail: err.to_string(),
-            }
-        })?;
+                detail,
+            })?;
         // Before verifying `ABI_FLAG_SAFE_UNLOAD`, conservatively retain on
         // post-`dlopen` validation failure so static initializers / TLS
         // destructors never fault on `dlclose`.
         let mut lib_guard = RetainOnErrorGuard {
             library: Some(library),
+            preloaded_runtime,
             staged: Some(staged),
             policy: StabbyUnloadPolicy::RetainMapping,
         };
@@ -410,6 +518,7 @@ impl StabbyExecutor {
                 type_report_cache: AbiTypeReportCache::new(),
                 descriptor,
                 library: lib_guard.library.take(),
+                preloaded_runtime: lib_guard.preloaded_runtime.take(),
                 staged: lib_guard.staged.take(),
                 policy: effective_policy,
                 path: path_buf,
@@ -455,6 +564,11 @@ impl StabbyExecutor {
     /// Returns the shared [`Arc<StagedFileLease>`] backing this loaded library, if any.
     pub fn staged_lease(&self) -> Option<&Arc<StagedFileLease>> {
         self.library.staged.as_ref()
+    }
+
+    /// Returns the shared [`Arc<PreloadedRuntime>`] lease bound to this library, if any.
+    pub fn preloaded_runtime(&self) -> Option<&Arc<PreloadedRuntime>> {
+        self.library.preloaded_runtime.as_ref()
     }
 
     /// Returns the current strong reference count keeping this loaded library mapped.
@@ -3270,6 +3384,7 @@ mod tests {
                 apply: noop_apply,
             },
             library: None,
+            preloaded_runtime: None,
             staged: None,
             policy: StabbyUnloadPolicy::RetainMapping,
             path: PathBuf::new(),
@@ -3498,6 +3613,7 @@ mod tests {
                     apply: portable_roundtrip_apply,
                 },
                 library: None,
+                preloaded_runtime: None,
                 staged: None,
                 policy: StabbyUnloadPolicy::RetainMapping,
                 path: PathBuf::new(),
@@ -3818,6 +3934,7 @@ async fn stabby_vtable_scope_realm_handles_and_toctou_event_codec_changed_error(
             type_report_cache: AbiTypeReportCache::new(),
             descriptor,
             library: None,
+            preloaded_runtime: None,
             staged: None,
             policy: StabbyUnloadPolicy::RetainMapping,
             path: PathBuf::new(),

@@ -44,3 +44,9 @@ pub use outcome::{
 };
 pub use plan::{EntryGroup, EntryId, LoadPlan, LoadPlanBuilder, PluginEntry};
 pub use resolver::PluginResolver;
+
+#[cfg(feature = "polyglot-routing")]
+pub use cordis_executor::{
+    AbiHashInputs, GcReport, PreloadedRuntime, RuntimeArchive, RuntimeDeps, RuntimeStore,
+    RuntimeStoreError, SdkMetaCrateEntry, SdkMetaManifest,
+};

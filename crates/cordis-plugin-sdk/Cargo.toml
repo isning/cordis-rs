@@ -20,6 +20,7 @@ host-static = [
 cdylib-export = ["cordis-plugin-macros/cdylib-export"]
 wasm-component = ["cordis-plugin-macros/wasm-component"]
 shared-std = []
+shared-runtime = ["shared-std"]
 
 [dependencies]
 ciborium.workspace = true

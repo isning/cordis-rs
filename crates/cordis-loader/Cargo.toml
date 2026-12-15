@@ -75,3 +75,7 @@ required-features = ["polyglot-routing"]
 [[test]]
 name = "host_permissions_and_bundles"
 required-features = ["polyglot-routing"]
+
+[[test]]
+name = "thousand_plugin_rss_gate"
+required-features = ["polyglot-routing"]

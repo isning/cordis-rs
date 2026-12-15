@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use cordis_executor::RuntimeDeps;
 use cordis_plugin_abi::v1::{
     PERMISSIONS_SCHEMA_VERSION, PermissionEntitlements, validate_plugin_id,
 };
@@ -91,6 +92,9 @@ pub struct HostBundleArtifact {
     /// Required host capabilities for this artifact.
     #[serde(default)]
     pub required_caps: Vec<String>,
+    /// Optional shared native runtime dependency metadata (`S2`, read before `dlopen`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_deps: Option<RuntimeDeps>,
 }
 
 /// Parsed multi-target `cordis.bundle.json` with Must-Ignore extension tolerance and Fail-Closed

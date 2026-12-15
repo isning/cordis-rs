@@ -37,6 +37,10 @@ mod library_staging;
 
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
 #[cfg_attr(docsrs, doc(cfg(feature = "experimental-foreign")))]
+pub mod runtime_store;
+
+#[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "experimental-foreign")))]
 mod sandbox;
 
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
@@ -117,6 +121,12 @@ pub use sandbox::{
 
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
 pub use library_staging::StagedFileLease;
+
+#[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
+pub use runtime_store::{
+    AbiHashInputs, GcReport, PreloadedRuntime, RuntimeArchive, RuntimeDeps, RuntimeStore,
+    RuntimeStoreError, SdkMetaCrateEntry, SdkMetaManifest, compute_sha256_hex,
+};
 
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
 pub use stabby_executor::{

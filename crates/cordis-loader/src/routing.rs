@@ -17,8 +17,9 @@ use std::sync::Arc;
 
 use cordis_core::{InjectSpec, Plugin, PreparedPlugin};
 use cordis_executor::{
-    CAbiDefinition, CAbiExecutor, CAbiUnloadPolicy, CodecId, NativeAbiTable, StabbyExecutor,
-    StabbyUnloadPolicy, WasmArtifactKind, WasmComponentDefinition, WasmtimeExecutor,
+    CAbiDefinition, CAbiExecutor, CAbiUnloadPolicy, CodecId, NativeAbiTable, RuntimeDeps,
+    RuntimeStore, StabbyExecutor, StabbyUnloadPolicy, WasmArtifactKind, WasmComponentDefinition,
+    WasmtimeExecutor,
     detect_wasm_artifact_kind,
 };
 pub use cordis_js_quickjs::{
@@ -726,6 +727,7 @@ pub struct UnifiedArtifactResolver {
     c_abi_unload_policy: CAbiUnloadPolicy,
     bundle_policy: RwLock<BundleSelectionPolicy>,
     permission_config: RwLock<Option<PermissionStoreConfig>>,
+    runtime_store: RwLock<Option<Arc<RuntimeStore>>>,
 }
 
 type PermissionStoreConfig = (Arc<RwLock<HostPermissionStore>>, PathBuf);
@@ -755,7 +757,20 @@ impl UnifiedArtifactResolver {
             c_abi_unload_policy: CAbiUnloadPolicy::RetainMapping,
             bundle_policy: RwLock::new(BundleSelectionPolicy::PreferWasm),
             permission_config: RwLock::new(None),
+            runtime_store: RwLock::new(None),
         })
+    }
+
+    /// Attach a hash-addressed [`RuntimeStore`] for `runtime_deps` preloading before native `dlopen`.
+    #[must_use]
+    pub fn with_runtime_store(self, store: Arc<RuntimeStore>) -> Self {
+        *self.runtime_store.write() = Some(store);
+        self
+    }
+
+    /// Return the configured [`RuntimeStore`], if any.
+    pub fn runtime_store(&self) -> Option<Arc<RuntimeStore>> {
+        self.runtime_store.read().clone()
     }
 
     /// Override the multi-target `cordis.bundle.json` selection preference (`PreferWasm` vs `PreferNative`).
@@ -987,6 +1002,7 @@ impl PluginResolver for UnifiedArtifactResolver {
         let mut verified_bytes: Option<Vec<u8>> = None;
         let mut selected_target_abi: Option<(String, String)> = None;
         let mut bundle_plugin_id: Option<String> = None;
+        let mut selected_runtime_deps: Option<RuntimeDeps> = None;
 
         let bundle_policy = *self.bundle_policy.read();
         let (permission_store, container_root) = match self.permission_config.read().clone() {
@@ -1021,6 +1037,7 @@ impl PluginResolver for UnifiedArtifactResolver {
                 compiled_checker = Some(Arc::new(checker));
             }
             bundle_plugin_id = Some(bundle.plugin_id);
+            selected_runtime_deps = selected.artifact.runtime_deps.clone();
             selected_target_abi = Some((selected.artifact.target, selected.artifact.abi));
             verified_bytes = Some(selected.bytes);
             selected.resolved_path
@@ -1087,8 +1104,25 @@ impl PluginResolver for UnifiedArtifactResolver {
                 let load_path = staged
                     .as_ref()
                     .map_or(path.as_path(), StagedNativeArtifact::path);
-                let exec = Arc::new(
+                let loaded_exec = if let (Some(deps), Some(store)) =
+                    (selected_runtime_deps.as_ref(), self.runtime_store.read().clone())
+                {
+                    let preloaded = store.preload(deps).map_err(|err| {
+                        ArtifactRoutingError::StabbyLoad {
+                            path: path.clone(),
+                            message: format!("failed to preload runtime_deps: {err}"),
+                        }
+                    })?;
+                    StabbyExecutor::load_with_runtime(
+                        load_path,
+                        self.stabby_unload_policy,
+                        preloaded,
+                    )
+                } else {
                     StabbyExecutor::load_with_policy(load_path, self.stabby_unload_policy)
+                };
+                let exec = Arc::new(
+                    loaded_exec
                         .map_err(|err| ArtifactRoutingError::StabbyLoad {
                             path: path.clone(),
                             message: err.to_string(),

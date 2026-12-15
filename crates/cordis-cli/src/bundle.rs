@@ -38,6 +38,9 @@ pub struct BundleArtifact {
     /// Required host ABI capabilities for this artifact.
     #[serde(default)]
     pub required_caps: Vec<String>,
+    /// Optional shared native runtime dependency metadata (`S2`, read before `dlopen`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_deps: Option<crate::runtime::RuntimeDeps>,
 }
 
 /// Versioned multi-target plugin bundle descriptor (`cordis.bundle.json`).
@@ -184,6 +187,9 @@ impl BundleManifest {
                     "invalid artifact_digest '{}' (expected sha256:<64-lowercase-hex>)",
                     art.artifact_digest
                 ));
+            }
+            if let Some(ref rd) = art.runtime_deps {
+                rd.validate()?;
             }
         }
         Ok(())
