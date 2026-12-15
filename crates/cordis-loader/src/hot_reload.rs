@@ -560,10 +560,24 @@ impl Drop for KeyLockPruneGuard {
     }
 }
 
+fn unregister_resolver_slot(
+    resolver: &UnifiedArtifactResolver,
+    key: &str,
+    effective_id: Option<&str>,
+) {
+    resolver.register_permission_checker(key, None);
+    resolver.register_plugin_id(key, None);
+    resolver.unregister_artifact_path(key);
+    if let Some(domain) = resolver.v8_domain_manager().current_domain() {
+        domain.unregister_plugin(effective_id.unwrap_or(key));
+    }
+}
+
 /// RAII cancellation/error guard for `HotReloadController::mount`.
 struct MountCancelGuard {
     resolver: Arc<UnifiedArtifactResolver>,
     key: String,
+    effective_id: Option<String>,
     staged_lease: Option<Arc<StagedFileLease>>,
     resolver_registered: bool,
     active: bool,
@@ -575,9 +589,7 @@ impl Drop for MountCancelGuard {
             return;
         }
         if self.resolver_registered {
-            self.resolver.register_permission_checker(&self.key, None);
-            self.resolver.register_plugin_id(&self.key, None);
-            self.resolver.unregister_artifact_path(&self.key);
+            unregister_resolver_slot(&self.resolver, &self.key, self.effective_id.as_deref());
         }
         // Dropping `staged_lease` deletes the staged file automatically once
         // the final `Arc` drops (unless a `RetainMapping` library retained it).
@@ -594,6 +606,7 @@ enum ReloadCancelPhase {
     },
     AfterDispose {
         _old_staged_lease: Arc<StagedFileLease>,
+        effective_id: Option<String>,
     },
 }
 
@@ -633,11 +646,9 @@ impl Drop for ReloadCancelGuard {
                         .register_permission_checker(&self.key, old_checker.clone());
                 }
             }
-            ReloadCancelPhase::AfterDispose { .. } => {
+            ReloadCancelPhase::AfterDispose { effective_id, .. } => {
                 self.slots.write().remove(&self.key);
-                self.resolver.register_permission_checker(&self.key, None);
-                self.resolver.register_plugin_id(&self.key, None);
-                self.resolver.unregister_artifact_path(&self.key);
+                unregister_resolver_slot(&self.resolver, &self.key, effective_id.as_deref());
                 // Dropping `old_staged_lease` with `self.phase` deletes or
                 // retains the retired staged file according to its lease state.
             }
@@ -828,6 +839,7 @@ impl HotReloadController {
         let mount_guard = MountCancelGuard {
             resolver: Arc::clone(&self.resolver),
             key: key.clone(),
+            effective_id: None,
             staged_lease: None,
             resolver_registered: false,
             active: true,
@@ -874,6 +886,7 @@ impl HotReloadController {
                         |lease| mount_guard.staged_lease = Some(lease),
                         || mount_guard.resolver_registered = true,
                     )?;
+                mount_guard.effective_id = resolved.bundle_plugin_id.clone();
                 Ok::<_, HotReloadError>((
                     mount_guard,
                     staged,
@@ -1112,6 +1125,10 @@ impl HotReloadController {
         // never orphans a live/partially-disposed fiber or deletes an in-use staged artifact.
         reload_guard.phase = ReloadCancelPhase::AfterDispose {
             _old_staged_lease: Arc::clone(&old_staged_lease),
+            effective_id: resolved
+                .bundle_plugin_id
+                .clone()
+                .or_else(|| expected_plugin_id.clone()),
         };
 
         let key_owned = key.to_owned();
@@ -1293,9 +1310,7 @@ impl HotReloadController {
                 key: key.to_owned(),
             });
         };
-        self.resolver.register_permission_checker(key, None);
-        self.resolver.register_plugin_id(key, None);
-        self.resolver.unregister_artifact_path(key);
+        unregister_resolver_slot(&self.resolver, key, slot.bundle_plugin_id.as_deref());
 
         let slot_generation = slot.generation;
         let key_owned = key.to_owned();
@@ -1369,9 +1384,7 @@ impl HotReloadController {
             };
             handles.push(tokio::spawn(async move {
                 let _pending_guard = pending_guard;
-                resolver.register_permission_checker(&key, None);
-                resolver.register_plugin_id(&key, None);
-                resolver.unregister_artifact_path(&key);
+                unregister_resolver_slot(&resolver, &key, slot.bundle_plugin_id.as_deref());
                 let (forced, _, _) = slot.gate.drain(policy.drain_timeout).await;
                 if forced {
                     metrics.record_drain_timeout();
