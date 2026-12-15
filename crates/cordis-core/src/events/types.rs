@@ -15,20 +15,69 @@ use std::future::Future;
 #[cfg(feature = "experimental-foreign")]
 use std::pin::Pin;
 
+/// Zero-allocation static or reference-counted dynamic event name backing.
+#[derive(Clone)]
+pub(crate) enum EventNameRepr {
+    Static(&'static str),
+    Dynamic(Arc<str>),
+}
+
+impl EventNameRepr {
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Static(name) => name,
+            Self::Dynamic(name) => name,
+        }
+    }
+}
+
+impl PartialEq for EventNameRepr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for EventNameRepr {}
+
+impl Hash for EventNameRepr {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl fmt::Debug for EventNameRepr {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_str().fmt(formatter)
+    }
+}
+
+impl fmt::Display for EventNameRepr {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_str().fmt(formatter)
+    }
+}
+
 /// Internal Event-store key. Native Event names retain their public static
-/// identity; foreign adapters may supply an owned semantic name.
+/// identity with zero heap allocations; foreign/wire adapters may supply an
+/// owned semantic name.
+///
+/// Deliberately does NOT implement `Borrow<str>` because `Eq` and `Hash`
+/// depend on `(name, transient)`.
 #[derive(Clone)]
 pub(crate) struct EventName {
-    semantic: Arc<str>,
+    name: EventNameRepr,
     native: Option<&'static str>,
     transient: bool,
 }
 
 impl EventName {
-    #[cfg(feature = "experimental-foreign")]
     pub(crate) fn dynamic(name: String) -> Self {
         Self {
-            semantic: Arc::from(name),
+            name: EventNameRepr::Dynamic(Arc::from(name)),
             native: None,
             transient: false,
         }
@@ -42,13 +91,21 @@ impl EventName {
         }
     }
 
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        self.name.as_str()
+    }
+
+    #[inline]
     pub(crate) fn is_transient(&self) -> bool {
         self.transient
     }
 
+    #[inline]
     pub(crate) fn from_static(name: &'static str) -> Self {
         Self {
-            semantic: Arc::from(name),
+            name: EventNameRepr::Static(name),
             native: Some(name),
             transient: false,
         }
@@ -56,7 +113,7 @@ impl EventName {
 
     #[cfg(feature = "experimental-foreign")]
     pub(crate) fn semantic_name(&self) -> String {
-        self.semantic.to_string()
+        self.name.as_str().to_owned()
     }
 
     pub(crate) fn dispatch_mismatch(&self) -> DispatchError {
@@ -66,11 +123,15 @@ impl EventName {
                 #[cfg(feature = "experimental-foreign")]
                 {
                     DispatchError::RuntimeEventContractMismatch {
-                        event: self.semantic.to_string(),
+                        event: self.name.as_str().to_owned(),
                     }
                 }
                 #[cfg(not(feature = "experimental-foreign"))]
-                unreachable!("only foreign adapters construct dynamic Event names")
+                {
+                    DispatchError::EventContractMismatch {
+                        event: WireEvent::NAME,
+                    }
+                }
             }
         }
     }
@@ -82,40 +143,190 @@ impl EventName {
                 #[cfg(feature = "experimental-foreign")]
                 {
                     ListenerRegistrationError::RuntimeEventContractMismatch {
-                        event: self.semantic.to_string(),
+                        event: self.name.as_str().to_owned(),
                     }
                 }
                 #[cfg(not(feature = "experimental-foreign"))]
-                unreachable!("only foreign adapters construct dynamic Event names")
+                {
+                    ListenerRegistrationError::EventContractMismatch {
+                        event: WireEvent::NAME,
+                    }
+                }
             }
         }
     }
 }
 
 impl PartialEq for EventName {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.semantic == other.semantic && self.transient == other.transient
+        self.name == other.name && self.transient == other.transient
     }
 }
 
 impl Eq for EventName {}
 
 impl Hash for EventName {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.semantic.hash(state);
+        self.name.hash(state);
         self.transient.hash(state);
     }
 }
 
 impl fmt::Debug for EventName {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.semantic.fmt(formatter)
+        self.name.fmt(formatter)
     }
 }
 
 impl fmt::Display for EventName {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.semantic.fmt(formatter)
+        self.name.fmt(formatter)
+    }
+}
+
+/// Minimal, consumer-agnostic, zero-`serde` shared byte buffer for zero-copy
+/// wire event transport across native and foreign execution boundaries.
+#[derive(Clone)]
+pub enum WireBytes {
+    /// Reference-counted immutable byte slice.
+    Shared(Arc<[u8]>),
+    /// Foreign or custom-aligned owned byte buffer (e.g. 16-byte aligned or
+    /// library-lease-guarded buffers implementing `AsRef<[u8]> + Send + Sync`).
+    Owned(Arc<dyn AsRef<[u8]> + Send + Sync>),
+}
+
+impl WireBytes {
+    /// Borrow the underlying bytes without copying.
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Shared(bytes) => bytes,
+            Self::Owned(owner) => (**owner).as_ref(),
+        }
+    }
+}
+
+impl std::ops::Deref for WireBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for WireBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl fmt::Debug for WireBytes {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WireBytes")
+            .field("len", &self.as_slice().len())
+            .finish()
+    }
+}
+
+impl PartialEq for WireBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for WireBytes {}
+
+/// Opaque wire-encoded event envelope carried through `cordis-core`'s
+/// dual-dispatch seam without coupling `cordis-core` to any codec or `serde`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpaqueWirePayload {
+    /// Opaque codec bitmask; `cordis-core` never interprets individual bits.
+    pub codec: u8,
+    /// Zero-copy shared wire bytes.
+    pub bytes: WireBytes,
+    /// Optional opaque origin tag for cross-ABI attribution or loop detection.
+    pub origin_tag: Option<u64>,
+}
+
+/// Event contract marker for wire-lane listeners operating on [`OpaqueWirePayload`].
+pub struct WireEvent;
+
+impl Event for WireEvent {
+    const NAME: &'static str = "cordis/wire";
+    type Args = OpaqueWirePayload;
+    type Output = OpaqueWirePayload;
+}
+
+/// Reusable transcoding closures for mixed-lane (`Native` <-> `Wire`) waterfall
+/// chains. Closures are invoked lazily only at actual lane transitions.
+pub struct WireTranscoder<A, O> {
+    /// Encode native arguments into an opaque wire payload (`Native -> Wire`).
+    pub encode_args:
+        Arc<dyn Fn(&A) -> Result<OpaqueWirePayload, InvocationFailure> + Send + Sync>,
+    /// Decode an opaque wire payload into native arguments (`Wire -> Native`).
+    pub decode_args:
+        Arc<dyn Fn(OpaqueWirePayload) -> Result<A, InvocationFailure> + Send + Sync>,
+    /// Encode native output into an opaque wire payload (`Native -> Wire`).
+    pub encode_output:
+        Arc<dyn Fn(&O) -> Result<OpaqueWirePayload, InvocationFailure> + Send + Sync>,
+    /// Decode an opaque wire payload into native output (`Wire -> Native`).
+    pub decode_output:
+        Arc<dyn Fn(OpaqueWirePayload) -> Result<O, InvocationFailure> + Send + Sync>,
+}
+
+impl<A, O> Clone for WireTranscoder<A, O> {
+    fn clone(&self) -> Self {
+        Self {
+            encode_args: self.encode_args.clone(),
+            decode_args: self.decode_args.clone(),
+            encode_output: self.encode_output.clone(),
+            decode_output: self.decode_output.clone(),
+        }
+    }
+}
+
+impl<A, O> fmt::Debug for WireTranscoder<A, O> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("WireTranscoder(..)")
+    }
+}
+
+impl<A, O> WireTranscoder<A, O> {
+    /// Construct a reusable transcoder from four fallible closures.
+    pub fn new<EA, DA, EO, DO, Err>(
+        encode_args: EA,
+        decode_args: DA,
+        encode_output: EO,
+        decode_output: DO,
+    ) -> Self
+    where
+        EA: Fn(&A) -> Result<OpaqueWirePayload, Err> + Send + Sync + 'static,
+        DA: Fn(OpaqueWirePayload) -> Result<A, Err> + Send + Sync + 'static,
+        EO: Fn(&O) -> Result<OpaqueWirePayload, Err> + Send + Sync + 'static,
+        DO: Fn(OpaqueWirePayload) -> Result<O, Err> + Send + Sync + 'static,
+        Err: fmt::Display + 'static,
+    {
+        Self {
+            encode_args: Arc::new(move |args| {
+                encode_args(args).map_err(|error| InvocationFailure::returned(error.to_string()))
+            }),
+            decode_args: Arc::new(move |payload| {
+                decode_args(payload).map_err(|error| InvocationFailure::returned(error.to_string()))
+            }),
+            encode_output: Arc::new(move |output| {
+                encode_output(output)
+                    .map_err(|error| InvocationFailure::returned(error.to_string()))
+            }),
+            decode_output: Arc::new(move |payload| {
+                decode_output(payload)
+                    .map_err(|error| InvocationFailure::returned(error.to_string()))
+            }),
+        }
     }
 }
 
@@ -592,6 +803,16 @@ pub enum DispatchError {
     #[error("parallel event dispatch failed")]
     /// One or more claimed parallel-notification invocations failed.
     Parallel(ParallelFailures),
+    /// The incoming wire codec bit is not supported by the event bucket's live listeners.
+    #[error(
+        "wire codec {incoming_codec:#04x} is not supported by bucket codec mask {bucket_codec_mask:#04x}"
+    )]
+    WireCodecUnsupported {
+        /// Opaque incoming codec bitmask.
+        incoming_codec: u8,
+        /// Atomic bucket wire codec mask observed under the EventStore lock.
+        bucket_codec_mask: u8,
+    },
 }
 
 /// Listener registration failure.
@@ -621,4 +842,63 @@ pub type ErasedPayload = Box<dyn std::any::Any + Send>;
 
 pub(crate) fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     crate::contained::consume_panic_payload(payload, "listener panicked")
+}
+
+#[cfg(test)]
+mod c2_type_invariant_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::hash::DefaultHasher;
+
+    #[test]
+    fn event_name_repr_static_and_dynamic_have_identical_eq_and_hash() {
+        let static_repr = EventNameRepr::Static("cordis/test/event");
+        let dynamic_repr = EventNameRepr::Dynamic(Arc::from("cordis/test/event"));
+        assert_eq!(static_repr, dynamic_repr);
+
+        let hash_of = |value: &EventNameRepr| {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash_of(&static_repr), hash_of(&dynamic_repr));
+
+        // Static and Dynamic EventName keys collide identically in HashMap when
+        // transient matches, and remain distinct when transient differs.
+        let mut map = HashMap::new();
+        let dyn_key = EventName::dynamic("cordis/test/event".to_owned());
+        map.insert(dyn_key, 42usize);
+        let static_key = EventName::from_static("cordis/test/event");
+        assert_eq!(map.get(&static_key), Some(&42));
+    }
+
+    #[test]
+    fn wire_bytes_shared_and_owned_preserve_zero_copy_pointer_identity() {
+        let shared_buf: Arc<[u8]> = Arc::from([1u8, 2, 3, 4].as_slice());
+        let shared_ptr = shared_buf.as_ptr();
+        let wire_shared = WireBytes::Shared(shared_buf);
+        let wire_shared_clone = wire_shared.clone();
+        assert_eq!(wire_shared.as_ptr(), shared_ptr);
+        assert_eq!(wire_shared_clone.as_ptr(), shared_ptr);
+        assert_eq!(&*wire_shared, &[1, 2, 3, 4]);
+
+        #[repr(align(16))]
+        struct Aligned16([u8; 16]);
+        impl AsRef<[u8]> for Aligned16 {
+            fn as_ref(&self) -> &[u8] {
+                &self.0[..4]
+            }
+        }
+
+        let aligned = Arc::new(Aligned16([
+            1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]));
+        let aligned_ptr = aligned.0.as_ptr();
+        let wire_owned = WireBytes::Owned(aligned);
+        let wire_owned_clone = wire_owned.clone();
+        assert_eq!(wire_owned.as_ptr(), aligned_ptr);
+        assert_eq!(wire_owned_clone.as_ptr(), aligned_ptr);
+        assert_eq!(wire_owned.as_ptr() as usize % 16, 0);
+        assert_eq!(wire_shared, wire_owned);
+    }
 }

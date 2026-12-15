@@ -361,9 +361,10 @@ pub mod event {
     pub use crate::events::{
         DispatchError, DispatchOutcomeKind, Event, EventOperation, InvocationFailure,
         InvocationFailureKind, Listener, ListenerOptions, ListenerRegistration,
-        ListenerRegistrationError, ListenerRegistrationId, ListenerRole, Next, ParallelFailures,
-        QueryOutcome, Routing, Scope, StatefulCallback, around, mapper, mapper_sync, observer,
-        observer_sync, responder, responder_sync, with_state,
+        ListenerRegistrationError, ListenerRegistrationId, ListenerRole, Next, OpaqueWirePayload,
+        ParallelFailures, QueryOutcome, Routing, Scope, StatefulCallback, WireBytes, WireEvent,
+        WireTranscoder, around, mapper, mapper_sync, observer, observer_sync, responder,
+        responder_sync, with_state,
     };
     #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
     pub use crate::events::{
