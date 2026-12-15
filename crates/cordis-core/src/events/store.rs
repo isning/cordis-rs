@@ -164,12 +164,11 @@ impl EventContract {
 /// Coexisting per-`EventName` lane contract bindings.
 ///
 /// Native `(Args, Output)` `TypeId` contracts validate against `native` and
-/// coexist with `wire_enabled` on the same `EventName`. Legacy `Portable`
-/// packet contracts remain mutually exclusive with `native`.
+/// always coexist with wire listeners/dispatches on the same `EventName`.
+/// Legacy `Portable` packet contracts remain mutually exclusive with `native`.
 #[derive(Clone, Default, PartialEq, Eq)]
 struct EventContractBinding {
     native: Option<NativeEventContract>,
-    wire_enabled: bool,
     #[cfg(feature = "experimental-foreign")]
     portable: Option<(
         crate::service::PortableContract,
@@ -201,21 +200,14 @@ impl EventContractBinding {
 
     fn matches(&self, contract: &EventContract) -> bool {
         match contract {
-            EventContract::Native(native) => {
+            EventContract::Native(native) | EventContract::Dual(native) => {
                 #[cfg(feature = "experimental-foreign")]
                 if self.portable.is_some() {
                     return false;
                 }
                 self.native.as_ref() == Some(native)
             }
-            EventContract::Wire => self.wire_enabled,
-            EventContract::Dual(native) => {
-                #[cfg(feature = "experimental-foreign")]
-                if self.portable.is_some() {
-                    return false;
-                }
-                self.wire_enabled && self.native.as_ref() == Some(native)
-            }
+            EventContract::Wire => true,
             #[cfg(feature = "experimental-foreign")]
             EventContract::Portable { args, output } => {
                 self.native.is_none()
@@ -232,16 +224,10 @@ impl EventContractBinding {
             return Err(());
         }
         match contract {
-            EventContract::Native(native) => {
+            EventContract::Native(native) | EventContract::Dual(native) => {
                 self.native = Some(native.clone());
             }
-            EventContract::Wire => {
-                self.wire_enabled = true;
-            }
-            EventContract::Dual(native) => {
-                self.native = Some(native.clone());
-                self.wire_enabled = true;
-            }
+            EventContract::Wire => {}
             #[cfg(feature = "experimental-foreign")]
             EventContract::Portable { args, output } => {
                 self.portable = Some((args.clone(), output.clone()));
@@ -573,6 +559,9 @@ impl EventStore {
         name: &EventName,
         contract: &EventContract,
     ) -> Result<(), ()> {
+        if matches!(contract, EventContract::Wire) {
+            return Ok(());
+        }
         match state.contracts.get_mut(name) {
             Some(bound) => bound.bind(contract),
             None => {
@@ -910,6 +899,17 @@ impl EventStore {
         // 1. Read fast path
         {
             let state = self.state.read();
+            if matches!(contract, EventContract::Wire) {
+                return Self::validate_and_snapshot(
+                    state.hooks.get(name),
+                    &state.prefix_hooks,
+                    name.as_str(),
+                    routing,
+                    operation,
+                    selection,
+                    incoming_codec_bit,
+                );
+            }
             if let Some(bound) = state.contracts.get(name) {
                 if bound.conflicts(contract) {
                     return Err(name.dispatch_mismatch());

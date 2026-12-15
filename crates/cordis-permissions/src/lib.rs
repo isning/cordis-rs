@@ -858,6 +858,7 @@ pub fn normalize_permission_id_cow(perm_id: &str) -> Cow<'_, str> {
         "net.https" => Cow::Borrowed("net:https"),
         "net.private" => Cow::Borrowed("net:private"),
         "sys.exec" => Cow::Borrowed("sys:exec"),
+        "sys.native-load" => Cow::Borrowed("sys:native-load"),
         other => {
             if let Some(action) = other.strip_prefix("service.")
                 && !action.is_empty()
@@ -2535,5 +2536,38 @@ mod interning_tests {
             !cache_has_entry,
             "SharedPermissionRules::drop must reclaim its weak cache entry"
         );
+    }
+
+    #[test]
+    fn sys_native_load_dot_alias_normalizes_and_blocks_native_load() {
+        assert_eq!(normalize_permission_id("sys.native-load"), "sys:native-load");
+        assert!(matches!(
+            normalize_permission_id_cow("sys:native-load"),
+            Cow::Borrowed("sys:native-load")
+        ));
+
+        let entitlements = PermissionEntitlements::default();
+        let mut policy = PermissionPolicyConfig::default();
+        policy.preset = PermissionPreset::Trusted;
+        policy.deny.insert("sys.native-load".to_owned());
+
+        let dirs = ContainerDirs {
+            data_dir: PathBuf::from("/tmp/cordis-native-deny/data"),
+            cache_dir: PathBuf::from("/tmp/cordis-native-deny/cache"),
+            tmp_dir: PathBuf::from("/tmp/cordis-native-deny/tmp"),
+        };
+        let grant = PermissionGrant::compile(
+            "org.invariant.native-deny",
+            &entitlements,
+            None,
+            &policy,
+            dirs,
+        )
+        .expect("compile grant");
+        assert!(grant.denied_permissions.contains("sys:native-load"));
+
+        let checker = PermissionChecker::new(grant);
+        assert!(checker.check_permission("sys:native-load").is_err());
+        assert!(checker.check_permission("sys.native-load").is_err());
     }
 }

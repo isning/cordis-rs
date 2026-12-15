@@ -1271,6 +1271,98 @@ impl ServiceStore {
     }
 
     #[cfg(feature = "internal-api")]
+    fn prepare_and_set_multi_lane(
+        &self,
+        key: RealmKey,
+        name: &ServiceName,
+        occurrence: &ServiceOccurrenceId,
+        owner: &Weak<Fiber>,
+        owner_generation: Option<&crate::fiber::GenerationId>,
+        payload: MultiLanePayload,
+    ) -> std::result::Result<(), MultiLaneSetError> {
+        if payload.is_empty() {
+            return Err(MultiLaneSetError::EmptyPayload {
+                service: name.clone(),
+            });
+        }
+        let Some(owner_fiber) = owner.upgrade() else {
+            return Err(MultiLaneSetError::MutationClosed {
+                service: name.clone(),
+            });
+        };
+        let mut resolved_gen: Option<crate::fiber::GenerationId> = owner_generation.cloned();
+        let mut resolve_gen = || -> std::result::Result<crate::fiber::GenerationId, MultiLaneSetError> {
+            if let Some(gen_id) = &resolved_gen {
+                return Ok(gen_id.clone());
+            }
+            let gen_id = owner_fiber
+                .capture_generation()
+                .map_err(|_| MultiLaneSetError::MutationClosed {
+                    service: name.clone(),
+                })?;
+            resolved_gen = Some(gen_id.clone());
+            Ok(gen_id)
+        };
+        if let Some((ref contract, ref value)) = payload.executor_local {
+            if value.contract() != contract {
+                return Err(MultiLaneSetError::ContractMismatch {
+                    service: name.clone(),
+                });
+            }
+            if value.validate().is_err() {
+                return Err(MultiLaneSetError::StaleExecutorLocalValue {
+                    service: name.clone(),
+                });
+            }
+            let expected_gen = resolve_gen()?;
+            if !Weak::ptr_eq(&value.owner, owner) || value.owner_generation != expected_gen {
+                return Err(MultiLaneSetError::ExecutorLocalValueGenerationMismatch {
+                    service: name.clone(),
+                });
+            }
+        }
+        #[cfg(feature = "experimental-foreign")]
+        let portable_slot = match payload.portable {
+            Some(lane) => {
+                let gen_id = resolve_gen()?;
+                let domain = owner_fiber
+                    .portable_execution_domain(&gen_id)
+                    .map_err(|_| MultiLaneSetError::MutationClosed {
+                        service: name.clone(),
+                    })?
+                    .ok_or(MultiLaneSetError::ExecutionDomainUnbound)?;
+                Some(PortableLaneSlot {
+                    contract: lane.contract,
+                    codec_mask: lane.codec_mask,
+                    domain,
+                    endpoint: lane.endpoint,
+                })
+            }
+            None => None,
+        };
+        match self.set_multi_lane(
+            key,
+            name,
+            occurrence,
+            owner,
+            owner_generation,
+            payload.native,
+            payload.executor_local,
+            #[cfg(feature = "experimental-foreign")]
+            portable_slot,
+        ) {
+            Ok(replaced) => {
+                drop(replaced);
+                Ok(())
+            }
+            Err((error, rejected)) => {
+                drop(rejected);
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(feature = "internal-api")]
     #[allow(clippy::too_many_arguments)]
     fn set_multi_lane(
         &self,
@@ -3495,87 +3587,14 @@ impl MultiLaneServicePublication {
     /// Atomically replace all provided lanes in this exact publication occurrence
     /// under a single write lock, preserving occurrence identity.
     pub fn set(&self, payload: MultiLanePayload) -> std::result::Result<(), MultiLaneSetError> {
-        if payload.is_empty() {
-            return Err(MultiLaneSetError::EmptyPayload {
-                service: self.name.clone(),
-            });
-        }
-        let Some(owner_fiber) = self.owner.upgrade() else {
-            return Err(MultiLaneSetError::MutationClosed {
-                service: self.name.clone(),
-            });
-        };
-        if let Some((ref contract, ref value)) = payload.executor_local {
-            if value.contract() != contract {
-                return Err(MultiLaneSetError::ContractMismatch {
-                    service: self.name.clone(),
-                });
-            }
-            if value.validate().is_err() {
-                return Err(MultiLaneSetError::StaleExecutorLocalValue {
-                    service: self.name.clone(),
-                });
-            }
-            let expected_gen = match &self.owner_generation {
-                Some(gen_id) => gen_id.clone(),
-                None => owner_fiber
-                    .capture_generation()
-                    .map_err(|_| MultiLaneSetError::MutationClosed {
-                        service: self.name.clone(),
-                    })?,
-            };
-            if !Weak::ptr_eq(&value.owner, &self.owner) || value.owner_generation != expected_gen {
-                return Err(MultiLaneSetError::ExecutorLocalValueGenerationMismatch {
-                    service: self.name.clone(),
-                });
-            }
-        }
-        #[cfg(feature = "experimental-foreign")]
-        let portable_slot = match payload.portable {
-            Some(lane) => {
-                let gen_id = match &self.owner_generation {
-                    Some(gen_id) => gen_id.clone(),
-                    None => owner_fiber
-                        .capture_generation()
-                        .map_err(|_| MultiLaneSetError::MutationClosed {
-                            service: self.name.clone(),
-                        })?,
-                };
-                let domain = owner_fiber
-                    .portable_execution_domain(&gen_id)
-                    .map_err(|_| MultiLaneSetError::MutationClosed {
-                        service: self.name.clone(),
-                    })?
-                    .ok_or(MultiLaneSetError::ExecutionDomainUnbound)?;
-                Some(PortableLaneSlot {
-                    contract: lane.contract,
-                    codec_mask: lane.codec_mask,
-                    domain,
-                    endpoint: lane.endpoint,
-                })
-            }
-            None => None,
-        };
-        match self.root.services.set_multi_lane(
+        self.root.services.prepare_and_set_multi_lane(
             self.key,
             &self.name,
             &self.occurrence,
             &self.owner,
             self.owner_generation.as_ref(),
-            payload.native,
-            payload.executor_local,
-            #[cfg(feature = "experimental-foreign")]
-            portable_slot,
-        ) {
-            Ok(replaced) => {
-                drop(replaced);
-                Ok(())
-            }
-            Err((error, rejected)) => {
-                drop(rejected);
-                Err(error)
-            }
-        }
+            payload,
+        )
     }
 
     /// Consume this authority and remove only its exact multi-lane occurrence.
@@ -3626,56 +3645,14 @@ impl<S: Service> ServicePublication<S> {
         payload: MultiLanePayload,
     ) -> std::result::Result<(), MultiLaneSetError> {
         let name = ServiceName::from(S::NAME);
-        if payload.is_empty() {
-            return Err(MultiLaneSetError::EmptyPayload { service: name });
-        }
-        #[cfg_attr(not(feature = "experimental-foreign"), allow(unused_variables))]
-        let Some(owner_fiber) = self.owner.upgrade() else {
-            return Err(MultiLaneSetError::MutationClosed { service: name });
-        };
-        #[cfg(feature = "experimental-foreign")]
-        let portable_slot = match payload.portable {
-            Some(lane) => {
-                let gen_id = owner_fiber
-                    .capture_generation()
-                    .map_err(|_| MultiLaneSetError::MutationClosed {
-                        service: name.clone(),
-                    })?;
-                let domain = owner_fiber
-                    .portable_execution_domain(&gen_id)
-                    .map_err(|_| MultiLaneSetError::MutationClosed {
-                        service: name.clone(),
-                    })?
-                    .ok_or(MultiLaneSetError::ExecutionDomainUnbound)?;
-                Some(PortableLaneSlot {
-                    contract: lane.contract,
-                    codec_mask: lane.codec_mask,
-                    domain,
-                    endpoint: lane.endpoint,
-                })
-            }
-            None => None,
-        };
-        match self.root.services.set_multi_lane(
+        self.root.services.prepare_and_set_multi_lane(
             self.key,
             &name,
             &self.occurrence,
             &self.owner,
             None,
-            payload.native,
-            payload.executor_local,
-            #[cfg(feature = "experimental-foreign")]
-            portable_slot,
-        ) {
-            Ok(replaced) => {
-                drop(replaced);
-                Ok(())
-            }
-            Err((error, rejected)) => {
-                drop(rejected);
-                Err(error)
-            }
-        }
+            payload,
+        )
     }
 }
 
