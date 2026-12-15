@@ -2391,11 +2391,22 @@ impl Context {
                         HookLane::WireOnly { codec_mask, .. } => {
                             (CarrierLane::Wire, LaneSelect::Wire, Some(*codec_mask))
                         }
-                        // Dual hooks stay in the current carrier lane with 0 transcoding!
+                        // Dual hooks stay in the current carrier lane with 0 transcoding when
+                        // the incoming wire codec is supported, and fall back to their native
+                        // lane otherwise.
                         HookLane::Dual { codec_mask, .. } => match carrier.lane {
                             CarrierLane::Native => (CarrierLane::Native, LaneSelect::Native, None),
                             CarrierLane::Wire => {
-                                (CarrierLane::Wire, LaneSelect::Wire, Some(*codec_mask))
+                                let incoming_codec = carrier
+                                    .payload
+                                    .downcast_ref::<OpaqueWirePayload>()
+                                    .expect("Wire lane carries OpaqueWirePayload")
+                                    .codec;
+                                if (*codec_mask & incoming_codec) != 0 {
+                                    (CarrierLane::Wire, LaneSelect::Wire, Some(*codec_mask))
+                                } else {
+                                    (CarrierLane::Native, LaneSelect::Native, None)
+                                }
                             }
                         },
                     };
@@ -2481,40 +2492,51 @@ impl Context {
                             }
                         }
                     } else {
-                        if !claim_entry::<E>(&root, &event, &hook) {
-                            drop_unclaimed_entries(&logger, std::iter::once(hook));
-                            return downstream(carrier).await;
-                        }
                         match carrier.lane {
-                            CarrierLane::Native => carrier.payload,
-                            CarrierLane::Wire => {
-                                let wire = *carrier
-                                    .payload
-                                    .downcast::<OpaqueWirePayload>()
-                                    .expect("Wire carrier carries OpaqueWirePayload");
-                                match (step_transcoder.decode_args)(wire) {
-                                    Ok(native) => Box::new(native),
-                                    Err(f) => {
-                                        let mut failure = f.correlate(hook.id.clone());
-                                        drop_unclaimed_entries(&logger, std::iter::once(hook));
-                                        uncalled.begin();
-                                        let tail_panic = std::panic::catch_unwind(
-                                            AssertUnwindSafe(|| drop(downstream)),
-                                        )
-                                        .err();
-                                        for diagnostic in uncalled
-                                            .finish()
-                                            .into_iter()
-                                            .chain(tail_panic.map(panic_message))
-                                        {
-                                            failure.diagnostic.push_str(
-                                                "; uncalled waterfall continuation destruction panicked: ",
-                                            );
-                                            failure.diagnostic.push_str(&diagnostic);
-                                        }
-                                        return Err(DispatchError::Invocation(failure));
-                                    }
+                            CarrierLane::Native => {
+                                if !claim_entry::<E>(&root, &event, &hook) {
+                                    drop_unclaimed_entries(&logger, std::iter::once(hook));
+                                    return downstream(carrier).await;
                                 }
+                                carrier.payload
+                            }
+                            CarrierLane::Wire => {
+                                let native = {
+                                    let wire = carrier
+                                        .payload
+                                        .downcast_ref::<OpaqueWirePayload>()
+                                        .expect("Wire carrier carries OpaqueWirePayload")
+                                        .clone();
+                                    match (step_transcoder.decode_args)(wire) {
+                                        Ok(native) => native,
+                                        Err(f) => {
+                                            let mut failure = f.correlate(hook.id.clone());
+                                            drop_unclaimed_entries(&logger, std::iter::once(hook));
+                                            uncalled.begin();
+                                            let tail_panic = std::panic::catch_unwind(
+                                                AssertUnwindSafe(|| drop(downstream)),
+                                            )
+                                            .err();
+                                            for diagnostic in uncalled
+                                                .finish()
+                                                .into_iter()
+                                                .chain(tail_panic.map(panic_message))
+                                            {
+                                                failure.diagnostic.push_str(
+                                                    "; uncalled waterfall continuation destruction panicked: ",
+                                                );
+                                                failure.diagnostic.push_str(&diagnostic);
+                                            }
+                                            return Err(DispatchError::Invocation(failure));
+                                        }
+                                    }
+                                };
+                                if !claim_entry::<E>(&root, &event, &hook) {
+                                    drop(native);
+                                    drop_unclaimed_entries(&logger, std::iter::once(hook));
+                                    return downstream(carrier).await;
+                                }
+                                Box::new(native)
                             }
                         }
                     };
