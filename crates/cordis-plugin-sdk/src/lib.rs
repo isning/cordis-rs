@@ -5541,7 +5541,9 @@ fn select_portable_event_codec(mask: u8) -> u8 {
 #[cfg(not(target_arch = "wasm32"))]
 fn fallback_portable_event_codec(refreshed_mask: u8, previous_codec: u8) -> u8 {
     use cordis_plugin_abi::c_abi_v1;
-    if refreshed_mask & c_abi_v1::CODEC_BIT_POSTCARD != 0
+    if refreshed_mask & c_abi_v1::CODEC_BIT_RKYV != 0 && previous_codec != c_abi_v1::CODEC_RKYV {
+        c_abi_v1::CODEC_RKYV
+    } else if refreshed_mask & c_abi_v1::CODEC_BIT_POSTCARD != 0
         && previous_codec != c_abi_v1::CODEC_POSTCARD
     {
         c_abi_v1::CODEC_POSTCARD
@@ -6956,4 +6958,21 @@ mod tests {
             ]
         );
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn fallback_portable_event_codec_selects_rkyv_when_refreshed_mask_is_rkyv_only() {
+        use cordis_plugin_abi::c_abi_v1;
+        assert_eq!(
+            fallback_portable_event_codec(c_abi_v1::CODEC_BIT_RKYV, c_abi_v1::CODEC_POSTCARD),
+            c_abi_v1::CODEC_RKYV
+        );
+        assert_eq!(
+            fallback_portable_event_codec(
+                c_abi_v1::CODEC_BIT_RKYV | c_abi_v1::CODEC_BIT_POSTCARD,
+                c_abi_v1::CODEC_RKYV
+            ),
+            c_abi_v1::CODEC_POSTCARD
+        );
+    }
+
 }
