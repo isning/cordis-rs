@@ -1452,9 +1452,16 @@ impl<S: CordisServiceBound> ServicePublicationHandle<S> {
                 if removed.swap(true, std::sync::atomic::Ordering::AcqRel) {
                     return Ok(());
                 }
-                crate::wasm_host::unregister_service_callback(callback_id);
-                crate::wasm_host::unpublish_service(pub_id)
-                    .map_err(|e| ServiceError::Bridge(e.to_string()))
+                match crate::wasm_host::unpublish_service(pub_id) {
+                    Ok(()) => {
+                        crate::wasm_host::unregister_service_callback(callback_id);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        removed.store(false, std::sync::atomic::Ordering::Release);
+                        Err(ServiceError::Bridge(e.to_string()))
+                    }
+                }
             }
         }
     }
@@ -3399,12 +3406,18 @@ impl Context {
                     return None;
                 }
                 let ctx_id = ctx_handle.handle_id().ok()?;
-                let consumer_codecs = [
+                let consumer_codecs: Vec<WireCodec> = [
                     WireCodec::Rkyv,
                     WireCodec::Postcard,
                     WireCodec::Cbor,
                     WireCodec::Json,
-                ];
+                ]
+                .into_iter()
+                .filter(|c| (S::PORTABLE_CODEC_MASK & c.to_bit()) != 0)
+                .collect();
+                if consumer_codecs.is_empty() {
+                    return None;
+                }
                 let codec = crate::wasm_host::negotiate_service_codec(
                     ctx_id,
                     S::SERVICE_NAME,
@@ -3486,8 +3499,11 @@ impl Context {
                 }
             }
             #[cfg(target_arch = "wasm32")]
-            ContextBackend::Wasm { .. } => {
-                let id = crate::wasm_host::new_service_realm().unwrap_or(0);
+            ContextBackend::Wasm { ctx_handle } => {
+                let id = ctx_handle
+                    .handle_id()
+                    .and_then(|_| crate::wasm_host::new_service_realm())
+                    .unwrap_or(0);
                 SdkServiceRealm::from_wasm(id)
             }
         }

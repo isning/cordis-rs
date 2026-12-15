@@ -2123,12 +2123,13 @@ impl wit_host::Host for WasmStoreState {
             HANDLE_KIND_SCOPE => {
                 self.scope_handles.lock().remove(&handle_id);
             }
-            HANDLE_KIND_DERIVED_CONTEXT | _ => {
+            HANDLE_KIND_DERIVED_CONTEXT => {
                 if self.derived_contexts.lock().remove(&handle_id).is_some() {
                     self.derived_context_count.fetch_sub(1, Ordering::AcqRel);
                     self.codec_cache.invalidate_realm(handle_id);
                 }
             }
+            _ => {}
         }
         Ok(())
     }
@@ -2148,6 +2149,15 @@ impl wit_host::Host for WasmStoreState {
         match reg.open_wire_stream(&self.context, initial_credit, limits) {
             Ok((tx_handle, rx_handle)) => {
                 let mut open = self.open_streams.lock();
+                if self.stream_cancelled.load(Ordering::Acquire) {
+                    drop(open);
+                    let _ = reg.close(rx_handle);
+                    let _ = reg.close(tx_handle);
+                    return Ok(Err(plugin_err(
+                        "cordis/stale-generation",
+                        "plugin generation is closed",
+                    )));
+                }
                 open.retain(|&(tx, rx)| reg.is_live(tx) || reg.is_live(rx));
                 open.push((tx_handle, rx_handle));
                 Ok(Ok(WitStreamPair {
@@ -3574,6 +3584,11 @@ impl ForeignInstance for WasmComponentInstance {
                 let mut guard = self.live_slot.lock().await;
                 std::mem::replace(&mut *guard, WasmSlotState::Closed)
             };
+            let late_streams = std::mem::take(&mut *self.open_streams.lock());
+            for (tx_handle, rx_handle) in late_streams {
+                let _ = reg.close(rx_handle);
+                let _ = reg.close(tx_handle);
+            }
             if let WasmSlotState::Live(mut live) = slot_state {
                 let _exec_permit = self.execution_semaphore.acquire().await.ok();
                 refill_store_quotas(

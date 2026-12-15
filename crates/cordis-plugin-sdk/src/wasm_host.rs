@@ -269,10 +269,45 @@ pub fn register_sync_cleanup(cleanup: Box<dyn FnOnce() + Send>) {
 }
 
 fn block_on_wasm<F: std::future::Future>(fut: F) -> PluginResult<F::Output> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .map_err(|e| PluginError::with_code("cordis/wasm-runtime", e.to_string()))?;
-    Ok(rt.block_on(fut))
+    if tokio::runtime::Handle::try_current().is_err() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(|e| PluginError::with_code("cordis/wasm-runtime", e.to_string()))?;
+        return Ok(rt.block_on(fut));
+    }
+    // Re-entrant guest callback while already inside a Tokio runtime:
+    // poll synchronously with a wake-tracking waker instead of nesting `block_on`.
+    struct FlagWaker(std::sync::atomic::AtomicBool);
+    impl std::task::Wake for FlagWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+        fn wake_by_ref(self: &std::sync::Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let flag = std::sync::Arc::new(FlagWaker(std::sync::atomic::AtomicBool::new(false)));
+    let waker = std::task::Waker::from(std::sync::Arc::clone(&flag));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(fut);
+    for _ in 0..65_536 {
+        flag.0.store(false, std::sync::atomic::Ordering::Release);
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(out) => return Ok(out),
+            std::task::Poll::Pending => {
+                if !flag.0.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(PluginError::with_code(
+                        "cordis/wasm-reentrant-pending",
+                        "re-entrant wasm32 callback yielded pending without synchronous readiness",
+                    ));
+                }
+            }
+        }
+    }
+    Err(PluginError::with_code(
+        "cordis/wasm-reentrant-pending",
+        "re-entrant wasm32 callback exceeded synchronous poll budget",
+    ))
 }
 
 /// Dispatch an incoming WIT `guest::invoke-service` call asynchronously.

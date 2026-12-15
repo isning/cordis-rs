@@ -991,6 +991,34 @@ where
         }
     }
 
+    fn close_raw_rx_handle(ctx: &Context, rx_handle: u64) {
+        if rx_handle == 0 {
+            return;
+        }
+        match &ctx.backend {
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            ContextBackend::Core { inner, .. } => {
+                if let Ok(bridge) =
+                    inner.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                {
+                    let _ = bridge.ops().stream_close(inner, rx_handle);
+                }
+            }
+            #[cfg(all(feature = "host-static", target_arch = "wasm32"))]
+            ContextBackend::Core { .. } => {}
+            #[cfg(not(target_arch = "wasm32"))]
+            ContextBackend::Stabby(host) => {
+                if let Some(vtable) = unsafe { crate::host_vtable(host) } {
+                    let _ = (vtable.stream_close)(host.host_data, rx_handle);
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            ContextBackend::Wasm { .. } => {
+                let _ = crate::wasm_host::stream_close(rx_handle);
+            }
+        }
+    }
+
     /// Reconstruct a consumer-generation-bound [`CordisStreamRx<T>`] from a
     /// transferred [`CordisStreamWireHandle`].
     pub fn from_wire_handle(
@@ -1003,12 +1031,6 @@ where
                 "received null stream receiver handle",
             ));
         }
-        let codec = WireCodec::from_abi_tag(handle.codec).ok_or_else(|| {
-            PluginError::with_code(
-                "cordis/codec-unsupported",
-                format!("unsupported stream wire codec tag {}", handle.codec),
-            )
-        })?;
         let ctx = match ctx {
             Some(c) => c,
             None => {
@@ -1026,6 +1048,13 @@ where
                     Context::from_wasm_root()
                 }
             }
+        };
+        let Some(codec) = WireCodec::from_abi_tag(handle.codec) else {
+            Self::close_raw_rx_handle(&ctx, handle.rx_handle);
+            return Err(PluginError::with_code(
+                "cordis/codec-unsupported",
+                format!("unsupported stream wire codec tag {}", handle.codec),
+            ));
         };
         match ctx.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
@@ -1056,7 +1085,10 @@ where
             }),
             #[cfg(target_arch = "wasm32")]
             ContextBackend::Wasm { ctx_handle } => {
-                let _ = ctx_handle.handle_id()?;
+                if let Err(err) = ctx_handle.handle_id() {
+                    let _ = crate::wasm_host::stream_close(handle.rx_handle);
+                    return Err(err);
+                }
                 Ok(Self {
                     backend: StreamRxBackend::Wasm {
                         rx_handle: handle.rx_handle,
@@ -1151,9 +1183,18 @@ where
     fn from_abi(abi: Self::Abi) -> Self {
         match abi.status {
             cordis_plugin_abi::stabby_v1::AbiStatus::Ok => {
+                let Ok(codec) = u8::try_from(abi.tx_handle) else {
+                    if let Some(ctx) = current_stream_consumer_context() {
+                        Self::close_raw_rx_handle(&ctx, abi.rx_handle);
+                    }
+                    return Self::errored(PluginError::with_code(
+                        "cordis/codec-unsupported",
+                        format!("stream wire codec tag {} out of u8 range", abi.tx_handle),
+                    ));
+                };
                 let handle = CordisStreamWireHandle {
                     rx_handle: abi.rx_handle,
-                    codec: abi.tx_handle as u8,
+                    codec,
                 };
                 match Self::from_wire_handle(None, handle) {
                     Ok(rx) => rx,
