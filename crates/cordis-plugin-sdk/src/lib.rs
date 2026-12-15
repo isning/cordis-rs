@@ -2034,6 +2034,7 @@ impl PortableTransport for WasmPortableTransport {
 #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
 struct CoreBridgePortableTransport {
     ctx: cordis_core::Context,
+    tasks: Arc<TaskScopeInner>,
     bridge: cordis_plugin_abi::core_bridge::NativeBridgeService,
     service_name: String,
     codec: WireCodec,
@@ -2098,7 +2099,12 @@ impl PortableTransport for CoreBridgePortableTransport {
     }
 
     fn stream_context(&self) -> Option<Context> {
-        Some(Context::from_core(self.ctx.clone()))
+        Some(Context {
+            backend: ContextBackend::Core {
+                inner: self.ctx.clone(),
+                tasks: Arc::clone(&self.tasks),
+            },
+        })
     }
 }
 
@@ -3322,7 +3328,9 @@ impl Context {
     pub fn try_service<S: CordisServiceBound>(&self) -> Option<Arc<S>> {
         match &self.backend {
             #[cfg(feature = "host-static")]
-            ContextBackend::Core { inner, .. } => {
+            ContextBackend::Core { inner, tasks } => {
+                #[cfg(target_arch = "wasm32")]
+                let _ = tasks;
                 if let Ok(svc) = inner.try_service::<S>() {
                     return Some(svc);
                 }
@@ -3350,6 +3358,7 @@ impl Context {
                             let transport: Arc<dyn PortableTransport> =
                                 Arc::new(CoreBridgePortableTransport {
                                     ctx: inner.clone(),
+                                    tasks: Arc::clone(tasks),
                                     bridge: (*bridge).clone(),
                                     service_name: S::SERVICE_NAME.to_owned(),
                                     codec,
@@ -3441,7 +3450,7 @@ impl Context {
     pub fn try_dynamic_portable_service(&self, service_name: &str) -> Option<DynamicPortableClient> {
         match &self.backend {
             #[cfg(feature = "host-static")]
-            ContextBackend::Core { inner, .. } => {
+            ContextBackend::Core { inner, tasks } => {
                 let bridge = inner
                     .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
                     .ok()?;
@@ -3452,6 +3461,7 @@ impl Context {
                     codec,
                     transport: Arc::new(CoreBridgePortableTransport {
                         ctx: inner.clone(),
+                        tasks: Arc::clone(tasks),
                         bridge: (*bridge).clone(),
                         service_name: service_name.to_owned(),
                         codec,
