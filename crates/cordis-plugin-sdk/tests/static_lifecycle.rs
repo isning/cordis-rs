@@ -1,4 +1,5 @@
 //! Static lifecycle tests for `cordis-plugin-sdk` and `#[cordis_plugin]`.
+#![cfg(feature = "host-static")]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

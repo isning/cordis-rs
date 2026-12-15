@@ -1,5 +1,7 @@
-error: expected `trait`
- --> tests/ui/08_cordis_service_non_trait.rs:4:5
+error: #[cordis_service] can only be applied to a trait
+ --> tests/ui/08_cordis_service_non_trait.rs:3:1
   |
-4 | pub struct NotATrait;
-  |     ^^^^^^
+3 | #[cordis_service(name = "bad")]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `cordis_service` (in Nightly builds, run with -Z macro-backtrace for more info)

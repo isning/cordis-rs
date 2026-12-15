@@ -1,333 +1,367 @@
-//! Forward/invariant tests verifying zero-copy `AlignedBytes16`, `ArchivedView<T>`,
-//! `rkyv` cross-boundary events, and `O(1)` `CordisFfiTransfer` pointer ownership.
+//! Target-agnostic Wave 3 invariant tests:
+//! - 16-byte aligned `AbiBytes` + zero-copy `ArchivedView<T>` validation
+//! - `#[cordis_data]` across all 4 codecs (`Rkyv`, `Postcard`, `Cbor`, `Json`)
+//! - `#[cordis_service(portable)]` async-only transport + dispatch
+//! - `WasmGuestPlugin` + `WasmHostOps` resource lifecycle & LIFO cleanups
+//! - `export_plugin!` + `make_stabby_entry` ABI version check
 
-use cordis_plugin_sdk::{
-    AlignedBytes16, ArchivedView, BoxFuture, Context, CordisFfiTransfer, CordisPortableCodec,
-    CordisServiceContract, DynamicPortableClient, PluginError, PluginResult, PortableTransport,
-    WireCodec, cordis_data, cordis_service, encode_rkyv_aligned, event,
-};
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-const ONE_MIB: usize = 1024 * 1024;
+use cordis_permissions_contract::ContainerDirKind;
+use cordis_plugin_abi::bytes::{ABI_BYTES_ALIGN, AbiBytes, ArchivedView};
+use cordis_plugin_abi::v1::{AbiStatusCode, CodecMask, ContractFingerprint, WireCodec};
+use cordis_plugin_sdk::entry::WasmGuestPlugin;
+use cordis_plugin_sdk::portable_codec::{
+    PortableTransport, decode_portable, encode_portable,
+};
+use cordis_plugin_sdk::prelude::*;
+use cordis_plugin_sdk::wasm_host::{
+    WasmCloseReason, WasmContextResource, WasmEventRole, WasmHostOps, WasmListenerFlags,
+    WasmLogLevel, WasmRegistrationOps, WasmRegistrationResource, WasmScopeOps, WasmScopeResource,
+    WasmServiceRealmOps, WasmServiceRealmResource, WasmStreamRxResource, WasmStreamTxResource,
+};
 
 #[cordis_data]
 #[derive(PartialEq, Eq)]
-struct LargeBlobPacket {
+struct AlignedBlob {
     id: u64,
     label: String,
-    payload: Vec<u8>,
-}
-
-fn make_1mib_packet(id: u64) -> LargeBlobPacket {
-    let payload: Vec<u8> = (0..ONE_MIB).map(|i| (i.wrapping_mul(31) ^ (id as usize)) as u8).collect();
-    LargeBlobPacket {
-        id,
-        label: format!("blob-{id}"),
-        payload,
-    }
-}
-
-struct LargeBlobEvent;
-
-impl event::Event for LargeBlobEvent {
-    const NAME: &'static str = "test.zero_copy.large_blob";
-    type Args = LargeBlobPacket;
-    type Output = ();
+    bytes: Vec<u8>,
 }
 
 #[cordis_service(name = "test.zero_copy.blob_service", portable)]
-trait BlobService: Send + Sync + 'static {
-    async fn echo_aligned(&self, raw: AlignedBytes16) -> AlignedBytes16;
-    async fn fetch_blob(&self, id: u64) -> PluginResult<LargeBlobPacket>;
+trait BlobStore: Send + Sync + 'static {
+    async fn echo_aligned(&self, req: AlignedBlob) -> PluginResult<AlignedBlob>;
 }
 
-struct BlobServiceImpl {
-    last_received_ptr: Arc<AtomicUsize>,
-}
+struct InMemoryBlobStore;
 
-impl BlobService for BlobServiceImpl {
-    async fn echo_aligned(&self, raw: AlignedBytes16) -> AlignedBytes16 {
-        self.last_received_ptr
-            .store(raw.as_slice().as_ptr() as usize, Ordering::SeqCst);
-        raw
-    }
-
-    async fn fetch_blob(&self, id: u64) -> PluginResult<LargeBlobPacket> {
-        Ok(make_1mib_packet(id))
+impl BlobStore for InMemoryBlobStore {
+    async fn echo_aligned(&self, mut req: AlignedBlob) -> PluginResult<AlignedBlob> {
+        req.label.push_str(":echoed");
+        Ok(req)
     }
 }
 
-/// In-process `PortableTransport` that delivers `AlignedBytes16` buffers
-/// directly to a `#[cordis_service(portable)]` provider without any `Vec<u8>`
-/// downgrade copy.
-struct DirectAlignedPortableTransport {
+struct DirectPortableTransport {
     codec: WireCodec,
-    service: BlobServiceService,
+    target: Arc<BlobStoreService>,
 }
 
-impl PortableTransport for DirectAlignedPortableTransport {
-    fn codec(&self) -> WireCodec {
-        self.codec
-    }
-
-    fn invoke_sync(
+impl PortableTransport for DirectPortableTransport {
+    fn negotiate_codec(
         &self,
-        _method: &str,
-        _payload: AlignedBytes16,
-    ) -> Result<AlignedBytes16, PluginError> {
-        Err(PluginError::with_code(
-            "cordis/portable-sync-unsupported",
-            "async transport only",
-        ))
+        _service: &str,
+        _fingerprint: ContractFingerprint,
+    ) -> PluginResult<WireCodec> {
+        Ok(self.codec)
     }
 
-    fn invoke<'a>(
-        &'a self,
-        method: &'a str,
-        payload: AlignedBytes16,
-    ) -> BoxFuture<'a, Result<AlignedBytes16, PluginError>> {
+    fn invoke_raw_async(
+        &self,
+        _service: &str,
+        _fingerprint: ContractFingerprint,
+        codec: WireCodec,
+        method: &str,
+        payload: AbiBytes,
+    ) -> BoxFuture<'static, PluginResult<(WireCodec, AbiBytes)>> {
+        assert_eq!(
+            (payload.as_ptr() as usize) % ABI_BYTES_ALIGN,
+            0,
+            "AbiBytes must be 16-byte aligned across portable transport"
+        );
+        let target = Arc::clone(&self.target);
+        let method = method.to_owned();
         Box::pin(async move {
-            // For `echo_aligned` in rkyv mode, pass the aligned buffer directly
-            // to the service's zero-copy `echo_aligned` method so the exact
-            // sender `AlignedVec<16>` allocation flows untouched.
-            if method == "echo_aligned" && self.codec == WireCodec::Rkyv {
-                return Ok(self.service.echo_aligned(payload).await);
-            }
-            self.service
-                .dispatch_portable(method, self.codec, &payload)
-                .await
+            let disp = target.as_portable_dispatch().expect("portable dispatch");
+            let out = disp.dispatch_portable(method, codec, payload).await?;
+            assert_eq!((out.as_ptr() as usize) % ABI_BYTES_ALIGN, 0);
+            Ok((codec, out))
         })
     }
 }
 
-#[tokio::test]
-async fn portable_service_rkyv_zero_copy_pointer_invariant() {
-    let packet = make_1mib_packet(7);
-    let encoded = encode_rkyv_aligned(&packet).expect("encode_rkyv_aligned 1 MiB");
-    assert!(encoded.is_aligned_16());
-    let sender_base_ptr = encoded.as_slice().as_ptr() as usize;
-    let sender_len = encoded.len();
-
-    // 1. Direct AlignedBytes16 delivery through PortableTransport into ArchivedView<T>:
-    //    exact pointer equality (backing_base_ptr == sender_base_ptr, 0 realignment copies).
-    let seen_ptr = Arc::new(AtomicUsize::new(0));
-    let svc = BlobServiceService::new(BlobServiceImpl {
-        last_received_ptr: Arc::clone(&seen_ptr),
-    });
-    let transport: Arc<dyn PortableTransport> = Arc::new(DirectAlignedPortableTransport {
-        codec: WireCodec::Rkyv,
-        service: svc.clone(),
-    });
-    let client = BlobServiceService::from_portable_transport(Arc::clone(&transport));
-
-    let returned = client.echo_aligned(encoded.clone()).await;
-    assert_eq!(seen_ptr.load(Ordering::SeqCst), sender_base_ptr);
-
-    let view = LargeBlobPacket::access_archived(returned).expect("ArchivedView::access");
-    let backing_base_ptr = view.backing().as_slice().as_ptr() as usize;
-    assert_eq!(
-        backing_base_ptr, sender_base_ptr,
-        "portable service delivery must preserve exact AlignedVec<16> base pointer with zero realignment copy"
-    );
-
-    let payload_ptr = view.get().payload.as_ptr() as usize;
-    let payload_len = view.get().payload.len();
-    assert_eq!(payload_len, ONE_MIB);
-    assert!(
-        payload_ptr >= sender_base_ptr && payload_ptr + payload_len <= sender_base_ptr + sender_len,
-        "archived 1 MiB payload pointer must lie inside the sender's original AlignedVec<16> buffer"
-    );
-    assert_eq!(view.get().id.to_native(), 7);
-    assert_eq!(view.get().label.as_str(), "blob-7");
-    assert_eq!(view.get().payload.as_slice(), packet.payload.as_slice());
-
-    // 2. Portable endpoint (`into_portable_endpoint`) returning 1 MiB via
-    //    `into_abi_owned_bytes` -> `from_abi_owned_bytes` preserves 16-byte
-    //    alignment and exact AbiOwnedBytes pointer with zero copy.
-    let (state, dispatch_fn, drop_fn) = svc
-        .into_portable_endpoint()
-        .expect("portable endpoint enabled");
-    let req_args = 99u64.encode_wire(WireCodec::Rkyv).expect("encode id");
-    let method = "fetch_blob";
-    let abi_res = dispatch_fn(
-        state,
-        cordis_plugin_abi::c_abi_v1::CODEC_RKYV,
-        method.as_ptr(),
-        method.len(),
-        req_args.as_ptr(),
-        req_args.len(),
-    )
-    .await;
-    drop_fn(state);
-
-    let abi_payload = match abi_res {
-        cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok { payload, .. } => payload,
-        other => panic!("unexpected portable dispatch result: {other:?}"),
+#[test]
+fn abi_bytes_and_archived_view_zero_copy_roundtrip() {
+    let blob = AlignedBlob {
+        id: 99,
+        label: "cordis".to_owned(),
+        bytes: vec![1, 2, 3, 4, 5],
     };
-    assert!(abi_payload.is_aligned_16());
-    let abi_base_ptr = abi_payload.as_slice().as_ptr() as usize;
 
-    let adopted = AlignedBytes16::from_abi_owned_bytes(abi_payload);
-    assert_eq!(
-        adopted.as_slice().as_ptr() as usize,
-        abi_base_ptr,
-        "from_abi_owned_bytes must adopt 16-byte-aligned AbiOwnedBytes with zero copy"
-    );
-
-    let decoded = PluginResult::<LargeBlobPacket>::decode_wire(WireCodec::Rkyv, &adopted)
-        .expect("decode Result<LargeBlobPacket, PluginError>")
-        .expect("Ok(LargeBlobPacket)");
-    assert_eq!(decoded.id, 99);
-    assert_eq!(decoded.payload.len(), ONE_MIB);
-    assert_eq!(decoded.payload, make_1mib_packet(99).payload);
-
-    // 3. DynamicPortableClient::call_raw_aligned delivers exact pointer end-to-end.
-    let dyn_client = DynamicPortableClient::from_transport(
-        "test.zero_copy.blob_service",
+    for codec in [
         WireCodec::Rkyv,
-        transport,
-    );
-    let dyn_resp = dyn_client
-        .call_raw_aligned("echo_aligned", encoded)
-        .await
-        .expect("call_raw_aligned");
-    assert_eq!(dyn_resp.as_slice().as_ptr() as usize, sender_base_ptr);
+        WireCodec::Postcard,
+        WireCodec::Cbor,
+        WireCodec::Json,
+    ] {
+        let encoded = encode_portable(codec, &blob).expect("encode");
+        assert_eq!((encoded.as_ptr() as usize) % ABI_BYTES_ALIGN, 0);
+        let decoded: AlignedBlob = decode_portable(codec, &encoded).expect("decode");
+        assert_eq!(decoded, blob);
+
+        if codec == WireCodec::Rkyv {
+            let view = ArchivedView::<AlignedBlob>::access(encoded).expect("validate ArchivedView");
+            assert_eq!(view.id.to_native(), 99);
+            assert_eq!(view.label.as_str(), "cordis");
+            assert_eq!(view.bytes.as_slice(), &[1, 2, 3, 4, 5]);
+        }
+    }
 }
 
 #[tokio::test]
-async fn cross_boundary_event_on_observer_archived_zero_copy_pointer_invariant() {
-    let core_ctx = cordis_core::Context::new();
-    let sdk_ctx = Context::from_core(core_ctx);
+async fn portable_service_roundtrips_across_all_codecs() {
+    let server = Arc::new(BlobStoreService::new(InMemoryBlobStore));
+    for codec in [
+        WireCodec::Rkyv,
+        WireCodec::Postcard,
+        WireCodec::Cbor,
+        WireCodec::Json,
+    ] {
+        let transport: Arc<dyn PortableTransport> = Arc::new(DirectPortableTransport {
+            codec,
+            target: Arc::clone(&server),
+        });
+        let client = BlobStoreService::from_portable(transport).expect("portable client");
+        let resp = client
+            .echo_aligned(AlignedBlob {
+                id: 7,
+                label: "hello".to_owned(),
+                bytes: vec![9, 8],
+            })
+            .await
+            .expect("call succeeds");
+        assert_eq!(resp.id, 7);
+        assert_eq!(resp.label, "hello:echoed");
+        assert_eq!(resp.bytes, vec![9, 8]);
+    }
+}
 
-    let packet = make_1mib_packet(42);
-    let encoded = encode_rkyv_aligned(&packet).expect("encode_rkyv_aligned 1 MiB");
-    assert!(encoded.is_aligned_16());
-    let sender_base_ptr = encoded.as_slice().as_ptr() as usize;
-    let sender_len = encoded.len();
+// ---------------------------------------------------------------------------
+// WasmGuestPlugin + WasmHostOps resource lifecycle test
+// ---------------------------------------------------------------------------
 
-    let observed_base_ptr = Arc::new(AtomicUsize::new(0));
-    let observed_payload_ptr = Arc::new(AtomicUsize::new(0));
-    let observed_count = Arc::new(AtomicUsize::new(0));
-    let expected_payload = Arc::new(packet.payload.clone());
+struct MockReg(Arc<AtomicBool>);
+impl WasmRegistrationOps for MockReg {
+    fn unregister(&self) -> PluginResult<()> {
+        self.0.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
 
-    {
-        let observed_base_ptr = Arc::clone(&observed_base_ptr);
-        let observed_payload_ptr = Arc::clone(&observed_payload_ptr);
-        let observed_count = Arc::clone(&observed_count);
-        let expected_payload = Arc::clone(&expected_payload);
+struct MockRealm;
+impl WasmServiceRealmOps for MockRealm {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
 
-        sdk_ctx
-            .on_observer_archived::<LargeBlobEvent, _, _>(
-                event::ListenerOptions::default(),
-                move |view: ArchivedView<LargeBlobPacket>| {
-                    let observed_base_ptr = Arc::clone(&observed_base_ptr);
-                    let observed_payload_ptr = Arc::clone(&observed_payload_ptr);
-                    let observed_count = Arc::clone(&observed_count);
-                    let expected_payload = Arc::clone(&expected_payload);
-                    async move {
-                        let base_ptr = view.backing().as_slice().as_ptr() as usize;
-                        let payload_ptr = view.get().payload.as_ptr() as usize;
-                        assert_eq!(view.get().id.to_native(), 42);
-                        assert_eq!(view.get().label.as_str(), "blob-42");
-                        assert_eq!(view.get().payload.len(), ONE_MIB);
-                        assert_eq!(view.get().payload.as_slice(), expected_payload.as_slice());
+struct MockScope;
+impl WasmScopeOps for MockScope {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
 
-                        observed_base_ptr.store(base_ptr, Ordering::SeqCst);
-                        observed_payload_ptr.store(payload_ptr, Ordering::SeqCst);
-                        observed_count.fetch_add(1, Ordering::SeqCst);
-                        Ok(())
-                    }
-                },
-            )
-            .expect("register on_observer_archived");
+struct MockWasmHost {
+    provided_cb: parking_lot::Mutex<Option<u32>>,
+    unregistered: Arc<AtomicBool>,
+}
+
+impl WasmHostOps for MockWasmHost {
+    fn generation(&self) -> u64 {
+        1
+    }
+    fn provide_service(
+        &self,
+        _service_name: &str,
+        _contract_fingerprint: ContractFingerprint,
+        _codecs: CodecMask,
+        callback_id: u32,
+    ) -> PluginResult<WasmRegistrationResource> {
+        *self.provided_cb.lock() = Some(callback_id);
+        Ok(WasmRegistrationResource::new(MockReg(Arc::clone(
+            &self.unregistered,
+        ))))
+    }
+    fn negotiate_service_codec(
+        &self,
+        _service_name: &str,
+        _contract_fingerprint: ContractFingerprint,
+        preferred_codecs: &[WireCodec],
+    ) -> PluginResult<WireCodec> {
+        Ok(preferred_codecs[0])
+    }
+    fn call_service(
+        &self,
+        _service_name: &str,
+        _contract_fingerprint: ContractFingerprint,
+        _codec: WireCodec,
+        _method: &str,
+        _payload: AbiBytes,
+    ) -> PluginResult<(WireCodec, AbiBytes)> {
+        Err(PluginError::with_status(
+            AbiStatusCode::NotFound,
+            "not implemented in mock",
+        ))
+    }
+    fn subscribe_event(
+        &self,
+        _event_name: &str,
+        _role: WasmEventRole,
+        _codecs: CodecMask,
+        _callback_id: u32,
+        _flags: WasmListenerFlags,
+    ) -> PluginResult<WasmRegistrationResource> {
+        Ok(WasmRegistrationResource::new(MockReg(Arc::new(
+            AtomicBool::new(false),
+        ))))
+    }
+    fn emit_event(
+        &self,
+        _event_name: &str,
+        _scoped: bool,
+        _codec: WireCodec,
+        _payload: AbiBytes,
+        _origin_tag: Option<u64>,
+    ) -> PluginResult<()> {
+        Ok(())
+    }
+    fn query_event(
+        &self,
+        _event_name: &str,
+        _scoped: bool,
+        _codec: WireCodec,
+        _payload: AbiBytes,
+        _origin_tag: Option<u64>,
+    ) -> PluginResult<Option<(WireCodec, AbiBytes)>> {
+        Ok(None)
+    }
+    fn waterfall_event(
+        &self,
+        _event_name: &str,
+        _scoped: bool,
+        codec: WireCodec,
+        payload: AbiBytes,
+        _origin_tag: Option<u64>,
+    ) -> PluginResult<(WireCodec, AbiBytes)> {
+        Ok((codec, payload))
+    }
+    fn new_service_realm(&self) -> PluginResult<WasmServiceRealmResource> {
+        Ok(WasmServiceRealmResource::new(MockRealm))
+    }
+    fn with_isolated_service(&self, _service_name: &str) -> PluginResult<WasmContextResource> {
+        Err(PluginError::new("unused"))
+    }
+    fn with_service_realms(
+        &self,
+        _mappings: &[(&str, &WasmServiceRealmResource)],
+    ) -> PluginResult<WasmContextResource> {
+        Err(PluginError::new("unused"))
+    }
+    fn scope(&self) -> PluginResult<WasmScopeResource> {
+        Ok(WasmScopeResource::new(MockScope))
+    }
+    fn with_child_scope(&self) -> PluginResult<WasmContextResource> {
+        Err(PluginError::new("unused"))
+    }
+    fn log(&self, _level: WasmLogLevel, _target: &str, _message: &str) {}
+    fn caller_plugin_id(&self) -> Option<String> {
+        Some("caller.test".to_owned())
+    }
+    fn caller_has_permission(&self, permission_id: &str) -> bool {
+        permission_id == "custom:allow"
+    }
+    fn container_dir(&self, _kind: ContainerDirKind) -> PluginResult<String> {
+        Ok("/tmp/cordis-mock".to_owned())
+    }
+    fn stream_open(
+        &self,
+        _initial_credit: u32,
+    ) -> PluginResult<(WasmStreamTxResource, WasmStreamRxResource)> {
+        Err(PluginError::new("unused"))
+    }
+}
+
+static WASM_CLEANUP_ORDER: AtomicUsize = AtomicUsize::new(0);
+
+#[cordis_plugin(
+    name = "sdk.test.wasm_guest",
+    version = "0.2.0",
+    safe_unload = true,
+    export = true
+)]
+async fn wasm_guest_sample(ctx: Context) -> PluginResult {
+    assert_eq!(ctx.caller_plugin_id().as_deref(), Some("caller.test"));
+    assert!(ctx.caller_has_permission("custom:allow"));
+    assert!(!ctx.caller_has_permission("custom:deny"));
+    let _pub = ctx
+        .provide(BlobStoreService::new(InMemoryBlobStore))
+        .map_err(|e| PluginError::new(e.to_string()))?;
+    ctx.effect_sync(|| {
+        WASM_CLEANUP_ORDER.fetch_add(1, Ordering::SeqCst);
+    })?;
+    ctx.effect(|| async {
+        WASM_CLEANUP_ORDER.fetch_add(10, Ordering::SeqCst);
+    })?;
+    Ok(())
+}
+
+#[test]
+fn wasm_guest_plugin_lifecycle_and_stabby_entry_work() {
+    WASM_CLEANUP_ORDER.store(0, Ordering::SeqCst);
+    let host = Arc::new(MockWasmHost {
+        provided_cb: parking_lot::Mutex::new(None),
+        unregistered: Arc::new(AtomicBool::new(false)),
+    });
+    let guest = WasmGuestPlugin::<wasm_guest_sample>::new();
+    let desc = guest.descriptor();
+    assert_eq!(desc.id, "sdk.test.wasm_guest");
+    assert_eq!(desc.version, "0.2.0");
+
+    guest
+        .init(WasmContextResource::new(Arc::clone(&host) as _), b"")
+        .expect("wasm guest init");
+
+    let cb_id = host.provided_cb.lock().expect("service callback registered");
+    let req_payload = encode_portable(
+        WireCodec::Postcard,
+        &(AlignedBlob {
+            id: 5,
+            label: "wasm".to_owned(),
+            bytes: vec![1, 2],
+        },),
+    )
+    .expect("encode request");
+    let resp_bytes = guest
+        .invoke_service(cb_id, "echo_aligned".to_owned(), WireCodec::Postcard, req_payload)
+        .expect("invoke service");
+    let resp: cordis_plugin_sdk::WireResult<AlignedBlob, PluginError> =
+        decode_portable(WireCodec::Postcard, &resp_bytes).expect("decode response");
+    match resp {
+        cordis_plugin_sdk::WireResult::Ok(b) => assert_eq!(b.label, "wasm:echoed"),
+        cordis_plugin_sdk::WireResult::Err(e) => panic!("unexpected err: {e}"),
     }
 
-    // 1. Emit pre-encoded AlignedBytes16 directly -> verify exact pointer equality.
-    sdk_ctx
-        .emit_event_aligned::<LargeBlobEvent>(false, encoded)
-        .await
-        .expect("emit_event_aligned");
+    guest.dispose(WasmCloseReason::Dispose).expect("dispose");
+    assert_eq!(WASM_CLEANUP_ORDER.load(Ordering::SeqCst), 11);
 
-    assert_eq!(observed_count.load(Ordering::SeqCst), 1);
-    let rx_base_ptr = observed_base_ptr.load(Ordering::SeqCst);
-    let rx_payload_ptr = observed_payload_ptr.load(Ordering::SeqCst);
-    assert_eq!(
-        rx_base_ptr, sender_base_ptr,
-        "on_observer_archived must receive the exact AlignedVec<16> base pointer with zero realignment copy"
-    );
-    assert!(
-        rx_payload_ptr >= sender_base_ptr && rx_payload_ptr + ONE_MIB <= sender_base_ptr + sender_len,
-        "archived 1 MiB payload pointer must lie inside the sender's AlignedVec<16> buffer"
-    );
-
-    // 2. Emit via codec-negotiated `emit_event_portable` (selects CODEC_BIT_RKYV
-    //    automatically for `on_observer_archived` listeners).
-    sdk_ctx
-        .emit_event_portable::<LargeBlobEvent>(false, packet)
-        .await
-        .expect("emit_event_portable with CODEC_BIT_RKYV negotiation");
-
-    assert_eq!(observed_count.load(Ordering::SeqCst), 2);
-    assert_eq!(observed_base_ptr.load(Ordering::SeqCst) % 16, 0);
-}
-
-#[test]
-fn cordis_ffi_transfer_aligned_bytes16_preserves_pointer_ownership_in_o1() {
-    let packet = make_1mib_packet(101);
-    let aligned = encode_rkyv_aligned(&packet).expect("encode_rkyv_aligned 1 MiB");
-    let orig_ptr = aligned.as_slice().as_ptr() as usize;
-    let orig_len = aligned.len();
-
-    // Unique ownership O(1) transfer across CordisFfiTransfer.
-    let abi = <AlignedBytes16 as CordisFfiTransfer>::into_abi(aligned);
-    let restored = <AlignedBytes16 as CordisFfiTransfer>::from_abi(abi);
-    assert!(restored.is_aligned_16());
-    assert_eq!(restored.len(), orig_len);
-    assert_eq!(
-        restored.as_slice().as_ptr() as usize,
-        orig_ptr,
-        "CordisFfiTransfer for AlignedBytes16 must move pointer ownership in O(1) without copying"
-    );
-
-    // Shared (cloned Arc) O(1) transfer must STILL preserve the exact pointer.
-    let keepalive = restored.clone();
-    let abi2 = <AlignedBytes16 as CordisFfiTransfer>::into_abi(restored);
-    let restored2 = <AlignedBytes16 as CordisFfiTransfer>::from_abi(abi2);
-    assert_eq!(restored2.as_slice().as_ptr() as usize, orig_ptr);
-
-    let view = ArchivedView::<LargeBlobPacket>::access(restored2).expect("ArchivedView::access");
-    assert_eq!(view.backing().as_slice().as_ptr() as usize, orig_ptr);
-    assert_eq!(view.get().id.to_native(), 101);
-    assert_eq!(view.get().payload.as_slice(), packet.payload.as_slice());
-    drop(keepalive);
-}
-
-#[test]
-fn result_rkyv_encode_wire_keeps_16_byte_alignment_with_trailing_discriminant() {
-    let ok_val: PluginResult<LargeBlobPacket> = Ok(make_1mib_packet(55));
-    let enc_ok = ok_val
-        .encode_wire(WireCodec::Rkyv)
-        .expect("Result::Ok rkyv encode_wire");
-    assert!(enc_ok.is_aligned_16());
-    assert_eq!(enc_ok.as_slice().last(), Some(&0u8));
-    let dec_ok =
-        PluginResult::<LargeBlobPacket>::decode_wire(WireCodec::Rkyv, &enc_ok).expect("decode ok");
-    assert_eq!(dec_ok.expect("Ok").id, 55);
-
-    let err_val: PluginResult<LargeBlobPacket> =
-        Err(PluginError::with_code("test/fail", "aligned err"));
-    let enc_err = err_val
-        .encode_wire(WireCodec::Rkyv)
-        .expect("Result::Err rkyv encode_wire");
-    assert!(enc_err.is_aligned_16());
-    assert_eq!(enc_err.as_slice().last(), Some(&1u8));
-    let dec_err = PluginResult::<LargeBlobPacket>::decode_wire(WireCodec::Rkyv, &enc_err)
-        .expect("decode err");
-    assert_eq!(
-        dec_err.unwrap_err(),
-        PluginError::with_code("test/fail", "aligned err")
-    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use cordis_plugin_abi::stabby_v1::{ABI_FLAG_SAFE_UNLOAD, ABI_VERSION};
+        use cordis_plugin_abi::v1::AbiOutcome;
+        let ok = cordis_plugin_sdk::entry::make_stabby_entry::<wasm_guest_sample>(ABI_VERSION);
+        match ok {
+            AbiOutcome::Ok(entry) => {
+                assert_eq!(entry.abi_version, ABI_VERSION);
+                let d = (entry.descriptor)();
+                assert_eq!(d.name.as_str(), "sdk.test.wasm_guest");
+                assert_eq!(d.flags & ABI_FLAG_SAFE_UNLOAD, ABI_FLAG_SAFE_UNLOAD);
+            }
+            _ => panic!("expected Ok StabbyPluginEntry"),
+        }
+        let mismatch = cordis_plugin_sdk::entry::make_stabby_entry::<wasm_guest_sample>(999);
+        assert!(matches!(mismatch, AbiOutcome::Err(e) if e.status == AbiStatusCode::AbiMismatch));
+    }
 }

@@ -1,20 +1,31 @@
-//! Host import bridge for `wasm32` (`cordis:plugin@0.2.0` Wasm Component guests).
+//! Resource-based host import bridge and `< 4 KiB` single-threaded async
+//! executor for `wasm32` (`cordis:plugin@0.3.0` Wasm Component guests).
 //!
-//! A `wasm32-wasip2` guest component generated against `cordis-plugin.wit`
-//! registers its WIT `host` import bindings via [`install_wasm_host_ops`] before
-//! invoking `Context::from_wasm_root()`, allowing identical `cordis-plugin-sdk`
-//! `Context` code (`provide`, `service`, `new_service_realm`,
-//! `with_service_realms`, `with_child_scope`, `emit_event`, `open_stream`, etc.)
-//! to execute across Static, Stabby, and Wasm targets.
+//! - Zero `tokio` dependency on `wasm32`.
+//! - Opaque RAII resource handles (`WasmContextResource`,
+//!   `WasmRegistrationResource`, `WasmServiceRealmResource`,
+//!   `WasmScopeResource`, `WasmStreamTxResource`, `WasmStreamRxResource`)
+//!   aligned 1-to-1 with `wit/cordis-plugin.wit` — zero `u64` handles, zero
+//!   `0` root sentinels, and zero `drop-handle`.
+//! - Consolidates guest callback and cleanup tables into [`WasmPluginRuntime`]
+//!   passing [`AbiBytes`] end-to-end.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context as TaskContext, Poll, RawWaker, RawWakerVTable, Waker};
 
-use crate::portable_codec::{AlignedBytes16, WireCodec};
-use crate::{BoxFuture, PluginError, PluginResult};
+use cordis_permissions_contract::ContainerDirKind;
+use cordis_plugin_abi::bytes::AbiBytes;
+use cordis_plugin_abi::v1::{AbiStatusCode, CodecMask, ContractFingerprint, WireCodec};
 
-/// WIT `cordis:plugin/types@0.2.0#event-role` listener role.
+use crate::BoxFuture;
+use crate::error::{PluginError, PluginResult};
+
+/// WIT `cordis:plugin/types@0.3.0#event-role` listener role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum WasmEventRole {
@@ -24,620 +35,686 @@ pub enum WasmEventRole {
     Responder = 1,
     /// Waterfall mapper (`event-role::mapper`).
     Mapper = 2,
-    /// Reserved around middleware (`event-role::around`).
+    /// Around middleware (`event-role::around`).
     Around = 3,
 }
 
-/// Low-level WIT `cordis:plugin/host@0.2.0` import table supplied by a Wasm
-/// Component guest's generated bindings.
+/// WIT `cordis:plugin/types@0.3.0#listener-flags` bitflags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct WasmListenerFlags {
+    /// Listen globally across scopes.
+    pub global: bool,
+    /// Prepend listener ahead of existing listeners.
+    pub prepend: bool,
+    /// Automatically remove listener after first invocation.
+    pub once: bool,
+}
+
+/// WIT `cordis:plugin/types@0.3.0#log-level`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum WasmLogLevel {
+    /// Error severity.
+    Error = 0,
+    /// Warning severity.
+    Warn = 1,
+    /// Info severity.
+    Info = 2,
+    /// Debug severity.
+    Debug = 3,
+    /// Trace severity.
+    Trace = 4,
+}
+
+/// WIT `cordis:plugin/types@0.3.0#close-reason`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum WasmCloseReason {
+    /// Normal plugin disposal.
+    Dispose = 0,
+    /// Rollback after failed activation.
+    Rollback = 1,
+    /// Explicit cancellation.
+    Cancel = 2,
+    /// Guest trap teardown.
+    Trap = 3,
+}
+
+/// Static plugin descriptor returned to Wasm Component hosts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WasmPluginDescriptor {
+    /// Canonical plugin ID.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// SemVer version.
+    pub version: String,
+    /// Supported portable wire codecs.
+    pub codecs: Vec<WireCodec>,
+    /// Required injected service names.
+    pub inject: Vec<String>,
+    /// JSON permissions manifest (or empty).
+    pub permissions_json: String,
+    /// Optional locales relative path (or empty).
+    pub locales: String,
+}
+
+/// Opaque RAII `registration` resource handle (`wit: host.registration`).
 ///
-/// Every method in this trait corresponds 1:1 to `interface host` in
-/// `crates/cordis-plugin-abi/wit/cordis-plugin.wit`.
+/// Dropping this handle automatically withdraws the service publication or
+/// event subscription on the host.
+pub trait WasmRegistrationOps: Send + Sync + 'static {
+    /// Explicitly withdraws the registration early.
+    fn unregister(&self) -> PluginResult<()>;
+}
+
+/// Owned RAII wrapper around [`WasmRegistrationOps`].
+pub struct WasmRegistrationResource {
+    inner: Box<dyn WasmRegistrationOps>,
+}
+
+impl WasmRegistrationResource {
+    /// Wraps a host-provided registration implementation.
+    #[must_use]
+    pub fn new(inner: impl WasmRegistrationOps) -> Self {
+        Self {
+            inner: Box::new(inner),
+        }
+    }
+
+    /// Explicitly withdraws the registration early.
+    pub fn unregister(&self) -> PluginResult<()> {
+        self.inner.unregister()
+    }
+}
+
+/// Opaque RAII `service-realm` resource handle (`wit: host.service-realm`).
+pub trait WasmServiceRealmOps: Send + Sync + 'static {
+    /// Returns an opaque identity token for equality/debugging.
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
+/// Owned RAII wrapper around [`WasmServiceRealmOps`].
+#[derive(Clone)]
+pub struct WasmServiceRealmResource {
+    inner: Arc<dyn WasmServiceRealmOps>,
+}
+
+impl WasmServiceRealmResource {
+    /// Wraps a host-provided service realm implementation.
+    #[must_use]
+    pub fn new(inner: impl WasmServiceRealmOps) -> Self {
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// Returns a reference to the underlying realm ops.
+    #[must_use]
+    pub fn ops(&self) -> &dyn WasmServiceRealmOps {
+        self.inner.as_ref()
+    }
+}
+
+/// Opaque RAII `scope` resource handle (`wit: host.scope`).
+pub trait WasmScopeOps: Send + Sync + 'static {
+    /// Returns an opaque identity token for equality/debugging.
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
+/// Owned RAII wrapper around [`WasmScopeOps`].
+#[derive(Clone)]
+pub struct WasmScopeResource {
+    inner: Arc<dyn WasmScopeOps>,
+}
+
+impl WasmScopeResource {
+    /// Wraps a host-provided scope implementation.
+    #[must_use]
+    pub fn new(inner: impl WasmScopeOps) -> Self {
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// Returns a reference to the underlying scope ops.
+    #[must_use]
+    pub fn ops(&self) -> &dyn WasmScopeOps {
+        self.inner.as_ref()
+    }
+}
+
+/// Opaque RAII `stream-tx` resource (`wit: host.stream-tx`).
+pub trait WasmStreamTxOps: Send + Sync + 'static {
+    /// Sends a codec-tagged frame.
+    fn send(&self, codec: WireCodec, payload: AbiBytes) -> PluginResult<()>;
+    /// Closes this stream sender.
+    fn close(&self) -> PluginResult<()>;
+}
+
+/// Owned RAII wrapper around [`WasmStreamTxOps`].
+pub struct WasmStreamTxResource {
+    inner: Arc<dyn WasmStreamTxOps>,
+}
+
+impl WasmStreamTxResource {
+    /// Wraps a host-provided stream sender implementation.
+    #[must_use]
+    pub fn new(inner: impl WasmStreamTxOps) -> Self {
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// Sends a codec-tagged frame.
+    pub fn send(&self, codec: WireCodec, payload: AbiBytes) -> PluginResult<()> {
+        self.inner.send(codec, payload)
+    }
+
+    /// Closes this stream sender.
+    pub fn close(&self) -> PluginResult<()> {
+        self.inner.close()
+    }
+}
+
+/// Opaque RAII `stream-rx` resource (`wit: host.stream-rx`).
+pub trait WasmStreamRxOps: Send + Sync + 'static {
+    /// Receives the next codec-tagged frame (`None` = EOF).
+    fn recv(&self) -> PluginResult<Option<(WireCodec, AbiBytes)>>;
+    /// Grants additional producer credit.
+    fn grant(&self, credit: u32) -> PluginResult<()>;
+    /// Closes this stream receiver.
+    fn close(&self) -> PluginResult<()>;
+}
+
+/// Owned RAII wrapper around [`WasmStreamRxOps`].
+pub struct WasmStreamRxResource {
+    inner: Arc<dyn WasmStreamRxOps>,
+}
+
+impl WasmStreamRxResource {
+    /// Wraps a host-provided stream receiver implementation.
+    #[must_use]
+    pub fn new(inner: impl WasmStreamRxOps) -> Self {
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// Receives the next codec-tagged frame (`None` = EOF).
+    pub fn recv(&self) -> PluginResult<Option<(WireCodec, AbiBytes)>> {
+        self.inner.recv()
+    }
+
+    /// Grants additional producer credit.
+    pub fn grant(&self, credit: u32) -> PluginResult<()> {
+        self.inner.grant(credit)
+    }
+
+    /// Closes this stream receiver.
+    pub fn close(&self) -> PluginResult<()> {
+        self.inner.close()
+    }
+}
+
+/// Resource-based WIT `cordis:plugin/host@0.3.0#context` operations.
+///
+/// Every method maps 1-to-1 to `resource context` in `wit/cordis-plugin.wit`,
+/// with zero `u64` handles, zero `0` root sentinels, and automatic RAII drops.
 pub trait WasmHostOps: Send + Sync + 'static {
-    /// `host::generation() -> u64`
+    /// `context.generation() -> u64`
     fn generation(&self) -> u64;
 
-    /// `host::has-capability(name, scope) -> bool`
-    fn has_capability(&self, name: &str, scope: &str) -> bool;
-
-    /// `host::provide-service(ctx-handle, service-name, contract-id, codecs, callback-id)`
+    /// `context.provide-service(service-name, contract-fingerprint, codecs, callback-id)`
     fn provide_service(
         &self,
-        ctx_handle: u64,
         service_name: &str,
-        contract_id: &str,
-        codecs: &[WireCodec],
+        contract_fingerprint: ContractFingerprint,
+        codecs: CodecMask,
         callback_id: u32,
-    ) -> PluginResult<u64>;
+    ) -> PluginResult<WasmRegistrationResource>;
 
-    /// `host::unpublish-service(pub-handle)`
-    fn unpublish_service(&self, pub_id: u64) -> PluginResult<()>;
-
-    /// `host::negotiate-service-codec(ctx-handle, service-name, contract-id, preferred-codecs)`
+    /// `context.negotiate-service-codec(service-name, contract-fingerprint, preferred-codecs)`
     fn negotiate_service_codec(
         &self,
-        ctx_handle: u64,
         service_name: &str,
-        contract_id: &str,
+        contract_fingerprint: ContractFingerprint,
         preferred_codecs: &[WireCodec],
     ) -> PluginResult<WireCodec>;
 
-    /// `host::call-service(ctx-handle, service-name, contract-id, codec, method, payload)`
+    /// `context.call-service(service-name, contract-fingerprint, codec, method, payload)`
     fn call_service(
         &self,
-        ctx_handle: u64,
         service_name: &str,
-        contract_id: &str,
+        contract_fingerprint: ContractFingerprint,
         codec: WireCodec,
         method: &str,
-        payload: &[u8],
-    ) -> PluginResult<(WireCodec, Vec<u8>)>;
+        payload: AbiBytes,
+    ) -> PluginResult<(WireCodec, AbiBytes)>;
 
-    /// `host::subscribe-event(ctx-handle, event-name, role, codecs, callback-id, listener-flags)`
+    /// `context.subscribe-event(event-name, role, codecs, callback-id, flags)`
     fn subscribe_event(
         &self,
-        ctx_handle: u64,
         event_name: &str,
         role: WasmEventRole,
-        codecs: &[WireCodec],
+        codecs: CodecMask,
         callback_id: u32,
-        listener_flags: u8,
-    ) -> PluginResult<u32>;
+        flags: WasmListenerFlags,
+    ) -> PluginResult<WasmRegistrationResource>;
 
-    /// `host::emit-event(ctx-handle, event-name, scoped, codec, payload, origin-tag)`
+    /// `context.emit-event(event-name, scoped, codec, payload, origin-tag)`
     fn emit_event(
         &self,
-        ctx_handle: u64,
         event_name: &str,
         scoped: bool,
         codec: WireCodec,
-        payload: &[u8],
+        payload: AbiBytes,
         origin_tag: Option<u64>,
     ) -> PluginResult<()>;
 
-    /// `host::query-event(ctx-handle, event-name, scoped, codec, payload, origin-tag)`
+    /// `context.query-event(event-name, scoped, codec, payload, origin-tag)`
     fn query_event(
         &self,
-        ctx_handle: u64,
         event_name: &str,
         scoped: bool,
         codec: WireCodec,
-        payload: &[u8],
+        payload: AbiBytes,
         origin_tag: Option<u64>,
-    ) -> PluginResult<Option<(WireCodec, Vec<u8>)>>;
+    ) -> PluginResult<Option<(WireCodec, AbiBytes)>>;
 
-    /// `host::waterfall-event(ctx-handle, event-name, scoped, codec, payload, origin-tag)`
+    /// `context.waterfall-event(event-name, scoped, codec, payload, origin-tag)`
     fn waterfall_event(
         &self,
-        ctx_handle: u64,
         event_name: &str,
         scoped: bool,
         codec: WireCodec,
-        payload: &[u8],
+        payload: AbiBytes,
         origin_tag: Option<u64>,
-    ) -> PluginResult<(WireCodec, Vec<u8>)>;
+    ) -> PluginResult<(WireCodec, AbiBytes)>;
 
-    /// `host::new-service-realm()`
-    fn new_service_realm(&self) -> PluginResult<u64>;
+    /// `host.new-service-realm()`
+    fn new_service_realm(&self) -> PluginResult<WasmServiceRealmResource>;
 
-    /// `host::with-isolated-service(ctx-handle, service-name)`
-    fn with_isolated_service(&self, ctx_handle: u64, service_name: &str) -> PluginResult<u64>;
+    /// `context.with-isolated-service(service-name)`
+    fn with_isolated_service(&self, service_name: &str) -> PluginResult<WasmContextResource>;
 
-    /// `host::with-service-realms(ctx-handle, mappings)`
+    /// `context.with-service-realms(mappings)`
     fn with_service_realms(
         &self,
-        ctx_handle: u64,
-        realms: &[(String, u64)],
-    ) -> PluginResult<u64>;
+        mappings: &[(&str, &WasmServiceRealmResource)],
+    ) -> PluginResult<WasmContextResource>;
 
-    /// `host::scope(ctx-handle)`
-    fn scope(&self, ctx_handle: u64) -> PluginResult<u64>;
+    /// `context.scope()`
+    fn scope(&self) -> PluginResult<WasmScopeResource>;
 
-    /// `host::with-child-scope(ctx-handle)`
-    fn with_child_scope(&self, ctx_handle: u64) -> PluginResult<u64>;
+    /// `context.with-child-scope()`
+    fn with_child_scope(&self) -> PluginResult<WasmContextResource>;
 
-    /// `host::drop-handle(handle-kind, handle-id)`
-    fn drop_handle(&self, kind: u8, handle_id: u64);
+    /// `context.log(level, target, message)`
+    fn log(&self, level: WasmLogLevel, target: &str, message: &str);
 
-    /// `host::stream-open(initial-credit)`
-    fn stream_open(&self, initial_credit: u32) -> PluginResult<(u64, u64)>;
+    /// `context.caller-plugin-id() -> option<string>`
+    fn caller_plugin_id(&self) -> Option<String>;
 
-    /// `host::stream-send(tx-handle, codec, payload)`
-    fn stream_send(&self, tx_handle: u64, codec: WireCodec, payload: &[u8]) -> PluginResult<()>;
+    /// `context.caller-has-permission(permission-id) -> bool`
+    fn caller_has_permission(&self, permission_id: &str) -> bool;
 
-    /// `host::stream-recv(rx-handle)`
-    fn stream_recv(&self, rx_handle: u64) -> PluginResult<Option<(WireCodec, Vec<u8>)>>;
+    /// `context.container-dir(kind) -> result<string, plugin-error>`
+    fn container_dir(&self, kind: ContainerDirKind) -> PluginResult<String>;
 
-    /// `host::stream-grant(rx-handle, credit)`
-    fn stream_grant(&self, rx_handle: u64, credit: u32) -> PluginResult<()>;
-
-    /// `host::stream-close(handle)`
-    fn stream_close(&self, handle: u64) -> PluginResult<()>;
+    /// `context.stream-open(initial-credit) -> result<stream-pair, plugin-error>`
+    fn stream_open(
+        &self,
+        initial_credit: u32,
+    ) -> PluginResult<(WasmStreamTxResource, WasmStreamRxResource)>;
 }
 
-static WASM_HOST_OPS: OnceLock<Arc<dyn WasmHostOps>> = OnceLock::new();
-
-/// Install the WIT `cordis:plugin/host@0.2.0` import adapter for this Wasm
-/// Component guest.
-pub fn install_wasm_host_ops(ops: Arc<dyn WasmHostOps>) -> Result<(), Arc<dyn WasmHostOps>> {
-    WASM_HOST_OPS.set(ops)
+/// Owned RAII `context` resource handle (`wit: host.context`).
+#[derive(Clone)]
+pub struct WasmContextResource {
+    ops: Arc<dyn WasmHostOps>,
 }
 
-fn ops() -> PluginResult<&'static Arc<dyn WasmHostOps>> {
-    WASM_HOST_OPS.get().ok_or_else(|| {
-        PluginError::with_code(
-            "cordis/wasm-host-uninitialized",
-            "wasm host ops have not been installed via install_wasm_host_ops",
-        )
-    })
+impl WasmContextResource {
+    /// Wraps a host-provided [`WasmHostOps`] resource implementation.
+    #[must_use]
+    pub fn new(ops: Arc<dyn WasmHostOps>) -> Self {
+        Self { ops }
+    }
+
+    /// Returns the underlying [`WasmHostOps`].
+    #[must_use]
+    pub fn ops(&self) -> &Arc<dyn WasmHostOps> {
+        &self.ops
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Guest-side callback dispatch & cleanup tables
+// Minimal `< 4 KiB` single-threaded WasmExecutor (zero tokio)
+// ---------------------------------------------------------------------------
+
+struct WasmTask {
+    future: RefCell<Option<BoxFuture<'static, ()>>>,
+}
+
+struct ReadyQueue {
+    queue: RefCell<VecDeque<Rc<WasmTask>>>,
+}
+
+impl ReadyQueue {
+    fn new() -> Self {
+        Self {
+            queue: RefCell::new(VecDeque::new()),
+        }
+    }
+
+    fn push(&self, task: Rc<WasmTask>) {
+        self.queue.borrow_mut().push_back(task);
+    }
+
+    fn pop(&self) -> Option<Rc<WasmTask>> {
+        self.queue.borrow_mut().pop_front()
+    }
+}
+
+struct TaskWakeData {
+    queue: Rc<ReadyQueue>,
+    task: Rc<WasmTask>,
+}
+
+fn task_waker(queue: &Rc<ReadyQueue>, task: &Rc<WasmTask>) -> Waker {
+    unsafe fn clone_fn(ptr: *const ()) -> RawWaker {
+        let data = unsafe { &*(ptr as *const TaskWakeData) };
+        let cloned = Box::into_raw(Box::new(TaskWakeData {
+            queue: Rc::clone(&data.queue),
+            task: Rc::clone(&data.task),
+        })) as *const ();
+        RawWaker::new(cloned, &VTABLE)
+    }
+    unsafe fn wake_fn(ptr: *const ()) {
+        let data = unsafe { Box::from_raw(ptr as *mut TaskWakeData) };
+        data.queue.push(data.task);
+    }
+    unsafe fn wake_by_ref_fn(ptr: *const ()) {
+        let data = unsafe { &*(ptr as *const TaskWakeData) };
+        data.queue.push(Rc::clone(&data.task));
+    }
+    unsafe fn drop_fn(ptr: *const ()) {
+        unsafe { drop(Box::from_raw(ptr as *mut TaskWakeData)) };
+    }
+    static VTABLE: RawWakerVTable =
+        RawWakerVTable::new(clone_fn, wake_fn, wake_by_ref_fn, drop_fn);
+
+    let data = Box::into_raw(Box::new(TaskWakeData {
+        queue: Rc::clone(queue),
+        task: Rc::clone(task),
+    })) as *const ();
+    // SAFETY: `VTABLE` upholds all `RawWakerVTable` ownership invariants.
+    unsafe { Waker::from_raw(RawWaker::new(data, &VTABLE)) }
+}
+
+/// Minimal single-threaded cooperative executor for `wasm32` plugins.
+///
+/// Supports nested reentrant `block_on` and real `Waker`-driven local tasks.
+/// If the ready queue drains while the root future is still `Pending`, fails
+/// fast with `cordis/wasm-pending-deadlock` instead of spinning forever.
+#[derive(Clone)]
+pub struct WasmExecutor {
+    ready: Rc<ReadyQueue>,
+}
+
+impl Default for WasmExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WasmExecutor {
+    /// Creates a fresh single-threaded [`WasmExecutor`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            ready: Rc::new(ReadyQueue::new()),
+        }
+    }
+
+    /// Spawns a background future onto this executor's local ready queue.
+    pub fn spawn(&self, future: BoxFuture<'static, ()>) {
+        let task = Rc::new(WasmTask {
+            future: RefCell::new(Some(future)),
+        });
+        self.ready.push(task);
+    }
+
+    /// Polls `future` to completion while draining ready spawned tasks.
+    ///
+    /// Returns `Err(PluginError::with_code("cordis/wasm-pending-deadlock", ...))`
+    /// if no tasks remain ready and `future` is still `Pending`.
+    pub fn block_on<T>(&self, future: impl Future<Output = T>) -> PluginResult<T> {
+        let mut root = Box::pin(future);
+        let root_woken = Rc::new(std::cell::Cell::new(true));
+
+        let root_waker = {
+            unsafe fn clone_fn(ptr: *const ()) -> RawWaker {
+                let flag = unsafe { Rc::from_raw(ptr as *const std::cell::Cell<bool>) };
+                let cloned = Rc::clone(&flag);
+                let _ = Rc::into_raw(flag);
+                RawWaker::new(Rc::into_raw(cloned) as *const (), &ROOT_VTABLE)
+            }
+            unsafe fn wake_fn(ptr: *const ()) {
+                let flag = unsafe { Rc::from_raw(ptr as *const std::cell::Cell<bool>) };
+                flag.set(true);
+            }
+            unsafe fn wake_by_ref_fn(ptr: *const ()) {
+                let flag = unsafe { &*(ptr as *const std::cell::Cell<bool>) };
+                flag.set(true);
+            }
+            unsafe fn drop_fn(ptr: *const ()) {
+                unsafe { drop(Rc::from_raw(ptr as *const std::cell::Cell<bool>)) };
+            }
+            static ROOT_VTABLE: RawWakerVTable =
+                RawWakerVTable::new(clone_fn, wake_fn, wake_by_ref_fn, drop_fn);
+            let raw = RawWaker::new(
+                Rc::into_raw(Rc::clone(&root_woken)) as *const (),
+                &ROOT_VTABLE,
+            );
+            // SAFETY: `ROOT_VTABLE` properly manages `Rc<Cell<bool>>`.
+            unsafe { Waker::from_raw(raw) }
+        };
+
+        loop {
+            if root_woken.replace(false) {
+                let mut cx = TaskContext::from_waker(&root_waker);
+                if let Poll::Ready(val) = root.as_mut().poll(&mut cx) {
+                    return Ok(val);
+                }
+            }
+
+            if let Some(task) = self.ready.pop() {
+                let mut slot = task.future.borrow_mut();
+                if let Some(mut fut) = slot.take() {
+                    drop(slot);
+                    let waker = task_waker(&self.ready, &task);
+                    let mut cx = TaskContext::from_waker(&waker);
+                    if fut.as_mut().poll(&mut cx).is_pending() {
+                        *task.future.borrow_mut() = Some(fut);
+                    }
+                }
+                continue;
+            }
+
+            if !root_woken.get() {
+                return Err(PluginError::with_code(
+                    "cordis/wasm-pending-deadlock",
+                    "WasmExecutor ready queue drained while future remained Pending",
+                ));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Consolidated WasmPluginRuntime (replaces 5 global static maps)
 // ---------------------------------------------------------------------------
 
 /// Erased async handler registered for a guest-provided Portable Service.
 pub type WasmServiceHandler = Arc<
-    dyn Fn(String, WireCodec, Vec<u8>) -> BoxFuture<'static, PluginResult<AlignedBytes16>>
-        + Send
-        + Sync,
+    dyn Fn(String, WireCodec, AbiBytes) -> BoxFuture<'static, PluginResult<AbiBytes>> + Send + Sync,
 >;
 
 /// Erased async handler registered for a guest-subscribed Event listener.
 pub type WasmEventHandler = Arc<
-    dyn Fn(String, WireCodec, Vec<u8>) -> BoxFuture<'static, PluginResult<Option<(WireCodec, Vec<u8>)>>>
+    dyn Fn(String, WireCodec, AbiBytes) -> BoxFuture<'static, PluginResult<Option<(WireCodec, AbiBytes)>>>
         + Send
         + Sync,
 >;
 
-/// Erased async cleanup callback registered via `Context::effect` / `effect_sync`
-/// on `wasm32`, drained when the guest `dispose` entrypoint executes.
+/// Erased async cleanup callback drained during `dispose`.
 pub type WasmCleanupFn = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
 
-static NEXT_CALLBACK_ID: AtomicU32 = AtomicU32::new(1);
-static SERVICE_CALLBACKS: OnceLock<Mutex<HashMap<u32, WasmServiceHandler>>> = OnceLock::new();
-static EVENT_CALLBACKS: OnceLock<Mutex<HashMap<u32, WasmEventHandler>>> = OnceLock::new();
-static CLEANUP_CALLBACKS: OnceLock<Mutex<Vec<WasmCleanupFn>>> = OnceLock::new();
-
-fn service_callbacks() -> &'static Mutex<HashMap<u32, WasmServiceHandler>> {
-    SERVICE_CALLBACKS.get_or_init(|| Mutex::new(HashMap::new()))
+/// Consolidated guest-side runtime state for a Wasm Component plugin instance.
+///
+/// Replaces all legacy global callback/cleanup maps and passes [`AbiBytes`]
+/// directly without redundant `Vec<u8>` copies.
+pub struct WasmPluginRuntime {
+    next_callback_id: AtomicU32,
+    services: crate::sync_lock::FastMutex<HashMap<u32, WasmServiceHandler>>,
+    events: crate::sync_lock::FastMutex<HashMap<u32, WasmEventHandler>>,
+    cleanups: crate::sync_lock::FastMutex<Vec<WasmCleanupFn>>,
 }
 
-fn event_callbacks() -> &'static Mutex<HashMap<u32, WasmEventHandler>> {
-    EVENT_CALLBACKS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn cleanup_callbacks() -> &'static Mutex<Vec<WasmCleanupFn>> {
-    CLEANUP_CALLBACKS.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-fn alloc_callback_id() -> u32 {
-    loop {
-        let id = NEXT_CALLBACK_ID.fetch_add(1, Ordering::Relaxed);
-        if id != 0 {
-            return id;
-        }
+impl Default for WasmPluginRuntime {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-/// Register a guest-side Portable Service handler and return its `callback_id`.
-pub fn register_service_callback(handler: WasmServiceHandler) -> u32 {
-    let id = alloc_callback_id();
-    let mut map = service_callbacks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    map.insert(id, handler);
-    id
-}
-
-/// Remove a previously registered guest-side Portable Service handler.
-pub fn unregister_service_callback(callback_id: u32) {
-    let removed = {
-        let mut map = service_callbacks()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.remove(&callback_id)
-    };
-    drop(removed);
-}
-
-/// Register a guest-side Event listener handler and return its `callback_id`.
-pub fn register_event_callback(handler: WasmEventHandler) -> u32 {
-    let id = alloc_callback_id();
-    let mut map = event_callbacks().lock().unwrap_or_else(|e| e.into_inner());
-    map.insert(id, handler);
-    id
-}
-
-/// Remove a previously registered guest-side Event listener handler.
-pub fn unregister_event_callback(callback_id: u32) {
-    let removed = {
-        let mut map = event_callbacks().lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&callback_id)
-    };
-    drop(removed);
-}
-
-/// Register a guest-local async cleanup closure to be drained on `dispose`.
-pub fn register_cleanup(cleanup: WasmCleanupFn) {
-    let mut list = cleanup_callbacks()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    list.push(cleanup);
-}
-
-/// Register a guest-local synchronous cleanup closure to be drained on `dispose`.
-pub fn register_sync_cleanup(cleanup: Box<dyn FnOnce() + Send>) {
-    register_cleanup(Box::new(move || {
-        cleanup();
-        Box::pin(async {})
-    }));
-}
-
-fn block_on_wasm<F: std::future::Future>(fut: F) -> PluginResult<F::Output> {
-    static WASM_RT: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
-        std::sync::OnceLock::new();
-    if tokio::runtime::Handle::try_current().is_err() {
-        let rt = WASM_RT
-            .get_or_init(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .build()
-                    .map_err(|e| e.to_string())
-            })
-            .as_ref()
-            .map_err(|e| PluginError::with_code("cordis/wasm-runtime", e.clone()))?;
-        return Ok(rt.block_on(fut));
-    }
-    // Re-entrant guest callback while already inside a Tokio runtime:
-    // poll synchronously with a wake-tracking waker instead of nesting `block_on`.
-    struct FlagWaker(std::sync::atomic::AtomicBool);
-    impl std::task::Wake for FlagWaker {
-        fn wake(self: std::sync::Arc<Self>) {
-            self.0.store(true, std::sync::atomic::Ordering::Release);
-        }
-        fn wake_by_ref(self: &std::sync::Arc<Self>) {
-            self.0.store(true, std::sync::atomic::Ordering::Release);
+impl WasmPluginRuntime {
+    /// Creates an empty [`WasmPluginRuntime`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next_callback_id: AtomicU32::new(1),
+            services: crate::sync_lock::FastMutex::new(HashMap::new()),
+            events: crate::sync_lock::FastMutex::new(HashMap::new()),
+            cleanups: crate::sync_lock::FastMutex::new(Vec::new()),
         }
     }
-    let flag = std::sync::Arc::new(FlagWaker(std::sync::atomic::AtomicBool::new(false)));
-    let waker = std::task::Waker::from(std::sync::Arc::clone(&flag));
-    let mut cx = std::task::Context::from_waker(&waker);
-    let mut fut = std::pin::pin!(fut);
-    for _ in 0..65_536 {
-        flag.0.store(false, std::sync::atomic::Ordering::Release);
-        match fut.as_mut().poll(&mut cx) {
-            std::task::Poll::Ready(out) => return Ok(out),
-            std::task::Poll::Pending => {
-                if !flag.0.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err(PluginError::with_code(
-                        "cordis/wasm-reentrant-pending",
-                        "re-entrant wasm32 callback yielded pending without synchronous readiness",
-                    ));
-                }
+
+    fn alloc_id(&self) -> u32 {
+        loop {
+            let id = self.next_callback_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
             }
         }
     }
-    Err(PluginError::with_code(
-        "cordis/wasm-reentrant-pending",
-        "re-entrant wasm32 callback exceeded synchronous poll budget",
-    ))
-}
 
-/// Dispatch an incoming WIT `guest::invoke-service` call asynchronously.
-pub async fn invoke_service_async(
-    callback_id: u32,
-    codec: WireCodec,
-    method: &str,
-    payload: &[u8],
-) -> PluginResult<(WireCodec, Vec<u8>)> {
-    crate::portable_codec::check_payload_size(payload)?;
-    let handler = {
-        let map = service_callbacks()
+    /// Registers a portable service callback and returns its `callback_id`.
+    pub fn register_service(&self, handler: WasmServiceHandler) -> u32 {
+        let id = self.alloc_id();
+        self.services
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        map.get(&callback_id).cloned()
-    };
-    let Some(handler) = handler else {
-        return Err(PluginError::with_code(
-            "cordis/unknown-callback",
-            format!("no wasm service handler registered for callback_id {callback_id}"),
-        ));
-    };
-    let resp = (handler)(method.to_owned(), codec, payload.to_vec()).await?;
-    Ok((codec, resp.as_slice().to_vec()))
-}
+            .insert(id, handler);
+        id
+    }
 
-/// Dispatch an incoming WIT `guest::invoke-service` call synchronously by
-/// driving the service handler on a current-thread Tokio runtime.
-pub fn invoke_service(
-    callback_id: u32,
-    codec: WireCodec,
-    method: &str,
-    payload: &[u8],
-) -> PluginResult<(WireCodec, Vec<u8>)> {
-    block_on_wasm(invoke_service_async(callback_id, codec, method, payload))?
-}
-
-/// Dispatch an incoming WIT `guest::invoke-event` call asynchronously.
-pub async fn invoke_event_async(
-    callback_id: u32,
-    codec: WireCodec,
-    event_name: &str,
-    payload: &[u8],
-) -> PluginResult<Option<(WireCodec, Vec<u8>)>> {
-    crate::portable_codec::check_payload_size(payload)?;
-    let handler = {
-        let map = event_callbacks().lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&callback_id).cloned()
-    };
-    let Some(handler) = handler else {
-        return Err(PluginError::with_code(
-            "cordis/unknown-callback",
-            format!("no wasm event handler registered for callback_id {callback_id}"),
-        ));
-    };
-    (handler)(event_name.to_owned(), codec, payload.to_vec()).await
-}
-
-/// Dispatch an incoming WIT `guest::invoke-event` call synchronously.
-pub fn invoke_event(
-    callback_id: u32,
-    codec: WireCodec,
-    event_name: &str,
-    payload: &[u8],
-) -> PluginResult<Option<(WireCodec, Vec<u8>)>> {
-    block_on_wasm(invoke_event_async(callback_id, codec, event_name, payload))?
-}
-
-/// Drain all guest-local cleanups registered via `Context::effect` /
-/// `Context::effect_sync` in LIFO order and clear registered callback tables.
-pub async fn drain_cleanups_async() {
-    let cleanups = {
-        let mut list = cleanup_callbacks()
+    /// Unregisters a portable service callback.
+    pub fn unregister_service(&self, callback_id: u32) {
+        let removed = self
+            .services
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *list)
-    };
-    for cleanup in cleanups.into_iter().rev() {
-        cleanup().await;
+            .remove(&callback_id);
+        drop(removed);
     }
-    let services = {
-        let mut map = service_callbacks()
+
+    /// Dispatches an inbound `guest.invoke-service` call.
+    pub fn invoke_service(
+        &self,
+        callback_id: u32,
+        method: String,
+        codec: WireCodec,
+        payload: AbiBytes,
+    ) -> PluginResult<AbiBytes> {
+        let handler = self
+            .services
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *map)
-    };
-    let events = {
-        let mut map = event_callbacks().lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *map)
-    };
-    drop(services);
-    drop(events);
-}
-
-/// Synchronously drain all guest-local cleanups during WIT `guest::dispose`.
-pub fn drain_cleanups() -> PluginResult<()> {
-    block_on_wasm(drain_cleanups_async())
-}
-
-// ---------------------------------------------------------------------------
-// Fail-closed WasmContextHandle & host handle guards
-// ---------------------------------------------------------------------------
-
-/// Owned handle to a host-side Wasm context.
-///
-/// - [`Self::Root`]: root active context (`0`).
-/// - [`Self::Derived`]: host-allocated derived context (`id != 0`), auto-dropped
-///   via `host::drop-handle`.
-/// - [`Self::Invalid`]: failed context derivation; every subsequent host call
-///   fails closed with `cordis/invalid-wasm-context` instead of silently falling
-///   back to root (`0`).
-#[derive(Debug)]
-pub(crate) enum WasmContextHandle {
-    Root,
-    Derived(u64),
-    Invalid,
-}
-
-impl WasmContextHandle {
-    pub(crate) const fn root() -> Self {
-        Self::Root
+            .get(&callback_id)
+            .cloned()
+            .ok_or_else(|| {
+                PluginError::with_status(
+                    AbiStatusCode::NotFound,
+                    format!("unknown Wasm service callback_id {callback_id}"),
+                )
+            })?;
+        let exec = WasmExecutor::new();
+        exec.block_on(handler(method, codec, payload))?
     }
 
-    pub(crate) const fn derived(id: u64) -> Self {
-        if id == 0 {
-            Self::Invalid
-        } else {
-            Self::Derived(id)
+    /// Registers an event callback and returns its `callback_id`.
+    pub fn register_event(&self, handler: WasmEventHandler) -> u32 {
+        let id = self.alloc_id();
+        self.events
+            .lock()
+            .insert(id, handler);
+        id
+    }
+
+    /// Unregisters an event callback.
+    pub fn unregister_event(&self, callback_id: u32) {
+        let removed = self
+            .events
+            .lock()
+            .remove(&callback_id);
+        drop(removed);
+    }
+
+    /// Dispatches an inbound `guest.invoke-event` call.
+    pub fn invoke_event(
+        &self,
+        callback_id: u32,
+        event_name: String,
+        codec: WireCodec,
+        payload: AbiBytes,
+    ) -> PluginResult<Option<(WireCodec, AbiBytes)>> {
+        let handler = self
+            .events
+            .lock()
+            .get(&callback_id)
+            .cloned()
+            .ok_or_else(|| {
+                PluginError::with_status(
+                    AbiStatusCode::NotFound,
+                    format!("unknown Wasm event callback_id {callback_id}"),
+                )
+            })?;
+        let exec = WasmExecutor::new();
+        exec.block_on(handler(event_name, codec, payload))?
+    }
+
+    /// Registers an async cleanup hook drained in LIFO order during `dispose`.
+    pub fn register_cleanup(&self, cleanup: WasmCleanupFn) {
+        self.cleanups
+            .lock()
+            .push(cleanup);
+    }
+
+    /// Drains all registered cleanups in LIFO order and clears callback tables.
+    pub fn dispose(&self, _reason: WasmCloseReason) -> PluginResult<()> {
+        let mut cleanups = {
+            let mut guard = self.cleanups.lock();
+            core::mem::take(&mut *guard)
+        };
+        let exec = WasmExecutor::new();
+        while let Some(cleanup) = cleanups.pop() {
+            exec.block_on(cleanup())?;
         }
+        self.services
+            .lock()
+            .clear();
+        self.events
+            .lock()
+            .clear();
+        Ok(())
     }
-
-    pub(crate) const fn invalid() -> Self {
-        Self::Invalid
-    }
-
-    pub(crate) fn handle_id(&self) -> PluginResult<u64> {
-        match self {
-            Self::Root => Ok(0),
-            Self::Derived(id) => Ok(*id),
-            Self::Invalid => Err(PluginError::with_code(
-                "cordis/invalid-wasm-context",
-                "derived wasm context handle is invalid",
-            )),
-        }
-    }
-}
-
-impl Drop for WasmContextHandle {
-    fn drop(&mut self) {
-        if let Self::Derived(id) = *self {
-            drop_handle(
-                cordis_plugin_abi::c_abi_v1::HANDLE_KIND_DERIVED_CONTEXT,
-                id,
-            );
-        }
-    }
-}
-
-/// Owned handle guard for host-side Wasm `ServiceRealm` and `Scope` handles.
-#[derive(Debug)]
-pub(crate) struct WasmHandleGuard {
-    pub(crate) kind: u8,
-    pub(crate) id: u64,
-}
-
-impl Drop for WasmHandleGuard {
-    fn drop(&mut self) {
-        if self.id != 0 {
-            drop_handle(self.kind, self.id);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// WIT host import wrappers
-// ---------------------------------------------------------------------------
-
-pub fn generation() -> PluginResult<u64> {
-    Ok(ops()?.generation())
-}
-
-pub fn has_capability(name: &str, scope: &str) -> bool {
-    WASM_HOST_OPS
-        .get()
-        .is_some_and(|host| host.has_capability(name, scope))
-}
-
-pub(crate) fn drop_handle(kind: u8, handle_id: u64) {
-    if let Some(host) = WASM_HOST_OPS.get() {
-        host.drop_handle(kind, handle_id);
-    }
-}
-
-pub(crate) fn provide_service(
-    ctx_handle: u64,
-    service_name: &str,
-    contract_id: &str,
-    codecs: &[WireCodec],
-    callback_id: u32,
-) -> PluginResult<u64> {
-    ops()?.provide_service(ctx_handle, service_name, contract_id, codecs, callback_id)
-}
-
-pub(crate) fn unpublish_service(pub_id: u64) -> PluginResult<()> {
-    ops()?.unpublish_service(pub_id)
-}
-
-pub(crate) fn negotiate_service_codec(
-    ctx_handle: u64,
-    service_name: &str,
-    contract_id: &str,
-    preferred_codecs: &[WireCodec],
-) -> PluginResult<WireCodec> {
-    ops()?.negotiate_service_codec(ctx_handle, service_name, contract_id, preferred_codecs)
-}
-
-pub(crate) fn call_service(
-    ctx_handle: u64,
-    service_name: &str,
-    contract_id: &str,
-    codec: WireCodec,
-    method: &str,
-    payload: &[u8],
-) -> PluginResult<(WireCodec, Vec<u8>)> {
-    ops()?.call_service(ctx_handle, service_name, contract_id, codec, method, payload)
-}
-
-pub fn subscribe_event(
-    ctx_handle: u64,
-    event_name: &str,
-    role: WasmEventRole,
-    codecs: &[WireCodec],
-    callback_id: u32,
-    listener_flags: u8,
-) -> PluginResult<u32> {
-    ops()?.subscribe_event(
-        ctx_handle,
-        event_name,
-        role,
-        codecs,
-        callback_id,
-        listener_flags,
-    )
-}
-
-pub(crate) fn new_service_realm() -> PluginResult<u64> {
-    ops()?.new_service_realm()
-}
-
-pub(crate) fn with_isolated_service(ctx_handle: u64, service_name: &str) -> PluginResult<u64> {
-    ops()?.with_isolated_service(ctx_handle, service_name)
-}
-
-pub(crate) fn with_service_realms(
-    ctx_handle: u64,
-    realms: &[(String, u64)],
-) -> PluginResult<u64> {
-    ops()?.with_service_realms(ctx_handle, realms)
-}
-
-pub(crate) fn scope(ctx_handle: u64) -> PluginResult<u64> {
-    ops()?.scope(ctx_handle)
-}
-
-pub(crate) fn with_child_scope(ctx_handle: u64) -> PluginResult<u64> {
-    ops()?.with_child_scope(ctx_handle)
-}
-
-pub(crate) fn emit_event(
-    ctx_handle: u64,
-    event_name: &str,
-    scoped: bool,
-    codec: WireCodec,
-    payload: &[u8],
-    origin_tag: Option<u64>,
-) -> PluginResult<()> {
-    ops()?.emit_event(ctx_handle, event_name, scoped, codec, payload, origin_tag)
-}
-
-pub(crate) fn query_event(
-    ctx_handle: u64,
-    event_name: &str,
-    scoped: bool,
-    codec: WireCodec,
-    payload: &[u8],
-    origin_tag: Option<u64>,
-) -> PluginResult<Option<(WireCodec, Vec<u8>)>> {
-    ops()?.query_event(ctx_handle, event_name, scoped, codec, payload, origin_tag)
-}
-
-pub(crate) fn waterfall_event(
-    ctx_handle: u64,
-    event_name: &str,
-    scoped: bool,
-    codec: WireCodec,
-    payload: &[u8],
-    origin_tag: Option<u64>,
-) -> PluginResult<(WireCodec, Vec<u8>)> {
-    ops()?.waterfall_event(ctx_handle, event_name, scoped, codec, payload, origin_tag)
-}
-
-pub(crate) fn stream_open(initial_credit: u32) -> PluginResult<(u64, u64)> {
-    ops()?.stream_open(initial_credit)
-}
-
-pub(crate) fn stream_send(tx_handle: u64, codec: WireCodec, payload: &[u8]) -> PluginResult<()> {
-    ops()?.stream_send(tx_handle, codec, payload)
-}
-
-pub(crate) fn stream_recv(rx_handle: u64) -> PluginResult<Option<(WireCodec, Vec<u8>)>> {
-    ops()?.stream_recv(rx_handle)
-}
-
-pub(crate) fn stream_grant(rx_handle: u64, credit: u32) -> PluginResult<()> {
-    ops()?.stream_grant(rx_handle, credit)
-}
-
-pub(crate) fn stream_close(handle: u64) -> PluginResult<()> {
-    ops()?.stream_close(handle)
 }

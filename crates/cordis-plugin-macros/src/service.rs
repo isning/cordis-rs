@@ -1,0 +1,600 @@
+use proc_macro::TokenStream;
+use quote::{format_ident, quote};
+use syn::ext::IdentExt;
+use syn::parse::{Parse, ParseStream};
+use syn::{
+    Expr, ExprArray, FnArg, Ident, ItemTrait, Lit, LitBool, LitStr, Pat, ReturnType, Token,
+    TraitItem, TraitItemFn, Type,
+};
+
+struct ServiceArgs {
+    name: Option<LitStr>,
+    service_struct: Option<Ident>,
+    portable: bool,
+    codecs: Vec<LitStr>,
+}
+
+impl Parse for ServiceArgs {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let mut args = Self {
+            name: None,
+            service_struct: None,
+            portable: false,
+            codecs: Vec::new(),
+        };
+        while !input.is_empty() {
+            let key: Ident = input.parse()?;
+            match key.to_string().as_str() {
+                "name" => {
+                    input.parse::<Token![=]>()?;
+                    args.name = Some(input.parse()?);
+                }
+                "service_struct" => {
+                    input.parse::<Token![=]>()?;
+                    args.service_struct = Some(input.parse()?);
+                }
+                "portable" => {
+                    if input.peek(Token![=]) {
+                        input.parse::<Token![=]>()?;
+                        let lit: LitBool = input.parse()?;
+                        args.portable = lit.value;
+                    } else {
+                        args.portable = true;
+                    }
+                }
+                "codecs" => {
+                    input.parse::<Token![=]>()?;
+                    let arr: ExprArray = input.parse()?;
+                    for elem in arr.elems {
+                        match elem {
+                            Expr::Lit(el) => match el.lit {
+                                Lit::Str(s) => args.codecs.push(s),
+                                other => {
+                                    return Err(syn::Error::new_spanned(
+                                        other,
+                                        "expected codec string literal",
+                                    ));
+                                }
+                            },
+                            other => {
+                                return Err(syn::Error::new_spanned(
+                                    other,
+                                    "expected codec string literal",
+                                ));
+                            }
+                        }
+                    }
+                }
+                other => {
+                    return Err(syn::Error::new_spanned(
+                        key,
+                        format!(
+                            "unknown #[cordis_service] attribute `{other}`; expected one of: name, portable, codecs"
+                        ),
+                    ));
+                }
+            }
+            if input.peek(Token![,]) {
+                input.parse::<Token![,]>()?;
+            }
+        }
+        Ok(args)
+    }
+}
+
+struct ParsedMethod {
+    ident: Ident,
+    is_async: bool,
+    arg_idents: Vec<Ident>,
+    arg_types: Vec<Type>,
+    ret_type: Type,
+}
+
+fn bind_elided_lifetime(ty: &Type, lt: &syn::Lifetime) -> Type {
+    let mut ty = ty.clone();
+    if let Type::Reference(ref mut r) = ty
+        && r.lifetime.is_none()
+    {
+        r.lifetime = Some(lt.clone());
+    }
+    ty
+}
+
+fn parse_method(method: &TraitItemFn) -> syn::Result<ParsedMethod> {
+    let mut iter = method.sig.inputs.iter();
+    match iter.next() {
+        Some(FnArg::Receiver(r)) if r.reference.is_some() && r.mutability.is_none() => {}
+        _ => {
+            return Err(syn::Error::new_spanned(
+                &method.sig,
+                "#[cordis_service] methods must take `&self` as the first parameter",
+            ));
+        }
+    }
+
+    let mut arg_idents = Vec::new();
+    let mut arg_types = Vec::new();
+    for (idx, arg) in iter.enumerate() {
+        match arg {
+            FnArg::Typed(pat_ty) => {
+                let ident = match pat_ty.pat.as_ref() {
+                    Pat::Ident(pi) => pi.ident.clone(),
+                    _ => format_ident!("arg_{idx}"),
+                };
+                arg_idents.push(ident);
+                arg_types.push((*pat_ty.ty).clone());
+            }
+            FnArg::Receiver(r) => {
+                return Err(syn::Error::new_spanned(r, "unexpected receiver"));
+            }
+        }
+    }
+
+    let ret_type = match &method.sig.output {
+        ReturnType::Default => syn::parse_quote!(()),
+        ReturnType::Type(_, ty) => (**ty).clone(),
+    };
+
+    Ok(ParsedMethod {
+        ident: method.sig.ident.clone(),
+        is_async: method.sig.asyncness.is_some(),
+        arg_idents,
+        arg_types,
+        ret_type,
+    })
+}
+
+pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let args = match syn::parse::<ServiceArgs>(attr) {
+        Ok(a) => a,
+        Err(e) => return e.to_compile_error().into(),
+    };
+    let item_trait = match syn::parse::<ItemTrait>(item) {
+        Ok(t) => t,
+        Err(_) => {
+            return syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "#[cordis_service] can only be applied to a trait",
+            )
+            .to_compile_error()
+            .into();
+        }
+    };
+
+    let name_lit = match args.name {
+        Some(n) => n,
+        None => {
+            return syn::Error::new_spanned(
+                &item_trait.ident,
+                "#[cordis_service] requires `name = \"...\"`",
+            )
+            .to_compile_error()
+            .into();
+        }
+    };
+
+    let mut item_trait = item_trait;
+    let mut methods = Vec::new();
+    for item in &mut item_trait.items {
+        if let TraitItem::Fn(m) = item {
+            match parse_method(m) {
+                Ok(pm) => {
+                    if args.portable && !pm.is_async {
+                        return syn::Error::new_spanned(
+                            &m.sig,
+                            "#[cordis_service(portable)] requires all methods to be `async fn`",
+                        )
+                        .to_compile_error()
+                        .into();
+                    }
+                    if pm.is_async {
+                        let ret_ty = &pm.ret_type;
+                        m.sig.asyncness = None;
+                        m.sig.output = syn::parse_quote!(
+                            -> impl ::core::future::Future<Output = #ret_ty> + ::core::marker::Send
+                        );
+                        if let Some(block) = &mut m.default {
+                            *block = syn::parse_quote!({ async move #block });
+                        }
+                    }
+                    methods.push(pm);
+                }
+                Err(e) => return e.to_compile_error().into(),
+            }
+        }
+    }
+
+    let vis = &item_trait.vis;
+    let trait_ident = &item_trait.ident;
+    let trait_unraw = trait_ident.unraw();
+    let service_ident = args.service_struct.unwrap_or_else(|| format_ident!("{trait_unraw}Service"));
+    let erased_trait_ident = format_ident!("__CordisErased{trait_unraw}");
+    let schema_str = {
+        let mut s = format!("cordis.service:{}:", name_lit.value());
+        for m in &methods {
+            s.push_str(&m.ident.to_string());
+            s.push(if m.is_async { '@' } else { '!' });
+            s.push(';');
+        }
+        LitStr::new(&s, name_lit.span())
+    };
+
+    let codec_mask_expr = if args.codecs.is_empty() {
+        quote! { ::cordis_plugin_abi::v1::CodecMask::ALL }
+    } else {
+        let mut expr = quote! { ::cordis_plugin_abi::v1::CodecMask::EMPTY };
+        for c in &args.codecs {
+            let variant = match c.value().as_str() {
+                "json" => quote! { ::cordis_plugin_abi::v1::WireCodec::Json },
+                "cbor" => quote! { ::cordis_plugin_abi::v1::WireCodec::Cbor },
+                "rkyv" => quote! { ::cordis_plugin_abi::v1::WireCodec::Rkyv },
+                "postcard" => quote! { ::cordis_plugin_abi::v1::WireCodec::Postcard },
+                other => {
+                    return syn::Error::new_spanned(
+                        c,
+                        format!("unknown codec `{other}`; expected json, cbor, rkyv, or postcard"),
+                    )
+                    .to_compile_error()
+                    .into();
+                }
+            };
+            expr = quote! { (#expr).union(::cordis_plugin_abi::v1::CodecMask::from_codec(#variant)) };
+        }
+        expr
+    };
+
+    // Object-safe erased trait for local Rust implementation.
+    let lt_a: syn::Lifetime = syn::parse_quote!('a);
+    let erased_methods = methods.iter().map(|m| {
+        let ident = &m.ident;
+        let arg_idents = &m.arg_idents;
+        let arg_types = &m.arg_types;
+        let ret_type = &m.ret_type;
+        if m.is_async {
+            let bound_arg_types: Vec<Type> = arg_types
+                .iter()
+                .map(|t| bind_elided_lifetime(t, &lt_a))
+                .collect();
+            quote! {
+                fn #ident<'a>(
+                    &'a self,
+                    #(#arg_idents: #bound_arg_types),*
+                ) -> ::cordis_plugin_sdk::BoxFuture<'a, #ret_type>;
+            }
+        } else {
+            quote! {
+                fn #ident(&self, #(#arg_idents: #arg_types),*) -> #ret_type;
+            }
+        }
+    });
+
+    let erased_impl_methods = methods.iter().map(|m| {
+        let ident = &m.ident;
+        let arg_idents = &m.arg_idents;
+        let arg_types = &m.arg_types;
+        let ret_type = &m.ret_type;
+        if m.is_async {
+            let bound_arg_types: Vec<Type> = arg_types
+                .iter()
+                .map(|t| bind_elided_lifetime(t, &lt_a))
+                .collect();
+            quote! {
+                fn #ident<'a>(
+                    &'a self,
+                    #(#arg_idents: #bound_arg_types),*
+                ) -> ::cordis_plugin_sdk::BoxFuture<'a, #ret_type> {
+                    ::std::boxed::Box::pin(async move {
+                        <__T as #trait_ident>::#ident(self, #(#arg_idents),*).await
+                    })
+                }
+            }
+        } else {
+            quote! {
+                fn #ident(&self, #(#arg_idents: #arg_types),*) -> #ret_type {
+                    <__T as #trait_ident>::#ident(self, #(#arg_idents),*)
+                }
+            }
+        }
+    });
+
+    // Public methods on `<TraitName>Service`.
+    let public_methods = methods.iter().map(|m| {
+        let ident = &m.ident;
+        let method_name_str = ident.to_string();
+        let arg_idents = &m.arg_idents;
+        let arg_types = &m.arg_types;
+        let ret_type = &m.ret_type;
+
+        if m.is_async {
+            let portable_arm = if args.portable {
+                quote! {
+                    __Backend::Portable(transport) => {
+                        let req_tuple = (#(#arg_idents,)*);
+                        let resp_bytes = ::cordis_plugin_sdk::portable_codec::PortableTransportExt::invoke_async(
+                            transport.as_ref(),
+                            Self::SERVICE_NAME,
+                            Self::CONTRACT_FINGERPRINT,
+                            #method_name_str,
+                            &req_tuple,
+                        )
+                        .await;
+                        match resp_bytes {
+                            ::core::result::Result::Ok((codec, bytes)) => {
+                                match ::cordis_plugin_sdk::portable_codec::decode_portable::<
+                                    ::cordis_plugin_sdk::portable_codec::WireResult<
+                                        <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::Ok,
+                                        ::cordis_plugin_sdk::PluginError,
+                                    >,
+                                >(codec, &bytes) {
+                                    ::core::result::Result::Ok(
+                                        ::cordis_plugin_sdk::portable_codec::WireResult::Ok(val),
+                                    ) => <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::from_ok(val),
+                                    ::core::result::Result::Ok(
+                                        ::cordis_plugin_sdk::portable_codec::WireResult::Err(err),
+                                    ) => <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::from_err(err),
+                                    ::core::result::Result::Err(err) => {
+                                        <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::from_err(err)
+                                    }
+                                }
+                            }
+                            ::core::result::Result::Err(err) => {
+                                <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::from_err(err)
+                            }
+                        }
+                    }
+                }
+            } else {
+                quote! {}
+            };
+
+            quote! {
+                pub async fn #ident(&self, #(#arg_idents: #arg_types),*) -> #ret_type {
+                    match &self.backend {
+                        __Backend::Local(inner) => inner.#ident(#(#arg_idents),*).await,
+                        #portable_arm
+                    }
+                }
+            }
+        } else {
+            quote! {
+                pub fn #ident(&self, #(#arg_idents: #arg_types),*) -> #ret_type {
+                    match &self.backend {
+                        __Backend::Local(inner) => inner.#ident(#(#arg_idents),*),
+                    }
+                }
+            }
+        }
+    });
+
+    let backend_enum = if args.portable {
+        quote! {
+            enum __Backend {
+                Local(::std::sync::Arc<dyn #erased_trait_ident>),
+                Portable(::std::sync::Arc<dyn ::cordis_plugin_sdk::portable_codec::PortableTransport>),
+            }
+        }
+    } else {
+        quote! {
+            enum __Backend {
+                Local(::std::sync::Arc<dyn #erased_trait_ident>),
+            }
+        }
+    };
+
+    let portable_dispatch_impl = if args.portable {
+        let dispatch_arms = methods.iter().map(|m| {
+            let ident = &m.ident;
+            let method_name_str = ident.to_string();
+            let arg_idents = &m.arg_idents;
+            let arg_types = &m.arg_types;
+            let ret_type = &m.ret_type;
+            quote! {
+                #method_name_str => {
+                    let (#(#arg_idents,)*): (#(#arg_types,)*) =
+                        ::cordis_plugin_sdk::portable_codec::decode_portable(codec, &payload)?;
+                    let raw = inner.#ident(#(#arg_idents),*).await;
+                    let wire: ::cordis_plugin_sdk::portable_codec::WireResult<
+                        <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::Ok,
+                        ::cordis_plugin_sdk::PluginError,
+                    > = match <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::into_result(raw) {
+                        ::core::result::Result::Ok(v) => {
+                            ::cordis_plugin_sdk::portable_codec::WireResult::Ok(v)
+                        }
+                        ::core::result::Result::Err(e) => {
+                            ::cordis_plugin_sdk::portable_codec::WireResult::Err(e)
+                        }
+                    };
+                    ::cordis_plugin_sdk::portable_codec::encode_portable(codec, &wire)
+                }
+            }
+        });
+
+        quote! {
+            impl ::cordis_plugin_sdk::portable_codec::PortableDispatch for #service_ident {
+                fn codec_mask(&self) -> ::cordis_plugin_abi::v1::CodecMask {
+                    #codec_mask_expr
+                }
+
+                fn dispatch_portable(
+                    &self,
+                    method: ::std::string::String,
+                    codec: ::cordis_plugin_abi::v1::WireCodec,
+                    payload: ::cordis_plugin_abi::bytes::AbiBytes,
+                ) -> ::cordis_plugin_sdk::BoxFuture<
+                    'static,
+                    ::cordis_plugin_sdk::PluginResult<::cordis_plugin_abi::bytes::AbiBytes>,
+                > {
+                    match &self.backend {
+                        __Backend::Local(inner) => {
+                            let inner = ::std::sync::Arc::clone(inner);
+                            ::std::boxed::Box::pin(async move {
+                                match method.as_str() {
+                                    #(#dispatch_arms,)*
+                                    unknown => ::core::result::Result::Err(
+                                        ::cordis_plugin_sdk::PluginError::with_code(
+                                            "cordis/not-found",
+                                            ::std::format!("unknown portable service method `{unknown}`"),
+                                        ),
+                                    ),
+                                }
+                            })
+                        }
+                        __Backend::Portable(transport) => {
+                            let transport = ::std::sync::Arc::clone(transport);
+                            ::std::boxed::Box::pin(async move {
+                                let (_, bytes) = transport
+                                    .invoke_raw_async(
+                                        Self::SERVICE_NAME,
+                                        Self::CONTRACT_FINGERPRINT,
+                                        codec,
+                                        &method,
+                                        payload,
+                                    )
+                                    .await?;
+                                ::core::result::Result::Ok(bytes)
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
+
+    let from_portable_body = if args.portable {
+        quote! {
+            ::core::option::Option::Some(::std::sync::Arc::new(Self {
+                backend: __Backend::Portable(transport),
+            }))
+        }
+    } else {
+        quote! {
+            let _ = transport;
+            ::core::option::Option::None
+        }
+    };
+
+    let as_portable_dispatch_body = if args.portable {
+        quote! {
+            ::core::option::Option::Some(self)
+        }
+    } else {
+        quote! {
+            ::core::option::Option::None
+        }
+    };
+
+    // Build Clone impl cleanly without empty repetition tricks.
+    let backend_clone_impl = if args.portable {
+        quote! {
+            impl ::core::clone::Clone for __Backend {
+                fn clone(&self) -> Self {
+                    match self {
+                        Self::Local(arc) => Self::Local(::std::sync::Arc::clone(arc)),
+                        Self::Portable(arc) => Self::Portable(::std::sync::Arc::clone(arc)),
+                    }
+                }
+            }
+        }
+    } else {
+        quote! {
+            impl ::core::clone::Clone for __Backend {
+                fn clone(&self) -> Self {
+                    match self {
+                        Self::Local(arc) => Self::Local(::std::sync::Arc::clone(arc)),
+                    }
+                }
+            }
+        }
+    };
+
+    // Put `__Backend` inside a private const-scoped module to avoid name collisions
+    // when multiple `#[cordis_service]` traits live in the same Rust module!
+    let private_mod = format_ident!("__cordis_svc_mod_{}", trait_unraw.to_string().to_lowercase());
+    let final_tokens = quote! {
+        #[allow(async_fn_in_trait)]
+        #item_trait
+
+        #[doc(hidden)]
+        #[allow(non_snake_case)]
+        mod #private_mod {
+            use super::*;
+
+            pub trait #erased_trait_ident: ::core::marker::Send + ::core::marker::Sync + 'static {
+                #(#erased_methods)*
+            }
+
+            impl<__T: #trait_ident + ::core::marker::Send + ::core::marker::Sync + 'static>
+                #erased_trait_ident for __T
+            {
+                #(#erased_impl_methods)*
+            }
+
+            pub #backend_enum
+
+            #backend_clone_impl
+
+            /// Generated Cordis service facade for [`#trait_ident`].
+            #[derive(Clone)]
+            pub struct #service_ident {
+                pub(super) backend: __Backend,
+            }
+
+            impl #service_ident {
+                /// Canonical Cordis service name.
+                pub const SERVICE_NAME: &'static str = #name_lit;
+
+                /// Deterministic structural schema fingerprint.
+                pub const CONTRACT_FINGERPRINT: ::cordis_plugin_abi::v1::ContractFingerprint =
+                    ::cordis_plugin_abi::v1::ContractFingerprint::from_schema(#schema_str);
+
+                /// Wraps a concrete implementation of [`#trait_ident`] into this service facade.
+                pub fn new<__T: #trait_ident + ::core::marker::Send + ::core::marker::Sync + 'static>(
+                    inner: __T,
+                ) -> Self {
+                    Self {
+                        backend: __Backend::Local(::std::sync::Arc::new(inner)),
+                    }
+                }
+
+                #(#public_methods)*
+            }
+
+            #portable_dispatch_impl
+
+            impl ::cordis_plugin_sdk::CordisService for #service_ident {
+                const SERVICE_NAME: &'static str = Self::SERVICE_NAME;
+                const CONTRACT_FINGERPRINT: ::cordis_plugin_abi::v1::ContractFingerprint =
+                    Self::CONTRACT_FINGERPRINT;
+                const PORTABLE_CODECS: ::cordis_plugin_abi::v1::CodecMask = #codec_mask_expr;
+
+                fn from_portable(
+                    transport: ::std::sync::Arc<
+                        dyn ::cordis_plugin_sdk::portable_codec::PortableTransport,
+                    >,
+                ) -> ::core::option::Option<::std::sync::Arc<Self>> {
+                    #from_portable_body
+                }
+
+                fn as_portable_dispatch(
+                    &self,
+                ) -> ::core::option::Option<
+                    &dyn ::cordis_plugin_sdk::portable_codec::PortableDispatch,
+                > {
+                    #as_portable_dispatch_body
+                }
+            }
+
+            ::cordis_plugin_sdk::__private::if_host_static! {
+                impl ::cordis_core::Service for #service_ident {
+                    const NAME: &'static str = #name_lit;
+                }
+            }
+        }
+
+        #vis use #private_mod::#service_ident;
+    };
+
+    final_tokens.into()
+}

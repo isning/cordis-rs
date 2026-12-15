@@ -1,7 +1,5 @@
-error: `#[cordis_service]` requires `name = "..."`
- --> tests/ui/09_cordis_service_missing_name.rs:3:1
+error: #[cordis_service] requires `name = "..."`
+ --> tests/ui/09_cordis_service_missing_name.rs:4:11
   |
-3 | #[cordis_service]
-  | ^^^^^^^^^^^^^^^^^
-  |
-  = note: this error originates in the attribute macro `cordis_service` (in Nightly builds, run with -Z macro-backtrace for more info)
+4 | pub trait MissingName {
+  |           ^^^^^^^^^^^

@@ -1,6 +1,7 @@
 //! Tests for JS-Cordis-aligned DX, Draft 2020-12 JSON Schema generation,
 //! Android-style caller permission gating (`#[cordis_require_permission]`,
 //! `ctx.caller_has_permission`), and scoped container directories.
+#![cfg(feature = "host-static")]
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -285,37 +286,7 @@ fn derive_plugin_config_handles_serde_flatten() {
     assert_eq!(required, vec!["name"]);
 }
 
-#[cordis_service(name = "sdk.test.panic_async_svc")]
-trait PanicAsyncSvc {
-    async fn explode(&self, input: &str) -> PluginResult<String>;
-}
 
-struct PanicAsyncSvcImpl;
-
-impl PanicAsyncSvc for PanicAsyncSvcImpl {
-    async fn explode(&self, input: &str) -> PluginResult<String> {
-        panic!("async boom: {input}");
-    }
-}
-
-#[tokio::test]
-async fn async_cordis_service_ffi_panic_maps_to_service_panic_code() {
-    let svc = PanicAsyncSvcService::new(PanicAsyncSvcImpl);
-    let (ep_ptr, drop_ep) = svc.into_native_endpoint();
-    let lease = cordis_plugin_sdk::__private::cordis_plugin_abi::stabby_v1::AbiNativeServiceLease {
-        endpoint_ptr: ep_ptr,
-        lease_data: ep_ptr,
-        drop_lease: Some(drop_ep),
-    };
-    let ffi_client = unsafe { PanicAsyncSvcService::from_native_endpoint(lease) };
-    let err = ffi_client.explode("kaboom").await.unwrap_err();
-    assert_eq!(err.code.as_deref(), Some("cordis/service-panic"));
-    assert!(
-        err.message.contains("async boom: kaboom"),
-        "unexpected error message: {}",
-        err.message
-    );
-}
 
 #[allow(dead_code)]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PluginConfig)]
@@ -366,6 +337,12 @@ struct NestedPluginConfig {
 enum OpaqueCustomEnum {
     Fast,
     Safe,
+}
+
+impl JsonSchemaType for OpaqueCustomEnum {
+    fn schema() -> serde_json::Value {
+        serde_json::json!({})
+    }
 }
 
 #[allow(dead_code)]

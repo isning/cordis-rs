@@ -1,0 +1,264 @@
+//! Unified SDK error types aligned 1-to-1 with [`AbiStatusCode`] and [`AbiError`].
+
+use std::fmt;
+
+use cordis_plugin_abi::bytes::AbiStr;
+use cordis_plugin_abi::v1::{AbiError, AbiStatusCode};
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Convenience result alias for plugin entrypoints, services, and callbacks.
+pub type PluginResult<T = ()> = Result<T, PluginError>;
+
+/// Structured error returned across Cordis plugin, service, event, and stream APIs.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Error, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+#[error("{message}")]
+pub struct PluginError {
+    /// Machine-readable status code (u32 wire representation of [`AbiStatusCode`]).
+    pub status: u32,
+    /// Optional canonical machine-readable error code (e.g. `"cordis/permission-denied"`).
+    pub code: Option<String>,
+    /// Human-readable error diagnostic.
+    pub message: String,
+}
+
+impl PluginError {
+    /// Creates an internal [`PluginError`] with the given message.
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            status: AbiStatusCode::Internal as u32,
+            code: Some(AbiStatusCode::Internal.default_code().to_owned()),
+            message: message.into(),
+        }
+    }
+
+    /// Creates a [`PluginError`] with an explicit machine-readable `code` and `message`.
+    #[must_use]
+    pub fn with_code(code: impl Into<String>, message: impl Into<String>) -> Self {
+        let code_str = code.into();
+        let status = match code_str.as_str() {
+            "cordis/invalid-arg" => AbiStatusCode::InvalidArg,
+            "cordis/not-found" => AbiStatusCode::NotFound,
+            "cordis/permission-denied" => AbiStatusCode::PermissionDenied,
+            "cordis/timeout" => AbiStatusCode::Timeout,
+            "cordis/cancelled" => AbiStatusCode::Cancelled,
+            "cordis/backpressure-full" => AbiStatusCode::BackpressureFull,
+            "cordis/quota-exceeded" => AbiStatusCode::QuotaExceeded,
+            "cordis/draining" => AbiStatusCode::Draining,
+            "cordis/abi-mismatch" => AbiStatusCode::AbiMismatch,
+            "cordis/unavailable" => AbiStatusCode::Unavailable,
+            "cordis/codec-unsupported" => AbiStatusCode::CodecUnsupported,
+            "cordis/polled-after-completion" => AbiStatusCode::PolledAfterCompletion,
+            "cordis/event-codec-changed" => AbiStatusCode::CodecChanged,
+            _ => AbiStatusCode::Internal,
+        };
+        Self {
+            status: status as u32,
+            code: Some(code_str),
+            message: message.into(),
+        }
+    }
+
+    /// Creates a [`PluginError`] with an explicit [`AbiStatusCode`].
+    #[must_use]
+    pub fn with_status(status: AbiStatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status: status as u32,
+            code: Some(status.default_code().to_owned()),
+            message: message.into(),
+        }
+    }
+
+    /// Returns the typed [`AbiStatusCode`] for this error.
+    #[must_use]
+    pub fn status_code(&self) -> AbiStatusCode {
+        AbiStatusCode::from_u32(self.status).unwrap_or(AbiStatusCode::Internal)
+    }
+
+    /// Converts this [`PluginError`] into a zero-`serde` [`AbiError`].
+    #[must_use]
+    pub fn to_abi_error(&self) -> AbiError {
+        let status = self.status_code();
+        let code = self
+            .code
+            .as_deref()
+            .unwrap_or_else(|| status.default_code());
+        AbiError::new(status, AbiStr::from_str_slice(code), AbiStr::from_str_slice(&self.message))
+    }
+}
+
+impl From<AbiError> for PluginError {
+    fn from(err: AbiError) -> Self {
+        Self {
+            status: err.status as u32,
+            code: Some(err.code.as_str().to_owned()),
+            message: err.message.as_str().to_owned(),
+        }
+    }
+}
+
+impl From<std::convert::Infallible> for PluginError {
+    fn from(never: std::convert::Infallible) -> Self {
+        match never {}
+    }
+}
+
+impl From<ServiceError> for PluginError {
+    fn from(err: ServiceError) -> Self {
+        match err {
+            ServiceError::NotFound { service } => {
+                Self::with_status(AbiStatusCode::NotFound, format!("service `{service}` not found"))
+            }
+            ServiceError::CodecUnsupported { service, detail } => Self::with_status(
+                AbiStatusCode::CodecUnsupported,
+                format!("service `{service}` codec unsupported: {detail}"),
+            ),
+            ServiceError::PermissionDenied { detail } => {
+                Self::with_status(AbiStatusCode::PermissionDenied, detail)
+            }
+            ServiceError::Internal { detail } => Self::with_status(AbiStatusCode::Internal, detail),
+        }
+    }
+}
+
+impl From<EventError> for PluginError {
+    fn from(err: EventError) -> Self {
+        match err {
+            EventError::CodecUnsupported { event, detail } => Self::with_status(
+                AbiStatusCode::CodecUnsupported,
+                format!("event `{event}` codec unsupported: {detail}"),
+            ),
+            EventError::CodecChanged { event } => Self::with_status(
+                AbiStatusCode::CodecChanged,
+                format!("event `{event}` codec mask narrowed concurrently"),
+            ),
+            EventError::Dispatch { detail } => Self::with_status(AbiStatusCode::Internal, detail),
+        }
+    }
+}
+
+/// Configuration validation error returned by [`crate::PluginConfig::validate`].
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum ConfigError {
+    /// Field-level validation error.
+    #[error("invalid config field `{field}`: {message}")]
+    Field {
+        /// Field name.
+        field: String,
+        /// Validation diagnostic.
+        message: String,
+    },
+    /// General configuration error.
+    #[error("{0}")]
+    Message(String),
+}
+
+impl ConfigError {
+    /// Creates a field-level configuration validation error.
+    #[must_use]
+    pub fn field(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::Field {
+            field: field.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Creates a general configuration error.
+    #[must_use]
+    pub fn message(message: impl Into<String>) -> Self {
+        Self::Message(message.into())
+    }
+}
+
+/// Service lookup, publication, and invocation error.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum ServiceError {
+    /// Target service is not registered in the active `ServiceRealm`.
+    #[error("service `{service}` not found")]
+    NotFound {
+        /// Service name.
+        service: String,
+    },
+    /// No mutually supported wire codec exists between caller and provider.
+    #[error("service `{service}` codec unsupported: {detail}")]
+    CodecUnsupported {
+        /// Service name.
+        service: String,
+        /// Codec negotiation detail.
+        detail: String,
+    },
+    /// Caller lacks required permission.
+    #[error("permission denied: {detail}")]
+    PermissionDenied {
+        /// Diagnostic detail.
+        detail: String,
+    },
+    /// Internal runtime or transport failure.
+    #[error("{detail}")]
+    Internal {
+        /// Diagnostic detail.
+        detail: String,
+    },
+}
+
+/// Event subscription and dispatch error.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum EventError {
+    /// Event listeners and emitter share no mutually supported wire codec.
+    #[error("event `{event}` codec unsupported: {detail}")]
+    CodecUnsupported {
+        /// Event name.
+        event: String,
+        /// Diagnostic detail.
+        detail: String,
+    },
+    /// Event bucket codec mask narrowed concurrently between query and dispatch.
+    #[error("event `{event}` codec mask changed concurrently")]
+    CodecChanged {
+        /// Event name.
+        event: String,
+    },
+    /// General dispatch failure.
+    #[error("{detail}")]
+    Dispatch {
+        /// Diagnostic detail.
+        detail: String,
+    },
+}
+
+/// Helper to convert any `Display` error into [`PluginError`].
+#[must_use]
+pub fn internal_err(err: impl fmt::Display) -> PluginError {
+    PluginError::new(err.to_string())
+}
+
+impl ServiceError {
+    /// Creates an internal [`ServiceError`].
+    #[must_use]
+    pub fn new(detail: impl Into<String>) -> Self {
+        Self::Internal {
+            detail: detail.into(),
+        }
+    }
+}
+
+impl EventError {
+    /// Creates a dispatch [`EventError`].
+    #[must_use]
+    pub fn new(detail: impl Into<String>) -> Self {
+        Self::Dispatch {
+            detail: detail.into(),
+        }
+    }
+}
+
+#[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+impl From<cordis_core::event::DispatchError> for PluginError {
+    fn from(err: cordis_core::event::DispatchError) -> Self {
+        Self::new(err.to_string())
+    }
+}

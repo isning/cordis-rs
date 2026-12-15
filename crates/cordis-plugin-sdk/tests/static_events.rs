@@ -1,5 +1,6 @@
 //! Typed Event, listener role (`Observer`, `Responder`, `Mapper`, `Around`),
 //! Scope routing, and generation cleanup tests for `cordis-plugin-sdk`.
+#![cfg(feature = "host-static")]
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -36,12 +37,14 @@ impl Event for TextPipeline {
     type Output = String;
 }
 
-#[derive(Clone, PluginConfig)]
+#[derive(Clone)]
 struct ListenerCfg {
     tag: String,
     hits: Arc<AtomicUsize>,
     log: Arc<Mutex<Vec<String>>>,
 }
+
+impl PluginConfig for ListenerCfg {}
 
 #[cordis_plugin(name = "sdk.test.event_listener", export = false)]
 async fn event_listener(ctx: Context, cfg: ListenerCfg) -> PluginResult {
@@ -199,9 +202,9 @@ async fn all_four_listener_roles_and_generation_cleanup_work() {
 async fn scoped_vs_unscoped_routing_preserves_ancestor_and_tenant_isolation() {
     let root = CoreContext::new();
     let sdk_root = Context::from_core(root.clone());
-    let tenant_a = sdk_root.with_child_scope();
-    let tenant_b = sdk_root.with_child_scope();
-    let tenant_a_child = tenant_a.with_child_scope();
+    let tenant_a = sdk_root.with_child_scope().unwrap();
+    let tenant_b = sdk_root.with_child_scope().unwrap();
+    let tenant_a_child = tenant_a.with_child_scope().unwrap();
 
     let log = Arc::new(Mutex::new(Vec::new()));
 
@@ -241,7 +244,7 @@ async fn scoped_vs_unscoped_routing_preserves_ancestor_and_tenant_isolation() {
     // Scoped dispatch in tenant_a_child reaches global + tenant_a (ancestor), NOT tenant_b.
     tenant_a_child
         .emit::<MessageNotify>(
-            Routing::Scoped(tenant_a_child.scope()),
+            Routing::Scoped(tenant_a_child.scope().unwrap().as_core().unwrap().clone()),
             MessagePayload {
                 text: "scoped-a".to_owned(),
             },

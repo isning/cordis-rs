@@ -1,4 +1,4 @@
-error: invalid Cordis plugin ID: path traversal or separators (`..`, `/`, `\`) are forbidden
+error: invalid #[cordis_plugin] name `../evil`: plugin id must start with [a-z0-9]
  --> tests/ui/01_plugin_invalid_id_traversal.rs:3:24
   |
 3 | #[cordis_plugin(name = "../evil")]

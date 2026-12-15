@@ -1,0 +1,5 @@
+error: #[cordis_service(portable)] requires all methods to be `async fn`
+ --> tests/ui/10_cordis_service_portable_sync_fn.rs:5:5
+  |
+5 |     fn sync_not_allowed(&self) -> PluginResult<u32>;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
