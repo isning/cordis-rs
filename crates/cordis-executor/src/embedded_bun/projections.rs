@@ -1,4 +1,4 @@
-use super::child::{self, BunChild, ChildExecutor};
+use super::child::{self, ActivationStatus, BunChild, ChildExecutor};
 use crate::{
     ForeignContext, ForeignHandleError, ForeignMixinError, ForeignMixinRegistration, ForeignPlugin,
 };
@@ -141,6 +141,8 @@ impl EffectDispatch {
 
 struct ProjectedContext {
     context: ForeignContext,
+    root_fiber_id: FiberId,
+    fiber_id: FiberId,
     root: u32,
     uid: u32,
 }
@@ -194,12 +196,21 @@ impl WorkerProjections {
                 .ok_or(ProjectionError::Exhausted)?;
             Ok::<_, ProjectionError>(*ids.entry(fiber.clone()).or_insert(next))
         };
-        let root = identify(fiber.root_fiber_id())?;
-        let uid = identify(fiber.fiber_id())?;
+        let root_fiber_id = fiber.root_fiber_id().clone();
+        let fiber_id = fiber.fiber_id().clone();
+        let root = identify(&root_fiber_id)?;
+        let uid = identify(&fiber_id)?;
         drop(ids);
-        self.contexts
-            .lock()
-            .insert(id, ProjectedContext { context, root, uid });
+        self.contexts.lock().insert(
+            id,
+            ProjectedContext {
+                context,
+                root_fiber_id,
+                fiber_id,
+                root,
+                uid,
+            },
+        );
         Ok(Projection {
             id,
             owner: self.clone(),
@@ -394,7 +405,7 @@ impl WorkerProjections {
                 })
                 .collect()
         };
-        let child = Arc::new(BunChild::new(name, root));
+        let child = Arc::new(BunChild::new(id, name, root));
         let executor = Arc::new(ChildExecutor {
             table: Arc::downgrade(&table),
             child: child.clone(),
@@ -410,7 +421,7 @@ impl WorkerProjections {
         cordis_core::__internal::detach_completion(async move {
             match child::admit(context, executor, identity, names, realms).await {
                 Ok(handle) => child.publish_handle(id, handle),
-                Err(_) => child.settle_admission(id, 2, None),
+                Err(_) => child.settle_admission(id, ActivationStatus::Failed, None),
             }
             child.handle_changed.notify_waiters();
         });
@@ -476,8 +487,10 @@ impl WorkerProjections {
                 return 0;
             };
             cordis_core::__internal::detach_completion(async move {
-                let _ = handle.restart().await;
-                child.settle_restart(id, false);
+                match handle.restart().await {
+                    Ok(()) => child.settle_restart(id, true),
+                    Err(_) => child.settle_restart(id, false),
+                }
             });
             1
         })
@@ -503,11 +516,10 @@ impl WorkerProjections {
             cordis_core::__internal::detach_completion(async move {
                 let disposed = child.dispose().await;
                 if disposed && let Some(table) = table.upgrade() {
-                    let mut children = table.children.lock();
-                    // Notify while the record is still registered so a
-                    // concurrent Worker interrupt can fence the callback.
-                    child.settle_disposal(id, true);
-                    children.remove(&id);
+                    let was_present = table.children.lock().remove(&id).is_some();
+                    if was_present && !table.interrupted.load(Ordering::Acquire) {
+                        child.settle_disposal(id, true);
+                    }
                 } else {
                     child.settle_disposal(id, disposed);
                 }
@@ -628,8 +640,8 @@ impl WorkerProjections {
     }
 
     pub(super) fn notify_child_reactivation(&self, id: i32) -> bool {
-        let callback = self.child_reactivation.lock();
-        if let Some(wake) = *callback {
+        let wake = *self.child_reactivation.lock();
+        if let Some(wake) = wake {
             wake(id);
             true
         } else {
@@ -638,7 +650,8 @@ impl WorkerProjections {
     }
 
     pub(super) fn notify_child_retirement(&self, projection: i32) {
-        if let Some(wake) = *self.child_reactivation.lock() {
+        let wake = *self.child_reactivation.lock();
+        if let Some(wake) = wake {
             wake(-projection);
         }
     }
@@ -1128,14 +1141,15 @@ impl WorkerProjections {
                     .upgrade()
                     .ok_or_else(|| std::io::Error::other("Bun cleanup domain stopped"))?;
                 let (reply, result) = oneshot::channel();
-                {
+                let wake = {
                     let mut dispatch = table.effect_dispatch.lock();
                     let wake = dispatch
                         .wake
                         .ok_or_else(|| std::io::Error::other("Bun cleanup dispatcher stopped"))?;
                     dispatch.pending.insert(token, reply);
-                    wake(token);
-                }
+                    wake
+                };
+                wake(token);
                 if result.await == Ok(true) {
                     Ok(())
                 } else {
@@ -1442,6 +1456,24 @@ impl Drop for Projection {
                 .effects
                 .lock()
                 .retire_projection(self.id, retired.uid);
+            // Reclaim `fiber_ids` entries no longer referenced by any live projection (`AP-35`).
+            let (keep_fiber, keep_root) = {
+                let contexts = self.owner.contexts.lock();
+                let keep_fiber = contexts.values().any(|c| {
+                    c.fiber_id == retired.fiber_id || c.root_fiber_id == retired.fiber_id
+                });
+                let keep_root = contexts.values().any(|c| {
+                    c.fiber_id == retired.root_fiber_id || c.root_fiber_id == retired.root_fiber_id
+                });
+                (keep_fiber, keep_root)
+            };
+            let mut ids = self.owner.fiber_ids.lock();
+            if !keep_fiber {
+                ids.remove(&retired.fiber_id);
+            }
+            if !keep_root && retired.root_fiber_id != retired.fiber_id {
+                ids.remove(&retired.root_fiber_id);
+            }
         }
         self.owner
             .services

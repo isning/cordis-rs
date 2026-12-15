@@ -196,6 +196,15 @@ pub struct CordisStreamTx<T> {
     backend: StreamTxBackend<T>,
 }
 
+impl<T> Drop for CordisStreamTx<T> {
+    fn drop(&mut self) {
+        #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+        if let StreamTxBackend::Native { queue, .. } = &self.backend {
+            queue.close();
+        }
+    }
+}
+
 impl<T> CordisStreamTx<T> {
     #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
     pub(crate) fn from_native(
@@ -280,8 +289,9 @@ impl<T> CordisStreamTx<T> {
     }
 
     /// Closes this stream sender and propagates any transport error.
-    pub fn close(self) -> PluginResult<()> {
-        match self.backend {
+    pub fn close(mut self) -> PluginResult<()> {
+        let backend = core::mem::replace(&mut self.backend, StreamTxBackend::_Phantom(PhantomData));
+        match backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             StreamTxBackend::Native { queue, .. } => {
                 queue.close();

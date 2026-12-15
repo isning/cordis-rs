@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
+use cordis_bundle::{SafeRelPath, TargetTriple};
 use cordis_core::{Context as CoreContext, FiberState};
 use cordis_executor::{
     AbiHashInputs, NativeAbiTable, RuntimeArchive, RuntimeDeps, RuntimeStore, RuntimeStoreError,
@@ -100,7 +101,7 @@ fn non_circular_abi_hash_and_sdk_meta_archive_roundtrip() {
     let inputs_a = AbiHashInputs {
         rustc_version: "rustc 1.98.1 (test-a)".to_owned(),
         std_svh: "1122334455667788".to_owned(),
-        target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+        target_triple: TargetTriple::parse("x86_64-unknown-linux-gnu").unwrap(),
         panic_mode: "unwind".to_owned(),
         sdk_lockfile_sha256: "a".repeat(64),
     };
@@ -118,41 +119,41 @@ fn non_circular_abi_hash_and_sdk_meta_archive_roundtrip() {
 
     let mut archive = RuntimeArchive::new(&abi_a).expect("new archive");
     archive
-        .add_file("libstd-1122334455667788.so", b"std-bytes".to_vec())
+        .add_file(SafeRelPath::parse("libstd-1122334455667788.so").unwrap(), b"std-bytes".to_vec())
         .unwrap();
     archive
         .add_file(
-            format!("libcordis_plugin_sdk-{abi_a}.so"),
+            SafeRelPath::parse(&format!("libcordis_plugin_sdk-{abi_a}.so")).unwrap(),
             b"sdk-bytes".to_vec(),
         )
         .unwrap();
     let (archive_bytes, bundle_sha256) = archive.encode().expect("encode archive");
-    assert_eq!(bundle_sha256.len(), 64);
-    assert_eq!(bundle_sha256, compute_sha256_hex(&archive_bytes));
+    assert_eq!(bundle_sha256.as_hex().len(), 64);
+    assert_eq!(bundle_sha256.as_hex(), compute_sha256_hex(&archive_bytes));
 
     let dev_meta = SdkMetaManifest {
-        host_triple: "x86_64-unknown-linux-gnu".to_owned(),
-        target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+        host_triple: TargetTriple::parse("x86_64-unknown-linux-gnu").unwrap(),
+        target_triple: TargetTriple::parse("x86_64-unknown-linux-gnu").unwrap(),
         abi_hash: abi_a.clone(),
         bundle_sha256: bundle_sha256.clone(),
         rustc_version: inputs_a.rustc_version.clone(),
         std_soname: "libstd-1122334455667788.so".to_owned(),
         sdk_soname: Some(format!("libcordis_plugin_sdk-{abi_a}.so")),
-        sdk_import_lib: Some(format!("cordis_plugin_sdk_{abi_a}.dll.lib")),
+        sdk_import_lib: Some(SafeRelPath::parse(&format!("cordis_plugin_sdk_{abi_a}.dll.lib")).unwrap()),
         crates: vec![
             SdkMetaCrateEntry {
                 crate_name: "cordis_plugin_sdk".to_owned(),
                 kind: "dylib".to_owned(),
                 version: "0.6.1".to_owned(),
                 features: vec!["cdylib-export".to_owned(), "shared-runtime".to_owned()],
-                artifact_filename: format!("libcordis_plugin_sdk-{abi_a}.so"),
+                artifact_filename: SafeRelPath::parse(&format!("libcordis_plugin_sdk-{abi_a}.so")).unwrap(),
             },
             SdkMetaCrateEntry {
                 crate_name: "cordis_plugin_macros".to_owned(),
                 kind: "proc-macro".to_owned(),
                 version: "0.6.1".to_owned(),
                 features: vec!["cdylib-export".to_owned()],
-                artifact_filename: "libcordis_plugin_macros-abcd.so".to_owned(),
+                artifact_filename: SafeRelPath::parse("libcordis_plugin_macros-abcd.so").unwrap(),
             },
         ],
     };
@@ -170,19 +171,20 @@ fn non_circular_abi_hash_and_sdk_meta_archive_roundtrip() {
 fn runtime_deps_auto_fetch_sha256_verification_and_gc() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mirror = tmp.path().join("mirror");
-    let store = RuntimeStore::new(tmp.path().join("store"));
     fs::create_dir_all(&mirror).unwrap();
+    let store = RuntimeStore::new(tmp.path().join("store"))
+        .with_fetcher(Arc::new(cordis_bundle::fetcher::LocalMirrorFetcher::new(&mirror)));
 
     let abi_a = "aaaa1111aaaa1111";
     let abi_b = "bbbb2222bbbb2222";
 
     let mut arch_a = RuntimeArchive::new(abi_a).unwrap();
     arch_a
-        .add_file("libstd-a.so", b"runtime-a-libstd-payload".to_vec())
+        .add_file(SafeRelPath::parse("libstd-a.so").unwrap(), b"runtime-a-libstd-payload".to_vec())
         .unwrap();
     arch_a
         .add_file(
-            format!("libcordis_plugin_sdk-{abi_a}.so"),
+            SafeRelPath::parse(&format!("libcordis_plugin_sdk-{abi_a}.so")).unwrap(),
             b"runtime-a-sdk-payload".to_vec(),
         )
         .unwrap();
@@ -192,7 +194,7 @@ fn runtime_deps_auto_fetch_sha256_verification_and_gc() {
 
     let mut arch_b = RuntimeArchive::new(abi_b).unwrap();
     arch_b
-        .add_file("libstd-b.so", b"runtime-b-libstd-payload".to_vec())
+        .add_file(SafeRelPath::parse("libstd-b.so").unwrap(), b"runtime-b-libstd-payload".to_vec())
         .unwrap();
     let (bytes_b, sha_b) = arch_b.encode().unwrap();
     let mirror_b = mirror.join("rt_b.cordisrt");
@@ -202,16 +204,16 @@ fn runtime_deps_auto_fetch_sha256_verification_and_gc() {
         abi_hash: abi_a.to_owned(),
         bundle_sha256: sha_a.clone(),
         soname: "libstd-a.so".to_owned(),
-        filename: "libstd-a.so".to_owned(),
+        filename: SafeRelPath::parse("libstd-a.so").unwrap(),
         sdk_soname: Some(format!("libcordis_plugin_sdk-{abi_a}.so")),
-        sdk_filename: Some(format!("libcordis_plugin_sdk-{abi_a}.so")),
+        sdk_filename: Some(SafeRelPath::parse(&format!("libcordis_plugin_sdk-{abi_a}.so")).unwrap()),
         url: Some(format!("file://{}", mirror_a.display())),
     };
     let deps_b = RuntimeDeps {
         abi_hash: abi_b.to_owned(),
         bundle_sha256: sha_b.clone(),
         soname: "libstd-b.so".to_owned(),
-        filename: "libstd-b.so".to_owned(),
+        filename: SafeRelPath::parse("libstd-b.so").unwrap(),
         sdk_soname: None,
         sdk_filename: None,
         url: Some(format!("file://{}", mirror_b.display())),
@@ -227,7 +229,7 @@ fn runtime_deps_auto_fetch_sha256_verification_and_gc() {
     let err = store
         .ensure_runtime(&bad_deps)
         .expect_err("tampered bytes must fail SHA-256 verification");
-    assert!(matches!(err, RuntimeStoreError::Sha256Mismatch { .. }));
+    assert!(matches!(err, RuntimeStoreError::Bundle(cordis_bundle::runtime_store::RuntimeStoreError::Sha256Mismatch { .. })), "unexpected err: {err:?}");
     assert!(!store.runtime_dir(abi_a, &sha_a).exists());
 
     // Valid auto-fetch installs both archives into `<store>/runtimes/<abi_hash>/<bundle_sha256>/`.
@@ -241,10 +243,10 @@ fn runtime_deps_auto_fetch_sha256_verification_and_gc() {
 
     // GC keeping only A reclaims B while preserving A.
     let mut referenced = HashSet::new();
-    referenced.insert(sha_a.clone());
+    referenced.insert(sha_a.as_hex().to_owned());
     let gc = store.gc(&referenced).expect("gc");
-    assert_eq!(gc.preserved, vec![format!("{abi_a}/{sha_a}")]);
-    assert_eq!(gc.removed, vec![format!("{abi_b}/{sha_b}")]);
+    assert_eq!(gc.preserved, vec![format!("{abi_a}/{}", sha_a.as_hex())]);
+    assert_eq!(gc.removed, vec![format!("{abi_b}/{}", sha_b.as_hex())]);
     assert!(gc.reclaimed_bytes > 0);
     assert!(dir_a.is_dir());
     assert!(!dir_b.exists());
@@ -254,8 +256,9 @@ fn runtime_deps_auto_fetch_sha256_verification_and_gc() {
 async fn dual_hash_runtime_coexistence_and_cross_plugin_abi_owned_bytes_rpc() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let mirror = tmp.path().join("mirror");
-    let store = RuntimeStore::new(tmp.path().join("store"));
     fs::create_dir_all(&mirror).unwrap();
+    let store = RuntimeStore::new(tmp.path().join("store"))
+        .with_fetcher(Arc::new(cordis_bundle::fetcher::LocalMirrorFetcher::new(&mirror)));
 
     // Package two distinct hash-addressed runtime archives backed by the real host libstd.
     let host_libstd_path = find_host_libstd();
@@ -275,7 +278,7 @@ async fn dual_hash_runtime_coexistence_and_cross_plugin_abi_owned_bytes_rpc() {
     let abi_a = AbiHashInputs {
         rustc_version: "rustc 1.98.1".to_owned(),
         std_svh: "hash-a".to_owned(),
-        target_triple: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+        target_triple: TargetTriple::host(),
         panic_mode: "unwind".to_owned(),
         sdk_lockfile_sha256: "1".repeat(64),
     }
@@ -283,7 +286,7 @@ async fn dual_hash_runtime_coexistence_and_cross_plugin_abi_owned_bytes_rpc() {
     let abi_b = AbiHashInputs {
         rustc_version: "rustc 1.98.1".to_owned(),
         std_svh: "hash-b".to_owned(),
-        target_triple: format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+        target_triple: TargetTriple::host(),
         panic_mode: "unwind".to_owned(),
         sdk_lockfile_sha256: "2".repeat(64),
     }
@@ -292,19 +295,19 @@ async fn dual_hash_runtime_coexistence_and_cross_plugin_abi_owned_bytes_rpc() {
 
     let mut arch_a = RuntimeArchive::new(&abi_a).unwrap();
     arch_a
-        .add_file(&libstd_filename, libstd_bytes.clone())
+        .add_file(SafeRelPath::parse(&libstd_filename).unwrap(), libstd_bytes.clone())
         .unwrap();
     arch_a
-        .add_file("metadata.json", br#"{"runtime":"A"}"#.to_vec())
+        .add_file(SafeRelPath::parse("metadata.json").unwrap(), br#"{"runtime":"A"}"#.to_vec())
         .unwrap();
     let (bytes_a, sha_a) = arch_a.encode().unwrap();
     let url_a = mirror.join("rt_a.cordisrt");
     fs::write(&url_a, &bytes_a).unwrap();
 
     let mut arch_b = RuntimeArchive::new(&abi_b).unwrap();
-    arch_b.add_file(&libstd_filename, libstd_bytes).unwrap();
+    arch_b.add_file(SafeRelPath::parse(&libstd_filename).unwrap(), libstd_bytes).unwrap();
     arch_b
-        .add_file("metadata.json", br#"{"runtime":"B"}"#.to_vec())
+        .add_file(SafeRelPath::parse("metadata.json").unwrap(), br#"{"runtime":"B"}"#.to_vec())
         .unwrap();
     let (bytes_b, sha_b) = arch_b.encode().unwrap();
     let url_b = mirror.join("rt_b.cordisrt");
@@ -315,7 +318,7 @@ async fn dual_hash_runtime_coexistence_and_cross_plugin_abi_owned_bytes_rpc() {
         abi_hash: abi_a.clone(),
         bundle_sha256: sha_a.clone(),
         soname: expected_soname.clone(),
-        filename: libstd_filename.clone(),
+        filename: SafeRelPath::parse(&libstd_filename).unwrap(),
         sdk_soname: None,
         sdk_filename: None,
         url: Some(format!("file://{}", url_a.display())),
@@ -324,7 +327,7 @@ async fn dual_hash_runtime_coexistence_and_cross_plugin_abi_owned_bytes_rpc() {
         abi_hash: abi_b.clone(),
         bundle_sha256: sha_b.clone(),
         soname: expected_soname,
-        filename: libstd_filename,
+        filename: SafeRelPath::parse(&libstd_filename).unwrap(),
         sdk_soname: None,
         sdk_filename: None,
         url: Some(format!("file://{}", url_b.display())),

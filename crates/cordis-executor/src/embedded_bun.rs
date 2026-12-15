@@ -83,7 +83,17 @@ impl Domain {
     }
 
     /// Reports that a Bun native library is required by this build.
+    pub async fn start_async() -> Result<Self, Error> {
+        Err(Error::LibraryUnavailable)
+    }
+
+    /// Reports that a Bun native library is required by this build.
     pub fn close(self) -> Result<(), Error> {
+        Err(Error::LibraryUnavailable)
+    }
+
+    /// Reports that a Bun native library is required by this build.
+    pub async fn close_async(self) -> Result<(), Error> {
         Err(Error::LibraryUnavailable)
     }
 }
@@ -118,3 +128,11 @@ pub use projections::{Projection, ProjectionError, WorkerProjections, service_co
 
 mod worker;
 pub use worker::{WorkerConfig, WorkerDefinition, WorkerError, WorkerExecutor, WorkerInstance};
+
+impl crate::RuntimeDomain for Domain {
+    type Error = Error;
+
+    fn start_async() -> crate::ExecutorFuture<'static, Result<Self, Self::Error>> {
+        Box::pin(Self::start_async())
+    }
+}

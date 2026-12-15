@@ -45,7 +45,7 @@ impl Drop for TaskDropLogger {
     }
 }
 
-#[cordis_plugin(name = "fixture.stabby.lifecycle")]
+#[cordis_plugin(name = "fixture.stabby.lifecycle", export)]
 pub async fn lifecycle_fixture(ctx: Context, cfg: FixtureConfig) -> PluginResult {
     append_log(&cfg.log_path, &format!("apply:{}", cfg.label));
 

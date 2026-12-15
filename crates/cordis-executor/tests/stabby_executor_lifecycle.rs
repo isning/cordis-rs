@@ -76,12 +76,19 @@ async fn stabby_cdylib_lifecycle_host_driven_async_restart_and_dispose() {
     let temp_dir = tempfile::tempdir().expect("create temp dir");
     let log_path = temp_dir.path().join("stabby_lifecycle.log");
 
-    // Pre-admission config validation rejects empty label synchronously.
-    let invalid = executor.prepare_plugin(json!({
-        "label": "   ",
-        "log_path": log_path.to_string_lossy(),
-    }));
-    assert!(matches!(invalid, Err(StabbyLoadError::PluginFailed { .. })));
+    // Config validation rejects empty label during activation (`prepare` runs inside `apply`).
+    let invalid_prepared = executor
+        .prepare_plugin(json!({
+            "label": "   ",
+            "log_path": log_path.to_string_lossy(),
+        }))
+        .expect("prepare_plugin serializes config");
+    let invalid_root = CoreContext::new();
+    let invalid_spawn = invalid_root.spawn(invalid_prepared).await;
+    assert!(
+        invalid_spawn.is_err(),
+        "empty label must fail activation: {invalid_spawn:?}"
+    );
 
     let prepared = executor
         .prepare_plugin(json!({

@@ -1,12 +1,21 @@
+#![allow(missing_docs)]
 //! Shared `#[cordis_data]`, `#[cordis_service]`, Event contracts, and
 //! unmodified plugin logic compiled identically into static Fibers and
 //! native `stabby` `cdylib` plugins.
 
+use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use cordis_plugin_abi::c_abi_v1::{
+    LISTENER_FLAG_GLOBAL, ROLE_AROUND, ROLE_MAPPER, ROLE_OBSERVER, ROLE_RESPONDER,
+};
+use cordis_plugin_abi::stabby_v1::stabby::option::Option as StabbyOption;
+use cordis_plugin_abi::bytes::AbiBytes;
+use cordis_plugin_abi::stabby_v1::{AbiAroundNext, AbiEnvelope, AbiFuture, AbiOwnedPtr, AbiStr};
+use cordis_plugin_abi::v1::{AbiError, AbiOutcome, CodecMask, WireCodec};
 use cordis_plugin_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +32,7 @@ pub struct CalcRequest {
 }
 
 /// Tagged enum defaulting to `#[repr(C, u8)]` for native Rust `match`.
+#[allow(missing_docs)]
 #[cordis_data]
 #[derive(PartialEq, Eq)]
 pub enum CalcOp {
@@ -149,6 +159,114 @@ fn append_line(path: &str, line: &str) {
     }
 }
 
+struct ObserverState {
+    tag: String,
+    log_path: Option<String>,
+}
+
+extern "C" fn stabby_observer_cb(
+    state: *mut c_void,
+    _codec: WireCodec,
+    payload: AbiBytes,
+    _next: AbiAroundNext,
+) -> AbiFuture<StabbyOption<AbiEnvelope>> {
+    let st = unsafe { &*(state as *const ObserverState) };
+    let tag = st.tag.clone();
+    let log_path = st.log_path.clone();
+    let bytes = payload.as_slice().to_vec();
+    AbiFuture::new(async move {
+        let msg: InteropMsg = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => return AbiOutcome::Err(AbiError::invalid_arg(e.to_string())),
+        };
+        if let Some(path) = &log_path {
+            append_line(path, &format!("obs:{tag}:{}", msg.text));
+        }
+        AbiOutcome::Ok(StabbyOption::None())
+    })
+}
+
+struct TagState {
+    tag: String,
+}
+
+extern "C" fn stabby_responder_cb(
+    state: *mut c_void,
+    _codec: WireCodec,
+    payload: AbiBytes,
+    _next: AbiAroundNext,
+) -> AbiFuture<StabbyOption<AbiEnvelope>> {
+    let st = unsafe { &*(state as *const TagState) };
+    let tag = st.tag.clone();
+    let bytes = payload.as_slice().to_vec();
+    AbiFuture::new(async move {
+        let msg: InteropMsg = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => return AbiOutcome::Err(AbiError::invalid_arg(e.to_string())),
+        };
+        if msg.text.starts_with("ping:") {
+            let reply = format!("pong:{tag}:{}", msg.text);
+            let encoded = serde_json::to_vec(&reply).unwrap_or_default();
+            AbiOutcome::Ok(StabbyOption::Some(AbiEnvelope::new(
+                WireCodec::Json,
+                AbiBytes::from_vec(encoded),
+            )))
+        } else {
+            AbiOutcome::Ok(StabbyOption::None())
+        }
+    })
+}
+
+extern "C" fn stabby_mapper_cb(
+    state: *mut c_void,
+    _codec: WireCodec,
+    payload: AbiBytes,
+    _next: AbiAroundNext,
+) -> AbiFuture<StabbyOption<AbiEnvelope>> {
+    let st = unsafe { &*(state as *const TagState) };
+    let tag = st.tag.clone();
+    let bytes = payload.as_slice().to_vec();
+    AbiFuture::new(async move {
+        let text: String = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => return AbiOutcome::Err(AbiError::invalid_arg(e.to_string())),
+        };
+        let mapped = format!("[map:{tag}]{text}");
+        let encoded = serde_json::to_vec(&mapped).unwrap_or_default();
+        AbiOutcome::Ok(StabbyOption::Some(AbiEnvelope::new(
+            WireCodec::Json,
+            AbiBytes::from_vec(encoded),
+        )))
+    })
+}
+
+extern "C" fn stabby_around_cb(
+    state: *mut c_void,
+    codec: WireCodec,
+    payload: AbiBytes,
+    next: AbiAroundNext,
+) -> AbiFuture<StabbyOption<AbiEnvelope>> {
+    let st = unsafe { &*(state as *const TagState) };
+    let tag = st.tag.clone();
+    AbiFuture::new(async move {
+        let inner_env = match next.call(codec, payload).await {
+            AbiOutcome::Ok(env) => env,
+            AbiOutcome::Err(err) => return AbiOutcome::Err(err),
+            AbiOutcome::Panicked(diag) => return AbiOutcome::Panicked(diag),
+        };
+        let inner: String = match serde_json::from_slice(inner_env.payload.as_slice()) {
+            Ok(v) => v,
+            Err(e) => return AbiOutcome::Err(AbiError::invalid_arg(e.to_string())),
+        };
+        let wrapped = format!("around<{tag}>({inner})");
+        let encoded = serde_json::to_vec(&wrapped).unwrap_or_default();
+        AbiOutcome::Ok(StabbyOption::Some(AbiEnvelope::new(
+            WireCodec::Json,
+            AbiBytes::from_vec(encoded),
+        )))
+    })
+}
+
 /// Unmodified provider plugin body runnable as static OR `cdylib`.
 pub async fn run_provider(ctx: Context, cfg: ProviderCfg) -> PluginResult {
     let _pub = ctx.provide(CalculatorService::new(CalcImpl {
@@ -156,43 +274,204 @@ pub async fn run_provider(ctx: Context, cfg: ProviderCfg) -> PluginResult {
         calls: Arc::new(AtomicUsize::new(0)),
     }))?;
 
-    let opts = if cfg.global_events {
-        ListenerOptions::default().global()
-    } else {
-        ListenerOptions::default()
-    };
-
-    let obs_tag = cfg.tag.clone();
-    let obs_log = cfg.log_path.clone();
-    ctx.on_observer_sync::<InteropNotify, _>(opts.clone(), move |msg| {
-        if let Some(path) = &obs_log {
-            append_line(path, &format!("obs:{obs_tag}:{}", msg.text));
-        }
-        Ok(())
-    })?;
-
-    let resp_tag = cfg.tag.clone();
-    ctx.on_responder_sync::<InteropQuery, _>(opts.clone(), move |msg| {
-        if msg.text.starts_with("ping:") {
-            Ok(Some(format!("pong:{resp_tag}:{}", msg.text)))
+    if let Some(host) = ctx.stabby_host_context() {
+        let vt = unsafe { &*host.vtable };
+        let flags = if cfg.global_events {
+            LISTENER_FLAG_GLOBAL
         } else {
-            Ok(None)
-        }
-    })?;
+            0
+        };
+        let json_mask = CodecMask::from_codec(WireCodec::Json);
 
-    let map_tag = cfg.tag.clone();
-    ctx.on_mapper_sync::<InteropPipeline, _>(opts.clone(), move |text| {
-        Ok(format!("[map:{map_tag}]{text}"))
-    })?;
-
-    let around_tag = cfg.tag.clone();
-    ctx.on_around::<InteropPipeline, _, _>(opts, move |text, next| {
-        let around_tag = around_tag.clone();
-        async move {
-            let inner = next.call(text).await?;
-            Ok(format!("around<{around_tag}>({inner})"))
+        let reg_obs = (vt.register_event_listener)(
+            host.host_data,
+            AbiStr::from(InteropNotify::NAME),
+            ROLE_OBSERVER,
+            flags,
+            json_mask,
+            AbiOwnedPtr::new(ObserverState {
+                tag: cfg.tag.clone(),
+                log_path: cfg.log_path.clone(),
+            }),
+            stabby_observer_cb,
+        );
+        if let AbiOutcome::Err(e) = reg_obs {
+            return Err(PluginError::from(e));
         }
-    })?;
+
+        let reg_resp = (vt.register_event_listener)(
+            host.host_data,
+            AbiStr::from(InteropQuery::NAME),
+            ROLE_RESPONDER,
+            flags,
+            json_mask,
+            AbiOwnedPtr::new(TagState {
+                tag: cfg.tag.clone(),
+            }),
+            stabby_responder_cb,
+        );
+        if let AbiOutcome::Err(e) = reg_resp {
+            return Err(PluginError::from(e));
+        }
+
+        let reg_map = (vt.register_event_listener)(
+            host.host_data,
+            AbiStr::from(InteropPipeline::NAME),
+            ROLE_MAPPER,
+            flags,
+            json_mask,
+            AbiOwnedPtr::new(TagState {
+                tag: cfg.tag.clone(),
+            }),
+            stabby_mapper_cb,
+        );
+        if let AbiOutcome::Err(e) = reg_map {
+            return Err(PluginError::from(e));
+        }
+
+        let reg_around = (vt.register_event_listener)(
+            host.host_data,
+            AbiStr::from(InteropPipeline::NAME),
+            ROLE_AROUND,
+            flags,
+            json_mask,
+            AbiOwnedPtr::new(TagState {
+                tag: cfg.tag.clone(),
+            }),
+            stabby_around_cb,
+        );
+        if let AbiOutcome::Err(e) = reg_around {
+            return Err(PluginError::from(e));
+        }
+
+        return Ok(());
+    }
+
+    #[cfg(feature = "host-static")]
+    {
+        if let Some(core_ctx) = ctx.as_core()
+            && let Ok(bridge) =
+                core_ctx.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+        {
+            let flags = if cfg.global_events {
+                LISTENER_FLAG_GLOBAL
+            } else {
+                0
+            };
+            let json_mask = CodecMask::from_codec(WireCodec::Json);
+            bridge
+                .ops()
+                .register_event(
+                    core_ctx,
+                    InteropNotify::NAME,
+                    ROLE_OBSERVER,
+                    flags,
+                    json_mask,
+                    AbiOwnedPtr::new(ObserverState {
+                        tag: cfg.tag.clone(),
+                        log_path: cfg.log_path.clone(),
+                    }),
+                    stabby_observer_cb,
+                )
+                .map_err(PluginError::from)?;
+            bridge
+                .ops()
+                .register_event(
+                    core_ctx,
+                    InteropQuery::NAME,
+                    ROLE_RESPONDER,
+                    flags,
+                    json_mask,
+                    AbiOwnedPtr::new(TagState {
+                        tag: cfg.tag.clone(),
+                    }),
+                    stabby_responder_cb,
+                )
+                .map_err(PluginError::from)?;
+            bridge
+                .ops()
+                .register_event(
+                    core_ctx,
+                    InteropPipeline::NAME,
+                    ROLE_MAPPER,
+                    flags,
+                    json_mask,
+                    AbiOwnedPtr::new(TagState {
+                        tag: cfg.tag.clone(),
+                    }),
+                    stabby_mapper_cb,
+                )
+                .map_err(PluginError::from)?;
+            bridge
+                .ops()
+                .register_event(
+                    core_ctx,
+                    InteropPipeline::NAME,
+                    ROLE_AROUND,
+                    flags,
+                    json_mask,
+                    AbiOwnedPtr::new(TagState {
+                        tag: cfg.tag.clone(),
+                    }),
+                    stabby_around_cb,
+                )
+                .map_err(PluginError::from)?;
+            return Ok(());
+        }
+
+        let opts = if cfg.global_events {
+            ListenerOptions::default().global()
+        } else {
+            ListenerOptions::default()
+        };
+
+        let obs_tag = cfg.tag.clone();
+        let obs_log = cfg.log_path.clone();
+        ctx.on_with::<InteropNotify, _>(
+            cordis_plugin_sdk::event::observer_sync(move |_ctx, msg: InteropMsg| {
+                if let Some(path) = &obs_log {
+                    append_line(path, &format!("obs:{obs_tag}:{}", msg.text));
+                }
+                Ok::<(), std::convert::Infallible>(())
+            }),
+            opts,
+        )?;
+
+        let resp_tag = cfg.tag.clone();
+        ctx.on_with::<InteropQuery, _>(
+            cordis_plugin_sdk::event::responder_sync(move |_ctx, msg: InteropMsg| {
+                if msg.text.starts_with("ping:") {
+                    Ok::<Option<String>, std::convert::Infallible>(Some(format!(
+                        "pong:{resp_tag}:{}",
+                        msg.text
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }),
+            opts,
+        )?;
+
+        let map_tag = cfg.tag.clone();
+        ctx.on_with::<InteropPipeline, _>(
+            cordis_plugin_sdk::event::mapper_sync(move |_ctx, text: String| {
+                Ok::<String, std::convert::Infallible>(format!("[map:{map_tag}]{text}"))
+            }),
+            opts,
+        )?;
+
+        let around_tag = cfg.tag.clone();
+        ctx.on_with::<InteropPipeline, _>(
+            cordis_plugin_sdk::event::around(move |_ctx, text: String, next: cordis_plugin_sdk::event::Next<InteropPipeline>| {
+                let around_tag = around_tag.clone();
+                async move {
+                    let inner = next.call(text).await?;
+                    Ok::<String, PluginError>(format!("around<{around_tag}>({inner})"))
+                }
+            }),
+            opts,
+        )?;
+    }
 
     Ok(())
 }
@@ -217,30 +496,209 @@ pub async fn run_consumer(ctx: Context, cfg: ConsumerCfg) -> PluginResult {
         })
         .await?;
 
-    ctx.emit_event::<InteropNotify>(
-        cfg.scoped_events,
-        InteropMsg {
+    let (query_answer, pipeline_output) = if let Some(host) = ctx.stabby_host_context() {
+        let vt = unsafe { &*host.vtable };
+        let notify_bytes = serde_json::to_vec(&InteropMsg {
             text: "hello".to_owned(),
-        },
-    )
-    .await?;
-
-    let query_answer = match ctx
-        .query_event::<InteropQuery>(
+        })
+        .map_err(|e| PluginError::with_code("encode", e.to_string()))?;
+        match (vt.emit_event)(
+            host.host_data,
+            AbiStr::from(InteropNotify::NAME),
             cfg.scoped_events,
-            InteropMsg {
-                text: "ping:42".to_owned(),
-            },
+            WireCodec::Json,
+            AbiBytes::from_vec(notify_bytes),
+            StabbyOption::None(),
         )
-        .await?
-    {
-        QueryOutcome::Answer(ans) => Some(ans),
-        QueryOutcome::Miss => None,
-    };
+        .await
+        {
+            AbiOutcome::Ok(()) => {}
+            AbiOutcome::Err(e) => return Err(PluginError::from(e)),
+            AbiOutcome::Panicked(d) => {
+                return Err(PluginError::with_code("panic", d.as_str()));
+            }
+        }
 
-    let pipeline_output = ctx
-        .waterfall_event::<InteropPipeline>(cfg.scoped_events, "body".to_owned())
-        .await?;
+        let query_bytes = serde_json::to_vec(&InteropMsg {
+            text: "ping:42".to_owned(),
+        })
+        .map_err(|e| PluginError::with_code("encode", e.to_string()))?;
+        let query_answer = match (vt.query_event)(
+            host.host_data,
+            AbiStr::from(InteropQuery::NAME),
+            cfg.scoped_events,
+            WireCodec::Json,
+            AbiBytes::from_vec(query_bytes),
+            StabbyOption::None(),
+        )
+        .await
+        {
+            AbiOutcome::Ok(opt) => match Option::<AbiEnvelope>::from(opt) {
+                Some(env) => {
+                    let ans: String = serde_json::from_slice(env.payload.as_slice())
+                        .map_err(|e| PluginError::with_code("decode", e.to_string()))?;
+                    Some(ans)
+                }
+                None => None,
+            },
+            AbiOutcome::Err(e) => return Err(PluginError::from(e)),
+            AbiOutcome::Panicked(d) => {
+                return Err(PluginError::with_code("panic", d.as_str()));
+            }
+        };
+
+        let pipe_bytes = serde_json::to_vec(&"body".to_owned())
+            .map_err(|e| PluginError::with_code("encode", e.to_string()))?;
+        let pipeline_output = match (vt.waterfall_event)(
+            host.host_data,
+            AbiStr::from(InteropPipeline::NAME),
+            cfg.scoped_events,
+            WireCodec::Json,
+            AbiBytes::from_vec(pipe_bytes),
+            StabbyOption::None(),
+        )
+        .await
+        {
+            AbiOutcome::Ok(env) => serde_json::from_slice::<String>(env.payload.as_slice())
+                .map_err(|e| PluginError::with_code("decode", e.to_string()))?,
+            AbiOutcome::Err(e) => return Err(PluginError::from(e)),
+            AbiOutcome::Panicked(d) => {
+                return Err(PluginError::with_code("panic", d.as_str()));
+            }
+        };
+        (query_answer, pipeline_output)
+    } else {
+        #[cfg(feature = "host-static")]
+        {
+            if let Some(core_ctx) = ctx.as_core()
+                && let Ok(bridge) =
+                    core_ctx.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+            {
+                let notify_bytes = serde_json::to_vec(&InteropMsg {
+                    text: "hello".to_owned(),
+                })
+                .map_err(|e| PluginError::with_code("encode", e.to_string()))?;
+                match bridge
+                    .ops()
+                    .emit_event(
+                        core_ctx,
+                        InteropNotify::NAME,
+                        cfg.scoped_events,
+                        WireCodec::Json,
+                        AbiBytes::from_vec(notify_bytes),
+                        None,
+                    )
+                    .await
+                {
+                    AbiOutcome::Ok(()) => {}
+                    AbiOutcome::Err(e) => return Err(PluginError::from(e)),
+                    AbiOutcome::Panicked(d) => {
+                        return Err(PluginError::with_code("panic", d.as_str()));
+                    }
+                }
+
+                let query_bytes = serde_json::to_vec(&InteropMsg {
+                    text: "ping:42".to_owned(),
+                })
+                .map_err(|e| PluginError::with_code("encode", e.to_string()))?;
+                let query_answer = match bridge
+                    .ops()
+                    .query_event(
+                        core_ctx,
+                        InteropQuery::NAME,
+                        cfg.scoped_events,
+                        WireCodec::Json,
+                        AbiBytes::from_vec(query_bytes),
+                        None,
+                    )
+                    .await
+                {
+                    AbiOutcome::Ok(opt) => match Option::<AbiEnvelope>::from(opt) {
+                        Some(env) => {
+                            let ans: String = serde_json::from_slice(env.payload.as_slice())
+                                .map_err(|e| PluginError::with_code("decode", e.to_string()))?;
+                            Some(ans)
+                        }
+                        None => None,
+                    },
+                    AbiOutcome::Err(e) => return Err(PluginError::from(e)),
+                    AbiOutcome::Panicked(d) => {
+                        return Err(PluginError::with_code("panic", d.as_str()));
+                    }
+                };
+
+                let pipe_bytes = serde_json::to_vec(&"body".to_owned())
+                    .map_err(|e| PluginError::with_code("encode", e.to_string()))?;
+                let pipeline_output = match bridge
+                    .ops()
+                    .waterfall_event(
+                        core_ctx,
+                        InteropPipeline::NAME,
+                        cfg.scoped_events,
+                        WireCodec::Json,
+                        AbiBytes::from_vec(pipe_bytes),
+                        None,
+                    )
+                    .await
+                {
+                    AbiOutcome::Ok(env) => serde_json::from_slice::<String>(env.payload.as_slice())
+                        .map_err(|e| PluginError::with_code("decode", e.to_string()))?,
+                    AbiOutcome::Err(e) => return Err(PluginError::from(e)),
+                    AbiOutcome::Panicked(d) => {
+                        return Err(PluginError::with_code("panic", d.as_str()));
+                    }
+                };
+                (query_answer, pipeline_output)
+            } else {
+            let routing = if cfg.scoped_events {
+                let scope = ctx.scope()?;
+                let core_scope = scope
+                    .as_core()
+                    .ok_or_else(|| PluginError::with_code("scope", "missing core scope"))?;
+                Routing::Scoped(core_scope.clone())
+            } else {
+                Routing::Unscoped
+            };
+
+            ctx.emit::<InteropNotify>(
+                routing.clone(),
+                InteropMsg {
+                    text: "hello".to_owned(),
+                },
+            )
+            .await?;
+
+            let query_answer = match ctx
+                .query::<InteropQuery>(
+                    routing.clone(),
+                    InteropMsg {
+                        text: "ping:42".to_owned(),
+                    },
+                )
+                .await?
+            {
+                QueryOutcome::Answer(ans) => Some(ans),
+                QueryOutcome::Miss => None,
+            };
+
+            let pipeline_output = ctx
+                .waterfall::<InteropPipeline, _, _, std::convert::Infallible>(
+                    routing,
+                    "body".to_owned(),
+                    |val| async move { Ok(val) },
+                )
+                .await?;
+            (query_answer, pipeline_output)
+            }
+        }
+        #[cfg(not(feature = "host-static"))]
+        {
+            return Err(PluginError::with_code(
+                "unsupported",
+                "neither stabby nor static context available",
+            ));
+        }
+    };
 
     let report = ConsumerReport {
         tag,
@@ -252,6 +710,7 @@ pub async fn run_consumer(ctx: Context, cfg: ConsumerCfg) -> PluginResult {
     };
     let json = serde_json::to_string(&report)
         .map_err(|e| PluginError::with_code("report-encode", e.to_string()))?;
-    std::fs::write(&cfg.report_path, json)?;
+    std::fs::write(&cfg.report_path, json)
+        .map_err(|e| PluginError::with_code("report-write", e.to_string()))?;
     Ok(())
 }

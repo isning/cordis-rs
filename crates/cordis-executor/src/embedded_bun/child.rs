@@ -9,7 +9,33 @@ use std::io;
 use std::sync::{Arc, Weak};
 use tokio::sync::{Notify, oneshot};
 
+/// Strongly typed activation status replacing magic integer / negative-sign
+/// overloading across `BunChild` (`AP-35`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ActivationStatus {
+    PendingAdmission,
+    InitialAdmitted,
+    Failed,
+    Cancelled,
+    WaitingDependencies,
+    Reactivated(i32),
+}
+
+impl ActivationStatus {
+    pub(super) fn to_wire_code(self) -> i32 {
+        match self {
+            Self::PendingAdmission => 0,
+            Self::InitialAdmitted => 1,
+            Self::Failed => 2,
+            Self::Cancelled => 3,
+            Self::WaitingDependencies => 4,
+            Self::Reactivated(projection_id) => -projection_id,
+        }
+    }
+}
+
 pub(super) struct BunChild {
+    pub(super) id: i32,
     pub(super) name: String,
     pub(super) root: u32,
     pub(super) handle: Mutex<Option<FiberHandle>>,
@@ -21,7 +47,7 @@ struct Activation {
     detached: bool,
     projected: bool,
     restarting: bool,
-    status: i32,
+    status: ActivationStatus,
     waiter: Option<extern "C" fn(i32, i32)>,
     apply: Option<oneshot::Sender<bool>>,
     ready_waiter: Option<extern "C" fn(i32, i32)>,
@@ -35,13 +61,14 @@ impl Activation {
 
     fn begin_transition(&mut self) {
         self.restarting = true;
-        self.status = 0;
+        self.status = ActivationStatus::PendingAdmission;
     }
 }
 
 impl BunChild {
-    pub(super) fn new(name: String, root: u32) -> Self {
+    pub(super) fn new(id: i32, name: String, root: u32) -> Self {
         Self {
+            id,
             name,
             root,
             handle: Mutex::new(None),
@@ -49,7 +76,7 @@ impl BunChild {
                 detached: false,
                 projected: false,
                 restarting: false,
-                status: 0,
+                status: ActivationStatus::PendingAdmission,
                 waiter: None,
                 apply: None,
                 ready_waiter: None,
@@ -69,9 +96,9 @@ impl BunChild {
         }
         let first = !state.projected;
         let automatic = if first {
-            state.status == 4
+            state.status == ActivationStatus::WaitingDependencies
         } else {
-            !state.restarting || state.status != 0
+            !state.restarting || state.status != ActivationStatus::PendingAdmission
         };
         state.projected = true;
         Ok((first, automatic))
@@ -87,13 +114,25 @@ impl BunChild {
         Some(handle)
     }
 
+    /// Reserves replacements across multiple children, acquiring all locks in
+    /// strictly ascending `BunChild::id` order to eliminate AB-BA deadlocks (`AP-35`).
     pub(super) fn reserve_replacements(children: &[Arc<Self>]) -> Option<Vec<FiberHandle>> {
-        let handles: Vec<_> = children
+        let mut order: Vec<usize> = (0..children.len()).collect();
+        order.sort_by_key(|&idx| children[idx].id);
+
+        let mut handles_by_orig: Vec<Option<FiberHandle>> = vec![None; children.len()];
+        for &idx in &order {
+            let handle = children[idx].handle.lock().clone()?;
+            handles_by_orig[idx] = Some(handle);
+        }
+
+        let mut states: Vec<_> = order
             .iter()
-            .map(|child| child.handle.lock().clone())
-            .collect::<Option<_>>()?;
-        let mut states: Vec<_> = children.iter().map(|child| child.state.lock()).collect();
-        if states.iter().zip(&handles).any(|(state, handle)| {
+            .map(|&idx| (idx, children[idx].state.lock()))
+            .collect();
+
+        if states.iter().any(|(idx, state)| {
+            let handle = handles_by_orig[*idx].as_ref().expect("populated above");
             !state.can_replace()
                 || !matches!(
                     handle.state(),
@@ -102,71 +141,100 @@ impl BunChild {
         }) {
             return None;
         }
-        for state in &mut states {
+        for (_, state) in &mut states {
             state.begin_transition();
         }
-        Some(handles)
+        drop(states);
+        handles_by_orig.into_iter().collect()
     }
 
     pub(super) fn publish_handle(&self, id: i32, handle: FiberHandle) {
-        let mut stored = self.handle.lock();
-        let mut state = self.state.lock();
-        if !state.projected && handle.state() == cordis_core::FiberState::Pending {
-            state.status = 4;
-            if let Some(waiter) = state.waiter.take() {
-                waiter(id, state.status);
+        let notify = {
+            let mut stored = self.handle.lock();
+            let mut state = self.state.lock();
+            let mut to_notify = None;
+            if !state.projected && handle.state() == cordis_core::FiberState::Pending {
+                state.status = ActivationStatus::WaitingDependencies;
+                if let Some(waiter) = state.waiter.take() {
+                    to_notify = Some((waiter, state.status.to_wire_code()));
+                }
             }
+            *stored = Some(handle);
+            to_notify
+        };
+        // Unlock before invoking external C callback (`AP-35`).
+        if let Some((waiter, wire_code)) = notify {
+            waiter(id, wire_code);
         }
-        *stored = Some(handle);
     }
 
     pub(super) fn settle_restart(&self, id: i32, pending: bool) {
-        let mut state = self.state.lock();
-        state.restarting = false;
-        if state.status == 0 {
-            state.status = if pending { 4 } else { 2 };
-            if let Some(waiter) = state.waiter.take() {
-                waiter(id, state.status);
+        let notify = {
+            let mut state = self.state.lock();
+            state.restarting = false;
+            if state.status == ActivationStatus::PendingAdmission {
+                state.status = if pending {
+                    ActivationStatus::WaitingDependencies
+                } else {
+                    ActivationStatus::Failed
+                };
+                state
+                    .waiter
+                    .take()
+                    .map(|waiter| (waiter, state.status.to_wire_code()))
+            } else {
+                None
             }
+        };
+        // Unlock before invoking external C callback (`AP-35`).
+        if let Some((waiter, wire_code)) = notify {
+            waiter(id, wire_code);
         }
-        drop(state);
         self.handle_changed.notify_waiters();
     }
 
     pub(super) fn settle_admission(
         &self,
         id: i32,
-        status: i32,
+        status: ActivationStatus,
         apply: Option<oneshot::Sender<bool>>,
     ) {
-        let mut state = self.state.lock();
-        let cancelled = state.detached || state.dispose_waiter.is_some();
-        let status = if cancelled && (status == 1 || status < 0) {
-            3
-        } else {
-            status
+        let notify = {
+            let mut state = self.state.lock();
+            let cancelled = state.detached || state.dispose_waiter.is_some();
+            let effective = if cancelled
+                && matches!(
+                    status,
+                    ActivationStatus::InitialAdmitted | ActivationStatus::Reactivated(_)
+                ) {
+                ActivationStatus::Cancelled
+            } else {
+                status
+            };
+            state.status = effective;
+            state.apply = if cancelled { None } else { apply };
+            state
+                .waiter
+                .take()
+                .map(|waiter| (waiter, effective.to_wire_code()))
         };
-        state.status = status;
-        state.apply = if cancelled { None } else { apply };
-        if let Some(waiter) = state.waiter.take() {
-            waiter(id, status);
+        // Unlock before invoking external C callback (`AP-35`).
+        if let Some((waiter, wire_code)) = notify {
+            waiter(id, wire_code);
         }
     }
 
     pub(super) fn wait(&self, waiter: extern "C" fn(i32, i32)) -> i32 {
         let mut state = self.state.lock();
-        if state.status == 0 {
+        if state.status == ActivationStatus::PendingAdmission {
             state.waiter = Some(waiter);
         }
-        state.status
+        state.status.to_wire_code()
     }
 
     pub(super) fn finish(&self, succeeded: bool) -> bool {
-        self.state
-            .lock()
-            .apply
-            .take()
-            .is_some_and(|reply| reply.send(succeeded).is_ok())
+        let reply = self.state.lock().apply.take();
+        reply.is_some_and(|reply| reply.send(succeeded).is_ok())
     }
 
     pub(super) async fn ready(&self) -> i32 {
@@ -187,7 +255,10 @@ impl BunChild {
                     _ => 3,
                 };
             }
-            if matches!(self.state.lock().status, 2 | 3) {
+            if matches!(
+                self.state.lock().status,
+                ActivationStatus::Failed | ActivationStatus::Cancelled
+            ) {
                 return 3;
             }
             changed.await;
@@ -199,18 +270,23 @@ impl BunChild {
     }
 
     pub(super) fn settle_ready(&self, id: i32, status: i32) {
-        if let Some(waiter) = self.state.lock().ready_waiter.take() {
+        let waiter = self.state.lock().ready_waiter.take();
+        // Unlock before invoking external C callback (`AP-35`).
+        if let Some(waiter) = waiter {
             waiter(id, status);
         }
     }
 
     pub(super) fn claim_dispose(&self, waiter: extern "C" fn(i32, i32)) -> bool {
-        let mut state = self.state.lock();
-        if state.dispose_waiter.is_some() {
-            return false;
-        }
-        state.dispose_waiter = Some(waiter);
-        if let Some(apply) = state.apply.take() {
+        let reply = {
+            let mut state = self.state.lock();
+            if state.dispose_waiter.is_some() {
+                return false;
+            }
+            state.dispose_waiter = Some(waiter);
+            state.apply.take()
+        };
+        if let Some(apply) = reply {
             let _ = apply.send(false);
         }
         true
@@ -225,7 +301,7 @@ impl BunChild {
             if let Some(handle) = handle {
                 return handle.dispose().await.is_ok();
             }
-            if self.state.lock().status == 2 {
+            if self.state.lock().status == ActivationStatus::Failed {
                 return true;
             }
             changed.await;
@@ -233,7 +309,9 @@ impl BunChild {
     }
 
     pub(super) fn settle_disposal(&self, id: i32, status: bool) {
-        if let Some(waiter) = self.state.lock().dispose_waiter.take() {
+        let waiter = self.state.lock().dispose_waiter.take();
+        // Unlock before invoking external C callback (`AP-35`).
+        if let Some(waiter) = waiter {
             waiter(id, i32::from(status));
         }
     }
@@ -297,7 +375,11 @@ impl ForeignInstance for ChildInstance {
                 table.project(context)
             }
             .map_err(io::Error::other)?;
-            let status = if first { 1 } else { -projection.id() };
+            let status = if first {
+                ActivationStatus::InitialAdmitted
+            } else {
+                ActivationStatus::Reactivated(projection.id())
+            };
             self.projection = Some(projection);
             let (finish, result) = oneshot::channel();
             executor

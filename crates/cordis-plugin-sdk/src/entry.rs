@@ -62,16 +62,7 @@ pub trait CordisPluginEntry: 'static {
 
 /// `stabby`-verified plugin entrypoint table returned by `cordis_stabby_plugin_entry_v1`.
 #[cfg(not(target_arch = "wasm32"))]
-#[stabby::stabby]
-#[repr(C)]
-pub struct StabbyPluginEntry {
-    /// ABI version implemented by this plugin (`ABI_VERSION = 3`).
-    pub abi_version: u32,
-    /// Returns the plugin's static descriptor.
-    pub descriptor: extern "C" fn() -> AbiPluginDescriptor,
-    /// Activates the plugin asynchronously on the host context.
-    pub apply: extern "C" fn(host: AbiHostContext, config_json: AbiBytes) -> AbiFuture<()>,
-}
+pub use cordis_plugin_abi::stabby_v1::StabbyPluginEntry;
 
 /// Builds an [`AbiPluginDescriptor`] from a [`CordisPluginEntry`] type.
 #[cfg(not(target_arch = "wasm32"))]

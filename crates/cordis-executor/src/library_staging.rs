@@ -46,67 +46,6 @@ pub enum StagePolicy {
     DirectImmutable,
 }
 
-#[cfg(unix)]
-fn unix_o_nonblock() -> Option<i32> {
-    #[allow(unused_assignments)]
-    let mut flag = None;
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))]
-    {
-        flag = Some(0x0004);
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "mips",
-            target_arch = "mips32r6",
-            target_arch = "mips64",
-            target_arch = "mips64r6",
-        )
-    ))]
-    {
-        flag = Some(0x0080);
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "sparc", target_arch = "sparc64")
-    ))]
-    {
-        flag = Some(0x4000);
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "m68k",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "s390x",
-            target_arch = "loongarch64",
-            target_arch = "csky",
-            target_arch = "hexagon",
-        )
-    ))]
-    {
-        flag = Some(0o4000);
-    }
-    flag
-}
-
 fn non_regular_file_error(source: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -124,13 +63,9 @@ fn open_regular_source_file(source: &Path) -> io::Result<File> {
 
         let mut opts = OpenOptions::new();
         opts.read(true);
-        if let Some(o_nonblock) = unix_o_nonblock() {
-            // Open directly with O_NONBLOCK so FIFOs return immediately without
-            // blocking and there is no pre-open metadata TOCTOU window.
-            opts.custom_flags(o_nonblock);
-        } else if !std::fs::metadata(source)?.is_file() {
-            return Err(non_regular_file_error(source));
-        }
+        // Open directly with libc::O_NONBLOCK so FIFOs return immediately without
+        // blocking and there is no pre-open metadata TOCTOU window (AP-41).
+        opts.custom_flags(libc::O_NONBLOCK);
         opts.open(source)?
     };
 
@@ -223,10 +158,12 @@ impl Drop for StagedFileLease {
 /// this guard removes the staged file and its private staging directory.
 /// Callers MUST ensure the corresponding `libloading::Library` is dropped
 /// before this guard is dropped.
+#[allow(dead_code)]
 pub(crate) struct StagedLibrary {
     lease: Arc<StagedFileLease>,
 }
 
+#[allow(dead_code)]
 impl StagedLibrary {
     /// Path to the immutable staged copy passed to `libloading::Library::new`.
     pub(crate) fn path(&self) -> &Path {
@@ -244,6 +181,7 @@ impl StagedLibrary {
 /// Validates that `source` refers to an existing regular file and copies it
 /// into a freshly created private staging directory (`0o700` on Unix) with an
 /// atomic `create_new(true)` file creation (no redundant temporary `sync_all`).
+#[allow(dead_code)]
 pub(crate) fn stage_dynamic_library(source: &Path) -> io::Result<StagedLibrary> {
     let lease = stage_dynamic_library_lease(source)?;
     Ok(StagedLibrary { lease })
@@ -431,6 +369,173 @@ pub(crate) fn stage_dynamic_library_lease(source: &Path) -> io::Result<Arc<Stage
 
     drop(dst_file);
     Ok(lease)
+}
+
+/// Policy governing whether a loaded native dynamic library (`dlopen` /
+/// `LoadLibrary`) is unloaded on drop or intentionally retained in process
+/// memory (`AP-38`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NativeUnloadPolicy {
+    /// Keep the OS mapping alive for process lifetime (default when a plugin
+    /// does not opt into safe unload).
+    #[default]
+    RetainMapping,
+    /// Run `dlclose` / `FreeLibrary` when the final library handle drops and
+    /// release the staged copy.
+    UnloadOnDrop,
+}
+
+/// Shared staging and `dlopen` helper for native executors (`StabbyExecutor`
+/// and `CAbiExecutor`, `AP-38`).
+pub(crate) struct NativeLibraryLoader;
+
+impl NativeLibraryLoader {
+    /// Stages `source` according to `stage_policy`, sets up optional macOS
+    /// runtime symlinks, and loads the dynamic library with OS-appropriate
+    /// flags (`RTLD_NOW | RTLD_LOCAL` on Linux).
+    pub(crate) fn load(
+        source: &Path,
+        stage_policy: StagePolicy,
+        preloaded_runtime: Option<&Arc<crate::runtime_store::PreloadedRuntime>>,
+    ) -> io::Result<(libloading::Library, Arc<StagedFileLease>)> {
+        let lease = stage_dynamic_library_lease_with_policy(source, stage_policy)?;
+
+        #[cfg(target_os = "macos")]
+        if let Some(runtime) = preloaded_runtime
+            && let Some(stage_dir) = lease.dir_to_remove()
+        {
+            runtime
+                .stage_macos_symlinks(stage_dir)
+                .map_err(|err| io::Error::other(err.to_string()))?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = preloaded_runtime;
+
+        let load_path = lease.path();
+        #[cfg(target_os = "linux")]
+        let library: libloading::Library = {
+            let flags = libc::RTLD_NOW | libc::RTLD_LOCAL;
+            // SAFETY: `load_path` is a validated staged or immutable library file.
+            let unix_lib = unsafe { libloading::os::unix::Library::open(Some(load_path), flags) }
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            unix_lib.into()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let library: libloading::Library = {
+            // SAFETY: `load_path` is a validated staged or immutable library file.
+            unsafe { libloading::Library::new(load_path) }
+                .map_err(|err| io::Error::other(err.to_string()))?
+        };
+
+        Ok((library, lease))
+    }
+
+    /// Finalizes library teardown according to `unload_policy`: under
+    /// [`NativeUnloadPolicy::RetainMapping`], retains the staged file and leaks
+    /// the OS mapping intentionally; under [`NativeUnloadPolicy::UnloadOnDrop`],
+    /// drops `library` first so `dlclose` completes before `lease` removes the
+    /// staged file.
+    pub(crate) fn finalize_drop(
+        library: Option<libloading::Library>,
+        lease: &Arc<StagedFileLease>,
+        unload_policy: NativeUnloadPolicy,
+    ) {
+        if let Some(lib) = library {
+            match unload_policy {
+                NativeUnloadPolicy::RetainMapping => {
+                    lease.retain_on_drop();
+                    std::mem::forget(lib);
+                }
+                NativeUnloadPolicy::UnloadOnDrop => {
+                    drop(lib);
+                }
+            }
+        }
+    }
+}
+
+/// Generation-scoped handle arena capping retained host-side handles per
+/// plugin (`AP-38`).
+#[allow(dead_code)]
+pub(crate) struct GenerationHandleArena<T> {
+    next_id: AtomicU64,
+    cap: usize,
+    entries: parking_lot::Mutex<std::collections::HashMap<u64, T>>,
+}
+
+#[allow(dead_code)]
+impl<T> GenerationHandleArena<T> {
+    /// Creates an empty arena enforcing `cap` live entries.
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            cap,
+            entries: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Inserts `value` and returns its unique non-zero handle ID, or `Err(value)`
+    /// if the arena is at capacity.
+    pub(crate) fn insert(&self, value: T) -> Result<u64, T> {
+        let mut map = self.entries.lock();
+        if map.len() >= self.cap {
+            return Err(value);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        map.insert(id, value);
+        Ok(id)
+    }
+
+    /// Removes and returns the value stored at `id`, if present.
+    pub(crate) fn remove(&self, id: u64) -> Option<T> {
+        self.entries.lock().remove(&id)
+    }
+
+    /// Drains all remaining entries in deterministic handle order.
+    pub(crate) fn drain_all(&self) -> Vec<T> {
+        let mut map = self.entries.lock();
+        map.drain().map(|(_, v)| v).collect()
+    }
+
+    /// Number of currently live entries.
+    pub(crate) fn len(&self) -> usize {
+        self.entries.lock().len()
+    }
+}
+
+/// Type-safe wrapper pinning a loaded native library `Arc<L>` behind a guest
+/// resource `T` so Rust's field drop order guarantees `guest` is always dropped
+/// BEFORE `_library` (`AP-38`).
+#[allow(dead_code)]
+pub(crate) struct LibraryPinnedGuest<L, T> {
+    guest: T,
+    _library: Arc<L>,
+}
+
+#[allow(dead_code)]
+impl<L, T> LibraryPinnedGuest<L, T> {
+    /// Pins `guest` to `library`, ensuring `guest` drops before `library`.
+    pub(crate) fn new(library: Arc<L>, guest: T) -> Self {
+        Self {
+            guest,
+            _library: library,
+        }
+    }
+
+    /// Borrows the pinned guest resource.
+    pub(crate) fn get(&self) -> &T {
+        &self.guest
+    }
+
+    /// Mutably borrows the pinned guest resource.
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        &mut self.guest
+    }
+
+    /// Borrows the pinning library handle.
+    pub(crate) fn library(&self) -> &Arc<L> {
+        &self._library
+    }
 }
 
 #[cfg(test)]

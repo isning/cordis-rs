@@ -1,14 +1,14 @@
-//! Dynamic `cdylib` plugin executor backed by `stabby` runtime ABI layout
-//! verification, host-driven `DynFuture` polling, atomic multi-lane service
-//! publication, direct per-`EventName` wire-bucket routing, 64-shard
-//! generational `around` continuation slab, and FFI panic containment.
+//! Dynamic `cdylib` plugin executor backed by `stabby` v3 runtime ABI layout
+//! verification, host-driven [`AbiFuture`] polling, atomic multi-lane service
+//! publication, direct per-`EventName` wire-bucket routing, Root-Context-scoped
+//! 64-shard generational `around` continuation slab, and FFI panic containment.
 
-use std::any::{Any, TypeId};
+use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock};
 
 use cordis_core::event::{
     DispatchError, Next as CoreNext, OpaqueWirePayload, QueryOutcome, Routing, WireBytes,
@@ -20,20 +20,21 @@ use cordis_core::service::{
     ServicePublication, ServicePublishError,
 };
 use cordis_core::{InjectSpec, Plugin, PreparedChange, PreparedPlugin};
+use cordis_permissions::PluginAuthority;
 use cordis_plugin_abi::c_abi_v1;
 use cordis_plugin_abi::core_bridge::{
-    NativeBridgeOps, NativeBridgeService, ROLE_AROUND, ROLE_MAPPER, ROLE_OBSERVER, ROLE_RESPONDER,
-    WireStreamRxOps,
+    NativeBridgeOps, NativeBridgeService, ProvideServiceRequest, ROLE_AROUND, ROLE_MAPPER,
+    ROLE_OBSERVER, ROLE_RESPONDER, UnpublishFn, WireStreamRxOps,
 };
 use cordis_plugin_abi::stabby_v1::{
-    ABI_FLAG_SAFE_UNLOAD, ABI_VERSION, AbiBytesResult, AbiDerivedContextResult, AbiHandleResult,
-    AbiHostContext, AbiHostVtable, AbiNativeServiceLease, AbiOwnedBytes, AbiPluginDescriptor,
-    AbiPubResult, AbiRealmMapping, AbiStatus, AbiStreamPairResult, AbiTypeReport, ENTRY_SYMBOL,
-    EventCallbackFn, PluginEntryFn, PortableDispatchFn, WirePrefixCallbackFn, into_bytes_future,
-    into_status_future, stabby::future::DynFuture, stabby::libloading::StabbyLibrary,
-    stabby::string::String as StabbyString,
+    ABI_FLAG_SAFE_UNLOAD, ABI_VERSION, AbiAroundNext, AbiBytes, AbiEnvelope, AbiError, AbiFuture,
+    AbiHostContext, AbiHostVtable, AbiNativeServiceLease, AbiOutcome, AbiOwnedPtr,
+    AbiPluginDescriptor, AbiRealmMapping, AbiStatusCode, AbiStr, AbiStreamPair, AbiTypeReport,
+    CodecMask, ContractFingerprint, ENTRY_SYMBOL, EventCallbackFn, PortableDispatchFn, WireCodec,
+    WirePrefixCallbackFn, stabby::libloading::StabbyLibrary,
+    stabby::option::Option as StabbyOption, stabby::vec::Vec as StabbyVec,
 };
-use crate::stream::{CordisStreamLimits, CoreStreamAnchor, host_stream_registry};
+use cordis_plugin_abi::v1::{ContainerDirKind, ContainerDirs};
 use parking_lot::Mutex;
 use thiserror::Error;
 
@@ -41,24 +42,26 @@ use crate::async_boundary::{
     BoundaryError, BoundaryPhase, HostAsyncScope, PanicSafeFuture, catch_boundary_panic,
 };
 use crate::dual_lane::{
-    AbiTypeReportCache, CodecId, CodecRequest, CodecResponse, CodecSet, MAX_HOST_HANDLES_PER_PLUGIN, MAX_PORTABLE_PAYLOAD_BYTES,
-    MultiLanePublicationGuard, NativeAbiContract, NativeAbiTable, PortableCodecCache,
-    bind_codec_service_sync, default_portable_contract, listener_options_from_flags,
-    make_codec_portable_endpoint, validate_codec_mask, validate_single_codec_mask,
+    AbiTypeReportCache, CodecId, CodecRequest, CodecResponse, CodecSet, ExecutorCleanupError,
+    MAX_HOST_HANDLES_PER_PLUGIN, MAX_PORTABLE_PAYLOAD_BYTES, MultiLanePublicationGuard,
+    NativeAbiContract, NativeAbiTable, PortableCodecCache, bind_codec_service_sync,
+    default_portable_contract, listener_options_from_flags, make_codec_portable_endpoint,
 };
 use crate::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, ForeignWireDispatchError,
     PluginExecutor,
 };
 use crate::library_staging::{
-    StagePolicy, StagedFileLease, stage_dynamic_library_lease,
+    NativeUnloadPolicy, StagePolicy, StagedFileLease, stage_dynamic_library_lease,
     stage_dynamic_library_lease_with_policy,
 };
 use crate::runtime_store::PreloadedRuntime;
+use crate::stream::{CordisStreamLimits, CoreStreamAnchor, HostStreamRegistry};
 
-/// Single `'static` fingerprint cache for static host `AbiTypeReport`s.
-static STATIC_TYPE_REPORT_CACHE: LazyLock<AbiTypeReportCache> =
-    LazyLock::new(AbiTypeReportCache::new);
+pub use cordis_plugin_abi::stabby_v1::StabbyPluginEntry;
+
+/// Exported `cordis_stabby_plugin_entry_v1` function signature.
+pub type PluginEntryFn = extern "C" fn(u32) -> AbiOutcome<StabbyPluginEntry>;
 
 /// Policy controlling whether a loaded dynamic library is `dlclose`d when all
 /// handles drop or retained in process memory to avoid TLS / destructor
@@ -79,11 +82,6 @@ pub enum StabbyUnloadPolicy {
 impl StabbyUnloadPolicy {
     /// Resolves the effective unload policy by gating [`Self::UnloadOnDrop`]
     /// strictly on [`ABI_FLAG_SAFE_UNLOAD`].
-    ///
-    /// Standalone `cdylib`s (statically linking `std`) and legacy plugins omit
-    /// `ABI_FLAG_SAFE_UNLOAD` and therefore always fall back to
-    /// [`Self::RetainMapping`] so `dlclose` never triggers UAF on Rust TLS
-    /// destructors.
     #[inline]
     pub const fn effective_for_flags(self, descriptor_flags: u32) -> Self {
         match self {
@@ -91,6 +89,24 @@ impl StabbyUnloadPolicy {
                 Self::UnloadOnDrop
             }
             Self::UnloadOnDrop | Self::RetainMapping => Self::RetainMapping,
+        }
+    }
+}
+
+impl From<StabbyUnloadPolicy> for NativeUnloadPolicy {
+    fn from(policy: StabbyUnloadPolicy) -> Self {
+        match policy {
+            StabbyUnloadPolicy::UnloadOnDrop => NativeUnloadPolicy::UnloadOnDrop,
+            StabbyUnloadPolicy::RetainMapping => NativeUnloadPolicy::RetainMapping,
+        }
+    }
+}
+
+impl From<NativeUnloadPolicy> for StabbyUnloadPolicy {
+    fn from(policy: NativeUnloadPolicy) -> Self {
+        match policy {
+            NativeUnloadPolicy::UnloadOnDrop => StabbyUnloadPolicy::UnloadOnDrop,
+            NativeUnloadPolicy::RetainMapping => StabbyUnloadPolicy::RetainMapping,
         }
     }
 }
@@ -166,7 +182,7 @@ pub enum StabbyLoadError {
         /// Found plugin ABI version.
         found: u32,
     },
-    /// The plugin panicked while returning its descriptor or validating config.
+    /// The plugin panicked while returning its descriptor or activating.
     #[error("cdylib panicked during {phase}: {diagnostic}")]
     PluginPanicked {
         /// Lifecycle phase where the panic was caught.
@@ -185,6 +201,9 @@ pub enum StabbyLoadError {
         /// Human-readable error message.
         message: String,
     },
+    /// Cleanup during instance teardown failed (`AP-63`).
+    #[error(transparent)]
+    Cleanup(#[from] ExecutorCleanupError),
     /// Underlying async boundary error.
     #[error(transparent)]
     Boundary(#[from] BoundaryError),
@@ -192,25 +211,22 @@ pub enum StabbyLoadError {
 
 struct StabbyLoadedLibrary {
     // Drop order matters:
-    // 1. `type_report_cache` drops first (clearing all `*const AbiTypeReport` keys
-    //    into this library before unload, preventing `dlclose`/`dlopen` address reuse).
+    // 1. `type_report_cache` drops first.
     // 2. `descriptor` drops before `library` so any `cdylib`-allocated buffers
     //    are freed while the library is still mapped.
-    // 3. `library` drops before `staged` so `dlclose` completes before the staged
-    //    file is removed under `UnloadOnDrop`.
-    type_report_cache: AbiTypeReportCache,
+    // 3. `library` drops before `preloaded_runtime` and `staged`.
+    _type_report_cache: AbiTypeReportCache,
+    entry: StabbyPluginEntry,
     descriptor: AbiPluginDescriptor,
     library: Option<libloading::Library>,
-    // Dropped AFTER `library` so plugin `dlclose` completes before shared runtime
-    // handles (`RTLD_LOCAL` libs / Windows `DLL_DIRECTORY_COOKIE`) are released.
     preloaded_runtime: Option<Arc<PreloadedRuntime>>,
     staged: Option<Arc<StagedFileLease>>,
     policy: StabbyUnloadPolicy,
     path: PathBuf,
 }
 
-// SAFETY: `AbiPluginDescriptor` contains function pointers into the loaded
-// `libloading::Library` which remains mapped for the lifetime of
+// SAFETY: `StabbyPluginEntry` and `AbiPluginDescriptor` contain function
+// pointers into `library`, which remains mapped for the lifetime of
 // `StabbyLoadedLibrary`.
 unsafe impl Send for StabbyLoadedLibrary {}
 unsafe impl Sync for StabbyLoadedLibrary {}
@@ -247,7 +263,6 @@ fn open_platform_plugin_library(
     #[cfg(target_os = "windows")]
     {
         if use_shared_runtime_flags {
-            // LOAD_LIBRARY_SEARCH_USER_DIRS (0x400) | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (0x1000)
             const FLAGS: u32 = 0x0000_0400 | 0x0000_1000;
             // SAFETY: Caller validates exported ABI entry symbols immediately after load.
             let win_lib = unsafe {
@@ -267,20 +282,15 @@ fn open_platform_plugin_library(
 }
 
 /// Lease-guarded wrapper keeping a guest `StabbyLoadedLibrary` mapped until
-/// `AbiOwnedBytes::drop` has finished executing the guest's `drop_fn`.
-///
-/// Wraps directly into `cordis_core::event::WireBytes::Owned(Arc::new(...))`
-/// for zero-copy cross-ABI event payloads.
+/// `AbiBytes::drop` has finished executing any guest-owned buffer destructor.
 pub struct HostOwnedAbiBytes {
-    // Field drop order is guaranteed by Rust: `bytes` drops FIRST, then
-    // `_library_lease` drops SECOND so the guest `.so` stays mapped until
-    // `bytes.drop_fn` returns.
-    bytes: AbiOwnedBytes,
+    // `bytes` drops FIRST, then `_library_lease` drops SECOND.
+    bytes: AbiBytes,
     _library_lease: Option<Arc<StabbyLoadedLibrary>>,
 }
 
 impl HostOwnedAbiBytes {
-    /// Borrows the underlying guest-owned bytes without copying.
+    /// Borrows the underlying bytes without copying.
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         self.bytes.as_slice()
@@ -301,7 +311,7 @@ impl HostOwnedAbiBytes {
     /// Returns `true` if the backing buffer pointer is 16-byte aligned.
     #[inline]
     pub fn is_aligned_16(&self) -> bool {
-        self.bytes.is_aligned_16()
+        (self.bytes.as_slice().as_ptr() as usize).is_multiple_of(16)
     }
 
     /// Wraps this lease-guarded buffer into [`WireBytes::Owned`] without copying.
@@ -338,6 +348,8 @@ pub struct StabbyDefinition {
 pub struct StabbyExecutor {
     library: Arc<StabbyLoadedLibrary>,
     native_abi_table: Arc<NativeAbiTable>,
+    authority: Option<PluginAuthority>,
+    container_dirs: Option<ContainerDirs>,
 }
 
 impl StabbyExecutor {
@@ -349,10 +361,6 @@ impl StabbyExecutor {
 
     /// Loads and ABI-verifies a `stabby` `cdylib` plugin with an explicit
     /// unload policy.
-    ///
-    /// [`StabbyUnloadPolicy::UnloadOnDrop`] is strictly gated on the plugin
-    /// advertising [`ABI_FLAG_SAFE_UNLOAD`] in its descriptor; plugins without
-    /// that flag automatically fall back to [`StabbyUnloadPolicy::RetainMapping`].
     pub fn load_with_policy(
         path: impl AsRef<Path>,
         policy: StabbyUnloadPolicy,
@@ -374,8 +382,7 @@ impl StabbyExecutor {
         Self::load_from_staged_lease(path_buf, staged, options.unload_policy, None)
     }
 
-    /// Asynchronous variant of [`Self::load_with_options`] that offloads
-    /// staging I/O and `dlopen` onto `tokio::task::spawn_blocking`.
+    /// Asynchronous variant of [`Self::load_with_options`].
     pub async fn load_with_options_async(
         path: impl AsRef<Path>,
         options: StabbyLoadOptions,
@@ -408,12 +415,7 @@ impl StabbyExecutor {
     }
 
     /// Loads and ABI-verifies a `stabby` `cdylib` plugin directly from an
-    /// already-staged [`Arc<StagedFileLease>`] without performing a redundant
-    /// copy (single-stage loading).
-    ///
-    /// Sharing the [`Arc<StagedFileLease>`] between the caller (e.g.
-    /// `HotReloadController`) and `StabbyLoadedLibrary` ensures rollback safety
-    /// and coordinates file cleanup with `UnloadOnDrop` vs `RetainMapping`.
+    /// already-staged [`Arc<StagedFileLease>`].
     pub fn load_with_staged_lease(
         lease: Arc<StagedFileLease>,
         policy: StabbyUnloadPolicy,
@@ -424,14 +426,6 @@ impl StabbyExecutor {
 
     /// Loads and ABI-verifies a `stabby` `cdylib` plugin while holding an
     /// active shared native runtime lease (`Arc<PreloadedRuntime>`).
-    ///
-    /// - On Linux: opens the plugin with `RTLD_NOW | RTLD_LOCAL` after the
-    ///   runtime store has preloaded `libstd` (and optional `cordis-plugin-sdk`)
-    ///   with `RTLD_NOW | RTLD_LOCAL`.
-    /// - On macOS: creates per-load `@loader_path` symlinks inside the private
-    ///   staging directory before opening.
-    /// - On Windows: opens with `LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`
-    ///   against the store directory registered via `AddDllDirectory`.
     pub fn load_with_runtime(
         path: impl AsRef<Path>,
         policy: StabbyUnloadPolicy,
@@ -471,14 +465,12 @@ impl StabbyExecutor {
         })?
     }
 
-    /// Asynchronous variant of [`Self::load`] that offloads staging I/O and
-    /// `dlopen` onto `tokio::task::spawn_blocking`.
+    /// Asynchronous variant of [`Self::load`].
     pub async fn load_async(path: impl AsRef<Path>) -> Result<Self, StabbyLoadError> {
         Self::load_with_policy_async(path, StabbyUnloadPolicy::default()).await
     }
 
-    /// Asynchronous variant of [`Self::load_with_policy`] that offloads
-    /// staging I/O and `dlopen` onto `tokio::task::spawn_blocking`.
+    /// Asynchronous variant of [`Self::load_with_policy`].
     pub async fn load_with_policy_async(
         path: impl AsRef<Path>,
         policy: StabbyUnloadPolicy,
@@ -493,8 +485,7 @@ impl StabbyExecutor {
             })?
     }
 
-    /// Asynchronous variant of [`Self::load_with_staged_lease`] that offloads
-    /// `dlopen` and ABI canary verification onto `tokio::task::spawn_blocking`.
+    /// Asynchronous variant of [`Self::load_with_staged_lease`].
     pub async fn load_with_staged_lease_async(
         lease: Arc<StagedFileLease>,
         policy: StabbyUnloadPolicy,
@@ -548,17 +539,11 @@ impl StabbyExecutor {
             })?;
         }
 
-        // SAFETY: Loading a dynamic library is inherently unsafe; we validate
-        // the exported entrypoint via `StabbyLibrary::get_stabbied` before
-        // invoking it.
         let library = open_platform_plugin_library(staged.path(), preloaded_runtime.is_some())
             .map_err(|detail| StabbyLoadError::LibraryLoad {
                 path: path_buf.clone(),
                 detail,
             })?;
-        // Before verifying `ABI_FLAG_SAFE_UNLOAD`, conservatively retain on
-        // post-`dlopen` validation failure so static initializers / TLS
-        // destructors never fault on `dlclose`.
         let mut lib_guard = RetainOnErrorGuard {
             library: Some(library),
             preloaded_runtime,
@@ -567,7 +552,8 @@ impl StabbyExecutor {
         };
 
         let entry_name = String::from_utf8_lossy(ENTRY_SYMBOL).into_owned();
-        let entry = unsafe {
+        // SAFETY: We immediately verify the exported symbol via `stabby`'s layout canary.
+        let entry_fn = unsafe {
             lib_guard
                 .library
                 .as_ref()
@@ -580,29 +566,55 @@ impl StabbyExecutor {
             detail: format!("{err:?}"),
         })?;
 
-        let descriptor = catch_boundary_panic(BoundaryPhase::Apply, || entry()).map_err(|err| {
-            match err {
+        let entry_outcome = catch_boundary_panic(BoundaryPhase::Apply, || entry_fn(ABI_VERSION))
+            .map_err(|err| match err {
                 BoundaryError::Panicked { phase, diagnostic } => {
                     StabbyLoadError::PluginPanicked { phase, diagnostic }
                 }
                 other => StabbyLoadError::Boundary(other),
-            }
-        })?;
+            })?;
 
-        if descriptor.abi_version != ABI_VERSION {
+        let entry = match entry_outcome {
+            AbiOutcome::Ok(e) => e,
+            AbiOutcome::Err(err) => {
+                let err = err.ensure_host_owned();
+                return Err(StabbyLoadError::PluginFailed {
+                    code: err.code.as_str().to_owned(),
+                    message: err.message.as_str().to_owned(),
+                });
+            }
+            AbiOutcome::Panicked(diag) => {
+                let diag = diag.ensure_host_owned();
+                return Err(StabbyLoadError::PluginPanicked {
+                    phase: BoundaryPhase::Apply,
+                    diagnostic: diag.as_str().to_owned(),
+                });
+            }
+        };
+
+        if entry.abi_version != ABI_VERSION {
             return Err(StabbyLoadError::AbiVersionMismatch {
                 path: path_buf,
                 expected: ABI_VERSION,
-                found: descriptor.abi_version,
+                found: entry.abi_version,
             });
         }
+
+        let descriptor = catch_boundary_panic(BoundaryPhase::Apply, || (entry.descriptor)())
+            .map_err(|err| match err {
+                BoundaryError::Panicked { phase, diagnostic } => {
+                    StabbyLoadError::PluginPanicked { phase, diagnostic }
+                }
+                other => StabbyLoadError::Boundary(other),
+            })?;
 
         let effective_policy = requested_policy.effective_for_flags(descriptor.flags);
         lib_guard.policy = effective_policy;
 
         Ok(Self {
             library: Arc::new(StabbyLoadedLibrary {
-                type_report_cache: AbiTypeReportCache::new(),
+                _type_report_cache: AbiTypeReportCache::new(),
+                entry,
                 descriptor,
                 library: lib_guard.library.take(),
                 preloaded_runtime: lib_guard.preloaded_runtime.take(),
@@ -611,6 +623,8 @@ impl StabbyExecutor {
                 path: path_buf,
             }),
             native_abi_table: Arc::new(NativeAbiTable::new()),
+            authority: None,
+            container_dirs: None,
         })
     }
 
@@ -619,6 +633,22 @@ impl StabbyExecutor {
     #[must_use]
     pub fn with_native_abi_table(mut self, table: Arc<NativeAbiTable>) -> Self {
         self.native_abi_table = table;
+        self
+    }
+
+    /// Attaches a [`PluginAuthority`] for fail-closed `caller_plugin_id`,
+    /// `caller_has_permission`, and `container_dir` hostcalls (`AP-70`).
+    #[must_use]
+    pub fn with_authority(mut self, authority: PluginAuthority) -> Self {
+        self.container_dirs = Some(authority.container_dirs().clone());
+        self.authority = Some(authority);
+        self
+    }
+
+    /// Attaches scoped [`ContainerDirs`] for `container_dir` hostcalls (`AP-70`).
+    #[must_use]
+    pub fn with_container_dirs(mut self, container_dirs: ContainerDirs) -> Self {
+        self.container_dirs = Some(container_dirs);
         self
     }
 
@@ -642,8 +672,7 @@ impl StabbyExecutor {
         (self.library.descriptor.flags & ABI_FLAG_SAFE_UNLOAD) != 0
     }
 
-    /// Returns the effective unload policy enforced for this loaded library
-    /// after applying [`ABI_FLAG_SAFE_UNLOAD`] gating.
+    /// Returns the effective unload policy enforced for this loaded library.
     pub fn effective_unload_policy(&self) -> StabbyUnloadPolicy {
         self.library.policy
     }
@@ -663,10 +692,9 @@ impl StabbyExecutor {
         Arc::strong_count(&self.library)
     }
 
-    /// Wraps a guest-allocated [`AbiOwnedBytes`] inside a [`HostOwnedAbiBytes`]
-    /// holding a lease on this loaded library so the `.so`/`.dylib`/`.dll` stays
-    /// mapped until `AbiOwnedBytes::drop` completes.
-    pub fn wrap_owned_bytes(&self, bytes: AbiOwnedBytes) -> HostOwnedAbiBytes {
+    /// Wraps guest-allocated [`AbiBytes`] inside a [`HostOwnedAbiBytes`]
+    /// holding a lease on this loaded library.
+    pub fn wrap_owned_bytes(&self, bytes: AbiBytes) -> HostOwnedAbiBytes {
         HostOwnedAbiBytes {
             bytes,
             _library_lease: Some(Arc::clone(&self.library)),
@@ -699,8 +727,7 @@ impl StabbyExecutor {
         ForeignPlugin::new(self.plugin_name().to_owned(), Arc::clone(self)).with_inject(spec)
     }
 
-    /// Validates `config` synchronously inside the `cdylib` and seals a
-    /// [`PreparedPlugin`] ready for `root.spawn(...)`.
+    /// Validates `config` and seals a [`PreparedPlugin`] ready for `root.spawn(...)`.
     pub fn prepare_plugin(
         self: &Arc<Self>,
         config: serde_json::Value,
@@ -710,8 +737,7 @@ impl StabbyExecutor {
         Ok(PreparedPlugin::from_input(plugin, input))
     }
 
-    /// Validates `config` synchronously inside the `cdylib` and seals a
-    /// [`PreparedChange`] ready for `FiberHandle::update` / `era_swap`.
+    /// Validates `config` and seals a [`PreparedChange`] ready for `FiberHandle::update`.
     pub fn prepare_change(
         self: &Arc<Self>,
         config: serde_json::Value,
@@ -725,6 +751,8 @@ impl StabbyExecutor {
 /// Active generation instance of a loaded `stabby` `cdylib` plugin.
 pub struct StabbyInstance {
     native_abi_table: Arc<NativeAbiTable>,
+    authority: Option<PluginAuthority>,
+    container_dirs: Option<ContainerDirs>,
     config_json: Vec<u8>,
     scope: Option<HostAsyncScope>,
     publications: Arc<Mutex<HashMap<u64, MultiLanePublicationGuard>>>,
@@ -742,28 +770,7 @@ impl PluginExecutor for StabbyExecutor {
     fn prepare(&self, config: Self::Config) -> Result<Self::Definition, Self::Error> {
         let config_json = serde_json::to_vec(&config)
             .map_err(|err| StabbyLoadError::InvalidConfig(err.to_string()))?;
-
-        let status = catch_boundary_panic(BoundaryPhase::Apply, || {
-            (self.library.descriptor.prepare)(ffi_bytes_ptr(&config_json), config_json.len())
-        })
-        .map_err(|err| match err {
-            BoundaryError::Panicked { phase, diagnostic } => {
-                StabbyLoadError::PluginPanicked { phase, diagnostic }
-            }
-            other => StabbyLoadError::Boundary(other),
-        })?;
-
-        match status {
-            AbiStatus::Ok => Ok(StabbyDefinition { config_json }),
-            AbiStatus::Err { code, message } => Err(StabbyLoadError::PluginFailed {
-                code: code.as_str().to_owned(),
-                message: message.as_str().to_owned(),
-            }),
-            AbiStatus::Panicked { diagnostic } => Err(StabbyLoadError::PluginPanicked {
-                phase: BoundaryPhase::Apply,
-                diagnostic: diagnostic.as_str().to_owned(),
-            }),
-        }
+        Ok(StabbyDefinition { config_json })
     }
 
     fn instantiate<'a>(
@@ -772,10 +779,14 @@ impl PluginExecutor for StabbyExecutor {
     ) -> ExecutorFuture<'a, Result<Self::Instance, Self::Error>> {
         let library = Arc::clone(&self.library);
         let native_abi_table = Arc::clone(&self.native_abi_table);
+        let authority = self.authority.clone();
+        let container_dirs = self.container_dirs.clone();
         Box::pin(async move {
             Ok(StabbyInstance {
                 library,
                 native_abi_table,
+                authority,
+                container_dirs,
                 config_json: definition.config_json,
                 scope: None,
                 publications: Arc::new(Mutex::new(HashMap::new())),
@@ -793,6 +804,8 @@ impl ForeignInstance for StabbyInstance {
     ) -> ExecutorFuture<'a, Result<(), Self::Error>> {
         let library = Arc::clone(&self.library);
         let fallback_table = Arc::clone(&self.native_abi_table);
+        let authority = self.authority.clone();
+        let container_dirs = self.container_dirs.clone();
         let config_json = self.config_json.clone();
         let publications = Arc::clone(&self.publications);
 
@@ -809,8 +822,11 @@ impl ForeignInstance for StabbyInstance {
                 context: context.clone(),
                 scope: scope.clone(),
                 native_abi_table: effective_table,
+                authority,
+                container_dirs,
                 publications: Arc::clone(&publications),
                 next_pub_id: Arc::new(AtomicU64::new(1)),
+                next_reg_id: Arc::new(AtomicU64::new(1)),
                 handles: Arc::new(GenerationHandleTable::new()),
                 codec_cache: Arc::new(PortableCodecCache::new()),
                 next_realm_id: Arc::new(AtomicU64::new(1)),
@@ -827,12 +843,9 @@ impl ForeignInstance for StabbyInstance {
                 vtable: &STABBY_HOST_VTABLE,
             };
 
-            let dyn_future = catch_boundary_panic(BoundaryPhase::Apply, || {
-                (library.descriptor.apply)(
-                    host_ctx,
-                    ffi_bytes_ptr(&config_json),
-                    config_json.len(),
-                )
+            let config_bytes = AbiBytes::from_vec(config_json);
+            let abi_future = catch_boundary_panic(BoundaryPhase::Apply, || {
+                (library.entry.apply)(host_ctx, config_bytes)
             })
             .map_err(|err| match err {
                 BoundaryError::Panicked { phase, diagnostic } => {
@@ -841,17 +854,23 @@ impl ForeignInstance for StabbyInstance {
                 other => StabbyLoadError::Boundary(other),
             })?;
 
-            let polled = PanicSafeFuture::new(BoundaryPhase::FuturePoll, dyn_future).await;
+            let polled = PanicSafeFuture::new(BoundaryPhase::FuturePoll, abi_future).await;
             match polled {
-                Ok(AbiStatus::Ok) => Ok(()),
-                Ok(AbiStatus::Err { code, message }) => Err(StabbyLoadError::PluginFailed {
-                    code: code.as_str().to_owned(),
-                    message: message.as_str().to_owned(),
-                }),
-                Ok(AbiStatus::Panicked { diagnostic }) => Err(StabbyLoadError::PluginPanicked {
-                    phase: BoundaryPhase::FuturePoll,
-                    diagnostic: diagnostic.as_str().to_owned(),
-                }),
+                Ok(AbiOutcome::Ok(())) => Ok(()),
+                Ok(AbiOutcome::Err(err)) => {
+                    let err = err.ensure_host_owned();
+                    Err(StabbyLoadError::PluginFailed {
+                        code: err.code.as_str().to_owned(),
+                        message: err.message.as_str().to_owned(),
+                    })
+                }
+                Ok(AbiOutcome::Panicked(diagnostic)) => {
+                    let diagnostic = diagnostic.ensure_host_owned();
+                    Err(StabbyLoadError::PluginPanicked {
+                        phase: BoundaryPhase::FuturePoll,
+                        diagnostic: diagnostic.as_str().to_owned(),
+                    })
+                }
                 Err(BoundaryError::Panicked { phase, diagnostic }) => {
                     Err(StabbyLoadError::PluginPanicked { phase, diagnostic })
                 }
@@ -864,11 +883,21 @@ impl ForeignInstance for StabbyInstance {
         Box::pin(async move {
             self.scope.take();
             let drained = std::mem::take(&mut *self.publications.lock());
-            for (_, guard) in drained {
-                let _ = guard.remove();
+            let mut failures = Vec::new();
+            for (pub_id, guard) in drained {
+                if let Err(err) = guard.remove() {
+                    failures.push(format!("pub_id={pub_id}: {err}"));
+                }
             }
             drop(self.library);
-            Ok(())
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(StabbyLoadError::Cleanup(ExecutorCleanupError::new(
+                    "stabby-close",
+                    failures.join("; "),
+                )))
+            }
         })
     }
 }
@@ -938,8 +967,11 @@ struct StabbyHostBridge {
     context: ForeignContext,
     scope: HostAsyncScope,
     native_abi_table: Arc<NativeAbiTable>,
+    authority: Option<PluginAuthority>,
+    container_dirs: Option<ContainerDirs>,
     publications: Arc<Mutex<HashMap<u64, MultiLanePublicationGuard>>>,
     next_pub_id: Arc<AtomicU64>,
+    next_reg_id: Arc<AtomicU64>,
     handles: Arc<GenerationHandleTable>,
     codec_cache: Arc<PortableCodecCache>,
     next_realm_id: Arc<AtomicU64>,
@@ -968,8 +1000,11 @@ impl StabbyHostBridge {
             context,
             scope: self.scope.clone(),
             native_abi_table: Arc::clone(&self.native_abi_table),
+            authority: self.authority.clone(),
+            container_dirs: self.container_dirs.clone(),
             publications: Arc::clone(&self.publications),
             next_pub_id: Arc::clone(&self.next_pub_id),
+            next_reg_id: Arc::clone(&self.next_reg_id),
             handles: Arc::clone(&self.handles),
             codec_cache: Arc::clone(&self.codec_cache),
             next_realm_id: Arc::clone(&self.next_realm_id),
@@ -1000,49 +1035,15 @@ impl StabbyHostBridge {
     }
 }
 
-#[inline]
-fn ffi_bytes_ptr(bytes: &[u8]) -> *const u8 {
-    if bytes.is_empty() {
-        std::ptr::null()
-    } else {
-        bytes.as_ptr()
-    }
-}
-
-/// Safely constructs a byte slice from an FFI `(ptr, len)` pair, rejecting
-/// null pointers for non-zero lengths and lengths exceeding `isize::MAX`.
-unsafe fn slice_from_ffi<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], ()> {
-    if len == 0 {
-        return Ok(&[]);
-    }
-    if ptr.is_null() || len > isize::MAX as usize {
-        return Err(());
-    }
-    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
-}
-
-#[inline]
-fn abi_codec_to_bit(codec: u8) -> Option<u8> {
-    CodecId::from_abi_byte(codec).map(CodecId::to_bit)
-}
-
-#[inline]
-fn wire_bit_to_abi_codec(bit: u8) -> u8 {
-    CodecId::from_bit(bit)
-        .unwrap_or(CodecId::Json)
-        .to_abi_byte()
-}
-
 #[derive(Debug, Error)]
 #[error("{0}")]
 struct WireEventCallbackError(String);
 
 struct BridgedCallbackState {
-    state: *mut c_void,
+    // Field drop order: `state` drops FIRST (invoking guest `drop_fn`), then
+    // `_library` drops SECOND so guest code stays mapped during drop.
+    state: AbiOwnedPtr,
     callback: EventCallbackFn,
-    drop_fn: extern "C" fn(*mut c_void),
-    // Kept as the last field so the guest library remains mapped until after
-    // `drop_fn(state)` runs in `Drop::drop`.
     _library: Option<Arc<StabbyLoadedLibrary>>,
 }
 
@@ -1050,16 +1051,9 @@ struct BridgedCallbackState {
 unsafe impl Send for BridgedCallbackState {}
 unsafe impl Sync for BridgedCallbackState {}
 
-impl Drop for BridgedCallbackState {
-    fn drop(&mut self) {
-        if !self.state.is_null() {
-            let _ = catch_boundary_panic(BoundaryPhase::Dispose, || (self.drop_fn)(self.state));
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
-// 64-shard generational slab for `around` continuation tokens (`E2`)
+// 64-shard generational slab for `around` continuation tokens (`AP-39`: Root
+// Context-scoped `Service`, zero process-wide global)
 // ---------------------------------------------------------------------------
 
 #[cfg(target_pointer_width = "64")]
@@ -1089,7 +1083,6 @@ struct AroundNextEntry {
 }
 
 struct SlabSlot<T> {
-    // Always non-zero (`1..=AROUND_GEN_MASK`), so every packed token is non-zero.
     generation: usize,
     entry: Option<T>,
 }
@@ -1105,12 +1098,7 @@ struct SlabShard<T> {
 }
 
 /// 64-shard (16-shard on 32-bit) generational slab packing
-/// `(shard, slot_idx, generation)` into a non-zero `usize` token
-/// (`6 | 26 | 32` on 64-bit; `4 | 12 | 16` on 32-bit).
-///
-/// Eliminates global mutex contention on `around` middleware continuations
-/// while remaining UAF- and double-take-proof against buggy guests stashing
-/// `next_ctx`.
+/// `(shard, slot_idx, generation)` into a non-zero `usize` token.
 pub(crate) struct ShardedGenerationalSlab<T> {
     shards: [SlabShard<T>; AROUND_NUM_SHARDS],
     next_shard: AtomicUsize,
@@ -1190,58 +1178,73 @@ impl<T> ShardedGenerationalSlab<T> {
     }
 }
 
-static AROUND_NEXT_SLAB: LazyLock<ShardedGenerationalSlab<AroundNextEntry>> =
-    LazyLock::new(ShardedGenerationalSlab::new);
+/// Root `Context`-scoped `around` continuation slab (`AP-39`).
+#[derive(Clone)]
+struct RootAroundNextSlab(Arc<ShardedGenerationalSlab<AroundNextEntry>>);
+
+impl CoreService for RootAroundNextSlab {
+    const NAME: &'static str = "__cordis/around_next_slab";
+}
+
+impl RootAroundNextSlab {
+    fn for_context(ctx: &ForeignContext) -> Arc<ShardedGenerationalSlab<AroundNextEntry>> {
+        ctx.root_service_or_init::<Self>(|| {
+            Arc::new(Self(Arc::new(ShardedGenerationalSlab::new())))
+        })
+        .map(|svc| Arc::clone(&svc.0))
+        .unwrap_or_else(|_| Arc::new(ShardedGenerationalSlab::new()))
+    }
+}
+
+struct AroundNextToken {
+    slab: Arc<ShardedGenerationalSlab<AroundNextEntry>>,
+    token: usize,
+}
+
+impl Drop for AroundNextToken {
+    fn drop(&mut self) {
+        let _ = self.slab.take(self.token);
+    }
+}
 
 // ---------------------------------------------------------------------------
-// Direct per-`EventName` wire-bucket event registration & dispatch (`E2`)
+// Direct per-`EventName` wire-bucket event registration & dispatch
 // ---------------------------------------------------------------------------
-
-type EventNextInvokeFn =
-    extern "C" fn(*mut c_void, u8, *const u8, usize) -> DynFuture<'static, AbiBytesResult>;
 
 async fn invoke_bridged_event_cb(
     cb_state: &BridgedCallbackState,
     payload: &OpaqueWirePayload,
-    next_ctx: usize,
-    next_fn: Option<EventNextInvokeFn>,
-    drop_next: Option<extern "C" fn(*mut c_void)>,
+    next: AbiAroundNext,
 ) -> Result<Option<OpaqueWirePayload>, WireEventCallbackError> {
-    let codec = wire_bit_to_abi_codec(payload.codec);
-    let bytes = payload.bytes.as_slice();
-    let dyn_fut = catch_boundary_panic(BoundaryPhase::EventCallback, || {
-        (cb_state.callback)(
-            cb_state.state,
-            codec,
-            ffi_bytes_ptr(bytes),
-            bytes.len(),
-            next_ctx as *mut c_void,
-            next_fn,
-            drop_next,
-        )
+    let codec = WireCodec::try_from(payload.codec).unwrap_or(WireCodec::Json);
+    let bytes = AbiBytes::from_slice(payload.bytes.as_slice());
+    let abi_fut = catch_boundary_panic(BoundaryPhase::EventCallback, || {
+        (cb_state.callback)(cb_state.state.as_ptr(), codec, bytes, next)
     })
     .map_err(|e| WireEventCallbackError(e.to_string()))?;
-    match PanicSafeFuture::new(BoundaryPhase::EventCallback, dyn_fut).await {
-        Ok(AbiBytesResult::Ok {
-            codec: resp_codec,
-            payload: resp_bytes,
-        }) => {
-            let resp_bit = abi_codec_to_bit(resp_codec).unwrap_or(payload.codec);
-            let owned = HostOwnedAbiBytes {
-                bytes: resp_bytes,
-                _library_lease: cb_state._library.clone(),
-            };
-            Ok(Some(OpaqueWirePayload {
-                codec: resp_bit,
-                bytes: WireBytes::Owned(Arc::new(owned)),
-                origin_tag: payload.origin_tag,
-            }))
+
+    match PanicSafeFuture::new(BoundaryPhase::EventCallback, abi_fut).await {
+        Ok(AbiOutcome::Ok(opt_env)) => match Option::<AbiEnvelope>::from(opt_env) {
+            Some(env) => {
+                let env = env.ensure_host_owned();
+                let owned = HostOwnedAbiBytes {
+                    bytes: env.payload,
+                    _library_lease: cb_state._library.clone(),
+                };
+                Ok(Some(OpaqueWirePayload {
+                    codec: cordis_core::WireCodecId::from(env.codec),
+                    bytes: WireBytes::Owned(Arc::new(owned)),
+                    origin_tag: payload.origin_tag,
+                }))
+            }
+            None => Ok(None),
+        },
+        Ok(AbiOutcome::Err(err)) => {
+            let err = err.ensure_host_owned();
+            Err(WireEventCallbackError(err.message.as_str().to_owned()))
         }
-        Ok(AbiBytesResult::Miss) => Ok(None),
-        Ok(AbiBytesResult::Err { message, .. }) => {
-            Err(WireEventCallbackError(message.as_str().to_owned()))
-        }
-        Ok(AbiBytesResult::Panicked { diagnostic }) => {
+        Ok(AbiOutcome::Panicked(diagnostic)) => {
+            let diagnostic = diagnostic.ensure_host_owned();
             Err(WireEventCallbackError(diagnostic.as_str().to_owned()))
         }
         Err(e) => Err(WireEventCallbackError(e.to_string())),
@@ -1254,19 +1257,20 @@ fn register_wire_event_on_foreign(
     event_name: &str,
     role: u8,
     flags: u8,
-    codec_mask: u8,
-    state: *mut c_void,
+    codec_mask: CodecMask,
+    state: AbiOwnedPtr,
     callback: EventCallbackFn,
-    drop_fn: extern "C" fn(*mut c_void),
     library: Option<Arc<StabbyLoadedLibrary>>,
-) -> Result<(), String> {
+) -> Result<(), AbiError> {
+    if codec_mask.is_empty() {
+        return Err(AbiError::invalid_arg("event codec_mask must be non-empty"));
+    }
     let cb_state = Arc::new(BridgedCallbackState {
         state,
         callback,
-        drop_fn,
         _library: library,
     });
-    let codec_mask = validate_codec_mask(codec_mask)?;
+    let core_mask = cordis_core::WireCodecMask::from(codec_mask);
     let opts = listener_options_from_flags(flags);
 
     match role {
@@ -1274,180 +1278,121 @@ fn register_wire_event_on_foreign(
             let listener = observer(move |_ctx, payload: OpaqueWirePayload| {
                 let cb_state = Arc::clone(&cb_state);
                 async move {
-                    invoke_bridged_event_cb(&cb_state, &payload, 0, None, None)
+                    invoke_bridged_event_cb(&cb_state, &payload, AbiAroundNext::empty())
                         .await
                         .map(|_| ())
                 }
             });
-            ctx.on_wire_with(event_name, codec_mask, listener, opts)
+            ctx.on_wire_with(event_name, core_mask, listener, opts)
                 .map(|_| ())
-                .map_err(|e| e.to_string())
+                .map_err(|e| AbiError::unavailable(e.to_string()))
         }
         ROLE_RESPONDER => {
             let listener = responder(move |_ctx, payload: OpaqueWirePayload| {
                 let cb_state = Arc::clone(&cb_state);
                 async move {
-                    invoke_bridged_event_cb(&cb_state, &payload, 0, None, None)
-                        .await
+                    invoke_bridged_event_cb(&cb_state, &payload, AbiAroundNext::empty()).await
                 }
             });
-            ctx.on_wire_with(event_name, codec_mask, listener, opts)
+            ctx.on_wire_with(event_name, core_mask, listener, opts)
                 .map(|_| ())
-                .map_err(|e| e.to_string())
+                .map_err(|e| AbiError::unavailable(e.to_string()))
         }
         ROLE_MAPPER => {
             let listener = mapper(move |_ctx, payload: OpaqueWirePayload| {
                 let cb_state = Arc::clone(&cb_state);
                 async move {
-                    match invoke_bridged_event_cb(
-                        &cb_state,
-                        &payload,
-                        0,
-                        None,
-                        None,
-                    )
-                    .await?
+                    match invoke_bridged_event_cb(&cb_state, &payload, AbiAroundNext::empty())
+                        .await?
                     {
                         Some(updated) => Ok::<_, WireEventCallbackError>(updated),
                         None => Ok(payload),
                     }
                 }
             });
-            ctx.on_wire_with(event_name, codec_mask, listener, opts)
+            ctx.on_wire_with(event_name, core_mask, listener, opts)
                 .map(|_| ())
-                .map_err(|e| e.to_string())
+                .map_err(|e| AbiError::unavailable(e.to_string()))
         }
         ROLE_AROUND => {
+            let slab = RootAroundNextSlab::for_context(ctx);
             let listener = around(
                 move |_ctx, payload: OpaqueWirePayload, next: CoreNext<WireEvent>| {
                     let cb_state = Arc::clone(&cb_state);
+                    let slab = Arc::clone(&slab);
                     async move {
-                        struct NextTokenGuard(usize);
-                        impl Drop for NextTokenGuard {
-                            fn drop(&mut self) {
-                                if let Some(entry) = AROUND_NEXT_SLAB.take(self.0) {
-                                    drop(entry);
-                                }
-                            }
-                        }
-
-                        extern "C" fn drop_next(next_ctx: *mut c_void) {
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let token = next_ctx as usize;
-                                if let Some(entry) = AROUND_NEXT_SLAB.take(token) {
-                                    drop(entry);
-                                }
-                            }));
-                        }
-
                         extern "C" fn invoke_next(
-                            next_ctx: *mut c_void,
-                            codec: u8,
-                            payload_ptr: *const u8,
-                            payload_len: usize,
-                        ) -> DynFuture<'static, AbiBytesResult> {
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let token = next_ctx as usize;
-                                let Some(mut entry) = AROUND_NEXT_SLAB.take(token) else {
-                                    return into_bytes_future(async {
-                                        AbiBytesResult::Err {
-                                            code: StabbyString::from(
-                                                "cordis/around-next-consumed".to_owned(),
-                                            ),
-                                            message: StabbyString::from(
-                                                "around continuation handle was already consumed or expired"
-                                                    .to_owned(),
-                                            ),
-                                        }
-                                    });
-                                };
-                                if payload_len > MAX_PORTABLE_PAYLOAD_BYTES {
-                                    return into_bytes_future(async move {
-                                        AbiBytesResult::Err {
-                                            code: StabbyString::from(
-                                                "cordis/payload-too-large".to_owned(),
-                                            ),
-                                            message: StabbyString::from(format!(
-                                                "around next_fn payload of {payload_len} bytes exceeds limit of {MAX_PORTABLE_PAYLOAD_BYTES} bytes"
-                                            )),
-                                        }
-                                    });
+                            ctx_ptr: AbiOwnedPtr,
+                            codec: WireCodec,
+                            payload: AbiBytes,
+                        ) -> AbiFuture<AbiEnvelope> {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                                let (raw, _drop_fn) = ctx_ptr.into_raw();
+                                if raw.is_null() {
+                                    return AbiFuture::err(AbiError::invalid_arg(
+                                        "around continuation handle is null",
+                                    ));
                                 }
-                                let bytes = match unsafe { slice_from_ffi(payload_ptr, payload_len) }
-                                {
-                                    Ok(b) => b.to_vec(),
-                                    Err(()) => {
-                                        return into_bytes_future(async {
-                                            AbiBytesResult::Err {
-                                                code: StabbyString::from(
-                                                    "cordis/invalid-slice".to_owned(),
-                                                ),
-                                                message: StabbyString::from(
-                                                    "invalid payload slice in around next_fn"
-                                                        .to_owned(),
-                                                ),
-                                            }
-                                        });
-                                    }
+                                // SAFETY: `raw` was created by `AbiOwnedPtr::new(AroundNextToken { .. })`.
+                                let token_box = unsafe { Box::from_raw(raw as *mut AroundNextToken) };
+                                let Some(mut entry) = token_box.slab.take(token_box.token) else {
+                                    return AbiFuture::err(AbiError::new(
+                                        AbiStatusCode::InvalidArg,
+                                        "cordis/around-next-consumed",
+                                        "around continuation handle was already consumed or expired",
+                                    ));
                                 };
-                                let Some(codec_bit) = abi_codec_to_bit(codec) else {
-                                    return into_bytes_future(async move {
-                                        AbiBytesResult::Err {
-                                            code: StabbyString::from(
-                                                c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED.to_owned(),
-                                            ),
-                                            message: StabbyString::from(format!(
-                                                "unsupported event codec `{codec}` in around next_fn"
-                                            )),
-                                        }
-                                    });
-                                };
+                                if payload.len() > MAX_PORTABLE_PAYLOAD_BYTES {
+                                    return AbiFuture::err(AbiError::new(
+                                        AbiStatusCode::QuotaExceeded,
+                                        "cordis/payload-too-large",
+                                        format!(
+                                            "around next_fn payload of {} bytes exceeds limit of {MAX_PORTABLE_PAYLOAD_BYTES} bytes",
+                                            payload.len()
+                                        ),
+                                    ));
+                                }
                                 let Some(next_fn) = entry.next.take() else {
-                                    return into_bytes_future(async {
-                                        AbiBytesResult::Err {
-                                            code: StabbyString::from(
-                                                "cordis/around-next-consumed".to_owned(),
-                                            ),
-                                            message: StabbyString::from(
-                                                "around continuation already consumed".to_owned(),
-                                            ),
-                                        }
-                                    });
+                                    return AbiFuture::err(AbiError::new(
+                                        AbiStatusCode::InvalidArg,
+                                        "cordis/around-next-consumed",
+                                        "around continuation already consumed",
+                                    ));
                                 };
+                                let bytes = payload.ensure_host_owned().as_slice().to_vec();
                                 let next_payload = OpaqueWirePayload {
-                                    codec: codec_bit,
+                                    codec: cordis_core::WireCodecId::from(codec),
                                     bytes: WireBytes::Owned(Arc::new(bytes)),
                                     origin_tag: entry.origin_tag,
                                 };
-                                into_bytes_future(async move {
+                                AbiFuture::new(async move {
                                     match next_fn.call(next_payload).await {
-                                        Ok(out) => AbiBytesResult::Ok {
-                                            codec: wire_bit_to_abi_codec(out.codec),
-                                            payload: AbiOwnedBytes::from_slice_aligned_16(
-                                                out.bytes.as_slice(),
-                                            ),
-                                        },
-                                        Err(e) => AbiBytesResult::Err {
-                                            code: StabbyString::from(
-                                                "cordis/around-next-failed".to_owned(),
-                                            ),
-                                            message: StabbyString::from(e.to_string()),
-                                        },
+                                        Ok(out) => {
+                                            let out_codec = WireCodec::try_from(out.codec)
+                                                .unwrap_or(WireCodec::Json);
+                                            AbiOutcome::Ok(AbiEnvelope::new(
+                                                out_codec,
+                                                AbiBytes::from_slice(out.bytes.as_slice()),
+                                            ))
+                                        }
+                                        Err(e) => AbiOutcome::Err(AbiError::new(
+                                            AbiStatusCode::Internal,
+                                            "cordis/around-next-failed",
+                                            e.to_string(),
+                                        )),
                                     }
                                 })
                             }))
                             .unwrap_or_else(|_| {
-                                into_bytes_future(async {
-                                    AbiBytesResult::Panicked {
-                                        diagnostic: StabbyString::from(
-                                            "panic in around invoke_next".to_owned(),
-                                        ),
-                                    }
+                                AbiFuture::new(async {
+                                    AbiOutcome::Panicked(AbiStr::from(
+                                        "panic in around invoke_next",
+                                    ))
                                 })
                             })
                         }
 
-                        let Some(token) = AROUND_NEXT_SLAB.insert(AroundNextEntry {
+                        let Some(token) = slab.insert(AroundNextEntry {
                             next: Some(next),
                             origin_tag: payload.origin_tag,
                         }) else {
@@ -1455,20 +1400,19 @@ fn register_wire_event_on_foreign(
                                 "around continuation slab exhausted".to_owned(),
                             ));
                         };
-                        let _token_guard = NextTokenGuard(token);
 
-                        match invoke_bridged_event_cb(
-                            &cb_state,
-                            &payload,
-                            token,
-                            Some(invoke_next),
-                            Some(drop_next),
-                        )
-                        .await?
-                        {
+                        let abi_next = AbiAroundNext::new(
+                            AbiOwnedPtr::new(AroundNextToken {
+                                slab: Arc::clone(&slab),
+                                token,
+                            }),
+                            invoke_next,
+                        );
+
+                        match invoke_bridged_event_cb(&cb_state, &payload, abi_next).await? {
                             Some(updated) => Ok(updated),
                             None => {
-                                if let Some(mut entry) = AROUND_NEXT_SLAB.take(token)
+                                if let Some(mut entry) = slab.take(token)
                                     && let Some(next_fn) = entry.next.take()
                                 {
                                     return next_fn
@@ -1482,139 +1426,25 @@ fn register_wire_event_on_foreign(
                     }
                 },
             );
-            ctx.on_wire_with(event_name, codec_mask, listener, opts)
+            ctx.on_wire_with(event_name, core_mask, listener, opts)
                 .map(|_| ())
-                .map_err(|e| e.to_string())
+                .map_err(|e| AbiError::unavailable(e.to_string()))
         }
-        _ => Err(format!("unsupported event role `{role}`")),
+        _ => Err(AbiError::invalid_arg(format!(
+            "unsupported event role `{role}`"
+        ))),
     }
 }
 
-fn map_wire_dispatch_err_status(err: DispatchError) -> AbiStatus {
+fn map_wire_dispatch_err(default_code: &str, err: DispatchError) -> AbiError {
     match err {
-        DispatchError::WireCodecUnsupported { .. } => {
-            AbiStatus::err(c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED, err.to_string())
-        }
-        other => AbiStatus::err("cordis/event-emit", other.to_string()),
+        DispatchError::WireCodecUnsupported { .. } => AbiError::new(
+            AbiStatusCode::CodecChanged,
+            c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED,
+            err.to_string(),
+        ),
+        other => AbiError::new(AbiStatusCode::Internal, default_code, other.to_string()),
     }
-}
-
-fn map_wire_dispatch_err_bytes(default_code: &str, err: DispatchError) -> AbiBytesResult {
-    match err {
-        DispatchError::WireCodecUnsupported { .. } => AbiBytesResult::Err {
-            code: StabbyString::from(c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED.to_owned()),
-            message: StabbyString::from(err.to_string()),
-        },
-        other => AbiBytesResult::Err {
-            code: StabbyString::from(default_code.to_owned()),
-            message: StabbyString::from(other.to_string()),
-        },
-    }
-}
-
-fn emit_wire_event_on_core(
-    ctx: cordis_core::Context,
-    event_name: String,
-    scoped: bool,
-    codec: u8,
-    payload: Vec<u8>,
-) -> DynFuture<'static, AbiStatus> {
-    into_status_future(async move {
-        let Some(codec_bit) = abi_codec_to_bit(codec) else {
-            return AbiStatus::err(
-                c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED,
-                format!("unsupported wire codec `{codec}`"),
-            );
-        };
-        let routing = if scoped {
-            Routing::Scoped(ctx.scope())
-        } else {
-            Routing::Unscoped
-        };
-        let wire_payload = OpaqueWirePayload {
-            codec: codec_bit,
-            bytes: WireBytes::Owned(Arc::new(payload)),
-            origin_tag: None,
-        };
-        match ctx.emit_wire(event_name, routing, wire_payload).await {
-            Ok(()) => AbiStatus::Ok,
-            Err(e) => map_wire_dispatch_err_status(e),
-        }
-    })
-}
-
-fn query_wire_event_on_core(
-    ctx: cordis_core::Context,
-    event_name: String,
-    scoped: bool,
-    codec: u8,
-    payload: Vec<u8>,
-) -> DynFuture<'static, AbiBytesResult> {
-    into_bytes_future(async move {
-        let Some(codec_bit) = abi_codec_to_bit(codec) else {
-            return AbiBytesResult::Err {
-                code: StabbyString::from(c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED.to_owned()),
-                message: StabbyString::from(format!("unsupported wire codec `{codec}`")),
-            };
-        };
-        let routing = if scoped {
-            Routing::Scoped(ctx.scope())
-        } else {
-            Routing::Unscoped
-        };
-        let wire_payload = OpaqueWirePayload {
-            codec: codec_bit,
-            bytes: WireBytes::Owned(Arc::new(payload)),
-            origin_tag: None,
-        };
-        match ctx.query_wire(event_name, routing, wire_payload).await {
-            Ok(QueryOutcome::Answer(out)) => AbiBytesResult::Ok {
-                codec: wire_bit_to_abi_codec(out.codec),
-                payload: AbiOwnedBytes::from_slice_aligned_16(out.bytes.as_slice()),
-            },
-            Ok(QueryOutcome::Miss) => AbiBytesResult::Miss,
-            Err(e) => map_wire_dispatch_err_bytes("cordis/event-query", e),
-        }
-    })
-}
-
-fn waterfall_wire_event_on_core(
-    ctx: cordis_core::Context,
-    event_name: String,
-    scoped: bool,
-    codec: u8,
-    payload: Vec<u8>,
-) -> DynFuture<'static, AbiBytesResult> {
-    into_bytes_future(async move {
-        let Some(codec_bit) = abi_codec_to_bit(codec) else {
-            return AbiBytesResult::Err {
-                code: StabbyString::from(c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED.to_owned()),
-                message: StabbyString::from(format!("unsupported wire codec `{codec}`")),
-            };
-        };
-        let routing = if scoped {
-            Routing::Scoped(ctx.scope())
-        } else {
-            Routing::Unscoped
-        };
-        let wire_payload = OpaqueWirePayload {
-            codec: codec_bit,
-            bytes: WireBytes::Owned(Arc::new(payload)),
-            origin_tag: None,
-        };
-        match ctx
-            .waterfall_wire(event_name, routing, wire_payload, |p| async move {
-                Ok::<OpaqueWirePayload, std::convert::Infallible>(p)
-            })
-            .await
-        {
-            Ok(out) => AbiBytesResult::Ok {
-                codec: wire_bit_to_abi_codec(out.codec),
-                payload: AbiOwnedBytes::from_slice_aligned_16(out.bytes.as_slice()),
-            },
-            Err(e) => map_wire_dispatch_err_bytes("cordis/event-waterfall", e),
-        }
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1630,41 +1460,42 @@ impl CoreService for SharedNativeAbiTable {
 
 struct RuntimeNativeBridge {
     native_abi_table: Arc<NativeAbiTable>,
+    next_reg_id: AtomicU64,
 }
 
 impl RuntimeNativeBridge {
     fn new(native_abi_table: Arc<NativeAbiTable>) -> Self {
-        Self { native_abi_table }
+        Self {
+            native_abi_table,
+            next_reg_id: AtomicU64::new(1),
+        }
     }
 }
 
 fn build_portable_endpoint_for_ffi(
-    codec_mask: u8,
-    state: *mut c_void,
+    codec_mask: CodecMask,
+    state: AbiOwnedPtr,
     dispatch: PortableDispatchFn,
-    drop_fn: extern "C" fn(*mut c_void),
     library: Option<Arc<StabbyLoadedLibrary>>,
 ) -> Arc<dyn cordis_core::service::PortableServiceEndpoint> {
-    let codecs = CodecSet::from_mask(codec_mask);
+    let codecs = CodecSet::from_codec_mask(codec_mask);
     let portable_state = Arc::new(PortableState {
         state,
         dispatch,
-        drop_fn,
         _library: library,
     });
     make_codec_portable_endpoint(codecs, move |req: CodecRequest| {
         let portable_state = Arc::clone(&portable_state);
         Box::pin(async move {
-            let codec_byte = req.codec.to_abi_byte();
-            let method_bytes = req.method.as_bytes();
-            let dyn_fut = catch_boundary_panic(BoundaryPhase::ServiceCall, || {
+            let wire_codec = WireCodec::from(req.codec);
+            let method = AbiStr::from(req.method.as_str());
+            let payload = AbiBytes::from_vec(req.payload);
+            let abi_fut = catch_boundary_panic(BoundaryPhase::ServiceCall, || {
                 (portable_state.dispatch)(
-                    portable_state.state,
-                    codec_byte,
-                    ffi_bytes_ptr(method_bytes),
-                    method_bytes.len(),
-                    ffi_bytes_ptr(&req.payload),
-                    req.payload.len(),
+                    portable_state.state.as_ptr(),
+                    method,
+                    wire_codec,
+                    payload,
                 )
             })
             .map_err(|err| PortableServiceFailure {
@@ -1673,37 +1504,30 @@ fn build_portable_endpoint_for_ffi(
                 receipt: None,
             })?;
 
-            match PanicSafeFuture::new(BoundaryPhase::ServiceCall, dyn_fut).await {
-                Ok(AbiBytesResult::Ok { codec, payload }) => {
-                    let Some(resp_codec) = CodecId::from_abi_byte(codec) else {
-                        return Err(PortableServiceFailure {
-                            code: "cordis/codec-unsupported".to_owned(),
-                            message: format!(
-                                "portable service returned unsupported codec id `{codec}`"
-                            ),
-                            receipt: None,
-                        });
-                    };
+            match PanicSafeFuture::new(BoundaryPhase::ServiceCall, abi_fut).await {
+                Ok(AbiOutcome::Ok(env)) => {
+                    let env = env.ensure_host_owned();
                     Ok(CodecResponse {
-                        codec: resp_codec,
-                        payload: payload.as_slice().to_vec(),
+                        codec: CodecId::from(env.codec),
+                        payload: env.payload.as_slice().to_vec(),
                     })
                 }
-                Ok(AbiBytesResult::Miss) => Err(PortableServiceFailure {
-                    code: "cordis/miss".to_owned(),
-                    message: "portable service returned miss".to_owned(),
-                    receipt: None,
-                }),
-                Ok(AbiBytesResult::Err { code, message }) => Err(PortableServiceFailure {
-                    code: code.as_str().to_owned(),
-                    message: message.as_str().to_owned(),
-                    receipt: None,
-                }),
-                Ok(AbiBytesResult::Panicked { diagnostic }) => Err(PortableServiceFailure {
-                    code: "cordis/stabby-panic".to_owned(),
-                    message: diagnostic.as_str().to_owned(),
-                    receipt: None,
-                }),
+                Ok(AbiOutcome::Err(err)) => {
+                    let err = err.ensure_host_owned();
+                    Err(PortableServiceFailure {
+                        code: err.code.as_str().to_owned(),
+                        message: err.message.as_str().to_owned(),
+                        receipt: None,
+                    })
+                }
+                Ok(AbiOutcome::Panicked(diagnostic)) => {
+                    let diagnostic = diagnostic.ensure_host_owned();
+                    Err(PortableServiceFailure {
+                        code: "cordis/stabby-panic".to_owned(),
+                        message: diagnostic.as_str().to_owned(),
+                        receipt: None,
+                    })
+                }
                 Err(err) => Err(PortableServiceFailure {
                     code: "cordis/stabby-panic".to_owned(),
                     message: err.to_string(),
@@ -1715,118 +1539,79 @@ fn build_portable_endpoint_for_ffi(
 }
 
 impl NativeBridgeOps for RuntimeNativeBridge {
-    fn provide_service_multi_lane(
+    fn provide_service(
         &self,
         ctx: &cordis_core::Context,
-        name: &str,
-        native_type_id: TypeId,
-        native_value: Arc<dyn Any + Send + Sync>,
-        abi_report: &AbiTypeReport,
-        endpoint_ptr: *mut c_void,
-        drop_fn: extern "C" fn(*mut c_void),
-        portable: Option<(
-            u8,
-            *mut c_void,
-            PortableDispatchFn,
-            extern "C" fn(*mut c_void),
-        )>,
-    ) -> Result<Box<dyn FnOnce() -> Result<(), String> + Send + Sync>, String> {
-        let mut native_guard = DropGuestOnErr::new(endpoint_ptr, drop_fn);
-        let mut portable_guard = portable.map(|(mask, state, dispatch, p_drop)| {
-            (mask, dispatch, p_drop, DropGuestOnErr::new(state, p_drop))
-        });
+        request: ProvideServiceRequest,
+    ) -> Result<UnpublishFn, AbiError> {
+        let fctx = ForeignContext::try_new(ctx.clone())
+            .map_err(|e| AbiError::unavailable(e.to_string()))?;
+        fctx.validate()
+            .map_err(|e| AbiError::unavailable(e.to_string()))?;
 
-        let fctx = ForeignContext::try_new(ctx.clone()).map_err(|e| e.to_string())?;
-        fctx.validate().map_err(|e| e.to_string())?;
-        let fingerprint = STATIC_TYPE_REPORT_CACHE
-            .get_or_compute(abi_report)
-            .map_err(|e| e.to_string())?;
-        let contract = NativeAbiContract::from_fingerprint("stabby", "1", name, &fingerprint);
+        let mut payload = MultiLanePayload::new();
+        let mut staged_native = None;
 
-        let endpoint = Arc::new(RawNativeEndpoint {
-            ptr: native_guard.disarm(),
-            drop_fn,
-            _library: None,
-        });
-        let staged_native = self
-            .native_abi_table
-            .stage_entry(&fctx, &contract, endpoint)
-            .map_err(|e| e.to_string())?;
-        let (local_contract, local_value) = staged_native.lane_parts();
+        if let Some(static_spec) = request.static_native {
+            payload = payload.with_native_erased(static_spec.type_id, static_spec.value);
+        }
 
-        let mut payload = MultiLanePayload::new()
-            .with_native_erased(native_type_id, native_value)
-            .with_executor_local(local_contract, local_value);
+        if let Some(native_spec) = request.native_abi {
+            let contract = NativeAbiContract::try_new(
+                "stabby",
+                "3",
+                &request.name,
+                &native_spec.abi_report,
+            )
+            .map_err(|e| AbiError::invalid_arg(e.to_string()))?;
 
-        if let Some((codec_mask, dispatch, p_drop, mut p_guard)) = portable_guard.take() {
-            let codec_mask = validate_codec_mask(codec_mask)?;
+            let endpoint = Arc::new(RawNativeEndpoint {
+                state: native_spec.state,
+                _library: native_spec.library_keepalive,
+            });
+            let staged = self
+                .native_abi_table
+                .stage_entry(&fctx, &contract, endpoint)
+                .map_err(|e| AbiError::internal(e.to_string()))?;
+            let (local_contract, local_value) = staged.lane_parts();
+            payload = payload.with_executor_local(local_contract, local_value);
+            staged_native = Some(staged);
+        }
+
+        if let Some(portable_spec) = request.portable {
+            if portable_spec.codec_mask.is_empty() {
+                return Err(AbiError::invalid_arg(
+                    "portable codec_mask must be non-empty",
+                ));
+            }
             let _ = fctx.bind_portable_execution_domain(
                 cordis_core::__internal::PortableExecutionDomain::reentrant(),
             );
-            let p_contract = default_portable_contract(name)?;
+            let p_contract = default_portable_contract(&request.name)
+                .map_err(|e| AbiError::invalid_arg(e.to_string()))?;
             let p_endpoint = build_portable_endpoint_for_ffi(
-                codec_mask,
-                p_guard.disarm(),
-                dispatch,
-                p_drop,
+                portable_spec.codec_mask,
+                portable_spec.state,
+                portable_spec.dispatch,
                 None,
             );
-            payload = payload.with_portable(p_contract, codec_mask, p_endpoint);
+            payload = payload.with_portable(
+                p_contract,
+                cordis_core::WireCodecMask::from(portable_spec.codec_mask),
+                p_endpoint,
+            );
         }
 
         let publication = fctx
-            .provide_multi_lane(ServiceName::from(name.to_owned()), payload)
-            .map_err(|e| e.to_string())?;
-        let committed_native = staged_native.commit();
-        let guard = MultiLanePublicationGuard::new(publication, Some(committed_native));
-        Ok(Box::new(move || guard.remove()))
-    }
-
-    fn provide_native(
-        &self,
-        ctx: &cordis_core::Context,
-        name: &str,
-        abi_report: &AbiTypeReport,
-        endpoint_ptr: *mut c_void,
-        drop_fn: extern "C" fn(*mut c_void),
-        library_keepalive: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    ) -> Result<(), String> {
-        let mut native_guard = DropGuestOnErr::new(endpoint_ptr, drop_fn);
-        let fctx = ForeignContext::try_new(ctx.clone()).map_err(|e| e.to_string())?;
-        fctx.validate().map_err(|e| e.to_string())?;
-        let fingerprint = STATIC_TYPE_REPORT_CACHE
-            .get_or_compute(abi_report)
-            .map_err(|e| e.to_string())?;
-        let contract = NativeAbiContract::from_fingerprint("stabby", "1", name, &fingerprint);
-        let endpoint = Arc::new(RawNativeEndpoint {
-            ptr: native_guard.disarm(),
-            drop_fn,
-            _library: library_keepalive,
-        });
-        let staged = self
-            .native_abi_table
-            .stage_entry(&fctx, &contract, endpoint)
-            .map_err(|e| e.to_string())?;
-        let (local_contract, local_value) = staged.lane_parts();
-        let payload = MultiLanePayload::new().with_executor_local(local_contract, local_value);
-        let _publication = fctx
-            .provide_multi_lane(ServiceName::from(name.to_owned()), payload)
-            .map_err(|e| e.to_string())?;
-        let _committed = staged.commit();
-        Ok(())
-    }
-
-    fn provide_portable(
-        &self,
-        ctx: &cordis_core::Context,
-        name: &str,
-        codec_mask: u8,
-        state: *mut c_void,
-        dispatch: PortableDispatchFn,
-        drop_fn: extern "C" fn(*mut c_void),
-    ) -> Result<(), String> {
-        self.provide_dynamic_portable(ctx, name, name, codec_mask, state, dispatch, drop_fn)
-            .map(|_| ())
+            .provide_multi_lane(ServiceName::from(request.name), payload)
+            .map_err(|e| AbiError::internal(e.to_string()))?;
+        let committed_native = staged_native.map(|s| s.commit());
+        let guard = MultiLanePublicationGuard::new(publication, committed_native);
+        Ok(Box::new(move || {
+            guard
+                .remove()
+                .map_err(|e| AbiError::internal(e.to_string()))
+        }))
     }
 
     fn lookup_native(
@@ -1834,70 +1619,57 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         ctx: &cordis_core::Context,
         name: &str,
         abi_report: &AbiTypeReport,
-    ) -> Result<AbiNativeServiceLease, String> {
-        let fctx = ForeignContext::try_new(ctx.clone()).map_err(|e| e.to_string())?;
-        let fingerprint = STATIC_TYPE_REPORT_CACHE
-            .get_or_compute(abi_report)
-            .map_err(|e| e.to_string())?;
-        let contract = NativeAbiContract::from_fingerprint("stabby", "1", name, &fingerprint);
+    ) -> Result<AbiNativeServiceLease, AbiError> {
+        let fctx = ForeignContext::try_new(ctx.clone())
+            .map_err(|e| AbiError::unavailable(e.to_string()))?;
+        let contract = NativeAbiContract::try_new("stabby", "3", name, abi_report)
+            .map_err(|e| AbiError::invalid_arg(e.to_string()))?;
         let svc_ref = self
             .native_abi_table
             .try_get::<RawNativeEndpoint>(&fctx, &ServiceName::from(name.to_owned()), &contract)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| AbiError::not_found(e.to_string()))?;
         make_native_lease(svc_ref)
     }
 
-    fn portable_service_codec_mask(&self, ctx: &cordis_core::Context, name: &str) -> u8 {
+    fn portable_service_codec_mask(&self, ctx: &cordis_core::Context, name: &str) -> CodecMask {
         let Ok(fctx) = ForeignContext::try_new(ctx.clone()) else {
-            return 0;
+            return CodecMask::EMPTY;
         };
         let _ = fctx.bind_portable_execution_domain(
             cordis_core::__internal::PortableExecutionDomain::reentrant(),
         );
         let Ok(contract) = default_portable_contract(name) else {
-            return 0;
+            return CodecMask::EMPTY;
         };
         fctx.try_portable(&ServiceName::from(name.to_owned()), &contract)
-            .map(|r| r.codec_mask())
-            .unwrap_or(0)
+            .ok().and_then(|r| CodecMask::from_bits(r.codec_mask().bits()))
+            .unwrap_or(CodecMask::EMPTY)
     }
 
     fn call_portable(
         &self,
         ctx: &cordis_core::Context,
         name: &str,
-        codec_mask: u8,
+        _contract_fingerprint: ContractFingerprint,
+        codec: WireCodec,
         method: &str,
-        payload: Vec<u8>,
-    ) -> DynFuture<'static, AbiBytesResult> {
+        payload: AbiBytes,
+    ) -> AbiFuture<AbiEnvelope> {
         let ctx = ctx.clone();
         let name = name.to_owned();
         let method = method.to_owned();
-        into_bytes_future(async move {
-            if let Err(msg) = validate_single_codec_mask(codec_mask) {
-                return AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/invalid-codec".to_owned()),
-                    message: StabbyString::from(msg),
-                };
-            }
+        let payload_vec = payload.ensure_host_owned().as_slice().to_vec();
+        AbiFuture::new(async move {
             let Ok(fctx) = ForeignContext::try_new(ctx) else {
-                return AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/stale-generation".to_owned()),
-                    message: StabbyString::from("plugin generation is closed".to_owned()),
-                };
+                return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
             };
             let _ = fctx.bind_portable_execution_domain(
                 cordis_core::__internal::PortableExecutionDomain::reentrant(),
             );
             let Ok(contract) = default_portable_contract(name.as_str()) else {
-                return AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/invalid-contract".to_owned()),
-                    message: StabbyString::from("invalid portable contract".to_owned()),
-                };
+                return AbiOutcome::Err(AbiError::invalid_arg("invalid portable contract"));
             };
-            let codecs = CodecSet::from_mask(codec_mask);
-            // Resolve directly on `fctx` so callers in isolated `ServiceRealm`s
-            // never read or poison a shared root-keyed `PortableCodecCache`.
+            let codecs = CodecSet::single(CodecId::from(codec));
             let bound = match bind_codec_service_sync(
                 &fctx,
                 &ServiceName::from(name),
@@ -1906,22 +1678,24 @@ impl NativeBridgeOps for RuntimeNativeBridge {
             ) {
                 Ok(bound) => bound,
                 Err(err) => {
-                    return AbiBytesResult::Err {
-                        code: StabbyString::from("cordis/service-call".to_owned()),
-                        message: StabbyString::from(err.to_string()),
-                    };
+                    return AbiOutcome::Err(AbiError::new(
+                        AbiStatusCode::Unavailable,
+                        "cordis/service-call",
+                        err.to_string(),
+                    ));
                 }
             };
             let negotiated = bound.codec();
-            match bound.call(&method, payload).await {
-                Ok(resp_bytes) => AbiBytesResult::Ok {
-                    codec: negotiated.to_abi_byte(),
-                    payload: AbiOwnedBytes::from_vec(resp_bytes),
-                },
-                Err(err) => AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/service-call".to_owned()),
-                    message: StabbyString::from(err.to_string()),
-                },
+            match bound.call(&method, payload_vec).await {
+                Ok(resp_bytes) => AbiOutcome::Ok(AbiEnvelope::new(
+                    WireCodec::from(negotiated),
+                    AbiBytes::from_vec(resp_bytes),
+                )),
+                Err(err) => AbiOutcome::Err(AbiError::new(
+                    AbiStatusCode::Internal,
+                    "cordis/service-call",
+                    err.to_string(),
+                )),
             }
         })
     }
@@ -1932,30 +1706,22 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         event_name: &str,
         role: u8,
         flags: u8,
-        codec_mask: u8,
-        state: *mut c_void,
+        codec_mask: CodecMask,
+        state: AbiOwnedPtr,
         callback: EventCallbackFn,
-        drop_fn: extern "C" fn(*mut c_void),
-    ) -> Result<(), String> {
-        let mut state_guard = DropGuestOnErr::new(state, drop_fn);
-        let fctx = ForeignContext::try_new(ctx.clone()).map_err(|e| e.to_string())?;
-        fctx.validate().map_err(|e| e.to_string())?;
-        let owned_state = state_guard.disarm();
+    ) -> Result<u64, AbiError> {
+        let fctx = ForeignContext::try_new(ctx.clone())
+            .map_err(|e| AbiError::unavailable(e.to_string()))?;
+        fctx.validate()
+            .map_err(|e| AbiError::unavailable(e.to_string()))?;
         register_wire_event_on_foreign(
-            &fctx,
-            event_name,
-            role,
-            flags,
-            codec_mask,
-            owned_state,
-            callback,
-            drop_fn,
-            None,
-        )
+            &fctx, event_name, role, flags, codec_mask, state, callback, None,
+        )?;
+        Ok(self.next_reg_id.fetch_add(1, Ordering::Relaxed))
     }
 
-    fn event_codec_mask(&self, ctx: &cordis_core::Context, event_name: &str) -> u8 {
-        ctx.event_wire_codec_mask(event_name)
+    fn event_codec_mask(&self, ctx: &cordis_core::Context, event_name: &str) -> CodecMask {
+        CodecMask::try_from(ctx.event_wire_codec_mask(event_name)).unwrap_or(CodecMask::ALL)
     }
 
     fn emit_event(
@@ -1963,10 +1729,29 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         ctx: &cordis_core::Context,
         event_name: &str,
         scoped: bool,
-        codec: u8,
-        payload: Vec<u8>,
-    ) -> DynFuture<'static, AbiStatus> {
-        emit_wire_event_on_core(ctx.clone(), event_name.to_owned(), scoped, codec, payload)
+        codec: WireCodec,
+        payload: AbiBytes,
+        origin_tag: Option<u64>,
+    ) -> AbiFuture<()> {
+        let ctx = ctx.clone();
+        let event_name = event_name.to_owned();
+        let bytes = payload.ensure_host_owned().as_slice().to_vec();
+        AbiFuture::new(async move {
+            let routing = if scoped {
+                Routing::Scoped(ctx.scope())
+            } else {
+                Routing::Unscoped
+            };
+            let wire_payload = OpaqueWirePayload {
+                codec: cordis_core::WireCodecId::from(codec),
+                bytes: WireBytes::Owned(Arc::new(bytes)),
+                origin_tag,
+            };
+            match ctx.emit_wire(event_name, routing, wire_payload).await {
+                Ok(()) => AbiOutcome::Ok(()),
+                Err(e) => AbiOutcome::Err(map_wire_dispatch_err("cordis/event-emit", e)),
+            }
+        })
     }
 
     fn query_event(
@@ -1974,10 +1759,35 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         ctx: &cordis_core::Context,
         event_name: &str,
         scoped: bool,
-        codec: u8,
-        payload: Vec<u8>,
-    ) -> DynFuture<'static, AbiBytesResult> {
-        query_wire_event_on_core(ctx.clone(), event_name.to_owned(), scoped, codec, payload)
+        codec: WireCodec,
+        payload: AbiBytes,
+        origin_tag: Option<u64>,
+    ) -> AbiFuture<StabbyOption<AbiEnvelope>> {
+        let ctx = ctx.clone();
+        let event_name = event_name.to_owned();
+        let bytes = payload.ensure_host_owned().as_slice().to_vec();
+        AbiFuture::new(async move {
+            let routing = if scoped {
+                Routing::Scoped(ctx.scope())
+            } else {
+                Routing::Unscoped
+            };
+            let wire_payload = OpaqueWirePayload {
+                codec: cordis_core::WireCodecId::from(codec),
+                bytes: WireBytes::Owned(Arc::new(bytes)),
+                origin_tag,
+            };
+            match ctx.query_wire(event_name, routing, wire_payload).await {
+                Ok(QueryOutcome::Answer(out)) => AbiOutcome::Ok(StabbyOption::Some(
+                    AbiEnvelope::new(
+                        WireCodec::try_from(out.codec).unwrap_or(WireCodec::Json),
+                        AbiBytes::from_slice(out.bytes.as_slice()),
+                    ),
+                )),
+                Ok(QueryOutcome::Miss) => AbiOutcome::Ok(StabbyOption::None()),
+                Err(e) => AbiOutcome::Err(map_wire_dispatch_err("cordis/event-query", e)),
+            }
+        })
     }
 
     fn waterfall_event(
@@ -1985,44 +1795,37 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         ctx: &cordis_core::Context,
         event_name: &str,
         scoped: bool,
-        codec: u8,
-        payload: Vec<u8>,
-    ) -> DynFuture<'static, AbiBytesResult> {
-        waterfall_wire_event_on_core(ctx.clone(), event_name.to_owned(), scoped, codec, payload)
-    }
-
-    fn provide_dynamic_portable(
-        &self,
-        ctx: &cordis_core::Context,
-        name: &str,
-        contract_id: &str,
-        codec_mask: u8,
-        state: *mut c_void,
-        dispatch: PortableDispatchFn,
-        drop_fn: extern "C" fn(*mut c_void),
-    ) -> Result<Box<dyn FnOnce() -> Result<(), String> + Send + Sync>, String> {
-        let mut state_guard = DropGuestOnErr::new(state, drop_fn);
-        let validated_mask = validate_codec_mask(codec_mask)?;
-        let fctx = ForeignContext::try_new(ctx.clone()).map_err(|e| e.to_string())?;
-        fctx.validate().map_err(|e| e.to_string())?;
-        let _ = fctx.bind_portable_execution_domain(
-            cordis_core::__internal::PortableExecutionDomain::reentrant(),
-        );
-        let contract = default_portable_contract(contract_id)?;
-        let endpoint = build_portable_endpoint_for_ffi(
-            validated_mask,
-            state_guard.disarm(),
-            dispatch,
-            drop_fn,
-            None,
-        );
-        let payload = MultiLanePayload::new().with_portable(contract, validated_mask, endpoint);
-        let pub_guard = fctx
-            .provide_multi_lane(ServiceName::new(name.to_owned()), payload)
-            .map_err(|e| e.to_string())?;
-        Ok(Box::new(move || {
-            pub_guard.remove().map_err(|e| e.to_string())
-        }))
+        codec: WireCodec,
+        payload: AbiBytes,
+        origin_tag: Option<u64>,
+    ) -> AbiFuture<AbiEnvelope> {
+        let ctx = ctx.clone();
+        let event_name = event_name.to_owned();
+        let bytes = payload.ensure_host_owned().as_slice().to_vec();
+        AbiFuture::new(async move {
+            let routing = if scoped {
+                Routing::Scoped(ctx.scope())
+            } else {
+                Routing::Unscoped
+            };
+            let wire_payload = OpaqueWirePayload {
+                codec: cordis_core::WireCodecId::from(codec),
+                bytes: WireBytes::Owned(Arc::new(bytes)),
+                origin_tag,
+            };
+            match ctx
+                .waterfall_wire(event_name, routing, wire_payload, |p| async move {
+                    Ok::<OpaqueWirePayload, std::convert::Infallible>(p)
+                })
+                .await
+            {
+                Ok(out) => AbiOutcome::Ok(AbiEnvelope::new(
+                    WireCodec::try_from(out.codec).unwrap_or(WireCodec::Json),
+                    AbiBytes::from_slice(out.bytes.as_slice()),
+                )),
+                Err(e) => AbiOutcome::Err(map_wire_dispatch_err("cordis/event-waterfall", e)),
+            }
+        })
     }
 
     fn anchor_native_stream(
@@ -2030,9 +1833,9 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         ctx: &cordis_core::Context,
         initial_credit: u32,
         on_close: Box<dyn FnOnce() + Send + Sync>,
-    ) -> Result<Box<dyn std::any::Any + Send + Sync>, String> {
+    ) -> Result<Box<dyn Any + Send + Sync>, AbiError> {
         let anchor = CoreStreamAnchor::open_on_core_context(ctx, initial_credit as usize, on_close)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| AbiError::internal(e.to_string()))?;
         Ok(Box::new(anchor))
     }
 
@@ -2040,43 +1843,43 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         &self,
         ctx: &cordis_core::Context,
         rx: Arc<dyn WireStreamRxOps>,
-        preferred_codec: u8,
-    ) -> Result<u64, String> {
-        host_stream_registry()
+        preferred_codec: WireCodec,
+    ) -> Result<u64, AbiError> {
+        let registry = HostStreamRegistry::for_core_context(ctx).map_err(|e| AbiError::unavailable(e.to_string()))?;
+        registry
             .register_native_rx(ctx, rx, preferred_codec, CordisStreamLimits::default())
-            .map_err(|e| e.to_string())
+            .map_err(|e| AbiError::internal(e.to_string()))
     }
 
     fn stream_recv(
         &self,
         ctx: &cordis_core::Context,
         rx_handle: u64,
-    ) -> DynFuture<'static, AbiBytesResult> {
+    ) -> AbiFuture<StabbyOption<AbiEnvelope>> {
+        let registry = match HostStreamRegistry::for_core_context(ctx) {
+            Ok(r) => r,
+            Err(e) => return AbiFuture::err(AbiError::unavailable(e.to_string())),
+        };
         let fctx = match ForeignContext::try_new(ctx.clone()) {
             Ok(f) => f,
             Err(_) => {
-                return into_bytes_future(async {
-                    AbiBytesResult::Err {
-                        code: StabbyString::from("cordis/stale-generation".to_owned()),
-                        message: StabbyString::from("plugin generation is closed".to_owned()),
-                    }
-                });
+                return AbiFuture::err(AbiError::unavailable("plugin generation is closed"));
             }
         };
-        into_bytes_future(async move {
+        AbiFuture::new(async move {
             if fctx.validate().is_err() {
-                return AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/stale-generation".to_owned()),
-                    message: StabbyString::from("plugin generation is closed".to_owned()),
-                };
+                return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
             }
-            match host_stream_registry().recv(rx_handle).await {
-                Ok(Some((codec, payload))) => AbiBytesResult::Ok { codec, payload },
-                Ok(None) => AbiBytesResult::Miss,
-                Err(e) => AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/stream-recv-failed".to_owned()),
-                    message: StabbyString::from(e.to_string()),
-                },
+            match registry.recv(rx_handle).await {
+                Ok(Some((codec, payload))) => {
+                    AbiOutcome::Ok(StabbyOption::Some(AbiEnvelope::new(codec, payload)))
+                }
+                Ok(None) => AbiOutcome::Ok(StabbyOption::None()),
+                Err(e) => AbiOutcome::Err(AbiError::new(
+                    AbiStatusCode::Internal,
+                    "cordis/stream-recv-failed",
+                    e.to_string(),
+                )),
             }
         })
     }
@@ -2086,18 +1889,22 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         ctx: &cordis_core::Context,
         rx_handle: u64,
         credit: u32,
-    ) -> Result<(), String> {
-        let fctx = ForeignContext::try_new(ctx.clone()).map_err(|e| e.to_string())?;
-        fctx.validate().map_err(|e| e.to_string())?;
-        host_stream_registry()
+    ) -> Result<(), AbiError> {
+        let fctx = ForeignContext::try_new(ctx.clone())
+            .map_err(|e| AbiError::unavailable(e.to_string()))?;
+        fctx.validate()
+            .map_err(|e| AbiError::unavailable(e.to_string()))?;
+        let registry = HostStreamRegistry::for_core_context(ctx).map_err(|e| AbiError::unavailable(e.to_string()))?;
+        registry
             .grant(rx_handle, credit)
-            .map_err(|e| e.to_string())
+            .map_err(|e| AbiError::internal(e.to_string()))
     }
 
-    fn stream_close(&self, _ctx: &cordis_core::Context, handle: u64) -> Result<(), String> {
-        host_stream_registry()
+    fn stream_close(&self, ctx: &cordis_core::Context, handle: u64) -> Result<(), AbiError> {
+        let registry = HostStreamRegistry::for_core_context(ctx).map_err(|e| AbiError::unavailable(e.to_string()))?;
+        registry
             .close(handle)
-            .map_err(|e| e.to_string())
+            .map_err(|e| AbiError::internal(e.to_string()))
     }
 }
 
@@ -2135,87 +1942,60 @@ pub fn install_native_bridge(
 }
 
 struct RawNativeEndpoint {
-    ptr: *mut c_void,
-    drop_fn: extern "C" fn(*mut c_void),
-    // Keep the owning cdylib loaded until after `Drop` invokes `drop_fn`.
-    _library: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    // `state` drops FIRST (calling guest destructor), then `_library` drops SECOND.
+    state: AbiOwnedPtr,
+    _library: Option<Arc<dyn Any + Send + Sync>>,
 }
 
-// SAFETY: The `cdylib` guarantees its native service endpoint is `Send + Sync`
-// and owns its own cleanup via `drop_fn`.
+// SAFETY: The `cdylib` guarantees its native service endpoint is `Send + Sync`.
 unsafe impl Send for RawNativeEndpoint {}
 unsafe impl Sync for RawNativeEndpoint {}
-
-impl Drop for RawNativeEndpoint {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            let _ = catch_boundary_panic(BoundaryPhase::Dispose, || (self.drop_fn)(self.ptr));
-        }
-    }
-}
 
 struct OwnedNativeLease {
     _svc_ref: crate::dual_lane::NativeAbiRef<RawNativeEndpoint>,
 }
 
-extern "C" fn release_native_lease(lease_data: *mut c_void) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if !lease_data.is_null() {
-            unsafe { drop(Box::from_raw(lease_data as *mut OwnedNativeLease)) };
-        }
-    }));
-}
-
 fn make_native_lease(
     svc_ref: crate::dual_lane::NativeAbiRef<RawNativeEndpoint>,
-) -> Result<AbiNativeServiceLease, String> {
-    let ptr = svc_ref.get().map_err(|e| e.to_string())?.ptr;
-    let lease_data = Box::into_raw(Box::new(OwnedNativeLease { _svc_ref: svc_ref })) as *mut c_void;
-    Ok(AbiNativeServiceLease {
-        endpoint_ptr: ptr,
-        lease_data,
-        drop_lease: Some(release_native_lease),
-    })
+) -> Result<AbiNativeServiceLease, AbiError> {
+    let ptr = svc_ref
+        .get()
+        .map_err(|e| AbiError::unavailable(e.to_string()))?
+        .state
+        .as_ptr();
+    let lease = AbiOwnedPtr::new(OwnedNativeLease { _svc_ref: svc_ref });
+    // SAFETY: `ptr` remains valid for as long as `lease` holds `OwnedNativeLease`.
+    Ok(unsafe { AbiNativeServiceLease::new(ptr, lease) })
 }
 
 struct SendCleanup {
     cleanup: extern "C" fn(*mut c_void),
-    data: *mut c_void,
-    drop_data: extern "C" fn(*mut c_void),
-    // Keep the loaded cdylib alive until after `drop_data(data)` runs.
+    state: AbiOwnedPtr,
+    // Keep the loaded cdylib alive until after `state` drops.
     _library: Arc<StabbyLoadedLibrary>,
 }
 
 // SAFETY: Cleanup closures registered by `cordis-plugin-sdk` are `Send + 'static`.
 unsafe impl Send for SendCleanup {}
 
-impl Drop for SendCleanup {
-    fn drop(&mut self) {
-        if !self.data.is_null() {
-            let _ = catch_boundary_panic(BoundaryPhase::Dispose, || (self.drop_data)(self.data));
-        }
-    }
+struct AsyncCleanupState {
+    cleanup: extern "C" fn(*mut c_void) -> AbiFuture<()>,
+    state: AbiOwnedPtr,
+    _library: Arc<StabbyLoadedLibrary>,
 }
 
+unsafe impl Send for AsyncCleanupState {}
+
 struct PortableState {
-    state: *mut c_void,
+    state: AbiOwnedPtr,
     dispatch: PortableDispatchFn,
-    drop_fn: extern "C" fn(*mut c_void),
-    // Keep the owning cdylib loaded until after `Drop` invokes `drop_fn`.
+    // Keep the owning cdylib loaded until after `state` drops.
     _library: Option<Arc<StabbyLoadedLibrary>>,
 }
 
 // SAFETY: Portable service state registered by `cordis-plugin-sdk` is `Send + Sync`.
 unsafe impl Send for PortableState {}
 unsafe impl Sync for PortableState {}
-
-impl Drop for PortableState {
-    fn drop(&mut self) {
-        if !self.state.is_null() {
-            let _ = catch_boundary_panic(BoundaryPhase::Dispose, || (self.drop_fn)(self.state));
-        }
-    }
-}
 
 unsafe fn bridge_ref<'a>(host_data: *mut c_void) -> Option<&'a StabbyHostBridge> {
     let ptr = host_data as *const StabbyHostBridge;
@@ -2227,132 +2007,105 @@ unsafe fn bridge_ref<'a>(host_data: *mut c_void) -> Option<&'a StabbyHostBridge>
     Some(unsafe { &*ptr })
 }
 
-struct DropGuestOnErr {
-    ptr: *mut c_void,
-    drop_fn: extern "C" fn(*mut c_void),
-}
-
-impl DropGuestOnErr {
-    fn new(ptr: *mut c_void, drop_fn: extern "C" fn(*mut c_void)) -> Self {
-        Self { ptr, drop_fn }
-    }
-
-    fn disarm(&mut self) -> *mut c_void {
-        let p = self.ptr;
-        self.ptr = std::ptr::null_mut();
-        p
-    }
-}
-
-impl Drop for DropGuestOnErr {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            let _ = catch_boundary_panic(BoundaryPhase::Dispose, || (self.drop_fn)(self.ptr));
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
-// `AbiHostVtable` entrypoints
+// `AbiHostVtable` entrypoints (Stabby v3)
 // ---------------------------------------------------------------------------
 
 extern "C" fn host_register_effect(
     host_data: *mut c_void,
     cleanup: extern "C" fn(*mut c_void),
-    cleanup_data: *mut c_void,
-    drop_data: extern "C" fn(*mut c_void),
-) -> i32 {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut guard = DropGuestOnErr::new(cleanup_data, drop_data);
+    state: AbiOwnedPtr,
+) -> AbiOutcome<()> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return c_abi_v1::STATUS_INVALID_ARGUMENT;
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
         let send_cleanup = SendCleanup {
             cleanup,
-            data: guard.disarm(),
-            drop_data,
+            state,
             _library: Arc::clone(&bridge._library),
         };
         match bridge.context.effect_sync(move || {
             let send_cleanup = send_cleanup;
-            let _ = catch_boundary_panic(BoundaryPhase::Dispose, || {
-                (send_cleanup.cleanup)(send_cleanup.data)
+            let res = catch_boundary_panic(BoundaryPhase::Dispose, || {
+                (send_cleanup.cleanup)(send_cleanup.state.as_ptr())
             });
             drop(send_cleanup);
-            Ok::<(), std::convert::Infallible>(())
+            res.map_err(|e| ExecutorCleanupError::new("stabby-sync-effect", e.to_string()))
         }) {
-            Ok(_) => c_abi_v1::STATUS_OK,
-            Err(_) => c_abi_v1::STATUS_UNAVAILABLE,
+            Ok(_) => AbiOutcome::Ok(()),
+            Err(_) => AbiOutcome::Err(AbiError::unavailable("plugin generation is closed")),
         }
     }))
-    .unwrap_or(c_abi_v1::STATUS_INTERNAL_ERROR)
-}
-
-struct AsyncCleanupState {
-    cleanup: extern "C" fn(*mut c_void) -> DynFuture<'static, AbiStatus>,
-    data: *mut c_void,
-    drop_data: extern "C" fn(*mut c_void),
-    _library: Arc<StabbyLoadedLibrary>,
-}
-
-unsafe impl Send for AsyncCleanupState {}
-
-impl Drop for AsyncCleanupState {
-    fn drop(&mut self) {
-        if !self.data.is_null() {
-            let _ = catch_boundary_panic(BoundaryPhase::Dispose, || (self.drop_data)(self.data));
-        }
-    }
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_register_effect")))
 }
 
 extern "C" fn host_register_async_effect(
     host_data: *mut c_void,
-    cleanup: extern "C" fn(*mut c_void) -> DynFuture<'static, AbiStatus>,
-    cleanup_data: *mut c_void,
-    drop_data: extern "C" fn(*mut c_void),
-) -> i32 {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut guard = DropGuestOnErr::new(cleanup_data, drop_data);
+    cleanup: extern "C" fn(*mut c_void) -> AbiFuture<()>,
+    state: AbiOwnedPtr,
+) -> AbiOutcome<()> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return c_abi_v1::STATUS_INVALID_ARGUMENT;
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
-        let state = AsyncCleanupState {
+        let async_state = AsyncCleanupState {
             cleanup,
-            data: guard.disarm(),
-            drop_data,
+            state,
             _library: Arc::clone(&bridge._library),
         };
         match bridge.context.effect(move || async move {
-            let state = state;
-            if let Ok(dyn_fut) =
-                catch_boundary_panic(BoundaryPhase::Dispose, || (state.cleanup)(state.data))
-            {
-                let _ = PanicSafeFuture::new(BoundaryPhase::Dispose, dyn_fut).await;
-            }
-            drop(state);
-            Ok::<(), std::convert::Infallible>(())
+            let async_state = async_state;
+            let outcome = match catch_boundary_panic(BoundaryPhase::Dispose, || {
+                (async_state.cleanup)(async_state.state.as_ptr())
+            }) {
+                Ok(abi_fut) => match PanicSafeFuture::new(BoundaryPhase::Dispose, abi_fut).await {
+                    Ok(AbiOutcome::Ok(())) => Ok(()),
+                    Ok(AbiOutcome::Err(err)) => {
+                        let err = err.ensure_host_owned();
+                        Err(ExecutorCleanupError::new(
+                            "stabby-async-effect",
+                            err.to_string(),
+                        ))
+                    }
+                    Ok(AbiOutcome::Panicked(diag)) => {
+                        let diag = diag.ensure_host_owned();
+                        Err(ExecutorCleanupError::new(
+                            "stabby-async-effect",
+                            diag.as_str().to_owned(),
+                        ))
+                    }
+                    Err(e) => Err(ExecutorCleanupError::new(
+                        "stabby-async-effect",
+                        e.to_string(),
+                    )),
+                },
+                Err(e) => Err(ExecutorCleanupError::new(
+                    "stabby-async-effect",
+                    e.to_string(),
+                )),
+            };
+            drop(async_state);
+            outcome
         }) {
-            Ok(_) => c_abi_v1::STATUS_OK,
-            Err(_) => c_abi_v1::STATUS_UNAVAILABLE,
+            Ok(_) => AbiOutcome::Ok(()),
+            Err(_) => AbiOutcome::Err(AbiError::unavailable("plugin generation is closed")),
         }
     }))
-    .unwrap_or(c_abi_v1::STATUS_INTERNAL_ERROR)
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_register_async_effect")))
 }
 
-extern "C" fn host_spawn_task(
-    host_data: *mut c_void,
-    future: DynFuture<'static, AbiStatus>,
-) -> i32 {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+extern "C" fn host_spawn_task(host_data: *mut c_void, future: AbiFuture<()>) -> AbiOutcome<()> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return c_abi_v1::STATUS_INVALID_ARGUMENT;
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
         struct LibraryPinnedTask {
-            future: std::pin::Pin<Box<PanicSafeFuture<DynFuture<'static, AbiStatus>>>>,
+            future: std::pin::Pin<Box<PanicSafeFuture<AbiFuture<()>>>>,
             _library: Arc<StabbyLoadedLibrary>,
         }
         impl std::future::Future for LibraryPinnedTask {
-            type Output = Result<(), crate::async_boundary::BoundaryError>;
+            type Output = Result<(), BoundaryError>;
             fn poll(
                 mut self: std::pin::Pin<&mut Self>,
                 cx: &mut std::task::Context<'_>,
@@ -2368,89 +2121,67 @@ extern "C" fn host_spawn_task(
             _library: Arc::clone(&bridge._library),
         };
         match bridge.scope.spawn_task(task_future) {
-            Ok(_handle) => c_abi_v1::STATUS_OK,
-            Err(_) => c_abi_v1::STATUS_UNAVAILABLE,
+            Ok(_handle) => AbiOutcome::Ok(()),
+            Err(_) => AbiOutcome::Err(AbiError::unavailable("plugin generation is closed")),
         }
     }))
-    .unwrap_or(c_abi_v1::STATUS_INTERNAL_ERROR)
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_spawn_task")))
 }
 
+#[allow(clippy::too_many_arguments)]
 extern "C" fn host_provide_service(
     host_data: *mut c_void,
-    name_ptr: *const u8,
-    name_len: usize,
-    native_type_report: *const AbiTypeReport,
-    native_state: *mut c_void,
-    native_drop_fn: Option<extern "C" fn(*mut c_void)>,
-    portable_codec_mask: u8,
-    portable_state: *mut c_void,
+    name: AbiStr,
+    _contract_fingerprint: ContractFingerprint,
+    native_type_report: StabbyOption<AbiTypeReport>,
+    native_state: AbiOwnedPtr,
+    portable_codec_mask: CodecMask,
+    portable_state: AbiOwnedPtr,
     portable_dispatch: Option<PortableDispatchFn>,
-    portable_drop_fn: Option<extern "C" fn(*mut c_void)>,
-) -> AbiPubResult {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // Uniform ownership-on-error: unconditionally take ownership of guest pointers
-        // so they are dropped on any early error return.
-        let mut native_guard = native_drop_fn.map(|df| DropGuestOnErr::new(native_state, df));
-        let mut portable_guard = portable_drop_fn.map(|df| DropGuestOnErr::new(portable_state, df));
-
+) -> AbiOutcome<u64> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return AbiPubResult::err("cordis/invalid-host", "null host context");
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
         if bridge.context.validate().is_err() {
-            return AbiPubResult::err("cordis/stale-generation", "plugin generation is closed");
+            return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
         }
-        let Ok(name_bytes) = (unsafe { slice_from_ffi(name_ptr, name_len) }) else {
-            return AbiPubResult::err("cordis/invalid-argument", "invalid service name slice");
-        };
-        let Ok(name) = std::str::from_utf8(name_bytes) else {
-            return AbiPubResult::err("cordis/invalid-utf8", "invalid service name UTF-8");
-        };
+        let name_str = name.as_str().to_owned();
+        if name_str.is_empty() {
+            return AbiOutcome::Err(AbiError::invalid_arg("service name must be non-empty"));
+        }
 
-        let has_native = !native_state.is_null() && native_drop_fn.is_some();
+        let native_report: Option<AbiTypeReport> = native_type_report.into();
+        let has_native = native_report.is_some() && !native_state.is_null();
         let has_portable = portable_dispatch.is_some();
         if !has_native && !has_portable {
-            return AbiPubResult::err(
-                "cordis/invalid-argument",
+            return AbiOutcome::Err(AbiError::invalid_arg(
                 "provide_service requires at least a native or portable lane",
-            );
+            ));
         }
 
         if bridge.ensure_library_keepalive().is_err() {
-            return AbiPubResult::err("cordis/stale-generation", "plugin generation is closed");
+            return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
         }
         if bridge.publications.lock().len() >= MAX_HOST_HANDLES_PER_PLUGIN {
-            return AbiPubResult::err(
+            return AbiOutcome::Err(AbiError::new(
+                AbiStatusCode::QuotaExceeded,
                 "cordis/resource-exhausted",
                 format!("service publication table reached limit of {MAX_HOST_HANDLES_PER_PLUGIN}"),
-            );
+            ));
         }
 
         let mut payload = MultiLanePayload::new();
         let mut staged_native = None;
 
         if has_native {
-            if native_type_report.is_null() || !native_type_report.is_aligned() {
-                return AbiPubResult::err(
-                    "cordis/invalid-argument",
-                    "native_type_report must be non-null and aligned when native_state is set",
-                );
-            }
-            let report = unsafe { &*native_type_report };
-            let Ok(fingerprint) = bridge._library.type_report_cache.get_or_compute(report) else {
-                return AbiPubResult::err(
-                    "cordis/invalid-argument",
-                    "invalid or cyclic AbiTypeReport",
-                );
+            let report = native_report.expect("checked above");
+            let contract = match NativeAbiContract::try_new("stabby", "3", &name_str, &report) {
+                Ok(c) => c,
+                Err(e) => return AbiOutcome::Err(AbiError::invalid_arg(e.to_string())),
             };
-            let contract = NativeAbiContract::from_fingerprint("stabby", "1", name, &fingerprint);
-            let ptr = native_guard
-                .as_mut()
-                .expect("native_drop_fn checked")
-                .disarm();
-            let drop_fn = native_drop_fn.expect("native_drop_fn checked");
             let endpoint = Arc::new(RawNativeEndpoint {
-                ptr,
-                drop_fn,
+                state: native_state,
                 _library: Some(Arc::clone(&bridge._library) as Arc<dyn Any + Send + Sync>),
             });
             let staged = match bridge
@@ -2458,7 +2189,13 @@ extern "C" fn host_provide_service(
                 .stage_entry(&bridge.context, &contract, endpoint)
             {
                 Ok(s) => s,
-                Err(e) => return AbiPubResult::err("cordis/service-provide", e.to_string()),
+                Err(e) => {
+                    return AbiOutcome::Err(AbiError::new(
+                        AbiStatusCode::Internal,
+                        "cordis/service-provide",
+                        e.to_string(),
+                    ));
+                }
             };
             let (local_contract, local_value) = staged.lane_parts();
             payload = payload.with_executor_local(local_contract, local_value);
@@ -2466,35 +2203,30 @@ extern "C" fn host_provide_service(
         }
 
         if let Some(dispatch) = portable_dispatch {
-            if let Err(msg) = validate_codec_mask(portable_codec_mask) {
-                return AbiPubResult::err("cordis/invalid-argument", msg);
+            if portable_codec_mask.is_empty() {
+                return AbiOutcome::Err(AbiError::invalid_arg(
+                    "portable codec_mask must be non-empty",
+                ));
             }
-            let Some(p_drop) = portable_drop_fn else {
-                return AbiPubResult::err(
-                    "cordis/invalid-argument",
-                    "portable_drop_fn is required when portable_dispatch is set",
-                );
+            let Ok(p_contract) = default_portable_contract(&name_str) else {
+                return AbiOutcome::Err(AbiError::invalid_arg("invalid portable contract"));
             };
-            let Ok(p_contract) = default_portable_contract(name) else {
-                return AbiPubResult::err("cordis/invalid-contract", "invalid portable contract");
-            };
-            let p_ptr = portable_guard
-                .as_mut()
-                .expect("portable_drop_fn checked")
-                .disarm();
             let p_endpoint = build_portable_endpoint_for_ffi(
                 portable_codec_mask,
-                p_ptr,
+                portable_state,
                 dispatch,
-                p_drop,
                 Some(Arc::clone(&bridge._library)),
             );
-            payload = payload.with_portable(p_contract, portable_codec_mask, p_endpoint);
+            payload = payload.with_portable(
+                p_contract,
+                cordis_core::WireCodecMask::from(portable_codec_mask),
+                p_endpoint,
+            );
         }
 
         match bridge
             .context
-            .provide_multi_lane(ServiceName::from(name.to_owned()), payload)
+            .provide_multi_lane(ServiceName::from(name_str), payload)
         {
             Ok(publication) => {
                 let committed = staged_native.map(|s| s.commit());
@@ -2503,414 +2235,269 @@ extern "C" fn host_provide_service(
                     .publications
                     .lock()
                     .insert(pub_id, MultiLanePublicationGuard::new(publication, committed));
-                AbiPubResult::ok(pub_id)
+                AbiOutcome::Ok(pub_id)
             }
-            Err(err) => AbiPubResult::err("cordis/service-provide", err.to_string()),
+            Err(err) => AbiOutcome::Err(AbiError::new(
+                AbiStatusCode::Internal,
+                "cordis/service-provide",
+                err.to_string(),
+            )),
         }
     }))
-    .unwrap_or_else(|_| AbiPubResult {
-        pub_id: 0,
-        status: AbiStatus::panicked("panic in host_provide_service"),
-    })
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_provide_service")))
 }
 
-extern "C" fn host_unpublish_service(host_data: *mut c_void, pub_id: u64) -> AbiStatus {
+extern "C" fn host_unpublish_service(host_data: *mut c_void, pub_id: u64) -> AbiOutcome<()> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return AbiStatus::err("cordis/invalid-host", "null host context");
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
         let Some(guard) = bridge.publications.lock().remove(&pub_id) else {
-            // Idempotent unpublish: already removed or never existed.
-            return AbiStatus::Ok;
+            return AbiOutcome::Ok(());
         };
         match guard.remove() {
-            Ok(()) => AbiStatus::Ok,
-            Err(err) => AbiStatus::err("cordis/service-unpublish", err),
+            Ok(()) => AbiOutcome::Ok(()),
+            Err(err) => AbiOutcome::Err(AbiError::new(
+                AbiStatusCode::Internal,
+                "cordis/service-unpublish",
+                err,
+            )),
         }
     }))
-    .unwrap_or_else(|_| AbiStatus::panicked("panic in host_unpublish_service"))
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_unpublish_service")))
 }
 
 extern "C" fn host_lookup_native_service(
     host_data: *mut c_void,
-    name_ptr: *const u8,
-    name_len: usize,
-    abi_report: *const AbiTypeReport,
-    out_lease: *mut AbiNativeServiceLease,
-) -> i32 {
+    name: AbiStr,
+    abi_report: AbiTypeReport,
+) -> AbiOutcome<AbiNativeServiceLease> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return c_abi_v1::STATUS_INVALID_ARGUMENT;
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
         if bridge.context.validate().is_err() {
-            return c_abi_v1::STATUS_UNAVAILABLE;
+            return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
         }
-        if abi_report.is_null()
-            || !abi_report.is_aligned()
-            || out_lease.is_null()
-            || !out_lease.is_aligned()
-        {
-            return c_abi_v1::STATUS_INVALID_ARGUMENT;
-        }
-        let Ok(name_bytes) = (unsafe { slice_from_ffi(name_ptr, name_len) }) else {
-            return c_abi_v1::STATUS_INVALID_ARGUMENT;
+        let name_str = name.as_str();
+        let contract = match NativeAbiContract::try_new("stabby", "3", name_str, &abi_report) {
+            Ok(c) => c,
+            Err(e) => return AbiOutcome::Err(AbiError::invalid_arg(e.to_string())),
         };
-        let Ok(name) = std::str::from_utf8(name_bytes) else {
-            return c_abi_v1::STATUS_INVALID_ARGUMENT;
-        };
-        let report = unsafe { &*abi_report };
-        let Ok(fingerprint) = bridge._library.type_report_cache.get_or_compute(report) else {
-            return c_abi_v1::STATUS_INVALID_ARGUMENT;
-        };
-        let contract = NativeAbiContract::from_fingerprint("stabby", "1", name, &fingerprint);
         match bridge.native_abi_table.try_get::<RawNativeEndpoint>(
             &bridge.context,
-            &ServiceName::from(name),
+            &ServiceName::from(name_str.to_owned()),
             &contract,
         ) {
             Ok(svc_ref) => match make_native_lease(svc_ref) {
-                Ok(lease) => {
-                    // SAFETY: `out_lease` is a non-null, aligned output buffer
-                    // that may point to uninitialized `MaybeUninit` storage across FFI.
-                    unsafe { std::ptr::write(out_lease, lease) };
-                    c_abi_v1::STATUS_OK
-                }
-                Err(_) => c_abi_v1::STATUS_UNAVAILABLE,
+                Ok(lease) => AbiOutcome::Ok(lease),
+                Err(e) => AbiOutcome::Err(e),
             },
-            Err(_) => c_abi_v1::STATUS_UNAVAILABLE,
+            Err(e) => AbiOutcome::Err(AbiError::not_found(e.to_string())),
         }
     }))
-    .unwrap_or(c_abi_v1::STATUS_INTERNAL_ERROR)
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_lookup_native_service")))
 }
 
-extern "C" fn host_portable_service_codec_mask(
-    host_data: *mut c_void,
-    name_ptr: *const u8,
-    name_len: usize,
-) -> u8 {
+extern "C" fn host_portable_service_codec_mask(host_data: *mut c_void, name: AbiStr) -> CodecMask {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return 0;
+            return CodecMask::EMPTY;
         };
         if bridge.context.validate().is_err() {
-            return 0;
+            return CodecMask::EMPTY;
         }
-        let Ok(name_bytes) = (unsafe { slice_from_ffi(name_ptr, name_len) }) else {
-            return 0;
-        };
-        let Ok(name) = std::str::from_utf8(name_bytes) else {
-            return 0;
-        };
-        let Ok(contract) = default_portable_contract(name) else {
-            return 0;
+        let name_str = name.as_str();
+        let Ok(contract) = default_portable_contract(name_str) else {
+            return CodecMask::EMPTY;
         };
         bridge
             .context
-            .try_portable(&ServiceName::from(name), &contract)
-            .map(|r| r.codec_mask())
-            .unwrap_or(0)
+            .try_portable(&ServiceName::from(name_str.to_owned()), &contract)
+            .ok().and_then(|r| CodecMask::from_bits(r.codec_mask().bits()))
+            .unwrap_or(CodecMask::EMPTY)
     }))
-    .unwrap_or(0)
+    .unwrap_or(CodecMask::EMPTY)
 }
 
 extern "C" fn host_call_portable_service(
     host_data: *mut c_void,
-    name_ptr: *const u8,
-    name_len: usize,
-    codec_mask: u8,
-    method_ptr: *const u8,
-    method_len: usize,
-    payload_ptr: *const u8,
-    payload_len: usize,
-) -> DynFuture<'static, AbiBytesResult> {
+    name: AbiStr,
+    _contract_fingerprint: ContractFingerprint,
+    codec: WireCodec,
+    method: AbiStr,
+    payload: AbiBytes,
+) -> AbiFuture<AbiEnvelope> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return into_bytes_future(async {
-                AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/invalid-host".to_owned()),
-                    message: StabbyString::from("null host context".to_owned()),
-                }
-            });
+            return AbiFuture::err(AbiError::invalid_arg("null host context"));
         };
         if bridge.context.validate().is_err() {
-            return into_bytes_future(async {
-                AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/stale-generation".to_owned()),
-                    message: StabbyString::from("plugin generation is closed".to_owned()),
-                }
-            });
+            return AbiFuture::err(AbiError::unavailable("plugin generation is closed"));
         }
-        let Ok(name_bytes) = (unsafe { slice_from_ffi(name_ptr, name_len) }) else {
-            return into_bytes_future(async {
-                AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/invalid-slice".to_owned()),
-                    message: StabbyString::from("invalid service name slice".to_owned()),
-                }
-            });
-        };
-        let name = match std::str::from_utf8(name_bytes) {
-            Ok(s) => s.to_owned(),
-            Err(_) => {
-                return into_bytes_future(async {
-                    AbiBytesResult::Err {
-                        code: StabbyString::from("cordis/invalid-utf8".to_owned()),
-                        message: StabbyString::from("invalid service name UTF-8".to_owned()),
-                    }
-                });
-            }
-        };
-        let Ok(method_bytes) = (unsafe { slice_from_ffi(method_ptr, method_len) }) else {
-            return into_bytes_future(async {
-                AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/invalid-slice".to_owned()),
-                    message: StabbyString::from("invalid method name slice".to_owned()),
-                }
-            });
-        };
-        let method = match std::str::from_utf8(method_bytes) {
-            Ok(s) => s.to_owned(),
-            Err(_) => {
-                return into_bytes_future(async {
-                    AbiBytesResult::Err {
-                        code: StabbyString::from("cordis/invalid-utf8".to_owned()),
-                        message: StabbyString::from("invalid method name UTF-8".to_owned()),
-                    }
-                });
-            }
-        };
-        if payload_len > MAX_PORTABLE_PAYLOAD_BYTES {
-            return into_bytes_future(async move {
-                AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/payload-too-large".to_owned()),
-                    message: StabbyString::from(format!(
-                        "portable payload of {payload_len} bytes exceeds limit of {MAX_PORTABLE_PAYLOAD_BYTES} bytes"
-                    )),
-                }
-            });
+        let name_str = name.as_str().to_owned();
+        let method_str = method.as_str().to_owned();
+        if payload.len() > MAX_PORTABLE_PAYLOAD_BYTES {
+            return AbiFuture::err(AbiError::new(
+                AbiStatusCode::QuotaExceeded,
+                "cordis/payload-too-large",
+                format!(
+                    "portable payload of {} bytes exceeds limit of {MAX_PORTABLE_PAYLOAD_BYTES} bytes",
+                    payload.len()
+                ),
+            ));
         }
-        let payload = match unsafe { slice_from_ffi(payload_ptr, payload_len) } {
-            Ok(bytes) => bytes.to_vec(),
-            Err(()) => {
-                return into_bytes_future(async {
-                    AbiBytesResult::Err {
-                        code: StabbyString::from("cordis/invalid-slice".to_owned()),
-                        message: StabbyString::from("invalid payload slice".to_owned()),
-                    }
-                });
-            }
-        };
-        if let Err(msg) = validate_single_codec_mask(codec_mask) {
-            return into_bytes_future(async move {
-                AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/invalid-codec".to_owned()),
-                    message: StabbyString::from(msg),
-                }
-            });
-        }
-        let codecs = CodecSet::from_mask(codec_mask);
+        let payload_vec = payload.ensure_host_owned().as_slice().to_vec();
         let context = bridge.context.clone();
         let cache = Arc::clone(&bridge.codec_cache);
         let realm_id = bridge.realm_id;
 
-        into_bytes_future(async move {
+        AbiFuture::new(async move {
             if context.validate().is_err() {
-                return AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/stale-generation".to_owned()),
-                    message: StabbyString::from("plugin generation is closed".to_owned()),
-                };
+                return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
             }
-            let Ok(contract) = default_portable_contract(name.as_str()) else {
-                return AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/invalid-contract".to_owned()),
-                    message: StabbyString::from("invalid portable contract".to_owned()),
-                };
+            let Ok(contract) = default_portable_contract(name_str.as_str()) else {
+                return AbiOutcome::Err(AbiError::invalid_arg("invalid portable contract"));
             };
-            let service_name = ServiceName::from(name);
+            let service_name = ServiceName::from(name_str);
             match cache
-                .call_with_invalidation(
+                .call_with_fixed_codec_invalidation(
                     realm_id,
                     &context,
                     &service_name,
                     &contract,
-                    &codecs,
-                    &method,
-                    payload,
+                    CodecId::from(codec),
+                    &method_str,
+                    payload_vec,
                 )
                 .await
             {
-                Ok((negotiated, resp_bytes)) => AbiBytesResult::Ok {
-                    codec: negotiated.to_abi_byte(),
-                    payload: AbiOwnedBytes::from_vec(resp_bytes),
-                },
-                Err(err) => AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/service-call".to_owned()),
-                    message: StabbyString::from(err.to_string()),
-                },
+                Ok(resp_bytes) => AbiOutcome::Ok(AbiEnvelope::new(
+                    codec,
+                    AbiBytes::from_vec(resp_bytes),
+                )),
+                Err(err) => AbiOutcome::Err(AbiError::new(
+                    AbiStatusCode::Internal,
+                    "cordis/service-call",
+                    err.to_string(),
+                )),
             }
         })
     }))
     .unwrap_or_else(|_| {
-        into_bytes_future(async {
-            AbiBytesResult::Panicked {
-                diagnostic: StabbyString::from("panic in host_call_portable_service".to_owned()),
-            }
+        AbiFuture::new(async {
+            AbiOutcome::Panicked(AbiStr::from("panic in host_call_portable_service"))
         })
     })
 }
 
 extern "C" fn host_register_event_listener(
     host_data: *mut c_void,
-    event_ptr: *const u8,
-    event_len: usize,
+    event_name: AbiStr,
     role: u8,
     flags: u8,
-    codec_mask: u8,
-    state: *mut c_void,
+    codec_mask: CodecMask,
+    state: AbiOwnedPtr,
     callback: EventCallbackFn,
-    drop_fn: extern "C" fn(*mut c_void),
-) -> i32 {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut state_guard = DropGuestOnErr::new(state, drop_fn);
+) -> AbiOutcome<u64> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return c_abi_v1::STATUS_INVALID_ARGUMENT;
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
         if bridge.context.validate().is_err() {
-            return c_abi_v1::STATUS_UNAVAILABLE;
+            return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
         }
-        let Ok(event_bytes) = (unsafe { slice_from_ffi(event_ptr, event_len) }) else {
-            return c_abi_v1::STATUS_INVALID_ARGUMENT;
-        };
-        let Ok(event_name) = std::str::from_utf8(event_bytes) else {
-            return c_abi_v1::STATUS_INVALID_ARGUMENT;
-        };
-        if validate_codec_mask(codec_mask).is_err() {
-            return c_abi_v1::STATUS_INVALID_ARGUMENT;
-        }
-        let owned_state = state_guard.disarm();
         match register_wire_event_on_foreign(
             &bridge.context,
-            event_name,
+            event_name.as_str(),
             role,
             flags,
             codec_mask,
-            owned_state,
+            state,
             callback,
-            drop_fn,
             Some(Arc::clone(&bridge._library)),
         ) {
-            Ok(()) => c_abi_v1::STATUS_OK,
-            Err(_) => c_abi_v1::STATUS_UNAVAILABLE,
+            Ok(()) => AbiOutcome::Ok(bridge.next_reg_id.fetch_add(1, Ordering::Relaxed)),
+            Err(e) => AbiOutcome::Err(e),
         }
     }))
-    .unwrap_or(c_abi_v1::STATUS_INTERNAL_ERROR)
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_register_event_listener")))
 }
 
-extern "C" fn host_event_codec_mask(
-    host_data: *mut c_void,
-    event_ptr: *const u8,
-    event_len: usize,
-) -> u8 {
+extern "C" fn host_event_codec_mask(host_data: *mut c_void, event_name: AbiStr) -> CodecMask {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return 0xFF;
+            return CodecMask::ALL;
         };
-        let Ok(event_bytes) = (unsafe { slice_from_ffi(event_ptr, event_len) }) else {
-            return 0xFF;
-        };
-        let Ok(event_name) = std::str::from_utf8(event_bytes) else {
-            return 0xFF;
-        };
-        bridge.context.event_wire_codec_mask(event_name)
+        CodecMask::try_from(bridge.context.event_wire_codec_mask(event_name.as_str()))
+            .unwrap_or(CodecMask::ALL)
     }))
-    .unwrap_or(0xFF)
+    .unwrap_or(CodecMask::ALL)
 }
 
 extern "C" fn host_on_wire_prefix(
     host_data: *mut c_void,
-    prefix_ptr: *const u8,
-    prefix_len: usize,
+    prefix: AbiStr,
     flags: u8,
-    codec_mask: u8,
-    state: *mut c_void,
+    codec_mask: CodecMask,
+    state: AbiOwnedPtr,
     callback: WirePrefixCallbackFn,
-    drop_fn: extern "C" fn(*mut c_void),
-) -> i32 {
+) -> AbiOutcome<u64> {
     struct OwnedWirePrefixState {
-        ptr: *mut c_void,
-        drop_fn: extern "C" fn(*mut c_void),
-        // Last field: dropped AFTER `Drop::drop` finishes invoking `drop_fn`.
-        _library: Option<Arc<StabbyLoadedLibrary>>,
+        state: AbiOwnedPtr,
+        // Last field: dropped AFTER `state` finishes its guest destructor.
+        _library: Arc<StabbyLoadedLibrary>,
     }
     unsafe impl Send for OwnedWirePrefixState {}
     unsafe impl Sync for OwnedWirePrefixState {}
-    impl Drop for OwnedWirePrefixState {
-        fn drop(&mut self) {
-            let _ = catch_boundary_panic(BoundaryPhase::Dispose, || (self.drop_fn)(self.ptr));
-        }
-    }
-    let mut owned = OwnedWirePrefixState {
-        ptr: state,
-        drop_fn,
-        _library: None,
-    };
+
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return c_abi_v1::STATUS_INVALID_ARGUMENT;
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
-        owned._library = Some(Arc::clone(&bridge._library));
         if bridge.context.validate().is_err() {
-            return c_abi_v1::STATUS_UNAVAILABLE;
+            return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
         }
-        if validate_codec_mask(codec_mask).is_err() {
-            return c_abi_v1::STATUS_INVALID_ARGUMENT;
+        if codec_mask.is_empty() {
+            return AbiOutcome::Err(AbiError::invalid_arg("prefix codec_mask must be non-empty"));
         }
         if bridge.ensure_library_keepalive().is_err() {
-            return c_abi_v1::STATUS_UNAVAILABLE;
+            return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
         }
-        let Ok(prefix_bytes) = (unsafe { slice_from_ffi(prefix_ptr, prefix_len) }) else {
-            return c_abi_v1::STATUS_INVALID_ARGUMENT;
-        };
-        let Ok(prefix) = std::str::from_utf8(prefix_bytes) else {
-            return c_abi_v1::STATUS_INVALID_ARGUMENT;
-        };
+        let owned = Arc::new(OwnedWirePrefixState {
+            state,
+            _library: Arc::clone(&bridge._library),
+        });
         let opts = listener_options_from_flags(flags);
-        let owned = Arc::new(owned);
+        let core_mask = cordis_core::WireCodecMask::from(codec_mask);
         let reg = bridge.context.on_wire_prefix_with(
-            prefix.to_owned(),
-            codec_mask,
+            prefix.as_str().to_owned(),
+            core_mask,
             move |_ctx, event_name, payload: OpaqueWirePayload| {
                 let owned = Arc::clone(&owned);
-                let event_name = event_name.to_owned();
+                let event_name_str = event_name.to_owned();
                 async move {
-                    let codec_tag = wire_bit_to_abi_codec(payload.codec);
-                    let bytes = payload.bytes.as_slice();
-                    let (has_tag, tag_val) = match payload.origin_tag {
-                        Some(t) => (1u8, t),
-                        None => (0u8, 0u64),
-                    };
-                    let dyn_fut = catch_boundary_panic(BoundaryPhase::EventCallback, || {
+                    let wire_codec = WireCodec::try_from(payload.codec).unwrap_or(WireCodec::Json);
+                    let bytes = AbiBytes::from_slice(payload.bytes.as_slice());
+                    let abi_fut = catch_boundary_panic(BoundaryPhase::EventCallback, || {
                         callback(
-                            owned.ptr,
-                            event_name.as_ptr(),
-                            event_name.len(),
-                            codec_tag,
-                            bytes.as_ptr(),
-                            bytes.len(),
-                            has_tag,
-                            tag_val,
+                            owned.state.as_ptr(),
+                            AbiStr::from(event_name_str.as_str()),
+                            wire_codec,
+                            bytes,
                         )
                     })
                     .map_err(|e| WireEventCallbackError(e.to_string()))?;
-                    match PanicSafeFuture::new(BoundaryPhase::EventCallback, dyn_fut).await {
-                        Ok(AbiStatus::Ok) => {
+                    match PanicSafeFuture::new(BoundaryPhase::EventCallback, abi_fut).await {
+                        Ok(AbiOutcome::Ok(_)) => {
                             Ok::<Option<OpaqueWirePayload>, WireEventCallbackError>(None)
                         }
-                        Ok(AbiStatus::Err { code, message }) => Err(WireEventCallbackError(format!(
-                            "{}: {}",
-                            code.as_str(),
-                            message.as_str()
-                        ))),
-                        Ok(AbiStatus::Panicked { diagnostic }) => {
+                        Ok(AbiOutcome::Err(err)) => {
+                            let err = err.ensure_host_owned();
+                            Err(WireEventCallbackError(err.to_string()))
+                        }
+                        Ok(AbiOutcome::Panicked(diagnostic)) => {
+                            let diagnostic = diagnostic.ensure_host_owned();
                             Err(WireEventCallbackError(diagnostic.as_str().to_owned()))
                         }
                         Err(e) => Err(WireEventCallbackError(e.to_string())),
@@ -2920,11 +2507,11 @@ extern "C" fn host_on_wire_prefix(
             opts,
         );
         match reg {
-            Ok(_registration) => c_abi_v1::STATUS_OK,
-            Err(_) => c_abi_v1::STATUS_INTERNAL_ERROR,
+            Ok(_registration) => AbiOutcome::Ok(bridge.next_reg_id.fetch_add(1, Ordering::Relaxed)),
+            Err(e) => AbiOutcome::Err(AbiError::internal(e.to_string())),
         }
     }))
-    .unwrap_or(c_abi_v1::STATUS_INTERNAL_ERROR)
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_on_wire_prefix")))
 }
 
 struct ParsedFfiWireEventArgs {
@@ -2934,226 +2521,146 @@ struct ParsedFfiWireEventArgs {
     wire_payload: OpaqueWirePayload,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn parse_ffi_wire_event_args(
     host_data: *mut c_void,
-    event_ptr: *const u8,
-    event_len: usize,
-    scoped: u8,
-    codec: u8,
-    payload_ptr: *const u8,
-    payload_len: usize,
-    has_origin_tag: u8,
-    origin_tag: u64,
-) -> Result<ParsedFfiWireEventArgs, (&'static str, String)> {
+    event_name: AbiStr,
+    scoped: bool,
+    codec: WireCodec,
+    payload: AbiBytes,
+    origin_tag: StabbyOption<u64>,
+) -> Result<ParsedFfiWireEventArgs, AbiError> {
     let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-        return Err(("cordis/invalid-host", "null host context".to_owned()));
+        return Err(AbiError::invalid_arg("null host context"));
     };
     if bridge.context.validate().is_err() {
-        return Err((
-            "cordis/stale-generation",
-            "plugin generation is closed".to_owned(),
-        ));
+        return Err(AbiError::unavailable("plugin generation is closed"));
     }
-    let Ok(event_bytes) = (unsafe { slice_from_ffi(event_ptr, event_len) }) else {
-        return Err(("cordis/invalid-slice", "invalid event name slice".to_owned()));
-    };
-    let Ok(event_name) = std::str::from_utf8(event_bytes) else {
-        return Err(("cordis/invalid-utf8", "invalid event name UTF-8".to_owned()));
-    };
-    if payload_len > MAX_PORTABLE_PAYLOAD_BYTES {
-        return Err((
+    if payload.len() > MAX_PORTABLE_PAYLOAD_BYTES {
+        return Err(AbiError::new(
+            AbiStatusCode::QuotaExceeded,
             "cordis/payload-too-large",
             format!(
-                "event payload of {payload_len} bytes exceeds limit of {MAX_PORTABLE_PAYLOAD_BYTES} bytes"
+                "event payload of {} bytes exceeds limit of {MAX_PORTABLE_PAYLOAD_BYTES} bytes",
+                payload.len()
             ),
         ));
     }
-    let payload = match unsafe { slice_from_ffi(payload_ptr, payload_len) } {
-        Ok(bytes) => bytes.to_vec(),
-        Err(()) => {
-            return Err((
-                "cordis/invalid-slice",
-                "invalid event payload slice".to_owned(),
-            ));
-        }
-    };
-    let Some(codec_bit) = abi_codec_to_bit(codec) else {
-        return Err((
-            c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED,
-            format!("unsupported wire codec `{codec}`"),
-        ));
-    };
+    let payload_vec = payload.ensure_host_owned().as_slice().to_vec();
     let context = bridge.context.clone();
-    let routing = if scoped != 0 {
+    let routing = if scoped {
         match context.event_scope() {
             Ok(scope) => Routing::Scoped(scope),
-            Err(_) => {
-                return Err((
-                    "cordis/stale-generation",
-                    "plugin generation is closed".to_owned(),
-                ));
-            }
+            Err(_) => return Err(AbiError::unavailable("plugin generation is closed")),
         }
     } else {
         Routing::Unscoped
     };
     Ok(ParsedFfiWireEventArgs {
         context,
-        event_name: event_name.to_owned(),
+        event_name: event_name.as_str().to_owned(),
         routing,
         wire_payload: OpaqueWirePayload {
-            codec: codec_bit,
-            bytes: WireBytes::Owned(Arc::new(payload)),
-            origin_tag: (has_origin_tag != 0).then_some(origin_tag),
+            codec: cordis_core::WireCodecId::from(codec),
+            bytes: WireBytes::Owned(Arc::new(payload_vec)),
+            origin_tag: origin_tag.into(),
         },
     })
 }
 
 extern "C" fn host_emit_event(
     host_data: *mut c_void,
-    event_ptr: *const u8,
-    event_len: usize,
-    scoped: u8,
-    codec: u8,
-    payload_ptr: *const u8,
-    payload_len: usize,
-    has_origin_tag: u8,
-    origin_tag: u64,
-) -> DynFuture<'static, AbiStatus> {
+    event_name: AbiStr,
+    scoped: bool,
+    codec: WireCodec,
+    payload: AbiBytes,
+    origin_tag: StabbyOption<u64>,
+) -> AbiFuture<()> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let parsed = match parse_ffi_wire_event_args(
-            host_data,
-            event_ptr,
-            event_len,
-            scoped,
-            codec,
-            payload_ptr,
-            payload_len,
-            has_origin_tag,
-            origin_tag,
+            host_data, event_name, scoped, codec, payload, origin_tag,
         ) {
             Ok(args) => args,
-            Err((code, msg)) => {
-                return into_status_future(async move { AbiStatus::err(code, msg) });
-            }
+            Err(err) => return AbiFuture::err(err),
         };
-        into_status_future(async move {
+        AbiFuture::new(async move {
             match parsed
                 .context
                 .emit_wire(parsed.event_name, parsed.routing, parsed.wire_payload)
                 .await
             {
-                Ok(()) => AbiStatus::Ok,
+                Ok(()) => AbiOutcome::Ok(()),
                 Err(ForeignWireDispatchError::StaleGeneration) => {
-                    AbiStatus::err("cordis/stale-generation", "plugin generation is closed")
+                    AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"))
                 }
-                Err(ForeignWireDispatchError::Dispatch(e)) => map_wire_dispatch_err_status(e),
+                Err(ForeignWireDispatchError::Dispatch(e)) => {
+                    AbiOutcome::Err(map_wire_dispatch_err("cordis/event-emit", e))
+                }
             }
         })
     }))
     .unwrap_or_else(|_| {
-        into_status_future(async { AbiStatus::panicked("panic in host_emit_event") })
+        AbiFuture::new(async { AbiOutcome::Panicked(AbiStr::from("panic in host_emit_event")) })
     })
 }
 
 extern "C" fn host_query_event(
     host_data: *mut c_void,
-    event_ptr: *const u8,
-    event_len: usize,
-    scoped: u8,
-    codec: u8,
-    payload_ptr: *const u8,
-    payload_len: usize,
-    has_origin_tag: u8,
-    origin_tag: u64,
-) -> DynFuture<'static, AbiBytesResult> {
+    event_name: AbiStr,
+    scoped: bool,
+    codec: WireCodec,
+    payload: AbiBytes,
+    origin_tag: StabbyOption<u64>,
+) -> AbiFuture<StabbyOption<AbiEnvelope>> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let parsed = match parse_ffi_wire_event_args(
-            host_data,
-            event_ptr,
-            event_len,
-            scoped,
-            codec,
-            payload_ptr,
-            payload_len,
-            has_origin_tag,
-            origin_tag,
+            host_data, event_name, scoped, codec, payload, origin_tag,
         ) {
             Ok(args) => args,
-            Err((code, msg)) => {
-                return into_bytes_future(async move {
-                    AbiBytesResult::Err {
-                        code: StabbyString::from(code.to_owned()),
-                        message: StabbyString::from(msg),
-                    }
-                });
-            }
+            Err(err) => return AbiFuture::err(err),
         };
-        into_bytes_future(async move {
+        AbiFuture::new(async move {
             match parsed
                 .context
                 .query_wire(parsed.event_name, parsed.routing, parsed.wire_payload)
                 .await
             {
-                Ok(QueryOutcome::Answer(out)) => AbiBytesResult::Ok {
-                    codec: wire_bit_to_abi_codec(out.codec),
-                    payload: AbiOwnedBytes::from_slice_aligned_16(out.bytes.as_slice()),
-                },
-                Ok(QueryOutcome::Miss) => AbiBytesResult::Miss,
-                Err(ForeignWireDispatchError::StaleGeneration) => AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/stale-generation".to_owned()),
-                    message: StabbyString::from("plugin generation is closed".to_owned()),
-                },
+                Ok(QueryOutcome::Answer(out)) => AbiOutcome::Ok(StabbyOption::Some(
+                    AbiEnvelope::new(
+                        WireCodec::try_from(out.codec).unwrap_or(WireCodec::Json),
+                        AbiBytes::from_slice(out.bytes.as_slice()),
+                    ),
+                )),
+                Ok(QueryOutcome::Miss) => AbiOutcome::Ok(StabbyOption::None()),
+                Err(ForeignWireDispatchError::StaleGeneration) => {
+                    AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"))
+                }
                 Err(ForeignWireDispatchError::Dispatch(e)) => {
-                    map_wire_dispatch_err_bytes("cordis/event-query", e)
+                    AbiOutcome::Err(map_wire_dispatch_err("cordis/event-query", e))
                 }
             }
         })
     }))
     .unwrap_or_else(|_| {
-        into_bytes_future(async {
-            AbiBytesResult::Panicked {
-                diagnostic: StabbyString::from("panic in host_query_event".to_owned()),
-            }
-        })
+        AbiFuture::new(async { AbiOutcome::Panicked(AbiStr::from("panic in host_query_event")) })
     })
 }
 
 extern "C" fn host_waterfall_event(
     host_data: *mut c_void,
-    event_ptr: *const u8,
-    event_len: usize,
-    scoped: u8,
-    codec: u8,
-    payload_ptr: *const u8,
-    payload_len: usize,
-    has_origin_tag: u8,
-    origin_tag: u64,
-) -> DynFuture<'static, AbiBytesResult> {
+    event_name: AbiStr,
+    scoped: bool,
+    codec: WireCodec,
+    payload: AbiBytes,
+    origin_tag: StabbyOption<u64>,
+) -> AbiFuture<AbiEnvelope> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let parsed = match parse_ffi_wire_event_args(
-            host_data,
-            event_ptr,
-            event_len,
-            scoped,
-            codec,
-            payload_ptr,
-            payload_len,
-            has_origin_tag,
-            origin_tag,
+            host_data, event_name, scoped, codec, payload, origin_tag,
         ) {
             Ok(args) => args,
-            Err((code, msg)) => {
-                return into_bytes_future(async move {
-                    AbiBytesResult::Err {
-                        code: StabbyString::from(code.to_owned()),
-                        message: StabbyString::from(msg),
-                    }
-                });
-            }
+            Err(err) => return AbiFuture::err(err),
         };
-        into_bytes_future(async move {
+        AbiFuture::new(async move {
             match parsed
                 .context
                 .waterfall_wire(
@@ -3164,206 +2671,143 @@ extern "C" fn host_waterfall_event(
                 )
                 .await
             {
-                Ok(out) => AbiBytesResult::Ok {
-                    codec: wire_bit_to_abi_codec(out.codec),
-                    payload: AbiOwnedBytes::from_slice_aligned_16(out.bytes.as_slice()),
-                },
-                Err(ForeignWireDispatchError::StaleGeneration) => AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/stale-generation".to_owned()),
-                    message: StabbyString::from("plugin generation is closed".to_owned()),
-                },
+                Ok(out) => AbiOutcome::Ok(AbiEnvelope::new(
+                    WireCodec::try_from(out.codec).unwrap_or(WireCodec::Json),
+                    AbiBytes::from_slice(out.bytes.as_slice()),
+                )),
+                Err(ForeignWireDispatchError::StaleGeneration) => {
+                    AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"))
+                }
                 Err(ForeignWireDispatchError::Dispatch(e)) => {
-                    map_wire_dispatch_err_bytes("cordis/event-waterfall", e)
+                    AbiOutcome::Err(map_wire_dispatch_err("cordis/event-waterfall", e))
                 }
             }
         })
     }))
     .unwrap_or_else(|_| {
-        into_bytes_future(async {
-            AbiBytesResult::Panicked {
-                diagnostic: StabbyString::from("panic in host_waterfall_event".to_owned()),
-            }
+        AbiFuture::new(async {
+            AbiOutcome::Panicked(AbiStr::from("panic in host_waterfall_event"))
         })
     })
 }
 
-extern "C" fn host_new_service_realm(host_data: *mut c_void) -> AbiHandleResult {
+extern "C" fn host_new_service_realm(host_data: *mut c_void) -> AbiOutcome<u64> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return AbiHandleResult::err("cordis/invalid-host", "null host context");
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
         match bridge.context.new_service_realm_checked() {
             Ok(realm) => match bridge.handles.insert_realm(realm) {
-                Some(id) => AbiHandleResult::ok(id),
-                None => AbiHandleResult::err(
+                Some(id) => AbiOutcome::Ok(id),
+                None => AbiOutcome::Err(AbiError::new(
+                    AbiStatusCode::QuotaExceeded,
                     "cordis/resource-exhausted",
                     format!(
                         "service realm handle table reached limit of {MAX_HOST_HANDLES_PER_PLUGIN}"
                     ),
-                ),
+                )),
             },
-            Err(_) => AbiHandleResult::err("cordis/stale-generation", "plugin generation is closed"),
+            Err(_) => AbiOutcome::Err(AbiError::unavailable("plugin generation is closed")),
         }
     }))
-    .unwrap_or_else(|_| AbiHandleResult {
-        handle_id: 0,
-        status: AbiStatus::panicked("panic in host_new_service_realm"),
-    })
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_new_service_realm")))
 }
 
 extern "C" fn host_with_isolated_service(
     host_data: *mut c_void,
-    name_ptr: *const u8,
-    name_len: usize,
-) -> AbiDerivedContextResult {
+    name: AbiStr,
+) -> AbiOutcome<*mut c_void> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return AbiDerivedContextResult::err("cordis/invalid-host", "null host context");
-        };
-        let Ok(name_bytes) = (unsafe { slice_from_ffi(name_ptr, name_len) }) else {
-            return AbiDerivedContextResult::err(
-                "cordis/invalid-argument",
-                "invalid service name slice",
-            );
-        };
-        let Ok(name) = std::str::from_utf8(name_bytes) else {
-            return AbiDerivedContextResult::err(
-                "cordis/invalid-utf8",
-                "invalid service name UTF-8",
-            );
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
         match bridge
             .context
-            .with_isolated_service(ServiceName::from(name.to_owned()))
+            .with_isolated_service(ServiceName::from(name.as_str().to_owned()))
         {
             Ok(child_ctx) => {
                 let child_bridge = bridge.derive_child(child_ctx, true);
-                AbiDerivedContextResult::ok(Arc::into_raw(child_bridge) as *mut c_void)
+                AbiOutcome::Ok(Arc::into_raw(child_bridge) as *mut c_void)
             }
-            Err(_) => AbiDerivedContextResult::err(
-                "cordis/stale-generation",
-                "plugin generation is closed",
-            ),
+            Err(_) => AbiOutcome::Err(AbiError::unavailable("plugin generation is closed")),
         }
     }))
-    .unwrap_or_else(|_| AbiDerivedContextResult {
-        host_data: std::ptr::null_mut(),
-        status: AbiStatus::panicked("panic in host_with_isolated_service"),
-    })
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_with_isolated_service")))
 }
 
 extern "C" fn host_with_service_realms(
     host_data: *mut c_void,
-    mappings_ptr: *const AbiRealmMapping,
-    mappings_len: usize,
-) -> AbiDerivedContextResult {
+    mappings: StabbyVec<AbiRealmMapping>,
+) -> AbiOutcome<*mut c_void> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return AbiDerivedContextResult::err("cordis/invalid-host", "null host context");
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
-        let mappings = if mappings_len == 0 {
-            &[]
-        } else if mappings_ptr.is_null()
-            || !mappings_ptr.is_aligned()
-            || mappings_len > (isize::MAX as usize) / std::mem::size_of::<AbiRealmMapping>().max(1)
-        {
-            return AbiDerivedContextResult::err(
-                "cordis/invalid-argument",
-                "invalid realm mappings slice",
-            );
-        } else {
-            unsafe { std::slice::from_raw_parts(mappings_ptr, mappings_len) }
-        };
-
-        let mut resolved = Vec::with_capacity(mappings.len());
-        for mapping in mappings {
-            let Ok(name_bytes) =
-                (unsafe { slice_from_ffi(mapping.name_ptr, mapping.name_len) })
-            else {
-                return AbiDerivedContextResult::err(
-                    "cordis/invalid-argument",
-                    "invalid service name slice in realm mapping",
-                );
-            };
-            let Ok(name) = std::str::from_utf8(name_bytes) else {
-                return AbiDerivedContextResult::err(
-                    "cordis/invalid-utf8",
-                    "invalid service name UTF-8 in realm mapping",
-                );
-            };
+        let mut resolved = Vec::with_capacity(mappings.as_slice().len());
+        for mapping in mappings.as_slice() {
             let Some(realm) = bridge.handles.get_realm(mapping.realm_handle) else {
-                return AbiDerivedContextResult::err(
+                return AbiOutcome::Err(AbiError::new(
+                    AbiStatusCode::InvalidArg,
                     "cordis/invalid-handle",
                     format!("unknown service realm handle {}", mapping.realm_handle),
-                );
+                ));
             };
-            resolved.push((ServiceName::from(name.to_owned()), realm));
+            resolved.push((
+                ServiceName::from(mapping.service_name.as_str().to_owned()),
+                realm,
+            ));
         }
 
         match bridge.context.with_service_realms(resolved) {
             Ok(Ok(child_ctx)) => {
                 let child_bridge = bridge.derive_child(child_ctx, true);
-                AbiDerivedContextResult::ok(Arc::into_raw(child_bridge) as *mut c_void)
+                AbiOutcome::Ok(Arc::into_raw(child_bridge) as *mut c_void)
             }
-            Ok(Err(err)) => {
-                AbiDerivedContextResult::err("cordis/realm-mapping-error", err.to_string())
-            }
-            Err(_) => AbiDerivedContextResult::err(
-                "cordis/stale-generation",
-                "plugin generation is closed",
-            ),
+            Ok(Err(err)) => AbiOutcome::Err(AbiError::new(
+                AbiStatusCode::InvalidArg,
+                "cordis/realm-mapping-error",
+                err.to_string(),
+            )),
+            Err(_) => AbiOutcome::Err(AbiError::unavailable("plugin generation is closed")),
         }
     }))
-    .unwrap_or_else(|_| AbiDerivedContextResult {
-        host_data: std::ptr::null_mut(),
-        status: AbiStatus::panicked("panic in host_with_service_realms"),
-    })
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_with_service_realms")))
 }
 
-extern "C" fn host_scope(host_data: *mut c_void) -> AbiHandleResult {
+extern "C" fn host_scope(host_data: *mut c_void) -> AbiOutcome<u64> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return AbiHandleResult::err("cordis/invalid-host", "null host context");
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
         match bridge.context.scope() {
             Ok(scope) => match bridge.handles.insert_scope(scope) {
-                Some(id) => AbiHandleResult::ok(id),
-                None => AbiHandleResult::err(
+                Some(id) => AbiOutcome::Ok(id),
+                None => AbiOutcome::Err(AbiError::new(
+                    AbiStatusCode::QuotaExceeded,
                     "cordis/resource-exhausted",
-                    format!(
-                        "scope handle table reached limit of {MAX_HOST_HANDLES_PER_PLUGIN}"
-                    ),
-                ),
+                    format!("scope handle table reached limit of {MAX_HOST_HANDLES_PER_PLUGIN}"),
+                )),
             },
-            Err(_) => AbiHandleResult::err("cordis/stale-generation", "plugin generation is closed"),
+            Err(_) => AbiOutcome::Err(AbiError::unavailable("plugin generation is closed")),
         }
     }))
-    .unwrap_or_else(|_| AbiHandleResult {
-        handle_id: 0,
-        status: AbiStatus::panicked("panic in host_scope"),
-    })
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_scope")))
 }
 
-extern "C" fn host_with_child_scope(host_data: *mut c_void) -> AbiDerivedContextResult {
+extern "C" fn host_with_child_scope(host_data: *mut c_void) -> AbiOutcome<*mut c_void> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return AbiDerivedContextResult::err("cordis/invalid-host", "null host context");
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
         match bridge.context.with_child_scope() {
             Ok(child_ctx) => {
                 let child_bridge = bridge.derive_child(child_ctx, false);
-                AbiDerivedContextResult::ok(Arc::into_raw(child_bridge) as *mut c_void)
+                AbiOutcome::Ok(Arc::into_raw(child_bridge) as *mut c_void)
             }
-            Err(_) => AbiDerivedContextResult::err(
-                "cordis/stale-generation",
-                "plugin generation is closed",
-            ),
+            Err(_) => AbiOutcome::Err(AbiError::unavailable("plugin generation is closed")),
         }
     }))
-    .unwrap_or_else(|_| AbiDerivedContextResult {
-        host_data: std::ptr::null_mut(),
-        status: AbiStatus::panicked("panic in host_with_child_scope"),
-    })
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_with_child_scope")))
 }
 
 extern "C" fn host_drop_handle(host_data: *mut c_void, handle_kind: u8, handle_id: u64) {
@@ -3379,37 +2823,24 @@ extern "C" fn host_drop_handle(host_data: *mut c_void, handle_kind: u8, handle_i
     }));
 }
 
-extern "C" fn host_log(
-    host_data: *mut c_void,
-    level: u8,
-    target_ptr: *const u8,
-    target_len: usize,
-    msg_ptr: *const u8,
-    msg_len: usize,
-) {
+extern "C" fn host_log(host_data: *mut c_void, level: u8, target: AbiStr, message: AbiStr) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
             return;
         };
-        let Ok(target_bytes) = (unsafe { slice_from_ffi(target_ptr, target_len) }) else {
-            return;
-        };
-        let Ok(msg_bytes) = (unsafe { slice_from_ffi(msg_ptr, msg_len) }) else {
-            return;
-        };
-        let target = std::str::from_utf8(target_bytes).unwrap_or("plugin");
-        let msg = std::str::from_utf8(msg_bytes).unwrap_or("");
+        let target_str = target.as_str();
+        let msg = message.as_str();
         let core_level = match level {
             0 => CoreLogLevel::Error,
             1 => CoreLogLevel::Warn,
             2 => CoreLogLevel::Info,
             _ => CoreLogLevel::Debug,
         };
-        let logger = bridge.context.core_context().logger();
-        if target.is_empty() {
+        let logger = bridge.context.logger();
+        if target_str.is_empty() {
             logger.log(core_level, msg);
         } else {
-            logger.with_name(target).log(core_level, msg);
+            logger.with_name(target_str).log(core_level, msg);
         }
     }));
 }
@@ -3442,185 +2873,197 @@ extern "C" fn host_drop_host(host_data: *mut c_void) {
     }));
 }
 
-extern "C" fn host_caller_plugin_id(host_data: *mut c_void) -> AbiBytesResult {
+extern "C" fn host_caller_plugin_id(host_data: *mut c_void) -> AbiOutcome<StabbyOption<AbiStr>> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(_bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return AbiBytesResult::Miss;
+        let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
-        AbiBytesResult::Miss
-    }))
-    .unwrap_or(AbiBytesResult::Miss)
-}
-
-extern "C" fn host_caller_has_permission(
-    host_data: *mut c_void,
-    perm_ptr: *const u8,
-    perm_len: usize,
-) -> i32 {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(_bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return 0;
-        };
-        let Ok(perm_bytes) = (unsafe { slice_from_ffi(perm_ptr, perm_len) }) else {
-            return 0;
-        };
-        let Ok(perm) = std::str::from_utf8(perm_bytes) else {
-            return 0;
-        };
-        if perm.is_empty() {
-            return 0;
+        match bridge.authority.as_ref() {
+            Some(authority) => AbiOutcome::Ok(StabbyOption::Some(AbiStr::from(
+                authority.plugin_id(),
+            ))),
+            None => AbiOutcome::Ok(StabbyOption::None()),
         }
-        0
     }))
-    .unwrap_or(0)
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_caller_plugin_id")))
 }
 
-extern "C" fn host_container_dir(host_data: *mut c_void, _kind: u8) -> AbiBytesResult {
+extern "C" fn host_caller_has_permission(host_data: *mut c_void, permission_id: AbiStr) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(_bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return AbiBytesResult::Miss;
+        let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
+            return false;
         };
-        AbiBytesResult::Miss
+        let perm = permission_id.as_str();
+        if perm.is_empty() {
+            return false;
+        }
+        match bridge.authority.as_ref() {
+            Some(authority) => authority.checker().check_permission(perm).is_ok(),
+            None => false,
+        }
     }))
-    .unwrap_or(AbiBytesResult::Miss)
+    .unwrap_or(false)
+}
+
+extern "C" fn host_container_dir(host_data: *mut c_void, kind: u8) -> AbiOutcome<AbiStr> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
+        };
+        let dir_kind = match kind {
+            0 => ContainerDirKind::Data,
+            1 => ContainerDirKind::Cache,
+            2 => ContainerDirKind::Tmp,
+            _ => {
+                return AbiOutcome::Err(AbiError::invalid_arg(format!(
+                    "unknown container_dir kind `{kind}`"
+                )));
+            }
+        };
+        let dirs = bridge
+            .container_dirs
+            .as_ref()
+            .or_else(|| bridge.authority.as_ref().map(|a| a.container_dirs()));
+        match dirs {
+            Some(d) => {
+                let path = match dir_kind {
+                    cordis_permissions::ContainerDirKind::Data => &d.data_dir,
+                    cordis_permissions::ContainerDirKind::Cache => &d.cache_dir,
+                    cordis_permissions::ContainerDirKind::Tmp => &d.tmp_dir,
+                };
+                AbiOutcome::Ok(AbiStr::from(path.to_string_lossy().as_ref()))
+            }
+            None => AbiOutcome::Err(AbiError::not_found(
+                "container_dirs not configured for this plugin instance",
+            )),
+        }
+    }))
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_container_dir")))
 }
 
 extern "C" fn host_stream_open(
     host_data: *mut c_void,
     initial_credit: u32,
-) -> AbiStreamPairResult {
+) -> AbiOutcome<AbiStreamPair> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return AbiStreamPairResult::err("cordis/invalid-host", "null host context");
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
         if bridge.context.validate().is_err() {
-            return AbiStreamPairResult::err(
-                "cordis/stale-generation",
-                "plugin generation is closed",
-            );
+            return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
         }
+        let Ok(registry) = HostStreamRegistry::for_context(&bridge.context) else {
+            return AbiOutcome::Err(AbiError::unavailable("stream registry unavailable"));
+        };
         let limits = CordisStreamLimits::default();
-        match host_stream_registry().open_wire_stream(&bridge.context, initial_credit, limits) {
-            Ok((tx_handle, rx_handle)) => AbiStreamPairResult::ok(tx_handle, rx_handle),
-            Err(err) => AbiStreamPairResult::err("cordis/stream-open-failed", err.to_string()),
+        match registry.open_wire_stream(&bridge.context, initial_credit, limits) {
+            Ok((tx_handle, rx_handle)) => AbiOutcome::Ok(AbiStreamPair {
+                tx_handle,
+                rx_handle,
+            }),
+            Err(err) => AbiOutcome::Err(AbiError::new(
+                AbiStatusCode::Internal,
+                "cordis/stream-open-failed",
+                err.to_string(),
+            )),
         }
     }))
-    .unwrap_or_else(|_| AbiStreamPairResult::err("cordis/panic", "panic in host_stream_open"))
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_stream_open")))
 }
 
 extern "C" fn host_stream_send(
     host_data: *mut c_void,
     tx_handle: u64,
-    codec: u8,
-    payload_ptr: *const u8,
-    payload_len: usize,
-) -> DynFuture<'static, AbiStatus> {
+    codec: WireCodec,
+    payload: AbiBytes,
+) -> AbiFuture<()> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return into_status_future(async {
-                AbiStatus::err("cordis/invalid-host", "null host context")
-            });
+            return AbiFuture::err(AbiError::invalid_arg("null host context"));
         };
         if bridge.context.validate().is_err() {
-            return into_status_future(async {
-                AbiStatus::err("cordis/stale-generation", "plugin generation is closed")
-            });
+            return AbiFuture::err(AbiError::unavailable("plugin generation is closed"));
         }
-        if CodecId::from_abi_byte(codec).is_none() {
-            return into_status_future(async move {
-                AbiStatus::err(
-                    "cordis/codec-unsupported",
-                    format!("unsupported stream codec tag `{codec}`"),
-                )
-            });
-        }
-        let max_frame_bytes = match host_stream_registry().tx_max_frame_bytes(tx_handle) {
+        let registry = match HostStreamRegistry::for_context(&bridge.context) {
+            Ok(r) => r,
+            Err(e) => return AbiFuture::err(AbiError::unavailable(e.to_string())),
+        };
+        let max_frame_bytes = match registry.tx_max_frame_bytes(tx_handle) {
             Ok(limit) => limit,
             Err(err) => {
-                return into_status_future(async move {
-                    AbiStatus::err("cordis/stream-send-failed", err.to_string())
-                });
-            }
-        };
-        if payload_len > max_frame_bytes {
-            return into_status_future(async move {
-                AbiStatus::err(
+                return AbiFuture::err(AbiError::new(
+                    AbiStatusCode::Internal,
                     "cordis/stream-send-failed",
-                    format!(
-                        "stream frame size {payload_len} bytes exceeds max_frame_bytes limit ({max_frame_bytes})"
-                    ),
-                )
-            });
-        }
-        let payload = match unsafe { slice_from_ffi(payload_ptr, payload_len) } {
-            Ok(bytes) => AbiOwnedBytes::from_slice_aligned_16(bytes),
-            Err(()) => {
-                return into_status_future(async {
-                    AbiStatus::err("cordis/invalid-slice", "invalid stream payload slice")
-                });
+                    err.to_string(),
+                ));
             }
         };
+        if payload.len() > max_frame_bytes {
+            return AbiFuture::err(AbiError::new(
+                AbiStatusCode::QuotaExceeded,
+                "cordis/stream-send-failed",
+                format!(
+                    "stream frame size {} bytes exceeds max_frame_bytes limit ({max_frame_bytes})",
+                    payload.len()
+                ),
+            ));
+        }
+        let host_payload = payload.ensure_host_owned();
         let context = bridge.context.clone();
-        into_status_future(async move {
+        AbiFuture::new(async move {
             if context.validate().is_err() {
-                return AbiStatus::err("cordis/stale-generation", "plugin generation is closed");
+                return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
             }
-            match host_stream_registry().send(tx_handle, codec, payload).await {
-                Ok(()) => AbiStatus::Ok,
-                Err(err) => AbiStatus::err("cordis/stream-send-failed", err.to_string()),
+            match registry.send(tx_handle, codec, host_payload).await {
+                Ok(()) => AbiOutcome::Ok(()),
+                Err(err) => AbiOutcome::Err(AbiError::new(
+                    AbiStatusCode::Internal,
+                    "cordis/stream-send-failed",
+                    err.to_string(),
+                )),
             }
         })
     }))
     .unwrap_or_else(|_| {
-        into_status_future(async { AbiStatus::panicked("panic in host_stream_send") })
+        AbiFuture::new(async { AbiOutcome::Panicked(AbiStr::from("panic in host_stream_send")) })
     })
 }
 
 extern "C" fn host_stream_recv(
     host_data: *mut c_void,
     rx_handle: u64,
-) -> DynFuture<'static, AbiBytesResult> {
+) -> AbiFuture<StabbyOption<AbiEnvelope>> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return into_bytes_future(async {
-                AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/invalid-host".to_owned()),
-                    message: StabbyString::from("null host context".to_owned()),
-                }
-            });
+            return AbiFuture::err(AbiError::invalid_arg("null host context"));
         };
         if bridge.context.validate().is_err() {
-            return into_bytes_future(async {
-                AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/stale-generation".to_owned()),
-                    message: StabbyString::from("plugin generation is closed".to_owned()),
-                }
-            });
+            return AbiFuture::err(AbiError::unavailable("plugin generation is closed"));
         }
+        let registry = match HostStreamRegistry::for_context(&bridge.context) {
+            Ok(r) => r,
+            Err(e) => return AbiFuture::err(AbiError::unavailable(e.to_string())),
+        };
         let context = bridge.context.clone();
-        into_bytes_future(async move {
+        AbiFuture::new(async move {
             if context.validate().is_err() {
-                return AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/stale-generation".to_owned()),
-                    message: StabbyString::from("plugin generation is closed".to_owned()),
-                };
+                return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
             }
-            match host_stream_registry().recv(rx_handle).await {
-                Ok(Some((codec, payload))) => AbiBytesResult::Ok { codec, payload },
-                Ok(None) => AbiBytesResult::Miss,
-                Err(err) => AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/stream-recv-failed".to_owned()),
-                    message: StabbyString::from(err.to_string()),
-                },
+            match registry.recv(rx_handle).await {
+                Ok(Some((codec, payload))) => {
+                    AbiOutcome::Ok(StabbyOption::Some(AbiEnvelope::new(codec, payload)))
+                }
+                Ok(None) => AbiOutcome::Ok(StabbyOption::None()),
+                Err(err) => AbiOutcome::Err(AbiError::new(
+                    AbiStatusCode::Internal,
+                    "cordis/stream-recv-failed",
+                    err.to_string(),
+                )),
             }
         })
     }))
     .unwrap_or_else(|_| {
-        into_bytes_future(async {
-            AbiBytesResult::Panicked {
-                diagnostic: StabbyString::from("panic in host_stream_recv".to_owned()),
-            }
-        })
+        AbiFuture::new(async { AbiOutcome::Panicked(AbiStr::from("panic in host_stream_recv")) })
     })
 }
 
@@ -3628,33 +3071,47 @@ extern "C" fn host_stream_grant(
     host_data: *mut c_void,
     rx_handle: u64,
     credit: u32,
-) -> AbiStatus {
+) -> AbiOutcome<()> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return AbiStatus::err("cordis/invalid-host", "null host context");
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
         if bridge.context.validate().is_err() {
-            return AbiStatus::err("cordis/stale-generation", "plugin generation is closed");
+            return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
         }
-        match host_stream_registry().grant(rx_handle, credit) {
-            Ok(()) => AbiStatus::Ok,
-            Err(err) => AbiStatus::err("cordis/stream-grant-failed", err.to_string()),
+        let Ok(registry) = HostStreamRegistry::for_context(&bridge.context) else {
+            return AbiOutcome::Err(AbiError::unavailable("stream registry unavailable"));
+        };
+        match registry.grant(rx_handle, credit) {
+            Ok(()) => AbiOutcome::Ok(()),
+            Err(err) => AbiOutcome::Err(AbiError::new(
+                AbiStatusCode::Internal,
+                "cordis/stream-grant-failed",
+                err.to_string(),
+            )),
         }
     }))
-    .unwrap_or_else(|_| AbiStatus::panicked("panic in host_stream_grant"))
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_stream_grant")))
 }
 
-extern "C" fn host_stream_close(host_data: *mut c_void, handle: u64) -> AbiStatus {
+extern "C" fn host_stream_close(host_data: *mut c_void, handle: u64) -> AbiOutcome<()> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(_bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return AbiStatus::err("cordis/invalid-host", "null host context");
+        let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
-        match host_stream_registry().close(handle) {
-            Ok(()) => AbiStatus::Ok,
-            Err(err) => AbiStatus::err("cordis/stream-close-failed", err.to_string()),
+        let Ok(registry) = HostStreamRegistry::for_context(&bridge.context) else {
+            return AbiOutcome::Err(AbiError::unavailable("stream registry unavailable"));
+        };
+        match registry.close(handle) {
+            Ok(()) => AbiOutcome::Ok(()),
+            Err(err) => AbiOutcome::Err(AbiError::new(
+                AbiStatusCode::Internal,
+                "cordis/stream-close-failed",
+                err.to_string(),
+            )),
         }
     }))
-    .unwrap_or_else(|_| AbiStatus::panicked("panic in host_stream_close"))
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_stream_close")))
 }
 
 static STABBY_HOST_VTABLE: AbiHostVtable = AbiHostVtable {
@@ -3694,20 +3151,22 @@ static STABBY_HOST_VTABLE: AbiHostVtable = AbiHostVtable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::convert::Infallible;
     use cordis_core::Context as CoreContext;
-    use cordis_plugin_abi::stabby_v1::stabby::vec::Vec as StabbyVec;
+    use std::convert::Infallible;
 
-    extern "C" fn noop_prepare(_cfg_ptr: *const u8, _cfg_len: usize) -> AbiStatus {
-        AbiStatus::Ok
+    extern "C" fn noop_descriptor() -> AbiPluginDescriptor {
+        AbiPluginDescriptor {
+            name: AbiStr::from("test.dummy"),
+            version: AbiStr::from("0.1.0"),
+            inject: StabbyVec::new(),
+            permissions: AbiStr::from(""),
+            locales: AbiStr::from(""),
+            flags: 0,
+        }
     }
 
-    extern "C" fn noop_apply(
-        _host: AbiHostContext,
-        _cfg_ptr: *const u8,
-        _cfg_len: usize,
-    ) -> DynFuture<'static, AbiStatus> {
-        into_status_future(async { AbiStatus::Ok })
+    extern "C" fn noop_apply(_host: AbiHostContext, _cfg: AbiBytes) -> AbiFuture<()> {
+        AbiFuture::ready(AbiOutcome::Ok(()))
     }
 
     struct CaptureExecutor(Arc<Mutex<Option<ForeignContext>>>);
@@ -3748,14 +3207,19 @@ mod tests {
 
     fn make_dummy_bridge(context: ForeignContext, name: &str) -> Arc<StabbyHostBridge> {
         let dummy_library = Arc::new(StabbyLoadedLibrary {
-            type_report_cache: AbiTypeReportCache::new(),
-            descriptor: AbiPluginDescriptor {
+            _type_report_cache: AbiTypeReportCache::new(),
+            entry: StabbyPluginEntry {
                 abi_version: ABI_VERSION,
-                flags: 0,
-                name: StabbyString::from(name.to_owned()),
-                inject: StabbyVec::new(),
-                prepare: noop_prepare,
+                descriptor: noop_descriptor,
                 apply: noop_apply,
+            },
+            descriptor: AbiPluginDescriptor {
+                name: AbiStr::from(name),
+                version: AbiStr::from("0.1.0"),
+                inject: StabbyVec::new(),
+                permissions: AbiStr::from(""),
+                locales: AbiStr::from(""),
+                flags: 0,
             },
             library: None,
             preloaded_runtime: None,
@@ -3768,8 +3232,11 @@ mod tests {
             context,
             scope,
             native_abi_table: Arc::new(NativeAbiTable::new()),
+            authority: None,
+            container_dirs: None,
             publications: Arc::new(Mutex::new(HashMap::new())),
             next_pub_id: Arc::new(AtomicU64::new(1)),
+            next_reg_id: Arc::new(AtomicU64::new(1)),
             handles: Arc::new(GenerationHandleTable::new()),
             codec_cache: Arc::new(PortableCodecCache::new()),
             next_realm_id: Arc::new(AtomicU64::new(1)),
@@ -3780,196 +3247,104 @@ mod tests {
         })
     }
 
-    #[tokio::test]
-    async fn host_call_portable_service_rejects_invalid_codec_masks() {
-        let root = CoreContext::new();
-        let captured = Arc::new(Mutex::new(None));
-        let plugin = ForeignPlugin::new(
-            "test.stabby.invalid_codec_mask",
-            Arc::new(CaptureExecutor(Arc::clone(&captured))),
-        );
-        let input = Plugin::prepare(&plugin, ()).unwrap();
-        let handle = root
-            .spawn(PreparedPlugin::from_input(plugin, input))
-            .await
-            .unwrap();
-        let context = captured.lock().take().expect("captured ForeignContext");
-        let bridge = make_dummy_bridge(context, "test.dummy");
-
-        let host_data = Arc::as_ptr(&bridge) as *mut c_void;
-        let service_name = b"test.service";
-        let method = b"echo";
-        let payload = b"{}";
-
-        for invalid_mask in [0u8, 0b0000_0011, 0b0000_0110, 0b0000_1111, 0b0001_0000, 0b0001_0001] {
-            let fut = host_call_portable_service(
-                host_data,
-                service_name.as_ptr(),
-                service_name.len(),
-                invalid_mask,
-                method.as_ptr(),
-                method.len(),
-                payload.as_ptr(),
-                payload.len(),
-            );
-            let result = fut.await;
-            match result {
-                AbiBytesResult::Err { code, .. } => {
-                    assert_eq!(
-                        code.as_str(),
-                        "cordis/invalid-codec",
-                        "mask {invalid_mask:#04x} should return cordis/invalid-codec"
-                    );
-                }
-                other => panic!(
-                    "expected AbiBytesResult::Err for mask {invalid_mask:#04x}, got {other:?}"
-                ),
-            }
-        }
-
-        drop(bridge);
-        handle.dispose().await.unwrap();
-    }
-
-    extern "C" fn noop_drop_state(_state: *mut c_void) {}
-
     extern "C" fn echo_portable_dispatch(
         _state: *mut c_void,
-        codec: u8,
-        method_ptr: *const u8,
-        method_len: usize,
-        payload_ptr: *const u8,
-        payload_len: usize,
-    ) -> DynFuture<'static, AbiBytesResult> {
-        let method = unsafe { slice_from_ffi(method_ptr, method_len) }
-            .ok()
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .unwrap_or("")
-            .to_owned();
-        let payload = unsafe { slice_from_ffi(payload_ptr, payload_len) }
-            .map(|b| b.to_vec())
-            .unwrap_or_default();
-        into_bytes_future(async move {
-            let mut out = format!("{method}:").into_bytes();
-            out.extend_from_slice(&payload);
-            AbiBytesResult::Ok {
-                codec,
-                payload: AbiOwnedBytes::from_vec(out),
-            }
-        })
+        method: AbiStr,
+        codec: WireCodec,
+        payload: AbiBytes,
+    ) -> AbiFuture<AbiEnvelope> {
+        let mut out = format!("{}:", method.as_str()).into_bytes();
+        out.extend_from_slice(payload.as_slice());
+        AbiFuture::ready(AbiOutcome::Ok(AbiEnvelope::new(codec, AbiBytes::from_vec(out))))
     }
 
     extern "C" fn portable_roundtrip_apply(
         host: AbiHostContext,
-        _cfg_ptr: *const u8,
-        _cfg_len: usize,
-    ) -> DynFuture<'static, AbiStatus> {
-        let svc_name = b"test.stabby.echo";
-        let method = b"ping";
+        _cfg: AbiBytes,
+    ) -> AbiFuture<()> {
+        let svc_name = "test.stabby.echo";
+        let method = "ping";
         let payload = br#"{"msg":"hello"}"#;
-        let json_mask: u8 = c_abi_v1::CODEC_BIT_JSON;
+        let json_mask = CodecMask::from_codec(WireCodec::Json);
 
         let vtable = unsafe { &*host.vtable };
         let pub_res = (vtable.provide_service)(
             host.host_data,
-            svc_name.as_ptr(),
-            svc_name.len(),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            None,
+            AbiStr::from(svc_name),
+            ContractFingerprint::from_schema("test"),
+            StabbyOption::None(),
+            AbiOwnedPtr::null(),
             json_mask,
-            std::ptr::null_mut(),
+            AbiOwnedPtr::null(),
             Some(echo_portable_dispatch),
-            Some(noop_drop_state),
         );
-        if !matches!(pub_res.status, AbiStatus::Ok) {
-            return into_status_future(async move {
-                AbiStatus::err(
-                    "test/provide-failed",
-                    format!("provide_service failed: {:?}", pub_res.status),
-                )
-            });
-        }
+        let pub_id = match pub_res {
+            AbiOutcome::Ok(id) => id,
+            other => {
+                return AbiFuture::err(AbiError::internal(format!(
+                    "provide_service failed: {other:?}"
+                )));
+            }
+        };
         let queried_mask =
-            (vtable.portable_service_codec_mask)(host.host_data, svc_name.as_ptr(), svc_name.len());
+            (vtable.portable_service_codec_mask)(host.host_data, AbiStr::from(svc_name));
         if queried_mask != json_mask {
-            return into_status_future(async move {
-                AbiStatus::err(
-                    "test/bad-mask",
-                    format!("expected mask {json_mask:#04x}, got {queried_mask:#04x}"),
-                )
-            });
+            return AbiFuture::err(AbiError::internal(format!(
+                "expected mask {json_mask:?}, got {queried_mask:?}"
+            )));
         }
 
         let call_fut = (vtable.call_portable_service)(
             host.host_data,
-            svc_name.as_ptr(),
-            svc_name.len(),
-            json_mask,
-            method.as_ptr(),
-            method.len(),
-            payload.as_ptr(),
-            payload.len(),
+            AbiStr::from(svc_name),
+            ContractFingerprint::from_schema("test"),
+            WireCodec::Json,
+            AbiStr::from(method),
+            AbiBytes::from_slice(payload),
         );
-        let pub_id = pub_res.pub_id;
-        struct SendHost(AbiHostContext);
-        unsafe impl Send for SendHost {}
-        let host = SendHost(host);
 
-        into_status_future(async move {
+        AbiFuture::new(async move {
             let host = host;
             match call_fut.await {
-                AbiBytesResult::Ok { codec, payload } => {
-                    let host_data = host.0.host_data;
-                    let vtable = unsafe { &*host.0.vtable };
-                    if codec != c_abi_v1::CODEC_JSON {
-                        return AbiStatus::err(
-                            "test/bad-codec",
-                            format!("expected JSON codec, got {codec}"),
-                        );
+                AbiOutcome::Ok(env) => {
+                    let host_data = host.host_data;
+                    let vtable = unsafe { &*host.vtable };
+                    if env.codec != WireCodec::Json {
+                        return AbiOutcome::Err(AbiError::internal(format!(
+                            "expected JSON codec, got {:?}",
+                            env.codec
+                        )));
                     }
                     let expected = br#"ping:{"msg":"hello"}"#;
-                    if payload.as_slice() != expected {
-                        return AbiStatus::err(
-                            "test/bad-payload",
-                            format!(
-                                "unexpected payload: {}",
-                                String::from_utf8_lossy(payload.as_slice())
-                            ),
-                        );
+                    if env.payload.as_slice() != expected {
+                        return AbiOutcome::Err(AbiError::internal(format!(
+                            "unexpected payload: {}",
+                            String::from_utf8_lossy(env.payload.as_slice())
+                        )));
                     }
-                    let unpub = (vtable.unpublish_service)(host_data, pub_id);
-                    if !matches!(unpub, AbiStatus::Ok) {
-                        return AbiStatus::err(
-                            "test/unpub-failed",
-                            format!("unpublish_service failed: {unpub:?}"),
-                        );
+                    if !matches!((vtable.unpublish_service)(host_data, pub_id), AbiOutcome::Ok(()))
+                    {
+                        return AbiOutcome::Err(AbiError::internal("unpublish_service failed"));
                     }
                     // Idempotent second unpublish must also return Ok.
-                    let unpub2 = (vtable.unpublish_service)(host_data, pub_id);
-                    if !matches!(unpub2, AbiStatus::Ok) {
-                        return AbiStatus::err(
-                            "test/unpub2-failed",
-                            format!("idempotent unpublish_service failed: {unpub2:?}"),
-                        );
+                    if !matches!((vtable.unpublish_service)(host_data, pub_id), AbiOutcome::Ok(()))
+                    {
+                        return AbiOutcome::Err(AbiError::internal(
+                            "idempotent unpublish_service failed",
+                        ));
                     }
-                    let after_mask = (vtable.portable_service_codec_mask)(
-                        host_data,
-                        svc_name.as_ptr(),
-                        svc_name.len(),
-                    );
-                    if after_mask != 0 {
-                        return AbiStatus::err(
-                            "test/still-published",
-                            format!("expected codec mask 0 after unpublish, got {after_mask:#04x}"),
-                        );
+                    let after_mask =
+                        (vtable.portable_service_codec_mask)(host_data, AbiStr::from(svc_name));
+                    if !after_mask.is_empty() {
+                        return AbiOutcome::Err(AbiError::internal(format!(
+                            "expected empty codec mask after unpublish, got {after_mask:?}"
+                        )));
                     }
-                    AbiStatus::Ok
+                    AbiOutcome::Ok(())
                 }
-                other => AbiStatus::err(
-                    "test/call-failed",
-                    format!("expected AbiBytesResult::Ok, got {other:?}"),
-                ),
+                other => AbiOutcome::Err(AbiError::internal(format!(
+                    "expected AbiOutcome::Ok, got {other:?}"
+                ))),
             }
         })
     }
@@ -3978,14 +3353,19 @@ mod tests {
     async fn stabby_instance_portable_service_provide_call_and_unpublish_roundtrip() {
         let executor = Arc::new(StabbyExecutor {
             library: Arc::new(StabbyLoadedLibrary {
-                type_report_cache: AbiTypeReportCache::new(),
-                descriptor: AbiPluginDescriptor {
+                _type_report_cache: AbiTypeReportCache::new(),
+                entry: StabbyPluginEntry {
                     abi_version: ABI_VERSION,
-                    flags: 0,
-                    name: StabbyString::from("test.stabby.portable_roundtrip".to_owned()),
-                    inject: StabbyVec::new(),
-                    prepare: noop_prepare,
+                    descriptor: noop_descriptor,
                     apply: portable_roundtrip_apply,
+                },
+                descriptor: AbiPluginDescriptor {
+                    name: AbiStr::from("test.stabby.portable_roundtrip"),
+                    version: AbiStr::from("0.1.0"),
+                    inject: StabbyVec::new(),
+                    permissions: AbiStr::from(""),
+                    locales: AbiStr::from(""),
+                    flags: 0,
                 },
                 library: None,
                 preloaded_runtime: None,
@@ -3994,6 +3374,8 @@ mod tests {
                 path: PathBuf::new(),
             }),
             native_abi_table: Arc::new(NativeAbiTable::new()),
+            authority: None,
+            container_dirs: None,
         });
 
         let root = CoreContext::new();
@@ -4008,11 +3390,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_provide_service_rejects_invalid_codec_masks() {
+    async fn host_provide_service_rejects_empty_codec_mask() {
         let root = CoreContext::new();
         let captured = Arc::new(Mutex::new(None));
         let plugin = ForeignPlugin::new(
-            "test.stabby.provide_invalid_codec_mask",
+            "test.stabby.provide_empty_codec_mask",
             Arc::new(CaptureExecutor(Arc::clone(&captured))),
         );
         let input = Plugin::prepare(&plugin, ()).unwrap();
@@ -4027,27 +3409,21 @@ mod tests {
 
         let bridge = make_dummy_bridge(context, "test.dummy.provide");
         let host_data = Arc::as_ptr(&bridge) as *mut c_void;
-        let service_name = b"test.service.invalid_mask";
 
-        for invalid_mask in [0u8, 0x10, 0x11, 0x80, 0xFF] {
-            let res = host_provide_service(
-                host_data,
-                service_name.as_ptr(),
-                service_name.len(),
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                None,
-                invalid_mask,
-                std::ptr::null_mut(),
-                Some(echo_portable_dispatch),
-                Some(noop_drop_state),
-            );
-            assert!(
-                matches!(res.status, AbiStatus::Err { .. }),
-                "mask {invalid_mask:#04x} should return AbiStatus::Err, got {:?}",
-                res.status
-            );
-        }
+        let res = host_provide_service(
+            host_data,
+            AbiStr::from("test.service.invalid_mask"),
+            ContractFingerprint::from_schema("test"),
+            StabbyOption::None(),
+            AbiOwnedPtr::null(),
+            CodecMask::EMPTY,
+            AbiOwnedPtr::null(),
+            Some(echo_portable_dispatch),
+        );
+        assert!(
+            matches!(res, AbiOutcome::Err(_)),
+            "empty codec mask should return AbiOutcome::Err, got {res:?}"
+        );
 
         drop(bridge);
         handle.dispose().await.unwrap();
@@ -4057,7 +3433,6 @@ mod tests {
     fn sharded_generational_slab_rejects_stale_tokens_and_handles_concurrent_access() {
         let slab: Arc<ShardedGenerationalSlab<u64>> = Arc::new(ShardedGenerationalSlab::new());
 
-        // 1. Single-slot UAF / stale-token / double-take rejection across generation bump.
         let tok1 = slab.insert(101).expect("insert 1");
         assert_ne!(tok1, 0);
         let (shard1, slot1, gen1) = ShardedGenerationalSlab::<u64>::unpack_token(tok1);
@@ -4065,7 +3440,6 @@ mod tests {
         assert_eq!(slab.take(tok1), Some(101));
         assert_eq!(slab.take(tok1), None, "double-take must return None");
 
-        // Force reuse of the same shard & slot by inserting across all shards.
         let mut tokens = Vec::new();
         let mut reused_token = None;
         for i in 0..(AROUND_NUM_SHARDS * 2) {
@@ -4078,7 +3452,6 @@ mod tests {
             tokens.push(t);
         }
         assert!(reused_token.is_some(), "slot must be reused from free_list");
-        // Stale token from gen1 MUST NOT touch the live gen2 entry!
         assert_eq!(
             slab.take(tok1),
             None,
@@ -4088,7 +3461,6 @@ mod tests {
             assert!(slab.take(t).is_some());
         }
 
-        // 2. Concurrent multi-threaded insert/take across all 64 shards.
         let handles: Vec<_> = (0..8)
             .map(|tid| {
                 let slab = Arc::clone(&slab);
@@ -4107,228 +3479,189 @@ mod tests {
         }
     }
 
-#[tokio::test]
-async fn stabby_vtable_scope_realm_handles_and_toctou_event_codec_changed_error() {
-    extern "C" fn noop_prepare(_cfg_ptr: *const u8, _cfg_len: usize) -> AbiStatus {
-        AbiStatus::Ok
-    }
+    #[tokio::test]
+    async fn stabby_vtable_scope_realm_handles_and_toctou_event_codec_changed_error() {
+        extern "C" fn scope_realm_and_event_apply(
+            host: AbiHostContext,
+            _cfg: AbiBytes,
+        ) -> AbiFuture<()> {
+            let vtable = unsafe { &*host.vtable };
+            let event = "inv.stabby.toctou";
 
-    extern "C" fn scope_realm_and_event_apply(
-        host: AbiHostContext,
-        _cfg_ptr: *const u8,
-        _cfg_len: usize,
-    ) -> DynFuture<'static, AbiStatus> {
-        let vtable = unsafe { &*host.vtable };
-        let event = b"inv.stabby.toctou";
-
-        // 1. Check live event_codec_mask via vtable -> must be CBOR | JSON (no RKYV).
-        let mask = (vtable.event_codec_mask)(host.host_data, event.as_ptr(), event.len());
-        let expected_mask = c_abi_v1::CODEC_BIT_CBOR | c_abi_v1::CODEC_BIT_JSON;
-        if mask != expected_mask {
-            return into_status_future(async move {
-                AbiStatus::err(
-                    "test/bad-event-mask",
-                    format!("expected {expected_mask:#04x}, got {mask:#04x}"),
-                )
-            });
-        }
-
-        // 2. Exercise cross-ABI Scope + ServiceRealm handle derivation & drop_handle.
-        let realm_res = (vtable.new_service_realm)(host.host_data);
-        let realm_handle = match realm_res.status {
-            AbiStatus::Ok if realm_res.handle_id != 0 => realm_res.handle_id,
-            other => {
-                return into_status_future(async move {
-                    AbiStatus::err("test/realm-failed", format!("new_service_realm failed: {other:?}"))
-                });
+            let mask = (vtable.event_codec_mask)(host.host_data, AbiStr::from(event));
+            let expected_mask = CodecMask::from_codec(WireCodec::Cbor).union(CodecMask::from_codec(WireCodec::Json));
+            if mask != expected_mask {
+                return AbiFuture::err(AbiError::internal(format!(
+                    "expected {expected_mask:?}, got {mask:?}"
+                )));
             }
-        };
 
-        let svc_name = b"inv.isolated.svc";
-        let isolated_ctx =
-            (vtable.with_isolated_service)(host.host_data, svc_name.as_ptr(), svc_name.len());
-        if isolated_ctx.host_data.is_null() {
-            return into_status_future(async {
-                AbiStatus::err(
-                    "test/isolated-failed",
-                    "with_isolated_service returned null".to_owned(),
-                )
-            });
-        }
-        drop(isolated_ctx);
-
-        let mapping = AbiRealmMapping {
-            name_ptr: svc_name.as_ptr(),
-            name_len: svc_name.len(),
-            realm_handle,
-        };
-        let multi_realm_ctx = (vtable.with_service_realms)(host.host_data, &mapping, 1);
-        if multi_realm_ctx.host_data.is_null() {
-            return into_status_future(async {
-                AbiStatus::err(
-                    "test/multi-realm-failed",
-                    "with_service_realms returned null".to_owned(),
-                )
-            });
-        }
-        drop(multi_realm_ctx);
-
-        let scope_res = (vtable.scope)(host.host_data);
-        let scope_handle = match scope_res.status {
-            AbiStatus::Ok if scope_res.handle_id != 0 => scope_res.handle_id,
-            other => {
-                return into_status_future(async move {
-                    AbiStatus::err("test/scope-failed", format!("scope failed: {other:?}"))
-                });
-            }
-        };
-        let child_ctx = (vtable.with_child_scope)(host.host_data);
-        if child_ctx.host_data.is_null() {
-            return into_status_future(async {
-                AbiStatus::err(
-                    "test/child-scope-failed",
-                    "with_child_scope returned null".to_owned(),
-                )
-            });
-        }
-        let child_scope_res = (vtable.scope)(child_ctx.host_data);
-        let child_scope_handle = match child_scope_res.status {
-            AbiStatus::Ok if child_scope_res.handle_id != 0 && child_scope_res.handle_id != scope_handle => {
-                child_scope_res.handle_id
-            }
-            other => {
-                return into_status_future(async move {
-                    AbiStatus::err(
-                        "test/child-scope-handle",
-                        format!("child scope handle invalid: {other:?}"),
-                    )
-                });
-            }
-        };
-        let _ = (vtable.drop_handle)(
-            child_ctx.host_data,
-            c_abi_v1::HANDLE_KIND_SCOPE,
-            child_scope_handle,
-        );
-        drop(child_ctx);
-
-        // Drop handles and verify stale realm handle is rejected by with_service_realms.
-        let _ = (vtable.drop_handle)(
-            host.host_data,
-            c_abi_v1::HANDLE_KIND_SCOPE,
-            scope_handle,
-        );
-        let _ = (vtable.drop_handle)(
-            host.host_data,
-            c_abi_v1::HANDLE_KIND_SERVICE_REALM,
-            realm_handle,
-        );
-        let stale_ctx = (vtable.with_service_realms)(host.host_data, &mapping, 1);
-        if !stale_ctx.host_data.is_null() {
-            drop(stale_ctx);
-            return into_status_future(async {
-                AbiStatus::err(
-                    "test/stale-realm-accepted",
-                    "dropped realm handle must be rejected".to_owned(),
-                )
-            });
-        }
-
-        // 3. Emit RKYV -> must return ERR_CODE_EVENT_CODEC_CHANGED; retry JSON -> Ok.
-        let rkyv_fut = (vtable.emit_event)(
-            host.host_data,
-            event.as_ptr(),
-            event.len(),
-            0,
-            c_abi_v1::CODEC_RKYV,
-            b"bad".as_ptr(),
-            3,
-            0u8,
-            0u64,
-        );
-        let json_payload = br#"{"retried":true}"#;
-        let json_fut = (vtable.emit_event)(
-            host.host_data,
-            event.as_ptr(),
-            event.len(),
-            0,
-            c_abi_v1::CODEC_JSON,
-            json_payload.as_ptr(),
-            json_payload.len(),
-            0u8,
-            0u64,
-        );
-        struct SendHost(#[allow(dead_code)] AbiHostContext);
-        unsafe impl Send for SendHost {}
-        let _keep_host = SendHost(host);
-
-        into_status_future(async move {
-            let _keep_host = _keep_host;
-            match rkyv_fut.await {
-                AbiStatus::Err { code, .. }
-                    if code.as_str() == c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED => {}
+            let realm_handle = match (vtable.new_service_realm)(host.host_data) {
+                AbiOutcome::Ok(id) if id != 0 => id,
                 other => {
-                    return AbiStatus::err(
-                        "test/expected-codec-changed",
-                        format!("expected cordis/event-codec-changed, got {other:?}"),
-                    );
+                    return AbiFuture::err(AbiError::internal(format!(
+                        "new_service_realm failed: {other:?}"
+                    )));
                 }
+            };
+
+            let svc_name = "inv.isolated.svc";
+            let isolated_ctx = match host.with_isolated_service(AbiStr::from(svc_name)) {
+                AbiOutcome::Ok(c) if !c.is_null() => c,
+                _ => {
+                    return AbiFuture::err(AbiError::internal("with_isolated_service failed"));
+                }
+            };
+            drop(isolated_ctx);
+
+            let mut mappings = StabbyVec::new();
+            mappings.push(AbiRealmMapping {
+                service_name: AbiStr::from(svc_name),
+                realm_handle,
+            });
+            let multi_realm_ctx = match host.with_service_realms(mappings) {
+                AbiOutcome::Ok(c) if !c.is_null() => c,
+                _ => {
+                    return AbiFuture::err(AbiError::internal("with_service_realms failed"));
+                }
+            };
+            drop(multi_realm_ctx);
+
+            let scope_handle = match (vtable.scope)(host.host_data) {
+                AbiOutcome::Ok(id) if id != 0 => id,
+                other => {
+                    return AbiFuture::err(AbiError::internal(format!("scope failed: {other:?}")));
+                }
+            };
+            let child_ctx = match host.with_child_scope() {
+                AbiOutcome::Ok(c) if !c.is_null() => c,
+                _ => {
+                    return AbiFuture::err(AbiError::internal("with_child_scope failed"));
+                }
+            };
+            let child_scope_handle = match (vtable.scope)(child_ctx.host_data) {
+                AbiOutcome::Ok(id) if id != 0 && id != scope_handle => id,
+                other => {
+                    return AbiFuture::err(AbiError::internal(format!(
+                        "child scope handle invalid: {other:?}"
+                    )));
+                }
+            };
+            (vtable.drop_handle)(
+                child_ctx.host_data,
+                c_abi_v1::HANDLE_KIND_SCOPE,
+                child_scope_handle,
+            );
+            drop(child_ctx);
+
+            (vtable.drop_handle)(host.host_data, c_abi_v1::HANDLE_KIND_SCOPE, scope_handle);
+            (vtable.drop_handle)(
+                host.host_data,
+                c_abi_v1::HANDLE_KIND_SERVICE_REALM,
+                realm_handle,
+            );
+            let mut stale_mappings = StabbyVec::new();
+            stale_mappings.push(AbiRealmMapping {
+                service_name: AbiStr::from(svc_name),
+                realm_handle,
+            });
+            if matches!(host.with_service_realms(stale_mappings), AbiOutcome::Ok(_)) {
+                return AbiFuture::err(AbiError::internal(
+                    "dropped realm handle must be rejected",
+                ));
             }
-            json_fut.await
-        })
-    }
 
-    let root = CoreContext::new();
-    let seen = Arc::new(AtomicUsize::new(0));
-    let seen_cb = Arc::clone(&seen);
-    let _reg = root
-        .on_wire_with(
-            "inv.stabby.toctou",
-            c_abi_v1::CODEC_BIT_CBOR | c_abi_v1::CODEC_BIT_JSON,
-            cordis_core::event::observer(move |_ctx, payload: cordis_core::event::OpaqueWirePayload| {
-                let seen = Arc::clone(&seen_cb);
-                async move {
-                    if payload.codec == c_abi_v1::CODEC_BIT_JSON
-                        && payload.bytes.as_slice() == br#"{"retried":true}"#
-                    {
-                        seen.fetch_add(1, Ordering::SeqCst);
+            let rkyv_fut = (vtable.emit_event)(
+                host.host_data,
+                AbiStr::from(event),
+                false,
+                WireCodec::Rkyv,
+                AbiBytes::from_slice(b"bad"),
+                StabbyOption::None(),
+            );
+            let json_payload = br#"{"retried":true}"#;
+            let json_fut = (vtable.emit_event)(
+                host.host_data,
+                AbiStr::from(event),
+                false,
+                WireCodec::Json,
+                AbiBytes::from_slice(json_payload),
+                StabbyOption::None(),
+            );
+
+            AbiFuture::new(async move {
+                let _keep_host = host;
+                match rkyv_fut.await {
+                    AbiOutcome::Err(err)
+                        if err.code.as_str() == c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED => {}
+                    other => {
+                        return AbiOutcome::Err(AbiError::internal(format!(
+                            "expected cordis/event-codec-changed, got {other:?}"
+                        )));
                     }
-                    Ok::<(), std::convert::Infallible>(())
                 }
+                json_fut.await
+            })
+        }
+
+        let root = CoreContext::new();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_cb = Arc::clone(&seen);
+        let _reg = root
+            .on_wire_with(
+                "inv.stabby.toctou",
+                cordis_core::WireCodecMask::from(CodecMask::from_codec(WireCodec::Cbor).union(CodecMask::from_codec(WireCodec::Json))),
+                cordis_core::event::observer(
+                    move |_ctx, payload: cordis_core::event::OpaqueWirePayload| {
+                        let seen = Arc::clone(&seen_cb);
+                        async move {
+                            if payload.codec == cordis_core::WireCodecId::from(WireCodec::Json)
+                                && payload.bytes.as_slice() == br#"{"retried":true}"#
+                            {
+                                seen.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Ok::<(), std::convert::Infallible>(())
+                        }
+                    },
+                ),
+                cordis_core::event::ListenerOptions::default(),
+            )
+            .expect("register polyglot listener");
+
+        let executor = Arc::new(StabbyExecutor {
+            library: Arc::new(StabbyLoadedLibrary {
+                _type_report_cache: AbiTypeReportCache::new(),
+                entry: StabbyPluginEntry {
+                    abi_version: ABI_VERSION,
+                    descriptor: noop_descriptor,
+                    apply: scope_realm_and_event_apply,
+                },
+                descriptor: AbiPluginDescriptor {
+                    name: AbiStr::from("inv.stabby.scope_realm"),
+                    version: AbiStr::from("0.1.0"),
+                    inject: StabbyVec::new(),
+                    permissions: AbiStr::from(""),
+                    locales: AbiStr::from(""),
+                    flags: 0,
+                },
+                library: None,
+                preloaded_runtime: None,
+                staged: None,
+                policy: StabbyUnloadPolicy::RetainMapping,
+                path: PathBuf::new(),
             }),
-            cordis_core::event::ListenerOptions::default(),
-        )
-        .expect("register polyglot listener");
-
-    let descriptor = AbiPluginDescriptor {
-        abi_version: ABI_VERSION,
-        flags: 0,
-        name: StabbyString::from("inv.stabby.scope_realm".to_owned()),
-        inject: StabbyVec::new(),
-        prepare: noop_prepare,
-        apply: scope_realm_and_event_apply,
-    };
-    let executor = Arc::new(StabbyExecutor {
-        library: Arc::new(StabbyLoadedLibrary {
-            type_report_cache: AbiTypeReportCache::new(),
-            descriptor,
-            library: None,
-            preloaded_runtime: None,
-            staged: None,
-            policy: StabbyUnloadPolicy::RetainMapping,
-            path: PathBuf::new(),
-        }),
-        native_abi_table: Arc::new(NativeAbiTable::new()),
-    });
-    let prepared = executor
-        .prepare_plugin(serde_json::json!({}))
-        .expect("prepare stabby plugin");
-    let handle = root
-        .spawn(prepared)
-        .await
-        .expect("stabby scope/realm/toctou plugin must succeed");
-    assert_eq!(seen.load(Ordering::SeqCst), 1);
-    handle.dispose().await.unwrap();
-}
-
+            native_abi_table: Arc::new(NativeAbiTable::new()),
+            authority: None,
+            container_dirs: None,
+        });
+        let prepared = executor
+            .prepare_plugin(serde_json::json!({}))
+            .expect("prepare stabby plugin");
+        let handle = root
+            .spawn(prepared)
+            .await
+            .expect("stabby scope/realm/toctou plugin must succeed");
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        handle.dispose().await.unwrap();
+    }
 }

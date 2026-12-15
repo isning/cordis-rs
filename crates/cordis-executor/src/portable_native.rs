@@ -235,6 +235,8 @@ where
 {
     let handler = Arc::new(handler);
     capability
+        .enter()
+        .map_err(|_| NativePortableEventError::StaleGeneration)?
         .on_portable_query(
             event_contract::<E>(),
             Arc::new(move |packet: ValuePacket| {
@@ -250,7 +252,6 @@ where
             }),
             options,
         )
-        .map_err(|_| NativePortableEventError::StaleGeneration)?
         .map_err(NativePortableEventError::Registration)
 }
 
@@ -266,6 +267,8 @@ where
 {
     let handler = Arc::new(handler);
     capability
+        .enter()
+        .map_err(|_| NativePortableEventError::StaleGeneration)?
         .on_portable_observer(
             event_contract::<E>(),
             Arc::new(move |packet: ValuePacket| {
@@ -278,7 +281,6 @@ where
             }),
             options,
         )
-        .map_err(|_| NativePortableEventError::StaleGeneration)?
         .map_err(NativePortableEventError::Registration)
 }
 
@@ -294,6 +296,8 @@ where
 {
     let handler = Arc::new(handler);
     capability
+        .enter()
+        .map_err(|_| NativePortableEventError::StaleGeneration)?
         .on_portable_mapper(
             event_contract::<E>(),
             Arc::new(move |packet: ValuePacket| {
@@ -308,7 +312,6 @@ where
             }),
             options,
         )
-        .map_err(|_| NativePortableEventError::StaleGeneration)?
         .map_err(NativePortableEventError::Registration)
 }
 
@@ -321,6 +324,8 @@ fn query_native<E: NativePortableEvent>(
     Box::pin(async move {
         let args = encoded?;
         let result = capability
+            .enter()
+            .map_err(|_| NativePortableEventError::StaleGeneration)?
             .query_portable(event_contract::<E>(), routing, args)
             .await
             .map_err(|_| NativePortableEventError::StaleGeneration)?
@@ -344,6 +349,8 @@ where
 {
     let handler = Arc::new(handler);
     capability
+        .enter()
+        .map_err(|_| NativePortableEventError::StaleGeneration)?
         .on_portable_around(
             event_contract::<E>(),
             Arc::new(move |packet: ValuePacket, next: PortableNext| {
@@ -368,7 +375,6 @@ where
             }),
             options,
         )
-        .map_err(|_| NativePortableEventError::StaleGeneration)?
         .map_err(NativePortableEventError::Registration)
 }
 
@@ -387,6 +393,8 @@ where
     Box::pin(async move {
         let args = encoded?;
         let output = capability
+            .enter()
+            .map_err(|_| NativePortableEventError::StaleGeneration)?
             .waterfall_portable(
                 event_contract::<E>(),
                 routing,

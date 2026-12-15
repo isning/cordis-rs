@@ -404,7 +404,7 @@ CORDIS_TEST_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg
     let _obs_reg = root
         .on_wire_with(
             "c.started",
-            0x0F,
+            cordis_core::WireCodecMask::from_bits(0x0F),
             observer(move |_, item: OpaqueWirePayload| {
                 let obs_clone = Arc::clone(&obs_clone);
                 async move {
@@ -601,7 +601,7 @@ async fn wasmtime_executor_auto_routes_core_wasm_c_abi_and_releases_stores() {
     let _obs_reg = root
         .on_wire_with(
             "corewasm.started",
-            0x0F,
+            cordis_core::WireCodecMask::from_bits(0x0F),
             observer(move |_, item: OpaqueWirePayload| {
                 let obs_clone = Arc::clone(&obs_clone);
                 async move {
@@ -741,7 +741,7 @@ async fn core_wasm_host_call_rejects_invalid_out_ptrs_before_emitting_event() {
     let _obs_reg = root
         .on_wire_with(
             "corewasm.should_not_emit",
-            0x0F,
+            cordis_core::WireCodecMask::from_bits(0x0F),
             observer(move |_, item: OpaqueWirePayload| {
                 let obs_clone = Arc::clone(&obs_clone);
                 async move {

@@ -27,7 +27,7 @@ pub enum WasmAllocationMode {
 /// Resource limits enforced on every Wasmtime [`Store`] instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WasmResourceLimits {
-    /// Maximum linear memory size per Store in bytes (default: 64 MiB).
+    /// Maximum linear memory size per Store in bytes (default: 2 MiB).
     pub max_memory_bytes: usize,
     /// Maximum table elements per Store (default: 10,000).
     pub max_table_elements: u32,
@@ -37,9 +37,9 @@ pub struct WasmResourceLimits {
     pub max_tables: usize,
     /// Maximum Wasm memories per Store (default: 4).
     pub max_memories: usize,
-    /// Optional per-Store fuel budget (default: `Some(10_000_000)`).
+    /// Optional per-Store fuel budget (default: `None`; epoch interruption active).
     pub fuel_budget: Option<u64>,
-    /// Optional async cooperative yield interval in fuel units (default: `Some(50_000)`).
+    /// Optional async cooperative yield interval in fuel units (default: `None`).
     pub fuel_async_yield_interval: Option<u64>,
     /// Optional epoch deadline in ticks (default: `Some(50)`).
     pub epoch_deadline_ticks: Option<u64>,
@@ -50,13 +50,13 @@ pub struct WasmResourceLimits {
 impl Default for WasmResourceLimits {
     fn default() -> Self {
         Self {
-            max_memory_bytes: 64 * 1024 * 1024,
+            max_memory_bytes: 2 * 1024 * 1024,
             max_table_elements: 10_000,
             max_instances: 16,
             max_tables: 16,
             max_memories: 4,
-            fuel_budget: Some(10_000_000),
-            fuel_async_yield_interval: Some(50_000),
+            fuel_budget: None,
+            fuel_async_yield_interval: None,
             epoch_deadline_ticks: Some(50),
             allocation_mode: WasmAllocationMode::OnDemand,
         }
@@ -406,6 +406,86 @@ impl ExecutorMetrics {
             drain_timeouts_total: self.drain_timeouts_total.load(Ordering::Relaxed),
             call_duration_us_total: self.call_duration_us_total.load(Ordering::Relaxed),
         }
+    }
+}
+
+/// Unified RAII execution guard combining [`CircuitPermit`] and shared
+/// [`ExecutorMetrics`] (`AP-37`).
+///
+/// Guarantees that every admitted plugin invocation records call count and
+/// latency, updates the circuit breaker on success/error/trap, and cleanly
+/// releases any half-open probe slot if dropped due to cancellation or panic.
+#[derive(Debug)]
+pub struct ExecutionGuard<'a> {
+    permit: Option<CircuitPermit<'a>>,
+    metrics: std::sync::Arc<ExecutorMetrics>,
+    started_at: Instant,
+    recorded: bool,
+}
+
+impl<'a> ExecutionGuard<'a> {
+    /// Creates a metrics-only execution guard without an attached circuit breaker.
+    pub fn metrics_only(metrics: std::sync::Arc<ExecutorMetrics>) -> ExecutionGuard<'static> {
+        ExecutionGuard {
+            permit: None,
+            metrics,
+            started_at: Instant::now(),
+            recorded: false,
+        }
+    }
+
+    /// Admits one plugin execution through `breaker` and binds it to `metrics`.
+    pub fn acquire(
+        breaker: &'a CircuitBreaker,
+        metrics: std::sync::Arc<ExecutorMetrics>,
+    ) -> Result<Self, CircuitBreakerOpen> {
+        let permit = breaker.acquire_permit()?;
+        Ok(Self {
+            permit: Some(permit),
+            metrics,
+            started_at: Instant::now(),
+            recorded: false,
+        })
+    }
+
+    /// Completes the execution as a success, updating metrics and closing/resetting the breaker.
+    pub fn finish_ok(mut self) {
+        self.recorded = true;
+        self.metrics.record_call(self.started_at.elapsed());
+        if let Some(permit) = self.permit.take() {
+            permit.record_success();
+        }
+    }
+
+    /// Completes the execution as a structured plugin error (does not trip the trap breaker).
+    pub fn finish_error(mut self) {
+        self.recorded = true;
+        self.metrics.record_call(self.started_at.elapsed());
+        self.metrics.record_error();
+        if let Some(permit) = self.permit.take() {
+            permit.record_success();
+        }
+    }
+
+    /// Completes the execution as a trap, timeout, or panic, tripping the breaker as configured.
+    pub fn finish_trap(mut self) -> CircuitBreakerState {
+        self.recorded = true;
+        self.metrics.record_call(self.started_at.elapsed());
+        self.metrics.record_trap();
+        if let Some(permit) = self.permit.take() {
+            permit.record_failure()
+        } else {
+            CircuitBreakerState::Closed
+        }
+    }
+}
+
+impl Drop for ExecutionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.recorded {
+            self.metrics.record_call(self.started_at.elapsed());
+        }
+        // `self.permit` drops automatically, releasing any half-open probe slot on cancel/panic.
     }
 }
 

@@ -5,22 +5,22 @@
 //! `cordis_free`, `cordis_plugin_entry`, plus optional
 //! `cordis_service_dispatch`) and bridges them into `cordis-core` as standard
 //! Fibers using universal `CBOR`/`JSON` codec negotiation.
+//!
+//! Supports sharing a single [`Arc<LoadedCAbiLibrary>`] across multiple
+//! [`CAbiInstance`]s (1 staging + 1 `dlopen`, `DR2-C2` / `AP-38`).
 
-use std::any::Any;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use cordis_core::event::Routing;
-use cordis_core::service::{
-    PortableServiceError, PortableServiceFailure, ServiceName,
-};
+use cordis_core::event::{DispatchError, OpaqueWirePayload, Routing, WireBytes};
+use cordis_core::service::{PortableServiceError, PortableServiceFailure, ServiceName};
 use cordis_core::{InjectSpec, Plugin, PreparedChange, PreparedPlugin};
 use cordis_plugin_abi::c_abi_v1::{
     OP_CALL_SERVICE, OP_EMIT_EVENT, OP_LOG, OP_PROVIDE_SERVICE, STATUS_CODEC_UNSUPPORTED,
-    STATUS_INTERNAL_ERROR, STATUS_INVALID_ARGUMENT, STATUS_OK, STATUS_UNAVAILABLE, SYMBOL_ALLOC,
+    STATUS_INTERNAL, STATUS_INVALID_ARG, STATUS_OK, STATUS_UNAVAILABLE, SYMBOL_ALLOC,
     SYMBOL_ENTRY, SYMBOL_FREE, SYMBOL_SERVICE_DISPATCH,
 };
 use libloading::Library;
@@ -29,14 +29,15 @@ use thiserror::Error;
 
 use crate::dual_lane::{
     CodecId, CodecRequest, CodecResponse, CodecServiceError, CodecSet, MAX_HOST_HANDLES_PER_PLUGIN,
-    MAX_PORTABLE_PAYLOAD_BYTES, bind_codec_service, decode_cbor_bounded,
+    MAX_PORTABLE_PAYLOAD_BYTES, RetainedServicePublication, bind_codec_service, decode_cbor_bounded,
     default_portable_contract, provide_codec_service,
 };
 use crate::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
 };
-use crate::library_staging::{StagedLibrary, stage_dynamic_library};
-use cordis_core::event::{DispatchError, OpaqueWirePayload, WireBytes};
+use crate::library_staging::{
+    NativeLibraryLoader, NativeUnloadPolicy, StagePolicy, StagedFileLease,
+};
 
 /// Function signature for guest allocator `cordis_alloc`.
 pub type CordisAllocFn = unsafe extern "C" fn(len: usize) -> *mut u8;
@@ -50,7 +51,7 @@ pub type CordisFreeFn = unsafe extern "C" fn(ptr: *mut u8, len: usize);
 /// background threads, or invoke `host_call` on it after `cordis_plugin_entry`
 /// returns.
 pub type CordisPluginEntryFn =
-    unsafe extern "C" fn(host_ctx: *mut c_void, cfg_ptr: *const u8, cfg_len: usize) -> i32;
+    unsafe extern "C" fn(host_ctx: *mut c_void, cfg_ptr: *const u8, cfg_len: usize) -> u32;
 /// Function signature for optional guest service dispatch `cordis_service_dispatch`.
 pub type CordisServiceDispatchFn = unsafe extern "C" fn(
     svc_ptr: *const u8,
@@ -60,7 +61,7 @@ pub type CordisServiceDispatchFn = unsafe extern "C" fn(
     req_len: usize,
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
-) -> i32;
+) -> u32;
 /// Function signature for host callback `cordis_host_call`.
 pub type CordisHostCallFn = unsafe extern "C" fn(
     host_ctx: *mut c_void,
@@ -69,19 +70,13 @@ pub type CordisHostCallFn = unsafe extern "C" fn(
     req_len: usize,
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
-) -> i32;
+) -> u32;
 
 /// C-compatible host context pointer passed as `host_ctx` to
 /// `cordis_plugin_entry`.
 ///
 /// C plugins cast `host_ctx` to `CordisHostContext*` and invoke
 /// `ctx->host_call(host_ctx, op, req_ptr, req_len, &out_ptr, &out_len)`.
-///
-/// # Lifetime
-/// `host_ctx` is strictly borrowed for the synchronous duration of
-/// `cordis_plugin_entry` and becomes invalid as soon as `cordis_plugin_entry`
-/// returns; guests must never store it for later use or invoke it from
-/// background threads.
 #[repr(C)]
 pub struct CordisHostContext {
     /// Host callback entrypoint (`cordis_host_call`).
@@ -90,16 +85,8 @@ pub struct CordisHostContext {
     pub user_data: *mut c_void,
 }
 
-/// Unload policy for native C shared libraries.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CAbiUnloadPolicy {
-    /// Retain the OS mapping for process lifetime to avoid unsafe `dlclose`
-    /// hazards.
-    #[default]
-    RetainMapping,
-    /// Unload the `Library` handle when the last generation drops.
-    UnloadOnDrop,
-}
+/// Unload policy for native C shared libraries (aliased to [`NativeUnloadPolicy`]).
+pub type CAbiUnloadPolicy = NativeUnloadPolicy;
 
 /// Structured error returned when loading, validating, or activating a C ABI
 /// shared library plugin.
@@ -129,7 +116,7 @@ pub enum CAbiLoadError {
         /// Plugin name.
         name: String,
         /// Status code returned by `cordis_plugin_entry`.
-        status: i32,
+        status: u32,
     },
     /// Guest panicked or trapped across the C ABI boundary.
     #[error("C plugin `{name}` trapped: {detail}")]
@@ -141,6 +128,62 @@ pub enum CAbiLoadError {
     },
 }
 
+/// Shared loaded C ABI dynamic library handle that can be reused across
+/// multiple [`CAbiInstance`]s with 1 staging and 1 `dlopen` (`AP-38` / `DR2-C2`).
+pub struct LoadedCAbiLibrary {
+    // Drop `library` before `staged_lease` so `dlclose` completes before the
+    // staged copy is removed under `UnloadOnDrop`.
+    library: Option<Library>,
+    staged_lease: Arc<StagedFileLease>,
+    unload_policy: CAbiUnloadPolicy,
+    alloc: CordisAllocFn,
+    free: CordisFreeFn,
+    entry: CordisPluginEntryFn,
+    service_dispatch: Option<CordisServiceDispatchFn>,
+}
+
+// SAFETY: Resolved C function pointers and `Library` stay valid while
+// `LoadedCAbiLibrary` is held (or retained under `RetainMapping`).
+unsafe impl Send for LoadedCAbiLibrary {}
+unsafe impl Sync for LoadedCAbiLibrary {}
+
+impl std::fmt::Debug for LoadedCAbiLibrary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedCAbiLibrary")
+            .field("staged_path", &self.staged_lease.path())
+            .field("unload_policy", &self.unload_policy)
+            .field("has_service_dispatch", &self.service_dispatch.is_some())
+            .finish()
+    }
+}
+
+impl Drop for LoadedCAbiLibrary {
+    fn drop(&mut self) {
+        NativeLibraryLoader::finalize_drop(
+            self.library.take(),
+            &self.staged_lease,
+            self.unload_policy,
+        );
+    }
+}
+
+impl LoadedCAbiLibrary {
+    /// Returns the staged or immutable filesystem path loaded by the OS loader.
+    pub fn staged_path(&self) -> &Path {
+        self.staged_lease.path()
+    }
+
+    /// Returns the underlying shared [`StagedFileLease`].
+    pub fn staged_lease(&self) -> &Arc<StagedFileLease> {
+        &self.staged_lease
+    }
+
+    /// Returns whether the library exported the optional `cordis_service_dispatch` symbol.
+    pub fn has_service_dispatch(&self) -> bool {
+        self.service_dispatch.is_some()
+    }
+}
+
 /// Definition describing a native C ABI `.so` plugin to load into Cordis.
 #[derive(Clone, Debug)]
 pub struct CAbiDefinition {
@@ -148,10 +191,14 @@ pub struct CAbiDefinition {
     pub name: String,
     /// Path to the compiled C `.so` / `.dylib` / `.dll`.
     pub library_path: PathBuf,
+    /// Optional preloaded shared library reused across multiple instances (`AP-38`).
+    pub preloaded_library: Option<Arc<LoadedCAbiLibrary>>,
     /// Optional serialized JSON config bytes passed to `cordis_plugin_entry`.
     pub config_bytes: Vec<u8>,
     /// Declared `cordis-core` Service injection dependencies.
     pub inject: InjectSpec,
+    /// Library staging policy before `dlopen`.
+    pub stage_policy: StagePolicy,
     /// OS dynamic library unload policy.
     pub unload_policy: CAbiUnloadPolicy,
 }
@@ -162,8 +209,23 @@ impl CAbiDefinition {
         Self {
             name: name.into(),
             library_path: library_path.as_ref().to_path_buf(),
+            preloaded_library: None,
             config_bytes: Vec::new(),
             inject: InjectSpec::none(),
+            stage_policy: StagePolicy::default(),
+            unload_policy: CAbiUnloadPolicy::default(),
+        }
+    }
+
+    /// Create a [`CAbiDefinition`] reusing an already-loaded shared [`Arc<LoadedCAbiLibrary>`].
+    pub fn from_loaded(name: impl Into<String>, library: Arc<LoadedCAbiLibrary>) -> Self {
+        Self {
+            name: name.into(),
+            library_path: library.staged_path().to_path_buf(),
+            preloaded_library: Some(library),
+            config_bytes: Vec::new(),
+            inject: InjectSpec::none(),
+            stage_policy: StagePolicy::default(),
             unload_policy: CAbiUnloadPolicy::default(),
         }
     }
@@ -180,6 +242,12 @@ impl CAbiDefinition {
         self
     }
 
+    /// Override the library staging policy.
+    pub fn with_stage_policy(mut self, policy: StagePolicy) -> Self {
+        self.stage_policy = policy;
+        self
+    }
+
     /// Override the OS library unload policy.
     pub fn with_unload_policy(mut self, policy: CAbiUnloadPolicy) -> Self {
         self.unload_policy = policy;
@@ -187,26 +255,10 @@ impl CAbiDefinition {
     }
 }
 
-struct LoadedCAbiLibrary {
-    // Drop `_library` before `_staged` so `dlclose` completes before the
-    // staged copy is removed under `UnloadOnDrop`.
-    _library: Option<Library>,
-    _staged: Option<StagedLibrary>,
-    alloc: CordisAllocFn,
-    free: CordisFreeFn,
-    entry: CordisPluginEntryFn,
-    service_dispatch: Option<CordisServiceDispatchFn>,
-}
-
-// SAFETY: Resolved C function pointers and `Library` stay valid while
-// `LoadedCAbiLibrary` is held (or leaked under `RetainMapping`).
-unsafe impl Send for LoadedCAbiLibrary {}
-unsafe impl Sync for LoadedCAbiLibrary {}
-
 /// Parse codec names from a `c_abi_v1` JSON registration descriptor.
 pub(crate) fn parse_c_abi_codec_set(
     names: Option<&[serde_json::Value]>,
-) -> Result<CodecSet, i32> {
+) -> Result<CodecSet, u32> {
     let Some(list) = names else {
         return Ok(CodecSet::polyglot_default());
     };
@@ -230,12 +282,12 @@ pub(crate) fn parse_c_abi_codec_set(
 pub(crate) fn encode_json_value_for_codec(
     value: &serde_json::Value,
     codec: CodecId,
-) -> Result<Vec<u8>, i32> {
+) -> Result<Vec<u8>, u32> {
     match codec {
-        CodecId::Json => serde_json::to_vec(value).map_err(|_| STATUS_INVALID_ARGUMENT),
+        CodecId::Json => serde_json::to_vec(value).map_err(|_| STATUS_INVALID_ARG),
         CodecId::Cbor => {
             let mut out = Vec::new();
-            ciborium::into_writer(value, &mut out).map_err(|_| STATUS_INVALID_ARGUMENT)?;
+            ciborium::into_writer(value, &mut out).map_err(|_| STATUS_INVALID_ARG)?;
             Ok(out)
         }
         CodecId::Rkyv | CodecId::Postcard => Err(STATUS_CODEC_UNSUPPORTED),
@@ -243,7 +295,7 @@ pub(crate) fn encode_json_value_for_codec(
 }
 
 /// Map a [`PortableServiceError`] to the most specific `c_abi_v1` status code.
-pub(crate) fn portable_service_error_to_status(err: &PortableServiceError) -> i32 {
+pub(crate) fn portable_service_error_to_status(err: &PortableServiceError) -> u32 {
     match err {
         PortableServiceError::StaleGeneration
         | PortableServiceError::Unavailable { .. }
@@ -254,21 +306,23 @@ pub(crate) fn portable_service_error_to_status(err: &PortableServiceError) -> i3
         | PortableServiceError::ExecutionDomainReentryUnsupported { .. } => STATUS_UNAVAILABLE,
         PortableServiceError::ContractMismatch { .. }
         | PortableServiceError::InvalidPacket(_)
-        | PortableServiceError::CapabilityClaim(_) => STATUS_INVALID_ARGUMENT,
-        PortableServiceError::Provider(_)
-        | PortableServiceError::ProviderPanicked { .. }
-        | _ => STATUS_INTERNAL_ERROR,
+        | PortableServiceError::CapabilityClaim(_) => STATUS_INVALID_ARG,
+        PortableServiceError::Provider(_) | PortableServiceError::ProviderPanicked { .. } | _ => {
+            STATUS_INTERNAL
+        }
     }
 }
 
 /// Map a [`CodecServiceError`] to the most specific `c_abi_v1` status code.
-pub(crate) fn codec_service_error_to_status(err: &CodecServiceError) -> i32 {
+pub(crate) fn codec_service_error_to_status(err: &CodecServiceError) -> u32 {
     match err {
         CodecServiceError::Negotiation(_) | CodecServiceError::ResponseCodecMismatch { .. } => {
             STATUS_CODEC_UNSUPPORTED
         }
         CodecServiceError::Service(inner) => portable_service_error_to_status(inner),
-        CodecServiceError::MalformedEnvelope { .. } => STATUS_INTERNAL_ERROR,
+        CodecServiceError::MalformedEnvelope { .. } | CodecServiceError::EncodeFailed { .. } => {
+            STATUS_INTERNAL
+        }
     }
 }
 
@@ -277,41 +331,35 @@ pub(crate) fn codec_service_error_to_status(err: &CodecServiceError) -> i32 {
 pub(crate) fn decode_codec_bytes_to_json(
     codec: CodecId,
     bytes: &[u8],
-) -> Result<serde_json::Value, i32> {
+) -> Result<serde_json::Value, u32> {
     match codec {
-        CodecId::Json => serde_json::from_slice(bytes).map_err(|_| STATUS_INTERNAL_ERROR),
-        CodecId::Cbor => decode_cbor_bounded(bytes).map_err(|_| STATUS_INTERNAL_ERROR),
+        CodecId::Json => serde_json::from_slice(bytes).map_err(|_| STATUS_INTERNAL),
+        CodecId::Cbor => decode_cbor_bounded(bytes).map_err(|_| STATUS_INTERNAL),
         CodecId::Rkyv | CodecId::Postcard => Err(STATUS_CODEC_UNSUPPORTED),
     }
 }
 
 /// Shared host-side `c_abi_v1` operation dispatcher used by both native C
 /// `.so` plugins and Core Wasm modules.
-///
-/// Async core dispatcher for `c_abi_v1` host ops (`OP_PROVIDE_SERVICE`,
-/// `OP_CALL_SERVICE`, `OP_EMIT_EVENT`, `OP_LOG`), used directly by Core Wasm
-/// `func_wrap_async` and via `Handle::block_on` on a `spawn_blocking` thread
-/// for native C ABI plugins.
 pub(crate) async fn dispatch_c_abi_host_op_async<A, F>(
     context: &ForeignContext,
-    retained: &Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
     op: u32,
     req_bytes: &[u8],
     authorize: A,
     register_service: F,
-) -> Result<Vec<u8>, i32>
+) -> Result<Vec<u8>, u32>
 where
-    A: FnOnce(&str, &str) -> Result<(), i32>,
-    F: FnOnce(&str, CodecSet) -> Result<(), i32>,
+    A: FnOnce(&str, &str) -> Result<(), u32>,
+    F: FnOnce(&str, CodecSet) -> Result<(), u32>,
 {
     match op {
         OP_PROVIDE_SERVICE => {
             let req: serde_json::Value =
-                serde_json::from_slice(req_bytes).map_err(|_| STATUS_INVALID_ARGUMENT)?;
+                serde_json::from_slice(req_bytes).map_err(|_| STATUS_INVALID_ARG)?;
             let service = req
                 .get("service")
                 .and_then(|v| v.as_str())
-                .ok_or(STATUS_INVALID_ARGUMENT)?;
+                .ok_or(STATUS_INVALID_ARG)?;
             authorize("service:provide", service)?;
             let codecs = parse_c_abi_codec_set(
                 req.get("codecs")
@@ -323,11 +371,11 @@ where
         }
         OP_CALL_SERVICE => {
             let req: serde_json::Value =
-                serde_json::from_slice(req_bytes).map_err(|_| STATUS_INVALID_ARGUMENT)?;
+                serde_json::from_slice(req_bytes).map_err(|_| STATUS_INVALID_ARG)?;
             let service = req
                 .get("service")
                 .and_then(|v| v.as_str())
-                .ok_or(STATUS_INVALID_ARGUMENT)?;
+                .ok_or(STATUS_INVALID_ARG)?;
             authorize("service:call", service)?;
             let method = req
                 .get("method")
@@ -357,7 +405,7 @@ where
                 CodecSet::new(filtered)
             };
 
-            let contract = default_portable_contract(service).map_err(|_| STATUS_INVALID_ARGUMENT)?;
+            let contract = default_portable_contract(service).map_err(|_| STATUS_INVALID_ARG)?;
 
             let svc_name = ServiceName::new(service.to_owned());
             let bound = bind_codec_service(context, &svc_name, &contract, &preferred)
@@ -375,15 +423,15 @@ where
                 "codec": codec.as_str(),
                 "payload": decoded,
             });
-            serde_json::to_vec(&envelope).map_err(|_| STATUS_INTERNAL_ERROR)
+            serde_json::to_vec(&envelope).map_err(|_| STATUS_INTERNAL)
         }
         OP_EMIT_EVENT => {
             let req: serde_json::Value =
-                serde_json::from_slice(req_bytes).map_err(|_| STATUS_INVALID_ARGUMENT)?;
+                serde_json::from_slice(req_bytes).map_err(|_| STATUS_INVALID_ARG)?;
             let event_name = req
                 .get("event")
                 .and_then(|v| v.as_str())
-                .ok_or(STATUS_INVALID_ARGUMENT)?
+                .ok_or(STATUS_INVALID_ARG)?
                 .to_owned();
             authorize("event:emit", &event_name)?;
             let payload_val = req
@@ -391,10 +439,10 @@ where
                 .cloned()
                 .unwrap_or(serde_json::Value::Null);
             let payload_bytes =
-                serde_json::to_vec(&payload_val).map_err(|_| STATUS_INVALID_ARGUMENT)?;
+                serde_json::to_vec(&payload_val).map_err(|_| STATUS_INVALID_ARG)?;
             let scope = context.event_scope().map_err(|_| STATUS_UNAVAILABLE)?;
             let wire_payload = OpaqueWirePayload {
-                codec: cordis_plugin_abi::c_abi_v1::CODEC_BIT_JSON,
+                codec: cordis_core::WireCodecId::from(CodecId::Json),
                 bytes: WireBytes::Owned(Arc::new(payload_bytes)),
                 origin_tag: None,
             };
@@ -405,17 +453,18 @@ where
                     crate::ForeignWireDispatchError::StaleGeneration => STATUS_UNAVAILABLE,
                     crate::ForeignWireDispatchError::Dispatch(
                         DispatchError::WireCodecUnsupported { .. },
-                    ) => cordis_plugin_abi::c_abi_v1::STATUS_CODEC_UNSUPPORTED,
-                    crate::ForeignWireDispatchError::Dispatch(_) => STATUS_INTERNAL_ERROR,
+                    ) => STATUS_CODEC_UNSUPPORTED,
+                    crate::ForeignWireDispatchError::Dispatch(_) => STATUS_INTERNAL,
                 })?;
             Ok(br#"{"ok":true}"#.to_vec())
         }
         OP_LOG => {
-            let msg = std::str::from_utf8(req_bytes).map_err(|_| STATUS_INVALID_ARGUMENT)?;
-            let _ = (msg, retained);
+            let msg = std::str::from_utf8(req_bytes).map_err(|_| STATUS_INVALID_ARG)?;
+            // Wire OP_LOG into the Runtime's structured Logger (`AP-41`).
+            context.logger().info(msg);
             Ok(Vec::new())
         }
-        _ => Err(STATUS_INVALID_ARGUMENT),
+        _ => Err(STATUS_INVALID_ARG),
     }
 }
 
@@ -431,7 +480,7 @@ fn ffi_bytes_ptr(bytes: &[u8]) -> *const u8 {
 struct NativeCAbiHostState {
     context: ForeignContext,
     library: Arc<LoadedCAbiLibrary>,
-    retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
+    retained: Arc<SyncMutex<Vec<RetainedServicePublication>>>,
     cancelled: Arc<AtomicBool>,
     runtime: tokio::runtime::Handle,
 }
@@ -443,10 +492,10 @@ unsafe extern "C" fn native_c_abi_host_call(
     req_len: usize,
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
-) -> i32 {
+) -> u32 {
     let host_ctx_typed = host_ctx as *const CordisHostContext;
     if host_ctx_typed.is_null() || !host_ctx_typed.is_aligned() {
-        return STATUS_INVALID_ARGUMENT;
+        return STATUS_INVALID_ARG;
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `host_ctx` was constructed by `CAbiInstance::activate` and
@@ -454,7 +503,7 @@ unsafe extern "C" fn native_c_abi_host_call(
         let wrapper = unsafe { &*host_ctx_typed };
         let state_ptr = wrapper.user_data as *const NativeCAbiHostState;
         if state_ptr.is_null() || !state_ptr.is_aligned() {
-            return STATUS_INVALID_ARGUMENT;
+            return STATUS_INVALID_ARG;
         }
         let state = unsafe { &*state_ptr };
         if state.cancelled.load(Ordering::Acquire) {
@@ -462,15 +511,15 @@ unsafe extern "C" fn native_c_abi_host_call(
         }
 
         if out_ptr.is_null() != out_len.is_null() {
-            return STATUS_INVALID_ARGUMENT;
+            return STATUS_INVALID_ARG;
         }
         if !out_ptr.is_null() && (!out_ptr.is_aligned() || !out_len.is_aligned()) {
-            return STATUS_INVALID_ARGUMENT;
+            return STATUS_INVALID_ARG;
         }
         let req_bytes: &[u8] = if req_len == 0 {
             &[]
         } else if req_ptr.is_null() || req_len > MAX_PORTABLE_PAYLOAD_BYTES {
-            return STATUS_INVALID_ARGUMENT;
+            return STATUS_INVALID_ARG;
         } else {
             // SAFETY: Guest passed a valid buffer `(req_ptr, req_len)`.
             unsafe { std::slice::from_raw_parts(req_ptr, req_len) }
@@ -479,15 +528,10 @@ unsafe extern "C" fn native_c_abi_host_call(
         let ctx = state.context.clone();
         let lib = Arc::clone(&state.library);
         let retained = Arc::clone(&state.retained);
-        // Hold any newly created `OP_PROVIDE_SERVICE` publication until the
-        // reply buffer has been written back to the guest; if writing the reply
-        // fails or activation is cancelled, dropping `pending_publication`
-        // rolls back the service registration automatically.
-        let mut pending_publication: Option<Box<dyn Any + Send + Sync>> = None;
+        let mut pending_publication: Option<RetainedServicePublication> = None;
 
         let resp_bytes = match state.runtime.block_on(dispatch_c_abi_host_op_async(
             &ctx,
-            &retained,
             op,
             req_bytes,
             |_, _| Ok(()),
@@ -501,7 +545,7 @@ unsafe extern "C" fn native_c_abi_host_call(
                 let lib_for_svc = Arc::clone(&lib);
                 let svc_name_owned = service_name.to_owned();
                 let contract =
-                    default_portable_contract(service_name).map_err(|_| STATUS_INVALID_ARGUMENT)?;
+                    default_portable_contract(service_name).map_err(|_| STATUS_INVALID_ARG)?;
                 let publication = provide_codec_service(
                     &ctx,
                     ServiceName::from(service_name.to_owned()),
@@ -590,10 +634,10 @@ unsafe extern "C" fn native_c_abi_host_call(
                 )
                 .map_err(|err| portable_service_error_to_status(&err))?;
                 if state.cancelled.load(Ordering::Acquire) {
-                    drop(publication);
+                    let _ = publication.remove();
                     return Err(STATUS_UNAVAILABLE);
                 }
-                pending_publication = Some(Box::new(publication));
+                pending_publication = Some(RetainedServicePublication::MultiLane(publication));
                 Ok(())
             },
         )) {
@@ -605,7 +649,10 @@ unsafe extern "C" fn native_c_abi_host_call(
         if !out_ptr.is_null() && !out_len.is_null() && !resp_bytes.is_empty() {
             let guest_buf = unsafe { (state.library.alloc)(resp_bytes.len()) };
             if guest_buf.is_null() {
-                return STATUS_INTERNAL_ERROR;
+                if let Some(publication) = pending_publication.take() {
+                    let _ = publication.remove();
+                }
+                return STATUS_INTERNAL;
             }
             unsafe {
                 std::ptr::copy_nonoverlapping(resp_bytes.as_ptr(), guest_buf, resp_bytes.len());
@@ -617,7 +664,7 @@ unsafe extern "C" fn native_c_abi_host_call(
             let mut guard = retained.lock();
             if state.cancelled.load(Ordering::Acquire) {
                 drop(guard);
-                drop(publication);
+                let _ = publication.remove();
                 if let Some((ptr, len)) = allocated_reply {
                     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
                         (state.library.free)(ptr, len);
@@ -643,14 +690,14 @@ unsafe extern "C" fn native_c_abi_host_call(
         STATUS_OK
     }));
 
-    result.unwrap_or(STATUS_INTERNAL_ERROR)
+    result.unwrap_or(STATUS_INTERNAL)
 }
 
 /// Active Fiber generation instance backed by a native C `.so` library.
 pub struct CAbiInstance {
     definition: CAbiDefinition,
     library: Arc<LoadedCAbiLibrary>,
-    retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
+    retained: Arc<SyncMutex<Vec<RetainedServicePublication>>>,
     live_instances: Arc<AtomicUsize>,
 }
 
@@ -678,9 +725,12 @@ impl ForeignInstance for CAbiInstance {
             );
 
             let cancelled = Arc::new(AtomicBool::new(false));
+            // RAII rollback guard: on early return, error, panic, or async
+            // cancellation, marks activation cancelled and withdraws every
+            // retained service publication (`AP-41`, `AP-72`).
             struct CancelActivateGuard {
                 cancelled: Arc<AtomicBool>,
-                retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
+                retained: Arc<SyncMutex<Vec<RetainedServicePublication>>>,
                 armed: bool,
             }
             impl Drop for CancelActivateGuard {
@@ -691,7 +741,9 @@ impl ForeignInstance for CAbiInstance {
                             self.cancelled.store(true, Ordering::Release);
                             std::mem::take(&mut *guard)
                         };
-                        drop(drained);
+                        for publication in drained {
+                            let _ = publication.remove();
+                        }
                     }
                 }
             }
@@ -701,13 +753,12 @@ impl ForeignInstance for CAbiInstance {
                 armed: true,
             };
 
-            let retained_for_err = Arc::clone(&retained);
             let runtime = tokio::runtime::Handle::current();
             let host_state = Box::new(NativeCAbiHostState {
                 context,
                 library: Arc::clone(&library),
                 retained,
-                cancelled: Arc::clone(&cancelled),
+                cancelled,
                 runtime,
             });
 
@@ -730,13 +781,6 @@ impl ForeignInstance for CAbiInstance {
             {
                 Ok(Ok(s)) => s,
                 Ok(Err(_)) | Err(_) => {
-                    let drained = {
-                        let mut guard = retained_for_err.lock();
-                        cancelled.store(true, Ordering::Release);
-                        std::mem::take(&mut *guard)
-                    };
-                    drop(drained);
-                    cancel_guard.armed = false;
                     return Err(CAbiLoadError::Trapped {
                         name: plugin_name,
                         detail: "panic across C ABI entry".into(),
@@ -745,13 +789,6 @@ impl ForeignInstance for CAbiInstance {
             };
 
             if status != STATUS_OK {
-                let drained = {
-                    let mut guard = retained_for_err.lock();
-                    cancelled.store(true, Ordering::Release);
-                    std::mem::take(&mut *guard)
-                };
-                drop(drained);
-                cancel_guard.armed = false;
                 return Err(CAbiLoadError::EntryFailed {
                     name: plugin_name,
                     status,
@@ -766,7 +803,9 @@ impl ForeignInstance for CAbiInstance {
     fn close(self) -> ExecutorFuture<'static, Result<(), Self::Error>> {
         Box::pin(async move {
             let drained = std::mem::take(&mut *self.retained.lock());
-            drop(drained);
+            for publication in drained {
+                let _ = publication.remove();
+            }
             Ok(())
         })
     }
@@ -794,6 +833,87 @@ impl CAbiExecutor {
         ForeignPlugin::new(name, Arc::new(self.clone())).with_inject(inject)
     }
 
+    /// Stage and `dlopen` a C ABI dynamic library once, returning a shared
+    /// [`Arc<LoadedCAbiLibrary>`] reusable across multiple [`CAbiDefinition::from_loaded`]
+    /// instances (`DR2-C2` / `AP-38`).
+    pub fn load_library(
+        library_path: impl AsRef<Path>,
+        stage_policy: StagePolicy,
+        unload_policy: CAbiUnloadPolicy,
+    ) -> Result<Arc<LoadedCAbiLibrary>, CAbiLoadError> {
+        let library_path = library_path.as_ref();
+        let (lib, staged_lease) =
+            NativeLibraryLoader::load(library_path, stage_policy, None).map_err(|e| {
+                CAbiLoadError::LibraryOpen {
+                    path: library_path.to_path_buf(),
+                    message: e.to_string(),
+                }
+            })?;
+
+        struct LoaderGuard {
+            lib: Option<Library>,
+            lease: Arc<StagedFileLease>,
+            policy: CAbiUnloadPolicy,
+        }
+        impl Drop for LoaderGuard {
+            fn drop(&mut self) {
+                NativeLibraryLoader::finalize_drop(self.lib.take(), &self.lease, self.policy);
+            }
+        }
+        let mut guard = LoaderGuard {
+            lib: Some(lib),
+            lease: staged_lease,
+            policy: unload_policy,
+        };
+        let lib_ref = guard.lib.as_ref().expect("library present");
+
+        let alloc: CordisAllocFn = unsafe {
+            *lib_ref
+                .get::<CordisAllocFn>(SYMBOL_ALLOC.as_bytes())
+                .map_err(|e| CAbiLoadError::MissingSymbol {
+                    path: library_path.to_path_buf(),
+                    symbol: SYMBOL_ALLOC,
+                    message: e.to_string(),
+                })?
+        };
+        let free: CordisFreeFn = unsafe {
+            *lib_ref
+                .get::<CordisFreeFn>(SYMBOL_FREE.as_bytes())
+                .map_err(|e| CAbiLoadError::MissingSymbol {
+                    path: library_path.to_path_buf(),
+                    symbol: SYMBOL_FREE,
+                    message: e.to_string(),
+                })?
+        };
+        let entry: CordisPluginEntryFn = unsafe {
+            *lib_ref
+                .get::<CordisPluginEntryFn>(SYMBOL_ENTRY.as_bytes())
+                .map_err(|e| CAbiLoadError::MissingSymbol {
+                    path: library_path.to_path_buf(),
+                    symbol: SYMBOL_ENTRY,
+                    message: e.to_string(),
+                })?
+        };
+        let service_dispatch: Option<CordisServiceDispatchFn> = unsafe {
+            lib_ref
+                .get::<CordisServiceDispatchFn>(SYMBOL_SERVICE_DISPATCH.as_bytes())
+                .ok()
+                .map(|sym| *sym)
+        };
+
+        let library = guard.lib.take();
+        let staged_lease = Arc::clone(&guard.lease);
+        Ok(Arc::new(LoadedCAbiLibrary {
+            library,
+            staged_lease,
+            unload_policy,
+            alloc,
+            free,
+            entry,
+            service_dispatch,
+        }))
+    }
+
     /// Validate a [`CAbiDefinition`] (verifying required symbols) and seal a
     /// [`PreparedPlugin`] ready for `root.spawn(...)`.
     pub fn prepare_plugin(
@@ -815,99 +935,6 @@ impl CAbiExecutor {
         let input = plugin.prepare(definition)?;
         Ok(PreparedChange::from_input::<ForeignPlugin<Self>>(input))
     }
-
-    fn load_library(def: &CAbiDefinition) -> Result<Arc<LoadedCAbiLibrary>, CAbiLoadError> {
-        let staged = stage_dynamic_library(&def.library_path).map_err(|e| {
-            CAbiLoadError::LibraryOpen {
-                path: def.library_path.clone(),
-                message: e.to_string(),
-            }
-        })?;
-
-        struct RetainOnErrorGuard {
-            // Drop `lib` before `staged` so `dlclose` completes before the
-            // staged copy is removed under `UnloadOnDrop`.
-            lib: Option<Library>,
-            staged: Option<StagedLibrary>,
-            retain: bool,
-        }
-        impl Drop for RetainOnErrorGuard {
-            fn drop(&mut self) {
-                if self.retain {
-                    if let Some(lib) = self.lib.take() {
-                        std::mem::forget(lib);
-                    }
-                    if let Some(staged) = self.staged.as_mut() {
-                        staged.retain_on_drop();
-                    }
-                }
-            }
-        }
-        let lib = unsafe { Library::new(staged.path()) }.map_err(|e| {
-            CAbiLoadError::LibraryOpen {
-                path: def.library_path.clone(),
-                message: e.to_string(),
-            }
-        })?;
-        let mut lib_guard = RetainOnErrorGuard {
-            lib: Some(lib),
-            staged: Some(staged),
-            retain: matches!(def.unload_policy, CAbiUnloadPolicy::RetainMapping),
-        };
-        let lib = lib_guard.lib.as_ref().expect("library present");
-
-        let alloc: CordisAllocFn = unsafe {
-            *lib.get::<CordisAllocFn>(SYMBOL_ALLOC.as_bytes()).map_err(|e| {
-                CAbiLoadError::MissingSymbol {
-                    path: def.library_path.clone(),
-                    symbol: SYMBOL_ALLOC,
-                    message: e.to_string(),
-                }
-            })?
-        };
-        let free: CordisFreeFn = unsafe {
-            *lib.get::<CordisFreeFn>(SYMBOL_FREE.as_bytes()).map_err(|e| {
-                CAbiLoadError::MissingSymbol {
-                    path: def.library_path.clone(),
-                    symbol: SYMBOL_FREE,
-                    message: e.to_string(),
-                }
-            })?
-        };
-        let entry: CordisPluginEntryFn = unsafe {
-            *lib.get::<CordisPluginEntryFn>(SYMBOL_ENTRY.as_bytes())
-                .map_err(|e| CAbiLoadError::MissingSymbol {
-                    path: def.library_path.clone(),
-                    symbol: SYMBOL_ENTRY,
-                    message: e.to_string(),
-                })?
-        };
-        let service_dispatch: Option<CordisServiceDispatchFn> = unsafe {
-            lib.get::<CordisServiceDispatchFn>(SYMBOL_SERVICE_DISPATCH.as_bytes())
-                .ok()
-                .map(|sym| *sym)
-        };
-
-        let lib = lib_guard.lib.take().expect("library present");
-        let mut staged = lib_guard.staged.take().expect("staged library present");
-        let (stored_lib, stored_staged) = match def.unload_policy {
-            CAbiUnloadPolicy::RetainMapping => {
-                std::mem::forget(lib);
-                staged.retain_on_drop();
-                (None, Some(staged))
-            }
-            CAbiUnloadPolicy::UnloadOnDrop => (Some(lib), Some(staged)),
-        };
-
-        Ok(Arc::new(LoadedCAbiLibrary {
-            _library: stored_lib,
-            _staged: stored_staged,
-            alloc,
-            free,
-            entry,
-            service_dispatch,
-        }))
-    }
 }
 
 /// Prepared C ABI plugin definition holding the validated shared library.
@@ -924,7 +951,10 @@ impl PluginExecutor for CAbiExecutor {
     type Error = CAbiLoadError;
 
     fn prepare(&self, config: Self::Config) -> Result<Self::Definition, Self::Error> {
-        let library = Self::load_library(&config)?;
+        let library = match &config.preloaded_library {
+            Some(existing) => Arc::clone(existing),
+            None => Self::load_library(&config.library_path, config.stage_policy, config.unload_policy)?,
+        };
         Ok(PreparedCAbiDefinition {
             definition: config,
             library,

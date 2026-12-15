@@ -462,6 +462,95 @@ impl ForeignContextCapability {
         })
     }
 
+    /// Read the authoritative `WireCodecMask` for `event` on this Runtime.
+    #[doc(hidden)]
+    pub fn event_wire_codec_mask(&self, event: &str) -> crate::WireCodecMask {
+        self.0.root.events.wire_codec_mask_by_str(event)
+    }
+
+    /// Return a `Logger` bound to this Runtime.
+    #[doc(hidden)]
+    pub fn logger(&self) -> crate::Logger {
+        let name = self
+            .0
+            .fiber
+            .upgrade()
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| "foreign".to_owned());
+        self.0.root.logger.logger_for_fiber(&name)
+    }
+
+    /// Read the authoritative insertion order of one foreign callback group.
+    #[doc(hidden)]
+    pub fn registry_fiber_ids<P: crate::Plugin>(
+        &self,
+        identity: crate::plugin::ForeignRegistryIdentity,
+    ) -> Vec<crate::FiberId> {
+        self.0
+            .root
+            .registry
+            .snapshot_group(crate::registry::PluginKey::Foreign(
+                std::any::TypeId::of::<P>(),
+                identity,
+            ))
+            .into_iter()
+            .map(|fiber| fiber.id().clone())
+            .collect()
+    }
+
+    /// Resolve one callback identity through the owning Runtime's Registry.
+    #[doc(hidden)]
+    pub fn resolve_registry_identity(
+        &self,
+        identity: crate::plugin::ForeignRegistryIdentity,
+    ) -> crate::plugin::ForeignRegistryIdentity {
+        self.0.root.registry.resolve_foreign_identity(identity)
+    }
+
+    /// Commit one Runtime-local callback replacement alias.
+    #[doc(hidden)]
+    pub fn replace_registry_alias(
+        &self,
+        source: crate::plugin::ForeignRegistryIdentity,
+        target: crate::plugin::ForeignRegistryIdentity,
+    ) -> crate::plugin::ForeignRegistryIdentity {
+        self.0.root.registry.replace_foreign_identity(source, target)
+    }
+
+    /// Report whether this Runtime's alias graph retains an identity.
+    #[doc(hidden)]
+    pub fn get_or_init_root_service<S: crate::Service>(
+        &self,
+        init: impl FnOnce() -> Arc<S>,
+    ) -> std::result::Result<Arc<S>, crate::service::ServiceLookupError> {
+        let root_ctx = Context {
+            root: self.0.root.clone(),
+            fiber: self.0.root.root_fiber.clone(),
+            isolate: None,
+            scope: None,
+            intercept: None,
+        };
+        if let Ok(existing) = root_ctx.try_service::<S>() {
+            return Ok(existing);
+        }
+        let instance = init();
+        match root_ctx.provide(instance) {
+            Ok(_) => root_ctx.try_service::<S>(),
+            Err(crate::service::ServicePublishError::DuplicatePublication { .. }) => {
+                root_ctx.try_service::<S>()
+            }
+            Err(_) => root_ctx.try_service::<S>(),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn registry_identity_referenced(
+        &self,
+        identity: crate::plugin::ForeignRegistryIdentity,
+    ) -> bool {
+        self.0.root.registry.foreign_identity_referenced(identity)
+    }
+
     /// Dispose and join only the exact generation captured by this capability.
     #[doc(hidden)]
     pub async fn dispose_generation(&self) -> Result<(), StaleForeignGeneration> {

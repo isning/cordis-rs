@@ -1115,14 +1115,14 @@ dependencies = [
 name = "cordis-cli"
 version = "0.6.1"
 dependencies = [
+ "cordis-bundle",
  "cordis-permissions",
- "cordis-plugin-abi",
+ "cordis-permissions-contract",
  "object 0.36.7",
  "rustc-demangle",
  "semver",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
 ]
 
@@ -1299,6 +1299,7 @@ dependencies = [
 name = "cordis-plugin-macros"
 version = "0.6.1"
 dependencies = [
+ "cordis-permissions-contract",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -1310,6 +1311,7 @@ version = "0.6.1"
 dependencies = [
  "ciborium",
  "cordis-core",
+ "cordis-permissions-contract",
  "cordis-plugin-abi",
  "cordis-plugin-macros",
  "parking_lot",
@@ -1317,6 +1319,7 @@ dependencies = [
  "rkyv",
  "serde",
  "serde_json",
+ "stabby",
  "thiserror 2.0.21",
  "tokio",
  "trybuild",

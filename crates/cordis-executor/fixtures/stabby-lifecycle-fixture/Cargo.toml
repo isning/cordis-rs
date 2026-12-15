@@ -10,5 +10,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-cordis-plugin-sdk = { path = "../../../cordis-plugin-sdk", features = ["cdylib-export"] }
+cordis-plugin-abi = { path = "../../../cordis-plugin-abi" }
+cordis-plugin-sdk = { path = "../../../cordis-plugin-sdk" }
 serde = { version = "1", features = ["derive"] }
+stabby = "72"

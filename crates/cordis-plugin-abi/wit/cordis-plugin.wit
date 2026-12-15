@@ -203,7 +203,7 @@ interface host {
             role: event-role,
             codecs: list<codec>,
             callback-id: u32,
-            flags: listener-flags,
+            %flags: listener-flags,
         ) -> result<registration, plugin-error>;
 
         /// Emit a fire-and-forget Event to all matching observers.

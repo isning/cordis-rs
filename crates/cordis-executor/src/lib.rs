@@ -64,21 +64,23 @@ pub use async_boundary::{
 #[cfg(feature = "experimental-foreign")]
 pub use dual_lane::{
     AbiTypeReportCache, BoundCodecService, CodecId, CodecNegotiationError, CodecRequest,
-    CodecResponse, CodecServiceError, CodecSet, ContractFingerprint, NativeAbiContract,
+    CodecResponse, CodecServiceError, CodecSet, ContractFingerprint, ExecutorCleanupError,
+    NativeAbiContract, RetainedServicePublication,
     NativeAbiError, NativeAbiPublication, NativeAbiRef, NativeAbiTable, PortableCodecCache,
     bind_codec_service, bind_codec_service_sync, provide_codec_service,
 };
 
 #[cfg(feature = "experimental-foreign")]
 pub use foreign::{
-    ExecutorFuture, ForeignChildSpawnError, ForeignChildSpawnOutcome, ForeignContext,
+    DomainLease, ExecutorFuture, ForeignChildSpawnError, ForeignChildSpawnOutcome, ForeignContext,
     ForeignContextError, ForeignEventRegistrationError, ForeignFiberProjection,
     ForeignGenerationHandle, ForeignHandleError, ForeignInstance, ForeignMixinError,
     ForeignWireDispatchError,
     ForeignMixinProjection, ForeignMixinRegistration, ForeignPlugin, ForeignPluginError,
     ForeignPortableEventRegistrationAttempt, ForeignPortableWaterfallProgress,
     ForeignPortableWaterfallSuspension, ForeignPortableWaterfallTail, PluginExecutor,
-    PortableEventDispatchError, PortableWaterfallSuspensionError, PreparedForeignDefinition,
+    LazyRuntimeDomain, PortableEventDispatchError, PortableWaterfallSuspensionError,
+    PreparedForeignDefinition, RuntimeDomain,
 };
 
 #[cfg(feature = "experimental-foreign")]
@@ -110,21 +112,23 @@ pub mod embedded_bun;
 pub use c_abi_executor::{
     CAbiDefinition, CAbiExecutor, CAbiInstance, CAbiLoadError, CAbiUnloadPolicy,
     CordisAllocFn, CordisFreeFn, CordisHostCallFn, CordisHostContext, CordisPluginEntryFn,
-    CordisServiceDispatchFn, PreparedCAbiDefinition,
+    CordisServiceDispatchFn, LoadedCAbiLibrary, PreparedCAbiDefinition,
 };
 
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
 pub use sandbox::{
     CircuitBreaker, CircuitBreakerConfig, CircuitBreakerOpen, CircuitBreakerState, CircuitPermit,
-    ExecutorMetrics, ExecutorMetricsSnapshot, WasmAllocationMode, WasmResourceLimits,
+    ExecutionGuard, ExecutorMetrics, ExecutorMetricsSnapshot, WasmAllocationMode,
+    WasmResourceLimits,
 };
 
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
-pub use library_staging::{StagePolicy, StagedFileLease};
+pub use library_staging::{NativeUnloadPolicy, StagePolicy, StagedFileLease};
 
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
 pub use runtime_store::{
-    AbiHashInputs, GcReport, PreloadedRuntime, RuntimeArchive, RuntimeDeps, RuntimeStore,
+    AbiHashInputs, GcReport, PreloadedRuntime, RuntimeArchive, RuntimeCacheKey, RuntimeDeps,
+    RuntimeFetcher, RuntimeStore,
     RuntimeStoreError, SdkMetaCrateEntry, SdkMetaManifest, compute_sha256_hex,
 };
 
@@ -135,13 +139,16 @@ pub use stabby_executor::{
 };
 
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
+pub use cordis_bundle::WasmBundleExtension;
+#[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
 pub use wasm_executor::{
-    CORDIS_WIT_PACKAGE, WasmArtifactKind, WasmCapabilityGrant, WasmComponentDefinition,
-    WasmComponentInstance, WasmLoadError, WasmtimeExecutor, detect_wasm_artifact_kind,
+    CORDIS_WIT_PACKAGE, RehydrateError, WasmArtifactKind, WasmCapabilityGrant,
+    WasmComponentDefinition, WasmComponentInstance, WasmLoadError, WasmtimeExecutor,
+    detect_wasm_artifact_kind,
 };
 
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
 pub use wasi_permissions::{
     PermissionedWasmStoreState, build_confined_wasi_ctx, check_wasi_socket_addr,
-    check_wasm_outbound_connect, link_permissioned_host_imports, run_permissioned_wasm_probe,
+    check_wasm_outbound_connect, link_permissioned_host_imports,
 };

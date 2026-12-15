@@ -16,6 +16,7 @@ embedded-bun = ["experimental-foreign"]
 
 [dependencies]
 ciborium.workspace = true
+cordis-bundle.workspace = true
 cordis-core.workspace = true
 cordis-permissions.workspace = true
 cordis-plugin-abi = { workspace = true, features = ["core-bridge"] }
@@ -37,10 +38,10 @@ wasmtime-wasi.workspace = true
 libc = "0.2.191"
 
 [dev-dependencies]
-cordis-plugin-sdk = { path = "../cordis-plugin-sdk" }
+cordis-plugin-sdk = { workspace = true, features = ["host-static"] }
 serde_json.workspace = true
 sha2.workspace = true
-stabby-interop-contract = { path = "fixtures/stabby-interop-contract" }
+stabby-interop-contract = { path = "fixtures/stabby-interop-contract", features = ["host-static"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["time"] }
 wat.workspace = true

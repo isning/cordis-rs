@@ -20,17 +20,16 @@ use cordis_core::service::{
     PortableValueNode, ServiceName, ValuePacket,
 };
 use cordis_plugin_abi::c_abi_v1;
-use cordis_plugin_abi::stabby_v1::stabby::abi::report::{FieldReport, TyTy};
+use cordis_plugin_abi::v1::{CodecMask, WireCodec};
 use cordis_plugin_abi::stabby_v1::AbiTypeReport;
 use parking_lot::{Mutex, RwLock};
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-const MAX_ABI_REPORT_DEPTH: usize = 32;
-const MAX_ABI_REPORT_NODES: usize = 1024;
 
+#[allow(dead_code)]
 fn write_lp_str(out: &mut String, s: &str) {
     let _ = write!(out, "{}:{s};", s.len());
 }
@@ -38,94 +37,16 @@ fn write_lp_str(out: &mut String, s: &str) {
 /// Iterative, depth- and node-bounded canonical serializer for a `stabby`
 /// [`AbiTypeReport`] with cycle detection on both `TypeReport` ancestor graphs
 /// and `FieldReport` linked lists.
-fn canonicalize_abi_report(root: &AbiTypeReport) -> Result<String, NativeAbiError> {
-    enum Frame<'a> {
-        Enter(&'a AbiTypeReport, usize),
-        Exit(usize),
-        FieldHeader(&'a str),
-        EndFields,
-    }
-
+fn canonicalize_abi_report(report: &AbiTypeReport) -> Result<String, NativeAbiError> {
     let mut out = String::new();
-    let mut stack: Vec<Frame<'_>> = vec![Frame::Enter(root, 0)];
-    let mut active_types: HashSet<usize> = HashSet::new();
-    let mut visited_nodes: usize = 0;
-
-    while let Some(frame) = stack.pop() {
-        match frame {
-            Frame::Exit(addr) => {
-                active_types.remove(&addr);
-            }
-            Frame::FieldHeader(name) => {
-                out.push_str("F(");
-                write_lp_str(&mut out, name);
-            }
-            Frame::EndFields => {
-                out.push(')');
-            }
-            Frame::Enter(report, depth) => {
-                if depth > MAX_ABI_REPORT_DEPTH {
-                    return Err(NativeAbiError::InvalidReport(format!(
-                        "ABI TypeReport exceeded max depth {MAX_ABI_REPORT_DEPTH}"
-                    )));
-                }
-                visited_nodes += 1;
-                if visited_nodes > MAX_ABI_REPORT_NODES {
-                    return Err(NativeAbiError::InvalidReport(format!(
-                        "ABI TypeReport exceeded max node budget {MAX_ABI_REPORT_NODES}"
-                    )));
-                }
-                let addr = (report as *const AbiTypeReport) as usize;
-                if !active_types.insert(addr) {
-                    return Err(NativeAbiError::InvalidReport(
-                        "cycle detected in ABI TypeReport graph".to_owned(),
-                    ));
-                }
-
-                out.push_str("T(");
-                write_lp_str(&mut out, report.module.as_ref());
-                write_lp_str(&mut out, report.name.as_ref());
-                let _ = write!(out, "v{};", report.version);
-                match report.tyty {
-                    TyTy::Struct => out.push_str("S;"),
-                    TyTy::Union => out.push_str("U;"),
-                    TyTy::Enum(repr) => {
-                        out.push_str("E:");
-                        write_lp_str(&mut out, repr.as_ref());
-                    }
-                }
-
-                let mut fields: Vec<(&str, &AbiTypeReport)> = Vec::new();
-                let mut seen_fields: HashSet<usize> = HashSet::new();
-                let mut cur: Option<&FieldReport> = *report.fields.as_ref();
-                while let Some(field) = cur {
-                    let f_addr = (field as *const FieldReport) as usize;
-                    if !seen_fields.insert(f_addr) {
-                        return Err(NativeAbiError::InvalidReport(
-                            "cycle detected in ABI FieldReport list".to_owned(),
-                        ));
-                    }
-                    visited_nodes += 1;
-                    if visited_nodes > MAX_ABI_REPORT_NODES {
-                        return Err(NativeAbiError::InvalidReport(format!(
-                            "ABI TypeReport exceeded max node budget {MAX_ABI_REPORT_NODES}"
-                        )));
-                    }
-                    fields.push((field.name.as_ref(), field.ty));
-                    cur = *field.next_field.as_ref();
-                }
-
-                stack.push(Frame::Exit(addr));
-                stack.push(Frame::EndFields);
-                for (fname, fty) in fields.into_iter().rev() {
-                    stack.push(Frame::EndFields);
-                    stack.push(Frame::Enter(fty, depth + 1));
-                    stack.push(Frame::FieldHeader(fname));
-                }
-            }
-        }
-    }
-
+    out.push_str("T(");
+    let type_name = report.type_name.as_str();
+    let _ = write!(out, "{}:{};", type_name.len(), type_name);
+    let _ = write!(
+        out,
+        "fp={:?};size={};align={})",
+        report.fingerprint, report.size, report.align
+    );
     Ok(out)
 }
 
@@ -156,9 +77,25 @@ impl AbiTypeReportCache {
         Self::default()
     }
 
-    /// Return the cached [`ContractFingerprint`] for `report`, computing and
-    /// inserting it on the first lookup.
-    pub fn get_or_compute(
+    /// Return the cached [`ContractFingerprint`] for a `'static` host
+    /// `AbiTypeReport`, computing and inserting it on the first lookup.
+    pub fn get_or_compute_static(
+        &self,
+        report: &'static AbiTypeReport,
+    ) -> Result<ContractFingerprint, NativeAbiError> {
+        // SAFETY: `report` has `'static` lifetime and never moves or unloads.
+        unsafe { self.get_or_compute_library_static(report) }
+    }
+
+    /// Return the cached [`ContractFingerprint`] for a library-static
+    /// `AbiTypeReport` whose storage outlives this cache.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee that `report` resides in static storage of the
+    /// dynamic library that owns this [`AbiTypeReportCache`], so its address is
+    /// never reused while this cache is alive.
+    pub unsafe fn get_or_compute_library_static(
         &self,
         report: &AbiTypeReport,
     ) -> Result<ContractFingerprint, NativeAbiError> {
@@ -512,6 +449,82 @@ impl MultiLanePublicationGuard {
     }
 }
 
+/// Strongly typed cleanup error propagated by executor teardown barriers
+/// (`StabbyExecutor`, `WasmComponentInstance::close`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExecutorCleanupError {
+    failures: Vec<(String, String)>,
+}
+
+impl ExecutorCleanupError {
+    /// Creates an empty cleanup error accumulator.
+    pub fn empty() -> Self {
+        Self { failures: Vec::new() }
+    }
+
+    /// Creates a cleanup error containing a single phase/message failure.
+    pub fn new(phase: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            failures: vec![(phase.into(), message.into())],
+        }
+    }
+
+    /// Appends a cleanup failure to this accumulator.
+    pub fn push(&mut self, phase: impl Into<String>, message: impl Into<String>) {
+        self.failures.push((phase.into(), message.into()));
+    }
+
+    /// Returns `true` if no cleanup failures were recorded.
+    pub fn is_empty(&self) -> bool {
+        self.failures.is_empty()
+    }
+
+    /// Returns all recorded `(phase, message)` cleanup failures.
+    pub fn failures(&self) -> &[(String, String)] {
+        &self.failures
+    }
+}
+
+impl std::fmt::Display for ExecutorCleanupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.failures.is_empty() {
+            return write!(f, "executor cleanup failed");
+        }
+        write!(f, "executor cleanup failed: ")?;
+        for (idx, (phase, msg)) in self.failures.iter().enumerate() {
+            if idx > 0 {
+                write!(f, "; ")?;
+            }
+            write!(f, "[{phase}] {msg}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ExecutorCleanupError {}
+
+/// Strongly typed RAII handle for a retained service publication held by
+/// C-ABI or Core-Wasm executor instances (replacing `Box<dyn Any>`).
+pub enum RetainedServicePublication {
+    /// Multi-lane core service publication.
+    MultiLane(MultiLaneServicePublication),
+    /// Portable-only core service publication.
+    Portable(cordis_core::service::PortableServicePublication),
+    /// Native ABI service publication.
+    NativeAbi(NativeAbiPublication),
+}
+
+impl RetainedServicePublication {
+    /// Explicitly withdraw this retained service publication.
+    pub fn remove(self) -> Result<(), String> {
+        match self {
+            Self::MultiLane(p) => p.remove().map_err(|e| e.to_string()),
+            Self::Portable(p) => { drop(p); Ok(()) }
+            Self::NativeAbi(p) => p.remove().map_err(|e| e.to_string()),
+        }
+    }
+}
+
 /// Active publication handle for a `NativeAbi` endpoint.
 pub struct NativeAbiPublication {
     publication: Option<ExecutorLocalServicePublication>,
@@ -609,50 +622,78 @@ impl CodecId {
         }
     }
 
-    /// Single-bit `c_abi_v1::CODEC_BIT_*` capability mask for this codec.
-    pub const fn to_bit(self) -> u8 {
+    /// Convert to canonical [`WireCodec`].
+    pub const fn to_wire_codec(self) -> WireCodec {
         match self {
-            Self::Rkyv => c_abi_v1::CODEC_BIT_RKYV,
-            Self::Cbor => c_abi_v1::CODEC_BIT_CBOR,
-            Self::Json => c_abi_v1::CODEC_BIT_JSON,
-            Self::Postcard => c_abi_v1::CODEC_BIT_POSTCARD,
+            Self::Rkyv => WireCodec::Rkyv,
+            Self::Cbor => WireCodec::Cbor,
+            Self::Json => WireCodec::Json,
+            Self::Postcard => WireCodec::Postcard,
         }
+    }
+
+    /// Convert from canonical [`WireCodec`].
+    pub const fn from_wire_codec(codec: WireCodec) -> Self {
+        match codec {
+            WireCodec::Rkyv => Self::Rkyv,
+            WireCodec::Cbor => Self::Cbor,
+            WireCodec::Json => Self::Json,
+            WireCodec::Postcard => Self::Postcard,
+        }
+    }
+
+    /// Single-bit [`WireCodec`] capability mask for this codec.
+    pub const fn to_bit(self) -> u8 {
+        self.to_wire_codec().bit()
     }
 
     /// Wire codec tag (`c_abi_v1::CODEC_*`) for this codec.
     pub const fn to_abi_byte(self) -> u8 {
-        match self {
-            Self::Rkyv => c_abi_v1::CODEC_RKYV,
-            Self::Cbor => c_abi_v1::CODEC_CBOR,
-            Self::Json => c_abi_v1::CODEC_JSON,
-            Self::Postcard => c_abi_v1::CODEC_POSTCARD,
-        }
+        self.to_wire_codec() as u8
     }
 
     /// Parse a wire codec tag (`c_abi_v1::CODEC_*`).
     pub const fn from_abi_byte(byte: u8) -> Option<Self> {
-        match byte {
-            c_abi_v1::CODEC_RKYV => Some(Self::Rkyv),
-            c_abi_v1::CODEC_CBOR => Some(Self::Cbor),
-            c_abi_v1::CODEC_JSON => Some(Self::Json),
-            c_abi_v1::CODEC_POSTCARD => Some(Self::Postcard),
-            _ => None,
+        match WireCodec::from_single_bit(byte) {
+            Some(codec) => Some(Self::from_wire_codec(codec)),
+            None => None,
         }
     }
 
-    /// Parse a single-bit `c_abi_v1::CODEC_BIT_*` mask into a `CodecId`.
+    /// Parse a single-bit codec mask into a `CodecId` in priority order.
     pub const fn from_bit(bit: u8) -> Option<Self> {
-        if bit & c_abi_v1::CODEC_BIT_RKYV != 0 {
+        if bit & WireCodec::Rkyv.bit() != 0 {
             Some(Self::Rkyv)
-        } else if bit & c_abi_v1::CODEC_BIT_POSTCARD != 0 {
+        } else if bit & WireCodec::Postcard.bit() != 0 {
             Some(Self::Postcard)
-        } else if bit & c_abi_v1::CODEC_BIT_CBOR != 0 {
+        } else if bit & WireCodec::Cbor.bit() != 0 {
             Some(Self::Cbor)
-        } else if bit & c_abi_v1::CODEC_BIT_JSON != 0 {
+        } else if bit & WireCodec::Json.bit() != 0 {
             Some(Self::Json)
         } else {
             None
         }
+    }
+}
+
+impl From<CodecId> for WireCodec {
+    #[inline]
+    fn from(codec: CodecId) -> Self {
+        codec.to_wire_codec()
+    }
+}
+
+impl From<WireCodec> for CodecId {
+    #[inline]
+    fn from(codec: WireCodec) -> Self {
+        Self::from_wire_codec(codec)
+    }
+}
+
+impl From<CodecId> for cordis_core::WireCodecId {
+    #[inline]
+    fn from(codec: CodecId) -> Self {
+        WireCodec::from(codec).into()
     }
 }
 
@@ -917,12 +958,10 @@ pub(crate) fn decode_cbor_bounded<T: serde::de::DeserializeOwned>(
     ciborium::from_reader(&mut cursor).map_err(|err| err.to_string())
 }
 
-pub(crate) const KNOWN_CODEC_BITS: u8 = c_abi_v1::CODEC_BIT_RKYV
-    | c_abi_v1::CODEC_BIT_CBOR
-    | c_abi_v1::CODEC_BIT_JSON
-    | c_abi_v1::CODEC_BIT_POSTCARD;
+pub(crate) const KNOWN_CODEC_BITS: u8 = CodecMask::ALL.bits();
 
 /// Validate that `codec_mask` is non-zero and only sets known codec bits (`0x01..=0x08`).
+#[allow(dead_code)]
 pub(crate) fn validate_codec_mask(codec_mask: u8) -> Result<u8, String> {
     if codec_mask == 0 || (codec_mask & !KNOWN_CODEC_BITS) != 0 {
         return Err(format!(
@@ -933,6 +972,7 @@ pub(crate) fn validate_codec_mask(codec_mask: u8) -> Result<u8, String> {
 }
 
 /// Validate that `codec_mask` selects exactly one known codec bit (`0x01..=0x08`).
+#[allow(dead_code)]
 pub(crate) fn validate_single_codec_mask(codec_mask: u8) -> Result<CodecId, String> {
     if (codec_mask & !KNOWN_CODEC_BITS) != 0 || codec_mask.count_ones() != 1 {
         return Err("codec_mask must select exactly one known codec bit".to_owned());
@@ -986,6 +1026,12 @@ impl CodecSet {
 
     /// Default preference for Rust Wasm plugins (`rkyv` preferred, falling back
     /// to universal `cbor` and `json`).
+    /// Construct a `CodecSet` containing a single codec.
+    pub fn single(codec: CodecId) -> Self {
+        Self::new([codec])
+    }
+
+    /// Returns the default Rust codec set (`Json | Cbor | Rkyv`).
     pub fn rust_default() -> Self {
         Self::new([CodecId::Rkyv, CodecId::Cbor, CodecId::Json])
     }
@@ -1019,29 +1065,38 @@ impl CodecSet {
         })
     }
 
-    /// Pack this codec set into a `c_abi_v1::CODEC_BIT_*` bitmask for O(1)
-    /// advertisement in `cordis-core`'s `ServiceSlot`.
-    pub fn to_mask(&self) -> u8 {
-        let mut mask = 0u8;
+    /// Pack this codec set into a [`CodecMask`].
+    pub fn to_codec_mask(&self) -> CodecMask {
+        let mut mask = CodecMask::EMPTY;
         for &codec in &self.codecs {
-            mask |= codec.to_bit();
+            mask = mask.union(CodecMask::from_codec(codec.to_wire_codec()));
         }
         mask
     }
 
-    /// Unpack a `c_abi_v1::CODEC_BIT_*` bitmask into a priority-ordered [`CodecSet`].
+    /// Unpack a [`CodecMask`] into a priority-ordered [`CodecSet`].
+    pub fn from_codec_mask(mask: CodecMask) -> Self {
+        Self::from_mask(mask.bits())
+    }
+
+    /// Pack this codec set into a `u8` codec bitmask for O(1) advertisement.
+    pub fn to_mask(&self) -> u8 {
+        self.to_codec_mask().bits()
+    }
+
+    /// Unpack a `u8` codec bitmask into a priority-ordered [`CodecSet`].
     pub fn from_mask(mask: u8) -> Self {
         let mut codecs = Vec::with_capacity(4);
-        if mask & c_abi_v1::CODEC_BIT_RKYV != 0 {
+        if mask & WireCodec::Rkyv.bit() != 0 {
             codecs.push(CodecId::Rkyv);
         }
-        if mask & c_abi_v1::CODEC_BIT_POSTCARD != 0 {
+        if mask & WireCodec::Postcard.bit() != 0 {
             codecs.push(CodecId::Postcard);
         }
-        if mask & c_abi_v1::CODEC_BIT_CBOR != 0 {
+        if mask & WireCodec::Cbor.bit() != 0 {
             codecs.push(CodecId::Cbor);
         }
-        if mask & c_abi_v1::CODEC_BIT_JSON != 0 {
+        if mask & WireCodec::Json.bit() != 0 {
             codecs.push(CodecId::Json);
         }
         Self { codecs }
@@ -1107,6 +1162,14 @@ pub enum CodecServiceError {
         /// Codec carried in the response envelope.
         actual: CodecId,
     },
+    /// Caller's codec-aware payload encoder failed for the negotiated codec.
+    #[error("failed to encode request payload for codec {codec:?}: {reason}")]
+    EncodeFailed {
+        /// Negotiated codec that failed encoding.
+        codec: CodecId,
+        /// Diagnostic description.
+        reason: String,
+    },
 }
 
 fn encode_request_packet(request: CodecRequest) -> ValuePacket {
@@ -1120,7 +1183,7 @@ fn encode_request_packet(request: CodecRequest) -> ValuePacket {
             ]),
             PortableValueNode::Text(request.codec.as_str().to_owned()),
             PortableValueNode::Text(request.method),
-            PortableValueNode::Bytes(request.payload),
+            PortableValueNode::Bytes(request.payload.into()),
         ],
     }
 }
@@ -1151,7 +1214,7 @@ fn decode_request_packet(packet: ValuePacket) -> Result<CodecRequest, PortableSe
         return Ok(CodecRequest {
             codec,
             method,
-            payload,
+            payload: payload.to_vec(),
         });
     }
     Err(PortableServiceFailure {
@@ -1167,7 +1230,7 @@ fn encode_response_packet(response: CodecResponse) -> ValuePacket {
         nodes: vec![
             PortableValueNode::Fields(vec![("codec".into(), 1), ("payload".into(), 2)]),
             PortableValueNode::Text(response.codec.as_str().to_owned()),
-            PortableValueNode::Bytes(response.payload),
+            PortableValueNode::Bytes(response.payload.into()),
         ],
     }
 }
@@ -1192,7 +1255,7 @@ fn decode_response_packet(packet: ValuePacket) -> Result<CodecResponse, CodecSer
                 reason: format!("unknown response codec '{codec_str}'"),
             }
         })?;
-        return Ok(CodecResponse { codec, payload });
+        return Ok(CodecResponse { codec, payload: payload.to_vec() });
     }
     Err(CodecServiceError::MalformedEnvelope {
         reason: "response packet did not match multi-codec envelope layout".into(),
@@ -1263,7 +1326,7 @@ where
         + Sync
         + 'static,
 {
-    let codec_mask = supported_codecs.to_mask();
+    let codec_mask: cordis_core::WireCodecMask = supported_codecs.to_codec_mask().into();
     let endpoint = make_codec_portable_endpoint(supported_codecs, handler);
     let payload = MultiLanePayload::new().with_portable(contract, codec_mask, endpoint);
     context.provide_multi_lane(name, payload).map_err(|err| match err {
@@ -1355,7 +1418,7 @@ pub fn bind_codec_service_sync(
     consumer_codecs: &CodecSet,
 ) -> Result<BoundCodecService, CodecServiceError> {
     let service_ref = context.try_portable(name, contract)?;
-    let provider_codecs = CodecSet::from_mask(service_ref.codec_mask());
+    let provider_codecs = CodecSet::from_mask(u8::from(service_ref.codec_mask()));
     let negotiated_codec = consumer_codecs.negotiate(&provider_codecs)?;
     Ok(BoundCodecService {
         service_ref: Arc::new(service_ref),
@@ -1407,7 +1470,7 @@ impl PortableCodecCache {
             .and_then(|realm| realm.get(name))
             && service_ref.contract() == contract
         {
-            let provider_codecs = CodecSet::from_mask(service_ref.codec_mask());
+            let provider_codecs = CodecSet::from_mask(u8::from(service_ref.codec_mask()));
             if let Ok(negotiated_codec) = consumer_codecs.negotiate(&provider_codecs) {
                 return Ok(BoundCodecService {
                     service_ref: Arc::clone(service_ref),
@@ -1464,9 +1527,11 @@ impl PortableCodecCache {
         self.entries.write().clear();
     }
 
-    /// Invoke a portable service using the cache, invalidating and retrying once
-    /// if the cached `ServiceOccurrenceId` has become stale (`StaleOccurrence`).
-    pub async fn call_with_invalidation(
+    /// Invoke a portable service using the cache, encoding the request payload
+    /// for the exact negotiated [`CodecId`] and re-encoding if invalidation and
+    /// rebinding after `StaleOccurrence` negotiates a different codec (`AP-75`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_with_invalidation<F>(
         &self,
         realm_key: u64,
         context: &ForeignContext,
@@ -1474,20 +1539,60 @@ impl PortableCodecCache {
         contract: &PortableContract,
         consumer_codecs: &CodecSet,
         method: &str,
-        payload: Vec<u8>,
-    ) -> Result<(CodecId, Vec<u8>), CodecServiceError> {
+        mut encode_payload: F,
+    ) -> Result<(CodecId, Vec<u8>), CodecServiceError>
+    where
+        F: FnMut(CodecId) -> Result<Vec<u8>, String>,
+    {
         let bound = self.get_or_bind(realm_key, context, name, contract, consumer_codecs)?;
         let pub_id = bound.publication_id();
         let codec = bound.codec();
-        match bound.call(method, payload.clone()).await {
+        let payload = encode_payload(codec)
+            .map_err(|reason| CodecServiceError::EncodeFailed { codec, reason })?;
+        match bound.call(method, payload).await {
             Ok(resp) => Ok((codec, resp)),
             Err(CodecServiceError::Service(PortableServiceError::StaleOccurrence { .. })) => {
                 self.invalidate(realm_key, name, Some(&pub_id));
                 let rebound =
                     self.get_or_bind(realm_key, context, name, contract, consumer_codecs)?;
                 let new_codec = rebound.codec();
-                let resp = rebound.call(method, payload).await?;
+                let retry_payload = encode_payload(new_codec).map_err(|reason| {
+                    CodecServiceError::EncodeFailed {
+                        codec: new_codec,
+                        reason,
+                    }
+                })?;
+                let resp = rebound.call(method, retry_payload).await?;
                 Ok((new_codec, resp))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Invoke a portable service with pre-encoded bytes pinned to a single
+    /// [`CodecId`], invalidating and retrying once on `StaleOccurrence` without
+    /// ever silently switching codecs (`AP-75`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_with_fixed_codec_invalidation(
+        &self,
+        realm_key: u64,
+        context: &ForeignContext,
+        name: &ServiceName,
+        contract: &PortableContract,
+        codec: CodecId,
+        method: &str,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, CodecServiceError> {
+        let single_codec = CodecSet::new([codec]);
+        let bound = self.get_or_bind(realm_key, context, name, contract, &single_codec)?;
+        let pub_id = bound.publication_id();
+        match bound.call_with_codec(codec, method, payload.clone()).await {
+            Ok(resp) => Ok(resp),
+            Err(CodecServiceError::Service(PortableServiceError::StaleOccurrence { .. })) => {
+                self.invalidate(realm_key, name, Some(&pub_id));
+                let rebound =
+                    self.get_or_bind(realm_key, context, name, contract, &single_codec)?;
+                rebound.call_with_codec(codec, method, payload).await
             }
             Err(err) => Err(err),
         }
@@ -1613,7 +1718,7 @@ mod tests {
                 &contract,
                 &CodecSet::rust_default(),
                 "ping",
-                vec![],
+                |_codec| Ok(vec![]),
             )
             .await
             .unwrap();
@@ -1648,7 +1753,7 @@ mod tests {
                 &contract,
                 &CodecSet::rust_default(),
                 "ping",
-                vec![],
+                |_codec| Ok(vec![]),
             )
             .await
             .unwrap();

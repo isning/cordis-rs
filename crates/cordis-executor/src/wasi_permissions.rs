@@ -13,8 +13,10 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use cordis_permissions::{PermissionChecker, PermissionError, is_private_or_metadata_ip};
-use wasmtime::{Caller, Engine, Linker, Module, Store};
+use cordis_permissions::{FsAccessMode, NetConnectTarget, NetListenTarget, PermissionChecker, PermissionError, is_private_or_metadata_ip};
+use wasmtime::{Caller, Linker};
+#[cfg(test)]
+use wasmtime::{Engine, Module, Store};
 use wasmtime_wasi::sockets::SocketAddrUse;
 use wasmtime_wasi::{FsPerms, WasiCtx, WasiCtxBuilder};
 
@@ -33,17 +35,17 @@ pub fn build_confined_wasi_ctx(
     let grant = checker.grant();
 
     // 1. Preopen only the plugin's isolated container directories.
-    let read_explicitly_denied = grant.denied_permissions.contains("fs:read");
+    let read_explicitly_denied = grant.denied_permissions().contains("fs:read");
     let can_read = checker.check_permission("fs.read").is_ok() && !read_explicitly_denied;
     if can_read {
-        std::fs::create_dir_all(&grant.container_dirs.data_dir)
+        std::fs::create_dir_all(&grant.container_dirs().data_dir)
             .map_err(|e| format!("failed to create data_dir: {e}"))?;
-        std::fs::create_dir_all(&grant.container_dirs.cache_dir)
+        std::fs::create_dir_all(&grant.container_dirs().cache_dir)
             .map_err(|e| format!("failed to create cache_dir: {e}"))?;
-        std::fs::create_dir_all(&grant.container_dirs.tmp_dir)
+        std::fs::create_dir_all(&grant.container_dirs().tmp_dir)
             .map_err(|e| format!("failed to create tmp_dir: {e}"))?;
 
-        let write_explicitly_denied = grant.denied_permissions.contains("fs:write");
+        let write_explicitly_denied = grant.denied_permissions().contains("fs:write");
         let can_write = checker.check_permission("fs.write").is_ok() && !write_explicitly_denied;
         let dir_perms = if can_write {
             FsPerms::ReadWrite
@@ -52,13 +54,13 @@ pub fn build_confined_wasi_ctx(
         };
 
         builder
-            .preopened_dir(&grant.container_dirs.data_dir, "/data", dir_perms)
+            .preopened_dir(&grant.container_dirs().data_dir, "/data", dir_perms)
             .map_err(|e| format!("failed to preopen /data: {e}"))?;
         builder
-            .preopened_dir(&grant.container_dirs.cache_dir, "/cache", dir_perms)
+            .preopened_dir(&grant.container_dirs().cache_dir, "/cache", dir_perms)
             .map_err(|e| format!("failed to preopen /cache: {e}"))?;
         builder
-            .preopened_dir(&grant.container_dirs.tmp_dir, "/tmp", dir_perms)
+            .preopened_dir(&grant.container_dirs().tmp_dir, "/tmp", dir_perms)
             .map_err(|e| format!("failed to preopen /tmp: {e}"))?;
     }
 
@@ -105,11 +107,11 @@ pub fn check_wasi_socket_addr(
     };
 
     let inbound_peer_allowed = || -> bool {
-        if grant.denied_permissions.contains("net:listen") {
+        if grant.denied_permissions().contains("net:listen") {
             return false;
         }
         let has_listen_grant = grant
-            .granted_permissions
+            .granted_permissions()
             .iter()
             .filter_map(|p| p.strip_prefix("net:listen:"))
             .any(|target| {
@@ -119,24 +121,24 @@ pub fn check_wasi_socket_addr(
                 let Ok(rule_ip) = rule_host.parse::<IpAddr>() else {
                     return false;
                 };
-                (!is_private_or_metadata_ip(rule_ip) || grant.allow_private_listen)
+                (!is_private_or_metadata_ip(rule_ip) || grant.allow_private_listen())
                     && !grant
-                        .denied_permissions
+                        .denied_permissions()
                         .iter()
                         .filter_map(|p| p.strip_prefix("net:listen:"))
                         .any(|denied| cordis_permissions::host_rule_matches(denied, target))
                     && !grant
-                        .denied_hosts
+                        .denied_hosts()
                         .iter()
                         .any(|denied| cordis_permissions::host_rule_matches(denied, target))
             });
         if !has_listen_grant {
             return false;
         }
-        if is_private_or_metadata_ip(addr.ip()) && !grant.allow_private_listen {
+        if is_private_or_metadata_ip(addr.ip()) && !grant.allow_private_listen() {
             return false;
         }
-        !grant.denied_hosts.iter().any(|denied| ip_rule_matches(denied))
+        !grant.denied_hosts().iter().any(|denied| ip_rule_matches(denied))
     };
 
     match addr_use {
@@ -157,29 +159,29 @@ pub fn check_wasi_socket_addr(
             // before outbound `TcpConnect` / `UdpSend` on unbound sockets. Permit
             // this only when outbound networking is granted; actual listening is
             // still gated by `SocketAddrUse::TcpListen`.
-            let has_usable_ip_target = grant.granted_hosts.iter().any(|rule| {
+            let has_usable_ip_target = grant.granted_hosts().iter().any(|rule| {
                 let Some((rule_host, _)) = cordis_permissions::parse_host_rule(rule) else {
                     return false;
                 };
                 let Ok(rule_ip) = rule_host.parse::<IpAddr>() else {
                     return false;
                 };
-                (!is_private_or_metadata_ip(rule_ip) || grant.allow_private_net)
+                (!is_private_or_metadata_ip(rule_ip) || grant.allow_private_net())
                     && !grant
-                        .denied_hosts
+                        .denied_hosts()
                         .iter()
                         .any(|denied| cordis_permissions::host_rule_matches(denied, rule))
             });
             return checker.check_permission("net.connect").is_ok()
-                && !grant.denied_permissions.contains("net:https")
+                && !grant.denied_permissions().contains("net:https")
                 && has_usable_ip_target;
         }
         SocketAddrUse::TcpBind | SocketAddrUse::TcpListen | SocketAddrUse::UdpBind => {
-            if grant.denied_hosts.iter().any(|denied| ip_rule_matches(denied)) {
+            if grant.denied_hosts().iter().any(|denied| ip_rule_matches(denied)) {
                 return false;
             }
             let host = canonical_addr_ip.to_string();
-            return checker.check_net_listen(&host, Some(addr.port())).is_ok();
+            return checker.check_net_listen(NetListenTarget { host: &host, port: Some(addr.port()), resolved_ip: Some(addr.ip()) }).is_ok();
         }
         _ => {}
     }
@@ -187,16 +189,16 @@ pub fn check_wasi_socket_addr(
     if checker.check_permission("net.connect").is_err() {
         return false;
     }
-    if grant.denied_permissions.contains("net:https") {
+    if grant.denied_permissions().contains("net:https") {
         return false;
     }
-    if is_private_or_metadata_ip(addr.ip()) && !grant.allow_private_net {
+    if is_private_or_metadata_ip(addr.ip()) && !grant.allow_private_net() {
         return false;
     }
-    if grant.denied_hosts.iter().any(|denied| ip_rule_matches(denied)) {
+    if grant.denied_hosts().iter().any(|denied| ip_rule_matches(denied)) {
         return false;
     }
-    if grant.granted_hosts.is_empty() {
+    if grant.granted_hosts().is_empty() {
         return false;
     }
     // Fail-closed at the raw socket layer: only permit outbound connections to IPs
@@ -204,7 +206,7 @@ pub fn check_wasi_socket_addr(
     // port when specified). Hostname rules must be validated via
     // `check_wasm_outbound_connect` with verified DNS resolution rather than
     // allowing arbitrary public IPs that happen to share a port.
-    grant.granted_hosts.iter().any(|rule| ip_rule_matches(rule))
+    grant.granted_hosts().iter().any(|rule| ip_rule_matches(rule))
 }
 
 /// Host-side check for Wasm outbound network connect (host allowlist + DNS-resolved IP SSRF guard).
@@ -216,7 +218,7 @@ pub fn check_wasm_outbound_connect(
 ) -> Result<(), PermissionError> {
     if resolved_ips.is_empty() {
         return Err(PermissionError::Denied {
-            plugin_id: checker.grant().plugin_id.clone(),
+            plugin_id: checker.grant().plugin_id().to_string(),
             permission: "net:connect".to_owned(),
             resource: host_port.to_owned(),
             reason: "outbound connect requires at least one DNS-resolved IP for SSRF validation"
@@ -224,7 +226,7 @@ pub fn check_wasm_outbound_connect(
         });
     }
     for &ip in resolved_ips {
-        checker.check_net_host(host_port, Some(ip))?;
+        checker.check_net_connect(NetConnectTarget { host: host_port, port: None, resolved_ip: Some(ip), is_https: None })?;
     }
     Ok(())
 }
@@ -237,8 +239,29 @@ pub struct PermissionedWasmStoreState {
     pub host_env: BTreeMap<String, String>,
     /// Last denial reason recorded by host imports for diagnostics.
     pub last_denial: Option<String>,
-    /// Bounded Wasmtime linear memory/table limits enforced on the probe store.
+    /// Bounded Wasmtime linear memory/table limits enforced on the store.
     store_limits: wasmtime::StoreLimits,
+}
+
+impl PermissionedWasmStoreState {
+    /// Creates a new store state for executing permissioned Core Wasm modules.
+    pub fn new(
+        checker: Arc<PermissionChecker>,
+        host_env: BTreeMap<String, String>,
+        store_limits: wasmtime::StoreLimits,
+    ) -> Self {
+        Self {
+            checker,
+            host_env,
+            last_denial: None,
+            store_limits,
+        }
+    }
+
+    /// Returns a mutable reference to the Wasmtime store limits for `Store::limiter`.
+    pub fn store_limits_mut(&mut self) -> &mut wasmtime::StoreLimits {
+        &mut self.store_limits
+    }
 }
 
 /// Links Cordis host permission imports (`cordis_host::{fs_read, env_has, net_connect}`)
@@ -260,7 +283,7 @@ pub fn link_permissioned_host_imports(
                 return -2;
             };
             let state = caller.data_mut();
-            match state.checker.check_fs_path(std::path::Path::new(&path_str), false) {
+            match state.checker.check_fs_path(std::path::Path::new(&path_str), FsAccessMode::Read) {
                 Ok(_) => 0,
                 Err(err) => {
                     state.last_denial = Some(err.to_string());
@@ -320,8 +343,9 @@ pub fn link_permissioned_host_imports(
     Ok(())
 }
 
-/// Convenience helper to instantiate a Core Wasm module with `cordis_host` permission imports
-/// and invoke an exported `() -> i32` probe function.
+/// Test-only helper to instantiate a Core Wasm module with `cordis_host` permission imports
+/// and invoke an exported `() -> i32` probe function (`AP-41`).
+#[cfg(test)]
 pub fn run_permissioned_wasm_probe(
     wasm_bytes: &[u8],
     export_fn: &str,

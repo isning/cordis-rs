@@ -200,12 +200,21 @@ impl<S: CordisService> ServicePublicationHandle<S> {
         match &self.backend {
             PublicationBackend::Static { slot, .. } => {
                 let mut guard = slot.lock();
-                if let Some(boxed) = guard.take()
-                    && let Ok(pub_handle) = boxed.downcast::<cordis_core::service::ServicePublication<S>>()
-                {
-                    pub_handle
-                        .remove()
-                        .map_err(|e| ServiceError::new(e.to_string()))?;
+                if let Some(boxed) = guard.take() {
+                    match boxed.downcast::<cordis_core::service::ServicePublication<S>>() {
+                        Ok(pub_handle) => {
+                            pub_handle
+                                .remove()
+                                .map_err(|e| ServiceError::new(e.to_string()))?;
+                        }
+                        Err(boxed) => {
+                            if let Ok(unpub) =
+                                boxed.downcast::<cordis_plugin_abi::core_bridge::UnpublishFn>()
+                            {
+                                (*unpub)().map_err(|e| ServiceError::new(e.message.as_str()))?;
+                            }
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -392,6 +401,60 @@ impl<T> TaskHandle<T> {
 // Portable transport adapters for Stabby & Wasm
 // ---------------------------------------------------------------------------
 
+#[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+struct StaticBridgePortableTransport {
+    ctx: cordis_core::Context,
+    bridge: Arc<cordis_plugin_abi::core_bridge::NativeBridgeService>,
+}
+
+#[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+impl PortableTransport for StaticBridgePortableTransport {
+    fn invoke_raw_async(
+        &self,
+        service_name: &str,
+        contract_fingerprint: ContractFingerprint,
+        codec: WireCodec,
+        method: &str,
+        payload: AbiBytes,
+    ) -> BoxFuture<'static, PluginResult<(WireCodec, AbiBytes)>> {
+        let fut = self.bridge.ops().call_portable(
+            &self.ctx,
+            service_name,
+            contract_fingerprint,
+            codec,
+            method,
+            payload,
+        );
+        Box::pin(async move {
+            match fut.await {
+                AbiOutcome::Ok(env) => Ok((env.codec, env.payload)),
+                AbiOutcome::Err(e) => Err(PluginError::from(e)),
+                AbiOutcome::Panicked(diag) => Err(PluginError::new(format!(
+                    "host call_portable panicked: {}",
+                    diag.as_str()
+                ))),
+            }
+        })
+    }
+
+    fn negotiate_codec(
+        &self,
+        service_name: &str,
+        _contract_fingerprint: ContractFingerprint,
+    ) -> PluginResult<WireCodec> {
+        let remote = self
+            .bridge
+            .ops()
+            .portable_service_codec_mask(&self.ctx, service_name);
+        select_event_codec(CodecMask::ALL, remote).ok_or_else(|| {
+            PluginError::with_status(
+                AbiStatusCode::CodecUnsupported,
+                format!("no mutually supported wire codec for service `{service_name}`"),
+            )
+        })
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct StabbyPortableTransport {
     host: AbiHostContext,
@@ -508,14 +571,13 @@ impl PortableTransport for WasmPortableTransport {
 // ---------------------------------------------------------------------------
 
 #[cfg(not(target_arch = "wasm32"))]
-fn publish_stabby_service<S: CordisService>(
-    host: &AbiHostContext,
-    service: S,
-) -> Result<u64, ServiceError> {
-    if host.is_null() {
-        return Err(ServiceError::new("null AbiHostContext"));
-    }
-
+fn build_portable_dispatch_parts<S: CordisService>(
+    svc_arc: &Arc<S>,
+) -> (
+    CodecMask,
+    AbiOwnedPtr,
+    Option<cordis_plugin_abi::stabby_v1::PortableDispatchFn>,
+) {
     struct PortableState {
         dispatch: Arc<dyn PortableDispatch>,
     }
@@ -544,40 +606,50 @@ fn publish_stabby_service<S: CordisService>(
         })
     }
 
-    let svc_arc = Arc::new(service);
-    let (portable_mask, portable_state, portable_fn) =
-        if let Some(disp) = svc_arc.as_portable_dispatch() {
-            let mask = disp.codec_mask();
-            // Bridge `Arc<S>` into a `PortableDispatch` object using an adapter.
-            struct ArcDispatch<T: CordisService>(Arc<T>);
-            impl<T: CordisService> PortableDispatch for ArcDispatch<T> {
-                fn codec_mask(&self) -> CodecMask {
-                    T::PORTABLE_CODECS
-                }
-                fn dispatch_portable(
-                    &self,
-                    method: String,
-                    codec: WireCodec,
-                    payload: AbiBytes,
-                ) -> BoxFuture<'static, PluginResult<AbiBytes>> {
-                    match self.0.as_portable_dispatch() {
-                        Some(d) => d.dispatch_portable(method, codec, payload),
-                        None => Box::pin(async {
-                            Err(PluginError::with_status(
-                                AbiStatusCode::Unavailable,
-                                "service does not support portable dispatch",
-                            ))
-                        }),
-                    }
+    if let Some(disp) = svc_arc.as_portable_dispatch() {
+        let mask = disp.codec_mask();
+        struct ArcDispatch<T: CordisService>(Arc<T>);
+        impl<T: CordisService> PortableDispatch for ArcDispatch<T> {
+            fn codec_mask(&self) -> CodecMask {
+                T::PORTABLE_CODECS
+            }
+            fn dispatch_portable(
+                &self,
+                method: String,
+                codec: WireCodec,
+                payload: AbiBytes,
+            ) -> BoxFuture<'static, PluginResult<AbiBytes>> {
+                match self.0.as_portable_dispatch() {
+                    Some(d) => d.dispatch_portable(method, codec, payload),
+                    None => Box::pin(async {
+                        Err(PluginError::with_status(
+                            AbiStatusCode::Unavailable,
+                            "service does not support portable dispatch",
+                        ))
+                    }),
                 }
             }
-            let st = PortableState {
-                dispatch: Arc::new(ArcDispatch(Arc::clone(&svc_arc))),
-            };
-            (mask, AbiOwnedPtr::new(st), Some(dispatch_trampoline as _))
-        } else {
-            (CodecMask::EMPTY, AbiOwnedPtr::null(), None)
+        }
+        let st = PortableState {
+            dispatch: Arc::new(ArcDispatch(Arc::clone(svc_arc))),
         };
+        (mask, AbiOwnedPtr::new(st), Some(dispatch_trampoline as _))
+    } else {
+        (CodecMask::EMPTY, AbiOwnedPtr::null(), None)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn publish_stabby_service<S: CordisService>(
+    host: &AbiHostContext,
+    service: S,
+) -> Result<u64, ServiceError> {
+    if host.is_null() {
+        return Err(ServiceError::new("null AbiHostContext"));
+    }
+
+    let svc_arc = Arc::new(service);
+    let (portable_mask, portable_state, portable_fn) = build_portable_dispatch_parts(&svc_arc);
 
     // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
     let vt = unsafe { &*host.vtable };
@@ -765,8 +837,55 @@ impl Context {
     ) -> Result<ServicePublicationHandle<S>, ServiceError> {
         match &self.backend {
             ContextBackend::Static(ctx) => {
+                let svc_arc = Arc::new(service);
+                if let Ok(bridge) =
+                    ctx.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                {
+                    let native_report = AbiTypeReport {
+                        type_name: AbiStr::from(S::SERVICE_NAME),
+                        fingerprint: S::CONTRACT_FINGERPRINT,
+                        size: core::mem::size_of::<Arc<S>>(),
+                        align: core::mem::align_of::<Arc<S>>(),
+                    };
+                    let req = cordis_plugin_abi::core_bridge::ProvideServiceRequest {
+                        name: S::SERVICE_NAME.to_owned(),
+                        contract_fingerprint: S::CONTRACT_FINGERPRINT,
+                        static_native: Some(
+                            cordis_plugin_abi::core_bridge::StaticNativeLaneSpec {
+                                type_id: core::any::TypeId::of::<S>(),
+                                value: Arc::clone(&svc_arc) as Arc<dyn Any + Send + Sync>,
+                            },
+                        ),
+                        native_abi: Some(cordis_plugin_abi::core_bridge::NativeLaneSpec {
+                            abi_report: native_report,
+                            state: AbiOwnedPtr::new(Arc::clone(&svc_arc)),
+                            library_keepalive: None,
+                        }),
+                        portable: {
+                            let (mask, state, dispatch) = build_portable_dispatch_parts(&svc_arc);
+                            dispatch.map(|dispatch| {
+                                cordis_plugin_abi::core_bridge::PortableLaneSpec {
+                                    codec_mask: mask,
+                                    state,
+                                    dispatch,
+                                }
+                            })
+                        },
+                    };
+                    let unpub = bridge
+                        .ops()
+                        .provide_service(ctx, req)
+                        .map_err(|e| ServiceError::new(e.message.as_str()))?;
+                    return Ok(ServicePublicationHandle {
+                        backend: PublicationBackend::Static {
+                            ctx: ctx.clone(),
+                            slot: parking_lot::Mutex::new(Some(Box::new(unpub))),
+                            _marker: PhantomData,
+                        },
+                    });
+                }
                 let pub_handle = ctx
-                    .provide(Arc::new(service))
+                    .provide(svc_arc)
                     .map_err(|e| ServiceError::new(e.to_string()))?;
                 Ok(ServicePublicationHandle {
                     backend: PublicationBackend::Static {
@@ -836,9 +955,46 @@ impl Context {
     #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
     pub fn service<S: CordisService + cordis_core::Service>(&self) -> Result<Arc<S>, ServiceError> {
         match &self.backend {
-            ContextBackend::Static(ctx) => ctx
-                .try_service::<S>()
-                .map_err(|e| ServiceError::new(e.to_string())),
+            ContextBackend::Static(ctx) => match ctx.try_service::<S>() {
+                Ok(svc) => Ok(svc),
+                Err(static_err) => {
+                    if let Ok(bridge) =
+                        ctx.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                    {
+                        let native_report = AbiTypeReport {
+                            type_name: AbiStr::from(S::SERVICE_NAME),
+                            fingerprint: S::CONTRACT_FINGERPRINT,
+                            size: core::mem::size_of::<Arc<S>>(),
+                            align: core::mem::align_of::<Arc<S>>(),
+                        };
+                        if let Ok(lease) =
+                            bridge
+                                .ops()
+                                .lookup_native(ctx, S::SERVICE_NAME, &native_report)
+                            && !lease.endpoint_ptr().is_null()
+                        {
+                            // SAFETY: `lookup_native` verified `AbiTypeReport` (service name,
+                            // contract fingerprint, size, align) matching `Arc<S>` stored in
+                            // `AbiOwnedPtr::new(Arc<S>)`.
+                            let arc_ref = unsafe { &*(lease.endpoint_ptr() as *const Arc<S>) };
+                            return Ok(Arc::clone(arc_ref));
+                        }
+                        if bridge.ops().portable_service_codec_mask(ctx, S::SERVICE_NAME)
+                            != CodecMask::EMPTY
+                        {
+                            let transport: Arc<dyn PortableTransport> =
+                                Arc::new(StaticBridgePortableTransport {
+                                    ctx: ctx.clone(),
+                                    bridge,
+                                });
+                            if let Some(facade) = S::from_portable(transport) {
+                                return Ok(facade);
+                            }
+                        }
+                    }
+                    Err(ServiceError::new(static_err.to_string()))
+                }
+            },
             ContextBackend::Stabby(host) => self.resolve_stabby_service::<S>(host),
             ContextBackend::Wasm { resource, .. } => self.resolve_wasm_service::<S>(resource),
         }
@@ -859,6 +1015,28 @@ impl Context {
         &self,
         host: &AbiHostContext,
     ) -> Result<Arc<S>, ServiceError> {
+        if !host.is_null() {
+            // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
+            let vt = unsafe { &*host.vtable };
+            let native_report = AbiTypeReport {
+                type_name: AbiStr::from(S::SERVICE_NAME),
+                fingerprint: S::CONTRACT_FINGERPRINT,
+                size: core::mem::size_of::<Arc<S>>(),
+                align: core::mem::align_of::<Arc<S>>(),
+            };
+            if let AbiOutcome::Ok(lease) = (vt.lookup_native_service)(
+                host.host_data,
+                AbiStr::from(S::SERVICE_NAME),
+                native_report,
+            ) && !lease.endpoint_ptr().is_null()
+            {
+                // SAFETY: `lookup_native_service` verified `AbiTypeReport` (service name,
+                // contract fingerprint, size, align) matching `Arc<S>` stored in
+                // `AbiOwnedPtr::new(Arc<S>)`.
+                let arc_ref = unsafe { &*(lease.endpoint_ptr() as *const Arc<S>) };
+                return Ok(Arc::clone(arc_ref));
+            }
+        }
         let transport: Arc<dyn PortableTransport> = Arc::new(StabbyPortableTransport {
             host: host.clone(),
         });

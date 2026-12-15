@@ -9,5 +9,7 @@ edition = "2024"
 crate-type = ["cdylib"]
 
 [dependencies]
-cordis-plugin-sdk = { path = "../../../cordis-plugin-sdk", features = ["cdylib-export"] }
+cordis-plugin-abi = { path = "../../../cordis-plugin-abi" }
+cordis-plugin-sdk = { path = "../../../cordis-plugin-sdk" }
 stabby-interop-contract = { path = "../stabby-interop-contract" }
+stabby = "72"

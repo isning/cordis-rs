@@ -15,7 +15,6 @@ use cordis_executor::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
     PortableCodecCache, provide_codec_service,
 };
-use cordis_plugin_abi::c_abi_v1;
 use parking_lot::Mutex;
 
 struct CaptureContextExecutor(Arc<Mutex<Option<ForeignContext>>>);
@@ -131,7 +130,7 @@ async fn portable_codec_cache_negotiates_in_o1_and_rebinds_on_stale_occurrence()
             &contract,
             &CodecSet::polyglot_default(),
             "ping",
-            b"hi".to_vec(),
+            |_codec| Ok(b"hi".to_vec()),
         )
         .await
         .expect("call v1");
@@ -166,7 +165,7 @@ async fn portable_codec_cache_negotiates_in_o1_and_rebinds_on_stale_occurrence()
             &contract,
             &CodecSet::polyglot_default(),
             "ping",
-            b"hi".to_vec(),
+            |_codec| Ok(b"hi".to_vec()),
         )
         .await
         .expect("auto-rebind to v2");
@@ -184,14 +183,14 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
     let event = "inv.toctou.event";
 
     // No wire listeners -> empty intersection identity is 0xFF (all codecs allowed).
-    assert_eq!(root.event_wire_codec_mask(event), 0xFF);
+    assert_eq!(root.event_wire_codec_mask(event).bits(), 0xFF);
 
-    let seen_all = Arc::new(Mutex::new(Vec::<(u8, Vec<u8>)>::new()));
+    let seen_all = Arc::new(Mutex::new(Vec::<(cordis_core::WireCodecId, Vec<u8>)>::new()));
     let seen_all_cb = Arc::clone(&seen_all);
     let _rkyv_and_polyglot = root
         .on_wire_with(
             event,
-            c_abi_v1::CODEC_BIT_RKYV | c_abi_v1::CODEC_BIT_CBOR | c_abi_v1::CODEC_BIT_JSON,
+            cordis_core::WireCodecMask::from_bits(CodecId::Rkyv.to_bit() | CodecId::Cbor.to_bit() | CodecId::Json.to_bit()),
             observer(move |_ctx, payload: OpaqueWirePayload| {
                 let seen = Arc::clone(&seen_all_cb);
                 async move {
@@ -205,8 +204,8 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
         .expect("register persistent listener");
 
     assert_eq!(
-        root.event_wire_codec_mask(event),
-        c_abi_v1::CODEC_BIT_RKYV | c_abi_v1::CODEC_BIT_CBOR | c_abi_v1::CODEC_BIT_JSON
+        root.event_wire_codec_mask(event).bits(),
+        CodecId::Rkyv.to_bit() | CodecId::Cbor.to_bit() | CodecId::Json.to_bit()
     );
 
     // Register a polyglot `once` listener (CBOR | JSON only): live intersection narrows.
@@ -215,7 +214,7 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
     let _once_reg = root
         .on_wire_with(
             event,
-            c_abi_v1::CODEC_BIT_CBOR | c_abi_v1::CODEC_BIT_JSON,
+            cordis_core::WireCodecMask::from_bits(CodecId::Cbor.to_bit() | CodecId::Json.to_bit()),
             observer(move |_ctx, _payload: OpaqueWirePayload| {
                 let hits = Arc::clone(&once_hits_cb);
                 async move {
@@ -228,8 +227,8 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
         .expect("register once listener");
 
     assert_eq!(
-        root.event_wire_codec_mask(event),
-        c_abi_v1::CODEC_BIT_CBOR | c_abi_v1::CODEC_BIT_JSON,
+        root.event_wire_codec_mask(event).bits(),
+        CodecId::Cbor.to_bit() | CodecId::Json.to_bit(),
         "EventStore::wire_codec_mask must reflect live intersection with polyglot once listener"
     );
 
@@ -239,7 +238,7 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
             event,
             Routing::Unscoped,
             OpaqueWirePayload {
-                codec: c_abi_v1::CODEC_BIT_RKYV,
+                codec: cordis_core::WireCodecId::from_bit(CodecId::Rkyv.to_bit()).unwrap(),
                 bytes: WireBytes::Shared(Arc::from(b"rkyv-bytes".as_slice())),
                 origin_tag: None,
             },
@@ -258,7 +257,7 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
         event,
         Routing::Unscoped,
         OpaqueWirePayload {
-            codec: c_abi_v1::CODEC_BIT_JSON,
+            codec: cordis_core::WireCodecId::from_bit(CodecId::Json.to_bit()).unwrap(),
             bytes: WireBytes::Shared(Arc::from(br#"{"fallback":true}"#.as_slice())),
             origin_tag: None,
         },
@@ -267,12 +266,12 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
     .expect("JSON fallback retry must succeed");
     assert_eq!(once_hits.load(Ordering::SeqCst), 1);
     assert_eq!(seen_all.lock().len(), 1);
-    assert_eq!(seen_all.lock()[0].0, c_abi_v1::CODEC_BIT_JSON);
+    assert_eq!(u8::from(seen_all.lock()[0].0), CodecId::Json.to_bit());
 
     // After `once` listener is consumed, live mask widens back to include RKYV!
     assert_eq!(
-        root.event_wire_codec_mask(event),
-        c_abi_v1::CODEC_BIT_RKYV | c_abi_v1::CODEC_BIT_CBOR | c_abi_v1::CODEC_BIT_JSON
+        root.event_wire_codec_mask(event).bits(),
+        CodecId::Rkyv.to_bit() | CodecId::Cbor.to_bit() | CodecId::Json.to_bit()
     );
 
     // Subsequent RKYV emit now succeeds cleanly.
@@ -280,7 +279,7 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
         event,
         Routing::Unscoped,
         OpaqueWirePayload {
-            codec: c_abi_v1::CODEC_BIT_RKYV,
+            codec: cordis_core::WireCodecId::from_bit(CodecId::Rkyv.to_bit()).unwrap(),
             bytes: WireBytes::Shared(Arc::from(b"rkyv-fast".as_slice())),
             origin_tag: None,
         },
@@ -289,7 +288,7 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
     .expect("RKYV emit succeeds after once listener retired");
     assert_eq!(once_hits.load(Ordering::SeqCst), 1);
     assert_eq!(seen_all.lock().len(), 2);
-    assert_eq!(seen_all.lock()[1].0, c_abi_v1::CODEC_BIT_RKYV);
+    assert_eq!(u8::from(seen_all.lock()[1].0), CodecId::Rkyv.to_bit());
 }
 
 #[tokio::test]
@@ -364,11 +363,24 @@ async fn phased_cordis_stream_enforces_max_concurrent_streams_and_max_frame_byte
 
 #[test]
 fn library_scoped_type_report_cache_memoizes_and_drops_cleanly() {
-    use stabby::IStable;
+    use cordis_plugin_abi::stabby_v1::{AbiStr, AbiTypeReport};
+    use cordis_plugin_abi::v1::ContractFingerprint;
+    static REPORT_U64: std::sync::LazyLock<AbiTypeReport> = std::sync::LazyLock::new(|| AbiTypeReport {
+        type_name: AbiStr::from("u64"),
+        fingerprint: ContractFingerprint::from_schema("u64"),
+        size: std::mem::size_of::<u64>(),
+        align: std::mem::align_of::<u64>(),
+    });
+    static REPORT_U32: std::sync::LazyLock<AbiTypeReport> = std::sync::LazyLock::new(|| AbiTypeReport {
+        type_name: AbiStr::from("u32"),
+        fingerprint: ContractFingerprint::from_schema("u32"),
+        size: std::mem::size_of::<u32>(),
+        align: std::mem::align_of::<u32>(),
+    });
     let cache = AbiTypeReportCache::new();
-    let fp1 = cache.get_or_compute(<u64 as IStable>::REPORT).expect("fp u64");
-    let fp2 = cache.get_or_compute(<u64 as IStable>::REPORT).expect("fp u64 cached");
-    let fp3 = cache.get_or_compute(<u32 as IStable>::REPORT).expect("fp u32");
+    let fp1 = cache.get_or_compute_static(&REPORT_U64).expect("fp u64");
+    let fp2 = cache.get_or_compute_static(&REPORT_U64).expect("fp u64 cached");
+    let fp3 = cache.get_or_compute_static(&REPORT_U32).expect("fp u32");
     assert_eq!(fp1, fp2);
     assert_ne!(fp1, fp3);
     assert_eq!(cache.len(), 2);

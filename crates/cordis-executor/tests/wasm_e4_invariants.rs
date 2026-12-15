@@ -127,27 +127,33 @@ fn build_stateful_wit_component(service_name: &str, export_rehydrate: bool) -> V
     let wat_src = format!(
         r#"
 (component
-  (import "cordis:plugin/types@0.2.0" (instance $types
-    (type $d-codec (enum "rkyv" "cbor" "json" "postcard"))
+  (import "cordis:plugin/types@0.3.0" (instance $types
+    (type $d-codec (enum "json" "cbor" "rkyv" "postcard"))
     (export "codec" (type $i-codec (eq $d-codec)))
+    (type $d-status-code (enum
+      "ok" "invalid-arg" "not-found" "permission-denied" "timeout" "cancelled"
+      "backpressure-full" "quota-exceeded" "draining" "internal" "abi-mismatch"
+      "unavailable" "codec-unsupported" "polled-after-completion" "codec-changed"
+    ))
+    (export "status-code" (type $i-status-code (eq $d-status-code)))
     (type $d-event-role (enum "observer" "responder" "mapper" "around"))
     (export "event-role" (type $i-event-role (eq $d-event-role)))
     (type $d-close-reason (enum "dispose" "rollback" "cancel" "trap"))
     (export "close-reason" (type $i-close-reason (eq $d-close-reason)))
-    (type $d-capability-grant (record (field "name" string) (field "scope" string)))
-    (export "capability-grant" (type $i-capability-grant (eq $d-capability-grant)))
     (type $d-service-envelope (record (field "codec" $i-codec) (field "method" string) (field "payload" (list u8))))
     (export "service-envelope" (type $i-service-envelope (eq $d-service-envelope)))
     (type $d-event-envelope (record (field "codec" $i-codec) (field "event-name" string) (field "payload" (list u8))))
     (export "event-envelope" (type $i-event-envelope (eq $d-event-envelope)))
-    (type $d-plugin-error (record (field "code" string) (field "message" string)))
+    (type $d-plugin-error (record (field "status" $i-status-code) (field "code" string) (field "message" string)))
     (export "plugin-error" (type $i-plugin-error (eq $d-plugin-error)))
     (type $d-plugin-descriptor (record
       (field "id" string)
       (field "name" string)
       (field "version" string)
       (field "codecs" (list $i-codec))
-      (field "required-capabilities" (list $i-capability-grant))
+      (field "inject" (list string))
+      (field "permissions-json" string)
+      (field "locales" string)
     ))
     (export "plugin-descriptor" (type $i-plugin-descriptor (eq $d-plugin-descriptor)))
   ))
@@ -155,28 +161,31 @@ fn build_stateful_wit_component(service_name: &str, export_rehydrate: bool) -> V
   (alias export $types "codec" (type $t-codec))
   (alias export $types "event-role" (type $t-event-role))
   (alias export $types "close-reason" (type $t-close-reason))
-  (alias export $types "capability-grant" (type $t-capability-grant))
   (alias export $types "service-envelope" (type $t-service-envelope))
   (alias export $types "event-envelope" (type $t-event-envelope))
   (alias export $types "plugin-error" (type $t-plugin-error))
   (alias export $types "plugin-descriptor" (type $t-plugin-descriptor))
 
-  (import "cordis:plugin/host@0.2.0" (instance $host
+  (import "cordis:plugin/host@0.3.0" (instance $host
     (export "codec" (type $h-codec (eq $t-codec)))
-    (export "event-role" (type $h-event-role (eq $t-event-role)))
     (export "service-envelope" (type $h-service-envelope (eq $t-service-envelope)))
     (export "event-envelope" (type $h-event-envelope (eq $t-event-envelope)))
     (export "plugin-error" (type $h-plugin-error (eq $t-plugin-error)))
 
-    (export "provide-service" (func
-      (param "ctx-handle" u64)
+    (export "registration" (type $h-reg (sub resource)))
+    (export "context" (type $h-ctx (sub resource)))
+
+    (export "[method]context.provide-service" (func
+      (param "self" (borrow $h-ctx))
       (param "service-name" string)
-      (param "contract-id" string)
+      (param "contract-fingerprint" u64)
       (param "codecs" (list $h-codec))
       (param "callback-id" u32)
-      (result (result u64 (error $h-plugin-error)))
+      (result (result (own $h-reg) (error $h-plugin-error)))
     ))
   ))
+
+  (alias export $host "context" (type $t-ctx))
 
   (core module $mem_mod
     (memory (export "memory") 2)
@@ -193,22 +202,21 @@ fn build_stateful_wit_component(service_name: &str, export_rehydrate: bool) -> V
   (alias core export $mem_inst "memory" (core memory $mem))
   (alias core export $mem_inst "cabi_realloc" (core func $realloc))
 
-  (alias export $host "provide-service" (func $f_provide_service))
+  (alias export $host "[method]context.provide-service" (func $f_provide_service))
   (core func $c_provide_service (canon lower (func $f_provide_service) (memory $mem) (realloc $realloc)))
 
   (core module $guest_mod
     (import "env" "memory" (memory 2))
-    (import "host" "provide-service" (func $host_provide_service (param i64 i32 i32 i32 i32 i32 i32 i32 i32)))
+    (import "host" "provide-service" (func $host_provide_service (param i32 i32 i32 i64 i32 i32 i32 i32)))
 
     (global $rehydrated (mut i32) (i32.const 0))
     (global $calls (mut i32) (i32.const 0))
 
     (data (i32.const 0) "e4-wit-plugin")
     (data (i32.const 20) "E4 WIT Plugin")
-    (data (i32.const 40) "0.2.0")
+    (data (i32.const 40) "0.3.0")
     (data (i32.const 120) "{service_name}")
-    (data (i32.const 140) "state.v1")
-    (data (i32.const 160) "\02")
+    (data (i32.const 160) "\00")
     (data (i32.const 180) "ping")
 
     (func (export "descriptor") (result i32)
@@ -220,16 +228,20 @@ fn build_stateful_wit_component(service_name: &str, export_rehydrate: bool) -> V
       (i32.store (i32.const 620) (i32.const 5))
       (i32.store (i32.const 624) (i32.const 160))
       (i32.store (i32.const 628) (i32.const 1))
-      (i32.store (i32.const 632) (i32.const 500))
+      (i32.store (i32.const 632) (i32.const 0))
       (i32.store (i32.const 636) (i32.const 0))
+      (i32.store (i32.const 640) (i32.const 0))
+      (i32.store (i32.const 644) (i32.const 0))
+      (i32.store (i32.const 648) (i32.const 0))
+      (i32.store (i32.const 652) (i32.const 0))
       (i32.const 600)
     )
 
-    (func (export "activate") (param $codec i32) (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+    (func (export "activate") (param $ctx i32) (param $codec i32) (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
       (call $host_provide_service
-        (i64.const 0)
+        (local.get $ctx)
         (i32.const 120) (i32.const 9)
-        (i32.const 140) (i32.const 8)
+        (i64.const 0)
         (i32.const 160) (i32.const 1)
         (i32.const 1)
         (i32.const 800))
@@ -289,7 +301,7 @@ fn build_stateful_wit_component(service_name: &str, export_rehydrate: bool) -> V
   (func $l_descriptor (result $t-plugin-descriptor)
     (canon lift (core func $guest_inst "descriptor") (memory $mem) (realloc $realloc))
   )
-  (func $l_activate (param "config-codec" $t-codec) (param "config" (list u8)) (result (result (error $t-plugin-error)))
+  (func $l_activate (param "ctx" (own $t-ctx)) (param "config-codec" $t-codec) (param "config" (list u8)) (result (result (error $t-plugin-error)))
     (canon lift (core func $guest_inst "activate") (memory $mem) (realloc $realloc))
   )
   (func $l_invoke_service (param "callback-id" u32) (param "request" $t-service-envelope) (result (result $t-service-envelope (error $t-plugin-error)))
@@ -304,6 +316,7 @@ fn build_stateful_wit_component(service_name: &str, export_rehydrate: bool) -> V
   {rehydrate_lift}
 
   (instance $guest_export
+    (export "context" (type $t-ctx))
     (export "codec" (type $t-codec))
     (export "close-reason" (type $t-close-reason))
     (export "service-envelope" (type $t-service-envelope))
@@ -317,7 +330,7 @@ fn build_stateful_wit_component(service_name: &str, export_rehydrate: bool) -> V
     (export "dispose" (func $l_dispose))
     {rehydrate_export}
   )
-  (export "cordis:plugin/guest@0.2.0" (instance $guest_export))
+  (export "cordis:plugin/guest@0.3.0" (instance $guest_export))
 )
 "#
     );
@@ -367,7 +380,7 @@ async fn infinite_loop_hard_traps_via_dual_threshold_epoch_callback_without_fuel
     let executor = WasmtimeExecutor::with_limits(limits)
         .expect("create epoch-interrupted executor")
         .with_soft_yield_ticks(1)
-        .with_epoch_tick_interval(Duration::from_millis(5));
+        .with_epoch_tick_interval(Duration::from_millis(5)).expect("epoch tick interval");
 
     let def = WasmComponentDefinition::from_bytes("e4.epoch.spin", "e4.epoch.spin", wasm)
         .expect("valid core wasm definition");
@@ -523,7 +536,7 @@ async fn cwasm_disk_cache_rejects_insecure_permissions_and_reloads_valid_entries
 
     // Verify the deserialized component actually executes its service cleanly.
     let (_bridge_fiber, host_ctx) = capture_foreign_context(&root).await;
-    let contract = PortableContract::new("cordis.portable", "codec-v1", "state.v1", "1.0.0", [0u8; 32])
+    let contract = PortableContract::new("cordis.portable", "codec-v1", "wasm.cws1", "1.0.0", [0u8; 32])
         .expect("valid contract");
     let svc = bind_codec_service(
         &host_ctx,
@@ -648,12 +661,16 @@ async fn opt_in_hibernation_and_rehydrate_preserves_host_bindings_while_protecti
     assert_eq!(executor.hibernated_plugin_count(), 0);
 
     let (_bridge_fiber, host_ctx) = capture_foreign_context(&root).await;
-    let contract = PortableContract::new("cordis.portable", "codec-v1", "state.v1", "1.0.0", [0u8; 32])
+    let hib_contract = PortableContract::new("cordis.portable", "codec-v1", "wasm.hib1", "1.0.0", [0u8; 32])
+        .expect("valid contract");
+    let stf_contract = PortableContract::new("cordis.portable", "codec-v1", "wasm.stf1", "1.0.0", [0u8; 32])
+        .expect("valid contract");
+    let nrh_contract = PortableContract::new("cordis.portable", "codec-v1", "wasm.nrh1", "1.0.0", [0u8; 32])
         .expect("valid contract");
     let hib_svc = bind_codec_service(
         &host_ctx,
         &ServiceName::new("wasm.hib1"),
-        &contract,
+        &hib_contract,
         &CodecSet::new([CodecId::Json]),
     )
     .await
@@ -661,7 +678,7 @@ async fn opt_in_hibernation_and_rehydrate_preserves_host_bindings_while_protecti
     let stateful_svc = bind_codec_service(
         &host_ctx,
         &ServiceName::new("wasm.stf1"),
-        &contract,
+        &stf_contract,
         &CodecSet::new([CodecId::Json]),
     )
     .await
@@ -669,7 +686,7 @@ async fn opt_in_hibernation_and_rehydrate_preserves_host_bindings_while_protecti
     let no_rehydrate_svc = bind_codec_service(
         &host_ctx,
         &ServiceName::new("wasm.nrh1"),
-        &contract,
+        &nrh_contract,
         &CodecSet::new([CodecId::Json]),
     )
     .await
@@ -687,7 +704,7 @@ async fn opt_in_hibernation_and_rehydrate_preserves_host_bindings_while_protecti
     );
 
     // Trigger idle hibernation: ONLY the opt-in plugin with `rehydrate()` is evicted.
-    let evicted = executor.hibernate_idle_plugins().await;
+    let evicted = executor.hibernate_idle_plugins(Duration::ZERO).await;
     assert_eq!(
         evicted, 1,
         "only plugins with hibernatable=true AND WIT rehydrate() may be hibernated"
@@ -720,7 +737,7 @@ async fn opt_in_hibernation_and_rehydrate_preserves_host_bindings_while_protecti
     assert_eq!(hib_svc.call("ping", b"{}".to_vec()).await.unwrap(), vec![1, 2]);
 
     // Second hibernate -> wake cycle works cleanly as well.
-    assert_eq!(executor.hibernate_idle_plugins().await, 1);
+    assert_eq!(executor.hibernate_idle_plugins(Duration::ZERO).await, 1);
     assert_eq!(executor.live_store_count(), 2);
     assert_eq!(hib_svc.call("ping", b"{}".to_vec()).await.unwrap(), vec![1, 1]);
 

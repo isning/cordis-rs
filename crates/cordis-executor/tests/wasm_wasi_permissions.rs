@@ -5,9 +5,44 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use cordis_executor::{
-    build_confined_wasi_ctx, check_wasi_socket_addr, check_wasm_outbound_connect,
-    run_permissioned_wasm_probe,
+    PermissionedWasmStoreState, build_confined_wasi_ctx, check_wasi_socket_addr,
+    check_wasm_outbound_connect, link_permissioned_host_imports,
 };
+
+fn run_permissioned_wasm_probe(
+    wasm_bytes: &[u8],
+    export_fn: &str,
+    checker: Arc<PermissionChecker>,
+    host_env: BTreeMap<String, String>,
+) -> Result<(i32, Option<String>), String> {
+    let mut config = wasmtime::Config::new();
+    config.consume_fuel(true);
+    let engine = wasmtime::Engine::new(&config).map_err(|e| e.to_string())?;
+    let module = wasmtime::Module::new(&engine, wasm_bytes).map_err(|e| e.to_string())?;
+    let mut linker = wasmtime::Linker::new(&engine);
+    link_permissioned_host_imports(&mut linker).map_err(|e| e.to_string())?;
+
+    let store_limits = wasmtime::StoreLimitsBuilder::new()
+        .memory_size(16 * 1024 * 1024)
+        .instances(4)
+        .memories(2)
+        .tables(4)
+        .build();
+    let mut store = wasmtime::Store::new(
+        &engine,
+        PermissionedWasmStoreState::new(checker, host_env, store_limits),
+    );
+    store.limiter(|s| s.store_limits_mut());
+    store.set_fuel(10_000_000).map_err(|e| e.to_string())?;
+    let instance = linker
+        .instantiate(&mut store, &module)
+        .map_err(|e| e.to_string())?;
+    let func = instance
+        .get_typed_func::<(), i32>(&mut store, export_fn)
+        .map_err(|e| e.to_string())?;
+    let rc = func.call(&mut store, ()).map_err(|e| e.to_string())?;
+    Ok((rc, store.data().last_denial.clone()))
+}
 use cordis_permissions::{PermissionChecker, PermissionGrant, PermissionPolicyConfig, PermissionPreset};
 use cordis_plugin_abi::v1::{LocalizedText, PermissionEntitlements, PermissionRequirement};
 use cordis_plugin_sdk::permissions::ContainerDirs;
@@ -26,20 +61,15 @@ fn sample_checker(
         schema_version: 1,
         defines: vec![],
         required: vec![
-            PermissionRequirement {
-                domain: "fs.read".to_owned(),
+            PermissionRequirement::FsRead {
                 targets: vec!["data".to_owned()],
                 reason: LocalizedText::Plain("read data".to_owned()),
-                allow_private_ips: false,
             },
-            PermissionRequirement {
-                domain: "env.read".to_owned(),
+            PermissionRequirement::EnvRead {
                 targets: vec!["CORDIS_PUBLIC_FLAG".to_owned()],
                 reason: LocalizedText::Plain("read public flag".to_owned()),
-                allow_private_ips: false,
             },
-            PermissionRequirement {
-                domain: "net.connect".to_owned(),
+            PermissionRequirement::NetConnect {
                 targets: vec!["api.example.com:443".to_owned()],
                 reason: LocalizedText::Plain("call upstream api".to_owned()),
                 allow_private_ips,
@@ -292,11 +322,9 @@ fn net_listen_is_decoupled_from_outbound_connect_and_private_net() {
     let entitlements = PermissionEntitlements {
         schema_version: 1,
         defines: vec![],
-        required: vec![PermissionRequirement {
-            domain: "net.listen".to_owned(),
+        required: vec![PermissionRequirement::NetListen {
             targets: vec!["127.0.0.1:8080".to_owned()],
             reason: LocalizedText::Plain("listen on loopback".to_owned()),
-            allow_private_ips: true,
         }],
         optional: vec![],
     };
@@ -309,12 +337,13 @@ fn net_listen_is_decoupled_from_outbound_connect_and_private_net() {
         preset: PermissionPreset::Standard,
         allow_hosts: ["93.184.216.34:443"].into_iter().map(str::to_owned).collect(),
         allow_private_net: false,
+        allow_private_listen: true,
         ..Default::default()
     };
     let grant =
         PermissionGrant::compile("demo.listen", &entitlements, Some(&lock), &policy, dirs).unwrap();
-    assert!(!grant.allow_private_net);
-    assert!(grant.allow_private_listen);
+    assert!(!grant.allow_private_net());
+    assert!(grant.allow_private_listen());
     let checker = PermissionChecker::new(grant);
 
     // Loopback listen on granted target succeeds even though `allow_private_net` is false.
@@ -692,7 +721,7 @@ fn trusted_preset_with_empty_granted_hosts_fails_closed_for_wasi_outbound_socket
     let grant =
         PermissionGrant::compile("demo.trusted_empty", &entitlements, None, &policy, dirs)
             .expect("compile trusted grant");
-    assert!(grant.granted_hosts.is_empty());
+    assert!(grant.granted_hosts().is_empty());
     let checker = PermissionChecker::new(grant);
 
     let public_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);

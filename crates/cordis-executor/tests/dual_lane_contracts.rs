@@ -88,10 +88,22 @@ async fn native_abi_lane_transfers_zero_serialization_endpoint_and_enforces_cont
     let (provider_handle, provider_ctx, consumer_handle, consumer_ctx) = spawn_pair(&root).await;
     let table = Arc::new(NativeAbiTable::new());
     let service_name = ServiceName::new("cordis.test.native.counter");
-    use cordis_plugin_abi::stabby_v1::stabby::abi::IStable;
-    let contract = NativeAbiContract::new("stabby", "72", "counter.v1", <u64 as IStable>::REPORT);
-    let wrong_layout =
-        NativeAbiContract::new("stabby", "72", "counter.v1", <u32 as IStable>::REPORT);
+    use cordis_plugin_abi::stabby_v1::{AbiStr, AbiTypeReport};
+    use cordis_plugin_abi::v1::ContractFingerprint;
+    let report_u64 = AbiTypeReport {
+        type_name: AbiStr::from("u64"),
+        fingerprint: ContractFingerprint::from_schema("u64"),
+        size: std::mem::size_of::<u64>(),
+        align: std::mem::align_of::<u64>(),
+    };
+    let report_u32 = AbiTypeReport {
+        type_name: AbiStr::from("u32"),
+        fingerprint: ContractFingerprint::from_schema("u32"),
+        size: std::mem::size_of::<u32>(),
+        align: std::mem::align_of::<u32>(),
+    };
+    let contract = NativeAbiContract::new("stabby", "72", "counter.v1", &report_u64);
+    let wrong_layout = NativeAbiContract::new("stabby", "72", "counter.v1", &report_u32);
 
     let endpoint = Arc::new(ZeroCopyCounter {
         hits: AtomicUsize::new(0),

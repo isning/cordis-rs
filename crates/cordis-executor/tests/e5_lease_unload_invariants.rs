@@ -18,8 +18,8 @@ use std::sync::{Arc, OnceLock};
 use cordis_core::Context as CoreContext;
 use cordis_core::event::{OpaqueWirePayload, QueryOutcome, Routing, WireBytes};
 use cordis_executor::{StabbyExecutor, StabbyLoadError, StabbyUnloadPolicy, StagedFileLease};
-use cordis_plugin_abi::c_abi_v1::CODEC_BIT_JSON;
-use cordis_plugin_abi::stabby_v1::{ABI_FLAG_SAFE_UNLOAD, AbiOwnedBytes};
+use cordis_plugin_abi::bytes::{AbiBytes, AbiBytesVtable};
+use cordis_plugin_abi::stabby_v1::ABI_FLAG_SAFE_UNLOAD;
 use serde_json::json;
 
 fn build_fixture(dir_name: &str, crate_stem: &str) -> PathBuf {
@@ -98,6 +98,7 @@ fn abi_flag_safe_unload_strictly_gates_unload_on_drop_policy() {
 async fn host_owned_abi_bytes_survives_executor_drop_and_drops_cleanly() {
     static CUSTOM_DROPS: AtomicUsize = AtomicUsize::new(0);
 
+    #[allow(dead_code)]
     extern "C" fn custom_drop_fn(ptr: *mut u8, len: usize, cap: usize, _align: usize) {
         CUSTOM_DROPS.fetch_add(1, Ordering::SeqCst);
         // SAFETY: Allocated below via `Vec::into_raw_parts` with default alignment.
@@ -127,16 +128,27 @@ async fn host_owned_abi_bytes_survives_executor_drop_and_drops_cleanly() {
     let staged_path = staged_lease.path().to_path_buf();
     let stage_dir = staged_lease.dir_to_remove().map(Path::to_path_buf);
 
-    let payload_data = b"guest-allocated-lease-guarded-payload".to_vec();
-    let (ptr, len, cap) = {
-        let mut v = payload_data.clone();
-        let p = v.as_mut_ptr();
-        let l = v.len();
-        let c = v.capacity();
-        std::mem::forget(v);
-        (p, l, c)
+    static CUSTOM_VTABLE: AbiBytesVtable = AbiBytesVtable {
+        clone_fn: {
+            extern "C" fn noop_clone(_ptr: std::ptr::NonNull<u8>) {}
+            noop_clone
+        },
+        drop_fn: {
+            extern "C" fn custom_vtable_drop(_ptr: std::ptr::NonNull<u8>) {
+                CUSTOM_DROPS.fetch_add(1, Ordering::SeqCst);
+            }
+            custom_vtable_drop
+        },
     };
-    let abi_bytes = unsafe { AbiOwnedBytes::from_raw_parts(ptr, len, cap, 1, Some(custom_drop_fn)) };
+    let payload_data = b"guest-allocated-lease-guarded-payload".to_vec();
+    let boxed: &'static [u8] = Box::leak(payload_data.clone().into_boxed_slice());
+    let abi_bytes = unsafe {
+        AbiBytes::from_raw_parts(
+            std::ptr::NonNull::new(boxed.as_ptr() as *mut u8).unwrap(),
+            boxed.len(),
+            &CUSTOM_VTABLE,
+        )
+    };
 
     let drops_before = CUSTOM_DROPS.load(Ordering::SeqCst);
     let host_owned = executor.wrap_owned_bytes(abi_bytes);
@@ -198,7 +210,7 @@ async fn real_cdylib_responder_wire_bytes_owned_survives_provider_disposal() {
             "sdk.interop.query",
             Routing::Unscoped,
             OpaqueWirePayload {
-                codec: CODEC_BIT_JSON,
+                codec: cordis_core::WireCodecId::from_bit(1).unwrap(),
                 bytes: WireBytes::Shared(Arc::from(req_bytes)),
                 origin_tag: None,
             },

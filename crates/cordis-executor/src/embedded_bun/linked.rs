@@ -1,13 +1,13 @@
 use super::Error;
+use parking_lot::Mutex;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::marker::PhantomData;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, ThreadId};
 use tokio::sync::oneshot;
 
 unsafe extern "C" {
@@ -28,7 +28,18 @@ unsafe extern "C" {
     fn cordis_bun_domain_release_token(token: *mut c_void);
 }
 
-static DOMAIN_ALIVE: AtomicBool = AtomicBool::new(false);
+/// Process-wide 5-state single-instance state machine for the embedded Bun
+/// control VM (`AP-35`, `AP-56`).
+enum DomainSlot {
+    Idle,
+    Starting,
+    Active,
+    Reaping(JoinHandle<()>),
+    Poisoned,
+}
+
+static DOMAIN_SLOT: Mutex<DomainSlot> = Mutex::new(DomainSlot::Idle);
+
 struct Argv([*const c_char; 2]);
 
 // SAFETY: every pointer refers to immutable process-lifetime storage or null.
@@ -36,11 +47,29 @@ unsafe impl Sync for Argv {}
 
 static ARGV: Argv = Argv([c"cordis-bun".as_ptr(), std::ptr::null()]);
 
-struct Lease;
+struct StartGuard {
+    committed: bool,
+}
 
-impl Drop for Lease {
+impl StartGuard {
+    fn new() -> Self {
+        Self { committed: false }
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+        *DOMAIN_SLOT.lock() = DomainSlot::Active;
+    }
+}
+
+impl Drop for StartGuard {
     fn drop(&mut self) {
-        DOMAIN_ALIVE.store(false, Ordering::Release);
+        if !self.committed {
+            let mut slot = DOMAIN_SLOT.lock();
+            if matches!(*slot, DomainSlot::Starting) {
+                *slot = DomainSlot::Idle;
+            }
+        }
     }
 }
 
@@ -134,23 +163,55 @@ type Job = Box<dyn FnOnce(&mut Vm) + Send>;
 /// A single Bun control VM serviced on a Rust-owned thread.
 pub struct Domain {
     queue: Option<mpsc::Sender<Job>>,
-    wake: Wake,
+    wake: Option<Wake>,
     thread: Option<JoinHandle<Result<(), Error>>>,
+    bun_thread_id: ThreadId,
 }
 
 impl Domain {
     /// Start the embedded control VM, waiting for native initialization.
+    ///
+    /// If a previous [`Domain`] is currently being reaped by the dedicated OS
+    /// reaper thread, this method unlocks `DOMAIN_SLOT` before joining the
+    /// reaper so concurrent callers observe `Error::DomainInUse` instead of
+    /// deadlocking. Async callers on Tokio workers must use [`Self::start_async`].
     pub fn start() -> Result<Self, Error> {
-        DOMAIN_ALIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| Error::DomainInUse)?;
-        let lease = Lease;
+        let pending_reaper = {
+            let mut slot = DOMAIN_SLOT.lock();
+            match std::mem::replace(&mut *slot, DomainSlot::Idle) {
+                DomainSlot::Idle => {
+                    *slot = DomainSlot::Starting;
+                    None
+                }
+                DomainSlot::Reaping(reaper) => {
+                    *slot = DomainSlot::Starting;
+                    Some(reaper)
+                }
+                DomainSlot::Starting => {
+                    *slot = DomainSlot::Starting;
+                    return Err(Error::DomainInUse);
+                }
+                DomainSlot::Active => {
+                    *slot = DomainSlot::Active;
+                    return Err(Error::DomainInUse);
+                }
+                DomainSlot::Poisoned => {
+                    *slot = DomainSlot::Poisoned;
+                    return Err(Error::Unavailable);
+                }
+            }
+        };
+
+        let start_guard = StartGuard::new();
+        if let Some(reaper) = pending_reaper {
+            let _ = reaper.join();
+        }
+
         let (queue, requests) = mpsc::channel::<Job>();
-        let (ready, started) = mpsc::sync_channel(0);
+        let (ready, started) = mpsc::sync_channel::<Result<(Wake, ThreadId), Error>>(0);
         let thread = thread::Builder::new()
             .name("cordis-bun".into())
             .spawn(move || {
-                let _lease = lease;
                 // Bun retains the argv block until process exit.
                 if let Err(error) = check("open", unsafe {
                     cordis_bun_domain_open(1, ARGV.0.as_ptr())
@@ -164,8 +225,13 @@ impl Domain {
                     _thread: PhantomData,
                     open: true,
                 };
+                let tid = thread::current().id();
                 let result = if ready
-                    .send(token.map(Wake).ok_or(Error::Unavailable))
+                    .send(
+                        token
+                            .map(|t| (Wake(t), tid))
+                            .ok_or(Error::Unavailable),
+                    )
                     .is_ok()
                     && token.is_some()
                 {
@@ -189,12 +255,17 @@ impl Domain {
                 result.and(closed)
             })
             .map_err(|error| Error::Spawn(error.to_string()))?;
+
         match started.recv() {
-            Ok(Ok(wake)) => Ok(Self {
-                queue: Some(queue),
-                wake,
-                thread: Some(thread),
-            }),
+            Ok(Ok((wake, bun_thread_id))) => {
+                start_guard.commit();
+                Ok(Self {
+                    queue: Some(queue),
+                    wake: Some(wake),
+                    thread: Some(thread),
+                    bun_thread_id,
+                })
+            }
             Ok(Err(error)) => {
                 let _ = thread.join();
                 Err(error)
@@ -204,6 +275,14 @@ impl Domain {
                 Err(Error::Unavailable)
             }
         }
+    }
+
+    /// Async wrapper over [`Self::start`] via `tokio::task::spawn_blocking`,
+    /// preventing Tokio worker threads from blocking on reaper `join()`.
+    pub async fn start_async() -> Result<Self, Error> {
+        tokio::task::spawn_blocking(Self::start)
+            .await
+            .map_err(|_| Error::Unavailable)?
     }
 
     /// Run an operation on the VM's owning thread.
@@ -221,7 +300,9 @@ impl Domain {
                 }
             }))
             .map_err(|_| Error::Unavailable)?;
-        self.wake.notify();
+        if let Some(wake) = &self.wake {
+            wake.notify();
+        }
         result.await.map_err(|_| Error::Unavailable)?
     }
 
@@ -250,21 +331,67 @@ impl Domain {
     /// Close the control VM and join its owner thread after draining queued work.
     pub fn close(mut self) -> Result<(), Error> {
         self.disconnect();
-        self.thread
+        let res = self
+            .thread
             .take()
             .expect("domain thread exists")
             .join()
+            .map_err(|_| Error::Unavailable)?;
+        drop(self.wake.take());
+        *DOMAIN_SLOT.lock() = DomainSlot::Idle;
+        res
+    }
+
+    /// Async close offloading thread join to `tokio::task::spawn_blocking`.
+    pub async fn close_async(self) -> Result<(), Error> {
+        tokio::task::spawn_blocking(move || self.close())
+            .await
             .map_err(|_| Error::Unavailable)?
     }
 
     fn disconnect(&mut self) {
         drop(self.queue.take());
-        self.wake.notify();
+        if let Some(wake) = &self.wake {
+            wake.notify();
+        }
     }
 }
 
 impl Drop for Domain {
     fn drop(&mut self) {
+        let Some(handle) = self.thread.take() else {
+            return;
+        };
         self.disconnect();
+        let wake = self.wake.take();
+        let on_tokio_or_bun =
+            tokio::runtime::Handle::try_current().is_ok()
+                || thread::current().id() == self.bun_thread_id;
+
+        if on_tokio_or_bun {
+            // NEVER use `tokio::task::spawn_blocking` here (Tokio shutdown can
+            // drop the closure and `Wake` before the Bun thread exits, causing
+            // UAF). Spawn a dedicated OS reaper thread instead (`AP-35`, `AP-56`).
+            match thread::Builder::new()
+                .name("cordis-bun-reaper".into())
+                .spawn(move || {
+                    let _ = handle.join();
+                    drop(wake);
+                }) {
+                Ok(reaper) => {
+                    *DOMAIN_SLOT.lock() = DomainSlot::Reaping(reaper);
+                }
+                Err(_) => {
+                    // Fail-closed: poison the slot permanently and leak `wake`
+                    // so neither double-instance nor UAF can ever occur.
+                    *DOMAIN_SLOT.lock() = DomainSlot::Poisoned;
+                    std::mem::forget(wake);
+                }
+            }
+        } else {
+            let _ = handle.join();
+            drop(wake);
+            *DOMAIN_SLOT.lock() = DomainSlot::Idle;
+        }
     }
 }
