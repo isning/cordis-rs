@@ -440,19 +440,34 @@ impl Drop for SharedPermissionRules {
     }
 }
 
+const INITIAL_SWEEP_WATERMARK: usize = 64;
+
+#[derive(Debug)]
+struct InternerState {
+    buckets: HashMap<u64, Vec<Weak<SharedPermissionRules>>>,
+    next_sweep_len: usize,
+}
+
+impl Default for InternerState {
+    fn default() -> Self {
+        Self {
+            buckets: HashMap::new(),
+            next_sweep_len: INITIAL_SWEEP_WATERMARK,
+        }
+    }
+}
+
 /// Weak-interning table that deduplicates identical [`SharedPermissionRules`]
 /// profiles across plugins and automatically reclaims dead entries.
 #[derive(Debug, Default)]
 pub struct PermissionRulesInterner {
-    buckets: Mutex<HashMap<u64, Vec<Weak<SharedPermissionRules>>>>,
+    state: Mutex<InternerState>,
 }
 
 impl PermissionRulesInterner {
     /// Creates an empty weak-interning table.
     pub fn new() -> Self {
-        Self {
-            buckets: Mutex::new(HashMap::new()),
-        }
+        Self::default()
     }
 
     /// Interns `rules`, returning an existing `Arc<SharedPermissionRules>` when
@@ -460,26 +475,41 @@ impl PermissionRulesInterner {
     /// reference otherwise.
     pub fn intern(&self, rules: SharedPermissionRules) -> Arc<SharedPermissionRules> {
         let hash = hash_permission_rules(&rules);
-        let mut table = self
-            .buckets
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let bucket = table.entry(hash).or_default();
-        let mut found: Option<Arc<SharedPermissionRules>> = None;
-        bucket.retain(|weak| {
-            let Some(strong) = weak.upgrade() else {
-                return false;
-            };
-            if found.is_none() && *strong == rules {
-                found = Some(strong);
+        if let Some(bucket) = state.buckets.get_mut(&hash) {
+            let mut found: Option<Arc<SharedPermissionRules>> = None;
+            bucket.retain(|weak| {
+                let Some(strong) = weak.upgrade() else {
+                    return false;
+                };
+                if found.is_none() && *strong == rules {
+                    found = Some(strong);
+                }
+                true
+            });
+            if let Some(existing) = found {
+                return existing;
             }
-            true
-        });
-        if let Some(existing) = found {
-            return existing;
+            if bucket.is_empty() {
+                state.buckets.remove(&hash);
+            }
+        }
+        if state.buckets.len() >= state.next_sweep_len {
+            state.buckets.retain(|_, bucket| {
+                bucket.retain(|weak| weak.strong_count() > 0);
+                !bucket.is_empty()
+            });
+            state.next_sweep_len = state
+                .buckets
+                .len()
+                .saturating_mul(2)
+                .max(INITIAL_SWEEP_WATERMARK);
         }
         let arc = Arc::new(rules);
-        bucket.push(Arc::downgrade(&arc));
+        state.buckets.entry(hash).or_default().push(Arc::downgrade(&arc));
         arc
     }
 
@@ -487,15 +517,15 @@ impl PermissionRulesInterner {
     /// (used from `SharedPermissionRules::drop` so dropping inside a lock can
     /// never deadlock).
     fn reclaim_bucket_nonblocking(&self, hash: u64) {
-        if let Ok(mut table) = self.buckets.try_lock() {
-            let remove_bucket = if let Some(bucket) = table.get_mut(&hash) {
+        if let Ok(mut state) = self.state.try_lock() {
+            let remove_bucket = if let Some(bucket) = state.buckets.get_mut(&hash) {
                 bucket.retain(|weak| weak.strong_count() > 0);
                 bucket.is_empty()
             } else {
                 false
             };
             if remove_bucket {
-                table.remove(&hash);
+                state.buckets.remove(&hash);
             }
         }
     }
@@ -503,27 +533,33 @@ impl PermissionRulesInterner {
     /// Sweeps all dead weak references across the entire table and removes empty
     /// buckets, returning the number of reclaimed dead entries.
     pub fn sweep(&self) -> usize {
-        let mut table = self
-            .buckets
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut removed = 0usize;
-        table.retain(|_, bucket| {
+        state.buckets.retain(|_, bucket| {
             let before = bucket.len();
             bucket.retain(|weak| weak.strong_count() > 0);
             removed += before - bucket.len();
             !bucket.is_empty()
         });
+        state.next_sweep_len = state
+            .buckets
+            .len()
+            .saturating_mul(2)
+            .max(INITIAL_SWEEP_WATERMARK);
         removed
     }
 
     /// Returns the number of live deduplicated rule profiles currently tracked.
     pub fn live_entry_count(&self) -> usize {
-        let table = self
-            .buckets
+        let state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        table
+        state
+            .buckets
             .values()
             .flat_map(|bucket| bucket.iter())
             .filter(|weak| weak.strong_count() > 0)
@@ -532,20 +568,20 @@ impl PermissionRulesInterner {
 
     /// Returns the total number of weak slots (live or dead) currently stored.
     pub fn total_slot_count(&self) -> usize {
-        let table = self
-            .buckets
+        let state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        table.values().map(Vec::len).sum()
+        state.buckets.values().map(Vec::len).sum()
     }
 
     /// Returns the number of hash buckets currently allocated in the table.
     pub fn bucket_count(&self) -> usize {
-        let table = self
-            .buckets
+        let state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        table.len()
+        state.buckets.len()
     }
 }
 
@@ -1130,20 +1166,35 @@ impl CompiledHostRules {
 
 type CompiledHostRulesCacheEntry = (Weak<SharedPermissionRules>, Weak<CompiledHostRules>);
 
+#[derive(Debug)]
+struct CompiledHostRulesCacheState {
+    entries: HashMap<usize, CompiledHostRulesCacheEntry>,
+    next_sweep_len: usize,
+}
+
+impl Default for CompiledHostRulesCacheState {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_sweep_len: INITIAL_SWEEP_WATERMARK,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct CompiledHostRulesCache {
-    entries: Mutex<HashMap<usize, CompiledHostRulesCacheEntry>>,
+    state: Mutex<CompiledHostRulesCacheState>,
 }
 
 impl CompiledHostRulesCache {
     fn get_or_compile(&self, rules: &Arc<SharedPermissionRules>) -> Arc<CompiledHostRules> {
         let key = Arc::as_ptr(rules) as usize;
         {
-            let table = self
-                .entries
+            let state = self
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((weak_rules, weak_compiled)) = table.get(&key)
+            if let Some((weak_rules, weak_compiled)) = state.entries.get(&key)
                 && weak_rules
                     .upgrade()
                     .is_some_and(|live| Arc::ptr_eq(&live, rules))
@@ -1154,11 +1205,11 @@ impl CompiledHostRulesCache {
         }
 
         let compiled = Arc::new(CompiledHostRules::compile(rules));
-        let mut table = self
-            .entries
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((weak_rules, weak_compiled)) = table.get(&key)
+        if let Some((weak_rules, weak_compiled)) = state.entries.get(&key)
             && weak_rules
                 .upgrade()
                 .is_some_and(|live| Arc::ptr_eq(&live, rules))
@@ -1166,24 +1217,32 @@ impl CompiledHostRulesCache {
         {
             return existing;
         }
-        if table.len() >= 64 {
-            table.retain(|_, (weak_rules, weak_compiled)| {
+        if state.entries.len() >= state.next_sweep_len {
+            state.entries.retain(|_, (weak_rules, weak_compiled)| {
                 weak_rules.strong_count() > 0 && weak_compiled.strong_count() > 0
             });
+            state.next_sweep_len = state
+                .entries
+                .len()
+                .saturating_mul(2)
+                .max(INITIAL_SWEEP_WATERMARK);
         }
-        table.insert(key, (Arc::downgrade(rules), Arc::downgrade(&compiled)));
+        state
+            .entries
+            .insert(key, (Arc::downgrade(rules), Arc::downgrade(&compiled)));
         compiled
     }
 
     fn reclaim_entry_nonblocking(&self, key: usize) {
-        if let Ok(mut table) = self.entries.try_lock() {
-            let remove = table
+        if let Ok(mut state) = self.state.try_lock() {
+            let remove = state
+                .entries
                 .get(&key)
                 .is_some_and(|(weak_rules, weak_compiled)| {
                     weak_rules.strong_count() == 0 || weak_compiled.strong_count() == 0
                 });
             if remove {
-                table.remove(&key);
+                state.entries.remove(&key);
             }
         }
     }
@@ -2528,9 +2587,10 @@ mod interning_tests {
             "CompiledHostRules Arc must drop once all checkers drop"
         );
         let cache_has_entry = GLOBAL_COMPILED_RULES_CACHE
-            .entries
+            .state
             .lock()
             .unwrap()
+            .entries
             .contains_key(&rules_ptr);
         assert!(
             !cache_has_entry,
@@ -2569,5 +2629,65 @@ mod interning_tests {
         let checker = PermissionChecker::new(grant);
         assert!(checker.check_permission("sys:native-load").is_err());
         assert!(checker.check_permission("sys.native-load").is_err());
+    }
+
+    #[test]
+    fn interner_and_compiled_cache_adapt_sweep_watermark_and_prune_dead_entries() {
+        let make_rule = |i: usize| {
+            let mut r = SharedPermissionRules::default();
+            r.granted_hosts.insert(format!("host-{i}.example.com"));
+            r
+        };
+
+        // 1. PermissionRulesInterner: live growth doubles watermark (64 -> 128)
+        //    and explicit sweep() resets it when table shrinks.
+        let interner = PermissionRulesInterner::new();
+        let live_rules: Vec<Arc<SharedPermissionRules>> = (0..70)
+            .map(|i| interner.intern(make_rule(i)))
+            .collect();
+        assert_eq!(interner.live_entry_count(), 70);
+        assert_eq!(interner.state.lock().unwrap().next_sweep_len, 128);
+        drop(live_rules);
+        assert_eq!(interner.sweep(), 70);
+        assert_eq!(interner.bucket_count(), 0);
+        assert_eq!(interner.state.lock().unwrap().next_sweep_len, 64);
+
+        // Dead entries in an isolated interner are pruned when hitting the 64 watermark.
+        for i in 0..64 {
+            let _ = interner.intern(make_rule(1_000 + i));
+        }
+        assert_eq!(interner.bucket_count(), 64);
+        assert_eq!(interner.live_entry_count(), 0);
+        let survivor = interner.intern(make_rule(2_000));
+        assert_eq!(interner.bucket_count(), 1);
+        assert_eq!(interner.live_entry_count(), 1);
+        assert_eq!(interner.state.lock().unwrap().next_sweep_len, 64);
+        drop(survivor);
+
+        // 2. CompiledHostRulesCache: live growth doubles watermark (64 -> 128)
+        //    and dead compiled entries are pruned when hitting the watermark.
+        let cache = CompiledHostRulesCache::default();
+        let kept_rules: Vec<Arc<SharedPermissionRules>> =
+            (0..70).map(|i| Arc::new(make_rule(3_000 + i))).collect();
+        let kept_compiled: Vec<Arc<CompiledHostRules>> = kept_rules
+            .iter()
+            .map(|r| cache.get_or_compile(r))
+            .collect();
+        assert_eq!(cache.state.lock().unwrap().entries.len(), 70);
+        assert_eq!(cache.state.lock().unwrap().next_sweep_len, 128);
+        drop(kept_compiled);
+        drop(kept_rules);
+
+        let cache2 = CompiledHostRulesCache::default();
+        let transient_rules: Vec<Arc<SharedPermissionRules>> =
+            (0..64).map(|i| Arc::new(make_rule(4_000 + i))).collect();
+        for r in &transient_rules {
+            let _ = cache2.get_or_compile(r);
+        }
+        assert_eq!(cache2.state.lock().unwrap().entries.len(), 64);
+        let final_rule = Arc::new(make_rule(5_000));
+        let _final_compiled = cache2.get_or_compile(&final_rule);
+        assert_eq!(cache2.state.lock().unwrap().entries.len(), 1);
+        assert_eq!(cache2.state.lock().unwrap().next_sweep_len, 64);
     }
 }
