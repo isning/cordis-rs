@@ -13,7 +13,7 @@ use crate::service::{ServiceOccurrenceId, ServiceRealm};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Opaque Runtime-local correlation identity for one Service publication.
 #[derive(Clone)]
@@ -231,6 +231,7 @@ impl<T> RuntimeObserver for T where T: runtime_observer_sealed::Sealed {}
 pub(crate) struct ObservationHub {
     /// Private cleanup-key space only; never a delivery-order authority.
     next_id: AtomicU64,
+    observer_count: AtomicUsize,
     observers: parking_lot::Mutex<HashMap<u64, RegisteredObserver>>,
     #[cfg(test)]
     records: parking_lot::Mutex<Vec<RuntimeObservation>>,
@@ -240,6 +241,7 @@ impl Default for ObservationHub {
     fn default() -> Self {
         Self {
             next_id: AtomicU64::new(0),
+            observer_count: AtomicUsize::new(0),
             observers: parking_lot::Mutex::new(HashMap::new()),
             #[cfg(test)]
             records: parking_lot::Mutex::new(Vec::new()),
@@ -258,6 +260,7 @@ impl crate::gated::PublishStep for ObserverPublish<'_> {
         match observers.entry(self.id) {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(self.callback.take().expect("observer publish runs once"));
+                self.hub.observer_count.fetch_add(1, Ordering::Release);
             }
             std::collections::hash_map::Entry::Occupied(_) => {
                 unreachable!("observer identities are fresh and never reused")
@@ -301,8 +304,33 @@ impl ObservationHub {
         Ok(())
     }
 
+    #[inline]
+    pub(crate) fn has_observers(&self) -> bool {
+        #[cfg(test)]
+        {
+            true
+        }
+        #[cfg(not(test))]
+        {
+            self.observer_count.load(Ordering::Relaxed) > 0
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn active_observer_count(&self) -> usize {
+        self.observer_count.load(Ordering::Acquire)
+    }
+
     fn remove(&self, id: u64) {
-        let removed = { self.observers.lock().remove(&id) };
+        let removed = {
+            let mut observers = self.observers.lock();
+            let removed = observers.remove(&id);
+            if removed.is_some() {
+                self.observer_count.fetch_sub(1, Ordering::Release);
+            }
+            removed
+        };
         // The callback may be the last Arc retaining arbitrary observer captures.
         // Destroy it only after observer bookkeeping synchronization is released.
         drop(removed);
@@ -312,6 +340,9 @@ impl ObservationHub {
         #[cfg(test)]
         self.records.lock().push(record.clone());
 
+        if self.observer_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let observers = self.observers.lock().values().cloned().collect::<Vec<_>>();
         if observers.is_empty() {
             return;
@@ -917,5 +948,78 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    struct ObserverPlugin;
+    impl crate::Plugin for ObserverPlugin {
+        type Config = ();
+        type Input = ();
+        type PrepareError = std::convert::Infallible;
+        type ApplyError = std::convert::Infallible;
+        fn prepare(&self, (): ()) -> Result<(), Self::PrepareError> {
+            Ok(())
+        }
+        async fn apply(&self, ctx: Context, _: &()) -> Result<(), Self::ApplyError> {
+            ctx.observe_runtime(crate::event::observer_sync(|_, _| {
+                Ok::<_, std::convert::Infallible>(())
+            }))
+            .unwrap();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn observer_count_tracks_lifecycle_and_short_circuits_lock_when_zero() {
+        let ctx = Context::new();
+        assert_eq!(ctx.root.observations.active_observer_count(), 0);
+
+        // With zero observers, publish() must short-circuit without acquiring
+        // the `observers` Mutex (holding the lock proves no lock acquisition occurs).
+        {
+            let _held = ctx.root.observations.observers.lock();
+            ctx.root
+                .observations
+                .publish(RuntimeObservation::DispatchCompleted {
+                    operation: EventOperation::Emit,
+                    event: "zero-observer-fast-path",
+                    #[cfg(feature = "experimental-foreign")]
+                    runtime_event: "zero-observer-fast-path".to_owned(),
+                    routing: ObservationRouting::Unscoped,
+                    outcome: DispatchOutcomeKind::Completed,
+                });
+        }
+
+        let first = ctx
+            .spawn(crate::PreparedPlugin::from_input(ObserverPlugin, ()))
+            .await
+            .unwrap();
+        assert_eq!(ctx.root.observations.active_observer_count(), 1);
+
+        let second = ctx
+            .spawn(crate::PreparedPlugin::from_input(ObserverPlugin, ()))
+            .await
+            .unwrap();
+        assert_eq!(ctx.root.observations.active_observer_count(), 2);
+
+        first.dispose().await.unwrap();
+        assert_eq!(ctx.root.observations.active_observer_count(), 1);
+
+        second.dispose().await.unwrap();
+        assert_eq!(ctx.root.observations.active_observer_count(), 0);
+
+        // Short-circuit is restored once all observers are disposed.
+        {
+            let _held = ctx.root.observations.observers.lock();
+            ctx.root
+                .observations
+                .publish(RuntimeObservation::DispatchCompleted {
+                    operation: EventOperation::Emit,
+                    event: "zero-observer-restored",
+                    #[cfg(feature = "experimental-foreign")]
+                    runtime_event: "zero-observer-restored".to_owned(),
+                    routing: ObservationRouting::Unscoped,
+                    outcome: DispatchOutcomeKind::Completed,
+                });
+        }
     }
 }

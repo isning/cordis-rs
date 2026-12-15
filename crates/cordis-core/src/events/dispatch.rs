@@ -34,6 +34,9 @@ fn publish_listener_change(
     change: crate::observation::ListenerChange,
     meta: &ListenerObservationMeta,
 ) {
+    if !root.observations.has_observers() {
+        return;
+    }
     root.observations.publish(
         crate::observation::RuntimeObservation::ListenerRegistration {
             change,
@@ -259,9 +262,12 @@ impl Context {
         &self,
         _event: &EventName,
         operation: EventOperation,
-        routing: crate::observation::ObservationRouting,
+        routing: &Routing,
         outcome: super::DispatchOutcomeKind,
     ) {
+        if !self.root.observations.has_observers() {
+            return;
+        }
         self.root
             .observations
             .publish(crate::observation::RuntimeObservation::DispatchCompleted {
@@ -269,7 +275,7 @@ impl Context {
                 event: E::NAME,
                 #[cfg(feature = "experimental-foreign")]
                 runtime_event: _event.semantic_name(),
-                routing,
+                routing: crate::observation::ObservationRouting::from_routing(routing),
                 outcome,
             });
     }
@@ -1049,7 +1055,6 @@ impl Context {
         E: Event,
         E::Args: Clone,
     {
-        let observed_routing = crate::observation::ObservationRouting::from_routing(&routing);
         let result = match self.preflight::<E>(&event, &routing, EventOperation::Emit) {
             Ok(hooks) => self.emit_inner::<E>(&event, hooks, args).await,
             Err(error) => Err(error),
@@ -1057,7 +1062,7 @@ impl Context {
         self.publish_dispatch_completion::<E>(
             &event,
             EventOperation::Emit,
-            observed_routing,
+            &routing,
             if result.is_ok() {
                 super::DispatchOutcomeKind::Completed
             } else {
@@ -1143,7 +1148,7 @@ impl Context {
         self.publish_dispatch_completion::<E>(
             &event,
             EventOperation::Emit,
-            crate::observation::ObservationRouting::from_routing(&routing),
+            &routing,
             if result.is_ok() {
                 super::DispatchOutcomeKind::Completed
             } else {
@@ -1177,7 +1182,6 @@ impl Context {
         E: Event,
         E::Args: Clone,
     {
-        let observed_routing = crate::observation::ObservationRouting::from_routing(&routing);
         let result = match self.preflight::<E>(&event, &routing, EventOperation::EmitParallel) {
             Ok(hooks) => self.emit_parallel_inner::<E>(&event, hooks, args).await,
             Err(error) => Err(error),
@@ -1185,7 +1189,7 @@ impl Context {
         self.publish_dispatch_completion::<E>(
             &event,
             EventOperation::EmitParallel,
-            observed_routing,
+            &routing,
             if result.is_ok() {
                 super::DispatchOutcomeKind::Completed
             } else {
@@ -1219,7 +1223,6 @@ impl Context {
         E: Event,
         E::Args: Clone,
     {
-        let observed_routing = crate::observation::ObservationRouting::from_routing(&routing);
         let result = match self.preflight::<E>(&event, &routing, EventOperation::Query) {
             Ok(hooks) => self.query_inner::<E>(&event, hooks, args).await,
             Err(error) => Err(error),
@@ -1232,7 +1235,7 @@ impl Context {
         self.publish_dispatch_completion::<E>(
             &event,
             EventOperation::Query,
-            observed_routing,
+            &routing,
             outcome,
         );
         result
@@ -1253,7 +1256,6 @@ impl Context {
         E: Event,
         E::Args: Clone,
     {
-        let observed_routing = crate::observation::ObservationRouting::from_routing(&routing);
         let hooks = self.preflight_generation::<E>(
             &event,
             &routing,
@@ -1273,7 +1275,7 @@ impl Context {
         self.publish_dispatch_completion::<E>(
             &event,
             EventOperation::Query,
-            observed_routing,
+            &routing,
             outcome,
         );
         Ok(result)
@@ -1314,7 +1316,6 @@ impl Context {
         Fut: Future<Output = Result<E::Output, Err>> + Send + 'static,
         Err: Error + 'static,
     {
-        let observed_routing = crate::observation::ObservationRouting::from_routing(&routing);
         let result = match self.preflight::<E>(&event, &routing, EventOperation::Waterfall) {
             Ok(hooks) => {
                 self.waterfall_inner::<E, F, Fut, Err>(&event, hooks, args, tail, |error| {
@@ -1330,7 +1331,7 @@ impl Context {
         self.publish_dispatch_completion::<E>(
             &event,
             EventOperation::Waterfall,
-            observed_routing,
+            &routing,
             if result.is_ok() {
                 super::DispatchOutcomeKind::Completed
             } else {
@@ -1355,7 +1356,6 @@ impl Context {
         Fut: Future<Output = Result<E::Output, Err>> + Send + 'static,
         Err: Error + 'static,
     {
-        let observed_routing = crate::observation::ObservationRouting::from_routing(&routing);
         let hooks = match self.preflight_generation::<E>(
             &event,
             &routing,
@@ -1384,7 +1384,7 @@ impl Context {
         self.publish_dispatch_completion::<E>(
             &event,
             EventOperation::Waterfall,
-            observed_routing,
+            &routing,
             if result.is_ok() {
                 super::DispatchOutcomeKind::Completed
             } else {
@@ -1411,7 +1411,6 @@ impl Context {
             }));
         }
         let event = EventName::dynamic(contract.name().to_owned());
-        let observed_routing = crate::observation::ObservationRouting::from_routing(&routing);
         let hooks = self.preflight_portable_generation(
             &contract,
             &routing,
@@ -1433,7 +1432,7 @@ impl Context {
         self.publish_dispatch_completion::<super::PortablePacketEvent>(
             &event,
             EventOperation::Query,
-            observed_routing,
+            &routing,
             outcome,
         );
         Ok(result)
@@ -1464,7 +1463,6 @@ impl Context {
             }));
         }
         let event = EventName::dynamic(contract.name().to_owned());
-        let observed_routing = crate::observation::ObservationRouting::from_routing(&routing);
         let hooks = match self.preflight_portable_generation(
             &contract,
             &routing,
@@ -1507,7 +1505,7 @@ impl Context {
         self.publish_dispatch_completion::<super::PortablePacketEvent>(
             &event,
             EventOperation::Waterfall,
-            observed_routing,
+            &routing,
             if result.is_ok() {
                 super::DispatchOutcomeKind::Completed
             } else {

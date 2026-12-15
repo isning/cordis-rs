@@ -321,6 +321,127 @@ impl PortableExecutionDomain {
     }
 }
 
+/// Inline stack storage for up to 8 node IDs, spilling to `Vec` only on deep chains.
+struct InlineUsizeStack {
+    inline: [usize; 8],
+    len: usize,
+    overflow: Option<Vec<usize>>,
+}
+
+impl InlineUsizeStack {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [0; 8],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, value: usize) {
+        if let Some(overflow) = &mut self.overflow {
+            overflow.push(value);
+        } else if self.len < self.inline.len() {
+            self.inline[self.len] = value;
+            self.len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(16);
+            vec.extend_from_slice(&self.inline);
+            vec.push(value);
+            self.overflow = Some(vec);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<usize> {
+        if let Some(overflow) = &mut self.overflow {
+            overflow.pop()
+        } else if self.len > 0 {
+            self.len -= 1;
+            Some(self.inline[self.len])
+        } else {
+            None
+        }
+    }
+}
+
+/// Inline visited set for up to 8 node IDs, spilling to `HashSet` only on deep chains.
+struct InlineUsizeSet {
+    inline: [usize; 8],
+    len: usize,
+    overflow: Option<std::collections::HashSet<usize>>,
+}
+
+impl InlineUsizeSet {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [0; 8],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, value: usize) -> bool {
+        if let Some(set) = &mut self.overflow {
+            return set.insert(value);
+        }
+        if self.inline[..self.len].contains(&value) {
+            return false;
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = value;
+            self.len += 1;
+        } else {
+            let mut set = std::collections::HashSet::with_capacity(16);
+            set.extend(self.inline);
+            set.insert(value);
+            self.overflow = Some(set);
+        }
+        true
+    }
+}
+
+/// Zero-allocation target set for common 0- and 1-target waits.
+enum WaitTargets {
+    Empty,
+    One(PortableExecutionDomain),
+    Many(Vec<PortableExecutionDomain>),
+}
+
+impl WaitTargets {
+    fn from_iter(targets: impl IntoIterator<Item = PortableExecutionDomain>) -> Self {
+        let mut iter = targets.into_iter();
+        let Some(first) = iter.next() else {
+            return Self::Empty;
+        };
+        let Some(second) = iter.next() else {
+            return Self::One(first);
+        };
+        let mut vec = Vec::with_capacity(iter.size_hint().0.saturating_add(2));
+        vec.push(first);
+        vec.push(second);
+        vec.extend(iter);
+        vec.sort_unstable_by_key(PortableExecutionDomain::id);
+        vec.dedup_by_key(|target| target.id());
+        if vec.len() == 1 {
+            Self::One(vec.pop().unwrap())
+        } else {
+            Self::Many(vec)
+        }
+    }
+
+    fn as_slice(&self) -> &[PortableExecutionDomain] {
+        match self {
+            Self::Empty => &[],
+            Self::One(target) => std::slice::from_ref(target),
+            Self::Many(targets) => targets.as_slice(),
+        }
+    }
+}
+
 /// Runtime-local waits between executor domains. Each admitted callback owns
 /// its edge until completion or cancellation. A strictly serialized destination
 /// without parking support cannot enter a cycle of actors waiting on one another.
@@ -336,20 +457,26 @@ impl PortableWaitGraph {
         targets: impl IntoIterator<Item = PortableExecutionDomain>,
     ) -> Result<PortableWait, ()> {
         let origin_id = origin.id();
-        let mut targets: Vec<_> = targets.into_iter().collect();
-        targets.sort_unstable_by_key(PortableExecutionDomain::id);
-        targets.dedup_by_key(|target| target.id());
-        if !targets.is_empty() {
+        let targets = WaitTargets::from_iter(targets);
+        let slice = targets.as_slice();
+        if !slice.is_empty() {
+            // Fast lock-free self-reentry refusal before acquiring the graph lock.
+            for target in slice {
+                if !target.admits(origin) {
+                    return Err(());
+                }
+            }
             let mut edges = self.0.lock();
-            for target in &targets {
-                if !target.admits(origin)
-                    || (target.policy == PortableExecutionDomainPolicy::Serialized
-                        && Self::reaches(&edges, target.id(), origin_id))
+            for target in slice {
+                if target.policy == PortableExecutionDomainPolicy::Serialized
+                    && Self::reaches(&edges, target.id(), origin_id)
                 {
                     return Err(());
                 }
             }
-            for target in &targets {
+            // Edge recording is unconditional so dynamically mounted Serialized
+            // domains still observe in-flight transitive wait chains.
+            for target in slice {
                 *edges.entry((origin_id, target.id())).or_default() += 1;
             }
         }
@@ -365,16 +492,19 @@ impl PortableWaitGraph {
         from: usize,
         target: usize,
     ) -> bool {
-        let mut pending = vec![from];
-        let mut visited = std::collections::HashSet::new();
+        let mut pending = InlineUsizeStack::new();
+        let mut visited = InlineUsizeSet::new();
+        pending.push(from);
         while let Some(current) = pending.pop() {
             if current == target {
                 return true;
             }
             if visited.insert(current) {
-                pending.extend(edges.keys().filter_map(|(source, destination)| {
-                    (*source == current).then_some(*destination)
-                }));
+                for &(source, destination) in edges.keys() {
+                    if source == current {
+                        pending.push(destination);
+                    }
+                }
             }
         }
         false
@@ -384,16 +514,17 @@ impl PortableWaitGraph {
 pub(crate) struct PortableWait {
     graph: Arc<PortableWaitGraph>,
     origin: PortableExecutionDomain,
-    targets: Vec<PortableExecutionDomain>,
+    targets: WaitTargets,
 }
 
 impl Drop for PortableWait {
     fn drop(&mut self) {
-        if self.targets.is_empty() {
+        let slice = self.targets.as_slice();
+        if slice.is_empty() {
             return;
         }
         let mut edges = self.graph.0.lock();
-        for target in &self.targets {
+        for target in slice {
             let key = (self.origin.id(), target.id());
             let count = edges.get_mut(&key).expect("wait owns one graph edge");
             *count -= 1;
@@ -589,4 +720,55 @@ fn wait_graph_tracks_reentrant_hops_to_a_serialized_domain() {
     assert!(graph.reserve(&second, [serialized.clone()]).is_err());
     drop(middle);
     assert!(graph.reserve(&second, [serialized]).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn wait_graph_unconditionally_records_edges_under_dynamic_serialized_mount() {
+    let graph = Arc::new(PortableWaitGraph::default());
+    let b = PortableExecutionDomain::reentrant();
+    let c = PortableExecutionDomain::reentrant();
+    // In-flight edge B -> C recorded while no Serialized domain exists yet.
+    let bc = graph.reserve(&b, [c.clone()]).unwrap();
+
+    // Serialized domain A dynamically mounts and waits on B.
+    let a = PortableExecutionDomain::serialized();
+    let _ab = graph.reserve(&a, [b.clone()]).unwrap();
+
+    // C -> A would close the A -> B -> C -> A cycle and must be rejected.
+    assert!(graph.reserve(&c, [a.clone()]).is_err());
+
+    // Once B -> C finishes, C -> A is acyclic and succeeds.
+    drop(bc);
+    assert!(graph.reserve(&c, [a]).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn wait_graph_rejects_self_reentry_lock_free_and_handles_deep_chain_overflow() {
+    let graph = Arc::new(PortableWaitGraph::default());
+    let serialized = PortableExecutionDomain::serialized();
+
+    // Holding the wait-graph Mutex proves `!target.admits(origin)` runs lock-free.
+    {
+        let _held = graph.0.lock();
+        assert!(graph.reserve(&serialized, [serialized.clone()]).is_err());
+    }
+
+    // Build a 16-hop chain (exceeding the 8-element inline stack/set capacity)
+    // from `serialized` through 15 reentrant domains, then verify cycle detection.
+    let mut chain = vec![serialized.clone()];
+    for _ in 0..15 {
+        chain.push(PortableExecutionDomain::reentrant());
+    }
+    let mut waits = Vec::new();
+    for pair in chain.windows(2) {
+        waits.push(graph.reserve(&pair[0], [pair[1].clone()]).unwrap());
+    }
+    let tail = chain.last().unwrap();
+    assert!(graph.reserve(tail, [serialized.clone()]).is_err());
+
+    // Break the chain in the middle and verify cycle is cleared.
+    waits.remove(8);
+    assert!(graph.reserve(tail, [serialized]).is_ok());
 }
