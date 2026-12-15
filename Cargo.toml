@@ -14,6 +14,7 @@ members = [
     "crates/cordis-wasm-prototype",
     "crates/cordis-package",
     "crates/cordis-js-exact-prototype",
+    "crates/cordis-js-quickjs",
     "examples/common",
     "examples/hello_plugin",
     "examples/gateway",
@@ -40,6 +41,7 @@ cordis-permissions = { path = "crates/cordis-permissions", version = "0.6.1" }
 cordis-timer = { path = "crates/cordis-timer", version = "0.6.1" }
 cordis-loader = { path = "crates/cordis-loader", version = "0.6.1" }
 cordis-package = { path = "crates/cordis-package", version = "0.6.1" }
+cordis-js-quickjs = { path = "crates/cordis-js-quickjs", version = "0.6.1" }
 cordis-rs = { path = "crates/cordis", version = "0.11.1" }
 examples-common = { path = "examples/common" }
 # Core intentionally omits Tokio's `time` feature; time operations belong to

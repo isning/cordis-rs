@@ -15,6 +15,7 @@ default = []
 internal-api = ["dep:futures", "dep:parking_lot", "dep:tokio"]
 polyglot-routing = [
     "dep:cordis-executor",
+    "dep:cordis-js-quickjs",
     "dep:cordis-permissions",
     "dep:cordis-plugin-abi",
     "dep:cordis-plugin-sdk",
@@ -31,6 +32,7 @@ polyglot-routing = [
 [dependencies]
 cordis-core = { workspace = true, features = ["internal-api"] }
 cordis-executor = { workspace = true, features = ["experimental-foreign"], optional = true }
+cordis-js-quickjs = { workspace = true, optional = true }
 cordis-permissions = { workspace = true, optional = true }
 cordis-plugin-abi = { workspace = true, optional = true }
 cordis-plugin-sdk = { workspace = true, optional = true }

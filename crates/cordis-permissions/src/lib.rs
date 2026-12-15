@@ -11,9 +11,12 @@
 //! - Android-style third-party custom permissions & `CallerPermissionCheck`
 //! - `LocalizedText` BCP 47 audit rendering with ANSI/control sanitization
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use cordis_plugin_abi::v1::{
     ContainerDirKind, PermissionEntitlements, PermissionLevel, validate_plugin_id,
@@ -23,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Coarse-grained trust preset configured in `cordis.toml`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionPreset {
     /// Zero network, zero host FS, zero env, zero process. Scoped container
@@ -354,15 +357,17 @@ pub enum PermissionError {
     },
 }
 
-/// Immutable compiled grant set for a single plugin generation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PermissionGrant {
-    /// Canonical plugin ID.
-    pub plugin_id: String,
+/// Immutable, deduplicated permission rule profile shared across plugins with
+/// identical compiled capabilities.
+///
+/// Interned through [`intern_permission_rules`] so hundreds or thousands of
+/// plugins sharing the same policy profile reuse one `Arc<SharedPermissionRules>`
+/// and automatically release the weak-table entry when the last strong reference
+/// drops.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SharedPermissionRules {
     /// Active preset used during compilation.
     pub preset: PermissionPreset,
-    /// Scoped container directories always owned by this plugin.
-    pub container_dirs: ContainerDirs,
     /// Granted permission IDs (built-in and custom).
     pub granted_permissions: BTreeSet<String>,
     /// Explicitly denied permission IDs (always override grants).
@@ -381,6 +386,178 @@ pub struct PermissionGrant {
     pub allow_private_net: bool,
     /// Whether private/loopback/link-local IPs are allowed for `net:listen`.
     pub allow_private_listen: bool,
+}
+
+fn hash_permission_rules(rules: &SharedPermissionRules) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    rules.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Drop for SharedPermissionRules {
+    fn drop(&mut self) {
+        let hash = hash_permission_rules(self);
+        GLOBAL_RULES_INTERNER.reclaim_bucket_nonblocking(hash);
+    }
+}
+
+/// Weak-interning table that deduplicates identical [`SharedPermissionRules`]
+/// profiles across plugins and automatically reclaims dead entries.
+#[derive(Debug, Default)]
+pub struct PermissionRulesInterner {
+    buckets: Mutex<HashMap<u64, Vec<Weak<SharedPermissionRules>>>>,
+}
+
+impl PermissionRulesInterner {
+    /// Creates an empty weak-interning table.
+    pub fn new() -> Self {
+        Self {
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Interns `rules`, returning an existing `Arc<SharedPermissionRules>` when
+    /// an identical live profile is already present, or inserting a new weak
+    /// reference otherwise.
+    pub fn intern(&self, rules: SharedPermissionRules) -> Arc<SharedPermissionRules> {
+        let hash = hash_permission_rules(&rules);
+        let mut table = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let bucket = table.entry(hash).or_default();
+        let mut found: Option<Arc<SharedPermissionRules>> = None;
+        bucket.retain(|weak| {
+            let Some(strong) = weak.upgrade() else {
+                return false;
+            };
+            if found.is_none() && *strong == rules {
+                found = Some(strong);
+            }
+            true
+        });
+        if let Some(existing) = found {
+            return existing;
+        }
+        let arc = Arc::new(rules);
+        bucket.push(Arc::downgrade(&arc));
+        arc
+    }
+
+    /// Reclaims dead weak entries from a single hash bucket without blocking
+    /// (used from `SharedPermissionRules::drop` so dropping inside a lock can
+    /// never deadlock).
+    fn reclaim_bucket_nonblocking(&self, hash: u64) {
+        if let Ok(mut table) = self.buckets.try_lock() {
+            let remove_bucket = if let Some(bucket) = table.get_mut(&hash) {
+                bucket.retain(|weak| weak.strong_count() > 0);
+                bucket.is_empty()
+            } else {
+                false
+            };
+            if remove_bucket {
+                table.remove(&hash);
+            }
+        }
+    }
+
+    /// Sweeps all dead weak references across the entire table and removes empty
+    /// buckets, returning the number of reclaimed dead entries.
+    pub fn sweep(&self) -> usize {
+        let mut table = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut removed = 0usize;
+        table.retain(|_, bucket| {
+            let before = bucket.len();
+            bucket.retain(|weak| weak.strong_count() > 0);
+            removed += before - bucket.len();
+            !bucket.is_empty()
+        });
+        removed
+    }
+
+    /// Returns the number of live deduplicated rule profiles currently tracked.
+    pub fn live_entry_count(&self) -> usize {
+        let table = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        table
+            .values()
+            .flat_map(|bucket| bucket.iter())
+            .filter(|weak| weak.strong_count() > 0)
+            .count()
+    }
+
+    /// Returns the total number of weak slots (live or dead) currently stored.
+    pub fn total_slot_count(&self) -> usize {
+        let table = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        table.values().map(Vec::len).sum()
+    }
+
+    /// Returns the number of hash buckets currently allocated in the table.
+    pub fn bucket_count(&self) -> usize {
+        let table = self
+            .buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        table.len()
+    }
+}
+
+static GLOBAL_RULES_INTERNER: LazyLock<PermissionRulesInterner> =
+    LazyLock::new(PermissionRulesInterner::new);
+
+/// Interns `rules` in the process-wide weak-interning table so plugins sharing
+/// an identical compiled policy profile share one `Arc<SharedPermissionRules>`.
+pub fn intern_permission_rules(rules: SharedPermissionRules) -> Arc<SharedPermissionRules> {
+    GLOBAL_RULES_INTERNER.intern(rules)
+}
+
+/// Sweeps any dead weak entries from the process-wide permission rules interner
+/// and returns how many dead entries were reclaimed.
+pub fn sweep_interned_permission_rules() -> usize {
+    GLOBAL_RULES_INTERNER.sweep()
+}
+
+/// Returns the number of live deduplicated rule profiles in the process-wide
+/// permission rules interner.
+pub fn interned_permission_rule_count() -> usize {
+    GLOBAL_RULES_INTERNER.live_entry_count()
+}
+
+/// Returns the total number of weak slots (live or dead) currently held in the
+/// process-wide permission rules interner.
+pub fn interned_permission_slot_count() -> usize {
+    GLOBAL_RULES_INTERNER.total_slot_count()
+}
+
+/// Immutable compiled grant set for a single plugin generation.
+///
+/// Separates per-plugin identity (`plugin_id`, `container_dirs`) from the
+/// weak-interned [`SharedPermissionRules`] profile so hundreds of plugins
+/// sharing identical rules reuse a single `Arc<SharedPermissionRules>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionGrant {
+    /// Canonical plugin ID.
+    pub plugin_id: String,
+    /// Scoped container directories always owned by this plugin.
+    pub container_dirs: ContainerDirs,
+    /// Weak-interned shared immutable rule profile.
+    pub rules: Arc<SharedPermissionRules>,
+}
+
+impl Deref for PermissionGrant {
+    type Target = SharedPermissionRules;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rules
+    }
 }
 
 impl PermissionGrant {
@@ -593,10 +770,8 @@ impl PermissionGrant {
             allow_private_listen = false;
         }
 
-        Ok(Self {
-            plugin_id,
+        let rules = intern_permission_rules(SharedPermissionRules {
             preset: policy.preset,
-            container_dirs,
             granted_permissions,
             denied_permissions,
             granted_hosts,
@@ -606,6 +781,12 @@ impl PermissionGrant {
             granted_write_paths,
             allow_private_net,
             allow_private_listen,
+        });
+
+        Ok(Self {
+            plugin_id,
+            container_dirs,
+            rules,
         })
     }
 }
@@ -834,9 +1015,40 @@ impl PermissionChecker {
         Self { grant }
     }
 
+    /// Constructs a checker directly from per-plugin identity (`plugin_id`,
+    /// `container_dirs`) and a shared [`SharedPermissionRules`] handle.
+    pub fn from_parts(
+        plugin_id: impl Into<String>,
+        container_dirs: ContainerDirs,
+        rules: Arc<SharedPermissionRules>,
+    ) -> Self {
+        Self {
+            grant: PermissionGrant {
+                plugin_id: plugin_id.into(),
+                container_dirs,
+                rules,
+            },
+        }
+    }
+
     /// Returns the underlying immutable [`PermissionGrant`].
     pub fn grant(&self) -> &PermissionGrant {
         &self.grant
+    }
+
+    /// Returns the canonical plugin ID governed by this checker.
+    pub fn plugin_id(&self) -> &str {
+        &self.grant.plugin_id
+    }
+
+    /// Returns the scoped container directories owned by this plugin.
+    pub fn container_dirs(&self) -> &ContainerDirs {
+        &self.grant.container_dirs
+    }
+
+    /// Returns the weak-interned [`SharedPermissionRules`] handle.
+    pub fn rules(&self) -> &Arc<SharedPermissionRules> {
+        &self.grant.rules
     }
 
     /// Checks whether a built-in or custom permission ID is granted.
@@ -1906,4 +2118,135 @@ fn resolve_with_symlink_check(path: &Path) -> Result<PathBuf, &'static str> {
     }
 
     Ok(resolved)
+}
+
+
+#[cfg(test)]
+mod interning_tests {
+    use super::*;
+
+    fn dirs_for(idx: usize) -> ContainerDirs {
+        let base = PathBuf::from(format!("/tmp/cordis-intern-test/plugin-{idx}"));
+        ContainerDirs {
+            data_dir: base.join("data"),
+            cache_dir: base.join("cache"),
+            tmp_dir: base.join("tmp"),
+        }
+    }
+
+    #[test]
+    fn identical_rules_deduplicate_across_1000_grants_and_reclaim_on_drop() {
+        let mut policy = PermissionPolicyConfig {
+            preset: PermissionPreset::Standard,
+            ..Default::default()
+        };
+        policy.allow.insert("net:https".to_owned());
+        policy
+            .allow_hosts
+            .insert("api.intern-invariant.example".to_owned());
+        policy.allow_env.insert("CORDIS_INTERN_TOKEN".to_owned());
+
+        let entitlements = PermissionEntitlements::default();
+        let checkers: Vec<PermissionChecker> = (0..1_000)
+            .map(|i| {
+                let grant = PermissionGrant::compile(
+                    format!("org.invariant.plugin{i}"),
+                    &entitlements,
+                    None,
+                    &policy,
+                    dirs_for(i),
+                )
+                .expect("compile grant");
+                PermissionChecker::new(grant)
+            })
+            .collect();
+
+        // All 1,000 grants share the exact same Arc<SharedPermissionRules> allocation
+        // while retaining distinct per-plugin IDs and container directories.
+        let first_rules = Arc::clone(checkers[0].rules());
+        let weak_probe = Arc::downgrade(&first_rules);
+        for (i, checker) in checkers.iter().enumerate() {
+            assert!(
+                Arc::ptr_eq(&first_rules, checker.rules()),
+                "grant {i} did not deduplicate to the shared SharedPermissionRules Arc"
+            );
+            assert_eq!(checker.plugin_id(), format!("org.invariant.plugin{i}"));
+            assert_eq!(checker.container_dirs(), &dirs_for(i));
+            assert!(checker.check_env_var("CORDIS_INTERN_TOKEN").is_ok());
+        }
+        // 1,000 checkers + `first_rules` local handle.
+        assert_eq!(Arc::strong_count(&first_rules), 1_001);
+
+        // Distinct policy produces a distinct Arc<SharedPermissionRules>.
+        let mut alt_policy = policy.clone();
+        alt_policy.deny.insert("event:emit".to_owned());
+        let alt_grant = PermissionGrant::compile(
+            "org.invariant.distinct",
+            &entitlements,
+            None,
+            &alt_policy,
+            dirs_for(9999),
+        )
+        .expect("compile alt grant");
+        assert!(!Arc::ptr_eq(&first_rules, &alt_grant.rules));
+
+        // Dropping all 1,000 checkers and `first_rules` reclaims the weak entry.
+        drop(checkers);
+        drop(first_rules);
+        assert!(
+            weak_probe.upgrade().is_none(),
+            "SharedPermissionRules Arc must drop once all strong grants drop"
+        );
+        // Automatic reclamation on drop + sweep leaves zero dead entries for this profile.
+        let _ = sweep_interned_permission_rules();
+
+        // Recompiling the same profile after reclamation allocates a fresh Arc.
+        let fresh = PermissionGrant::compile(
+            "org.invariant.fresh",
+            &entitlements,
+            None,
+            &policy,
+            dirs_for(10_000),
+        )
+        .expect("compile fresh grant");
+        assert_eq!(Arc::strong_count(&fresh.rules), 1);
+        drop(fresh);
+        drop(alt_grant);
+    }
+
+    #[test]
+    fn isolated_interner_tracks_live_entries_and_sweeps_dead_slots() {
+        let interner = PermissionRulesInterner::new();
+        assert_eq!(interner.live_entry_count(), 0);
+        assert_eq!(interner.total_slot_count(), 0);
+
+        let mut rules_a = SharedPermissionRules::default();
+        rules_a.preset = PermissionPreset::Standard;
+        rules_a.granted_permissions.insert("service:call".to_owned());
+
+        let mut rules_b = SharedPermissionRules::default();
+        rules_b.preset = PermissionPreset::Restricted;
+
+        let a1 = interner.intern(rules_a.clone());
+        let a2 = interner.intern(rules_a);
+        let b1 = interner.intern(rules_b);
+
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert!(!Arc::ptr_eq(&a1, &b1));
+        assert_eq!(interner.live_entry_count(), 2);
+
+        drop(a1);
+        assert_eq!(interner.live_entry_count(), 2);
+        drop(a2);
+        assert_eq!(interner.live_entry_count(), 1);
+        let swept = interner.sweep();
+        assert_eq!(swept, 1);
+        assert_eq!(interner.total_slot_count(), 1);
+
+        drop(b1);
+        assert_eq!(interner.live_entry_count(), 0);
+        assert_eq!(interner.sweep(), 1);
+        assert_eq!(interner.total_slot_count(), 0);
+        assert_eq!(interner.bucket_count(), 0);
+    }
 }

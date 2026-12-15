@@ -1,0 +1,31 @@
+[package]
+name = "cordis-js-quickjs"
+description = "Tiered low-footprint QuickJS-ng default JS plugin backend and lazy single V8CompatibilityDomain manager for Cordis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = []
+# Adapter boundary for native QuickJS-ng FFI (`rquickjs`) when online crates are enabled.
+rquickjs = []
+
+[dependencies]
+cordis-core = { workspace = true }
+cordis-permissions = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
+
+[dev-dependencies]
+cordis-plugin-abi = { workspace = true }
+cordis-plugin-sdk = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

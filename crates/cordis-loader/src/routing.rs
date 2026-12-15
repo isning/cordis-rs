@@ -21,6 +21,10 @@ use cordis_executor::{
     StabbyUnloadPolicy, WasmArtifactKind, WasmComponentDefinition, WasmtimeExecutor,
     detect_wasm_artifact_kind,
 };
+pub use cordis_js_quickjs::{
+    JsExecutionTier, LazyV8DomainManager, QuickJsDefinition, QuickJsExecutor,
+    V8CompatibilityDomain, detect_js_execution_tier,
+};
 use cordis_permissions::PermissionChecker;
 use cordis_plugin_abi::c_abi_v1;
 use cordis_plugin_abi::stabby_v1;
@@ -695,6 +699,13 @@ type StaticFactoryFn =
 type JsArtifactHandlerFn = dyn Fn(&Path, PluginRequest<'_>) -> Result<PreparedPlugin, Box<dyn Error + Send + Sync>>
     + Send
     + Sync;
+type V8ArtifactHandlerFn = dyn Fn(
+        Arc<V8CompatibilityDomain>,
+        &Path,
+        PluginRequest<'_>,
+    ) -> Result<PreparedPlugin, Box<dyn Error + Send + Sync>>
+    + Send
+    + Sync;
 
 /// Unified [`PluginResolver`] that routes declarative Loader plan entries to
 /// static Rust factories, `StabbyExecutor`, `CAbiExecutor`, `WasmtimeExecutor`
@@ -707,7 +718,10 @@ pub struct UnifiedArtifactResolver {
     native_abi_table: Arc<NativeAbiTable>,
     c_abi_executor: Arc<CAbiExecutor>,
     wasm_executor: Arc<WasmtimeExecutor>,
+    quickjs_executor: Arc<QuickJsExecutor>,
+    v8_domain_manager: Arc<LazyV8DomainManager>,
     js_handler: RwLock<Option<Arc<JsArtifactHandlerFn>>>,
+    v8_js_handler: RwLock<Option<Arc<V8ArtifactHandlerFn>>>,
     stabby_unload_policy: StabbyUnloadPolicy,
     c_abi_unload_policy: CAbiUnloadPolicy,
     bundle_policy: RwLock<BundleSelectionPolicy>,
@@ -733,7 +747,10 @@ impl UnifiedArtifactResolver {
             native_abi_table: Arc::new(NativeAbiTable::new()),
             c_abi_executor: Arc::new(CAbiExecutor::new()),
             wasm_executor: Arc::new(wasm_executor),
+            quickjs_executor: Arc::new(QuickJsExecutor::new()),
+            v8_domain_manager: Arc::new(LazyV8DomainManager::new()),
             js_handler: RwLock::new(None),
+            v8_js_handler: RwLock::new(None),
             stabby_unload_policy: StabbyUnloadPolicy::RetainMapping,
             c_abi_unload_policy: CAbiUnloadPolicy::RetainMapping,
             bundle_policy: RwLock::new(BundleSelectionPolicy::PreferWasm),
@@ -845,8 +862,8 @@ impl UnifiedArtifactResolver {
         }
     }
 
-    /// Register a JS/V8 artifact handler invoked whenever a `.js`/`.mjs`/`.cjs`
-    /// file or `package.json` directory is resolved.
+    /// Register a custom JS artifact handler override invoked whenever a
+    /// `.js`/`.mjs`/`.cjs` file or `package.json` directory is resolved.
     pub fn register_js_handler<F, E>(&self, handler: F)
     where
         F: Fn(&Path, PluginRequest<'_>) -> Result<PreparedPlugin, E> + Send + Sync + 'static,
@@ -855,6 +872,32 @@ impl UnifiedArtifactResolver {
         *self.js_handler.write() = Some(Arc::new(move |path, req| {
             handler(path, req).map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)
         }));
+    }
+
+    /// Register a Tier 2 Node/`WebT059`/V8 compatibility handler invoked lazily
+    /// with the host's singleton [`V8CompatibilityDomain`] whenever a plugin
+    /// explicitly declares V8/Node compatibility.
+    pub fn register_v8_handler<F, E>(&self, handler: F)
+    where
+        F: Fn(Arc<V8CompatibilityDomain>, &Path, PluginRequest<'_>) -> Result<PreparedPlugin, E>
+            + Send
+            + Sync
+            + 'static,
+        E: Error + Send + Sync + 'static,
+    {
+        *self.v8_js_handler.write() = Some(Arc::new(move |domain, path, req| {
+            handler(domain, path, req).map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)
+        }));
+    }
+
+    /// Return the default Tier 1 low-footprint [`QuickJsExecutor`].
+    pub fn quickjs_executor(&self) -> &Arc<QuickJsExecutor> {
+        &self.quickjs_executor
+    }
+
+    /// Return the lazy singleton Tier 2 [`LazyV8DomainManager`].
+    pub fn v8_domain_manager(&self) -> &Arc<LazyV8DomainManager> {
+        &self.v8_domain_manager
     }
 
     /// Return the shared zero-serialization [`NativeAbiTable`].
@@ -875,7 +918,9 @@ impl UnifiedArtifactResolver {
     /// Total live foreign instances/stores currently held across dynamic
     /// executors (`WasmtimeExecutor` + `CAbiExecutor`).
     pub fn live_foreign_count(&self) -> usize {
-        self.wasm_executor.live_store_count() + self.c_abi_executor.live_instance_count()
+        self.wasm_executor.live_store_count()
+            + self.c_abi_executor.live_instance_count()
+            + self.quickjs_executor.live_instance_count()
     }
 
     fn resolve_artifact_path(&self, request: &PluginRequest<'_>) -> Option<PathBuf> {
@@ -1161,15 +1206,62 @@ impl PluginResolver for UnifiedArtifactResolver {
                 Ok(Some(prepared))
             }
             ArtifactKind::JsPackage => {
-                let handler = self.js_handler.read().clone().ok_or_else(|| {
-                    ArtifactRoutingError::JsHandlerMissing { path: path.clone() }
-                })?;
-                let prepared =
-                    handler(&path, request).map_err(|err| ArtifactRoutingError::JsLoad {
-                        path: path.clone(),
-                        message: err.to_string(),
-                    })?;
-                Ok(Some(prepared))
+                let bundle_hint = selected_target_abi
+                    .as_ref()
+                    .map(|(t, a)| (t.as_str(), a.as_str()));
+                let tier = detect_js_execution_tier(&path, request.config(), bundle_hint);
+                match tier {
+                    JsExecutionTier::QuickJsDefault => {
+                        if let Some(handler) = self.js_handler.read().clone() {
+                            let prepared =
+                                handler(&path, request).map_err(|err| ArtifactRoutingError::JsLoad {
+                                    path: path.clone(),
+                                    message: err.to_string(),
+                                })?;
+                            return Ok(Some(prepared));
+                        }
+                        let mut def = QuickJsDefinition::from_path(effective_id, &path)
+                            .map_err(|err| ArtifactRoutingError::JsLoad {
+                                path: path.clone(),
+                                message: err.to_string(),
+                            })?
+                            .with_config(request.config().clone());
+                        if let Some(checker) = compiled_checker {
+                            def = def.with_permission_checker(checker);
+                        }
+                        if !request.inject().is_empty() {
+                            def = def.with_inject(Self::build_inject_spec(request.inject()));
+                        }
+                        let prepared = self.quickjs_executor.prepare_plugin(def).map_err(|err| {
+                            ArtifactRoutingError::JsLoad {
+                                path: path.clone(),
+                                message: err.to_string(),
+                            }
+                        })?;
+                        Ok(Some(prepared))
+                    }
+                    JsExecutionTier::V8Compatibility => {
+                        let domain = self.v8_domain_manager.get_or_mount_domain(effective_id);
+                        if let Some(v8_handler) = self.v8_js_handler.read().clone() {
+                            let prepared = v8_handler(domain, &path, request).map_err(|err| {
+                                ArtifactRoutingError::JsLoad {
+                                    path: path.clone(),
+                                    message: err.to_string(),
+                                }
+                            })?;
+                            return Ok(Some(prepared));
+                        }
+                        if let Some(handler) = self.js_handler.read().clone() {
+                            let prepared =
+                                handler(&path, request).map_err(|err| ArtifactRoutingError::JsLoad {
+                                    path: path.clone(),
+                                    message: err.to_string(),
+                                })?;
+                            return Ok(Some(prepared));
+                        }
+                        Err(ArtifactRoutingError::JsHandlerMissing { path: path.clone() })
+                    }
+                }
             }
         }
     }
@@ -1462,5 +1554,122 @@ CORDIS_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg_ptr,
             "short-lived cordis-verified-native-* dir leaked after bundle resolve: {leaked_bundle:?}"
         );
         drop(prepared_bundle);
+    }
+
+    #[tokio::test]
+    async fn js_tier_routing_defaults_to_quickjs_with_zero_v8_and_lazily_mounts_singleton_v8() {
+        use std::convert::Infallible;
+        use parking_lot::Mutex;
+
+        struct NoopV8Plugin;
+        impl Plugin for NoopV8Plugin {
+            type Config = ();
+            type Input = ();
+            type PrepareError = Infallible;
+            type ApplyError = Infallible;
+
+            fn prepare(&self, _: ()) -> Result<(), Infallible> {
+                Ok(())
+            }
+
+            async fn apply(&self, _: Context, _: &()) -> Result<(), Infallible> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::TempDir::new().expect("create tempdir");
+        let default_js = dir.path().join("default_plugin.mjs");
+        std::fs::write(
+            &default_js,
+            r#"
+            export function setup(ctx, cfg) {
+                ctx.provide("double", (req) => req.n * 2);
+            }
+            "#,
+        )
+        .expect("write default_plugin.mjs");
+
+        let v8_a = dir.path().join("node_a.mjs");
+        std::fs::write(&v8_a, "// @cordis-runtime node
+export function setup() {}
+")
+            .expect("write node_a.mjs");
+
+        let v8_b = dir.path().join("web_t059_b.mjs");
+        std::fs::write(&v8_b, "// @cordis-runtime web-t059
+export function setup() {}
+")
+            .expect("write web_t059_b.mjs");
+
+        let resolver = UnifiedArtifactResolver::new().expect("create resolver");
+        let observed_domains: Arc<Mutex<Vec<Arc<V8CompatibilityDomain>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let observed_clone = Arc::clone(&observed_domains);
+        resolver.register_v8_handler(move |domain, _path, _req| {
+            observed_clone.lock().push(domain);
+            let plugin = NoopV8Plugin;
+            let input = plugin.prepare(())?;
+            Ok::<_, Infallible>(PreparedPlugin::from_input(plugin, input))
+        });
+
+        resolver.register_artifact_path("js.default", &default_js);
+        resolver.register_artifact_path("js.node_a", &v8_a);
+        resolver.register_artifact_path("js.web_t059_b", &v8_b);
+
+        // 1. Default JS plugin routes to QuickJsExecutor with ZERO V8 domains mounted.
+        assert_eq!(resolver.v8_domain_manager().mount_count(), 0);
+        let mut entry_default = PluginEntry::new(serde_json::json!({}));
+        entry_default.key = Some("js.default".to_owned());
+        let prepared_default = resolver
+            .resolve(PluginRequest::from_entry(&entry_default))
+            .expect("resolve default JS")
+            .expect("prepared default JS");
+        assert_eq!(resolver.v8_domain_manager().mount_count(), 0);
+        assert!(!resolver.v8_domain_manager().is_mounted());
+
+        let root = Context::new();
+        let scope = root
+            .spawn(prepared_default)
+            .await
+            .expect("spawn default QuickJS plugin");
+        assert_eq!(resolver.quickjs_executor().live_instance_count(), 1);
+        let rt = resolver
+            .quickjs_executor()
+            .get_mounted_runtime("js.default")
+            .expect("mounted QuickJS runtime");
+        let doubled = rt
+            .invoke_service("double", serde_json::json!({ "n": 21 }))
+            .expect("invoke QuickJS service");
+        assert_eq!(doubled, serde_json::json!(42));
+        drop(rt);
+        scope.dispose().await.expect("dispose QuickJS scope");
+        assert_eq!(resolver.quickjs_executor().live_instance_count(), 0);
+
+        // 2. First explicit Node/V8-compat plugin lazily mounts exactly 1 shared V8CompatibilityDomain.
+        let mut entry_a = PluginEntry::new(serde_json::json!({}));
+        entry_a.key = Some("js.node_a".to_owned());
+        let _prep_a = resolver
+            .resolve(PluginRequest::from_entry(&entry_a))
+            .expect("resolve node_a")
+            .expect("prepared node_a");
+        assert!(resolver.v8_domain_manager().is_mounted());
+        assert_eq!(resolver.v8_domain_manager().mount_count(), 1);
+
+        // 3. Second WebT059/V8-compat plugin reuses the exact same singleton domain.
+        let mut entry_b = PluginEntry::new(serde_json::json!({}));
+        entry_b.key = Some("js.web_t059_b".to_owned());
+        let _prep_b = resolver
+            .resolve(PluginRequest::from_entry(&entry_b))
+            .expect("resolve web_t059_b")
+            .expect("prepared web_t059_b");
+        assert_eq!(resolver.v8_domain_manager().mount_count(), 1);
+
+        let domains = observed_domains.lock();
+        assert_eq!(domains.len(), 2);
+        assert!(Arc::ptr_eq(&domains[0], &domains[1]));
+        assert_eq!(
+            domains[0].mounted_plugins(),
+            vec!["js.node_a".to_owned(), "js.web_t059_b".to_owned()]
+        );
     }
 }
