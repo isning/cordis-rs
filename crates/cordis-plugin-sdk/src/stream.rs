@@ -751,66 +751,8 @@ where
 
     /// Close the receiving half of the stream immediately.
     pub fn close(&self) -> PluginResult<()> {
-        match &self.backend {
-            #[cfg(feature = "host-static")]
-            StreamRxBackend::CoreNative {
-                queue,
-                _anchor,
-                transferred,
-                ..
-            } => {
-                if !transferred.swap(true, Ordering::AcqRel) {
-                    queue.close();
-                    if let Ok(mut guard) = _anchor.lock() {
-                        guard.take();
-                    }
-                }
-                Ok(())
-            }
-            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
-            StreamRxBackend::CoreHostHandle {
-                ctx,
-                bridge,
-                rx_handle,
-                closed,
-                ..
-            } => {
-                if !closed.swap(true, Ordering::AcqRel) {
-                    if let Some(bridge) = bridge.as_ref() {
-                        let _ = bridge.ops().stream_close(ctx, *rx_handle);
-                    } else if let Ok(bridge) =
-                        ctx.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
-                    {
-                        let _ = bridge.ops().stream_close(ctx, *rx_handle);
-                    }
-                }
-                Ok(())
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            StreamRxBackend::Stabby {
-                host,
-                rx_handle,
-                closed,
-                ..
-            } => {
-                if !closed.swap(true, Ordering::AcqRel)
-                    && let Some(vtable) = (unsafe { crate::host_vtable(host) })
-                {
-                    let _ = (vtable.stream_close)(host.host_data, *rx_handle);
-                }
-                Ok(())
-            }
-            #[cfg(target_arch = "wasm32")]
-            StreamRxBackend::Wasm {
-                rx_handle, closed, ..
-            } => {
-                if !closed.swap(true, Ordering::AcqRel) {
-                    let _ = crate::wasm_host::stream_close(*rx_handle);
-                }
-                Ok(())
-            }
-            StreamRxBackend::Errored { .. } => Ok(()),
-        }
+        self.close_inner();
+        Ok(())
     }
 
     /// Transfer ownership of this stream receiver into a wire/FFI handle for
@@ -1116,8 +1058,8 @@ where
     }
 }
 
-impl<T> Drop for CordisStreamRx<T> {
-    fn drop(&mut self) {
+impl<T> CordisStreamRx<T> {
+    fn close_inner(&self) {
         match &self.backend {
             #[cfg(feature = "host-static")]
             StreamRxBackend::CoreNative {
@@ -1174,6 +1116,12 @@ impl<T> Drop for CordisStreamRx<T> {
             }
             StreamRxBackend::Errored { .. } => {}
         }
+    }
+}
+
+impl<T> Drop for CordisStreamRx<T> {
+    fn drop(&mut self) {
+        self.close_inner();
     }
 }
 

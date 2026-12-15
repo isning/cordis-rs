@@ -761,70 +761,6 @@ pub mod __private {
         })
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    /// Future adapter that catches panics during `Future::poll` and `Drop` so
-    /// panics never unwind across `extern "C"` boundaries.
-    pub struct CatchPanicFuture<F>(Option<std::pin::Pin<Box<F>>>);
-
-    #[cfg(not(target_arch = "wasm32"))]
-    impl<F> CatchPanicFuture<F> {
-        /// Wraps `fut` in a panic-catching future adapter.
-        pub fn new(fut: F) -> Self {
-            Self(Some(Box::pin(fut)))
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    impl<F> Drop for CatchPanicFuture<F> {
-        fn drop(&mut self) {
-            if let Some(fut) = self.0.take()
-                && let Err(payload) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(fut)))
-            {
-                drop_panic_payload(payload);
-            }
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    impl<F: std::future::Future> std::future::Future for CatchPanicFuture<F> {
-        type Output = Result<F::Output, String>;
-
-        fn poll(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Self::Output> {
-            let Some(fut) = self.0.as_mut() else {
-                return std::task::Poll::Ready(Err(
-                    "CatchPanicFuture polled after completion or panic".to_owned(),
-                ));
-            };
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fut.as_mut().poll(cx)))
-            {
-                Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
-                Ok(std::task::Poll::Ready(val)) => {
-                    if let Some(done) = self.0.take()
-                        && let Err(payload) =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(done)))
-                    {
-                        drop_panic_payload(payload);
-                    }
-                    std::task::Poll::Ready(Ok(val))
-                }
-                Err(payload) => {
-                    let msg = normalize_and_drop_panic(payload);
-                    if let Some(panicked) = self.0.take()
-                        && let Err(drop_payload) = std::panic::catch_unwind(
-                            std::panic::AssertUnwindSafe(|| drop(panicked)),
-                        )
-                    {
-                        drop_panic_payload(drop_payload);
-                    }
-                    std::task::Poll::Ready(Err(msg))
-                }
-            }
-        }
-    }
 }
 
 /// Heap-allocated `Send` future alias used by generated `#[cordis_service]`
@@ -2241,31 +2177,47 @@ impl PortableTransport for StabbyPortableTransport {
                 payload.len(),
             )
             .await;
-            let Some((codec, aligned)) = abi_bytes_to_aligned(res)? else {
-                return Err(PluginError::with_code(
-                    "cordis/portable-miss",
-                    format!(
-                        "portable service `{}.{method}` returned miss",
-                        self.service_name
-                    ),
-                ));
-            };
-            if codec != self.codec.to_abi_tag() {
-                return Err(PluginError::with_code(
-                    "cordis/codec-mismatch",
-                    format!(
-                        "portable service `{}.{method}` returned codec tag {codec}, expected {}",
-                        self.service_name,
-                        self.codec.to_abi_tag()
-                    ),
-                ));
-            }
-            Ok(aligned)
+            unpack_portable_response(&self.service_name, method, self.codec, res)
         })
     }
 
     fn stream_context(&self) -> Option<Context> {
         Some(Context::from_stabby(self.host.clone()))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn unpack_portable_response(
+    service_name: &str,
+    method: &str,
+    expected: WireCodec,
+    res: cordis_plugin_abi::stabby_v1::AbiBytesResult,
+) -> PluginResult<AlignedBytes16> {
+    let Some((codec, aligned)) = abi_bytes_to_aligned(res)? else {
+        return Err(PluginError::with_code(
+            "cordis/portable-miss",
+            format!("portable service `{service_name}.{method}` returned miss"),
+        ));
+    };
+    if codec != expected.to_abi_tag() {
+        return Err(PluginError::with_code(
+            "cordis/codec-mismatch",
+            format!(
+                "portable service `{service_name}.{method}` returned codec tag {codec}, expected {}",
+                expected.to_abi_tag()
+            ),
+        ));
+    }
+    Ok(aligned)
+}
+
+#[cfg(feature = "host-static")]
+fn map_wire_dispatch_error(err: cordis_core::event::DispatchError) -> PluginError {
+    match err {
+        cordis_core::event::DispatchError::WireCodecUnsupported { .. } => {
+            PluginError::with_code("cordis/codec-unsupported", err.to_string())
+        }
+        other => PluginError::with_code("cordis/event-dispatch", other.to_string()),
     }
 }
 
@@ -2372,26 +2324,7 @@ impl PortableTransport for CoreBridgePortableTransport {
                     payload.as_slice().to_vec(),
                 )
                 .await;
-            let Some((codec, aligned)) = abi_bytes_to_aligned(res)? else {
-                return Err(PluginError::with_code(
-                    "cordis/portable-miss",
-                    format!(
-                        "portable service `{}.{method}` returned miss",
-                        self.service_name
-                    ),
-                ));
-            };
-            if codec != self.codec.to_abi_tag() {
-                return Err(PluginError::with_code(
-                    "cordis/codec-mismatch",
-                    format!(
-                        "portable service `{}.{method}` returned codec tag {codec}, expected {}",
-                        self.service_name,
-                        self.codec.to_abi_tag()
-                    ),
-                ));
-            }
-            Ok(aligned)
+            unpack_portable_response(&self.service_name, method, self.codec, res)
         })
     }
 
@@ -4591,57 +4524,8 @@ impl Context {
                     )
                 })?;
                 let payload = args.encode_wire(wire_codec)?;
-                match &self.backend {
-                    #[cfg(feature = "host-static")]
-                    ContextBackend::Core { inner, .. } => {
-                        let routing = if scoped {
-                            cordis_core::event::Routing::Scoped(inner.scope())
-                        } else {
-                            cordis_core::event::Routing::Unscoped
-                        };
-                        let wire_payload = cordis_core::event::OpaqueWirePayload {
-                            codec: wire_codec.to_bit(),
-                            bytes: payload.into_wire_bytes(),
-                            origin_tag: None,
-                        };
-                        inner
-                            .emit_wire(E::NAME, routing, wire_payload)
-                            .await
-                            .map_err(|e| match e {
-                                cordis_core::event::DispatchError::WireCodecUnsupported {
-                                    ..
-                                } => PluginError::with_code(
-                                    "cordis/codec-unsupported",
-                                    e.to_string(),
-                                ),
-                                other => {
-                                    PluginError::with_code("cordis/event-dispatch", other.to_string())
-                                }
-                            })
-                    }
-                    ContextBackend::Stabby(host) => {
-                        let Some(vtable) = (unsafe { host_vtable(host) }) else {
-                            return Err(PluginError::with_code(
-                                "cordis/invalid-host",
-                                "null host vtable",
-                            ));
-                        };
-                        abi_status_to_result(
-                            (vtable.emit_event)(
-                                host.host_data,
-                                E::NAME.as_ptr(),
-                                E::NAME.len(),
-                                u8::from(scoped),
-                                codec,
-                                payload.as_ptr(),
-                                payload.len(),
-                                0u8,
-                                0u64,
-                            )
-                            .await,
-                        )
-                    }
-                }
+                self.emit_wire_tagged(E::NAME, scoped, wire_codec, payload, None)
+                    .await
             }
         })
         .await
@@ -4659,47 +4543,8 @@ impl Context {
     where
         E: event::Event,
     {
-        match &self.backend {
-            #[cfg(feature = "host-static")]
-            ContextBackend::Core { inner, .. } => {
-                let routing = if scoped {
-                    cordis_core::event::Routing::Scoped(inner.scope())
-                } else {
-                    cordis_core::event::Routing::Unscoped
-                };
-                let wire_payload = cordis_core::event::OpaqueWirePayload {
-                    codec: cordis_plugin_abi::c_abi_v1::CODEC_BIT_RKYV,
-                    bytes: payload.into_wire_bytes(),
-                    origin_tag: None,
-                };
-                inner
-                    .emit_wire(E::NAME, routing, wire_payload)
-                    .await
-                    .map_err(|e| PluginError::with_code("cordis/event-dispatch", e.to_string()))
-            }
-            ContextBackend::Stabby(host) => {
-                let Some(vtable) = (unsafe { host_vtable(host) }) else {
-                    return Err(PluginError::with_code(
-                        "cordis/invalid-host",
-                        "null host vtable",
-                    ));
-                };
-                abi_status_to_result(
-                    (vtable.emit_event)(
-                        host.host_data,
-                        E::NAME.as_ptr(),
-                        E::NAME.len(),
-                        u8::from(scoped),
-                        cordis_plugin_abi::c_abi_v1::CODEC_RKYV,
-                        payload.as_ptr(),
-                        payload.len(),
-                        0u8,
-                        0u64,
-                    )
-                    .await,
-                )
-            }
-        }
+        self.emit_wire_tagged(E::NAME, scoped, WireCodec::Rkyv, payload, None)
+            .await
     }
 
     /// Dispatches a cross-boundary query event (`Responder` listeners) with
@@ -5032,7 +4877,7 @@ impl Context {
                 inner
                     .emit_wire(event_name, routing, wire_payload)
                     .await
-                    .map_err(|e| PluginError::with_code("cordis/event-dispatch", e.to_string()))
+                    .map_err(map_wire_dispatch_error)
             }
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {
@@ -5098,7 +4943,7 @@ impl Context {
                 match inner
                     .query_wire(event_name, routing, wire_payload)
                     .await
-                    .map_err(|e| PluginError::with_code("cordis/event-dispatch", e.to_string()))?
+                    .map_err(map_wire_dispatch_error)?
                 {
                     cordis_core::event::QueryOutcome::Answer(out) => {
                         let out_codec = WireCodec::select_from_mask(out.codec).ok_or_else(|| {
@@ -5193,7 +5038,7 @@ impl Context {
                         Ok::<_, std::convert::Infallible>(p)
                     })
                     .await
-                    .map_err(|e| PluginError::with_code("cordis/event-dispatch", e.to_string()))?;
+                    .map_err(map_wire_dispatch_error)?;
                 let out_codec = WireCodec::select_from_mask(out.codec).ok_or_else(|| {
                     PluginError::with_code(
                         "cordis/codec-unsupported",
@@ -6325,7 +6170,7 @@ mod tests {
             }
         }
 
-        let pending_bomb = crate::__private::CatchPanicFuture::new(async {
+        let pending_bomb = crate::__private::CatchPanicAbiFuture::new(async {
             let _bomb = DropBomb;
             std::future::pending::<()>().await;
         });
@@ -6337,11 +6182,19 @@ mod tests {
                 panic!("payload drop panic");
             }
         }
-        let res = crate::__private::CatchPanicFuture::new(async {
+        let res = crate::__private::CatchPanicAbiFuture::new(async {
             std::panic::panic_any(PanickingPayload);
         })
         .await;
-        assert_eq!(res, Err("non-string panic payload".to_owned()));
+        match res {
+            crate::AbiResult::Err(err) => {
+                let msg = <String as crate::CordisFfiTransfer>::from_abi(err);
+                assert_eq!(msg, "__cordis_panic__:non-string panic payload");
+            }
+            crate::AbiResult::Ok(()) => {
+                panic!("expected panic to be caught as AbiResult::Err");
+            }
+        }
     }
 
     #[tokio::test]
