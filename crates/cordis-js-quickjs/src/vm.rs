@@ -1050,7 +1050,14 @@ impl Parser {
 
     fn parse_or(&mut self) -> Result<Expr, QuickJsError> {
         let mut left = self.parse_and()?;
+        let mut chain_len = 0usize;
         while self.eat(&Token::OrOr) {
+            chain_len += 1;
+            if self.depth.saturating_add(chain_len) > MAX_PARSE_DEPTH {
+                return Err(QuickJsError::Parse(
+                    "maximum nesting depth exceeded".to_owned(),
+                ));
+            }
             let right = self.parse_and()?;
             left = Expr::Binary {
                 left: Box::new(left),
@@ -1063,7 +1070,14 @@ impl Parser {
 
     fn parse_and(&mut self) -> Result<Expr, QuickJsError> {
         let mut left = self.parse_equality()?;
+        let mut chain_len = 0usize;
         while self.eat(&Token::AndAnd) {
+            chain_len += 1;
+            if self.depth.saturating_add(chain_len) > MAX_PARSE_DEPTH {
+                return Err(QuickJsError::Parse(
+                    "maximum nesting depth exceeded".to_owned(),
+                ));
+            }
             let right = self.parse_equality()?;
             left = Expr::Binary {
                 left: Box::new(left),
@@ -1076,12 +1090,19 @@ impl Parser {
 
     fn parse_equality(&mut self) -> Result<Expr, QuickJsError> {
         let mut left = self.parse_comparison()?;
+        let mut chain_len = 0usize;
         loop {
             let op = match self.peek() {
                 Token::EqEq | Token::EqEqEq => BinOp::Eq,
                 Token::NotEq | Token::NotEqEq => BinOp::NotEq,
                 _ => break,
             };
+            chain_len += 1;
+            if self.depth.saturating_add(chain_len) > MAX_PARSE_DEPTH {
+                return Err(QuickJsError::Parse(
+                    "maximum nesting depth exceeded".to_owned(),
+                ));
+            }
             self.advance();
             let right = self.parse_comparison()?;
             left = Expr::Binary {
@@ -1095,6 +1116,7 @@ impl Parser {
 
     fn parse_comparison(&mut self) -> Result<Expr, QuickJsError> {
         let mut left = self.parse_additive()?;
+        let mut chain_len = 0usize;
         loop {
             let op = match self.peek() {
                 Token::Lt => BinOp::Lt,
@@ -1103,6 +1125,12 @@ impl Parser {
                 Token::GtEq => BinOp::GtEq,
                 _ => break,
             };
+            chain_len += 1;
+            if self.depth.saturating_add(chain_len) > MAX_PARSE_DEPTH {
+                return Err(QuickJsError::Parse(
+                    "maximum nesting depth exceeded".to_owned(),
+                ));
+            }
             self.advance();
             let right = self.parse_additive()?;
             left = Expr::Binary {
@@ -1116,12 +1144,19 @@ impl Parser {
 
     fn parse_additive(&mut self) -> Result<Expr, QuickJsError> {
         let mut left = self.parse_multiplicative()?;
+        let mut chain_len = 0usize;
         loop {
             let op = match self.peek() {
                 Token::Plus => BinOp::Add,
                 Token::Minus => BinOp::Sub,
                 _ => break,
             };
+            chain_len += 1;
+            if self.depth.saturating_add(chain_len) > MAX_PARSE_DEPTH {
+                return Err(QuickJsError::Parse(
+                    "maximum nesting depth exceeded".to_owned(),
+                ));
+            }
             self.advance();
             let right = self.parse_multiplicative()?;
             left = Expr::Binary {
@@ -1135,6 +1170,7 @@ impl Parser {
 
     fn parse_multiplicative(&mut self) -> Result<Expr, QuickJsError> {
         let mut left = self.parse_unary()?;
+        let mut chain_len = 0usize;
         loop {
             let op = match self.peek() {
                 Token::Star => BinOp::Mul,
@@ -1142,6 +1178,12 @@ impl Parser {
                 Token::Percent => BinOp::Mod,
                 _ => break,
             };
+            chain_len += 1;
+            if self.depth.saturating_add(chain_len) > MAX_PARSE_DEPTH {
+                return Err(QuickJsError::Parse(
+                    "maximum nesting depth exceeded".to_owned(),
+                ));
+            }
             self.advance();
             let right = self.parse_unary()?;
             left = Expr::Binary {
@@ -1155,25 +1197,24 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Expr, QuickJsError> {
         match self.peek() {
-            Token::Minus => {
-                self.advance();
+            Token::Minus | Token::Bang | Token::Typeof => {
+                if self.depth >= MAX_PARSE_DEPTH {
+                    return Err(QuickJsError::Parse(
+                        "maximum nesting depth exceeded".to_owned(),
+                    ));
+                }
+                let op = match self.advance() {
+                    Token::Minus => UnaryOp::Neg,
+                    Token::Bang => UnaryOp::Not,
+                    Token::Typeof => UnaryOp::Typeof,
+                    _ => unreachable!(),
+                };
+                self.depth += 1;
+                let operand = self.parse_unary();
+                self.depth -= 1;
                 Ok(Expr::Unary {
-                    op: UnaryOp::Neg,
-                    expr: Box::new(self.parse_unary()?),
-                })
-            }
-            Token::Bang => {
-                self.advance();
-                Ok(Expr::Unary {
-                    op: UnaryOp::Not,
-                    expr: Box::new(self.parse_unary()?),
-                })
-            }
-            Token::Typeof => {
-                self.advance();
-                Ok(Expr::Unary {
-                    op: UnaryOp::Typeof,
-                    expr: Box::new(self.parse_unary()?),
+                    op,
+                    expr: Box::new(operand?),
                 })
             }
             Token::PlusPlus => {
@@ -1210,14 +1251,27 @@ impl Parser {
 
     fn parse_postfix(&mut self) -> Result<Expr, QuickJsError> {
         let mut expr = self.parse_primary()?;
+        let mut chain_len = 0usize;
         loop {
             if self.eat(&Token::Dot) {
+                chain_len += 1;
+                if self.depth.saturating_add(chain_len) > MAX_PARSE_DEPTH {
+                    return Err(QuickJsError::Parse(
+                        "maximum nesting depth exceeded".to_owned(),
+                    ));
+                }
                 let property = self.expect_ident()?;
                 expr = Expr::Member {
                     object: Box::new(expr),
                     property,
                 };
             } else if self.eat(&Token::LBracket) {
+                chain_len += 1;
+                if self.depth.saturating_add(chain_len) > MAX_PARSE_DEPTH {
+                    return Err(QuickJsError::Parse(
+                        "maximum nesting depth exceeded".to_owned(),
+                    ));
+                }
                 let index = self.parse_expr()?;
                 self.expect(&Token::RBracket)?;
                 expr = Expr::Index {
@@ -1225,6 +1279,12 @@ impl Parser {
                     index: Box::new(index),
                 };
             } else if matches!(self.peek(), Token::LParen) {
+                chain_len += 1;
+                if self.depth.saturating_add(chain_len) > MAX_PARSE_DEPTH {
+                    return Err(QuickJsError::Parse(
+                        "maximum nesting depth exceeded".to_owned(),
+                    ));
+                }
                 let args = self.parse_arg_list()?;
                 expr = Expr::Call {
                     callee: Box::new(expr),
@@ -2560,6 +2620,43 @@ mod tests {
         assert!(matches!(
             vm.call_function("ok", Vec::new()).expect("subsequent call succeeds"),
             JsValue::Number(n) if (n - 7.0).abs() < f64::EPSILON
+        ));
+    }
+
+    #[test]
+    fn parser_rejects_excessive_unary_binary_and_postfix_chains() {
+        let mut vm = LightweightJsVm::new("chain-depth-test", QuickJsResourceLimits::default());
+
+        let deep_unary = format!("{}1", "!".repeat(1000));
+        let err = vm.eval(&deep_unary).expect_err("deep unary chain must fail");
+        assert!(
+            matches!(err, QuickJsError::Parse(ref msg) if msg.contains("maximum nesting depth exceeded")),
+            "unexpected error for unary chain: {err:?}"
+        );
+
+        let deep_binary = format!("{}1", "1 + ".repeat(200));
+        let err = vm.eval(&deep_binary).expect_err("deep binary chain must fail");
+        assert!(
+            matches!(err, QuickJsError::Parse(ref msg) if msg.contains("maximum nesting depth exceeded")),
+            "unexpected error for binary chain: {err:?}"
+        );
+
+        let deep_postfix = format!("a{}", ".b".repeat(200));
+        let err = vm.eval(&deep_postfix).expect_err("deep postfix chain must fail");
+        assert!(
+            matches!(err, QuickJsError::Parse(ref msg) if msg.contains("maximum nesting depth exceeded")),
+            "unexpected error for postfix chain: {err:?}"
+        );
+
+        // Normal short chains still parse and evaluate cleanly.
+        assert!(matches!(vm.eval("!!1").expect("short unary"), JsValue::Bool(true)));
+        assert!(matches!(
+            vm.eval("1 + 2 + 3").expect("short binary"),
+            JsValue::Number(n) if (n - 6.0).abs() < f64::EPSILON
+        ));
+        assert!(matches!(
+            vm.eval("let a = { b: { c: 42 } }; a.b.c").expect("short postfix"),
+            JsValue::Number(n) if (n - 42.0).abs() < f64::EPSILON
         ));
     }
 }

@@ -51,8 +51,8 @@ use crate::sandbox::{ExecutorMetrics, WasmAllocationMode, WasmResourceLimits};
 use crate::stream::{CordisStreamLimits, host_stream_registry};
 
 use crate::dual_lane::{
-    CodecId, CodecRequest, CodecResponse, CodecSet, PortableCodecCache, default_portable_contract,
-    listener_options_from_flags, provide_codec_service,
+    CodecId, CodecRequest, CodecResponse, CodecSet, MAX_PORTABLE_PAYLOAD_BYTES, PortableCodecCache,
+    default_portable_contract, listener_options_from_flags, provide_codec_service,
 };
 use crate::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, ForeignWireDispatchError,
@@ -83,6 +83,9 @@ struct WasmEventError(String);
 
 /// Canonical WIT package coordinate for the fixed Cordis framework world.
 pub const CORDIS_WIT_PACKAGE: &str = "cordis:plugin@0.2.0";
+
+/// Maximum number of host-side handles or retained registrations per Wasm store table.
+const MAX_HOST_HANDLES_PER_STORE: usize = 4096;
 
 /// Binary classification of a `.wasm` artifact detected from its 8-byte header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1235,6 +1238,17 @@ impl WasmComponentInvoker {
         {
             Ok(Ok(reply)) => {
                 slot_guard.disarm();
+                if reply.payload.len() > MAX_PORTABLE_PAYLOAD_BYTES {
+                    self.metrics.record_error();
+                    return Err(PortableServiceFailure {
+                        code: "cordis/payload-too-large".into(),
+                        message: format!(
+                            "service reply payload of {} bytes exceeds limit of {MAX_PORTABLE_PAYLOAD_BYTES} bytes",
+                            reply.payload.len()
+                        ),
+                        receipt: None,
+                    });
+                }
                 Ok(CodecResponse {
                     codec: wit_codec_to_dual(reply.codec),
                     payload: reply.payload,
@@ -1397,6 +1411,15 @@ impl WasmStoreState {
         origin_tag: Option<u64>,
     ) -> Result<(ForeignContext, Routing, CodecId, OpaqueWirePayload), WitPluginError> {
         self.require_capability(cap_name, event_name)?;
+        if payload.len() > MAX_PORTABLE_PAYLOAD_BYTES {
+            return Err(plugin_err(
+                "cordis/payload-too-large",
+                format!(
+                    "event payload of {} bytes exceeds limit of {MAX_PORTABLE_PAYLOAD_BYTES} bytes",
+                    payload.len()
+                ),
+            ));
+        }
         let target_ctx = self.resolve_context(ctx_handle)?;
         if target_ctx.validate().is_err() {
             return Err(plugin_err(
@@ -1454,16 +1477,25 @@ impl WasmStoreState {
             })
     }
 
-    fn insert_derived_context(&self, derived: ForeignContext) -> u64 {
+    fn insert_derived_context(&self, derived: ForeignContext) -> Result<u64, WitPluginError> {
+        let mut contexts = self.derived_contexts.lock();
+        if contexts.len() >= MAX_HOST_HANDLES_PER_STORE {
+            return Err(plugin_err(
+                "cordis/resource-limit-exceeded",
+                format!(
+                    "derived context handle table reached limit of {MAX_HOST_HANDLES_PER_STORE}"
+                ),
+            ));
+        }
         let id = loop {
             let candidate = self.next_handle_id.fetch_add(1, Ordering::Relaxed);
             if candidate != 0 {
                 break candidate;
             }
         };
-        self.derived_contexts.lock().insert(id, derived);
+        contexts.insert(id, derived);
         self.derived_context_count.fetch_add(1, Ordering::AcqRel);
-        id
+        Ok(id)
     }
 }
 
@@ -1543,6 +1575,14 @@ impl wit_host::Host for WasmStoreState {
             Ok(c) => c,
             Err(err) => return Ok(Err(err)),
         };
+        if self.publications.lock().len() >= MAX_HOST_HANDLES_PER_STORE {
+            return Ok(Err(plugin_err(
+                "cordis/resource-limit-exceeded",
+                format!(
+                    "service publication table reached limit of {MAX_HOST_HANDLES_PER_STORE}"
+                ),
+            )));
+        }
         let invoker = WasmComponentInvoker::from_state(self);
 
         let publication = provide_codec_service(
@@ -1638,6 +1678,15 @@ impl wit_host::Host for WasmStoreState {
         if let Err(err) = self.require_capability("service:call", &service_name) {
             return Ok(Err(err));
         }
+        if payload.len() > MAX_PORTABLE_PAYLOAD_BYTES {
+            return Ok(Err(plugin_err(
+                "cordis/payload-too-large",
+                format!(
+                    "service payload of {} bytes exceeds limit of {MAX_PORTABLE_PAYLOAD_BYTES} bytes",
+                    payload.len()
+                ),
+            )));
+        }
         let target_ctx = match self.resolve_context(ctx_handle) {
             Ok(ctx) => ctx,
             Err(err) => return Ok(Err(err)),
@@ -1721,6 +1770,15 @@ impl wit_host::Host for WasmStoreState {
             }
         }
 
+        if self.retained.lock().len() >= MAX_HOST_HANDLES_PER_STORE {
+            return Ok(Err(plugin_err(
+                "cordis/resource-limit-exceeded",
+                format!(
+                    "event listener table reached limit of {MAX_HOST_HANDLES_PER_STORE}"
+                ),
+            )));
+        }
+
         let reg_result: Result<Box<dyn Any + Send + Sync>, String> = match role {
             WitEventRole::Observer => {
                 let listener = observer(move |_ctx, payload: OpaqueWirePayload| {
@@ -1753,6 +1811,12 @@ impl wit_host::Host for WasmStoreState {
                         let env = prepare_event_envelope(target_name, &payload, &preferred_codecs)?;
                         match invoker.invoke_event(callback_id, "responder", &env).await? {
                             Some(Some(reply)) => {
+                                if reply.payload.len() > MAX_PORTABLE_PAYLOAD_BYTES {
+                                    return Err(WasmEventError(format!(
+                                        "cordis/payload-too-large: event responder reply payload of {} bytes exceeds limit of {MAX_PORTABLE_PAYLOAD_BYTES} bytes",
+                                        reply.payload.len()
+                                    )));
+                                }
                                 let reply_codec = wit_codec_to_dual(reply.codec);
                                 Ok(Some(OpaqueWirePayload {
                                     codec: reply_codec.to_bit(),
@@ -1781,6 +1845,12 @@ impl wit_host::Host for WasmStoreState {
                         let env = prepare_event_envelope(target_name, &payload, &preferred_codecs)?;
                         match invoker.invoke_event(callback_id, "mapper", &env).await? {
                             Some(Some(reply)) => {
+                                if reply.payload.len() > MAX_PORTABLE_PAYLOAD_BYTES {
+                                    return Err(WasmEventError(format!(
+                                        "cordis/payload-too-large: event mapper reply payload of {} bytes exceeds limit of {MAX_PORTABLE_PAYLOAD_BYTES} bytes",
+                                        reply.payload.len()
+                                    )));
+                                }
                                 let reply_codec = wit_codec_to_dual(reply.codec);
                                 Ok(OpaqueWirePayload {
                                     codec: reply_codec.to_bit(),
@@ -1929,6 +1999,14 @@ impl wit_host::Host for WasmStoreState {
     }
 
     async fn new_service_realm(&mut self) -> wasmtime::Result<Result<u64, WitPluginError>> {
+        if self.realm_handles.lock().len() >= MAX_HOST_HANDLES_PER_STORE {
+            return Ok(Err(plugin_err(
+                "cordis/resource-limit-exceeded",
+                format!(
+                    "service realm handle table reached limit of {MAX_HOST_HANDLES_PER_STORE}"
+                ),
+            )));
+        }
         match self.context.new_service_realm_checked() {
             Ok(realm) => {
                 let id = self.next_handle_id.fetch_add(1, Ordering::Relaxed);
@@ -1952,7 +2030,7 @@ impl wit_host::Host for WasmStoreState {
             Err(err) => return Ok(Err(err)),
         };
         match base_ctx.with_isolated_service(ServiceName::new(service_name)) {
-            Ok(derived) => Ok(Ok(self.insert_derived_context(derived))),
+            Ok(derived) => Ok(self.insert_derived_context(derived)),
             Err(_) => Ok(Err(plugin_err(
                 "cordis/stale-generation",
                 "plugin generation is closed",
@@ -1983,7 +2061,7 @@ impl wit_host::Host for WasmStoreState {
             }
         }
         match base_ctx.with_service_realms(resolved) {
-            Ok(Ok(derived)) => Ok(Ok(self.insert_derived_context(derived))),
+            Ok(Ok(derived)) => Ok(self.insert_derived_context(derived)),
             Ok(Err(err)) => Ok(Err(plugin_err(
                 "cordis/realm-mapping-error",
                 err.to_string(),
@@ -1996,6 +2074,14 @@ impl wit_host::Host for WasmStoreState {
     }
 
     async fn scope(&mut self, ctx_handle: u64) -> wasmtime::Result<Result<u64, WitPluginError>> {
+        if self.scope_handles.lock().len() >= MAX_HOST_HANDLES_PER_STORE {
+            return Ok(Err(plugin_err(
+                "cordis/resource-limit-exceeded",
+                format!(
+                    "scope handle table reached limit of {MAX_HOST_HANDLES_PER_STORE}"
+                ),
+            )));
+        }
         let base_ctx = match self.resolve_context(ctx_handle) {
             Ok(ctx) => ctx,
             Err(err) => return Ok(Err(err)),
@@ -2022,7 +2108,7 @@ impl wit_host::Host for WasmStoreState {
             Err(err) => return Ok(Err(err)),
         };
         match base_ctx.with_child_scope() {
-            Ok(derived) => Ok(Ok(self.insert_derived_context(derived))),
+            Ok(derived) => Ok(self.insert_derived_context(derived)),
             Err(_) => Ok(Err(plugin_err(
                 "cordis/stale-generation",
                 "plugin generation is closed",
