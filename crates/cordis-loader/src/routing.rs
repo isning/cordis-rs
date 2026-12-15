@@ -18,9 +18,8 @@ use std::sync::Arc;
 use cordis_core::{InjectSpec, Plugin, PreparedPlugin};
 use cordis_executor::{
     CAbiDefinition, CAbiExecutor, CAbiUnloadPolicy, CodecId, NativeAbiTable, RuntimeDeps,
-    RuntimeStore, StabbyExecutor, StabbyUnloadPolicy, WasmArtifactKind, WasmComponentDefinition,
-    WasmtimeExecutor,
-    detect_wasm_artifact_kind,
+    RuntimeStore, StabbyExecutor, StabbyUnloadPolicy, StagedFileLease, WasmArtifactKind,
+    WasmComponentDefinition, WasmtimeExecutor, detect_wasm_artifact_kind,
 };
 pub use cordis_js_quickjs::{
     JsExecutionTier, LazyV8DomainManager, QuickJsDefinition, QuickJsExecutor,
@@ -40,7 +39,7 @@ use crate::bundle_routing::{
     open_regular_file_nofollow,
 };
 use crate::permissions_host::{
-    HostPermissionStore, PermissionHostError, ensure_native_load_allowed,
+    HostPermissionStore, PermissionHostError, ensure_native_load_allowed_for,
 };
 use crate::plan::InjectEntry;
 use crate::resolver::{PluginRequest, PluginResolver};
@@ -1018,23 +1017,12 @@ impl PluginResolver for UnifiedArtifactResolver {
             let bundle = HostBundleManifest::from_file(&bundle_file)?;
             let selected = bundle.select_artifact(bundle_dir, bundle_policy)?;
             if let (Some(store), Some(container_root)) = (&permission_store, &container_root) {
-                let base = container_root.join(&bundle.plugin_id);
-                let dirs = ContainerDirs {
-                    data_dir: base.join("data"),
-                    cache_dir: base.join("cache"),
-                    tmp_dir: base.join("tmp"),
-                };
-                for dir in [&dirs.data_dir, &dirs.cache_dir, &dirs.tmp_dir] {
-                    std::fs::create_dir_all(dir).map_err(|source| ArtifactRoutingError::Io {
-                        path: dir.clone(),
-                        source,
-                    })?;
-                }
-                let checker =
-                    store
-                        .read()
-                        .compile_checker(&bundle.plugin_id, &bundle.permissions, dirs)?;
-                compiled_checker = Some(Arc::new(checker));
+                compiled_checker = Some(prepare_container_and_checker(
+                    store,
+                    container_root,
+                    &bundle.plugin_id,
+                    &bundle.permissions,
+                )?);
             }
             bundle_plugin_id = Some(bundle.plugin_id);
             selected_runtime_deps = selected.artifact.runtime_deps.clone();
@@ -1069,29 +1057,12 @@ impl PluginResolver for UnifiedArtifactResolver {
 
         // 4. Enforce native dynamic library permission gate for BOTH bundle and raw paths.
         if matches!(kind, ArtifactKind::StabbyCdylib | ArtifactKind::CAbiCdylib) {
-            if let Some(ref store) = permission_store {
-                let policy = store.read().effective_policy_for(effective_id);
-                ensure_native_load_allowed(&policy, effective_id, &path)?;
-            } else if let Some(ref checker) = compiled_checker {
-                let grant = checker.grant();
-                let denied_native = grant
-                    .denied_permissions
-                    .iter()
-                    .any(|d| matches!(d.trim(), "sys:native-load" | "sys.native-load"));
-                if grant.preset == cordis_permissions::PermissionPreset::Restricted
-                    || denied_native
-                {
-                    return Err(ArtifactRoutingError::Permission(
-                        PermissionHostError::Compile(cordis_permissions::PermissionError::Denied {
-                            plugin_id: grant.plugin_id.clone(),
-                            permission: "sys:native-load".to_owned(),
-                            resource: path.display().to_string(),
-                            reason: "unsandboxed native dynamic libraries require Standard or Trusted permission preset"
-                                .to_owned(),
-                        }),
-                    ));
-                }
-            }
+            ensure_native_load_allowed_for(
+                permission_store.as_ref(),
+                compiled_checker.as_deref(),
+                effective_id,
+                &path,
+            )?;
         }
 
         match kind {
@@ -1104,58 +1075,21 @@ impl PluginResolver for UnifiedArtifactResolver {
                 let load_path = staged
                     .as_ref()
                     .map_or(path.as_path(), StagedNativeArtifact::path);
-                let loaded_exec = if let (Some(deps), Some(store)) =
-                    (selected_runtime_deps.as_ref(), self.runtime_store.read().clone())
-                {
-                    let preloaded = store.preload(deps).map_err(|err| {
-                        ArtifactRoutingError::StabbyLoad {
-                            path: path.clone(),
-                            message: format!("failed to preload runtime_deps: {err}"),
-                        }
-                    })?;
-                    StabbyExecutor::load_with_runtime(
-                        load_path,
-                        self.stabby_unload_policy,
-                        preloaded,
-                    )
-                } else {
-                    StabbyExecutor::load_with_policy(load_path, self.stabby_unload_policy)
-                };
-                let exec = Arc::new(
-                    loaded_exec
-                        .map_err(|err| ArtifactRoutingError::StabbyLoad {
-                            path: path.clone(),
-                            message: err.to_string(),
-                        })?
-                        .with_native_abi_table(Arc::clone(&self.native_abi_table)),
-                );
-                // `StabbyExecutor::load_with_policy` stages its own private copy via
+                let runtime_store = self.runtime_store.read().clone();
+                let prepared = prepare_stabby_executor(
+                    StabbyLoadSource::Path(load_path),
+                    &path,
+                    self.stabby_unload_policy,
+                    &self.native_abi_table,
+                    runtime_store.as_ref(),
+                    selected_runtime_deps.as_ref(),
+                    request.config().clone(),
+                    request.inject(),
+                )?;
+                // `StabbyExecutor::load_*` stages its own private copy via
                 // `cordis-executor::library_staging` and closes the input before `dlopen`.
                 drop(staged);
-                let mut plugin = exec.as_plugin();
-                if !request.inject().is_empty() {
-                    let mut spec = InjectSpec::none();
-                    for name in exec.inject() {
-                        spec = spec.require(name);
-                    }
-                    for entry in request.inject() {
-                        match entry {
-                            InjectEntry::Required(name)
-                            | InjectEntry::Configured { service: name, .. } => {
-                                spec = spec.require(name.clone());
-                            }
-                        }
-                    }
-                    plugin = plugin.with_inject(spec);
-                }
-                drop(exec);
-                let input = plugin.prepare(request.config().clone()).map_err(|err| {
-                    ArtifactRoutingError::StabbyLoad {
-                        path: path.clone(),
-                        message: err.to_string(),
-                    }
-                })?;
-                Ok(Some(PreparedPlugin::from_input(plugin, input)))
+                Ok(Some(prepared))
             }
             ArtifactKind::CAbiCdylib => {
                 let staged = verified_bytes
@@ -1188,33 +1122,14 @@ impl PluginResolver for UnifiedArtifactResolver {
                     && let (Some(store), Some(container_root)) =
                         (&permission_store, &container_root)
                 {
-                    cordis_plugin_abi::v1::validate_plugin_id(effective_id).map_err(|reason| {
-                        ArtifactRoutingError::Permission(PermissionHostError::Compile(
-                            cordis_permissions::PermissionError::InvalidManifest {
-                                plugin_id: effective_id.to_owned(),
-                                reason: reason.to_owned(),
-                            },
-                        ))
-                    })?;
-                    let base = container_root.join(effective_id);
-                    let dirs = ContainerDirs {
-                        data_dir: base.join("data"),
-                        cache_dir: base.join("cache"),
-                        tmp_dir: base.join("tmp"),
-                    };
-                    for dir in [&dirs.data_dir, &dirs.cache_dir, &dirs.tmp_dir] {
-                        std::fs::create_dir_all(dir).map_err(|source| ArtifactRoutingError::Io {
-                            path: dir.clone(),
-                            source,
-                        })?;
-                    }
                     let default_entitlements =
                         cordis_plugin_abi::v1::PermissionEntitlements::default();
-                    let checker =
-                        store
-                            .read()
-                            .compile_checker(effective_id, &default_entitlements, dirs)?;
-                    compiled_checker = Some(Arc::new(checker));
+                    compiled_checker = Some(prepare_container_and_checker(
+                        store,
+                        container_root,
+                        effective_id,
+                        &default_entitlements,
+                    )?);
                 }
                 let mut def = match verified_bytes {
                     Some(bytes) => WasmComponentDefinition::from_bytes(&key, &key, bytes),
@@ -1240,6 +1155,19 @@ impl PluginResolver for UnifiedArtifactResolver {
                 Ok(Some(prepared))
             }
             ArtifactKind::JsPackage => {
+                if compiled_checker.is_none()
+                    && let (Some(store), Some(container_root)) =
+                        (&permission_store, &container_root)
+                {
+                    let default_entitlements =
+                        cordis_plugin_abi::v1::PermissionEntitlements::default();
+                    compiled_checker = Some(prepare_container_and_checker(
+                        store,
+                        container_root,
+                        effective_id,
+                        &default_entitlements,
+                    )?);
+                }
                 let bundle_hint = selected_target_abi
                     .as_ref()
                     .map(|(t, a)| (t.as_str(), a.as_str()));
@@ -1299,6 +1227,121 @@ impl PluginResolver for UnifiedArtifactResolver {
             }
         }
     }
+}
+
+pub(crate) enum StabbyLoadSource<'a> {
+    Path(&'a Path),
+    StagedLease(Arc<StagedFileLease>),
+}
+
+/// Shared `StabbyExecutor` preparation used by both `UnifiedArtifactResolver`
+/// and `HotReloadController`, preserving `runtime_deps` preloading and
+/// `InjectSpec` merging across both paths.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_stabby_executor(
+    source: StabbyLoadSource<'_>,
+    display_path: &Path,
+    unload_policy: StabbyUnloadPolicy,
+    native_abi_table: &Arc<NativeAbiTable>,
+    runtime_store: Option<&Arc<RuntimeStore>>,
+    runtime_deps: Option<&RuntimeDeps>,
+    config: serde_json::Value,
+    inject: &[InjectEntry],
+) -> Result<PreparedPlugin, ArtifactRoutingError> {
+    let preloaded = match (runtime_deps, runtime_store) {
+        (Some(deps), Some(store)) => Some(store.preload(deps).map_err(|err| {
+            ArtifactRoutingError::StabbyLoad {
+                path: display_path.to_path_buf(),
+                message: format!("failed to preload runtime_deps: {err}"),
+            }
+        })?),
+        _ => None,
+    };
+    let loaded_exec = match (source, preloaded) {
+        (StabbyLoadSource::Path(load_path), Some(preloaded)) => {
+            StabbyExecutor::load_with_runtime(load_path, unload_policy, preloaded)
+        }
+        (StabbyLoadSource::Path(load_path), None) => {
+            StabbyExecutor::load_with_policy(load_path, unload_policy)
+        }
+        (StabbyLoadSource::StagedLease(lease), Some(preloaded)) => {
+            StabbyExecutor::load_with_staged_lease_and_runtime(lease, unload_policy, preloaded)
+        }
+        (StabbyLoadSource::StagedLease(lease), None) => {
+            StabbyExecutor::load_with_staged_lease(lease, unload_policy)
+        }
+    };
+    let exec = Arc::new(
+        loaded_exec
+            .map_err(|err| ArtifactRoutingError::StabbyLoad {
+                path: display_path.to_path_buf(),
+                message: err.to_string(),
+            })?
+            .with_native_abi_table(Arc::clone(native_abi_table)),
+    );
+    let mut plugin = exec.as_plugin();
+    if !inject.is_empty() {
+        let mut spec = InjectSpec::none();
+        for name in exec.inject() {
+            spec = spec.require(name);
+        }
+        for entry in inject {
+            match entry {
+                InjectEntry::Required(name) | InjectEntry::Configured { service: name, .. } => {
+                    spec = spec.require(name.clone());
+                }
+            }
+        }
+        plugin = plugin.with_inject(spec);
+    }
+    drop(exec);
+    let input = plugin
+        .prepare(config)
+        .map_err(|err| ArtifactRoutingError::StabbyLoad {
+            path: display_path.to_path_buf(),
+            message: err.to_string(),
+        })?;
+    Ok(PreparedPlugin::from_input(plugin, input))
+}
+
+/// Creates and returns per-plugin container directories (`data`, `cache`, `tmp`)
+/// under `container_root/<plugin_id>`.
+pub(crate) fn prepare_container_dirs(
+    container_root: &Path,
+    plugin_id: &str,
+) -> Result<ContainerDirs, (PathBuf, std::io::Error)> {
+    let base = container_root.join(plugin_id);
+    let dirs = ContainerDirs {
+        data_dir: base.join("data"),
+        cache_dir: base.join("cache"),
+        tmp_dir: base.join("tmp"),
+    };
+    for dir in [&dirs.data_dir, &dirs.cache_dir, &dirs.tmp_dir] {
+        std::fs::create_dir_all(dir).map_err(|source| (dir.clone(), source))?;
+    }
+    Ok(dirs)
+}
+
+/// Validates `plugin_id`, creates its container directories, and compiles a
+/// [`PermissionChecker`] from `store` and `entitlements`.
+pub(crate) fn prepare_container_and_checker(
+    store: &RwLock<HostPermissionStore>,
+    container_root: &Path,
+    plugin_id: &str,
+    entitlements: &cordis_plugin_abi::v1::PermissionEntitlements,
+) -> Result<Arc<PermissionChecker>, ArtifactRoutingError> {
+    cordis_plugin_abi::v1::validate_plugin_id(plugin_id).map_err(|reason| {
+        ArtifactRoutingError::Permission(PermissionHostError::Compile(
+            cordis_permissions::PermissionError::InvalidManifest {
+                plugin_id: plugin_id.to_owned(),
+                reason: reason.to_owned(),
+            },
+        ))
+    })?;
+    let dirs = prepare_container_dirs(container_root, plugin_id)
+        .map_err(|(path, source)| ArtifactRoutingError::Io { path, source })?;
+    let checker = store.read().compile_checker(plugin_id, entitlements, dirs)?;
+    Ok(Arc::new(checker))
 }
 
 pub(crate) fn locate_bundle_file(path: &Path) -> Option<PathBuf> {

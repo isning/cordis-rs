@@ -449,6 +449,14 @@ struct ServiceContractBinding {
 }
 
 impl ServiceContractBinding {
+    fn ensure_compatible(&self, incoming: &Self) -> std::result::Result<(), ()> {
+        if self.is_compatible(incoming) {
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
     fn is_compatible(&self, incoming: &Self) -> bool {
         if self.mode == BindingMode::SingleLane {
             return incoming.mode == BindingMode::SingleLane && *self == *incoming;
@@ -765,10 +773,10 @@ impl ServiceStore {
     ) -> std::result::Result<ServiceInstallSuccess, ServiceInstallRefusal> {
         let mut state = self.state.write();
         let incoming_binding = slot.as_ref().expect("publish runs once").binding(mode);
-        if let Some(existing_binding) = state.contracts.get(name.as_str())
-            && !existing_binding.is_compatible(&incoming_binding)
-        {
-            return Err(ServiceInstallRefusal::ContractMismatch);
+        if let Some(existing_binding) = state.contracts.get(name.as_str()) {
+            existing_binding
+                .ensure_compatible(&incoming_binding)
+                .map_err(|()| ServiceInstallRefusal::ContractMismatch)?;
         }
 
         if let Some(existing) = state.get_slot(key, name.as_str())
@@ -1112,6 +1120,54 @@ impl ServiceStore {
         Ok(std::mem::replace(current, value))
     }
 
+    /// Unified two-phase gated slot removal:
+    /// 1. Pre-check occurrence under read lock (preserving stale-occurrence
+    ///    precedence without nesting the store lock outside the mutation gate).
+    /// 2. Acquire the owner's `service_mutation_gate` and verify admission.
+    /// 3. Revalidate occurrence under write lock, commit active drift, and
+    ///    remove the slot.
+    fn remove_slot_gated<E>(
+        &self,
+        root: &Root,
+        key: RealmKey,
+        name: &str,
+        occurrence: &ServiceOccurrenceId,
+        owner: &Weak<Fiber>,
+        admit: impl FnOnce(&Fiber) -> bool,
+        on_stale: impl Fn() -> E,
+        on_closed: impl FnOnce() -> E,
+    ) -> std::result::Result<(ServiceSlot, Option<CommittedServiceDrift>), E> {
+        if !self
+            .state
+            .read()
+            .get_slot(key, name)
+            .is_some_and(|slot| slot.occurrence_id == *occurrence)
+        {
+            return Err(on_stale());
+        }
+        let Some(fiber) = owner.upgrade() else {
+            return Err(on_closed());
+        };
+        let _gate = fiber.service_mutation_gate.lock();
+        if !admit(&fiber) {
+            return Err(on_closed());
+        }
+        let owner_state = fiber.state();
+        let mut state = self.state.write();
+        if !state
+            .get_slot(key, name)
+            .is_some_and(|slot| slot.occurrence_id == *occurrence)
+        {
+            return Err(on_stale());
+        }
+        let drift = (owner_state == crate::fiber::FiberState::Active)
+            .then(|| CommittedServiceDrift::commit(root, &[(name.to_owned(), key)]));
+        let removed = state
+            .remove_slot(key, name)
+            .expect("verified slot exists under write lock");
+        Ok((removed, drift))
+    }
+
     #[cfg(feature = "internal-api")]
     fn remove_executor_local(
         &self,
@@ -1123,45 +1179,20 @@ impl ServiceStore {
         generation: &crate::fiber::GenerationId,
     ) -> std::result::Result<(ServiceSlot, Option<CommittedServiceDrift>), ExecutorLocalControlError>
     {
-        // Preserve stale-occurrence precedence without nesting the ServiceStore
-        // outside the generation gate. The commit revalidates after acquiring
-        // the canonical gate -> store order.
-        if !self
-            .state
-            .read()
-            .get_slot(key, name.as_str())
-            .is_some_and(|slot| slot.occurrence_id == *occurrence)
-        {
-            return Err(ExecutorLocalControlError::StaleOccurrence {
+        self.remove_slot_gated(
+            root,
+            key,
+            name.as_str(),
+            occurrence,
+            owner,
+            |fiber| fiber.admits_generation_while_gated(generation),
+            || ExecutorLocalControlError::StaleOccurrence {
                 service: name.clone(),
-            });
-        }
-        let Some(owner) = owner.upgrade() else {
-            return Err(ExecutorLocalControlError::StaleGeneration {
+            },
+            || ExecutorLocalControlError::StaleGeneration {
                 service: name.clone(),
-            });
-        };
-        let _gate = owner.service_mutation_gate.lock();
-        if !owner.admits_generation_while_gated(generation) {
-            return Err(ExecutorLocalControlError::StaleGeneration {
-                service: name.clone(),
-            });
-        }
-        let mut state = self.state.write();
-        if !state
-            .get_slot(key, name.as_str())
-            .is_some_and(|slot| slot.occurrence_id == *occurrence)
-        {
-            return Err(ExecutorLocalControlError::StaleOccurrence {
-                service: name.clone(),
-            });
-        }
-        let drift = (owner.state() == crate::fiber::FiberState::Active)
-            .then(|| CommittedServiceDrift::commit(root, &[(name.as_str().to_owned(), key)]));
-        let removed = state
-            .remove_slot(key, name.as_str())
-            .expect("verified slot exists under write lock");
-        Ok((removed, drift))
+            },
+        )
     }
 
     fn set_exact(
@@ -1227,42 +1258,16 @@ impl ServiceStore {
         owner: &Weak<Fiber>,
     ) -> std::result::Result<(ServiceSlot, Option<CommittedServiceDrift>), ServiceControlError>
     {
-        if !self
-            .state
-            .read()
-            .get_slot(key, name)
-            .is_some_and(|slot| slot.occurrence_id == *occurrence)
-        {
-            return Err(ServiceControlError::StalePublication { service: name });
-        }
-        let fiber = owner.upgrade();
-        let _gate = fiber
-            .as_ref()
-            .map(|fiber| fiber.service_mutation_gate.lock());
-        let Some(owner_state) = fiber
-            .as_ref()
-            .filter(|fiber| fiber.assert_can_register().is_ok())
-            .map(|fiber| fiber.state())
-        else {
-            return Err(ServiceControlError::MutationClosed { service: name });
-        };
-        let mut state = self.state.write();
-        if !state
-            .get_slot(key, name)
-            .is_some_and(|slot| slot.occurrence_id == *occurrence)
-        {
-            return Err(ServiceControlError::StalePublication { service: name });
-        }
-        let drift = (owner_state == crate::fiber::FiberState::Active).then(|| {
-            // Commit before removing the visible slot while the ServiceStore
-            // write lock excludes target reconstruction. This closes the same
-            // publication-to-revision window as active late publication.
-            CommittedServiceDrift::commit(root, &[(name.to_owned(), key)])
-        });
-        let removed = state
-            .remove_slot(key, name)
-            .expect("verified slot exists under write lock");
-        Ok((removed, drift))
+        self.remove_slot_gated(
+            root,
+            key,
+            name,
+            occurrence,
+            owner,
+            |fiber| fiber.assert_can_register().is_ok(),
+            || ServiceControlError::StalePublication { service: name },
+            || ServiceControlError::MutationClosed { service: name },
+        )
     }
 
     #[cfg(feature = "internal-api")]
@@ -1330,7 +1335,7 @@ impl ServiceStore {
                 .map(|entry| entry.contract.clone()),
         };
         if let Some(bound) = state.contracts.get(name.as_str())
-            && !bound.is_compatible(&incoming_binding)
+            && bound.ensure_compatible(&incoming_binding).is_err()
         {
             return Err((
                 MultiLaneSetError::ContractMismatch {
@@ -1385,47 +1390,23 @@ impl ServiceStore {
         generation: Option<&crate::fiber::GenerationId>,
     ) -> std::result::Result<(ServiceSlot, Option<CommittedServiceDrift>), MultiLaneControlError>
     {
-        if !self
-            .state
-            .read()
-            .get_slot(key, name.as_str())
-            .is_some_and(|slot| slot.occurrence_id == *occurrence)
-        {
-            return Err(MultiLaneControlError::StalePublication {
+        self.remove_slot_gated(
+            root,
+            key,
+            name.as_str(),
+            occurrence,
+            owner,
+            |fiber| match generation {
+                Some(gen_id) => fiber.admits_generation_while_gated(gen_id),
+                None => fiber.assert_can_register().is_ok(),
+            },
+            || MultiLaneControlError::StalePublication {
                 service: name.clone(),
-            });
-        }
-        let Some(fiber) = owner.upgrade() else {
-            return Err(MultiLaneControlError::MutationClosed {
+            },
+            || MultiLaneControlError::MutationClosed {
                 service: name.clone(),
-            });
-        };
-        let _gate = fiber.service_mutation_gate.lock();
-        let admitted = match generation {
-            Some(gen_id) => fiber.admits_generation_while_gated(gen_id),
-            None => fiber.assert_can_register().is_ok(),
-        };
-        if !admitted {
-            return Err(MultiLaneControlError::MutationClosed {
-                service: name.clone(),
-            });
-        }
-        let owner_state = fiber.state();
-        let mut state = self.state.write();
-        if !state
-            .get_slot(key, name.as_str())
-            .is_some_and(|slot| slot.occurrence_id == *occurrence)
-        {
-            return Err(MultiLaneControlError::StalePublication {
-                service: name.clone(),
-            });
-        }
-        let drift = (owner_state == crate::fiber::FiberState::Active)
-            .then(|| CommittedServiceDrift::commit(root, &[(name.as_str().to_owned(), key)]));
-        let removed = state
-            .remove_slot(key, name.as_str())
-            .expect("verified slot exists under write lock");
-        Ok((removed, drift))
+            },
+        )
     }
 
     fn withdraw_exact_name(
@@ -2032,6 +2013,200 @@ impl PortableServiceRef {
 
     /// Invoke the exact retained provider occurrence with a flat wire frame.
     ///
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_portable_target(
+        root: &Root,
+        key: RealmKey,
+        name: &ServiceName,
+        contract: &PortableContract,
+        occurrence: &ServiceOccurrenceId,
+        consumer_weak: &Weak<Fiber>,
+        generation: &crate::fiber::GenerationId,
+        consumer_domain: &PortableExecutionDomain,
+    ) -> Result<
+        (
+            PortableAdmissionTarget,
+            Arc<Fiber>,
+            Arc<Fiber>,
+            PortableWait,
+        ),
+        PortableServiceError,
+    > {
+        let (_, target) = root.services.visible_portable(
+            key,
+            name,
+            contract,
+            Some(occurrence),
+            consumer_weak,
+            generation,
+        )?;
+        let Some(provider) = target.provider.upgrade() else {
+            return Err(PortableServiceError::StaleOccurrence {
+                service: name.clone(),
+            });
+        };
+        let Some(consumer) = consumer_weak.upgrade() else {
+            return Err(PortableServiceError::StaleGeneration);
+        };
+        let wait = root
+            .capabilities
+            .wait_graph
+            .reserve(consumer_domain, [target.domain.clone()])
+            .map_err(|()| PortableServiceError::ExecutionDomainReentryUnsupported {
+                service: name.clone(),
+            })?;
+        Ok((target, provider, consumer, wait))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_portable_invocation(
+        root: &Root,
+        key: RealmKey,
+        name: &ServiceName,
+        contract: &PortableContract,
+        occurrence: &ServiceOccurrenceId,
+        consumer: &Arc<Fiber>,
+        consumer_generation: &crate::fiber::GenerationId,
+        provider: &Arc<Fiber>,
+        provider_generation: &crate::fiber::GenerationId,
+        claims: Option<&crate::capability::PreparedPortableCall>,
+        cleanup: crate::effect::Cleanup,
+        #[cfg(test)] run_probe: bool,
+    ) -> Result<
+        (
+            crate::effect::DisposableToken,
+            Vec<crate::effect::DisposableToken>,
+            Arc<dyn PortableServiceEndpoint>,
+        ),
+        PortableServiceError,
+    > {
+        let mut admission = PortableInvocationAdmission {
+            store: &root.services,
+            key,
+            name,
+            contract,
+            occurrence,
+            provider_generation,
+            consumer,
+            endpoint: None,
+            claims,
+            claim_refused: false,
+        };
+        #[cfg(test)]
+        if run_probe {
+            probe_portable_admission(&root.services);
+        }
+        let admitted = if let Some(prepared) = claims {
+            let sources = prepared.transfer_sources();
+            let observers = prepared.observers();
+            crate::gated::push_gated_portable_call(
+                crate::gated::ExactGeneration {
+                    fiber: consumer,
+                    generation: consumer_generation,
+                },
+                crate::gated::ExactGeneration {
+                    fiber: provider,
+                    generation: provider_generation,
+                },
+                &sources,
+                &observers,
+                cleanup,
+                &mut admission,
+            )
+        } else {
+            crate::gated::push_gated_portable_call(
+                crate::gated::ExactGeneration {
+                    fiber: consumer,
+                    generation: consumer_generation,
+                },
+                crate::gated::ExactGeneration {
+                    fiber: provider,
+                    generation: provider_generation,
+                },
+                &[],
+                &[],
+                cleanup,
+                &mut admission,
+            )
+        };
+        match admitted {
+            Ok((token, moved_tokens)) => {
+                let endpoint = admission
+                    .endpoint
+                    .take()
+                    .expect("successful portable callback admission captures its endpoint");
+                Ok((token, moved_tokens, endpoint))
+            }
+            Err(error) => {
+                use crate::capability::PortableCapabilityError;
+                use crate::gated::TransferGatedError::*;
+                let mapped = match error {
+                    CallerInactive => PortableServiceError::StaleGeneration,
+                    SourceInactive | SourceObligationLost if claims.is_some() => {
+                        PortableServiceError::CapabilityClaim(
+                            PortableCapabilityError::StaleOwnerGeneration,
+                        )
+                    }
+                    ProviderInactive if claims.is_some() => PortableServiceError::CapabilityClaim(
+                        PortableCapabilityError::StaleOccurrence,
+                    ),
+                    PublishRefused if admission.claim_refused => {
+                        PortableServiceError::CapabilityClaim(
+                            PortableCapabilityError::StaleOccurrence,
+                        )
+                    }
+                    DestinationInactive | PublishRefused | ProviderInactive | SourceInactive
+                    | SourceObligationLost => PortableServiceError::StaleOccurrence {
+                        service: name.clone(),
+                    },
+                };
+                Err(mapped)
+            }
+        }
+    }
+
+    fn make_spawned_invocation_cleanup(
+        #[cfg(test)] probe_root: Option<Arc<Root>>,
+    ) -> (
+        Arc<Mutex<PortableInvocationSlot>>,
+        Arc<tokio::sync::Notify>,
+        crate::effect::Cleanup,
+    ) {
+        let slot = Arc::new(Mutex::new(PortableInvocationSlot::Pending));
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let cleanup_slot = slot.clone();
+        let cleanup_parked = parked.clone();
+        let cleanup = crate::effect::normalized_async_cleanup(move || async move {
+            loop {
+                let notified = cleanup_parked.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let running = {
+                    let mut slot = cleanup_slot.lock();
+                    match std::mem::replace(&mut *slot, PortableInvocationSlot::Done) {
+                        PortableInvocationSlot::Running(task) => Some(task),
+                        PortableInvocationSlot::Pending => {
+                            *slot = PortableInvocationSlot::Pending;
+                            None
+                        }
+                        PortableInvocationSlot::Done => return,
+                    }
+                };
+                if let Some(task) = running {
+                    #[cfg(test)]
+                    if let Some(ref root) = probe_root {
+                        probe_portable_cleanup(&root.services).await;
+                    }
+                    task.abort();
+                    crate::contained::contain_join("portable Service callback", None, task).await;
+                    return;
+                }
+                notified.await;
+            }
+        });
+        (slot, parked, cleanup)
+    }
+
     /// Pure-value calls (`frame.transfer_count == 0`) run inline on the
     /// caller's task via an abortable `CallSlot` (zero `tokio::spawn`, zero
     /// `ValuePacket` tree validation). Calls with `frame.transfer_count > 0`
@@ -2043,39 +2218,18 @@ impl PortableServiceRef {
         if frame.transfer_count > 0 {
             return self.invoke_frame_spawned(frame);
         }
-        let (_, target) = match self.root.services.visible_portable(
+        let (target, provider, consumer, wait) = match Self::resolve_portable_target(
+            &self.root,
             self.key,
             &self.name,
             &self.contract,
-            Some(&self.occurrence),
+            &self.occurrence,
             &self.consumer,
             &self.generation,
+            &self.consumer_domain,
         ) {
-            Ok(target) => target,
+            Ok(resolved) => resolved,
             Err(error) => return InlineCallFuture::Ready(Some(Err(error))),
-        };
-        let Some(provider) = target.provider.upgrade() else {
-            return InlineCallFuture::Ready(Some(Err(PortableServiceError::StaleOccurrence {
-                service: self.name.clone(),
-            })));
-        };
-        let Some(consumer) = self.consumer.upgrade() else {
-            return InlineCallFuture::Ready(Some(Err(PortableServiceError::StaleGeneration)));
-        };
-        let wait = match self
-            .root
-            .capabilities
-            .wait_graph
-            .reserve(&self.consumer_domain, [target.domain.clone()])
-        {
-            Ok(wait) => wait,
-            Err(()) => {
-                return InlineCallFuture::Ready(Some(Err(
-                    PortableServiceError::ExecutionDomainReentryUnsupported {
-                        service: self.name.clone(),
-                    },
-                )));
-            }
         };
 
         // Initialize `CallSlot::Polling` BEFORE `push_gated_portable_call` so
@@ -2124,54 +2278,27 @@ impl PortableServiceRef {
             notified.await;
         });
         let completion = cleanup.completion_receipt();
-        let mut admission = PortableInvocationAdmission {
-            store: &self.root.services,
-            key: self.key,
-            name: &self.name,
-            contract: &self.contract,
-            occurrence: &self.occurrence,
-            provider_generation: &target.provider_generation,
-            consumer: &consumer,
-            endpoint: None,
-            claims: None,
-            claim_refused: false,
-        };
-        #[cfg(test)]
-        probe_portable_admission(&self.root.services);
-        let (token, _) = match crate::gated::push_gated_portable_call(
-            crate::gated::ExactGeneration {
-                fiber: &consumer,
-                generation: &self.generation,
-            },
-            crate::gated::ExactGeneration {
-                fiber: &provider,
-                generation: &target.provider_generation,
-            },
-            &[],
-            &[],
+        let (token, _, endpoint) = match Self::admit_portable_invocation(
+            &self.root,
+            self.key,
+            &self.name,
+            &self.contract,
+            &self.occurrence,
+            &consumer,
+            &self.generation,
+            &provider,
+            &target.provider_generation,
+            None,
             cleanup,
-            &mut admission,
+            #[cfg(test)]
+            true,
         ) {
             Ok(admitted) => admitted,
             Err(error) => {
-                use crate::gated::TransferGatedError::*;
-                let error = match error {
-                    CallerInactive => PortableServiceError::StaleGeneration,
-                    DestinationInactive | PublishRefused | ProviderInactive | SourceInactive
-                    | SourceObligationLost => PortableServiceError::StaleOccurrence {
-                        service: self.name.clone(),
-                    },
-                };
-                drop(admission);
                 drop(wait);
                 return InlineCallFuture::Ready(Some(Err(error)));
             }
         };
-        let endpoint = admission
-            .endpoint
-            .take()
-            .expect("successful portable callback admission captures its endpoint");
-        drop(admission);
 
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             endpoint.invoke_frame(frame)
@@ -2253,102 +2380,36 @@ impl PortableServiceRef {
         let occurrence = self.occurrence.clone();
         let consumer_domain = self.consumer_domain.clone();
         InlineCallFuture::Spawned(Box::pin(async move {
-            let (_, target) = root.services.visible_portable(
+            let (target, provider, consumer, wait) = Self::resolve_portable_target(
+                &root,
                 key,
                 &name,
                 &contract,
-                Some(&occurrence),
+                &occurrence,
                 &consumer_weak,
                 &generation,
+                &consumer_domain,
             )?;
-            let Some(provider) = target.provider.upgrade() else {
-                return Err(PortableServiceError::StaleOccurrence { service: name });
-            };
-            let Some(consumer) = consumer_weak.upgrade() else {
-                return Err(PortableServiceError::StaleGeneration);
-            };
-            let wait = root
-                .capabilities
-                .wait_graph
-                .reserve(&consumer_domain, [target.domain.clone()])
-                .map_err(|()| PortableServiceError::ExecutionDomainReentryUnsupported {
-                    service: name.clone(),
-                })?;
-            let slot = Arc::new(Mutex::new(PortableInvocationSlot::Pending));
-            let parked = Arc::new(tokio::sync::Notify::new());
-            let cleanup_slot = slot.clone();
-            let cleanup_parked = parked.clone();
-            let cleanup = crate::effect::normalized_async_cleanup(move || async move {
-                loop {
-                    let notified = cleanup_parked.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    let running = {
-                        let mut slot = cleanup_slot.lock();
-                        match std::mem::replace(&mut *slot, PortableInvocationSlot::Done) {
-                            PortableInvocationSlot::Running(task) => Some(task),
-                            PortableInvocationSlot::Pending => {
-                                *slot = PortableInvocationSlot::Pending;
-                                None
-                            }
-                            PortableInvocationSlot::Done => return,
-                        }
-                    };
-                    if let Some(task) = running {
-                        task.abort();
-                        crate::contained::contain_join("portable Service callback", None, task)
-                            .await;
-                        return;
-                    }
-                    notified.await;
-                }
-            });
+            let (slot, parked, cleanup) = Self::make_spawned_invocation_cleanup(
+                #[cfg(test)]
+                None,
+            );
             let completion = cleanup.completion_receipt();
-            let mut admission = PortableInvocationAdmission {
-                store: &root.services,
+            let (token, _, endpoint) = Self::admit_portable_invocation(
+                &root,
                 key,
-                name: &name,
-                contract: &contract,
-                occurrence: &occurrence,
-                provider_generation: &target.provider_generation,
-                consumer: &consumer,
-                endpoint: None,
-                claims: None,
-                claim_refused: false,
-            };
-            let (token, _) = match crate::gated::push_gated_portable_call(
-                crate::gated::ExactGeneration {
-                    fiber: &consumer,
-                    generation: &generation,
-                },
-                crate::gated::ExactGeneration {
-                    fiber: &provider,
-                    generation: &target.provider_generation,
-                },
-                &[],
-                &[],
+                &name,
+                &contract,
+                &occurrence,
+                &consumer,
+                &generation,
+                &provider,
+                &target.provider_generation,
+                None,
                 cleanup,
-                &mut admission,
-            ) {
-                Ok(admitted) => admitted,
-                Err(error) => {
-                    drop(admission);
-                    use crate::gated::TransferGatedError::*;
-                    let error = match error {
-                        CallerInactive => PortableServiceError::StaleGeneration,
-                        DestinationInactive | PublishRefused | ProviderInactive | SourceInactive
-                        | SourceObligationLost => {
-                            PortableServiceError::StaleOccurrence { service: name }
-                        }
-                    };
-                    return Err(error);
-                }
-            };
-            let endpoint = admission
-                .endpoint
-                .take()
-                .expect("successful portable callback admission captures its endpoint");
-            drop(admission);
+                #[cfg(test)]
+                false,
+            )?;
             let (result_tx, result_rx) = tokio::sync::oneshot::channel();
             let (settled_tx, settled_rx) = tokio::sync::oneshot::channel();
             let task = crate::effect::spawn_completion(async move {
@@ -2404,48 +2465,20 @@ impl PortableServiceRef {
                 recover: Some(envelope),
             });
         }
-        let (_, target) = match self.root.services.visible_portable(
+        let (target, provider, consumer, wait) = match Self::resolve_portable_target(
+            &self.root,
             self.key,
             &self.name,
             &self.contract,
-            Some(&self.occurrence),
+            &self.occurrence,
             &self.consumer,
             &self.generation,
+            &self.consumer_domain,
         ) {
-            Ok(target) => target,
+            Ok(resolved) => resolved,
             Err(error) => {
                 return Err(PortableCallFailure {
                     error,
-                    recover: Some(envelope),
-                });
-            }
-        };
-        let Some(provider) = target.provider.upgrade() else {
-            return Err(PortableCallFailure {
-                error: PortableServiceError::StaleOccurrence {
-                    service: self.name.clone(),
-                },
-                recover: Some(envelope),
-            });
-        };
-        let Some(consumer) = self.consumer.upgrade() else {
-            return Err(PortableCallFailure {
-                error: PortableServiceError::StaleGeneration,
-                recover: Some(envelope),
-            });
-        };
-        let wait = match self
-            .root
-            .capabilities
-            .wait_graph
-            .reserve(&self.consumer_domain, [target.domain.clone()])
-        {
-            Ok(wait) => wait,
-            Err(()) => {
-                return Err(PortableCallFailure {
-                    error: PortableServiceError::ExecutionDomainReentryUnsupported {
-                        service: self.name.clone(),
-                    },
                     recover: Some(envelope),
                 });
             }
@@ -2490,105 +2523,34 @@ impl PortableServiceRef {
                 });
                 }
             };
-        let slot = Arc::new(Mutex::new(PortableInvocationSlot::Pending));
-        let parked = Arc::new(tokio::sync::Notify::new());
-        #[cfg(test)]
-        let cleanup_root = self.root.clone();
-        let cleanup_slot = slot.clone();
-        let cleanup_parked = parked.clone();
-        let cleanup = crate::effect::normalized_async_cleanup(move || async move {
-            loop {
-                let notified = cleanup_parked.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                let running = {
-                    let mut slot = cleanup_slot.lock();
-                    match std::mem::replace(&mut *slot, PortableInvocationSlot::Done) {
-                        PortableInvocationSlot::Running(task) => Some(task),
-                        PortableInvocationSlot::Pending => {
-                            *slot = PortableInvocationSlot::Pending;
-                            None
-                        }
-                        PortableInvocationSlot::Done => return,
-                    }
-                };
-                if let Some(task) = running {
-                    #[cfg(test)]
-                    probe_portable_cleanup(&cleanup_root.services).await;
-                    task.abort();
-                    crate::contained::contain_join("portable Service callback", None, task).await;
-                    return;
-                }
-                notified.await;
-            }
-        });
+        let (slot, parked, cleanup) = Self::make_spawned_invocation_cleanup(
+            #[cfg(test)]
+            Some(self.root.clone()),
+        );
         let completion = cleanup.completion_receipt();
-        let mut admission = PortableInvocationAdmission {
-            store: &self.root.services,
-            key: self.key,
-            name: &self.name,
-            contract: &self.contract,
-            occurrence: &self.occurrence,
-            provider_generation: &target.provider_generation,
-            consumer: &consumer,
-            endpoint: None,
-            claims: Some(&prepared),
-            claim_refused: false,
-        };
-        #[cfg(test)]
-        probe_portable_admission(&self.root.services);
-        let admitted = {
-            let sources = prepared.transfer_sources();
-            let observers = prepared.observers();
-            crate::gated::push_gated_portable_call(
-                crate::gated::ExactGeneration {
-                    fiber: &consumer,
-                    generation: &self.generation,
-                },
-                crate::gated::ExactGeneration {
-                    fiber: &provider,
-                    generation: &target.provider_generation,
-                },
-                &sources,
-                &observers,
-                cleanup,
-                &mut admission,
-            )
-        };
-        let (token, moved_tokens) = match admitted {
+        let (token, moved_tokens, endpoint) = match Self::admit_portable_invocation(
+            &self.root,
+            self.key,
+            &self.name,
+            &self.contract,
+            &self.occurrence,
+            &consumer,
+            &self.generation,
+            &provider,
+            &target.provider_generation,
+            Some(&prepared),
+            cleanup,
+            #[cfg(test)]
+            true,
+        ) {
             Ok(admitted) => admitted,
             Err(error) => {
-                use crate::capability::PortableCapabilityError;
-                use crate::gated::TransferGatedError::*;
-                let error = match error {
-                    CallerInactive => PortableServiceError::StaleGeneration,
-                    SourceInactive | SourceObligationLost => PortableServiceError::CapabilityClaim(
-                        PortableCapabilityError::StaleOwnerGeneration,
-                    ),
-                    ProviderInactive => PortableServiceError::CapabilityClaim(
-                        PortableCapabilityError::StaleOccurrence,
-                    ),
-                    PublishRefused if admission.claim_refused => {
-                        PortableServiceError::CapabilityClaim(
-                            PortableCapabilityError::StaleOccurrence,
-                        )
-                    }
-                    DestinationInactive | PublishRefused => PortableServiceError::StaleOccurrence {
-                        service: self.name.clone(),
-                    },
-                };
-                drop(admission);
                 return Err(PortableCallFailure {
                     error,
                     recover: Some(prepared.recover()),
                 });
             }
         };
-        let endpoint = admission
-            .endpoint
-            .take()
-            .expect("successful portable callback admission captures its endpoint");
-        drop(admission);
         let call = prepared.finish(moved_tokens);
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         let (settled_tx, settled_rx) = tokio::sync::oneshot::channel();

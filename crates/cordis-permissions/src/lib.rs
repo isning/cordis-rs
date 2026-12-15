@@ -11,6 +11,7 @@
 //! - Android-style third-party custom permissions & `CallerPermissionCheck`
 //! - `LocalizedText` BCP 47 audit rendering with ANSI/control sanitization
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -163,87 +164,123 @@ impl PermissionLockfile {
         plugin_id: &str,
         requested: &PermissionLockEntry,
     ) -> PermissionUpgradeDiff {
-        let req_perms: BTreeSet<String> = requested
-            .approved_permissions
-            .iter()
-            .map(|p| normalize_permission_id(p))
-            .collect();
-        let req_hosts: BTreeSet<String> = requested
-            .approved_hosts
-            .iter()
-            .map(|h| normalize_host(h))
-            .collect();
-        let req_paths: BTreeSet<String> = requested
-            .approved_paths
-            .iter()
-            .map(|p| normalize_lock_path_entry(p))
-            .collect();
-
         let prev = if !requested.plugin_id.is_empty() && requested.plugin_id != plugin_id {
             None
         } else {
             self.plugins.get(plugin_id)
         };
-        let Some(prev) = prev else {
-            return PermissionUpgradeDiff {
-                added_permissions: req_perms,
-                added_hosts: req_hosts,
-                added_env: requested.approved_env.clone(),
-                added_paths: req_paths,
-                escalated_private_ips: requested.allow_private_ips,
-                escalated_private_listen: requested.allow_private_listen,
-            };
-        };
-
-        let prev_perms: BTreeSet<String> = prev
-            .approved_permissions
-            .iter()
-            .map(|p| normalize_permission_id(p))
-            .collect();
-        let prev_hosts: BTreeSet<String> = prev
-            .approved_hosts
-            .iter()
-            .map(|h| normalize_host(h))
-            .collect();
-        let prev_paths: BTreeSet<String> = prev
-            .approved_paths
-            .iter()
-            .map(|p| normalize_lock_path_entry(p))
-            .collect();
-
-        PermissionUpgradeDiff {
-            added_permissions: req_perms.difference(&prev_perms).cloned().collect(),
-            added_hosts: req_hosts.difference(&prev_hosts).cloned().collect(),
-            added_env: requested
-                .approved_env
-                .difference(&prev.approved_env)
-                .cloned()
-                .collect(),
-            added_paths: req_paths.difference(&prev_paths).cloned().collect(),
-            escalated_private_ips: !prev.allow_private_ips && requested.allow_private_ips,
-            escalated_private_listen: !prev.allow_private_listen && requested.allow_private_listen,
-        }
+        diff_lock_entries(prev, requested)
     }
 }
 
-fn normalize_lock_path_entry(raw: &str) -> String {
-    let trimmed = raw.trim();
-    for (prefix, canon) in [
-        ("fs.read:", "fs:read:"),
-        ("fs:read:", "fs:read:"),
-        ("fs.write:", "fs:write:"),
-        ("fs:write:", "fs:write:"),
-    ] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            return format!(
-                "{canon}{}",
-                normalize_lexical_path(Path::new(rest.trim())).to_string_lossy()
-            );
-        }
+/// Computes the privilege escalation diff between an optional prior lock entry
+/// and a newly requested lock entry without requiring a full [`PermissionLockfile`].
+pub fn diff_lock_entries(
+    prev: Option<&PermissionLockEntry>,
+    requested: &PermissionLockEntry,
+) -> PermissionUpgradeDiff {
+    let req_perms: BTreeSet<String> = requested
+        .approved_permissions
+        .iter()
+        .map(|p| normalize_permission_id(p))
+        .collect();
+    let req_hosts: BTreeSet<String> = requested
+        .approved_hosts
+        .iter()
+        .map(|h| normalize_host(h))
+        .collect();
+    let req_paths: BTreeSet<String> = requested
+        .approved_paths
+        .iter()
+        .map(|p| normalize_lock_path_entry(p))
+        .collect();
+
+    let Some(prev) = prev else {
+        return PermissionUpgradeDiff {
+            added_permissions: req_perms,
+            added_hosts: req_hosts,
+            added_env: requested.approved_env.clone(),
+            added_paths: req_paths,
+            escalated_private_ips: requested.allow_private_ips,
+            escalated_private_listen: requested.allow_private_listen,
+        };
+    };
+
+    let prev_perms: BTreeSet<String> = prev
+        .approved_permissions
+        .iter()
+        .map(|p| normalize_permission_id(p))
+        .collect();
+    let prev_hosts: BTreeSet<String> = prev
+        .approved_hosts
+        .iter()
+        .map(|h| normalize_host(h))
+        .collect();
+    let prev_paths: BTreeSet<String> = prev
+        .approved_paths
+        .iter()
+        .map(|p| normalize_lock_path_entry(p))
+        .collect();
+
+    PermissionUpgradeDiff {
+        added_permissions: req_perms.difference(&prev_perms).cloned().collect(),
+        added_hosts: req_hosts.difference(&prev_hosts).cloned().collect(),
+        added_env: requested
+            .approved_env
+            .difference(&prev.approved_env)
+            .cloned()
+            .collect(),
+        added_paths: req_paths.difference(&prev_paths).cloned().collect(),
+        escalated_private_ips: !prev.allow_private_ips && requested.allow_private_ips,
+        escalated_private_listen: !prev.allow_private_listen && requested.allow_private_listen,
     }
-    normalize_lexical_path(Path::new(trimmed))
-        .to_string_lossy()
-        .into_owned()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FsPermissionEntryKind {
+    Read,
+    Write,
+    Bare,
+}
+
+fn parse_fs_permission_entry(raw: &str) -> Option<(FsPermissionEntryKind, PathBuf)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("fs:write:")
+        .or_else(|| trimmed.strip_prefix("fs.write:"))
+    {
+        return Some((
+            FsPermissionEntryKind::Write,
+            normalize_lexical_path(Path::new(rest.trim())),
+        ));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("fs:read:")
+        .or_else(|| trimmed.strip_prefix("fs.read:"))
+    {
+        return Some((
+            FsPermissionEntryKind::Read,
+            normalize_lexical_path(Path::new(rest.trim())),
+        ));
+    }
+    Some((
+        FsPermissionEntryKind::Bare,
+        normalize_lexical_path(Path::new(trimmed)),
+    ))
+}
+
+fn normalize_lock_path_entry(raw: &str) -> String {
+    match parse_fs_permission_entry(raw) {
+        Some((FsPermissionEntryKind::Read, path)) => format!("fs:read:{}", path.to_string_lossy()),
+        Some((FsPermissionEntryKind::Write, path)) => {
+            format!("fs:write:{}", path.to_string_lossy())
+        }
+        Some((FsPermissionEntryKind::Bare, path)) => path.to_string_lossy().into_owned(),
+        None => String::new(),
+    }
 }
 
 /// Builds a canonical [`PermissionLockEntry`] from manifest `entitlements`,
@@ -653,29 +690,25 @@ impl PermissionGrant {
             let lock_fs_write_permitted = lock
                 .approved_permissions
                 .iter()
-                .any(|p| normalize_permission_id(p) == "fs:write");
+                .any(|p| normalize_permission_id_cow(p) == "fs:write");
             granted_hosts.extend(lock.approved_hosts.iter().map(|h| normalize_host(h)));
             granted_env.extend(lock.approved_env.iter().cloned());
             for entry in &lock.approved_paths {
-                let trimmed = entry.trim();
-                if let Some(raw) = trimmed
-                    .strip_prefix("fs:write:")
-                    .or_else(|| trimmed.strip_prefix("fs.write:"))
-                {
-                    let norm = normalize_lexical_path(Path::new(raw.trim()));
-                    granted_paths.insert(norm.clone());
-                    granted_write_paths.insert(norm);
-                } else if let Some(raw) = trimmed
-                    .strip_prefix("fs:read:")
-                    .or_else(|| trimmed.strip_prefix("fs.read:"))
-                {
-                    granted_paths.insert(normalize_lexical_path(Path::new(raw.trim())));
-                } else if !trimmed.is_empty() {
-                    let norm = normalize_lexical_path(Path::new(trimmed));
-                    granted_paths.insert(norm.clone());
-                    if lock_fs_write_permitted {
+                match parse_fs_permission_entry(entry) {
+                    Some((FsPermissionEntryKind::Write, norm)) => {
+                        granted_paths.insert(norm.clone());
                         granted_write_paths.insert(norm);
                     }
+                    Some((FsPermissionEntryKind::Read, norm)) => {
+                        granted_paths.insert(norm);
+                    }
+                    Some((FsPermissionEntryKind::Bare, norm)) => {
+                        granted_paths.insert(norm.clone());
+                        if lock_fs_write_permitted {
+                            granted_write_paths.insert(norm);
+                        }
+                    }
+                    None => {}
                 }
             }
             if lock.allow_private_ips {
@@ -693,33 +726,29 @@ impl PermissionGrant {
         let fs_write_permitted_before_paths = policy
             .allow
             .iter()
-            .any(|p| normalize_permission_id(p) == "fs:write");
+            .any(|p| normalize_permission_id_cow(p) == "fs:write");
         for p in &policy.allow_paths {
             let lossy = p.to_string_lossy();
-            let trimmed = lossy.trim();
-            if let Some(raw) = trimmed
-                .strip_prefix("fs:write:")
-                .or_else(|| trimmed.strip_prefix("fs.write:"))
-            {
-                let norm = normalize_lexical_path(Path::new(raw.trim()));
-                granted_permissions.insert("fs:read".to_owned());
-                granted_permissions.insert("fs:write".to_owned());
-                granted_paths.insert(norm.clone());
-                granted_write_paths.insert(norm);
-            } else if let Some(raw) = trimmed
-                .strip_prefix("fs:read:")
-                .or_else(|| trimmed.strip_prefix("fs.read:"))
-            {
-                let norm = normalize_lexical_path(Path::new(raw.trim()));
-                granted_permissions.insert("fs:read".to_owned());
-                granted_paths.insert(norm);
-            } else if !trimmed.is_empty() {
-                let norm = normalize_lexical_path(p);
-                granted_permissions.insert("fs:read".to_owned());
-                granted_paths.insert(norm.clone());
-                if fs_write_permitted_before_paths {
+            match parse_fs_permission_entry(&lossy) {
+                Some((FsPermissionEntryKind::Write, norm)) => {
+                    granted_permissions.insert("fs:read".to_owned());
+                    granted_permissions.insert("fs:write".to_owned());
+                    granted_paths.insert(norm.clone());
                     granted_write_paths.insert(norm);
                 }
+                Some((FsPermissionEntryKind::Read, norm)) => {
+                    granted_permissions.insert("fs:read".to_owned());
+                    granted_paths.insert(norm);
+                }
+                Some((FsPermissionEntryKind::Bare, _)) => {
+                    let norm = normalize_lexical_path(p);
+                    granted_permissions.insert("fs:read".to_owned());
+                    granted_paths.insert(norm.clone());
+                    if fs_write_permitted_before_paths {
+                        granted_write_paths.insert(norm);
+                    }
+                }
+                None => {}
             }
         }
 
@@ -791,52 +820,68 @@ impl PermissionGrant {
     }
 }
 
-/// Canonicalizes built-in permission IDs so dot-separated manifest domains
-/// (`fs.write`, `net.connect`, `env.read`, `sys.exec:<target>`) and
-/// colon-separated policy IDs (`fs:write`, `net:connect`, `env:read`,
-/// `sys:exec:<target>`) always match identically.
-pub fn normalize_permission_id(perm_id: &str) -> String {
+/// Zero-allocation fast-path canonicalizer for built-in and custom permission IDs.
+///
+/// Returns `Cow::Borrowed` whenever `perm_id` (after trimming) is already canonical
+/// or maps directly to a static built-in ID, avoiding heap allocation on hot checks.
+pub fn normalize_permission_id_cow(perm_id: &str) -> Cow<'_, str> {
     let trimmed = perm_id.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("sys.exec:")
-        .or_else(|| trimmed.strip_prefix("sys:exec:"))
-    {
-        return format!("sys:exec:{}", rest.trim());
+    if let Some(rest) = trimmed.strip_prefix("sys:exec:") {
+        let rest_trimmed = rest.trim();
+        if rest_trimmed.len() == rest.len() {
+            return Cow::Borrowed(trimmed);
+        }
+        return Cow::Owned(format!("sys:exec:{rest_trimmed}"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("sys.exec:") {
+        return Cow::Owned(format!("sys:exec:{}", rest.trim()));
     }
     if let Some(rest) = trimmed
         .strip_prefix("net.listen:")
         .or_else(|| trimmed.strip_prefix("net:listen:"))
     {
-        return format!("net:listen:{}", normalize_host(rest));
+        let norm = normalize_host(rest);
+        if trimmed.starts_with("net:listen:") && norm == rest {
+            return Cow::Borrowed(trimmed);
+        }
+        return Cow::Owned(format!("net:listen:{norm}"));
     }
     match trimmed {
-        "fs.read" => "fs:read".to_owned(),
-        "fs.write" => "fs:write".to_owned(),
-        "env.read" => "env:read".to_owned(),
-        "net.connect" => "net:connect".to_owned(),
-        "net.listen" => "net:listen".to_owned(),
-        "net.http" => "net:http".to_owned(),
-        "net.https" => "net:https".to_owned(),
-        "net.private" => "net:private".to_owned(),
-        "sys.exec" => "sys:exec".to_owned(),
+        "fs.read" => Cow::Borrowed("fs:read"),
+        "fs.write" => Cow::Borrowed("fs:write"),
+        "env.read" => Cow::Borrowed("env:read"),
+        "net.connect" => Cow::Borrowed("net:connect"),
+        "net.listen" => Cow::Borrowed("net:listen"),
+        "net.http" => Cow::Borrowed("net:http"),
+        "net.https" => Cow::Borrowed("net:https"),
+        "net.private" => Cow::Borrowed("net:private"),
+        "sys.exec" => Cow::Borrowed("sys:exec"),
         other => {
             if let Some(action) = other.strip_prefix("service.")
                 && !action.is_empty()
                 && !action.contains('.')
                 && !action.contains(':')
             {
-                return format!("service:{action}");
+                return Cow::Owned(format!("service:{action}"));
             }
             if let Some(action) = other.strip_prefix("event.")
                 && !action.is_empty()
                 && !action.contains('.')
                 && !action.contains(':')
             {
-                return format!("event:{action}");
+                return Cow::Owned(format!("event:{action}"));
             }
-            other.to_owned()
+            Cow::Borrowed(other)
         }
     }
+}
+
+/// Canonicalizes built-in permission IDs so dot-separated manifest domains
+/// (`fs.write`, `net.connect`, `env.read`, `sys.exec:<target>`) and
+/// colon-separated policy IDs (`fs:write`, `net:connect`, `env:read`,
+/// `sys:exec:<target>`) always match identically.
+pub fn normalize_permission_id(perm_id: &str) -> String {
+    normalize_permission_id_cow(perm_id).into_owned()
 }
 
 fn canonicalize_ip_addr(ip: IpAddr) -> IpAddr {
@@ -948,45 +993,90 @@ pub fn host_rule_matches(rule: &str, candidate: &str) -> bool {
     }
 }
 
-fn host_deny_matches(rule: &str, candidate: &str) -> bool {
-    let (Some((rule_host, rule_port)), Some((cand_host, cand_port))) =
-        (parse_host_rule(rule), parse_host_rule(candidate))
-    else {
-        return false;
-    };
-    if rule_host != cand_host {
-        return false;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompiledHostRule {
+    host: Box<str>,
+    port: Option<u16>,
+    ip: Option<IpAddr>,
+}
+
+impl CompiledHostRule {
+    fn parse(raw: &str) -> Option<Self> {
+        let (host, port) = parse_host_rule(raw)?;
+        let ip = host.parse::<IpAddr>().ok().map(canonicalize_ip_addr);
+        Some(Self {
+            host: host.into_boxed_str(),
+            port,
+            ip,
+        })
     }
-    match (rule_port, cand_port) {
-        (None, _) | (_, None) => true,
-        (Some(rp), Some(cp)) => rp == cp,
+
+    #[inline]
+    fn matches_allow(&self, cand_host: &str, cand_port: Option<u16>) -> bool {
+        if self.host.as_ref() != cand_host {
+            return false;
+        }
+        match self.port {
+            None => true,
+            Some(rp) => cand_port == Some(rp),
+        }
+    }
+
+    #[inline]
+    fn matches_deny(&self, cand_host: &str, cand_port: Option<u16>) -> bool {
+        if self.host.as_ref() != cand_host {
+            return false;
+        }
+        match (self.port, cand_port) {
+            (None, _) | (_, None) => true,
+            (Some(rp), Some(cp)) => rp == cp,
+        }
+    }
+
+    #[inline]
+    fn matches_ip_deny(&self, canonical_ip: IpAddr, target_port: Option<u16>) -> bool {
+        self.ip == Some(canonical_ip)
+            && (self.port.is_none() || target_port.is_none() || self.port == target_port)
     }
 }
 
-fn ip_deny_rule_matches(rule: &str, canonical_ip: IpAddr, target_port: Option<u16>) -> bool {
-    let Some((rule_host, rule_port)) = parse_host_rule(rule) else {
-        return false;
-    };
-    let Ok(rule_ip) = rule_host.parse::<IpAddr>() else {
-        return false;
-    };
-    canonicalize_ip_addr(rule_ip) == canonical_ip
-        && (rule_port.is_none() || target_port.is_none() || rule_port == target_port)
+fn compile_host_rules<'a>(rules: impl IntoIterator<Item = &'a str>) -> Box<[CompiledHostRule]> {
+    rules
+        .into_iter()
+        .filter_map(CompiledHostRule::parse)
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
+
+#[inline]
+fn is_private_hostname(bare_host: &str) -> bool {
+    bare_host == "localhost"
+        || bare_host.ends_with(".localhost")
+        || bare_host.ends_with(".local")
+        || bare_host.ends_with(".internal")
+}
+
+fn format_host_port(bare_host: &str, port: Option<u16>) -> String {
+    match port {
+        Some(p) if bare_host.contains(':') => format!("[{bare_host}]:{p}"),
+        Some(p) => format!("{bare_host}:{p}"),
+        None => bare_host.to_owned(),
+    }
+}
+
+fn normalize_host_fallback(host: &str) -> String {
+    host.trim()
+        .to_ascii_lowercase()
+        .trim_end_matches('.')
+        .to_owned()
 }
 
 /// Normalizes a hostname or `host:port` specifier for case-insensitive matching.
 pub fn normalize_host(host: &str) -> String {
     if let Some((h, port)) = parse_host_rule(host) {
-        return match port {
-            Some(p) if h.contains(':') => format!("[{h}]:{p}"),
-            Some(p) => format!("{h}:{p}"),
-            None => h,
-        };
+        return format_host_port(&h, port);
     }
-    host.trim()
-        .to_ascii_lowercase()
-        .trim_end_matches('.')
-        .to_owned()
+    normalize_host_fallback(host)
 }
 
 /// Human-readable localized audit line for CLI/UI permission prompts.
@@ -1007,12 +1097,38 @@ pub struct PermissionAuditItem {
 #[derive(Clone, Debug)]
 pub struct PermissionChecker {
     grant: PermissionGrant,
+    compiled_granted_hosts: Box<[CompiledHostRule]>,
+    compiled_denied_hosts: Box<[CompiledHostRule]>,
+    compiled_granted_listen: Box<[CompiledHostRule]>,
+    compiled_denied_listen: Box<[CompiledHostRule]>,
 }
 
 impl PermissionChecker {
     /// Constructs a checker backed by an immutable [`PermissionGrant`].
     pub fn new(grant: PermissionGrant) -> Self {
-        Self { grant }
+        let compiled_granted_hosts =
+            compile_host_rules(grant.granted_hosts.iter().map(String::as_str));
+        let compiled_denied_hosts =
+            compile_host_rules(grant.denied_hosts.iter().map(String::as_str));
+        let compiled_granted_listen = compile_host_rules(
+            grant
+                .granted_permissions
+                .iter()
+                .filter_map(|p| p.strip_prefix("net:listen:")),
+        );
+        let compiled_denied_listen = compile_host_rules(
+            grant
+                .denied_permissions
+                .iter()
+                .filter_map(|p| p.strip_prefix("net:listen:")),
+        );
+        Self {
+            grant,
+            compiled_granted_hosts,
+            compiled_denied_hosts,
+            compiled_granted_listen,
+            compiled_denied_listen,
+        }
     }
 
     /// Constructs a checker directly from per-plugin identity (`plugin_id`,
@@ -1022,13 +1138,11 @@ impl PermissionChecker {
         container_dirs: ContainerDirs,
         rules: Arc<SharedPermissionRules>,
     ) -> Self {
-        Self {
-            grant: PermissionGrant {
-                plugin_id: plugin_id.into(),
-                container_dirs,
-                rules,
-            },
-        }
+        Self::new(PermissionGrant {
+            plugin_id: plugin_id.into(),
+            container_dirs,
+            rules,
+        })
     }
 
     /// Returns the underlying immutable [`PermissionGrant`].
@@ -1053,30 +1167,31 @@ impl PermissionChecker {
 
     /// Checks whether a built-in or custom permission ID is granted.
     pub fn check_permission(&self, perm_id: &str) -> Result<(), PermissionError> {
-        let canonical = normalize_permission_id(perm_id);
-        if let Some(target) = canonical.strip_prefix("net:listen:") {
+        let canonical = normalize_permission_id_cow(perm_id);
+        let canon = canonical.as_ref();
+        if let Some(target) = canon.strip_prefix("net:listen:") {
             return self.check_net_listen(target, None);
         }
-        if self.grant.denied_permissions.contains(&canonical)
-            || (canonical.starts_with("sys:exec:")
+        if self.grant.denied_permissions.contains(canon)
+            || (canon.starts_with("sys:exec:")
                 && self.grant.denied_permissions.contains("sys:exec"))
         {
             return Err(PermissionError::Denied {
                 plugin_id: self.grant.plugin_id.clone(),
-                permission: canonical,
+                permission: canonical.into_owned(),
                 resource: perm_id.to_owned(),
                 reason: "explicitly denied by policy".to_owned(),
             });
         }
-        if self.grant.granted_permissions.contains(&canonical)
-            || (canonical.starts_with("sys:exec:")
+        if self.grant.granted_permissions.contains(canon)
+            || (canon.starts_with("sys:exec:")
                 && self.grant.granted_permissions.contains("sys:exec"))
         {
             Ok(())
         } else {
             Err(PermissionError::Denied {
                 plugin_id: self.grant.plugin_id.clone(),
-                permission: canonical,
+                permission: canonical.into_owned(),
                 resource: perm_id.to_owned(),
                 reason: "permission not granted".to_owned(),
             })
@@ -1131,60 +1246,47 @@ impl PermissionChecker {
             });
         }
         let effective_port = port.or(host_port);
-        let resource = match effective_port {
-            Some(p) if bare_host.contains(':') => format!("[{bare_host}]:{p}"),
-            Some(p) => format!("{bare_host}:{p}"),
-            None => bare_host.clone(),
-        };
+        let format_resource = || format_host_port(&bare_host, effective_port);
 
         if self.grant.denied_permissions.contains("net:listen") {
             return Err(PermissionError::Denied {
                 plugin_id: self.grant.plugin_id.clone(),
                 permission: "net:listen".to_owned(),
-                resource,
+                resource: format_resource(),
                 reason: "listen access explicitly denied by policy".to_owned(),
             });
         }
 
         if self
-            .grant
-            .denied_permissions
+            .compiled_denied_listen
             .iter()
-            .filter_map(|p| p.strip_prefix("net:listen:"))
-            .any(|denied_target| host_deny_matches(denied_target, &resource))
+            .any(|rule| rule.matches_deny(&bare_host, effective_port))
         {
             return Err(PermissionError::Denied {
                 plugin_id: self.grant.plugin_id.clone(),
                 permission: "net:listen".to_owned(),
-                resource,
+                resource: format_resource(),
                 reason: "listen target explicitly denied by policy".to_owned(),
             });
         }
 
         if let Some(ip) = resolved_ip {
             let canonical_ip = canonicalize_ip_addr(ip);
-            let ip_denied = self
-                .grant
-                .denied_permissions
+            if self
+                .compiled_denied_listen
                 .iter()
-                .filter_map(|p| p.strip_prefix("net:listen:"))
-                .any(|denied_target| {
-                    ip_deny_rule_matches(denied_target, canonical_ip, effective_port)
-                });
-            if ip_denied {
+                .any(|rule| rule.matches_ip_deny(canonical_ip, effective_port))
+            {
                 return Err(PermissionError::Denied {
                     plugin_id: self.grant.plugin_id.clone(),
                     permission: "net:listen".to_owned(),
-                    resource: format!("{resource} ({canonical_ip})"),
+                    resource: format!("{} ({canonical_ip})", format_resource()),
                     reason: "resolved listen IP explicitly denied by policy".to_owned(),
                 });
             }
         }
 
-        let is_private_host = bare_host == "localhost"
-            || bare_host.ends_with(".localhost")
-            || bare_host.ends_with(".local")
-            || bare_host.ends_with(".internal")
+        let is_private_host = is_private_hostname(&bare_host)
             || bare_host
                 .parse::<IpAddr>()
                 .is_ok_and(is_private_or_metadata_ip)
@@ -1193,24 +1295,22 @@ impl PermissionChecker {
             return Err(PermissionError::Denied {
                 plugin_id: self.grant.plugin_id.clone(),
                 permission: "net:private".to_owned(),
-                resource,
+                resource: format_resource(),
                 reason: "private/loopback listen binding requires allow_private_listen".to_owned(),
             });
         }
 
         if self
-            .grant
-            .granted_permissions
+            .compiled_granted_listen
             .iter()
-            .filter_map(|p| p.strip_prefix("net:listen:"))
-            .any(|allowed_target| host_rule_matches(allowed_target, &resource))
+            .any(|rule| rule.matches_allow(&bare_host, effective_port))
         {
             Ok(())
         } else {
             Err(PermissionError::Denied {
                 plugin_id: self.grant.plugin_id.clone(),
                 permission: "net:listen".to_owned(),
-                resource,
+                resource: format_resource(),
                 reason: "listen target is not in plugin allowlist".to_owned(),
             })
         }
@@ -1226,24 +1326,27 @@ impl PermissionChecker {
         resolved_ip: Option<IpAddr>,
         is_https: bool,
     ) -> Result<(), PermissionError> {
+        let parsed = parse_host_rule(host);
         if !is_https && self.grant.denied_permissions.contains("net:http") {
+            let resource = match &parsed {
+                Some((h, port)) => format_host_port(h, *port),
+                None => normalize_host_fallback(host),
+            };
             return Err(PermissionError::Denied {
                 plugin_id: self.grant.plugin_id.clone(),
                 permission: "net:http".to_owned(),
-                resource: normalize_host(host),
+                resource,
                 reason: "plaintext HTTP access explicitly denied by policy".to_owned(),
             });
         }
-        if let Some((bare_host, None)) = parse_host_rule(host) {
-            let default_port = if is_https { 443 } else { 80 };
-            let qualified = if bare_host.contains(':') {
-                format!("[{bare_host}]:{default_port}")
-            } else {
-                format!("{bare_host}:{default_port}")
-            };
-            return self.check_net_host(&qualified, resolved_ip);
-        }
-        self.check_net_host(host, resolved_ip)
+        let effective = match parsed {
+            Some((bare_host, None)) => {
+                let default_port = if is_https { 443 } else { 80 };
+                Some((bare_host, Some(default_port)))
+            }
+            other => other,
+        };
+        self.check_net_host_parsed(effective, host, resolved_ip)
     }
 
     /// Checks outbound network access against host allowlist and SSRF private
@@ -1254,22 +1357,79 @@ impl PermissionChecker {
         host: &str,
         resolved_ip: Option<IpAddr>,
     ) -> Result<(), PermissionError> {
-        let normalized_host = normalize_host(host);
-        if normalized_host.is_empty() {
+        let parsed = parse_host_rule(host);
+        self.check_net_host_parsed(parsed, host, resolved_ip)
+    }
+
+    fn check_net_host_parsed(
+        &self,
+        parsed: Option<(String, Option<u16>)>,
+        raw_host: &str,
+        resolved_ip: Option<IpAddr>,
+    ) -> Result<(), PermissionError> {
+        let Some((bare_host, target_port)) = parsed else {
+            let normalized_host = normalize_host_fallback(raw_host);
+            if normalized_host.is_empty() {
+                return Err(PermissionError::Denied {
+                    plugin_id: self.grant.plugin_id.clone(),
+                    permission: "net:https".to_owned(),
+                    resource: normalized_host,
+                    reason: "empty host is forbidden".to_owned(),
+                });
+            }
+            if self.grant.denied_permissions.contains("net:https")
+                || self.grant.denied_permissions.contains("net:connect")
+            {
+                return Err(PermissionError::Denied {
+                    plugin_id: self.grant.plugin_id.clone(),
+                    permission: "net:https".to_owned(),
+                    resource: normalized_host,
+                    reason: "network access explicitly denied by policy".to_owned(),
+                });
+            }
+            if let Some(ip) = resolved_ip
+                && !self.grant.allow_private_net
+                && is_private_or_metadata_ip(ip)
+            {
+                return Err(PermissionError::Denied {
+                    plugin_id: self.grant.plugin_id.clone(),
+                    permission: "net:private".to_owned(),
+                    resource: format!("{normalized_host} ({ip})"),
+                    reason: "SSRF protection blocked private, loopback, or metadata IP".to_owned(),
+                });
+            }
+            if let Some(ip) = resolved_ip {
+                let canonical_ip = canonicalize_ip_addr(ip);
+                if self
+                    .compiled_denied_hosts
+                    .iter()
+                    .any(|rule| rule.matches_ip_deny(canonical_ip, None))
+                {
+                    return Err(PermissionError::Denied {
+                        plugin_id: self.grant.plugin_id.clone(),
+                        permission: "net:https".to_owned(),
+                        resource: format!("{normalized_host} ({canonical_ip})"),
+                        reason: "resolved IP explicitly denied by policy".to_owned(),
+                    });
+                }
+            }
             return Err(PermissionError::Denied {
                 plugin_id: self.grant.plugin_id.clone(),
                 permission: "net:https".to_owned(),
                 resource: normalized_host,
-                reason: "empty host is forbidden".to_owned(),
+                reason: "host is not in plugin allowlist".to_owned(),
             });
-        }
+        };
+
+        let format_resource = || format_host_port(&bare_host, target_port);
+
         if self.grant.denied_permissions.contains("net:https")
             || self.grant.denied_permissions.contains("net:connect")
         {
             return Err(PermissionError::Denied {
                 plugin_id: self.grant.plugin_id.clone(),
                 permission: "net:https".to_owned(),
-                resource: normalized_host,
+                resource: format_resource(),
                 reason: "network access explicitly denied by policy".to_owned(),
             });
         }
@@ -1281,86 +1441,76 @@ impl PermissionChecker {
             return Err(PermissionError::Denied {
                 plugin_id: self.grant.plugin_id.clone(),
                 permission: "net:private".to_owned(),
-                resource: format!("{normalized_host} ({ip})"),
+                resource: format!("{} ({ip})", format_resource()),
                 reason: "SSRF protection blocked private, loopback, or metadata IP".to_owned(),
             });
         }
 
         // Block localhost / local / internal hostnames unless private net is allowed.
-        if !self.grant.allow_private_net
-            && let Some((bare_host, _)) = parse_host_rule(&normalized_host)
-            && (bare_host == "localhost"
-                || bare_host.ends_with(".localhost")
-                || bare_host.ends_with(".local")
-                || bare_host.ends_with(".internal"))
-        {
+        if !self.grant.allow_private_net && is_private_hostname(&bare_host) {
             return Err(PermissionError::Denied {
                 plugin_id: self.grant.plugin_id.clone(),
                 permission: "net:private".to_owned(),
-                resource: normalized_host,
+                resource: format_resource(),
                 reason: "SSRF protection blocked private/local hostname".to_owned(),
             });
         }
 
         // Also block raw IP literals in `host` (including `host:port`, `[::1]`,
         // `[::1]:port`) if they are private/metadata.
-        if let Some(literal_ip) = extract_host_ip(&normalized_host)
-            && !self.grant.allow_private_net
+        if !self.grant.allow_private_net
+            && let Ok(literal_ip) = bare_host.parse::<IpAddr>()
             && is_private_or_metadata_ip(literal_ip)
         {
             return Err(PermissionError::Denied {
                 plugin_id: self.grant.plugin_id.clone(),
                 permission: "net:private".to_owned(),
-                resource: normalized_host,
+                resource: format_resource(),
                 reason: "SSRF protection blocked private, loopback, or metadata IP literal"
                     .to_owned(),
             });
         }
 
         if self
-            .grant
-            .denied_hosts
+            .compiled_denied_hosts
             .iter()
-            .any(|denied| host_deny_matches(denied, &normalized_host))
+            .any(|rule| rule.matches_deny(&bare_host, target_port))
         {
             return Err(PermissionError::Denied {
                 plugin_id: self.grant.plugin_id.clone(),
                 permission: "net:https".to_owned(),
-                resource: normalized_host,
+                resource: format_resource(),
                 reason: "host explicitly denied by policy".to_owned(),
             });
         }
 
         if let Some(ip) = resolved_ip {
             let canonical_ip = canonicalize_ip_addr(ip);
-            let target_port = parse_host_rule(&normalized_host).and_then(|(_, port)| port);
-            let ip_denied = self
-                .grant
-                .denied_hosts
+            if self
+                .compiled_denied_hosts
                 .iter()
-                .any(|denied| ip_deny_rule_matches(denied, canonical_ip, target_port));
-            if ip_denied {
+                .any(|rule| rule.matches_ip_deny(canonical_ip, target_port))
+            {
                 return Err(PermissionError::Denied {
                     plugin_id: self.grant.plugin_id.clone(),
                     permission: "net:https".to_owned(),
-                    resource: format!("{normalized_host} ({canonical_ip})"),
+                    resource: format!("{} ({canonical_ip})", format_resource()),
                     reason: "resolved IP explicitly denied by policy".to_owned(),
                 });
             }
         }
 
         if self
-            .grant
-            .granted_hosts
+            .compiled_granted_hosts
             .iter()
-            .any(|allowed| host_rule_matches(allowed, &normalized_host))
+            .any(|rule| rule.matches_allow(&bare_host, target_port))
         {
             Ok(())
         } else {
             Err(PermissionError::Denied {
                 plugin_id: self.grant.plugin_id.clone(),
                 permission: "net:https".to_owned(),
-                resource: normalized_host,
+                resource: format_resource(),
                 reason: "host is not in plugin allowlist".to_owned(),
             })
         }
@@ -1703,9 +1853,9 @@ impl PermissionChecker {
                 }
                 continue;
             }
-            let canon_domain = normalize_permission_id(&req.domain);
+            let canon_domain = normalize_permission_id_cow(&req.domain);
             let level = if matches!(
-                canon_domain.as_str(),
+                canon_domain.as_ref(),
                 "fs:write" | "net:connect" | "net:listen" | "env:read" | "sys:exec"
             ) || (canon_domain.contains(':') && canon_domain != "fs:read")
             {
@@ -1713,7 +1863,7 @@ impl PermissionChecker {
             } else {
                 PermissionLevel::Normal
             };
-            let granted = match canon_domain.as_str() {
+            let granted = match canon_domain.as_ref() {
                 "net:connect" => {
                     (!req.allow_private_ips || self.grant.allow_private_net)
                         && if req.targets.is_empty() {
@@ -1869,11 +2019,6 @@ fn is_private_v6(ip: Ipv6Addr) -> bool {
         return is_private_v4(v4);
     }
     false
-}
-
-fn extract_host_ip(host_port: &str) -> Option<IpAddr> {
-    let (host, _) = parse_host_rule(host_port)?;
-    host.parse::<IpAddr>().ok()
 }
 
 fn percent_decode_path(input: &str) -> Result<String, &'static str> {

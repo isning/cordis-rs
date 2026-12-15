@@ -186,6 +186,66 @@ impl fmt::Display for EventName {
     }
 }
 
+/// Zero-allocation borrowed lookup key matching [`EventName`]'s `(name, transient)`
+/// equality and hash semantics.
+pub(crate) trait EventNameKey {
+    fn key_parts(&self) -> (&str, bool);
+}
+
+impl PartialEq for dyn EventNameKey + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn EventNameKey + '_ {}
+
+impl Hash for dyn EventNameKey + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (name, transient) = self.key_parts();
+        name.hash(state);
+        transient.hash(state);
+    }
+}
+
+impl EventNameKey for EventName {
+    #[inline]
+    fn key_parts(&self) -> (&str, bool) {
+        (self.name.as_str(), self.transient)
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn EventNameKey + 'a> for EventName {
+    #[inline]
+    fn borrow(&self) -> &(dyn EventNameKey + 'a) {
+        self
+    }
+}
+
+pub(crate) struct EventNameLookup<'a> {
+    name: &'a str,
+    transient: bool,
+}
+
+impl<'a> EventNameLookup<'a> {
+    #[inline]
+    pub(crate) fn new(name: &'a str) -> Self {
+        Self {
+            name,
+            transient: false,
+        }
+    }
+}
+
+impl EventNameKey for EventNameLookup<'_> {
+    #[inline]
+    fn key_parts(&self) -> (&str, bool) {
+        (self.name, self.transient)
+    }
+}
+
 /// Minimal, consumer-agnostic, zero-`serde` shared byte buffer for zero-copy
 /// wire event transport across native and foreign execution boundaries.
 #[derive(Clone)]

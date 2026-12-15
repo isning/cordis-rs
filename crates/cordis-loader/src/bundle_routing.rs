@@ -144,41 +144,8 @@ impl HostBundleManifest {
     /// Opens with `O_NOFOLLOW | O_NONBLOCK` on Unix, verifies a regular file, and enforces
     /// [`MAX_BUNDLE_MANIFEST_BYTES`].
     pub fn from_file(path: &Path) -> Result<Self, BundleRoutingError> {
-        use std::io::Read as _;
-
-        let file = open_regular_file_nofollow(path).map_err(|source| BundleRoutingError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let meta = file.metadata().map_err(|source| BundleRoutingError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        if !meta.is_file() {
-            return Err(BundleRoutingError::Invalid(format!(
-                "bundle manifest '{}' is not a regular file",
-                path.display()
-            )));
-        }
-        if meta.len() > MAX_BUNDLE_MANIFEST_BYTES {
-            return Err(BundleRoutingError::Invalid(format!(
-                "bundle manifest '{}' exceeds maximum size of {MAX_BUNDLE_MANIFEST_BYTES} bytes",
-                path.display()
-            )));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_BUNDLE_MANIFEST_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|source| BundleRoutingError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        if bytes.len() as u64 > MAX_BUNDLE_MANIFEST_BYTES {
-            return Err(BundleRoutingError::Invalid(format!(
-                "bundle manifest '{}' exceeds maximum size of {MAX_BUNDLE_MANIFEST_BYTES} bytes",
-                path.display()
-            )));
-        }
+        let bytes = read_regular_file_bounded_nofollow(path, MAX_BUNDLE_MANIFEST_BYTES)
+            .map_err(|source| map_bounded_read_err("bundle manifest", path, source))?;
         let raw = String::from_utf8(bytes).map_err(|err| BundleRoutingError::Io {
             path: path.to_path_buf(),
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
@@ -218,19 +185,7 @@ impl HostBundleManifest {
             .validate(&self.plugin_id)
             .map_err(|e| BundleRoutingError::Invalid(format!("invalid permissions: {e}")))?;
         if let Some(ref locales) = self.locales {
-            let locales_path = Path::new(locales);
-            if locales.is_empty()
-                || locales.contains('\0')
-                || locales.contains('\\')
-                || locales_path.is_absolute()
-                || !locales_path
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))
-            {
-                return Err(BundleRoutingError::Invalid(format!(
-                    "bundle locales path '{locales}' must be a safe relative path"
-                )));
-            }
+            validate_safe_relative_path(locales, "bundle locales path")?;
         }
         for art in &self.artifacts {
             if !matches!(art.target.as_str(), "wasm" | "native") {
@@ -253,20 +208,7 @@ impl HostBundleManifest {
                     )));
                 }
             }
-            let entry_path = Path::new(&art.entry);
-            if art.entry.is_empty()
-                || art.entry.contains('\0')
-                || art.entry.contains('\\')
-                || entry_path.is_absolute()
-                || !entry_path
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))
-            {
-                return Err(BundleRoutingError::Invalid(format!(
-                    "bundle artifact entry '{}' must be a safe relative path",
-                    art.entry
-                )));
-            }
+            validate_safe_relative_path(&art.entry, "bundle artifact entry")?;
             let digest_ok = art
                 .artifact_digest
                 .strip_prefix("sha256:")
@@ -337,20 +279,7 @@ impl HostBundleManifest {
         })?;
 
         // Guard against path traversal and symlink escape in `entry`.
-        let entry_path = Path::new(&chosen.entry);
-        if chosen.entry.is_empty()
-            || chosen.entry.contains('\0')
-            || chosen.entry.contains('\\')
-            || entry_path.is_absolute()
-            || !entry_path
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-        {
-            return Err(BundleRoutingError::Invalid(format!(
-                "bundle artifact entry '{}' must be a safe relative path",
-                chosen.entry
-            )));
-        }
+        let entry_path = validate_safe_relative_path(&chosen.entry, "bundle artifact entry")?;
 
         let canonical_root = fs::canonicalize(bundle_dir).map_err(|source| {
             BundleRoutingError::Io {
@@ -889,40 +818,98 @@ pub(crate) fn open_regular_file_nofollow(path: &Path) -> std::io::Result<fs::Fil
     }
 }
 
+/// Validates that `raw` is a non-empty relative path containing only normal
+/// components (no NUL bytes, backslashes, drive prefixes, or `..` traversal).
+pub(crate) fn validate_safe_relative_path<'a>(
+    raw: &'a str,
+    label: &str,
+) -> Result<&'a Path, BundleRoutingError> {
+    let path = Path::new(raw);
+    if raw.is_empty()
+        || raw.contains('\0')
+        || raw.contains('\\')
+        || path.is_absolute()
+        || !path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(BundleRoutingError::Invalid(format!(
+            "{label} '{raw}' must be a safe relative path"
+        )));
+    }
+    Ok(path)
+}
+
+/// Reads an already-opened regular file up to `max_bytes`, rejecting
+/// non-regular files (`InvalidInput`) and oversized files (`InvalidData`).
+pub(crate) fn read_open_regular_file_bounded(
+    file: fs::File,
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "'{}' exceeds maximum size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "'{}' exceeds maximum size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Opens `path` with [`open_regular_file_nofollow`], verifies it is a regular
+/// file, and reads at most `max_bytes` into memory.
+pub(crate) fn read_regular_file_bounded_nofollow(
+    path: &Path,
+    max_bytes: u64,
+) -> std::io::Result<Vec<u8>> {
+    let file = open_regular_file_nofollow(path)?;
+    read_open_regular_file_bounded(file, path, max_bytes)
+}
+
+fn map_bounded_read_err(label: &str, path: &Path, source: std::io::Error) -> BundleRoutingError {
+    if matches!(
+        source.kind(),
+        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData
+    ) {
+        BundleRoutingError::Invalid(format!("{label} {source}"))
+    } else {
+        BundleRoutingError::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+}
+
 fn read_and_sha256_open_file(
     file: fs::File,
     path: &Path,
 ) -> Result<(Vec<u8>, String), BundleRoutingError> {
-    use std::io::Read as _;
-    let meta = file.metadata().map_err(|source| BundleRoutingError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if !meta.is_file() {
-        return Err(BundleRoutingError::Invalid(format!(
-            "bundle artifact '{}' is not a regular file",
-            path.display()
-        )));
-    }
-    if meta.len() > MAX_BUNDLE_ARTIFACT_BYTES {
-        return Err(BundleRoutingError::Invalid(format!(
-            "bundle artifact '{}' exceeds maximum size of {MAX_BUNDLE_ARTIFACT_BYTES} bytes",
-            path.display()
-        )));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_BUNDLE_ARTIFACT_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|source| BundleRoutingError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    if bytes.len() as u64 > MAX_BUNDLE_ARTIFACT_BYTES {
-        return Err(BundleRoutingError::Invalid(format!(
-            "bundle artifact '{}' exceeds maximum size of {MAX_BUNDLE_ARTIFACT_BYTES} bytes",
-            path.display()
-        )));
-    }
+    let bytes = read_open_regular_file_bounded(file, path, MAX_BUNDLE_ARTIFACT_BYTES)
+        .map_err(|source| map_bounded_read_err("bundle artifact", path, source))?;
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     let digest = hasher.finalize();

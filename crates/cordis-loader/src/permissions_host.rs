@@ -438,17 +438,8 @@ impl HostPermissionStore {
             ));
         }
         let has_lock_entry = existing_lock.is_some();
-        let diff = if has_lock_entry {
-            self.lockfile.diff_upgrade(plugin_id, &requested)
-        } else if let Some(prev_entry) = previous_baseline {
-            let mut baseline_lockfile = PermissionLockfile::new();
-            baseline_lockfile
-                .plugins
-                .insert(plugin_id.to_owned(), prev_entry.clone());
-            baseline_lockfile.diff_upgrade(plugin_id, &requested)
-        } else {
-            self.lockfile.diff_upgrade(plugin_id, &requested)
-        };
+        let diff =
+            cordis_permissions::diff_lock_entries(existing_lock.or(previous_baseline), &requested);
         if diff.requires_reapproval() {
             return Err(PermissionHostError::PrivilegeEscalationBlocked {
                 plugin_id: plugin_id.to_owned(),
@@ -530,18 +521,18 @@ impl HostPermissionStore {
     }
 }
 
-/// Denies unsandboxed native dynamic library loading whenever the effective policy is
-/// `PermissionPreset::Restricted` or explicitly denies `sys:native-load` / `sys.native-load`.
-pub(crate) fn ensure_native_load_allowed(
-    policy: &PermissionPolicyConfig,
+/// Denies unsandboxed native dynamic library loading whenever the effective preset is
+/// `PermissionPreset::Restricted` or `sys:native-load` / `sys.native-load` is explicitly denied.
+pub(crate) fn ensure_native_load_allowed_parts<'a>(
+    preset: PermissionPreset,
+    denied_permissions: impl IntoIterator<Item = &'a str>,
     plugin_id: &str,
     resource: &Path,
 ) -> Result<(), PermissionHostError> {
-    let explicitly_denied = policy
-        .deny
-        .iter()
-        .any(|d| matches!(d.trim(), "sys:native-load" | "sys.native-load"));
-    if policy.preset == PermissionPreset::Restricted || explicitly_denied {
+    let explicitly_denied = denied_permissions
+        .into_iter()
+        .any(|d| cordis_permissions::normalize_permission_id_cow(d) == "sys:native-load");
+    if preset == PermissionPreset::Restricted || explicitly_denied {
         let reason = if explicitly_denied {
             "native dynamic library loading is explicitly denied by `sys:native-load` policy"
         } else {
@@ -557,40 +548,50 @@ pub(crate) fn ensure_native_load_allowed(
     Ok(())
 }
 
+/// Denies unsandboxed native dynamic library loading whenever the effective policy is
+/// `PermissionPreset::Restricted` or explicitly denies `sys:native-load` / `sys.native-load`.
+pub(crate) fn ensure_native_load_allowed(
+    policy: &PermissionPolicyConfig,
+    plugin_id: &str,
+    resource: &Path,
+) -> Result<(), PermissionHostError> {
+    ensure_native_load_allowed_parts(
+        policy.preset,
+        policy.deny.iter().map(String::as_str),
+        plugin_id,
+        resource,
+    )
+}
+
+/// Unified native-load gate checking `permission_store` first, falling back to an
+/// already-compiled `PermissionChecker` when no store is attached.
+pub(crate) fn ensure_native_load_allowed_for(
+    permission_store: Option<&std::sync::Arc<parking_lot::RwLock<HostPermissionStore>>>,
+    checker: Option<&PermissionChecker>,
+    effective_id: &str,
+    resource: &Path,
+) -> Result<(), PermissionHostError> {
+    if let Some(store) = permission_store {
+        let policy = store.read().effective_policy_for(effective_id);
+        ensure_native_load_allowed(&policy, effective_id, resource)
+    } else if let Some(checker) = checker {
+        let grant = checker.grant();
+        ensure_native_load_allowed_parts(
+            grant.preset,
+            grant.denied_permissions.iter().map(String::as_str),
+            &grant.plugin_id,
+            resource,
+        )
+    } else {
+        Ok(())
+    }
+}
+
 /// Converts a plugin's declarative [`PermissionEntitlements`] into a [`PermissionLockEntry`].
 pub use cordis_permissions::lock_entry_from_entitlements;
 
 fn read_bounded_utf8_file_nofollow(path: &Path, max_bytes: u64) -> std::io::Result<String> {
-    use std::io::Read as _;
-
-    let file = crate::bundle_routing::open_regular_file_nofollow(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("'{}' is not a regular file", path.display()),
-        ));
-    }
-    if meta.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "'{}' exceeds maximum size of {max_bytes} bytes",
-                path.display()
-            ),
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "'{}' exceeds maximum size of {max_bytes} bytes",
-                path.display()
-            ),
-        ));
-    }
+    let bytes = crate::bundle_routing::read_regular_file_bounded_nofollow(path, max_bytes)?;
     String::from_utf8(bytes)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }

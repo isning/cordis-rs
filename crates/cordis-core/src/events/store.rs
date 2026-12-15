@@ -546,16 +546,17 @@ impl EventStore {
     }
 
     /// Return the atomic bitwise-AND codec mask across all live `WireOnly` and
-    /// `Dual` listeners in `name`'s bucket (defaulting to `0xFF` when none are
-    /// present). `cordis-core` never interprets individual bits.
-    pub(crate) fn wire_codec_mask(&self, name: &EventName) -> u8 {
+    /// `Dual` listeners in `event_name`'s bucket (defaulting to `0xFF` when none
+    /// are present) with zero heap allocation. `cordis-core` never interprets
+    /// individual bits.
+    pub(crate) fn wire_codec_mask_by_str(&self, event_name: &str) -> u8 {
         let state = self.state.read();
+        let lookup = super::types::EventNameLookup::new(event_name);
         let mut mask = state
             .hooks
-            .get(name)
+            .get(&lookup as &dyn super::types::EventNameKey)
             .map_or(0xFF, |bucket| bucket.bucket_wire_codec_mask);
         if !state.prefix_hooks.is_empty() {
-            let event_name = name.as_str();
             for (prefix, entry) in &state.prefix_hooks {
                 if event_name.starts_with(prefix.as_str())
                     && let Some(codec_mask) = entry.lane.wire_codec_mask()
@@ -782,19 +783,25 @@ impl EventStore {
     ) -> Result<PreflightSnapshot, DispatchError> {
         let mut bucket_wire_codec_mask = bucket.map_or(0xFF, |b| b.bucket_wire_codec_mask);
 
-        // O(1) fast-path skip with zero allocation when no prefix hooks exist
-        // or when none of the registered prefixes match `event_name`.
-        let mut matching_prefix_count = 0usize;
+        // Single-pass scan over `prefix_hooks`: O(1) zero-allocation skip when
+        // empty, when explicit `selection` is active, or when no prefix matches.
+        let mut matched_prepend: Vec<&Arc<HookEntry>> = Vec::new();
+        let mut matched_append: Vec<&Arc<HookEntry>> = Vec::new();
         if selection.is_none() && !prefix_hooks.is_empty() {
             for (prefix, entry) in prefix_hooks {
                 if event_name.starts_with(prefix.as_str()) {
-                    matching_prefix_count += 1;
                     if let Some(codec_mask) = entry.lane.wire_codec_mask() {
                         bucket_wire_codec_mask &= codec_mask;
+                    }
+                    if entry.prepend {
+                        matched_prepend.push(entry);
+                    } else {
+                        matched_append.push(entry);
                     }
                 }
             }
         }
+        let matching_prefix_count = matched_prepend.len() + matched_append.len();
 
         if let Some(incoming_codec) = incoming_codec_bit
             && (bucket_wire_codec_mask & incoming_codec) == 0
@@ -859,26 +866,20 @@ impl EventStore {
             };
         }
 
-        for (prefix, entry) in prefix_hooks {
-            if event_name.starts_with(prefix.as_str()) {
-                check_entry(entry)?;
-            }
+        for entry in matched_prepend.iter().chain(matched_append.iter()) {
+            check_entry(entry)?;
         }
 
         let exact_len = bucket.map_or(0, |b| b.hooks.len());
         let mut merged = Vec::with_capacity(exact_len + matching_prefix_count);
-        for (prefix, entry) in prefix_hooks {
-            if entry.prepend && event_name.starts_with(prefix.as_str()) {
-                merged.push(Some(entry.clone()));
-            }
+        for entry in matched_prepend {
+            merged.push(Some(entry.clone()));
         }
         if let Some(bucket) = bucket {
             merged.extend(bucket.hooks.iter().cloned());
         }
-        for (prefix, entry) in prefix_hooks {
-            if !entry.prepend && event_name.starts_with(prefix.as_str()) {
-                merged.push(Some(entry.clone()));
-            }
+        for entry in matched_append {
+            merged.push(Some(entry.clone()));
         }
 
         let exact_wire_only = bucket.map_or(0, |b| b.wire_only_hook_count);
