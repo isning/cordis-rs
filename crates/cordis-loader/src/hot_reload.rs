@@ -847,8 +847,12 @@ impl HotReloadController {
 
         // Offload bundle reads, SHA-256 hashing, staging copy, and native
         // `dlopen` (`Library::new`) onto Tokio's blocking pool.
-        let (mount_guard, staged, artifact_kind, resolved, prepared) =
+        let (mount_guard, staged, artifact_kind, resolved, prepared, op_guard) =
             tokio::task::spawn_blocking(move || {
+                // Keep `op_guard` declared before `mount_guard` (and last in the `Ok` tuple) so
+                // error/panic unwinds and cancelled-future tuple drops always run
+                // `MountCancelGuard::drop` and drop staged/prepared state before releasing permits.
+                let op_guard = op_guard;
                 let mut mount_guard = mount_guard;
                 let (staged, artifact_kind, resolved, prepared) =
                     stage_and_validate_artifact_blocking(
@@ -870,7 +874,14 @@ impl HotReloadController {
                         |lease| mount_guard.staged_lease = Some(lease),
                         || mount_guard.resolver_registered = true,
                     )?;
-                Ok::<_, HotReloadError>((mount_guard, staged, artifact_kind, resolved, prepared))
+                Ok::<_, HotReloadError>((
+                    mount_guard,
+                    staged,
+                    artifact_kind,
+                    resolved,
+                    prepared,
+                    op_guard,
+                ))
             })
             .await
             .map_err(|join_err| HotReloadError::SpawnFailed {
@@ -1041,8 +1052,12 @@ impl HotReloadController {
         let config_for_blocking = config.clone();
         let inject_for_blocking = inject.clone();
 
-        let (mut reload_guard, staged, artifact_kind, resolved, prepared) =
+        let (mut reload_guard, staged, artifact_kind, resolved, prepared, op_guard) =
             tokio::task::spawn_blocking(move || {
+                // Keep `op_guard` declared before `reload_guard` (and last in the `Ok` tuple) so
+                // error/panic unwinds and cancelled-future tuple drops always run
+                // `ReloadCancelGuard::drop` and drop staged/prepared state before releasing permits.
+                let op_guard = op_guard;
                 let mut reload_guard = reload_guard;
                 let (staged, artifact_kind, resolved, prepared) =
                     stage_and_validate_artifact_blocking(
@@ -1066,7 +1081,14 @@ impl HotReloadController {
                         |lease| reload_guard.new_staged_lease = Some(lease),
                         || reload_guard.resolver_touched = true,
                     )?;
-                Ok::<_, HotReloadError>((reload_guard, staged, artifact_kind, resolved, prepared))
+                Ok::<_, HotReloadError>((
+                    reload_guard,
+                    staged,
+                    artifact_kind,
+                    resolved,
+                    prepared,
+                    op_guard,
+                ))
             })
             .await
             .map_err(|join_err| HotReloadError::SpawnFailed {
