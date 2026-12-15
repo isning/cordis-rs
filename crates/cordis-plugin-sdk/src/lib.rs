@@ -4579,6 +4579,209 @@ impl Context {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn emit_wire_serde(
+        &self,
+        event_name: &str,
+        scoped: bool,
+        codec: WireCodec,
+        payload: Vec<u8>,
+    ) -> PluginResult {
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, .. } => {
+                let routing = if scoped {
+                    cordis_core::event::Routing::Scoped(inner.scope())
+                } else {
+                    cordis_core::event::Routing::Unscoped
+                };
+                let wire_payload = cordis_core::event::OpaqueWirePayload {
+                    codec: codec.to_bit(),
+                    bytes: cordis_core::event::WireBytes::Owned(Arc::new(payload)),
+                    origin_tag: None,
+                };
+                inner
+                    .emit_wire(event_name, routing, wire_payload)
+                    .await
+                    .map_err(map_wire_dispatch_error)
+            }
+            ContextBackend::Stabby(host) => {
+                let Some(vtable) = (unsafe { host_vtable(host) }) else {
+                    return Err(PluginError::with_code(
+                        "cordis/invalid-host",
+                        "null host vtable",
+                    ));
+                };
+                abi_status_to_result(
+                    (vtable.emit_event)(
+                        host.host_data,
+                        event_name.as_ptr(),
+                        event_name.len(),
+                        u8::from(scoped),
+                        codec.to_abi_tag(),
+                        payload.as_ptr(),
+                        payload.len(),
+                        0u8,
+                        0u64,
+                    )
+                    .await,
+                )
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn query_wire_serde<Out: serde::de::DeserializeOwned>(
+        &self,
+        event_name: &str,
+        scoped: bool,
+        codec: WireCodec,
+        payload: Vec<u8>,
+    ) -> PluginResult<event::QueryOutcome<Out>> {
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, .. } => {
+                let routing = if scoped {
+                    cordis_core::event::Routing::Scoped(inner.scope())
+                } else {
+                    cordis_core::event::Routing::Unscoped
+                };
+                let wire_payload = cordis_core::event::OpaqueWirePayload {
+                    codec: codec.to_bit(),
+                    bytes: cordis_core::event::WireBytes::Owned(Arc::new(payload)),
+                    origin_tag: None,
+                };
+                match inner
+                    .query_wire(event_name, routing, wire_payload)
+                    .await
+                    .map_err(map_wire_dispatch_error)?
+                {
+                    cordis_core::event::QueryOutcome::Answer(out) => {
+                        let out_codec = WireCodec::select_from_mask(out.codec).ok_or_else(|| {
+                            PluginError::with_code(
+                                "cordis/codec-unsupported",
+                                format!("unsupported wire response codec mask {}", out.codec),
+                            )
+                        })?;
+                        let decoded =
+                            decode_serde_event(out_codec.to_abi_tag(), out.bytes.as_slice())?;
+                        Ok(event::QueryOutcome::Answer(decoded))
+                    }
+                    cordis_core::event::QueryOutcome::Miss => Ok(event::QueryOutcome::Miss),
+                }
+            }
+            ContextBackend::Stabby(host) => {
+                let Some(vtable) = (unsafe { host_vtable(host) }) else {
+                    return Err(PluginError::with_code(
+                        "cordis/invalid-host",
+                        "null host vtable",
+                    ));
+                };
+                match abi_bytes_to_raw(
+                    (vtable.query_event)(
+                        host.host_data,
+                        event_name.as_ptr(),
+                        event_name.len(),
+                        u8::from(scoped),
+                        codec.to_abi_tag(),
+                        payload.as_ptr(),
+                        payload.len(),
+                        0u8,
+                        0u64,
+                    )
+                    .await,
+                )? {
+                    Some((resp_codec, owned)) => {
+                        let out_codec = WireCodec::from_abi_tag(resp_codec).ok_or_else(|| {
+                            PluginError::with_code(
+                                "cordis/codec-unsupported",
+                                format!("unsupported wire response codec tag {resp_codec}"),
+                            )
+                        })?;
+                        let decoded =
+                            decode_serde_event(out_codec.to_abi_tag(), owned.as_slice())?;
+                        Ok(event::QueryOutcome::Answer(decoded))
+                    }
+                    None => Ok(event::QueryOutcome::Miss),
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn waterfall_wire_serde<Out: serde::de::DeserializeOwned>(
+        &self,
+        event_name: &str,
+        scoped: bool,
+        codec: WireCodec,
+        payload: Vec<u8>,
+    ) -> PluginResult<Out> {
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, .. } => {
+                let routing = if scoped {
+                    cordis_core::event::Routing::Scoped(inner.scope())
+                } else {
+                    cordis_core::event::Routing::Unscoped
+                };
+                let wire_payload = cordis_core::event::OpaqueWirePayload {
+                    codec: codec.to_bit(),
+                    bytes: cordis_core::event::WireBytes::Owned(Arc::new(payload)),
+                    origin_tag: None,
+                };
+                let out = inner
+                    .waterfall_wire(event_name, routing, wire_payload, |p| async move {
+                        Ok::<_, std::convert::Infallible>(p)
+                    })
+                    .await
+                    .map_err(map_wire_dispatch_error)?;
+                let out_codec = WireCodec::select_from_mask(out.codec).ok_or_else(|| {
+                    PluginError::with_code(
+                        "cordis/codec-unsupported",
+                        format!("unsupported wire response codec mask {}", out.codec),
+                    )
+                })?;
+                decode_serde_event(out_codec.to_abi_tag(), out.bytes.as_slice())
+            }
+            ContextBackend::Stabby(host) => {
+                let Some(vtable) = (unsafe { host_vtable(host) }) else {
+                    return Err(PluginError::with_code(
+                        "cordis/invalid-host",
+                        "null host vtable",
+                    ));
+                };
+                match abi_bytes_to_raw(
+                    (vtable.waterfall_event)(
+                        host.host_data,
+                        event_name.as_ptr(),
+                        event_name.len(),
+                        u8::from(scoped),
+                        codec.to_abi_tag(),
+                        payload.as_ptr(),
+                        payload.len(),
+                        0u8,
+                        0u64,
+                    )
+                    .await,
+                )? {
+                    Some((resp_codec, owned)) => {
+                        let out_codec = WireCodec::from_abi_tag(resp_codec).ok_or_else(|| {
+                            PluginError::with_code(
+                                "cordis/codec-unsupported",
+                                format!("unsupported wire response codec tag {resp_codec}"),
+                            )
+                        })?;
+                        decode_serde_event(out_codec.to_abi_tag(), owned.as_slice())
+                    }
+                    None => Err(PluginError::with_code(
+                        "cordis/event-miss",
+                        "waterfall returned miss",
+                    )),
+                }
+            }
+        }
+    }
+
     /// Emits a cross-boundary notification event (`Observer` listeners) with
     /// codec negotiation and a single `CBOR`/`JSON` fallback retry.
     #[cfg(not(target_arch = "wasm32"))]
@@ -4591,8 +4794,8 @@ impl Context {
             let args = &args;
             async move {
                 let wire_codec = wire_codec_from_abi_tag(codec)?;
-                let payload = AlignedBytes16::from_vec(encode_serde_event(codec, args)?);
-                self.emit_wire_tagged(E::NAME, scoped, wire_codec, payload, None)
+                let payload = encode_serde_event(codec, args)?;
+                self.emit_wire_serde(E::NAME, scoped, wire_codec, payload)
                     .await
             }
         })
@@ -4659,18 +4862,9 @@ impl Context {
             let args = &args;
             async move {
                 let wire_codec = wire_codec_from_abi_tag(codec)?;
-                let payload = AlignedBytes16::from_vec(encode_serde_event(codec, args)?);
-                match self
-                    .query_wire_tagged(E::NAME, scoped, wire_codec, payload, None)
-                    .await?
-                {
-                    Some((resp_codec, aligned)) => {
-                        let out: E::Output =
-                            decode_serde_event(resp_codec.to_abi_tag(), aligned.as_slice())?;
-                        Ok(event::QueryOutcome::Answer(out))
-                    }
-                    None => Ok(event::QueryOutcome::Miss),
-                }
+                let payload = encode_serde_event(codec, args)?;
+                self.query_wire_serde(E::NAME, scoped, wire_codec, payload)
+                    .await
             }
         })
         .await
@@ -4690,11 +4884,9 @@ impl Context {
             let args = &args;
             async move {
                 let wire_codec = wire_codec_from_abi_tag(codec)?;
-                let payload = AlignedBytes16::from_vec(encode_serde_event(codec, args)?);
-                let (resp_codec, aligned) = self
-                    .waterfall_wire_tagged(E::NAME, scoped, wire_codec, payload, None)
-                    .await?;
-                decode_serde_event(resp_codec.to_abi_tag(), aligned.as_slice())
+                let payload = encode_serde_event(codec, args)?;
+                self.waterfall_wire_serde(E::NAME, scoped, wire_codec, payload)
+                    .await
             }
         })
         .await
@@ -5395,12 +5587,12 @@ pub(crate) fn abi_status_to_result(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn abi_bytes_to_aligned(
+fn abi_bytes_to_raw(
     res: cordis_plugin_abi::stabby_v1::AbiBytesResult,
-) -> PluginResult<Option<(u8, AlignedBytes16)>> {
+) -> PluginResult<Option<(u8, cordis_plugin_abi::stabby_v1::AbiOwnedBytes)>> {
     match res {
         cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok { codec, payload } => {
-            Ok(Some((codec, AlignedBytes16::from_abi_owned_bytes(payload))))
+            Ok(Some((codec, payload)))
         }
         cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss => Ok(None),
         cordis_plugin_abi::stabby_v1::AbiBytesResult::Err { code, message } => {
@@ -5410,6 +5602,14 @@ pub(crate) fn abi_bytes_to_aligned(
             Err(PluginError::with_code("cordis/panic", diagnostic.as_str()))
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn abi_bytes_to_aligned(
+    res: cordis_plugin_abi::stabby_v1::AbiBytesResult,
+) -> PluginResult<Option<(u8, AlignedBytes16)>> {
+    Ok(abi_bytes_to_raw(res)?
+        .map(|(codec, payload)| (codec, AlignedBytes16::from_abi_owned_bytes(payload))))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

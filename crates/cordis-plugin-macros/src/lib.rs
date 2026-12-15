@@ -2998,11 +2998,14 @@ fn expand_cordis_service(
                         };
                         #sync_ffi_err_handler
                     }
-                    unsafe {
-                        <#ret_ty as ::cordis_plugin_sdk::CordisFfiTransfer>::from_abi(
-                            __cordis_out.assume_init()
-                        )
-                    }
+                    ::cordis_plugin_sdk::__private::with_stream_consumer_context(
+                        self.consumer_ctx.clone(),
+                        || unsafe {
+                            <#ret_ty as ::cordis_plugin_sdk::CordisFfiTransfer>::from_abi(
+                                __cordis_out.assume_init()
+                            )
+                        },
+                    )
                 }
             });
         }
