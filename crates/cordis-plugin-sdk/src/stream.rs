@@ -116,7 +116,10 @@ impl<T> NativeBoundedQueue<T> {
     /// Sends one item, awaiting credit if exhausted.
     pub async fn send(&self, item: T) -> PluginResult<()> {
         loop {
-            let notified = {
+            let notified = self.notify_tx.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
                 let mut st = self.state.lock();
                 if st.closed {
                     return Err(PluginError::with_status(
@@ -131,8 +134,7 @@ impl<T> NativeBoundedQueue<T> {
                     self.notify_rx.notify_one();
                     return Ok(());
                 }
-                self.notify_tx.notified()
-            };
+            }
             notified.await;
         }
     }
@@ -140,7 +142,10 @@ impl<T> NativeBoundedQueue<T> {
     /// Receives the next item, returning `Ok(None)` on clean EOF.
     pub async fn recv(&self) -> PluginResult<Option<T>> {
         loop {
-            let notified = {
+            let notified = self.notify_rx.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
                 let mut st = self.state.lock();
                 if let Some(item) = st.items.pop_front() {
                     return Ok(Some(item));
@@ -148,8 +153,7 @@ impl<T> NativeBoundedQueue<T> {
                 if st.closed {
                     return Ok(None);
                 }
-                self.notify_rx.notified()
-            };
+            }
             notified.await;
         }
     }

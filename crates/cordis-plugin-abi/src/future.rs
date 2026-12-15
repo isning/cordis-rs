@@ -189,9 +189,9 @@ static RAW_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
     raw_waker_drop,
 );
 
-enum FutureState<F> {
-    Active(F),
-    Completed,
+struct PinnedFutureSlot<F> {
+    completed: bool,
+    fut: core::mem::ManuallyDrop<F>,
 }
 
 /// Single FFI-safe boxed future returning [`AbiOutcome<T>`].
@@ -224,32 +224,31 @@ impl<T: Send + stabby::IStable + 'static> AbiFuture<T> {
             if data.is_null() {
                 return AbiPoll::Ready(AbiOutcome::Err(AbiError::polled_after_completion()));
             }
-            // SAFETY: `data` points to a heap-allocated `FutureState<F>` owned by
+            // SAFETY: `data` points to a heap-allocated `PinnedFutureSlot<F>` owned by
             // `AbiFuture<T>`, pinned in place for its entire lifetime.
-            let state = unsafe { &mut *(data as *mut FutureState<F>) };
-            let waker = ffi_waker.into_std_waker();
+            let state = unsafe { &mut *data.cast::<PinnedFutureSlot<F>>() };
+            if state.completed {
+                return AbiPoll::Ready(AbiOutcome::Err(AbiError::polled_after_completion()));
+            }
 
-            let result = match state {
-                FutureState::Completed => {
-                    return AbiPoll::Ready(AbiOutcome::Err(AbiError::polled_after_completion()));
-                }
-                FutureState::Active(fut) => {
-                    let mut cx = TaskContext::from_waker(&waker);
-                    catch_unwind(AssertUnwindSafe(|| {
-                        // SAFETY: `state` lives in a `Box` and is never moved until dropped.
-                        let pinned = unsafe { Pin::new_unchecked(fut) };
-                        pinned.poll(&mut cx)
-                    }))
-                }
-            };
+            let waker = ffi_waker.into_std_waker();
+            let mut cx = TaskContext::from_waker(&waker);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                // SAFETY: `state` lives in a `Box` and is never moved until dropped.
+                let pinned = unsafe { Pin::new_unchecked(&mut *state.fut) };
+                pinned.poll(&mut cx)
+            }));
 
             match result {
                 Ok(Poll::Pending) => AbiPoll::Pending,
                 Ok(Poll::Ready(outcome)) => {
-                    // Transition to `Completed` and drop the inner future inside
-                    // `catch_unwind` so a panicking future `Drop` never unwinds.
+                    // Mark completed BEFORE dropping `fut` so a panicking `F::drop`
+                    // can never leave the slot pollable or trigger a double-drop.
+                    state.completed = true;
                     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                        *state = FutureState::Completed;
+                        // SAFETY: `state.completed` was false and is now true, so `fut`
+                        // is dropped at most once and never accessed again.
+                        unsafe { core::mem::ManuallyDrop::drop(&mut state.fut) };
                     })) {
                         drop_panic_payload(payload);
                     }
@@ -257,8 +256,11 @@ impl<T: Send + stabby::IStable + 'static> AbiFuture<T> {
                 }
                 Err(payload) => {
                     let msg = normalize_and_drop_panic(payload);
+                    state.completed = true;
                     if let Err(drop_err) = catch_unwind(AssertUnwindSafe(|| {
-                        *state = FutureState::Completed;
+                        // SAFETY: `state.completed` was false and is now true, so `fut`
+                        // is dropped at most once and never accessed again.
+                        unsafe { core::mem::ManuallyDrop::drop(&mut state.fut) };
                     })) {
                         drop_panic_payload(drop_err);
                     }
@@ -271,15 +273,24 @@ impl<T: Send + stabby::IStable + 'static> AbiFuture<T> {
             if data.is_null() {
                 return;
             }
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                // SAFETY: `data` was allocated by `Box::into_raw(Box::new(FutureState::Active(future)))`.
-                unsafe { drop(Box::from_raw(data as *mut FutureState<F>)) };
-            })) {
-                drop_panic_payload(payload);
+            // SAFETY: `data` was allocated by `Box::into_raw(Box::new(PinnedFutureSlot { ... }))`.
+            let mut boxed = unsafe { Box::from_raw(data.cast::<PinnedFutureSlot<F>>()) };
+            if !boxed.completed {
+                boxed.completed = true;
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                    // SAFETY: `boxed.completed` was false and is now true, so `fut`
+                    // is dropped at most once; `boxed` itself deallocates cleanly after.
+                    unsafe { core::mem::ManuallyDrop::drop(&mut boxed.fut) };
+                })) {
+                    drop_panic_payload(payload);
+                }
             }
         }
 
-        let boxed = Box::into_raw(Box::new(FutureState::Active(future))) as *mut c_void;
+        let boxed = Box::into_raw(Box::new(PinnedFutureSlot {
+            completed: false,
+            fut: core::mem::ManuallyDrop::new(future),
+        })) as *mut c_void;
         Self {
             data: boxed,
             poll_fn: poll_impl::<T, F>,

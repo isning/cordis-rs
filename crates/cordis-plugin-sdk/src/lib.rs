@@ -360,6 +360,263 @@ mod tests {
             assert!(res.is_err(), "blocked send should fail once rx is dropped");
         });
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stabby_spawn_task_abort_cancels_task_cleanly() {
+        use core::ffi::c_void;
+        use cordis_plugin_abi::bytes::AbiStr;
+        use cordis_plugin_abi::future::AbiFuture;
+        use cordis_plugin_abi::stabby_v1::{
+            AbiEnvelope, AbiHostContext, AbiHostVtable, AbiNativeServiceLease, AbiOwnedPtr,
+            AbiRealmMapping, AbiStreamPair, AbiTypeReport, EventCallbackFn, PortableDispatchFn,
+            WirePrefixCallbackFn,
+        };
+        use cordis_plugin_abi::v1::{AbiError, AbiOutcome, ContractFingerprint};
+
+        extern "C" fn stub_spawn_task(
+            _host_data: *mut c_void,
+            future: AbiFuture<()>,
+        ) -> AbiOutcome<()> {
+            tokio::spawn(async move {
+                let _ = future.await;
+            });
+            AbiOutcome::Ok(())
+        }
+        extern "C" fn stub_clone_host(host_data: *mut c_void) -> *mut c_void {
+            host_data
+        }
+        extern "C" fn stub_drop_host(_host_data: *mut c_void) {}
+        extern "C" fn stub_register_effect(
+            _: *mut c_void,
+            _: extern "C" fn(*mut c_void),
+            _: AbiOwnedPtr,
+        ) -> AbiOutcome<()> {
+            AbiOutcome::Ok(())
+        }
+        extern "C" fn stub_register_async_effect(
+            _: *mut c_void,
+            _: extern "C" fn(*mut c_void) -> AbiFuture<()>,
+            _: AbiOwnedPtr,
+        ) -> AbiOutcome<()> {
+            AbiOutcome::Ok(())
+        }
+        extern "C" fn stub_provide_service(
+            _: *mut c_void,
+            _: AbiStr,
+            _: ContractFingerprint,
+            _: cordis_plugin_abi::stabby_v1::stabby::option::Option<AbiTypeReport>,
+            _: AbiOwnedPtr,
+            _: CodecMask,
+            _: AbiOwnedPtr,
+            _: Option<PortableDispatchFn>,
+        ) -> AbiOutcome<u64> {
+            AbiOutcome::Ok(1)
+        }
+        extern "C" fn stub_unpublish_service(_: *mut c_void, _: u64) -> AbiOutcome<()> {
+            AbiOutcome::Ok(())
+        }
+        extern "C" fn stub_lookup_native(
+            _: *mut c_void,
+            _: AbiStr,
+            _: AbiTypeReport,
+        ) -> AbiOutcome<AbiNativeServiceLease> {
+            AbiOutcome::Err(AbiError::new(AbiStatusCode::NotFound, "not-found", "unused"))
+        }
+        extern "C" fn stub_codec_mask(_: *mut c_void, _: AbiStr) -> CodecMask {
+            CodecMask::EMPTY
+        }
+        extern "C" fn stub_call_portable(
+            _: *mut c_void,
+            _: AbiStr,
+            _: ContractFingerprint,
+            _: WireCodec,
+            _: AbiStr,
+            _: AbiBytes,
+        ) -> AbiFuture<AbiEnvelope> {
+            AbiFuture::err(AbiError::new(AbiStatusCode::Unavailable, "unused", "unused"))
+        }
+        extern "C" fn stub_register_event(
+            _: *mut c_void,
+            _: AbiStr,
+            _: u8,
+            _: u8,
+            _: CodecMask,
+            _: AbiOwnedPtr,
+            _: EventCallbackFn,
+        ) -> AbiOutcome<u64> {
+            AbiOutcome::Ok(1)
+        }
+        extern "C" fn stub_on_wire_prefix(
+            _: *mut c_void,
+            _: AbiStr,
+            _: u8,
+            _: CodecMask,
+            _: AbiOwnedPtr,
+            _: WirePrefixCallbackFn,
+        ) -> AbiOutcome<u64> {
+            AbiOutcome::Ok(1)
+        }
+        extern "C" fn stub_emit(
+            _: *mut c_void,
+            _: AbiStr,
+            _: bool,
+            _: WireCodec,
+            _: AbiBytes,
+            _: cordis_plugin_abi::stabby_v1::stabby::option::Option<u64>,
+        ) -> AbiFuture<()> {
+            AbiFuture::ok(())
+        }
+        extern "C" fn stub_query(
+            _: *mut c_void,
+            _: AbiStr,
+            _: bool,
+            _: WireCodec,
+            _: AbiBytes,
+            _: cordis_plugin_abi::stabby_v1::stabby::option::Option<u64>,
+        ) -> AbiFuture<cordis_plugin_abi::stabby_v1::stabby::option::Option<AbiEnvelope>> {
+            AbiFuture::ok(cordis_plugin_abi::stabby_v1::stabby::option::Option::None())
+        }
+        extern "C" fn stub_waterfall(
+            _: *mut c_void,
+            _: AbiStr,
+            _: bool,
+            _: WireCodec,
+            _: AbiBytes,
+            _: cordis_plugin_abi::stabby_v1::stabby::option::Option<u64>,
+        ) -> AbiFuture<AbiEnvelope> {
+            AbiFuture::err(AbiError::new(AbiStatusCode::Unavailable, "unused", "unused"))
+        }
+        extern "C" fn stub_u64(_: *mut c_void) -> AbiOutcome<u64> {
+            AbiOutcome::Ok(1)
+        }
+        extern "C" fn stub_with_iso(_: *mut c_void, _: AbiStr) -> AbiOutcome<*mut c_void> {
+            AbiOutcome::Ok(core::ptr::null_mut())
+        }
+        extern "C" fn stub_with_realms(
+            _: *mut c_void,
+            _: cordis_plugin_abi::stabby_v1::stabby::vec::Vec<AbiRealmMapping>,
+        ) -> AbiOutcome<*mut c_void> {
+            AbiOutcome::Ok(core::ptr::null_mut())
+        }
+        extern "C" fn stub_with_scope(_: *mut c_void) -> AbiOutcome<*mut c_void> {
+            AbiOutcome::Ok(core::ptr::null_mut())
+        }
+        extern "C" fn stub_drop_handle(_: *mut c_void, _: u8, _: u64) {}
+        extern "C" fn stub_log(_: *mut c_void, _: u8, _: AbiStr, _: AbiStr) {}
+        extern "C" fn stub_caller_id(
+            _: *mut c_void,
+        ) -> AbiOutcome<cordis_plugin_abi::stabby_v1::stabby::option::Option<AbiStr>> {
+            AbiOutcome::Ok(cordis_plugin_abi::stabby_v1::stabby::option::Option::None())
+        }
+        extern "C" fn stub_caller_perm(_: *mut c_void, _: AbiStr) -> bool {
+            false
+        }
+        extern "C" fn stub_container_dir(_: *mut c_void, _: u8) -> AbiOutcome<AbiStr> {
+            AbiOutcome::Err(AbiError::new(AbiStatusCode::Unavailable, "unused", "unused"))
+        }
+        extern "C" fn stub_stream_open(_: *mut c_void, _: u32) -> AbiOutcome<AbiStreamPair> {
+            AbiOutcome::Err(AbiError::new(AbiStatusCode::Unavailable, "unused", "unused"))
+        }
+        extern "C" fn stub_stream_send(
+            _: *mut c_void,
+            _: u64,
+            _: WireCodec,
+            _: AbiBytes,
+        ) -> AbiFuture<()> {
+            AbiFuture::ok(())
+        }
+        extern "C" fn stub_stream_recv(
+            _: *mut c_void,
+            _: u64,
+        ) -> AbiFuture<cordis_plugin_abi::stabby_v1::stabby::option::Option<AbiEnvelope>> {
+            AbiFuture::ok(cordis_plugin_abi::stabby_v1::stabby::option::Option::None())
+        }
+        extern "C" fn stub_stream_grant(_: *mut c_void, _: u64, _: u32) -> AbiOutcome<()> {
+            AbiOutcome::Ok(())
+        }
+        extern "C" fn stub_stream_close(_: *mut c_void, _: u64) -> AbiOutcome<()> {
+            AbiOutcome::Ok(())
+        }
+
+        static VTABLE: AbiHostVtable = AbiHostVtable {
+            register_effect: stub_register_effect,
+            register_async_effect: stub_register_async_effect,
+            spawn_task: stub_spawn_task,
+            provide_service: stub_provide_service,
+            unpublish_service: stub_unpublish_service,
+            lookup_native_service: stub_lookup_native,
+            portable_service_codec_mask: stub_codec_mask,
+            call_portable_service: stub_call_portable,
+            register_event_listener: stub_register_event,
+            event_codec_mask: stub_codec_mask,
+            on_wire_prefix: stub_on_wire_prefix,
+            emit_event: stub_emit,
+            query_event: stub_query,
+            waterfall_event: stub_waterfall,
+            new_service_realm: stub_u64,
+            with_isolated_service: stub_with_iso,
+            with_service_realms: stub_with_realms,
+            scope: stub_u64,
+            with_child_scope: stub_with_scope,
+            drop_handle: stub_drop_handle,
+            log: stub_log,
+            clone_host: stub_clone_host,
+            drop_host: stub_drop_host,
+            caller_plugin_id: stub_caller_id,
+            caller_has_permission: stub_caller_perm,
+            container_dir: stub_container_dir,
+            stream_open: stub_stream_open,
+            stream_send: stub_stream_send,
+            stream_recv: stub_stream_recv,
+            stream_grant: stub_stream_grant,
+            stream_close: stub_stream_close,
+        };
+
+        struct DropObserverFuture {
+            dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Future for DropObserverFuture {
+            type Output = u32;
+            fn poll(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+                Poll::Pending
+            }
+        }
+        impl Drop for DropObserverFuture {
+            fn drop(&mut self) {
+                self.dropped.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut dummy: u8 = 0;
+            let host = AbiHostContext {
+                host_data: (&raw mut dummy).cast::<c_void>(),
+                vtable: &VTABLE,
+            };
+            let ctx = Context::from_stabby(host);
+            let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let handle = ctx
+                .spawn_task(DropObserverFuture {
+                    dropped: std::sync::Arc::clone(&dropped),
+                })
+                .expect("spawn_task should succeed");
+
+            tokio::task::yield_now().await;
+            assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+
+            handle.abort();
+            let joined = tokio::time::timeout(std::time::Duration::from_secs(2), handle.join())
+                .await
+                .expect("aborted Stabby task did not complete in time");
+            assert_eq!(joined, None);
+            assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        });
+    }
 }
 
 /// Internal mutex abstraction: uses `parking_lot::Mutex` when compiled with

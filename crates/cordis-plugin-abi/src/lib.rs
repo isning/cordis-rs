@@ -508,6 +508,51 @@ mod tests {
         }
 
         #[test]
+        fn abi_future_panicking_drop_on_completion_is_never_double_dropped() {
+            struct PanicDropOnReady {
+                drop_count: Arc<AtomicUsize>,
+            }
+            impl Future for PanicDropOnReady {
+                type Output = AbiOutcome<u32>;
+                fn poll(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+                    Poll::Ready(AbiOutcome::Ok(7))
+                }
+            }
+            impl Drop for PanicDropOnReady {
+                fn drop(&mut self) {
+                    self.drop_count.fetch_add(1, Ordering::SeqCst);
+                    panic!("drop panicked after completion");
+                }
+            }
+
+            let drop_count = Arc::new(AtomicUsize::new(0));
+            let mut fut = AbiFuture::new(PanicDropOnReady {
+                drop_count: Arc::clone(&drop_count),
+            });
+            let mut cx = TaskContext::from_waker(Waker::noop());
+
+            // First poll completes and drops inner future once (drop panic is contained).
+            assert_eq!(
+                Pin::new(&mut fut).poll(&mut cx),
+                Poll::Ready(AbiOutcome::Ok(7))
+            );
+            assert_eq!(drop_count.load(Ordering::SeqCst), 1);
+
+            // Re-poll after completion sees `completed == true` (never polls dropped future).
+            match Pin::new(&mut fut).poll(&mut cx) {
+                Poll::Ready(AbiOutcome::Err(err)) => {
+                    assert_eq!(err.status, AbiStatusCode::PolledAfterCompletion);
+                }
+                other => panic!("expected PolledAfterCompletion, got {other:?}"),
+            }
+            assert_eq!(drop_count.load(Ordering::SeqCst), 1);
+
+            // Dropping the `AbiFuture` itself must never double-drop `PanicDropOnReady`.
+            drop(fut);
+            assert_eq!(drop_count.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
         fn abi_owned_ptr_raii_drop_and_panic_containment() {
             struct DropFlag(Arc<AtomicBool>);
             impl Drop for DropFlag {

@@ -13,6 +13,8 @@ use core::marker::PhantomData;
 use core::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cordis_permissions_contract::ContainerDirKind;
@@ -162,11 +164,9 @@ impl<S: CordisService> ServicePublicationHandle<S> {
                         if let Ok(existing) =
                             boxed.downcast::<cordis_core::service::ServicePublication<S>>()
                         {
-                            existing
-                                .set(Arc::new(service))
-                                .map_err(|e| ServiceError::new(e.to_string()))?;
+                            let res = existing.set(Arc::new(service));
                             *guard = Some(StaticPublicationSlot::Direct(existing));
-                            return Ok(());
+                            return res.map_err(|e| ServiceError::new(e.to_string()));
                         }
                         *guard = Some(provide_static_slot(ctx, service)?);
                         Ok(())
@@ -401,7 +401,10 @@ impl Drop for ScopeBackend {
 enum TaskCancel {
     #[cfg(feature = "host-static")]
     Tokio(tokio::task::AbortHandle),
-    None,
+    Stabby {
+        flag: Arc<AtomicBool>,
+        notify: Arc<tokio::sync::Notify>,
+    },
 }
 
 /// Handle to a background task spawned via [`Context::spawn_task`].
@@ -428,7 +431,10 @@ impl<T> TaskHandle<T> {
         match &self.cancel {
             #[cfg(feature = "host-static")]
             TaskCancel::Tokio(handle) => handle.abort(),
-            TaskCancel::None => {}
+            TaskCancel::Stabby { flag, notify } => {
+                flag.store(true, Ordering::Release);
+                notify.notify_waiters();
+            }
         }
     }
 }
@@ -1220,9 +1226,24 @@ impl Context {
                         "null AbiHostContext",
                     ));
                 }
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                let cancel_notify = Arc::new(tokio::sync::Notify::new());
+                let flag_in_fut = Arc::clone(&cancel_flag);
+                let notify_in_fut = Arc::clone(&cancel_notify);
                 let abi_fut = cordis_plugin_abi::future::AbiFuture::new(async move {
-                    let out = fut.await;
-                    let _ = tx.send(Some(out));
+                    let notified = notify_in_fut.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if flag_in_fut.load(Ordering::Acquire) {
+                        return AbiOutcome::Ok(());
+                    }
+                    tokio::select! {
+                        biased;
+                        () = &mut notified => {}
+                        out = fut => {
+                            let _ = tx.send(Some(out));
+                        }
+                    }
                     AbiOutcome::Ok(())
                 });
                 // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
@@ -1230,7 +1251,10 @@ impl Context {
                 match (vt.spawn_task)(host.host_data, abi_fut) {
                     AbiOutcome::Ok(()) => Ok(TaskHandle {
                         rx,
-                        cancel: TaskCancel::None,
+                        cancel: TaskCancel::Stabby {
+                            flag: cancel_flag,
+                            notify: cancel_notify,
+                        },
                     }),
                     AbiOutcome::Err(e) => Err(PluginError::from(e)),
                     AbiOutcome::Panicked(diag) => Err(PluginError::new(format!(
