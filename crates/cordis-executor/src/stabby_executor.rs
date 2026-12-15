@@ -2202,17 +2202,18 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         ctx: &cordis_core::Context,
         rx_handle: u64,
     ) -> DynFuture<'static, AbiBytesResult> {
-        let ctx = ctx.clone();
-        into_bytes_future(async move {
-            let fctx = match ForeignContext::try_new(ctx) {
-                Ok(f) => f,
-                Err(_) => {
-                    return AbiBytesResult::Err {
+        let fctx = match ForeignContext::try_new(ctx.clone()) {
+            Ok(f) => f,
+            Err(_) => {
+                return into_bytes_future(async {
+                    AbiBytesResult::Err {
                         code: StabbyString::from("cordis/stale-generation".to_owned()),
                         message: StabbyString::from("plugin generation is closed".to_owned()),
-                    };
-                }
-            };
+                    }
+                });
+            }
+        };
+        into_bytes_future(async move {
             if fctx.validate().is_err() {
                 return AbiBytesResult::Err {
                     code: StabbyString::from("cordis/stale-generation".to_owned()),

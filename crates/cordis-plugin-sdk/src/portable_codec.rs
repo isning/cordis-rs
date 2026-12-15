@@ -20,7 +20,7 @@ const MAX_CBOR_DEPTH: usize = 64;
 /// Maximum allowed nesting depth for postcard decoding.
 const MAX_POSTCARD_DEPTH: usize = 64;
 
-fn check_payload_size(bytes: &[u8]) -> Result<(), PluginError> {
+pub(crate) fn check_payload_size(bytes: &[u8]) -> Result<(), PluginError> {
     if bytes.len() > MAX_PORTABLE_PAYLOAD_BYTES {
         return Err(PluginError::with_code(
             "cordis/payload-too-large",

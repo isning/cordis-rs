@@ -5103,7 +5103,12 @@ impl Context {
                     .map_err(|e| PluginError::with_code("cordis/event-dispatch", e.to_string()))?
                 {
                     cordis_core::event::QueryOutcome::Answer(out) => {
-                        let out_codec = WireCodec::select_from_mask(out.codec).unwrap_or(codec);
+                        let out_codec = WireCodec::select_from_mask(out.codec).ok_or_else(|| {
+                            PluginError::with_code(
+                                "cordis/codec-unsupported",
+                                format!("unsupported wire response codec mask {}", out.codec),
+                            )
+                        })?;
                         Ok(Some((
                             out_codec,
                             AlignedBytes16::from_wire_bytes(out.bytes),
@@ -5136,10 +5141,18 @@ impl Context {
                     cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
                         codec: resp_codec,
                         payload,
-                    } => Ok(Some((
-                        WireCodec::from_abi_tag(resp_codec).unwrap_or(codec),
-                        AlignedBytes16::from_abi_owned_bytes(payload),
-                    ))),
+                    } => {
+                        let out_codec = WireCodec::from_abi_tag(resp_codec).ok_or_else(|| {
+                            PluginError::with_code(
+                                "cordis/codec-unsupported",
+                                format!("unsupported wire response codec tag {resp_codec}"),
+                            )
+                        })?;
+                        Ok(Some((
+                            out_codec,
+                            AlignedBytes16::from_abi_owned_bytes(payload),
+                        )))
+                    }
                     cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss => Ok(None),
                     cordis_plugin_abi::stabby_v1::AbiBytesResult::Err { code, message } => {
                         Err(PluginError::with_code(code.as_str(), message.as_str()))
@@ -5194,7 +5207,12 @@ impl Context {
                     })
                     .await
                     .map_err(|e| PluginError::with_code("cordis/event-dispatch", e.to_string()))?;
-                let out_codec = WireCodec::select_from_mask(out.codec).unwrap_or(codec);
+                let out_codec = WireCodec::select_from_mask(out.codec).ok_or_else(|| {
+                    PluginError::with_code(
+                        "cordis/codec-unsupported",
+                        format!("unsupported wire response codec mask {}", out.codec),
+                    )
+                })?;
                 Ok((out_codec, AlignedBytes16::from_wire_bytes(out.bytes)))
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -5221,10 +5239,15 @@ impl Context {
                     cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
                         codec: resp_codec,
                         payload,
-                    } => Ok((
-                        WireCodec::from_abi_tag(resp_codec).unwrap_or(codec),
-                        AlignedBytes16::from_abi_owned_bytes(payload),
-                    )),
+                    } => {
+                        let out_codec = WireCodec::from_abi_tag(resp_codec).ok_or_else(|| {
+                            PluginError::with_code(
+                                "cordis/codec-unsupported",
+                                format!("unsupported wire response codec tag {resp_codec}"),
+                            )
+                        })?;
+                        Ok((out_codec, AlignedBytes16::from_abi_owned_bytes(payload)))
+                    }
                     cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss => Err(
                         PluginError::with_code("cordis/event-miss", "waterfall returned miss"),
                     ),

@@ -100,6 +100,7 @@ fn encode_stream_item<T: CordisPortableCodec + 'static>(
     if TypeId::of::<T>() == TypeId::of::<AlignedBytes16>() {
         // SAFETY: `TypeId` equality guarantees `T` is `AlignedBytes16`.
         let aligned = unsafe { &*(item as *const T as *const AlignedBytes16) };
+        crate::portable_codec::check_payload_size(aligned.as_slice())?;
         return Ok(aligned.clone());
     }
     item.encode_wire(codec)
@@ -112,6 +113,7 @@ fn decode_stream_item<T: CordisPortableCodec + 'static>(
     bytes: AlignedBytes16,
 ) -> PluginResult<T> {
     if TypeId::of::<T>() == TypeId::of::<AlignedBytes16>() {
+        crate::portable_codec::check_payload_size(bytes.as_slice())?;
         let boxed: Box<dyn Any> = Box::new(bytes);
         return boxed
             .downcast::<T>()

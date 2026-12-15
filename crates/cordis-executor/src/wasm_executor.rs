@@ -891,6 +891,39 @@ fn refill_store_quotas<T: EpochDeadlineState>(
     arm_epoch_deadline(store, limits, mirrored_epoch, soft_yield_ticks);
 }
 
+struct RehydrateRestoreGuard<'a> {
+    slot_state: &'a mut WasmSlotState,
+    blueprint: Option<Box<WasmHibernationBlueprint>>,
+}
+
+impl<'a> RehydrateRestoreGuard<'a> {
+    fn bp(&self) -> &WasmHibernationBlueprint {
+        self.blueprint
+            .as_deref()
+            .expect("blueprint present until committed")
+    }
+
+    fn commit_live(mut self, store: Store<WasmStoreState>, bindings: wit_bindings::Plugin) {
+        let bp = self
+            .blueprint
+            .take()
+            .expect("blueprint present until committed");
+        *self.slot_state = WasmSlotState::Live(WasmLiveStore {
+            store,
+            bindings,
+            hibernation_blueprint: Some(bp),
+        });
+    }
+}
+
+impl Drop for RehydrateRestoreGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(bp) = self.blueprint.take() {
+            *self.slot_state = WasmSlotState::Hibernated(bp);
+        }
+    }
+}
+
 async fn ensure_live_component_store<'a>(
     slot_state: &'a mut WasmSlotState,
     slot_id: usize,
@@ -901,56 +934,68 @@ async fn ensure_live_component_store<'a>(
         else {
             unreachable!();
         };
-        let wasi_ctx = match bp.permission_checker.clone() {
-            Some(checker) => crate::wasi_permissions::build_confined_wasi_ctx(checker, &bp.host_env)
-                .map_err(|e| Err(format!("rehydrate wasi ctx failed: {e}")))?,
+        let restore = RehydrateRestoreGuard {
+            slot_state,
+            blueprint: Some(bp),
+        };
+        let wasi_ctx = match restore.bp().permission_checker.clone() {
+            Some(checker) => {
+                crate::wasi_permissions::build_confined_wasi_ctx(checker, &restore.bp().host_env)
+                    .map_err(|e| Err(format!("rehydrate wasi ctx failed: {e}")))?
+            }
             None => WasiCtxBuilder::new().build(),
         };
-        bp.live_stores.fetch_add(1, Ordering::AcqRel);
+        restore.bp().live_stores.fetch_add(1, Ordering::AcqRel);
         let state = WasmStoreState {
-            generation_id: bp.generation_id,
-            context: bp.context.clone(),
-            grants: bp.grants.clone(),
-            live_slot: Weak::clone(&bp.live_slot),
-            retained: Arc::clone(&bp.retained),
+            generation_id: restore.bp().generation_id,
+            context: restore.bp().context.clone(),
+            grants: restore.bp().grants.clone(),
+            live_slot: Weak::clone(&restore.bp().live_slot),
+            retained: Arc::clone(&restore.bp().retained),
             next_listener_id: AtomicU32::new(0),
-            codec_cache: Arc::clone(&bp.codec_cache),
-            next_handle_id: Arc::clone(&bp.next_handle_id),
-            publications: Arc::clone(&bp.publications),
-            open_streams: Arc::clone(&bp.open_streams),
-            stream_cancel: Arc::clone(&bp.stream_cancel),
-            stream_cancelled: Arc::clone(&bp.stream_cancelled),
+            codec_cache: Arc::clone(&restore.bp().codec_cache),
+            next_handle_id: Arc::clone(&restore.bp().next_handle_id),
+            publications: Arc::clone(&restore.bp().publications),
+            open_streams: Arc::clone(&restore.bp().open_streams),
+            stream_cancel: Arc::clone(&restore.bp().stream_cancel),
+            stream_cancelled: Arc::clone(&restore.bp().stream_cancelled),
             realm_handles: SyncMutex::new(HashMap::new()),
             scope_handles: SyncMutex::new(HashMap::new()),
             derived_contexts: SyncMutex::new(HashMap::new()),
-            derived_context_count: Arc::clone(&bp.derived_context_count),
-            live_stores: Arc::clone(&bp.live_stores),
-            limits: bp.limits.clone(),
-            metrics: Arc::clone(&bp.metrics),
-            store_limits: build_store_limits(&bp.limits),
+            derived_context_count: Arc::clone(&restore.bp().derived_context_count),
+            live_stores: Arc::clone(&restore.bp().live_stores),
+            limits: restore.bp().limits.clone(),
+            metrics: Arc::clone(&restore.bp().metrics),
+            store_limits: build_store_limits(&restore.bp().limits),
             wasi_ctx,
             resource_table: ResourceTable::new(),
-            mirrored_epoch: Arc::clone(&bp.mirrored_epoch),
-            soft_yield_ticks: bp.soft_yield_ticks,
+            mirrored_epoch: Arc::clone(&restore.bp().mirrored_epoch),
+            soft_yield_ticks: restore.bp().soft_yield_ticks,
             hard_deadline_epoch: u64::MAX,
-            execution_semaphore: Arc::clone(&bp.execution_semaphore),
+            execution_semaphore: Arc::clone(&restore.bp().execution_semaphore),
         };
-        let mut store = Store::new(&bp.engine, state);
+        let mut store = Store::new(&restore.bp().engine, state);
         store.limiter(|s| &mut s.store_limits);
-        install_dual_threshold_epoch_callback(&mut store, Arc::clone(&bp.mirrored_epoch));
-        apply_store_quotas(&mut store, &bp.limits, &bp.mirrored_epoch, bp.soft_yield_ticks)
-            .map_err(|e| Err(e.to_string()))?;
+        install_dual_threshold_epoch_callback(&mut store, Arc::clone(&restore.bp().mirrored_epoch));
+        apply_store_quotas(
+            &mut store,
+            &restore.bp().limits,
+            &restore.bp().mirrored_epoch,
+            restore.bp().soft_yield_ticks,
+        )
+        .map_err(|e| Err(e.to_string()))?;
 
-        let instance = bp
+        let instance = restore
+            .bp()
             .component_linker
-            .instantiate_async(&mut store, &bp.component)
+            .instantiate_async(&mut store, &restore.bp().component)
             .await
             .map_err(|e| {
-                bp.metrics.record_trap();
+                restore.bp().metrics.record_trap();
                 Err(format!("rehydrate instantiate failed: {e}"))
             })?;
         let bindings = wit_bindings::Plugin::new(&mut store, &instance).map_err(|e| {
-            bp.metrics.record_trap();
+            restore.bp().metrics.record_trap();
             Err(format!("rehydrate bind failed: {e}"))
         })?;
         let Some(rehydrate_export) = find_rehydrate_export(&mut store, &instance) else {
@@ -964,7 +1009,7 @@ async fn ensure_live_component_store<'a>(
                     Ok((Ok(()),)) => Ok(()),
                     Ok((Err(plugin_err),)) => Err(Ok(plugin_err)),
                     Err(trap) => {
-                        bp.metrics.record_trap();
+                        restore.bp().metrics.record_trap();
                         Err(Err(format!("rehydrate trapped: {trap}")))
                     }
                 }
@@ -973,7 +1018,7 @@ async fn ensure_live_component_store<'a>(
                 match with_active_wasm_slot(slot_id, func.call_async(&mut store, ())).await {
                     Ok(()) => Ok(()),
                     Err(trap) => {
-                        bp.metrics.record_trap();
+                        restore.bp().metrics.record_trap();
                         Err(Err(format!("rehydrate trapped: {trap}")))
                     }
                 }
@@ -982,11 +1027,7 @@ async fn ensure_live_component_store<'a>(
         if let Err(err) = rehydrate_res {
             return Err(err);
         }
-        *slot_state = WasmSlotState::Live(WasmLiveStore {
-            store,
-            bindings,
-            hibernation_blueprint: Some(bp),
-        });
+        restore.commit_live(store, bindings);
     }
 
     match slot_state {

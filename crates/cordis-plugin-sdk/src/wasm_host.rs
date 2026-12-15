@@ -323,6 +323,7 @@ pub async fn invoke_service_async(
     method: &str,
     payload: &[u8],
 ) -> PluginResult<(WireCodec, Vec<u8>)> {
+    crate::portable_codec::check_payload_size(payload)?;
     let handler = {
         let map = service_callbacks()
             .lock()
@@ -357,6 +358,7 @@ pub async fn invoke_event_async(
     event_name: &str,
     payload: &[u8],
 ) -> PluginResult<Option<(WireCodec, Vec<u8>)>> {
+    crate::portable_codec::check_payload_size(payload)?;
     let handler = {
         let map = event_callbacks().lock().unwrap_or_else(|e| e.into_inner());
         map.get(&callback_id).cloned()
