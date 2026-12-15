@@ -3654,6 +3654,7 @@ impl Context {
                 let ctx_id = ctx_handle
                     .handle_id()
                     .map_err(|e| SdkRealmMappingError::Invalid(e.to_string()))?;
+                let mut owned_realms = Vec::new();
                 let mut pairs = Vec::new();
                 for (k, r) in realms {
                     let sdk_realm: SdkServiceRealm = r.into();
@@ -3668,9 +3669,11 @@ impl Context {
                         ));
                     }
                     pairs.push((k.into(), id));
+                    owned_realms.push(sdk_realm);
                 }
                 let derived_id = crate::wasm_host::with_service_realms(ctx_id, &pairs)
                     .map_err(|e| SdkRealmMappingError::Invalid(e.to_string()))?;
+                drop(owned_realms);
                 if derived_id == 0 {
                     return Err(SdkRealmMappingError::Invalid(
                         "host returned null derived context".to_owned(),
