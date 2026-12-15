@@ -1360,7 +1360,7 @@ pub struct LightweightJsVm {
     services: HashMap<String, JsFunction>,
     event_handlers: HashMap<String, Vec<JsFunction>>,
     dispose_handlers: Vec<JsFunction>,
-    config: serde_json::Value,
+    cached_config: JsValue,
     permission_checker: Option<Arc<PermissionChecker>>,
     host_service_call: Option<Arc<HostServiceCallFn>>,
     host_event_sink: Option<Arc<HostEventSinkFn>>,
@@ -1395,7 +1395,7 @@ impl LightweightJsVm {
             services: HashMap::new(),
             event_handlers: HashMap::new(),
             dispose_handlers: Vec::new(),
-            config: serde_json::Value::Null,
+            cached_config: JsValue::Null,
             permission_checker: None,
             host_service_call: None,
             host_event_sink: None,
@@ -1447,7 +1447,7 @@ impl LightweightJsVm {
 
     /// Attaches plugin JSON configuration exposed via `ctx.config`.
     pub fn set_config(&mut self, config: serde_json::Value) {
-        self.config = config;
+        self.cached_config = JsValue::from_json(&config);
     }
 
     /// Attaches a host service bridge callback for `ctx.call(name, payload)`.
@@ -1704,7 +1704,7 @@ impl LightweightJsVm {
         if name == "ctx" || name == "cordis" {
             let mut obj = HashMap::new();
             obj.insert("pluginId".to_owned(), JsValue::String(self.plugin_id.clone()));
-            obj.insert("config".to_owned(), JsValue::from_json(&self.config));
+            obj.insert("config".to_owned(), self.cached_config.clone());
             return JsValue::Object(obj);
         }
         for scope in scopes.iter().rev() {
@@ -1716,6 +1716,19 @@ impl LightweightJsVm {
             .get(name)
             .cloned()
             .unwrap_or(JsValue::Undefined)
+    }
+
+    fn get_binding_mut<'a>(
+        scopes: &'a mut [HashMap<String, JsValue>],
+        globals: &'a mut HashMap<String, JsValue>,
+        name: &str,
+    ) -> Option<&'a mut JsValue> {
+        for scope in scopes.iter_mut().rev() {
+            if let Some(val) = scope.get_mut(name) {
+                return Some(val);
+            }
+        }
+        globals.get_mut(name)
     }
 
     fn exec_stmt(
@@ -2191,16 +2204,15 @@ impl LightweightJsVm {
                 for a in args {
                     eval_args.push(self.eval_expr(a, scopes)?);
                 }
-                let mut current = self.get_binding(scopes, arr_name);
-                if let JsValue::Array(ref mut arr) = current {
-                    for val in eval_args {
-                        self.memory.try_alloc(val.approx_bytes())?;
-                        arr.push(val);
-                    }
-                    let new_len = arr.len() as f64;
-                    // Reconcile accounting in set_binding (release pre-allocated delta first)
-                    self.set_binding(scopes, arr_name.clone(), current, false)?;
-                    return Ok(JsValue::Number(new_len));
+                let added_bytes: usize = eval_args
+                    .iter()
+                    .fold(0usize, |acc, v| acc.saturating_add(v.approx_bytes()));
+                if let Some(JsValue::Array(arr)) =
+                    Self::get_binding_mut(scopes, &mut self.globals, arr_name)
+                {
+                    self.memory.try_alloc(added_bytes)?;
+                    arr.extend(eval_args);
+                    return Ok(JsValue::Number(arr.len() as f64));
                 }
             }
 
@@ -2267,14 +2279,15 @@ impl LightweightJsVm {
                     .first()
                     .map(JsValue::to_js_string)
                     .ok_or_else(|| QuickJsError::Runtime("ctx.call requires a service name".to_owned()))?;
-                let payload = args
-                    .get(1)
-                    .map(JsValue::to_json)
-                    .unwrap_or(serde_json::Value::Null);
                 if let Some(local_fn) = self.services.get(&name).cloned() {
-                    return self.invoke_js_fn(&local_fn, vec![JsValue::from_json(&payload)]);
+                    let js_payload = args.into_iter().nth(1).unwrap_or(JsValue::Null);
+                    return self.invoke_js_fn(&local_fn, vec![js_payload]);
                 }
                 if let Some(ref host_call) = self.host_service_call {
+                    let payload = args
+                        .get(1)
+                        .map(JsValue::to_json)
+                        .unwrap_or(serde_json::Value::Null);
                     let res = host_call(&name, payload).map_err(QuickJsError::Runtime)?;
                     return Ok(JsValue::from_json(&res));
                 }
@@ -2304,16 +2317,13 @@ impl LightweightJsVm {
                     .first()
                     .map(JsValue::to_js_string)
                     .ok_or_else(|| QuickJsError::Runtime("ctx.emit requires an event name".to_owned()))?;
-                let payload = args
-                    .get(1)
-                    .map(JsValue::to_json)
-                    .unwrap_or(serde_json::Value::Null);
+                let js_payload = args.into_iter().nth(1).unwrap_or(JsValue::Null);
                 let listeners = self.event_handlers.get(&event).cloned().unwrap_or_default();
                 for listener in &listeners {
-                    self.invoke_js_fn(listener, vec![JsValue::from_json(&payload)])?;
+                    self.invoke_js_fn(listener, vec![js_payload.clone()])?;
                 }
                 if let Some(ref sink) = self.host_event_sink {
-                    sink(&event, payload);
+                    sink(&event, js_payload.to_json());
                 }
                 Ok(JsValue::Number(listeners.len() as f64))
             }

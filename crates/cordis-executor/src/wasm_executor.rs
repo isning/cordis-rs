@@ -17,8 +17,8 @@ use std::time::Duration;
 use sha2::Digest as _;
 
 use cordis_core::event::{
-    DispatchError, ListenerOptions, OpaqueWirePayload, QueryOutcome, Routing, WireBytes, mapper,
-    observer, responder,
+    DispatchError, OpaqueWirePayload, QueryOutcome, Routing, WireBytes, mapper, observer,
+    responder,
 };
 use cordis_core::service::{
     MultiLaneServicePublication, PortableContract, PortableServiceFailure, ServiceName,
@@ -34,10 +34,9 @@ use tokio::sync::{Notify, Semaphore};
 use cordis_plugin_abi::c_abi_v1::{
     CODEC_CBOR, CODEC_JSON, CODEC_MASK_POLYGLOT, CODEC_POSTCARD, CODEC_RKYV,
     ERR_CODE_EVENT_CODEC_CHANGED, HANDLE_KIND_DERIVED_CONTEXT, HANDLE_KIND_SCOPE,
-    HANDLE_KIND_SERVICE_REALM, LISTENER_FLAG_GLOBAL, LISTENER_FLAG_ONCE, LISTENER_FLAG_PREPEND,
-    OP_CALL_SERVICE, OP_EMIT_EVENT, OP_PROVIDE_SERVICE, STATUS_INTERNAL_ERROR,
-    STATUS_INVALID_ARGUMENT, STATUS_OK, STATUS_UNAVAILABLE, SYMBOL_ALLOC, SYMBOL_ENTRY,
-    SYMBOL_FREE, SYMBOL_HOST_CALL, SYMBOL_SERVICE_DISPATCH,
+    HANDLE_KIND_SERVICE_REALM, STATUS_INTERNAL_ERROR, STATUS_INVALID_ARGUMENT, STATUS_OK,
+    STATUS_UNAVAILABLE, SYMBOL_ALLOC, SYMBOL_ENTRY, SYMBOL_FREE, SYMBOL_HOST_CALL,
+    SYMBOL_SERVICE_DISPATCH,
 };
 use cordis_plugin_abi::stabby_v1::AbiOwnedBytes;
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
@@ -47,12 +46,13 @@ use wasmtime::{
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
-use crate::c_abi_executor::{codec_id_to_c_tag, dispatch_c_abi_host_op_async};
+use crate::c_abi_executor::dispatch_c_abi_host_op_async;
 use crate::sandbox::{ExecutorMetrics, WasmAllocationMode, WasmResourceLimits};
 use crate::stream::{CordisStreamLimits, host_stream_registry};
 
 use crate::dual_lane::{
-    CodecId, CodecRequest, CodecResponse, CodecSet, PortableCodecCache, provide_codec_service,
+    CodecId, CodecRequest, CodecResponse, CodecSet, PortableCodecCache, default_portable_contract,
+    listener_options_from_flags, provide_codec_service,
 };
 use crate::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, ForeignWireDispatchError,
@@ -344,14 +344,12 @@ impl WasmComponentDefinition {
 static NEXT_WASM_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn portable_contract_for_id(contract_id: &str) -> Result<PortableContract, WitPluginError> {
-    PortableContract::new(
-        "cordis.portable",
-        "codec-v1",
-        contract_id,
-        "1.0.0",
-        [0u8; 32],
-    )
-    .map_err(|e| plugin_err("cordis/invalid-contract", e.to_string()))
+    default_portable_contract(contract_id)
+        .map_err(|e| plugin_err("cordis/invalid-contract", e))
+}
+
+fn check_capability_grants(grants: &[WasmCapabilityGrant], name: &str, scope: &str) -> bool {
+    grants.iter().any(|g| g.permits(name, scope))
 }
 
 fn wit_codec_to_dual(codec: WitCodec) -> CodecId {
@@ -707,7 +705,7 @@ struct WasmHibernationBlueprint {
     component_linker: Arc<Linker<WasmStoreState>>,
     generation_id: u64,
     context: ForeignContext,
-    grants: Vec<WasmCapabilityGrant>,
+    grants: Arc<[WasmCapabilityGrant]>,
     #[allow(clippy::disallowed_types)]
     live_slot: Weak<AsyncMutex<WasmSlotState>>,
     retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
@@ -743,17 +741,36 @@ enum WasmSlotState {
 #[allow(clippy::disallowed_types)]
 type SharedLiveSlot = Arc<AsyncMutex<WasmSlotState>>;
 
-/// Cancellation-safe RAII guard around an async Wasm component store lock:
-/// if the host future is cancelled/dropped mid-guest-call before `disarm()` is
-/// invoked, the slot is immediately closed (`*guard = WasmSlotState::Closed`)
-/// so zero Stores remain poisoned or leaked.
-struct WasmComponentSlotCancelGuard<'a> {
-    guard: tokio::sync::MutexGuard<'a, WasmSlotState>,
+/// Slot state that can be closed deterministically if an async host call is
+/// cancelled mid-guest-execution.
+trait ClosableSlot {
+    fn close_on_cancel(&mut self);
+}
+
+impl ClosableSlot for WasmSlotState {
+    fn close_on_cancel(&mut self) {
+        if matches!(*self, WasmSlotState::Live(_)) {
+            *self = WasmSlotState::Closed;
+        }
+    }
+}
+
+impl<T> ClosableSlot for Option<T> {
+    fn close_on_cancel(&mut self) {
+        *self = None;
+    }
+}
+
+/// Cancellation-safe RAII guard around an async Wasm store lock: if the host
+/// future is cancelled/dropped mid-guest-call before `disarm()` is invoked, the
+/// slot is immediately closed so zero Stores remain poisoned or leaked.
+struct SlotCancelGuard<'a, T: ClosableSlot> {
+    guard: tokio::sync::MutexGuard<'a, T>,
     completed: bool,
 }
 
-impl<'a> WasmComponentSlotCancelGuard<'a> {
-    fn new(guard: tokio::sync::MutexGuard<'a, WasmSlotState>) -> Self {
+impl<'a, T: ClosableSlot> SlotCancelGuard<'a, T> {
+    fn new(guard: tokio::sync::MutexGuard<'a, T>) -> Self {
         Self {
             guard,
             completed: false,
@@ -765,39 +782,86 @@ impl<'a> WasmComponentSlotCancelGuard<'a> {
     }
 }
 
-impl Drop for WasmComponentSlotCancelGuard<'_> {
-    fn drop(&mut self) {
-        if !self.completed && matches!(*self.guard, WasmSlotState::Live(_)) {
-            *self.guard = WasmSlotState::Closed;
-        }
-    }
-}
-
-/// Cancellation-safe RAII guard around an async Core Wasm store lock.
-struct WasmSlotCancelGuard<'a, T> {
-    guard: tokio::sync::MutexGuard<'a, Option<T>>,
-    completed: bool,
-}
-
-impl<'a, T> WasmSlotCancelGuard<'a, T> {
-    fn new(guard: tokio::sync::MutexGuard<'a, Option<T>>) -> Self {
-        Self {
-            guard,
-            completed: false,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.completed = true;
-    }
-}
-
-impl<T> Drop for WasmSlotCancelGuard<'_, T> {
+impl<T: ClosableSlot> Drop for SlotCancelGuard<'_, T> {
     fn drop(&mut self) {
         if !self.completed {
-            *self.guard = None;
+            self.guard.close_on_cancel();
         }
     }
+}
+
+struct ComponentStoreParams<'a> {
+    engine: &'a Engine,
+    generation_id: u64,
+    context: ForeignContext,
+    grants: Arc<[WasmCapabilityGrant]>,
+    #[allow(clippy::disallowed_types)]
+    live_slot: Weak<AsyncMutex<WasmSlotState>>,
+    retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
+    codec_cache: Arc<PortableCodecCache>,
+    next_handle_id: Arc<AtomicU64>,
+    publications: Arc<SyncMutex<HashMap<u64, MultiLaneServicePublication>>>,
+    open_streams: Arc<SyncMutex<Vec<(u64, u64)>>>,
+    stream_cancel: Arc<Notify>,
+    stream_cancelled: Arc<AtomicBool>,
+    derived_context_count: Arc<AtomicUsize>,
+    live_stores: Arc<AtomicUsize>,
+    limits: WasmResourceLimits,
+    metrics: Arc<ExecutorMetrics>,
+    permission_checker: Option<Arc<PermissionChecker>>,
+    host_env: &'a BTreeMap<String, String>,
+    mirrored_epoch: Arc<AtomicU64>,
+    soft_yield_ticks: u64,
+    execution_semaphore: Arc<Semaphore>,
+}
+
+fn build_component_store(
+    params: ComponentStoreParams<'_>,
+) -> Result<Store<WasmStoreState>, WasmLoadError> {
+    let wasi_ctx = match params.permission_checker {
+        Some(checker) => {
+            crate::wasi_permissions::build_confined_wasi_ctx(checker, params.host_env)
+                .map_err(WasmLoadError::Engine)?
+        }
+        None => WasiCtxBuilder::new().build(),
+    };
+    params.live_stores.fetch_add(1, Ordering::AcqRel);
+    let limits = params.limits;
+    let mirrored_epoch = params.mirrored_epoch;
+    let soft_yield_ticks = params.soft_yield_ticks;
+    let state = WasmStoreState {
+        generation_id: params.generation_id,
+        context: params.context,
+        grants: params.grants,
+        live_slot: params.live_slot,
+        retained: params.retained,
+        next_listener_id: AtomicU32::new(0),
+        codec_cache: params.codec_cache,
+        next_handle_id: params.next_handle_id,
+        publications: params.publications,
+        open_streams: params.open_streams,
+        stream_cancel: params.stream_cancel,
+        stream_cancelled: params.stream_cancelled,
+        realm_handles: SyncMutex::new(HashMap::new()),
+        scope_handles: SyncMutex::new(HashMap::new()),
+        derived_contexts: SyncMutex::new(HashMap::new()),
+        derived_context_count: params.derived_context_count,
+        live_stores: params.live_stores,
+        store_limits: build_store_limits(&limits),
+        limits: limits.clone(),
+        metrics: params.metrics,
+        wasi_ctx,
+        resource_table: ResourceTable::new(),
+        mirrored_epoch: Arc::clone(&mirrored_epoch),
+        soft_yield_ticks,
+        hard_deadline_epoch: u64::MAX,
+        execution_semaphore: params.execution_semaphore,
+    };
+    let mut store = Store::new(params.engine, state);
+    store.limiter(|s| &mut s.store_limits);
+    install_dual_threshold_epoch_callback(&mut store, Arc::clone(&mirrored_epoch));
+    apply_store_quotas(&mut store, &limits, &mirrored_epoch, soft_yield_ticks)?;
+    Ok(store)
 }
 
 fn build_store_limits(limits: &WasmResourceLimits) -> StoreLimits {
@@ -938,52 +1002,31 @@ async fn ensure_live_component_store<'a>(
             slot_state,
             blueprint: Some(bp),
         };
-        let wasi_ctx = match restore.bp().permission_checker.clone() {
-            Some(checker) => {
-                crate::wasi_permissions::build_confined_wasi_ctx(checker, &restore.bp().host_env)
-                    .map_err(|e| Err(format!("rehydrate wasi ctx failed: {e}")))?
-            }
-            None => WasiCtxBuilder::new().build(),
-        };
-        restore.bp().live_stores.fetch_add(1, Ordering::AcqRel);
-        let state = WasmStoreState {
-            generation_id: restore.bp().generation_id,
-            context: restore.bp().context.clone(),
-            grants: restore.bp().grants.clone(),
-            live_slot: Weak::clone(&restore.bp().live_slot),
-            retained: Arc::clone(&restore.bp().retained),
-            next_listener_id: AtomicU32::new(0),
-            codec_cache: Arc::clone(&restore.bp().codec_cache),
-            next_handle_id: Arc::clone(&restore.bp().next_handle_id),
-            publications: Arc::clone(&restore.bp().publications),
-            open_streams: Arc::clone(&restore.bp().open_streams),
-            stream_cancel: Arc::clone(&restore.bp().stream_cancel),
-            stream_cancelled: Arc::clone(&restore.bp().stream_cancelled),
-            realm_handles: SyncMutex::new(HashMap::new()),
-            scope_handles: SyncMutex::new(HashMap::new()),
-            derived_contexts: SyncMutex::new(HashMap::new()),
-            derived_context_count: Arc::clone(&restore.bp().derived_context_count),
-            live_stores: Arc::clone(&restore.bp().live_stores),
-            limits: restore.bp().limits.clone(),
-            metrics: Arc::clone(&restore.bp().metrics),
-            store_limits: build_store_limits(&restore.bp().limits),
-            wasi_ctx,
-            resource_table: ResourceTable::new(),
-            mirrored_epoch: Arc::clone(&restore.bp().mirrored_epoch),
-            soft_yield_ticks: restore.bp().soft_yield_ticks,
-            hard_deadline_epoch: u64::MAX,
-            execution_semaphore: Arc::clone(&restore.bp().execution_semaphore),
-        };
-        let mut store = Store::new(&restore.bp().engine, state);
-        store.limiter(|s| &mut s.store_limits);
-        install_dual_threshold_epoch_callback(&mut store, Arc::clone(&restore.bp().mirrored_epoch));
-        apply_store_quotas(
-            &mut store,
-            &restore.bp().limits,
-            &restore.bp().mirrored_epoch,
-            restore.bp().soft_yield_ticks,
-        )
-        .map_err(|e| Err(e.to_string()))?;
+        let bp = restore.bp();
+        let mut store = build_component_store(ComponentStoreParams {
+            engine: &bp.engine,
+            generation_id: bp.generation_id,
+            context: bp.context.clone(),
+            grants: Arc::clone(&bp.grants),
+            live_slot: Weak::clone(&bp.live_slot),
+            retained: Arc::clone(&bp.retained),
+            codec_cache: Arc::clone(&bp.codec_cache),
+            next_handle_id: Arc::clone(&bp.next_handle_id),
+            publications: Arc::clone(&bp.publications),
+            open_streams: Arc::clone(&bp.open_streams),
+            stream_cancel: Arc::clone(&bp.stream_cancel),
+            stream_cancelled: Arc::clone(&bp.stream_cancelled),
+            derived_context_count: Arc::clone(&bp.derived_context_count),
+            live_stores: Arc::clone(&bp.live_stores),
+            limits: bp.limits.clone(),
+            metrics: Arc::clone(&bp.metrics),
+            permission_checker: bp.permission_checker.clone(),
+            host_env: &bp.host_env,
+            mirrored_epoch: Arc::clone(&bp.mirrored_epoch),
+            soft_yield_ticks: bp.soft_yield_ticks,
+            execution_semaphore: Arc::clone(&bp.execution_semaphore),
+        })
+        .map_err(|e| Err(format!("rehydrate store build failed: {e}")))?;
 
         let instance = restore
             .bp()
@@ -1040,7 +1083,7 @@ async fn ensure_live_component_store<'a>(
 struct WasmStoreState {
     generation_id: u64,
     context: ForeignContext,
-    grants: Vec<WasmCapabilityGrant>,
+    grants: Arc<[WasmCapabilityGrant]>,
     #[allow(clippy::disallowed_types)]
     live_slot: Weak<AsyncMutex<WasmSlotState>>,
     retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
@@ -1091,9 +1134,294 @@ impl WasiView for WasmStoreState {
     }
 }
 
+#[derive(Clone)]
+struct WasmComponentInvoker {
+    #[allow(clippy::disallowed_types)]
+    live_slot: Weak<AsyncMutex<WasmSlotState>>,
+    limits: WasmResourceLimits,
+    metrics: Arc<ExecutorMetrics>,
+    mirrored_epoch: Arc<AtomicU64>,
+    soft_yield_ticks: u64,
+    execution_semaphore: Arc<Semaphore>,
+}
+
+impl WasmComponentInvoker {
+    fn from_state(state: &WasmStoreState) -> Self {
+        Self {
+            live_slot: state.live_slot.clone(),
+            limits: state.limits.clone(),
+            metrics: Arc::clone(&state.metrics),
+            mirrored_epoch: Arc::clone(&state.mirrored_epoch),
+            soft_yield_ticks: state.soft_yield_ticks,
+            execution_semaphore: Arc::clone(&state.execution_semaphore),
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.live_slot.strong_count() > 0
+    }
+
+    async fn invoke_service(
+        &self,
+        callback_id: u32,
+        request: CodecRequest,
+    ) -> Result<CodecResponse, PortableServiceFailure> {
+        let _call_guard = CallDurationGuard::start(Arc::clone(&self.metrics));
+        let Some(slot) = self.live_slot.upgrade() else {
+            self.metrics.record_error();
+            return Err(PortableServiceFailure {
+                code: "cordis/stale-generation".into(),
+                message: "wasm fiber generation has been disposed".into(),
+                receipt: None,
+            });
+        };
+        let slot_id = Arc::as_ptr(&slot) as usize;
+        if is_reentrant_wasm_slot(slot_id) {
+            self.metrics.record_error();
+            return Err(PortableServiceFailure {
+                code: "cordis/wasm-reentrant-call".into(),
+                message: "reentrant call into wasm component store is not supported".into(),
+                receipt: None,
+            });
+        }
+        let Ok(_exec_permit) = self.execution_semaphore.acquire().await else {
+            self.metrics.record_error();
+            return Err(PortableServiceFailure {
+                code: "cordis/executor-closed".into(),
+                message: "wasm execution semaphore closed".into(),
+                receipt: None,
+            });
+        };
+        let mut slot_guard = SlotCancelGuard::new(slot.lock().await);
+        let live = match ensure_live_component_store(&mut slot_guard.guard, slot_id).await {
+            Ok(live) => live,
+            Err(Ok(err)) => {
+                slot_guard.disarm();
+                self.metrics.record_error();
+                return Err(PortableServiceFailure {
+                    code: err.code,
+                    message: err.message,
+                    receipt: None,
+                });
+            }
+            Err(Err(msg)) => {
+                slot_guard.disarm();
+                self.metrics.record_error();
+                return Err(PortableServiceFailure {
+                    code: "cordis/stale-generation".into(),
+                    message: msg,
+                    receipt: None,
+                });
+            }
+        };
+        refill_store_quotas(
+            &mut live.store,
+            &self.limits,
+            &self.mirrored_epoch,
+            self.soft_yield_ticks,
+        );
+        let envelope = WitServiceEnvelope {
+            codec: dual_codec_to_wit(request.codec),
+            method: request.method,
+            payload: request.payload,
+        };
+        match with_active_wasm_slot(
+            slot_id,
+            live.bindings
+                .cordis_plugin_guest()
+                .call_invoke_service(&mut live.store, callback_id, &envelope),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => {
+                slot_guard.disarm();
+                Ok(CodecResponse {
+                    codec: wit_codec_to_dual(reply.codec),
+                    payload: reply.payload,
+                })
+            }
+            Ok(Err(err)) => {
+                slot_guard.disarm();
+                self.metrics.record_error();
+                Err(PortableServiceFailure {
+                    code: err.code,
+                    message: err.message,
+                    receipt: None,
+                })
+            }
+            Err(trap) => {
+                // Drop trapped Store immediately so zero Stores leak.
+                self.metrics.record_trap();
+                self.metrics.record_error();
+                *slot_guard.guard = WasmSlotState::Closed;
+                slot_guard.disarm();
+                Err(PortableServiceFailure {
+                    code: "cordis/wasm-trap".into(),
+                    message: trap.to_string(),
+                    receipt: None,
+                })
+            }
+        }
+    }
+
+    async fn invoke_event(
+        &self,
+        callback_id: u32,
+        role_label: &'static str,
+        env: &WitEventEnvelope,
+    ) -> Result<Option<Option<WitEventEnvelope>>, WasmEventError> {
+        let Some(slot) = self.live_slot.upgrade() else {
+            return Ok(None);
+        };
+        let slot_id = Arc::as_ptr(&slot) as usize;
+        if is_reentrant_wasm_slot(slot_id) {
+            return Err(WasmEventError(format!(
+                "cordis/wasm-reentrant-call: reentrant event {role_label} call into wasm store"
+            )));
+        }
+        let Ok(_exec_permit) = self.execution_semaphore.acquire().await else {
+            return Ok(None);
+        };
+        let mut slot_guard = SlotCancelGuard::new(slot.lock().await);
+        let live = match ensure_live_component_store(&mut slot_guard.guard, slot_id).await {
+            Ok(live) => live,
+            Err(Ok(err)) => {
+                slot_guard.disarm();
+                return Err(WasmEventError(err.message));
+            }
+            Err(Err(_)) => {
+                slot_guard.disarm();
+                return Ok(None);
+            }
+        };
+        refill_store_quotas(
+            &mut live.store,
+            &self.limits,
+            &self.mirrored_epoch,
+            self.soft_yield_ticks,
+        );
+        match with_active_wasm_slot(
+            slot_id,
+            live.bindings
+                .cordis_plugin_guest()
+                .call_invoke_event(&mut live.store, callback_id, env),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => {
+                slot_guard.disarm();
+                Ok(Some(reply))
+            }
+            Ok(Err(err)) => {
+                slot_guard.disarm();
+                Err(WasmEventError(err.message))
+            }
+            Err(trap) => {
+                self.metrics.record_trap();
+                *slot_guard.guard = WasmSlotState::Closed;
+                slot_guard.disarm();
+                Err(WasmEventError(trap.to_string()))
+            }
+        }
+    }
+}
+
+fn prepare_event_envelope(
+    event_name: String,
+    payload: &OpaqueWirePayload,
+    preferred_codecs: &[CodecId],
+) -> Result<WitEventEnvelope, WasmEventError> {
+    let incoming_codec = CodecId::from_bit(payload.codec).unwrap_or(CodecId::Json);
+    let (codec, encoded) = if preferred_codecs.is_empty()
+        || preferred_codecs.contains(&incoming_codec)
+    {
+        (incoming_codec, payload.bytes.as_slice().to_vec())
+    } else {
+        transcode_event_payload(incoming_codec, payload.bytes.as_slice(), preferred_codecs)
+            .map_err(|err| WasmEventError(format!("{}: {}", err.code, err.message)))?
+    };
+    Ok(WitEventEnvelope {
+        codec: dual_codec_to_wit(codec),
+        event_name,
+        payload: encoded,
+    })
+}
+
+fn map_wire_dispatch_error(default_code: &str, err: ForeignWireDispatchError) -> WitPluginError {
+    match err {
+        ForeignWireDispatchError::StaleGeneration => {
+            plugin_err("cordis/stale-generation", "plugin generation is closed")
+        }
+        ForeignWireDispatchError::Dispatch(DispatchError::WireCodecUnsupported { .. }) => {
+            plugin_err(
+                ERR_CODE_EVENT_CODEC_CHANGED,
+                "event bucket wire codec mask does not support incoming codec",
+            )
+        }
+        other => plugin_err(default_code, other.to_string()),
+    }
+}
+
+fn wire_reply_to_wit_envelope(
+    event_name: String,
+    dual_codec: CodecId,
+    reply: OpaqueWirePayload,
+) -> WitEventEnvelope {
+    let reply_codec = CodecId::from_bit(reply.codec).unwrap_or(dual_codec);
+    let (resp_codec, resp_bytes) = if reply_codec == dual_codec {
+        (reply_codec, reply.bytes.as_slice().to_vec())
+    } else {
+        transcode_event_payload(reply_codec, reply.bytes.as_slice(), &[dual_codec])
+            .unwrap_or_else(|_| (reply_codec, reply.bytes.as_slice().to_vec()))
+    };
+    WitEventEnvelope {
+        codec: dual_codec_to_wit(resp_codec),
+        event_name,
+        payload: resp_bytes,
+    }
+}
+
 impl WasmStoreState {
     fn is_capability_granted(&self, name: &str, scope: &str) -> bool {
-        self.grants.iter().any(|g| g.permits(name, scope))
+        check_capability_grants(&self.grants, name, scope)
+    }
+
+    fn prepare_wire_event_dispatch(
+        &self,
+        cap_name: &str,
+        ctx_handle: u64,
+        event_name: &str,
+        scoped: bool,
+        codec: WitCodec,
+        payload: Vec<u8>,
+        origin_tag: Option<u64>,
+    ) -> Result<(ForeignContext, Routing, CodecId, OpaqueWirePayload), WitPluginError> {
+        self.require_capability(cap_name, event_name)?;
+        let target_ctx = self.resolve_context(ctx_handle)?;
+        if target_ctx.validate().is_err() {
+            return Err(plugin_err(
+                "cordis/stale-generation",
+                "plugin generation is closed",
+            ));
+        }
+        let routing = if scoped {
+            let Ok(scope) = target_ctx.event_scope() else {
+                return Err(plugin_err(
+                    "cordis/stale-generation",
+                    "plugin generation is closed",
+                ));
+            };
+            Routing::Scoped(scope)
+        } else {
+            Routing::Unscoped
+        };
+        let dual_codec = wit_codec_to_dual(codec);
+        let wire_payload = OpaqueWirePayload {
+            codec: dual_codec.to_bit(),
+            bytes: WireBytes::Shared(Arc::from(payload)),
+            origin_tag,
+        };
+        Ok((target_ctx, routing, dual_codec, wire_payload))
     }
 
     fn require_capability(&self, name: &str, scope: &str) -> Result<(), WitPluginError> {
@@ -1215,12 +1543,7 @@ impl wit_host::Host for WasmStoreState {
             Ok(c) => c,
             Err(err) => return Ok(Err(err)),
         };
-        let live_slot = self.live_slot.clone();
-        let limits = self.limits.clone();
-        let metrics = Arc::clone(&self.metrics);
-        let mirrored_epoch = Arc::clone(&self.mirrored_epoch);
-        let soft_yield_ticks = self.soft_yield_ticks;
-        let execution_semaphore = Arc::clone(&self.execution_semaphore);
+        let invoker = WasmComponentInvoker::from_state(self);
 
         let publication = provide_codec_service(
             &target_ctx,
@@ -1228,104 +1551,8 @@ impl wit_host::Host for WasmStoreState {
             contract,
             codec_set,
             move |request: CodecRequest| {
-                let live_slot = live_slot.clone();
-                let limits = limits.clone();
-                let metrics = Arc::clone(&metrics);
-                let mirrored_epoch = Arc::clone(&mirrored_epoch);
-                let execution_semaphore = Arc::clone(&execution_semaphore);
-                Box::pin(async move {
-                    let _call_guard = CallDurationGuard::start(Arc::clone(&metrics));
-                    let Some(slot) = live_slot.upgrade() else {
-                        metrics.record_error();
-                        return Err(PortableServiceFailure {
-                            code: "cordis/stale-generation".into(),
-                            message: "wasm fiber generation has been disposed".into(),
-                            receipt: None,
-                        });
-                    };
-                    let slot_id = Arc::as_ptr(&slot) as usize;
-                    if is_reentrant_wasm_slot(slot_id) {
-                        metrics.record_error();
-                        return Err(PortableServiceFailure {
-                            code: "cordis/wasm-reentrant-call".into(),
-                            message: "reentrant call into wasm component store is not supported".into(),
-                            receipt: None,
-                        });
-                    }
-                    let Ok(_exec_permit) = execution_semaphore.acquire().await else {
-                        metrics.record_error();
-                        return Err(PortableServiceFailure {
-                            code: "cordis/executor-closed".into(),
-                            message: "wasm execution semaphore closed".into(),
-                            receipt: None,
-                        });
-                    };
-                    let mut slot_guard = WasmComponentSlotCancelGuard::new(slot.lock().await);
-                    let live = match ensure_live_component_store(&mut slot_guard.guard, slot_id).await {
-                        Ok(live) => live,
-                        Err(Ok(err)) => {
-                            slot_guard.disarm();
-                            metrics.record_error();
-                            return Err(PortableServiceFailure {
-                                code: err.code,
-                                message: err.message,
-                                receipt: None,
-                            });
-                        }
-                        Err(Err(msg)) => {
-                            slot_guard.disarm();
-                            metrics.record_error();
-                            return Err(PortableServiceFailure {
-                                code: "cordis/stale-generation".into(),
-                                message: msg,
-                                receipt: None,
-                            });
-                        }
-                    };
-                    refill_store_quotas(&mut live.store, &limits, &mirrored_epoch, soft_yield_ticks);
-                    let envelope = WitServiceEnvelope {
-                        codec: dual_codec_to_wit(request.codec),
-                        method: request.method,
-                        payload: request.payload,
-                    };
-                    match with_active_wasm_slot(
-                        slot_id,
-                        live.bindings
-                            .cordis_plugin_guest()
-                            .call_invoke_service(&mut live.store, callback_id, &envelope),
-                    )
-                    .await
-                    {
-                        Ok(Ok(reply)) => {
-                            slot_guard.disarm();
-                            Ok(CodecResponse {
-                                codec: wit_codec_to_dual(reply.codec),
-                                payload: reply.payload,
-                            })
-                        }
-                        Ok(Err(err)) => {
-                            slot_guard.disarm();
-                            metrics.record_error();
-                            Err(PortableServiceFailure {
-                                code: err.code,
-                                message: err.message,
-                                receipt: None,
-                            })
-                        }
-                        Err(trap) => {
-                            // Drop trapped Store immediately so zero Stores leak.
-                            metrics.record_trap();
-                            metrics.record_error();
-                            *slot_guard.guard = WasmSlotState::Closed;
-                            slot_guard.disarm();
-                            Err(PortableServiceFailure {
-                                code: "cordis/wasm-trap".into(),
-                                message: trap.to_string(),
-                                receipt: None,
-                            })
-                        }
-                    }
-                })
+                let invoker = invoker.clone();
+                Box::pin(async move { invoker.invoke_service(callback_id, request).await })
             },
         );
 
@@ -1481,23 +1708,9 @@ impl wit_host::Host for WasmStoreState {
                 "event subscription must advertise at least one codec",
             )));
         }
-        let live_slot = self.live_slot.clone();
-        let limits = self.limits.clone();
-        let metrics = Arc::clone(&self.metrics);
-        let mirrored_epoch = Arc::clone(&self.mirrored_epoch);
-        let soft_yield_ticks = self.soft_yield_ticks;
-        let execution_semaphore = Arc::clone(&self.execution_semaphore);
+        let invoker = WasmComponentInvoker::from_state(self);
         let target_name = event_name.clone();
-        let mut opts = ListenerOptions::default();
-        if (flags & LISTENER_FLAG_GLOBAL) != 0 {
-            opts = opts.global();
-        }
-        if (flags & LISTENER_FLAG_PREPEND) != 0 {
-            opts = opts.prepend();
-        }
-        if (flags & LISTENER_FLAG_ONCE) != 0 {
-            opts = opts.once();
-        }
+        let opts = listener_options_from_flags(flags);
 
         struct RetainedListener(Option<cordis_core::event::ListenerRegistration>);
         impl Drop for RetainedListener {
@@ -1511,90 +1724,16 @@ impl wit_host::Host for WasmStoreState {
         let reg_result: Result<Box<dyn Any + Send + Sync>, String> = match role {
             WitEventRole::Observer => {
                 let listener = observer(move |_ctx, payload: OpaqueWirePayload| {
-                    let live_slot = live_slot.clone();
-                    let limits = limits.clone();
-                    let metrics = Arc::clone(&metrics);
-                    let mirrored_epoch = Arc::clone(&mirrored_epoch);
-                    let execution_semaphore = Arc::clone(&execution_semaphore);
+                    let invoker = invoker.clone();
                     let target_name = target_name.clone();
                     let preferred_codecs = preferred_codecs.clone();
                     async move {
-                        let Some(slot) = live_slot.upgrade() else {
+                        if !invoker.is_alive() {
                             return Ok::<(), WasmEventError>(());
-                        };
-                        let slot_id = Arc::as_ptr(&slot) as usize;
-                        if is_reentrant_wasm_slot(slot_id) {
-                            return Err(WasmEventError(
-                                "cordis/wasm-reentrant-call: reentrant event observer call into wasm store"
-                                    .into(),
-                            ));
                         }
-                        let Ok(_exec_permit) = execution_semaphore.acquire().await else {
-                            return Ok(());
-                        };
-                        let mut slot_guard = WasmComponentSlotCancelGuard::new(slot.lock().await);
-                        let live = match ensure_live_component_store(&mut slot_guard.guard, slot_id).await {
-                            Ok(live) => live,
-                            Err(Ok(err)) => {
-                                slot_guard.disarm();
-                                return Err(WasmEventError(err.message));
-                            }
-                            Err(Err(_)) => {
-                                slot_guard.disarm();
-                                return Ok(());
-                            }
-                        };
-                        refill_store_quotas(&mut live.store, &limits, &mirrored_epoch, soft_yield_ticks);
-                        let incoming_codec =
-                            CodecId::from_bit(payload.codec).unwrap_or(CodecId::Json);
-                        let (codec, encoded) = if preferred_codecs.is_empty()
-                            || preferred_codecs.contains(&incoming_codec)
-                        {
-                            (incoming_codec, payload.bytes.as_slice().to_vec())
-                        } else {
-                            match transcode_event_payload(
-                                incoming_codec,
-                                payload.bytes.as_slice(),
-                                &preferred_codecs,
-                            ) {
-                                Ok(v) => v,
-                                Err(err) => {
-                                    slot_guard.disarm();
-                                    return Err(WasmEventError(format!(
-                                        "{}: {}",
-                                        err.code, err.message
-                                    )));
-                                }
-                            }
-                        };
-                        let env = WitEventEnvelope {
-                            codec: dual_codec_to_wit(codec),
-                            event_name: target_name,
-                            payload: encoded,
-                        };
-                        match with_active_wasm_slot(
-                            slot_id,
-                            live.bindings
-                                .cordis_plugin_guest()
-                                .call_invoke_event(&mut live.store, callback_id, &env),
-                        )
-                        .await
-                        {
-                            Ok(Ok(_)) => {
-                                slot_guard.disarm();
-                                Ok(())
-                            }
-                            Ok(Err(err)) => {
-                                slot_guard.disarm();
-                                Err(WasmEventError(err.message))
-                            }
-                            Err(trap) => {
-                                metrics.record_trap();
-                                *slot_guard.guard = WasmSlotState::Closed;
-                                slot_guard.disarm();
-                                Err(WasmEventError(trap.to_string()))
-                            }
-                        }
+                        let env = prepare_event_envelope(target_name, &payload, &preferred_codecs)?;
+                        invoker.invoke_event(callback_id, "observer", &env).await?;
+                        Ok(())
                     }
                 });
                 target_ctx
@@ -1604,77 +1743,16 @@ impl wit_host::Host for WasmStoreState {
             }
             WitEventRole::Responder => {
                 let listener = responder(move |_ctx, payload: OpaqueWirePayload| {
-                    let live_slot = live_slot.clone();
-                    let limits = limits.clone();
-                    let metrics = Arc::clone(&metrics);
-                    let mirrored_epoch = Arc::clone(&mirrored_epoch);
-                    let execution_semaphore = Arc::clone(&execution_semaphore);
+                    let invoker = invoker.clone();
                     let target_name = target_name.clone();
                     let preferred_codecs = preferred_codecs.clone();
                     async move {
-                        let Some(slot) = live_slot.upgrade() else {
+                        if !invoker.is_alive() {
                             return Ok::<Option<OpaqueWirePayload>, WasmEventError>(None);
-                        };
-                        let slot_id = Arc::as_ptr(&slot) as usize;
-                        if is_reentrant_wasm_slot(slot_id) {
-                            return Err(WasmEventError(
-                                "cordis/wasm-reentrant-call: reentrant event responder call into wasm store"
-                                    .into(),
-                            ));
                         }
-                        let Ok(_exec_permit) = execution_semaphore.acquire().await else {
-                            return Ok(None);
-                        };
-                        let mut slot_guard = WasmComponentSlotCancelGuard::new(slot.lock().await);
-                        let live = match ensure_live_component_store(&mut slot_guard.guard, slot_id).await {
-                            Ok(live) => live,
-                            Err(Ok(err)) => {
-                                slot_guard.disarm();
-                                return Err(WasmEventError(err.message));
-                            }
-                            Err(Err(_)) => {
-                                slot_guard.disarm();
-                                return Ok(None);
-                            }
-                        };
-                        refill_store_quotas(&mut live.store, &limits, &mirrored_epoch, soft_yield_ticks);
-                        let incoming_codec =
-                            CodecId::from_bit(payload.codec).unwrap_or(CodecId::Json);
-                        let (codec, encoded) = if preferred_codecs.is_empty()
-                            || preferred_codecs.contains(&incoming_codec)
-                        {
-                            (incoming_codec, payload.bytes.as_slice().to_vec())
-                        } else {
-                            match transcode_event_payload(
-                                incoming_codec,
-                                payload.bytes.as_slice(),
-                                &preferred_codecs,
-                            ) {
-                                Ok(v) => v,
-                                Err(err) => {
-                                    slot_guard.disarm();
-                                    return Err(WasmEventError(format!(
-                                        "{}: {}",
-                                        err.code, err.message
-                                    )));
-                                }
-                            }
-                        };
-                        let env = WitEventEnvelope {
-                            codec: dual_codec_to_wit(codec),
-                            event_name: target_name,
-                            payload: encoded,
-                        };
-                        match with_active_wasm_slot(
-                            slot_id,
-                            live.bindings
-                                .cordis_plugin_guest()
-                                .call_invoke_event(&mut live.store, callback_id, &env),
-                        )
-                        .await
-                        {
-                            Ok(Ok(Some(reply))) => {
-                                slot_guard.disarm();
+                        let env = prepare_event_envelope(target_name, &payload, &preferred_codecs)?;
+                        match invoker.invoke_event(callback_id, "responder", &env).await? {
+                            Some(Some(reply)) => {
                                 let reply_codec = wit_codec_to_dual(reply.codec);
                                 Ok(Some(OpaqueWirePayload {
                                     codec: reply_codec.to_bit(),
@@ -1682,20 +1760,7 @@ impl wit_host::Host for WasmStoreState {
                                     origin_tag: payload.origin_tag,
                                 }))
                             }
-                            Ok(Ok(None)) => {
-                                slot_guard.disarm();
-                                Ok(None)
-                            }
-                            Ok(Err(err)) => {
-                                slot_guard.disarm();
-                                Err(WasmEventError(err.message))
-                            }
-                            Err(trap) => {
-                                metrics.record_trap();
-                                *slot_guard.guard = WasmSlotState::Closed;
-                                slot_guard.disarm();
-                                Err(WasmEventError(trap.to_string()))
-                            }
+                            _ => Ok(None),
                         }
                     }
                 });
@@ -1706,77 +1771,16 @@ impl wit_host::Host for WasmStoreState {
             }
             WitEventRole::Mapper => {
                 let listener = mapper(move |_ctx, payload: OpaqueWirePayload| {
-                    let live_slot = live_slot.clone();
-                    let limits = limits.clone();
-                    let metrics = Arc::clone(&metrics);
-                    let mirrored_epoch = Arc::clone(&mirrored_epoch);
-                    let execution_semaphore = Arc::clone(&execution_semaphore);
+                    let invoker = invoker.clone();
                     let target_name = target_name.clone();
                     let preferred_codecs = preferred_codecs.clone();
                     async move {
-                        let Some(slot) = live_slot.upgrade() else {
+                        if !invoker.is_alive() {
                             return Ok::<OpaqueWirePayload, WasmEventError>(payload);
-                        };
-                        let slot_id = Arc::as_ptr(&slot) as usize;
-                        if is_reentrant_wasm_slot(slot_id) {
-                            return Err(WasmEventError(
-                                "cordis/wasm-reentrant-call: reentrant event mapper call into wasm store"
-                                    .into(),
-                            ));
                         }
-                        let Ok(_exec_permit) = execution_semaphore.acquire().await else {
-                            return Ok(payload);
-                        };
-                        let mut slot_guard = WasmComponentSlotCancelGuard::new(slot.lock().await);
-                        let live = match ensure_live_component_store(&mut slot_guard.guard, slot_id).await {
-                            Ok(live) => live,
-                            Err(Ok(err)) => {
-                                slot_guard.disarm();
-                                return Err(WasmEventError(err.message));
-                            }
-                            Err(Err(_)) => {
-                                slot_guard.disarm();
-                                return Ok(payload);
-                            }
-                        };
-                        refill_store_quotas(&mut live.store, &limits, &mirrored_epoch, soft_yield_ticks);
-                        let incoming_codec =
-                            CodecId::from_bit(payload.codec).unwrap_or(CodecId::Json);
-                        let (codec, encoded) = if preferred_codecs.is_empty()
-                            || preferred_codecs.contains(&incoming_codec)
-                        {
-                            (incoming_codec, payload.bytes.as_slice().to_vec())
-                        } else {
-                            match transcode_event_payload(
-                                incoming_codec,
-                                payload.bytes.as_slice(),
-                                &preferred_codecs,
-                            ) {
-                                Ok(v) => v,
-                                Err(err) => {
-                                    slot_guard.disarm();
-                                    return Err(WasmEventError(format!(
-                                        "{}: {}",
-                                        err.code, err.message
-                                    )));
-                                }
-                            }
-                        };
-                        let env = WitEventEnvelope {
-                            codec: dual_codec_to_wit(codec),
-                            event_name: target_name,
-                            payload: encoded,
-                        };
-                        match with_active_wasm_slot(
-                            slot_id,
-                            live.bindings
-                                .cordis_plugin_guest()
-                                .call_invoke_event(&mut live.store, callback_id, &env),
-                        )
-                        .await
-                        {
-                            Ok(Ok(Some(reply))) => {
-                                slot_guard.disarm();
+                        let env = prepare_event_envelope(target_name, &payload, &preferred_codecs)?;
+                        match invoker.invoke_event(callback_id, "mapper", &env).await? {
+                            Some(Some(reply)) => {
                                 let reply_codec = wit_codec_to_dual(reply.codec);
                                 Ok(OpaqueWirePayload {
                                     codec: reply_codec.to_bit(),
@@ -1784,20 +1788,7 @@ impl wit_host::Host for WasmStoreState {
                                     origin_tag: payload.origin_tag,
                                 })
                             }
-                            Ok(Ok(None)) => {
-                                slot_guard.disarm();
-                                Ok(payload)
-                            }
-                            Ok(Err(err)) => {
-                                slot_guard.disarm();
-                                Err(WasmEventError(err.message))
-                            }
-                            Err(trap) => {
-                                metrics.record_trap();
-                                *slot_guard.guard = WasmSlotState::Closed;
-                                slot_guard.disarm();
-                                Err(WasmEventError(trap.to_string()))
-                            }
+                            _ => Ok(payload),
                         }
                     }
                 });
@@ -1836,54 +1827,27 @@ impl wit_host::Host for WasmStoreState {
         payload: Vec<u8>,
         origin_tag: Option<u64>,
     ) -> wasmtime::Result<Result<(), WitPluginError>> {
-        if let Err(err) = self.require_capability("event:emit", &event_name) {
-            return Ok(Err(err));
-        }
-        let target_ctx = match self.resolve_context(ctx_handle) {
-            Ok(ctx) => ctx,
+        let (target_ctx, routing, _dual_codec, wire_payload) = match self
+            .prepare_wire_event_dispatch(
+                "event:emit",
+                ctx_handle,
+                &event_name,
+                scoped,
+                codec,
+                payload,
+                origin_tag,
+            ) {
+            Ok(v) => v,
             Err(err) => return Ok(Err(err)),
-        };
-        if target_ctx.validate().is_err() {
-            return Ok(Err(plugin_err(
-                "cordis/stale-generation",
-                "plugin generation is closed",
-            )));
-        }
-        let routing = if scoped {
-            let Ok(scope) = target_ctx.event_scope() else {
-                return Ok(Err(plugin_err(
-                    "cordis/stale-generation",
-                    "plugin generation is closed",
-                )));
-            };
-            Routing::Scoped(scope)
-        } else {
-            Routing::Unscoped
-        };
-        let dual_codec = wit_codec_to_dual(codec);
-        let wire_payload = OpaqueWirePayload {
-            codec: dual_codec.to_bit(),
-            bytes: WireBytes::Shared(Arc::from(payload)),
-            origin_tag,
         };
         match target_ctx
             .emit_wire(event_name, routing, wire_payload)
             .await
         {
             Ok(()) => Ok(Ok(())),
-            Err(ForeignWireDispatchError::StaleGeneration) => Ok(Err(plugin_err(
-                "cordis/stale-generation",
-                "plugin generation is closed",
-            ))),
-            Err(ForeignWireDispatchError::Dispatch(DispatchError::WireCodecUnsupported {
-                ..
-            })) => Ok(Err(plugin_err(
-                ERR_CODE_EVENT_CODEC_CHANGED,
-                "event bucket wire codec mask does not support incoming codec",
-            ))),
-            Err(err) => Ok(Err(plugin_err(
+            Err(err) => Ok(Err(map_wire_dispatch_error(
                 "cordis/event-emit-failed",
-                err.to_string(),
+                err,
             ))),
         }
     }
@@ -1897,74 +1861,30 @@ impl wit_host::Host for WasmStoreState {
         payload: Vec<u8>,
         origin_tag: Option<u64>,
     ) -> wasmtime::Result<Result<Option<WitEventEnvelope>, WitPluginError>> {
-        if let Err(err) = self.require_capability("event:query", &event_name) {
-            return Ok(Err(err));
-        }
-        let target_ctx = match self.resolve_context(ctx_handle) {
-            Ok(ctx) => ctx,
+        let (target_ctx, routing, dual_codec, wire_payload) = match self
+            .prepare_wire_event_dispatch(
+                "event:query",
+                ctx_handle,
+                &event_name,
+                scoped,
+                codec,
+                payload,
+                origin_tag,
+            ) {
+            Ok(v) => v,
             Err(err) => return Ok(Err(err)),
-        };
-        if target_ctx.validate().is_err() {
-            return Ok(Err(plugin_err(
-                "cordis/stale-generation",
-                "plugin generation is closed",
-            )));
-        }
-        let routing = if scoped {
-            let Ok(scope) = target_ctx.event_scope() else {
-                return Ok(Err(plugin_err(
-                    "cordis/stale-generation",
-                    "plugin generation is closed",
-                )));
-            };
-            Routing::Scoped(scope)
-        } else {
-            Routing::Unscoped
-        };
-        let dual_codec = wit_codec_to_dual(codec);
-        let wire_payload = OpaqueWirePayload {
-            codec: dual_codec.to_bit(),
-            bytes: WireBytes::Shared(Arc::from(payload)),
-            origin_tag,
         };
         match target_ctx
             .query_wire(event_name.clone(), routing, wire_payload)
             .await
         {
             Ok(QueryOutcome::Answer(reply)) => {
-                let reply_codec = CodecId::from_bit(reply.codec).unwrap_or(dual_codec);
-                let (resp_codec, resp_bytes) = if reply_codec == dual_codec {
-                    (reply_codec, reply.bytes.as_slice().to_vec())
-                } else {
-                    match transcode_event_payload(
-                        reply_codec,
-                        reply.bytes.as_slice(),
-                        &[dual_codec],
-                    ) {
-                        Ok(v) => v,
-                        Err(_) => (reply_codec, reply.bytes.as_slice().to_vec()),
-                    }
-                };
-                Ok(Ok(Some(WitEventEnvelope {
-                    codec: dual_codec_to_wit(resp_codec),
-                    event_name,
-                    payload: resp_bytes,
-                })))
+                Ok(Ok(Some(wire_reply_to_wit_envelope(event_name, dual_codec, reply))))
             }
             Ok(_) => Ok(Ok(None)),
-            Err(ForeignWireDispatchError::StaleGeneration) => Ok(Err(plugin_err(
-                "cordis/stale-generation",
-                "plugin generation is closed",
-            ))),
-            Err(ForeignWireDispatchError::Dispatch(DispatchError::WireCodecUnsupported {
-                ..
-            })) => Ok(Err(plugin_err(
-                ERR_CODE_EVENT_CODEC_CHANGED,
-                "event bucket wire codec mask does not support incoming codec",
-            ))),
-            Err(err) => Ok(Err(plugin_err(
+            Err(err) => Ok(Err(map_wire_dispatch_error(
                 "cordis/event-query-failed",
-                err.to_string(),
+                err,
             ))),
         }
     }
@@ -1978,35 +1898,18 @@ impl wit_host::Host for WasmStoreState {
         payload: Vec<u8>,
         origin_tag: Option<u64>,
     ) -> wasmtime::Result<Result<WitEventEnvelope, WitPluginError>> {
-        if let Err(err) = self.require_capability("event:waterfall", &event_name) {
-            return Ok(Err(err));
-        }
-        let target_ctx = match self.resolve_context(ctx_handle) {
-            Ok(ctx) => ctx,
+        let (target_ctx, routing, dual_codec, wire_payload) = match self
+            .prepare_wire_event_dispatch(
+                "event:waterfall",
+                ctx_handle,
+                &event_name,
+                scoped,
+                codec,
+                payload,
+                origin_tag,
+            ) {
+            Ok(v) => v,
             Err(err) => return Ok(Err(err)),
-        };
-        if target_ctx.validate().is_err() {
-            return Ok(Err(plugin_err(
-                "cordis/stale-generation",
-                "plugin generation is closed",
-            )));
-        }
-        let routing = if scoped {
-            let Ok(scope) = target_ctx.event_scope() else {
-                return Ok(Err(plugin_err(
-                    "cordis/stale-generation",
-                    "plugin generation is closed",
-                )));
-            };
-            Routing::Scoped(scope)
-        } else {
-            Routing::Unscoped
-        };
-        let dual_codec = wit_codec_to_dual(codec);
-        let wire_payload = OpaqueWirePayload {
-            codec: dual_codec.to_bit(),
-            bytes: WireBytes::Shared(Arc::from(payload)),
-            origin_tag,
         };
         match target_ctx
             .waterfall_wire(
@@ -2017,39 +1920,10 @@ impl wit_host::Host for WasmStoreState {
             )
             .await
         {
-            Ok(reply) => {
-                let reply_codec = CodecId::from_bit(reply.codec).unwrap_or(dual_codec);
-                let (resp_codec, resp_bytes) = if reply_codec == dual_codec {
-                    (reply_codec, reply.bytes.as_slice().to_vec())
-                } else {
-                    match transcode_event_payload(
-                        reply_codec,
-                        reply.bytes.as_slice(),
-                        &[dual_codec],
-                    ) {
-                        Ok(v) => v,
-                        Err(_) => (reply_codec, reply.bytes.as_slice().to_vec()),
-                    }
-                };
-                Ok(Ok(WitEventEnvelope {
-                    codec: dual_codec_to_wit(resp_codec),
-                    event_name,
-                    payload: resp_bytes,
-                }))
-            }
-            Err(ForeignWireDispatchError::StaleGeneration) => Ok(Err(plugin_err(
-                "cordis/stale-generation",
-                "plugin generation is closed",
-            ))),
-            Err(ForeignWireDispatchError::Dispatch(DispatchError::WireCodecUnsupported {
-                ..
-            })) => Ok(Err(plugin_err(
-                ERR_CODE_EVENT_CODEC_CHANGED,
-                "event bucket wire codec mask does not support incoming codec",
-            ))),
-            Err(err) => Ok(Err(plugin_err(
+            Ok(reply) => Ok(Ok(wire_reply_to_wit_envelope(event_name, dual_codec, reply))),
+            Err(err) => Ok(Err(map_wire_dispatch_error(
                 "cordis/event-waterfall-failed",
-                err.to_string(),
+                err,
             ))),
         }
     }
@@ -2342,7 +2216,7 @@ impl wit_host::Host for WasmStoreState {
 
 struct CoreWasmStoreState {
     context: ForeignContext,
-    grants: Vec<WasmCapabilityGrant>,
+    grants: Arc<[WasmCapabilityGrant]>,
     retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
     #[allow(clippy::disallowed_types)]
     live_slot: Weak<AsyncMutex<Option<CoreWasmLiveStore>>>,
@@ -2440,16 +2314,9 @@ fn psf(code: &str, message: impl Into<String>) -> PortableServiceFailure {
     }
 }
 
-async fn free_core_buffers(
-    slot_id: usize,
-    live: &mut CoreWasmLiveStore,
-    buffers: &[(i32, i32)],
-) -> bool {
+async fn free_core_buffers(live: &mut CoreWasmLiveStore, buffers: &[(i32, i32)]) -> bool {
     for &(ptr, len) in buffers {
-        if with_active_wasm_slot(slot_id, live.free.call_async(&mut live.store, (ptr, len)))
-            .await
-            .is_err()
-        {
+        if live.free.call_async(&mut live.store, (ptr, len)).await.is_err() {
             return true;
         }
     }
@@ -2500,66 +2367,13 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                         }
                     }
 
-                    // Enforce capability grants for Core Wasm host calls, including
-                    // exact target scope on `OP_CALL_SERVICE` and `OP_EMIT_EVENT`.
-                    match op {
-                        OP_PROVIDE_SERVICE => {
-                            if !caller
-                                .data()
-                                .grants
-                                .iter()
-                                .any(|g| g.name == "service:provide" && !g.scope.is_empty())
-                            {
-                                caller.data().metrics.record_permission_denial();
-                                return Ok(STATUS_UNAVAILABLE);
-                            }
-                        }
-                        OP_CALL_SERVICE => {
-                            let Ok(val) = serde_json::from_slice::<serde_json::Value>(&req_bytes)
-                            else {
-                                return Ok(STATUS_INVALID_ARGUMENT);
-                            };
-                            let Some(service) = val.get("service").and_then(|v| v.as_str()) else {
-                                return Ok(STATUS_INVALID_ARGUMENT);
-                            };
-                            if !caller
-                                .data()
-                                .grants
-                                .iter()
-                                .any(|g| g.permits("service:call", service))
-                            {
-                                caller.data().metrics.record_permission_denial();
-                                return Ok(STATUS_UNAVAILABLE);
-                            }
-                        }
-                        OP_EMIT_EVENT => {
-                            let Ok(val) = serde_json::from_slice::<serde_json::Value>(&req_bytes)
-                            else {
-                                return Ok(STATUS_INVALID_ARGUMENT);
-                            };
-                            let Some(event) = val.get("event").and_then(|v| v.as_str()) else {
-                                return Ok(STATUS_INVALID_ARGUMENT);
-                            };
-                            if !caller
-                                .data()
-                                .grants
-                                .iter()
-                                .any(|g| g.permits("event:emit", event))
-                            {
-                                caller.data().metrics.record_permission_denial();
-                                return Ok(STATUS_UNAVAILABLE);
-                            }
-                        }
-                        _ => {}
-                    }
-
                     let has_dispatch = caller.get_export(SYMBOL_SERVICE_DISPATCH).is_some();
                     let ctx = caller.data().context.clone();
                     let retained_ref = Arc::clone(&caller.data().retained);
                     let slot_weak = Weak::clone(&caller.data().live_slot);
                     let limits_ref = caller.data().limits.clone();
                     let metrics_ref = Arc::clone(&caller.data().metrics);
-                    let grants_ref = caller.data().grants.clone();
+                    let grants_ref = Arc::clone(&caller.data().grants);
                     let mirrored_epoch_ref = Arc::clone(&caller.data().mirrored_epoch);
                     let soft_yield_ticks_ref = caller.data().soft_yield_ticks;
                     let execution_semaphore_ref = Arc::clone(&caller.data().execution_semaphore);
@@ -2568,20 +2382,24 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                     // reply failures or traps roll back the publication automatically.
                     let mut pending_publication: Option<Box<dyn Any + Send + Sync>> = None;
 
+                    let grants_for_auth = Arc::clone(&grants_ref);
+                    let metrics_for_auth = Arc::clone(&metrics_ref);
+
                     let resp_bytes = match dispatch_c_abi_host_op_async(
                         &ctx,
                         &retained_ref,
                         op,
                         &req_bytes,
+                        |cap_name, scope| {
+                            if check_capability_grants(&grants_for_auth, cap_name, scope) {
+                                Ok(())
+                            } else {
+                                metrics_for_auth.record_permission_denial();
+                                Err(STATUS_UNAVAILABLE)
+                            }
+                        },
                         |service_name, codecs| {
                             if !has_dispatch {
-                                return Err(STATUS_UNAVAILABLE);
-                            }
-                            if !grants_ref
-                                .iter()
-                                .any(|g| g.permits("service:provide", service_name))
-                            {
-                                metrics_ref.record_permission_denial();
                                 return Err(STATUS_UNAVAILABLE);
                             }
                             let svc_name_owned = service_name.to_owned();
@@ -2590,14 +2408,8 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                             let metrics_for_svc = Arc::clone(&metrics_ref);
                             let mirrored_epoch_for_svc = Arc::clone(&mirrored_epoch_ref);
                             let execution_semaphore_for_svc = Arc::clone(&execution_semaphore_ref);
-                            let contract = PortableContract::new(
-                                "cordis.portable",
-                                "codec-v1",
-                                service_name,
-                                "1.0.0",
-                                [0u8; 32],
-                            )
-                            .map_err(|_| STATUS_INVALID_ARGUMENT)?;
+                            let contract = default_portable_contract(service_name)
+                                .map_err(|_| STATUS_INVALID_ARGUMENT)?;
 
                             let publication = provide_codec_service(
                                 &ctx,
@@ -2636,7 +2448,7 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                                                 "Core Wasm execution semaphore closed",
                                             ));
                                         };
-                                        let mut slot_guard = WasmSlotCancelGuard::new(slot_arc.lock().await);
+                                        let mut slot_guard = SlotCancelGuard::new(slot_arc.lock().await);
                                         let Some(live) = slot_guard.guard.as_mut() else {
                                             slot_guard.disarm();
                                             metrics_for_svc.record_error();
@@ -2678,377 +2490,217 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                                         };
                                         let svc_alloc_len = svc_len.max(1);
                                         let req_alloc_len = req_len.max(1);
+                                        let tag = request.codec.to_abi_byte() as i32;
 
-                                        let svc_ptr = match with_active_wasm_slot(
-                                            slot_id,
-                                            live.alloc.call_async(&mut live.store, svc_alloc_len),
-                                        )
-                                        .await
-                                        {
-                                            Ok(0) => {
-                                                slot_guard.disarm();
-                                                metrics_for_svc.record_error();
-                                                return Err(psf(
-                                                    "cordis/wasm-memory",
-                                                    "cordis_alloc returned null pointer",
-                                                ));
-                                            }
-                                            Ok(p) => p,
-                                            Err(e) => {
-                                                metrics_for_svc.record_trap();
-                                                metrics_for_svc.record_error();
-                                                *slot_guard.guard = None;
-                                                slot_guard.disarm();
-                                                return Err(psf(
-                                                    "cordis/wasm-trap",
-                                                    format!("cordis_alloc trap: {e}"),
-                                                ));
-                                            }
-                                        };
-                                        if write_core_mem(
-                                            &live.memory,
-                                            &mut live.store,
-                                            svc_ptr,
-                                            svc_name.as_bytes(),
-                                        )
-                                        .is_err()
-                                        {
-                                            if free_core_buffers(
-                                                slot_id,
-                                                live,
-                                                &[(svc_ptr, svc_alloc_len)],
-                                            )
-                                            .await
-                                            {
-                                                metrics_for_svc.record_trap();
-                                                *slot_guard.guard = None;
-                                            }
-                                            slot_guard.disarm();
-                                            metrics_for_svc.record_error();
-                                            return Err(psf(
-                                                "cordis/wasm-memory",
-                                                "failed writing service name to linear memory",
-                                            ));
-                                        }
-
-                                        let req_ptr = match with_active_wasm_slot(
-                                            slot_id,
-                                            live.alloc.call_async(&mut live.store, req_alloc_len),
-                                        )
-                                        .await
-                                        {
-                                            Ok(0) => {
-                                                if free_core_buffers(
-                                                    slot_id,
-                                                    live,
-                                                    &[(svc_ptr, svc_alloc_len)],
-                                                )
-                                                .await
-                                                {
-                                                    metrics_for_svc.record_trap();
-                                                    *slot_guard.guard = None;
-                                                }
-                                                slot_guard.disarm();
-                                                metrics_for_svc.record_error();
-                                                return Err(psf(
-                                                    "cordis/wasm-memory",
-                                                    "cordis_alloc returned null pointer",
-                                                ));
-                                            }
-                                            Ok(p) => p,
-                                            Err(e) => {
-                                                metrics_for_svc.record_trap();
-                                                metrics_for_svc.record_error();
-                                                *slot_guard.guard = None;
-                                                slot_guard.disarm();
-                                                return Err(psf(
-                                                    "cordis/wasm-trap",
-                                                    format!("cordis_alloc trap: {e}"),
-                                                ));
-                                            }
-                                        };
-                                        if !request.payload.is_empty()
-                                            && write_core_mem(
-                                                &live.memory,
-                                                &mut live.store,
-                                                req_ptr,
-                                                &request.payload,
-                                            )
-                                            .is_err()
-                                        {
-                                            if free_core_buffers(
-                                                slot_id,
-                                                live,
-                                                &[(req_ptr, req_alloc_len), (svc_ptr, svc_alloc_len)],
-                                            )
-                                            .await
-                                            {
-                                                metrics_for_svc.record_trap();
-                                                *slot_guard.guard = None;
-                                            }
-                                            slot_guard.disarm();
-                                            metrics_for_svc.record_error();
-                                            return Err(psf(
-                                                "cordis/wasm-memory",
-                                                "failed writing request to linear memory",
-                                            ));
-                                        }
-
-                                        // Reserve 8 bytes for `(out_ptr: u32, out_len: u32)`.
-                                        let out_slots = match with_active_wasm_slot(
-                                            slot_id,
-                                            live.alloc.call_async(&mut live.store, 8),
-                                        )
-                                        .await
-                                        {
-                                            Ok(0) => {
-                                                if free_core_buffers(
-                                                    slot_id,
-                                                    live,
-                                                    &[(req_ptr, req_alloc_len), (svc_ptr, svc_alloc_len)],
-                                                )
-                                                .await
-                                                {
-                                                    metrics_for_svc.record_trap();
-                                                    *slot_guard.guard = None;
-                                                }
-                                                slot_guard.disarm();
-                                                metrics_for_svc.record_error();
-                                                return Err(psf(
-                                                    "cordis/wasm-memory",
-                                                    "cordis_alloc returned null pointer",
-                                                ));
-                                            }
-                                            Ok(p) => p,
-                                            Err(e) => {
-                                                metrics_for_svc.record_trap();
-                                                metrics_for_svc.record_error();
-                                                *slot_guard.guard = None;
-                                                slot_guard.disarm();
-                                                return Err(psf(
-                                                    "cordis/wasm-trap",
-                                                    format!("cordis_alloc trap: {e}"),
-                                                ));
-                                            }
-                                        };
-                                        if write_core_mem(
-                                            &live.memory,
-                                            &mut live.store,
-                                            out_slots,
-                                            &[0u8; 8],
-                                        )
-                                        .is_err()
-                                        {
-                                            if free_core_buffers(
-                                                slot_id,
-                                                live,
-                                                &[
-                                                    (out_slots, 8),
-                                                    (req_ptr, req_alloc_len),
-                                                    (svc_ptr, svc_alloc_len),
-                                                ],
-                                            )
-                                            .await
-                                            {
-                                                metrics_for_svc.record_trap();
-                                                *slot_guard.guard = None;
-                                            }
-                                            slot_guard.disarm();
-                                            metrics_for_svc.record_error();
-                                            return Err(psf(
-                                                "cordis/wasm-memory",
-                                                "failed initializing out_slots in linear memory",
-                                            ));
-                                        }
-
-                                        let tag = codec_id_to_c_tag(request.codec) as i32;
-                                        let Some(out_len_slot_u32) = (out_slots as u32).checked_add(4) else {
-                                            if free_core_buffers(
-                                                slot_id,
-                                                live,
-                                                &[
-                                                    (out_slots, 8),
-                                                    (req_ptr, req_alloc_len),
-                                                    (svc_ptr, svc_alloc_len),
-                                                ],
-                                            )
-                                            .await
-                                            {
-                                                metrics_for_svc.record_trap();
-                                                *slot_guard.guard = None;
-                                            }
-                                            slot_guard.disarm();
-                                            metrics_for_svc.record_error();
-                                            return Err(psf(
-                                                "cordis/wasm-memory",
-                                                "out_slots pointer overflow",
-                                            ));
-                                        };
-                                        let out_len_slot = out_len_slot_u32 as i32;
-                                        let status = match with_active_wasm_slot(
-                                            slot_id,
-                                            dispatch_fn.call_async(
-                                                &mut live.store,
-                                                (
-                                                    svc_ptr,
-                                                    svc_len,
-                                                    tag,
-                                                    req_ptr,
-                                                    req_len,
-                                                    out_slots,
-                                                    out_len_slot,
-                                                ),
-                                            ),
-                                        )
-                                        .await
-                                        {
-                                            Ok(s) => s,
-                                            Err(e) => {
-                                                metrics_for_svc.record_trap();
-                                                metrics_for_svc.record_error();
-                                                *slot_guard.guard = None;
-                                                slot_guard.disarm();
-                                                return Err(psf(
-                                                    "cordis/wasm-trap",
-                                                    format!("cordis_service_dispatch trap: {e}"),
-                                                ));
-                                            }
-                                        };
-
-                                        let out_hdr = match read_core_mem(
-                                            &live.memory,
-                                            &live.store,
-                                            out_slots,
-                                            8,
-                                        ) {
-                                            Ok(h) => h,
-                                            Err(_) => {
-                                                if free_core_buffers(
-                                                    slot_id,
-                                                    live,
-                                                    &[
-                                                        (svc_ptr, svc_alloc_len),
-                                                        (req_ptr, req_alloc_len),
-                                                        (out_slots, 8),
-                                                    ],
-                                                )
-                                                .await
-                                                {
-                                                    metrics_for_svc.record_trap();
-                                                    *slot_guard.guard = None;
-                                                }
-                                                slot_guard.disarm();
-                                                metrics_for_svc.record_error();
-                                                return Err(psf(
-                                                    "cordis/wasm-memory",
-                                                    "failed reading out_ptr/out_len",
-                                                ));
-                                            }
-                                        };
-                                        let resp_ptr_u32 = u32::from_le_bytes(
-                                            out_hdr[0..4].try_into().unwrap_or([0; 4]),
-                                        );
-                                        let resp_len_u32 = u32::from_le_bytes(
-                                            out_hdr[4..8].try_into().unwrap_or([0; 4]),
-                                        );
-                                        let resp_ptr = resp_ptr_u32 as i32;
-                                        let resp_len = resp_len_u32 as i32;
-
-                                        if status == STATUS_OK && resp_len_u32 > 0 && resp_ptr_u32 == 0
-                                        {
-                                            if free_core_buffers(
-                                                slot_id,
-                                                live,
-                                                &[
-                                                    (svc_ptr, svc_alloc_len),
-                                                    (req_ptr, req_alloc_len),
-                                                    (out_slots, 8),
-                                                ],
-                                            )
-                                            .await
-                                            {
-                                                metrics_for_svc.record_trap();
-                                                *slot_guard.guard = None;
-                                            }
-                                            slot_guard.disarm();
-                                            metrics_for_svc.record_error();
-                                            return Err(psf(
-                                                "cordis/wasm-memory",
-                                                "null response pointer with non-zero length from Core Wasm",
-                                            ));
-                                        }
-
-                                        let resp_bytes = if status == STATUS_OK && resp_len_u32 > 0
-                                        {
-                                            match read_core_mem(
-                                                &live.memory,
-                                                &live.store,
-                                                resp_ptr,
-                                                resp_len,
-                                            ) {
-                                                Ok(b) => b,
-                                                Err(_) => {
-                                                    if free_core_buffers(
-                                                        slot_id,
-                                                        live,
-                                                        &[
-                                                            (svc_ptr, svc_alloc_len),
-                                                            (req_ptr, req_alloc_len),
-                                                            (out_slots, 8),
-                                                        ],
-                                                    )
-                                                    .await
-                                                    {
-                                                        metrics_for_svc.record_trap();
-                                                        *slot_guard.guard = None;
+                                        let dispatch_res: Result<(i32, Vec<u8>), (PortableServiceFailure, bool)> =
+                                            with_active_wasm_slot(slot_id, async {
+                                                let svc_ptr = match live.alloc.call_async(&mut live.store, svc_alloc_len).await {
+                                                    Ok(0) => {
+                                                        return Err((
+                                                            psf("cordis/wasm-memory", "cordis_alloc returned null pointer"),
+                                                            false,
+                                                        ));
                                                     }
-                                                    slot_guard.disarm();
-                                                    metrics_for_svc.record_error();
-                                                    return Err(psf(
-                                                        "cordis/wasm-memory",
-                                                        "out-of-bounds response buffer from Core Wasm",
+                                                    Ok(p) => p,
+                                                    Err(e) => {
+                                                        return Err((
+                                                            psf("cordis/wasm-trap", format!("cordis_alloc trap: {e}")),
+                                                            true,
+                                                        ));
+                                                    }
+                                                };
+                                                if write_core_mem(&live.memory, &mut live.store, svc_ptr, svc_name.as_bytes()).is_err() {
+                                                    let trapped = free_core_buffers(live, &[(svc_ptr, svc_alloc_len)]).await;
+                                                    return Err((
+                                                        psf("cordis/wasm-memory", "failed writing service name to linear memory"),
+                                                        trapped,
                                                     ));
                                                 }
-                                            }
-                                        } else {
-                                            Vec::new()
-                                        };
 
-                                        let mut free_trapped = free_core_buffers(
-                                            slot_id,
-                                            live,
-                                            &[
-                                                (svc_ptr, svc_alloc_len),
-                                                (req_ptr, req_alloc_len),
-                                                (out_slots, 8),
-                                            ],
-                                        )
-                                        .await;
-                                        // Only free guest-returned response buffers when the guest
-                                        // returned `STATUS_OK` and transferred ownership of a
-                                        // non-null buffer.
-                                        if !free_trapped
-                                            && status == STATUS_OK
-                                            && resp_ptr_u32 != 0
-                                            && free_core_buffers(
-                                                slot_id,
-                                                live,
-                                                &[(resp_ptr, resp_len)],
-                                            )
-                                            .await
-                                        {
-                                            free_trapped = true;
-                                        }
-                                        if free_trapped {
-                                            metrics_for_svc.record_trap();
-                                            metrics_for_svc.record_error();
-                                            *slot_guard.guard = None;
-                                            slot_guard.disarm();
-                                            return Err(psf(
-                                                "cordis/wasm-trap",
-                                                "Core Wasm guest trapped in cordis_free",
-                                            ));
-                                        }
+                                                let req_ptr = match live.alloc.call_async(&mut live.store, req_alloc_len).await {
+                                                    Ok(0) => {
+                                                        let trapped = free_core_buffers(live, &[(svc_ptr, svc_alloc_len)]).await;
+                                                        return Err((
+                                                            psf("cordis/wasm-memory", "cordis_alloc returned null pointer"),
+                                                            trapped,
+                                                        ));
+                                                    }
+                                                    Ok(p) => p,
+                                                    Err(e) => {
+                                                        return Err((
+                                                            psf("cordis/wasm-trap", format!("cordis_alloc trap: {e}")),
+                                                            true,
+                                                        ));
+                                                    }
+                                                };
+                                                if !request.payload.is_empty()
+                                                    && write_core_mem(&live.memory, &mut live.store, req_ptr, &request.payload).is_err()
+                                                {
+                                                    let trapped = free_core_buffers(
+                                                        live,
+                                                        &[(req_ptr, req_alloc_len), (svc_ptr, svc_alloc_len)],
+                                                    )
+                                                    .await;
+                                                    return Err((
+                                                        psf("cordis/wasm-memory", "failed writing request to linear memory"),
+                                                        trapped,
+                                                    ));
+                                                }
+
+                                                // Reserve 8 bytes for `(out_ptr: u32, out_len: u32)`.
+                                                let out_slots = match live.alloc.call_async(&mut live.store, 8).await {
+                                                    Ok(0) => {
+                                                        let trapped = free_core_buffers(
+                                                            live,
+                                                            &[(req_ptr, req_alloc_len), (svc_ptr, svc_alloc_len)],
+                                                        )
+                                                        .await;
+                                                        return Err((
+                                                            psf("cordis/wasm-memory", "cordis_alloc returned null pointer"),
+                                                            trapped,
+                                                        ));
+                                                    }
+                                                    Ok(p) => p,
+                                                    Err(e) => {
+                                                        return Err((
+                                                            psf("cordis/wasm-trap", format!("cordis_alloc trap: {e}")),
+                                                            true,
+                                                        ));
+                                                    }
+                                                };
+                                                if write_core_mem(&live.memory, &mut live.store, out_slots, &[0u8; 8]).is_err() {
+                                                    let trapped = free_core_buffers(
+                                                        live,
+                                                        &[(out_slots, 8), (req_ptr, req_alloc_len), (svc_ptr, svc_alloc_len)],
+                                                    )
+                                                    .await;
+                                                    return Err((
+                                                        psf("cordis/wasm-memory", "failed initializing out_slots in linear memory"),
+                                                        trapped,
+                                                    ));
+                                                }
+
+                                                let Some(out_len_slot_u32) = (out_slots as u32).checked_add(4) else {
+                                                    let trapped = free_core_buffers(
+                                                        live,
+                                                        &[(out_slots, 8), (req_ptr, req_alloc_len), (svc_ptr, svc_alloc_len)],
+                                                    )
+                                                    .await;
+                                                    return Err((
+                                                        psf("cordis/wasm-memory", "out_slots pointer overflow"),
+                                                        trapped,
+                                                    ));
+                                                };
+                                                let out_len_slot = out_len_slot_u32 as i32;
+                                                let status = match dispatch_fn
+                                                    .call_async(
+                                                        &mut live.store,
+                                                        (svc_ptr, svc_len, tag, req_ptr, req_len, out_slots, out_len_slot),
+                                                    )
+                                                    .await
+                                                {
+                                                    Ok(s) => s,
+                                                    Err(e) => {
+                                                        return Err((
+                                                            psf("cordis/wasm-trap", format!("cordis_service_dispatch trap: {e}")),
+                                                            true,
+                                                        ));
+                                                    }
+                                                };
+
+                                                let out_hdr = match read_core_mem(&live.memory, &live.store, out_slots, 8) {
+                                                    Ok(h) => h,
+                                                    Err(_) => {
+                                                        let trapped = free_core_buffers(
+                                                            live,
+                                                            &[(svc_ptr, svc_alloc_len), (req_ptr, req_alloc_len), (out_slots, 8)],
+                                                        )
+                                                        .await;
+                                                        return Err((
+                                                            psf("cordis/wasm-memory", "failed reading out_ptr/out_len"),
+                                                            trapped,
+                                                        ));
+                                                    }
+                                                };
+                                                let resp_ptr_u32 = u32::from_le_bytes(out_hdr[0..4].try_into().unwrap_or([0; 4]));
+                                                let resp_len_u32 = u32::from_le_bytes(out_hdr[4..8].try_into().unwrap_or([0; 4]));
+                                                let resp_ptr = resp_ptr_u32 as i32;
+                                                let resp_len = resp_len_u32 as i32;
+
+                                                if status == STATUS_OK && resp_len_u32 > 0 && resp_ptr_u32 == 0 {
+                                                    let trapped = free_core_buffers(
+                                                        live,
+                                                        &[(svc_ptr, svc_alloc_len), (req_ptr, req_alloc_len), (out_slots, 8)],
+                                                    )
+                                                    .await;
+                                                    return Err((
+                                                        psf(
+                                                            "cordis/wasm-memory",
+                                                            "null response pointer with non-zero length from Core Wasm",
+                                                        ),
+                                                        trapped,
+                                                    ));
+                                                }
+
+                                                let resp_bytes = if status == STATUS_OK && resp_len_u32 > 0 {
+                                                    match read_core_mem(&live.memory, &live.store, resp_ptr, resp_len) {
+                                                        Ok(b) => b,
+                                                        Err(_) => {
+                                                            let trapped = free_core_buffers(
+                                                                live,
+                                                                &[(svc_ptr, svc_alloc_len), (req_ptr, req_alloc_len), (out_slots, 8)],
+                                                            )
+                                                            .await;
+                                                            return Err((
+                                                                psf(
+                                                                    "cordis/wasm-memory",
+                                                                    "out-of-bounds response buffer from Core Wasm",
+                                                                ),
+                                                                trapped,
+                                                            ));
+                                                        }
+                                                    }
+                                                } else {
+                                                    Vec::new()
+                                                };
+
+                                                let mut free_trapped = free_core_buffers(
+                                                    live,
+                                                    &[(svc_ptr, svc_alloc_len), (req_ptr, req_alloc_len), (out_slots, 8)],
+                                                )
+                                                .await;
+                                                // Only free guest-returned response buffers when the guest
+                                                // returned `STATUS_OK` and transferred ownership of a
+                                                // non-null buffer.
+                                                if !free_trapped
+                                                    && status == STATUS_OK
+                                                    && resp_ptr_u32 != 0
+                                                    && free_core_buffers(live, &[(resp_ptr, resp_len)]).await
+                                                {
+                                                    free_trapped = true;
+                                                }
+                                                if free_trapped {
+                                                    return Err((
+                                                        psf("cordis/wasm-trap", "Core Wasm guest trapped in cordis_free"),
+                                                        true,
+                                                    ));
+                                                }
+                                                Ok((status, resp_bytes))
+                                            })
+                                            .await;
+
+                                        let (status, resp_bytes) = match dispatch_res {
+                                            Ok(v) => v,
+                                            Err((err, trapped)) => {
+                                                if trapped {
+                                                    metrics_for_svc.record_trap();
+                                                    *slot_guard.guard = None;
+                                                }
+                                                slot_guard.disarm();
+                                                metrics_for_svc.record_error();
+                                                return Err(err);
+                                            }
+                                        };
 
                                         slot_guard.disarm();
                                         if status != STATUS_OK {
@@ -3159,7 +2811,7 @@ async fn activate_core_wasm_module(
     live_stores: Arc<AtomicUsize>,
     limits: WasmResourceLimits,
     metrics: Arc<ExecutorMetrics>,
-    grants: Vec<WasmCapabilityGrant>,
+    grants: Arc<[WasmCapabilityGrant]>,
     config_bytes: Vec<u8>,
     core_live_slot: SharedCoreLiveSlot,
     retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
@@ -3375,7 +3027,7 @@ impl ForeignInstance for WasmComponentInstance {
         let soft_yield_ticks = self.soft_yield_ticks;
         let execution_semaphore = Arc::clone(&self.execution_semaphore);
         let component_slots = Arc::clone(&self.component_slots);
-        let grants = self.definition.granted_capabilities.clone();
+        let grants: Arc<[WasmCapabilityGrant]> = Arc::from(self.definition.granted_capabilities.as_slice());
         let config_codec = self.definition.config_codec;
         let config_bytes = self.definition.config_bytes.clone();
         let permission_checker = self.definition.permission_checker.clone();
@@ -3424,13 +3076,6 @@ impl ForeignInstance for WasmComponentInstance {
                 .await
                 .map_err(|_| WasmLoadError::Engine("wasm execution semaphore closed".into()))?;
 
-            let wasi_ctx = match permission_checker.clone() {
-                Some(checker) => crate::wasi_permissions::build_confined_wasi_ctx(checker, &host_env)
-                    .map_err(WasmLoadError::Engine)?,
-                None => WasiCtxBuilder::new().build(),
-            };
-
-            live_stores.fetch_add(1, Ordering::AcqRel);
             let generation_id = NEXT_WASM_GENERATION.fetch_add(1, Ordering::Relaxed);
             struct DrainComponentRetainedOnErr {
                 retained: Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
@@ -3451,38 +3096,29 @@ impl ForeignInstance for WasmComponentInstance {
             let codec_cache = Arc::new(PortableCodecCache::new());
             let next_handle_id = Arc::new(AtomicU64::new(1));
             let publications = Arc::new(SyncMutex::new(HashMap::new()));
-            let state = WasmStoreState {
+            let mut store = build_component_store(ComponentStoreParams {
+                engine: &engine,
                 generation_id,
                 context: context.clone(),
-                grants: grants.clone(),
+                grants: Arc::clone(&grants),
                 live_slot: Arc::downgrade(&live_slot),
                 retained: Arc::clone(&retained),
-                next_listener_id: AtomicU32::new(0),
                 codec_cache: Arc::clone(&codec_cache),
                 next_handle_id: Arc::clone(&next_handle_id),
                 publications: Arc::clone(&publications),
                 open_streams: Arc::clone(&open_streams),
                 stream_cancel: Arc::clone(&stream_cancel),
                 stream_cancelled: Arc::clone(&stream_cancelled),
-                realm_handles: SyncMutex::new(HashMap::new()),
-                scope_handles: SyncMutex::new(HashMap::new()),
-                derived_contexts: SyncMutex::new(HashMap::new()),
                 derived_context_count: Arc::clone(&derived_context_count),
                 live_stores: Arc::clone(&live_stores),
                 limits: limits.clone(),
                 metrics: Arc::clone(&metrics),
-                store_limits: build_store_limits(&limits),
-                wasi_ctx,
-                resource_table: ResourceTable::new(),
+                permission_checker: permission_checker.clone(),
+                host_env: &host_env,
                 mirrored_epoch: Arc::clone(&mirrored_epoch),
                 soft_yield_ticks,
-                hard_deadline_epoch: u64::MAX,
                 execution_semaphore: Arc::clone(&execution_semaphore),
-            };
-            let mut store = Store::new(&engine, state);
-            store.limiter(|s| &mut s.store_limits);
-            install_dual_threshold_epoch_callback(&mut store, Arc::clone(&mirrored_epoch));
-            apply_store_quotas(&mut store, &limits, &mirrored_epoch, soft_yield_ticks)?;
+            })?;
 
             let instance = component_linker
                 .instantiate_async(&mut store, &component)
@@ -3519,7 +3155,7 @@ impl ForeignInstance for WasmComponentInstance {
                 })?;
 
             for req in &descriptor.required_capabilities {
-                if !grants.iter().any(|g| g.permits(&req.name, &req.scope)) {
+                if !check_capability_grants(&grants, &req.name, &req.scope) {
                     metrics.record_permission_denial();
                     return Err(WasmLoadError::CapabilityDenied {
                         name: req.name.clone(),

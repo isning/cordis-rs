@@ -554,7 +554,15 @@ impl Plugin for QuickJsPlugin {
         let mounted_ref = Arc::clone(&self.mounted_runtimes);
         let runtime_ref = Arc::clone(&runtime);
         let _ = ctx.effect_sync(move || {
-            mounted_ref.write().remove(&plugin_id);
+            {
+                let mut mounted = mounted_ref.write();
+                if mounted
+                    .get(&plugin_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, &runtime_ref))
+                {
+                    mounted.remove(&plugin_id);
+                }
+            }
             let _ = runtime_ref.dispose();
         });
 

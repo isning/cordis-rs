@@ -11,13 +11,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use cordis_core::event::{
-    DispatchError, ListenerOptions, Next as CoreNext, OpaqueWirePayload, QueryOutcome, Routing,
-    WireBytes, WireEvent, around, mapper, observer, responder,
+    DispatchError, Next as CoreNext, OpaqueWirePayload, QueryOutcome, Routing, WireBytes,
+    WireEvent, around, mapper, observer, responder,
 };
 use cordis_core::logger::Level as CoreLogLevel;
 use cordis_core::service::{
-    MultiLanePayload, PortableContract, PortableServiceFailure, Service as CoreService,
-    ServiceName, ServicePublication, ServicePublishError,
+    MultiLanePayload, PortableServiceFailure, Service as CoreService, ServiceName,
+    ServicePublication, ServicePublishError,
 };
 use cordis_core::{InjectSpec, Plugin, PreparedChange, PreparedPlugin};
 use cordis_plugin_abi::c_abi_v1;
@@ -42,7 +42,9 @@ use crate::async_boundary::{
 };
 use crate::dual_lane::{
     AbiTypeReportCache, CodecId, CodecRequest, CodecResponse, CodecSet, MultiLanePublicationGuard,
-    NativeAbiContract, NativeAbiTable, PortableCodecCache, make_codec_portable_endpoint,
+    NativeAbiContract, NativeAbiTable, PortableCodecCache, default_portable_contract,
+    listener_options_from_flags, make_codec_portable_endpoint, validate_codec_mask,
+    validate_single_codec_mask,
 };
 use crate::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, ForeignWireDispatchError,
@@ -992,21 +994,14 @@ unsafe fn slice_from_ffi<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], ()>
 
 #[inline]
 fn abi_codec_to_bit(codec: u8) -> Option<u8> {
-    let bit = c_abi_v1::codec_to_bit(codec);
-    if bit == 0 { None } else { Some(bit) }
+    CodecId::from_abi_byte(codec).map(CodecId::to_bit)
 }
 
 #[inline]
 fn wire_bit_to_abi_codec(bit: u8) -> u8 {
-    if bit & c_abi_v1::CODEC_BIT_RKYV != 0 {
-        c_abi_v1::CODEC_RKYV
-    } else if bit & c_abi_v1::CODEC_BIT_POSTCARD != 0 {
-        c_abi_v1::CODEC_POSTCARD
-    } else if bit & c_abi_v1::CODEC_BIT_CBOR != 0 {
-        c_abi_v1::CODEC_CBOR
-    } else {
-        c_abi_v1::CODEC_JSON
-    }
+    CodecId::from_bit(bit)
+        .unwrap_or(CodecId::Json)
+        .to_abi_byte()
 }
 
 #[derive(Debug, Error)]
@@ -1173,6 +1168,57 @@ static AROUND_NEXT_SLAB: LazyLock<ShardedGenerationalSlab<AroundNextEntry>> =
 // Direct per-`EventName` wire-bucket event registration & dispatch (`E2`)
 // ---------------------------------------------------------------------------
 
+type EventNextInvokeFn =
+    extern "C" fn(*mut c_void, u8, *const u8, usize) -> DynFuture<'static, AbiBytesResult>;
+
+async fn invoke_bridged_event_cb(
+    cb_state: &BridgedCallbackState,
+    payload: &OpaqueWirePayload,
+    next_ctx: usize,
+    next_fn: Option<EventNextInvokeFn>,
+    drop_next: Option<extern "C" fn(*mut c_void)>,
+) -> Result<Option<OpaqueWirePayload>, WireEventCallbackError> {
+    let codec = wire_bit_to_abi_codec(payload.codec);
+    let bytes = payload.bytes.as_slice();
+    let dyn_fut = catch_boundary_panic(BoundaryPhase::EventCallback, || {
+        (cb_state.callback)(
+            cb_state.state,
+            codec,
+            ffi_bytes_ptr(bytes),
+            bytes.len(),
+            next_ctx as *mut c_void,
+            next_fn,
+            drop_next,
+        )
+    })
+    .map_err(|e| WireEventCallbackError(e.to_string()))?;
+    match PanicSafeFuture::new(BoundaryPhase::EventCallback, dyn_fut).await {
+        Ok(AbiBytesResult::Ok {
+            codec: resp_codec,
+            payload: resp_bytes,
+        }) => {
+            let resp_bit = abi_codec_to_bit(resp_codec).unwrap_or(payload.codec);
+            let owned = HostOwnedAbiBytes {
+                bytes: resp_bytes,
+                _library_lease: cb_state._library.clone(),
+            };
+            Ok(Some(OpaqueWirePayload {
+                codec: resp_bit,
+                bytes: WireBytes::Owned(Arc::new(owned)),
+                origin_tag: payload.origin_tag,
+            }))
+        }
+        Ok(AbiBytesResult::Miss) => Ok(None),
+        Ok(AbiBytesResult::Err { message, .. }) => {
+            Err(WireEventCallbackError(message.as_str().to_owned()))
+        }
+        Ok(AbiBytesResult::Panicked { diagnostic }) => {
+            Err(WireEventCallbackError(diagnostic.as_str().to_owned()))
+        }
+        Err(e) => Err(WireEventCallbackError(e.to_string())),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn register_wire_event_on_foreign(
     ctx: &ForeignContext,
@@ -1191,52 +1237,17 @@ fn register_wire_event_on_foreign(
         drop_fn,
         _library: library,
     });
-    if codec_mask == 0 {
-        return Err("event listener codec_mask must be non-zero".to_owned());
-    }
-    let is_global = (flags & cordis_plugin_abi::core_bridge::LISTENER_FLAG_GLOBAL) != 0;
-    let is_prepend = (flags & cordis_plugin_abi::core_bridge::LISTENER_FLAG_PREPEND) != 0;
-    let is_once = (flags & cordis_plugin_abi::core_bridge::LISTENER_FLAG_ONCE) != 0;
-    let mut opts = ListenerOptions::default();
-    if is_global {
-        opts = opts.global();
-    }
-    if is_prepend {
-        opts = opts.prepend();
-    }
-    if is_once {
-        opts = opts.once();
-    }
+    let codec_mask = validate_codec_mask(codec_mask)?;
+    let opts = listener_options_from_flags(flags);
 
     match role {
         ROLE_OBSERVER => {
             let listener = observer(move |_ctx, payload: OpaqueWirePayload| {
                 let cb_state = Arc::clone(&cb_state);
                 async move {
-                    let codec = wire_bit_to_abi_codec(payload.codec);
-                    let bytes = payload.bytes.as_slice();
-                    let dyn_fut = catch_boundary_panic(BoundaryPhase::EventCallback, || {
-                        (cb_state.callback)(
-                            cb_state.state,
-                            codec,
-                            ffi_bytes_ptr(bytes),
-                            bytes.len(),
-                            std::ptr::null_mut(),
-                            None,
-                            None,
-                        )
-                    })
-                    .map_err(|e| WireEventCallbackError(e.to_string()))?;
-                    match PanicSafeFuture::new(BoundaryPhase::EventCallback, dyn_fut).await {
-                        Ok(AbiBytesResult::Ok { .. } | AbiBytesResult::Miss) => Ok(()),
-                        Ok(AbiBytesResult::Err { message, .. }) => {
-                            Err(WireEventCallbackError(message.as_str().to_owned()))
-                        }
-                        Ok(AbiBytesResult::Panicked { diagnostic }) => {
-                            Err(WireEventCallbackError(diagnostic.as_str().to_owned()))
-                        }
-                        Err(e) => Err(WireEventCallbackError(e.to_string())),
-                    }
+                    invoke_bridged_event_cb(&cb_state, &payload, 0, None, None)
+                        .await
+                        .map(|_| ())
                 }
             });
             ctx.on_wire_with(event_name, codec_mask, listener, opts)
@@ -1247,46 +1258,8 @@ fn register_wire_event_on_foreign(
             let listener = responder(move |_ctx, payload: OpaqueWirePayload| {
                 let cb_state = Arc::clone(&cb_state);
                 async move {
-                    let codec = wire_bit_to_abi_codec(payload.codec);
-                    let bytes = payload.bytes.as_slice();
-                    let origin_tag = payload.origin_tag;
-                    let dyn_fut = catch_boundary_panic(BoundaryPhase::EventCallback, || {
-                        (cb_state.callback)(
-                            cb_state.state,
-                            codec,
-                            ffi_bytes_ptr(bytes),
-                            bytes.len(),
-                            std::ptr::null_mut(),
-                            None,
-                            None,
-                        )
-                    })
-                    .map_err(|e| WireEventCallbackError(e.to_string()))?;
-                    match PanicSafeFuture::new(BoundaryPhase::EventCallback, dyn_fut).await {
-                        Ok(AbiBytesResult::Ok {
-                            codec: resp_codec,
-                            payload: resp_bytes,
-                        }) => {
-                            let resp_bit = abi_codec_to_bit(resp_codec).unwrap_or(payload.codec);
-                            let owned = HostOwnedAbiBytes {
-                                bytes: resp_bytes,
-                                _library_lease: cb_state._library.clone(),
-                            };
-                            Ok(Some(OpaqueWirePayload {
-                                codec: resp_bit,
-                                bytes: WireBytes::Owned(Arc::new(owned)),
-                                origin_tag,
-                            }))
-                        }
-                        Ok(AbiBytesResult::Miss) => Ok(None),
-                        Ok(AbiBytesResult::Err { message, .. }) => {
-                            Err(WireEventCallbackError(message.as_str().to_owned()))
-                        }
-                        Ok(AbiBytesResult::Panicked { diagnostic }) => {
-                            Err(WireEventCallbackError(diagnostic.as_str().to_owned()))
-                        }
-                        Err(e) => Err(WireEventCallbackError(e.to_string())),
-                    }
+                    invoke_bridged_event_cb(&cb_state, &payload, 0, None, None)
+                        .await
                 }
             });
             ctx.on_wire_with(event_name, codec_mask, listener, opts)
@@ -1297,45 +1270,17 @@ fn register_wire_event_on_foreign(
             let listener = mapper(move |_ctx, payload: OpaqueWirePayload| {
                 let cb_state = Arc::clone(&cb_state);
                 async move {
-                    let codec = wire_bit_to_abi_codec(payload.codec);
-                    let bytes = payload.bytes.as_slice();
-                    let origin_tag = payload.origin_tag;
-                    let dyn_fut = catch_boundary_panic(BoundaryPhase::EventCallback, || {
-                        (cb_state.callback)(
-                            cb_state.state,
-                            codec,
-                            ffi_bytes_ptr(bytes),
-                            bytes.len(),
-                            std::ptr::null_mut(),
-                            None,
-                            None,
-                        )
-                    })
-                    .map_err(|e| WireEventCallbackError(e.to_string()))?;
-                    match PanicSafeFuture::new(BoundaryPhase::EventCallback, dyn_fut).await {
-                        Ok(AbiBytesResult::Ok {
-                            codec: resp_codec,
-                            payload: resp_bytes,
-                        }) => {
-                            let resp_bit = abi_codec_to_bit(resp_codec).unwrap_or(payload.codec);
-                            let owned = HostOwnedAbiBytes {
-                                bytes: resp_bytes,
-                                _library_lease: cb_state._library.clone(),
-                            };
-                            Ok(OpaqueWirePayload {
-                                codec: resp_bit,
-                                bytes: WireBytes::Owned(Arc::new(owned)),
-                                origin_tag,
-                            })
-                        }
-                        Ok(AbiBytesResult::Miss) => Ok(payload),
-                        Ok(AbiBytesResult::Err { message, .. }) => {
-                            Err(WireEventCallbackError(message.as_str().to_owned()))
-                        }
-                        Ok(AbiBytesResult::Panicked { diagnostic }) => {
-                            Err(WireEventCallbackError(diagnostic.as_str().to_owned()))
-                        }
-                        Err(e) => Err(WireEventCallbackError(e.to_string())),
+                    match invoke_bridged_event_cb(
+                        &cb_state,
+                        &payload,
+                        0,
+                        None,
+                        None,
+                    )
+                    .await?
+                    {
+                        Some(updated) => Ok::<_, WireEventCallbackError>(updated),
+                        None => Ok(payload),
                     }
                 }
             });
@@ -1461,12 +1406,9 @@ fn register_wire_event_on_foreign(
                             })
                         }
 
-                        let codec = wire_bit_to_abi_codec(payload.codec);
-                        let bytes = payload.bytes.as_slice();
-                        let origin_tag = payload.origin_tag;
                         let Some(token) = AROUND_NEXT_SLAB.insert(AroundNextEntry {
                             next: Some(next),
-                            origin_tag,
+                            origin_tag: payload.origin_tag,
                         }) else {
                             return Err(WireEventCallbackError(
                                 "around continuation slab exhausted".to_owned(),
@@ -1474,37 +1416,17 @@ fn register_wire_event_on_foreign(
                         };
                         let _token_guard = NextTokenGuard(token);
 
-                        let dyn_fut = catch_boundary_panic(BoundaryPhase::EventCallback, || {
-                            (cb_state.callback)(
-                                cb_state.state,
-                                codec,
-                                ffi_bytes_ptr(bytes),
-                                bytes.len(),
-                                token as *mut c_void,
-                                Some(invoke_next),
-                                Some(drop_next),
-                            )
-                        })
-                        .map_err(|e| WireEventCallbackError(e.to_string()))?;
-
-                        match PanicSafeFuture::new(BoundaryPhase::EventCallback, dyn_fut).await {
-                            Ok(AbiBytesResult::Ok {
-                                codec: resp_codec,
-                                payload: resp_bytes,
-                            }) => {
-                                let resp_bit =
-                                    abi_codec_to_bit(resp_codec).unwrap_or(payload.codec);
-                                let owned = HostOwnedAbiBytes {
-                                    bytes: resp_bytes,
-                                    _library_lease: cb_state._library.clone(),
-                                };
-                                Ok(OpaqueWirePayload {
-                                    codec: resp_bit,
-                                    bytes: WireBytes::Owned(Arc::new(owned)),
-                                    origin_tag,
-                                })
-                            }
-                            Ok(AbiBytesResult::Miss) => {
+                        match invoke_bridged_event_cb(
+                            &cb_state,
+                            &payload,
+                            token,
+                            Some(invoke_next),
+                            Some(drop_next),
+                        )
+                        .await?
+                        {
+                            Some(updated) => Ok(updated),
+                            None => {
                                 if let Some(mut entry) = AROUND_NEXT_SLAB.take(token)
                                     && let Some(next_fn) = entry.next.take()
                                 {
@@ -1515,13 +1437,6 @@ fn register_wire_event_on_foreign(
                                 }
                                 Ok(payload)
                             }
-                            Ok(AbiBytesResult::Err { message, .. }) => {
-                                Err(WireEventCallbackError(message.as_str().to_owned()))
-                            }
-                            Ok(AbiBytesResult::Panicked { diagnostic }) => {
-                                Err(WireEventCallbackError(diagnostic.as_str().to_owned()))
-                            }
-                            Err(e) => Err(WireEventCallbackError(e.to_string())),
                         }
                     }
                 },
@@ -1807,15 +1722,11 @@ impl NativeBridgeOps for RuntimeNativeBridge {
             .with_executor_local(local_contract, local_value);
 
         if let Some((codec_mask, dispatch, p_drop, mut p_guard)) = portable_guard.take() {
-            if codec_mask == 0 || (codec_mask & !0x0F) != 0 {
-                return Err(format!("invalid portable codec mask `{codec_mask:#04x}`"));
-            }
+            let codec_mask = validate_codec_mask(codec_mask)?;
             let _ = fctx.bind_portable_execution_domain(
                 cordis_core::__internal::PortableExecutionDomain::reentrant(),
             );
-            let p_contract =
-                PortableContract::new("cordis.portable", "codec-v1", name, "1.0.0", [0u8; 32])
-                    .map_err(|e| e.to_string())?;
+            let p_contract = default_portable_contract(name)?;
             let p_endpoint = build_portable_endpoint_for_ffi(
                 codec_mask,
                 p_guard.disarm(),
@@ -1878,17 +1789,13 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         drop_fn: extern "C" fn(*mut c_void),
     ) -> Result<(), String> {
         let mut state_guard = DropGuestOnErr::new(state, drop_fn);
-        if codec_mask == 0 || (codec_mask & !0x0F) != 0 {
-            return Err(format!("invalid portable codec mask `{codec_mask:#04x}`"));
-        }
+        let codec_mask = validate_codec_mask(codec_mask)?;
         let fctx = ForeignContext::try_new(ctx.clone()).map_err(|e| e.to_string())?;
         fctx.validate().map_err(|e| e.to_string())?;
         let _ = fctx.bind_portable_execution_domain(
             cordis_core::__internal::PortableExecutionDomain::reentrant(),
         );
-        let contract =
-            PortableContract::new("cordis.portable", "codec-v1", name, "1.0.0", [0u8; 32])
-                .map_err(|e| e.to_string())?;
+        let contract = default_portable_contract(name)?;
         let endpoint =
             build_portable_endpoint_for_ffi(codec_mask, state_guard.disarm(), dispatch, drop_fn, None);
         let payload = MultiLanePayload::new().with_portable(contract, codec_mask, endpoint);
@@ -1923,9 +1830,7 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         let _ = fctx.bind_portable_execution_domain(
             cordis_core::__internal::PortableExecutionDomain::reentrant(),
         );
-        let Ok(contract) =
-            PortableContract::new("cordis.portable", "codec-v1", name, "1.0.0", [0u8; 32])
-        else {
+        let Ok(contract) = default_portable_contract(name) else {
             return 0;
         };
         fctx.try_portable(&ServiceName::from(name.to_owned()), &contract)
@@ -1946,12 +1851,10 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         let method = method.to_owned();
         let cache = Arc::clone(&self.codec_cache);
         into_bytes_future(async move {
-            if codec_mask & !0x0F != 0 || codec_mask.count_ones() != 1 {
+            if let Err(msg) = validate_single_codec_mask(codec_mask) {
                 return AbiBytesResult::Err {
                     code: StabbyString::from("cordis/invalid-codec".to_owned()),
-                    message: StabbyString::from(
-                        "codec_mask must select exactly one known codec bit".to_owned(),
-                    ),
+                    message: StabbyString::from(msg),
                 };
             }
             let Ok(fctx) = ForeignContext::try_new(ctx) else {
@@ -1963,13 +1866,7 @@ impl NativeBridgeOps for RuntimeNativeBridge {
             let _ = fctx.bind_portable_execution_domain(
                 cordis_core::__internal::PortableExecutionDomain::reentrant(),
             );
-            let Ok(contract) = PortableContract::new(
-                "cordis.portable",
-                "codec-v1",
-                name.as_str(),
-                "1.0.0",
-                [0u8; 32],
-            ) else {
+            let Ok(contract) = default_portable_contract(name.as_str()) else {
                 return AbiBytesResult::Err {
                     code: StabbyString::from("cordis/invalid-contract".to_owned()),
                     message: StabbyString::from("invalid portable contract".to_owned()),
@@ -2075,97 +1972,21 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         dispatch: PortableDispatchFn,
         drop_fn: extern "C" fn(*mut c_void),
     ) -> Result<Box<dyn FnOnce() -> Result<(), String> + Send + Sync>, String> {
-        struct OwnedDynPortableState {
-            ptr: *mut c_void,
-            drop_fn: extern "C" fn(*mut c_void),
-        }
-        unsafe impl Send for OwnedDynPortableState {}
-        unsafe impl Sync for OwnedDynPortableState {}
-        impl Drop for OwnedDynPortableState {
-            fn drop(&mut self) {
-                let _ = catch_boundary_panic(BoundaryPhase::Dispose, || (self.drop_fn)(self.ptr));
-            }
-        }
-        let owned_state = Arc::new(OwnedDynPortableState { ptr: state, drop_fn });
-        if codec_mask == 0 || (codec_mask & !0x0F) != 0 {
-            return Err(format!(
-                "invalid portable service codec_mask 0x{codec_mask:02x}: must be non-zero with only known codec bits (0x01..=0x08)"
-            ));
-        }
-        let codecs = CodecSet::from_mask(codec_mask);
-        let validated_mask = codecs.to_mask();
+        let mut state_guard = DropGuestOnErr::new(state, drop_fn);
+        let validated_mask = validate_codec_mask(codec_mask)?;
         let fctx = ForeignContext::try_new(ctx.clone()).map_err(|e| e.to_string())?;
         fctx.validate().map_err(|e| e.to_string())?;
         let _ = fctx.bind_portable_execution_domain(
             cordis_core::__internal::PortableExecutionDomain::reentrant(),
         );
-        let contract = PortableContract::new(
-            "cordis.portable",
-            "codec-v1",
-            contract_id,
-            "1.0.0",
-            [0u8; 32],
-        )
-        .map_err(|e| e.to_string())?;
-        let endpoint = make_codec_portable_endpoint(codecs, move |req: CodecRequest| {
-            let owned_state = Arc::clone(&owned_state);
-            Box::pin(async move {
-                let codec_tag = wire_bit_to_abi_codec(req.codec.to_bit());
-                let method_bytes = req.method.as_bytes();
-                let dyn_fut = catch_boundary_panic(BoundaryPhase::ServiceCall, || {
-                    dispatch(
-                        owned_state.ptr,
-                        codec_tag,
-                        method_bytes.as_ptr(),
-                        method_bytes.len(),
-                        req.payload.as_ptr(),
-                        req.payload.len(),
-                    )
-                })
-                .map_err(|err| PortableServiceFailure {
-                    code: "cordis/portable-panic".into(),
-                    message: err.to_string(),
-                    receipt: None,
-                })?;
-                match PanicSafeFuture::new(BoundaryPhase::ServiceCall, dyn_fut).await {
-                    Ok(AbiBytesResult::Ok { codec, payload }) => {
-                        let Some(resp_codec) = CodecId::from_abi_byte(codec) else {
-                            return Err(PortableServiceFailure {
-                                code: "cordis/codec-unsupported".into(),
-                                message: format!(
-                                    "dynamic portable service returned unsupported codec id `{codec}`"
-                                ),
-                                receipt: None,
-                            });
-                        };
-                        Ok(CodecResponse {
-                            codec: resp_codec,
-                            payload: payload.as_slice().to_vec(),
-                        })
-                    }
-                    Ok(AbiBytesResult::Miss) => Err(PortableServiceFailure {
-                        code: "cordis/portable-miss".into(),
-                        message: "dynamic portable service returned miss".into(),
-                        receipt: None,
-                    }),
-                    Ok(AbiBytesResult::Err { code, message }) => Err(PortableServiceFailure {
-                        code: code.as_str().to_owned(),
-                        message: message.as_str().to_owned(),
-                        receipt: None,
-                    }),
-                    Ok(AbiBytesResult::Panicked { diagnostic }) => Err(PortableServiceFailure {
-                        code: "cordis/portable-panic".into(),
-                        message: diagnostic.as_str().to_owned(),
-                        receipt: None,
-                    }),
-                    Err(err) => Err(PortableServiceFailure {
-                        code: "cordis/portable-panic".into(),
-                        message: err.to_string(),
-                        receipt: None,
-                    }),
-                }
-            })
-        });
+        let contract = default_portable_contract(contract_id)?;
+        let endpoint = build_portable_endpoint_for_ffi(
+            validated_mask,
+            state_guard.disarm(),
+            dispatch,
+            drop_fn,
+            None,
+        );
         let payload = MultiLanePayload::new().with_portable(contract, validated_mask, endpoint);
         let pub_guard = fctx
             .provide_multi_lane(ServiceName::new(name.to_owned()), payload)
@@ -2610,11 +2431,8 @@ extern "C" fn host_provide_service(
         }
 
         if let Some(dispatch) = portable_dispatch {
-            if portable_codec_mask == 0 || (portable_codec_mask & !0x0F) != 0 {
-                return AbiPubResult::err(
-                    "cordis/invalid-argument",
-                    format!("invalid portable codec mask `{portable_codec_mask:#04x}`"),
-                );
+            if let Err(msg) = validate_codec_mask(portable_codec_mask) {
+                return AbiPubResult::err("cordis/invalid-argument", msg);
             }
             let Some(p_drop) = portable_drop_fn else {
                 return AbiPubResult::err(
@@ -2622,9 +2440,7 @@ extern "C" fn host_provide_service(
                     "portable_drop_fn is required when portable_dispatch is set",
                 );
             };
-            let Ok(p_contract) =
-                PortableContract::new("cordis.portable", "codec-v1", name, "1.0.0", [0u8; 32])
-            else {
+            let Ok(p_contract) = default_portable_contract(name) else {
                 return AbiPubResult::err("cordis/invalid-contract", "invalid portable contract");
             };
             let p_ptr = portable_guard
@@ -2750,9 +2566,7 @@ extern "C" fn host_portable_service_codec_mask(
         let Ok(name) = std::str::from_utf8(name_bytes) else {
             return 0;
         };
-        let Ok(contract) =
-            PortableContract::new("cordis.portable", "codec-v1", name, "1.0.0", [0u8; 32])
-        else {
+        let Ok(contract) = default_portable_contract(name) else {
             return 0;
         };
         bridge
@@ -2840,13 +2654,11 @@ extern "C" fn host_call_portable_service(
                 });
             }
         };
-        if codec_mask & !0x0F != 0 || codec_mask.count_ones() != 1 {
-            return into_bytes_future(async {
+        if let Err(msg) = validate_single_codec_mask(codec_mask) {
+            return into_bytes_future(async move {
                 AbiBytesResult::Err {
                     code: StabbyString::from("cordis/invalid-codec".to_owned()),
-                    message: StabbyString::from(
-                        "codec_mask must select exactly one known codec bit".to_owned(),
-                    ),
+                    message: StabbyString::from(msg),
                 }
             });
         }
@@ -2862,13 +2674,7 @@ extern "C" fn host_call_portable_service(
                     message: StabbyString::from("plugin generation is closed".to_owned()),
                 };
             }
-            let Ok(contract) = PortableContract::new(
-                "cordis.portable",
-                "codec-v1",
-                name.as_str(),
-                "1.0.0",
-                [0u8; 32],
-            ) else {
+            let Ok(contract) = default_portable_contract(name.as_str()) else {
                 return AbiBytesResult::Err {
                     code: StabbyString::from("cordis/invalid-contract".to_owned()),
                     message: StabbyString::from("invalid portable contract".to_owned()),
@@ -2932,7 +2738,7 @@ extern "C" fn host_register_event_listener(
         let Ok(event_name) = std::str::from_utf8(event_bytes) else {
             return c_abi_v1::STATUS_INVALID_ARGUMENT;
         };
-        if codec_mask == 0 {
+        if validate_codec_mask(codec_mask).is_err() {
             return c_abi_v1::STATUS_INVALID_ARGUMENT;
         }
         let owned_state = state_guard.disarm();
@@ -3010,7 +2816,7 @@ extern "C" fn host_on_wire_prefix(
         if bridge.context.validate().is_err() {
             return c_abi_v1::STATUS_UNAVAILABLE;
         }
-        if codec_mask == 0 || (codec_mask & !0x0F) != 0 {
+        if validate_codec_mask(codec_mask).is_err() {
             return c_abi_v1::STATUS_INVALID_ARGUMENT;
         }
         if bridge.ensure_library_keepalive().is_err() {
@@ -3022,16 +2828,7 @@ extern "C" fn host_on_wire_prefix(
         let Ok(prefix) = std::str::from_utf8(prefix_bytes) else {
             return c_abi_v1::STATUS_INVALID_ARGUMENT;
         };
-        let mut opts = ListenerOptions::default();
-        if (flags & c_abi_v1::LISTENER_FLAG_GLOBAL) != 0 {
-            opts = opts.global();
-        }
-        if (flags & c_abi_v1::LISTENER_FLAG_PREPEND) != 0 {
-            opts = opts.prepend();
-        }
-        if (flags & c_abi_v1::LISTENER_FLAG_ONCE) != 0 {
-            opts = opts.once();
-        }
+        let opts = listener_options_from_flags(flags);
         let owned = Arc::new(owned);
         let reg = bridge.context.on_wire_prefix_with(
             prefix.to_owned(),
@@ -3085,6 +2882,81 @@ extern "C" fn host_on_wire_prefix(
     .unwrap_or(c_abi_v1::STATUS_INTERNAL_ERROR)
 }
 
+struct ParsedFfiWireEventArgs {
+    context: ForeignContext,
+    event_name: String,
+    routing: Routing,
+    wire_payload: OpaqueWirePayload,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_ffi_wire_event_args(
+    host_data: *mut c_void,
+    event_ptr: *const u8,
+    event_len: usize,
+    scoped: u8,
+    codec: u8,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    has_origin_tag: u8,
+    origin_tag: u64,
+) -> Result<ParsedFfiWireEventArgs, (&'static str, String)> {
+    let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
+        return Err(("cordis/invalid-host", "null host context".to_owned()));
+    };
+    if bridge.context.validate().is_err() {
+        return Err((
+            "cordis/stale-generation",
+            "plugin generation is closed".to_owned(),
+        ));
+    }
+    let Ok(event_bytes) = (unsafe { slice_from_ffi(event_ptr, event_len) }) else {
+        return Err(("cordis/invalid-slice", "invalid event name slice".to_owned()));
+    };
+    let Ok(event_name) = std::str::from_utf8(event_bytes) else {
+        return Err(("cordis/invalid-utf8", "invalid event name UTF-8".to_owned()));
+    };
+    let payload = match unsafe { slice_from_ffi(payload_ptr, payload_len) } {
+        Ok(bytes) => bytes.to_vec(),
+        Err(()) => {
+            return Err((
+                "cordis/invalid-slice",
+                "invalid event payload slice".to_owned(),
+            ));
+        }
+    };
+    let Some(codec_bit) = abi_codec_to_bit(codec) else {
+        return Err((
+            c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED,
+            format!("unsupported wire codec `{codec}`"),
+        ));
+    };
+    let context = bridge.context.clone();
+    let routing = if scoped != 0 {
+        match context.event_scope() {
+            Ok(scope) => Routing::Scoped(scope),
+            Err(_) => {
+                return Err((
+                    "cordis/stale-generation",
+                    "plugin generation is closed".to_owned(),
+                ));
+            }
+        }
+    } else {
+        Routing::Unscoped
+    };
+    Ok(ParsedFfiWireEventArgs {
+        context,
+        event_name: event_name.to_owned(),
+        routing,
+        wire_payload: OpaqueWirePayload {
+            codec: codec_bit,
+            bytes: WireBytes::Shared(Arc::from(payload)),
+            origin_tag: (has_origin_tag != 0).then_some(origin_tag),
+        },
+    })
+}
+
 extern "C" fn host_emit_event(
     host_data: *mut c_void,
     event_ptr: *const u8,
@@ -3097,65 +2969,28 @@ extern "C" fn host_emit_event(
     origin_tag: u64,
 ) -> DynFuture<'static, AbiStatus> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return into_status_future(async {
-                AbiStatus::err("cordis/invalid-host", "null host context")
-            });
-        };
-        if bridge.context.validate().is_err() {
-            return into_status_future(async {
-                AbiStatus::err("cordis/stale-generation", "plugin generation is closed")
-            });
-        }
-        let Ok(event_bytes) = (unsafe { slice_from_ffi(event_ptr, event_len) }) else {
-            return into_status_future(async {
-                AbiStatus::err("cordis/invalid-slice", "invalid event name slice")
-            });
-        };
-        let Ok(event_name) = std::str::from_utf8(event_bytes) else {
-            return into_status_future(async {
-                AbiStatus::err("cordis/invalid-utf8", "invalid event name UTF-8")
-            });
-        };
-        let payload = match unsafe { slice_from_ffi(payload_ptr, payload_len) } {
-            Ok(bytes) => bytes.to_vec(),
-            Err(()) => {
-                return into_status_future(async {
-                    AbiStatus::err("cordis/invalid-slice", "invalid event payload slice")
-                });
+        let parsed = match parse_ffi_wire_event_args(
+            host_data,
+            event_ptr,
+            event_len,
+            scoped,
+            codec,
+            payload_ptr,
+            payload_len,
+            has_origin_tag,
+            origin_tag,
+        ) {
+            Ok(args) => args,
+            Err((code, msg)) => {
+                return into_status_future(async move { AbiStatus::err(code, msg) });
             }
         };
-        let Some(codec_bit) = abi_codec_to_bit(codec) else {
-            return into_status_future(async move {
-                AbiStatus::err(
-                    c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED,
-                    format!("unsupported wire codec `{codec}`"),
-                )
-            });
-        };
-        let context = bridge.context.clone();
-        let event_name = event_name.to_owned();
-        let is_scoped = scoped != 0;
         into_status_future(async move {
-            let routing = if is_scoped {
-                match context.event_scope() {
-                    Ok(scope) => Routing::Scoped(scope),
-                    Err(_) => {
-                        return AbiStatus::err(
-                            "cordis/stale-generation",
-                            "plugin generation is closed",
-                        );
-                    }
-                }
-            } else {
-                Routing::Unscoped
-            };
-            let wire_payload = OpaqueWirePayload {
-                codec: codec_bit,
-                bytes: WireBytes::Shared(Arc::from(payload)),
-                origin_tag: (has_origin_tag != 0).then_some(origin_tag),
-            };
-            match context.emit_wire(event_name, routing, wire_payload).await {
+            match parsed
+                .context
+                .emit_wire(parsed.event_name, parsed.routing, parsed.wire_payload)
+                .await
+            {
                 Ok(()) => AbiStatus::Ok,
                 Err(ForeignWireDispatchError::StaleGeneration) => {
                     AbiStatus::err("cordis/stale-generation", "plugin generation is closed")
@@ -3181,84 +3016,33 @@ extern "C" fn host_query_event(
     origin_tag: u64,
 ) -> DynFuture<'static, AbiBytesResult> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return into_bytes_future(async {
-                AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/invalid-host".to_owned()),
-                    message: StabbyString::from("null host_data in host_query_event".to_owned()),
-                }
-            });
-        };
-        if bridge.context.validate().is_err() {
-            return into_bytes_future(async {
-                AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/stale-generation".to_owned()),
-                    message: StabbyString::from("plugin generation is closed".to_owned()),
-                }
-            });
-        }
-        let Ok(event_bytes) = (unsafe { slice_from_ffi(event_ptr, event_len) }) else {
-            return into_bytes_future(async {
-                AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/invalid-argument".to_owned()),
-                    message: StabbyString::from(
-                        "invalid event name slice in host_query_event".to_owned(),
-                    ),
-                }
-            });
-        };
-        let Ok(event_name) = std::str::from_utf8(event_bytes) else {
-            return into_bytes_future(async {
-                AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/invalid-utf8".to_owned()),
-                    message: StabbyString::from("event name is not valid UTF-8".to_owned()),
-                }
-            });
-        };
-        let payload = match unsafe { slice_from_ffi(payload_ptr, payload_len) } {
-            Ok(bytes) => bytes.to_vec(),
-            Err(()) => {
-                return into_bytes_future(async {
+        let parsed = match parse_ffi_wire_event_args(
+            host_data,
+            event_ptr,
+            event_len,
+            scoped,
+            codec,
+            payload_ptr,
+            payload_len,
+            has_origin_tag,
+            origin_tag,
+        ) {
+            Ok(args) => args,
+            Err((code, msg)) => {
+                return into_bytes_future(async move {
                     AbiBytesResult::Err {
-                        code: StabbyString::from("cordis/invalid-argument".to_owned()),
-                        message: StabbyString::from(
-                            "invalid payload slice in host_query_event".to_owned(),
-                        ),
+                        code: StabbyString::from(code.to_owned()),
+                        message: StabbyString::from(msg),
                     }
                 });
             }
         };
-        let Some(codec_bit) = abi_codec_to_bit(codec) else {
-            return into_bytes_future(async move {
-                AbiBytesResult::Err {
-                    code: StabbyString::from(c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED.to_owned()),
-                    message: StabbyString::from(format!("unsupported wire codec `{codec}`")),
-                }
-            });
-        };
-        let context = bridge.context.clone();
-        let event_name = event_name.to_owned();
-        let is_scoped = scoped != 0;
         into_bytes_future(async move {
-            let routing = if is_scoped {
-                match context.event_scope() {
-                    Ok(scope) => Routing::Scoped(scope),
-                    Err(_) => {
-                        return AbiBytesResult::Err {
-                            code: StabbyString::from("cordis/stale-generation".to_owned()),
-                            message: StabbyString::from("plugin generation is closed".to_owned()),
-                        };
-                    }
-                }
-            } else {
-                Routing::Unscoped
-            };
-            let wire_payload = OpaqueWirePayload {
-                codec: codec_bit,
-                bytes: WireBytes::Shared(Arc::from(payload)),
-                origin_tag: (has_origin_tag != 0).then_some(origin_tag),
-            };
-            match context.query_wire(event_name, routing, wire_payload).await {
+            match parsed
+                .context
+                .query_wire(parsed.event_name, parsed.routing, parsed.wire_payload)
+                .await
+            {
                 Ok(QueryOutcome::Answer(out)) => AbiBytesResult::Ok {
                     codec: wire_bit_to_abi_codec(out.codec),
                     payload: AbiOwnedBytes::from_slice(out.bytes.as_slice()),
@@ -3295,83 +3079,36 @@ extern "C" fn host_waterfall_event(
     origin_tag: u64,
 ) -> DynFuture<'static, AbiBytesResult> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
-            return into_bytes_future(async {
-                AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/invalid-host".to_owned()),
-                    message: StabbyString::from("null host context".to_owned()),
-                }
-            });
-        };
-        if bridge.context.validate().is_err() {
-            return into_bytes_future(async {
-                AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/stale-generation".to_owned()),
-                    message: StabbyString::from("plugin generation is closed".to_owned()),
-                }
-            });
-        }
-        let Ok(event_bytes) = (unsafe { slice_from_ffi(event_ptr, event_len) }) else {
-            return into_bytes_future(async {
-                AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/invalid-slice".to_owned()),
-                    message: StabbyString::from("invalid event name slice".to_owned()),
-                }
-            });
-        };
-        let Ok(event_name) = std::str::from_utf8(event_bytes) else {
-            return into_bytes_future(async {
-                AbiBytesResult::Err {
-                    code: StabbyString::from("cordis/invalid-utf8".to_owned()),
-                    message: StabbyString::from("invalid event name UTF-8".to_owned()),
-                }
-            });
-        };
-        let payload = match unsafe { slice_from_ffi(payload_ptr, payload_len) } {
-            Ok(bytes) => bytes.to_vec(),
-            Err(()) => {
-                return into_bytes_future(async {
+        let parsed = match parse_ffi_wire_event_args(
+            host_data,
+            event_ptr,
+            event_len,
+            scoped,
+            codec,
+            payload_ptr,
+            payload_len,
+            has_origin_tag,
+            origin_tag,
+        ) {
+            Ok(args) => args,
+            Err((code, msg)) => {
+                return into_bytes_future(async move {
                     AbiBytesResult::Err {
-                        code: StabbyString::from("cordis/invalid-slice".to_owned()),
-                        message: StabbyString::from("invalid event payload slice".to_owned()),
+                        code: StabbyString::from(code.to_owned()),
+                        message: StabbyString::from(msg),
                     }
                 });
             }
         };
-        let Some(codec_bit) = abi_codec_to_bit(codec) else {
-            return into_bytes_future(async move {
-                AbiBytesResult::Err {
-                    code: StabbyString::from(c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED.to_owned()),
-                    message: StabbyString::from(format!("unsupported wire codec `{codec}`")),
-                }
-            });
-        };
-        let context = bridge.context.clone();
-        let event_name = event_name.to_owned();
-        let is_scoped = scoped != 0;
         into_bytes_future(async move {
-            let routing = if is_scoped {
-                match context.event_scope() {
-                    Ok(scope) => Routing::Scoped(scope),
-                    Err(_) => {
-                        return AbiBytesResult::Err {
-                            code: StabbyString::from("cordis/stale-generation".to_owned()),
-                            message: StabbyString::from("plugin generation is closed".to_owned()),
-                        };
-                    }
-                }
-            } else {
-                Routing::Unscoped
-            };
-            let wire_payload = OpaqueWirePayload {
-                codec: codec_bit,
-                bytes: WireBytes::Shared(Arc::from(payload)),
-                origin_tag: (has_origin_tag != 0).then_some(origin_tag),
-            };
-            match context
-                .waterfall_wire(event_name, routing, wire_payload, |p| async move {
-                    Ok::<OpaqueWirePayload, std::convert::Infallible>(p)
-                })
+            match parsed
+                .context
+                .waterfall_wire(
+                    parsed.event_name,
+                    parsed.routing,
+                    parsed.wire_payload,
+                    |p| async move { Ok::<OpaqueWirePayload, std::convert::Infallible>(p) },
+                )
                 .await
             {
                 Ok(out) => AbiBytesResult::Ok {

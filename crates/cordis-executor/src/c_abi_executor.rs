@@ -15,14 +15,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cordis_core::event::Routing;
 use cordis_core::service::{
-    PortableContract, PortableServiceError, PortableServiceFailure, ServiceName,
+    PortableServiceError, PortableServiceFailure, ServiceName,
 };
 use cordis_core::{InjectSpec, Plugin, PreparedChange, PreparedPlugin};
 use cordis_plugin_abi::c_abi_v1::{
-    CODEC_CBOR, CODEC_JSON, CODEC_RKYV, OP_CALL_SERVICE, OP_EMIT_EVENT, OP_LOG,
-    OP_PROVIDE_SERVICE, STATUS_CODEC_UNSUPPORTED, STATUS_INTERNAL_ERROR, STATUS_INVALID_ARGUMENT,
-    STATUS_OK, STATUS_UNAVAILABLE, SYMBOL_ALLOC, SYMBOL_ENTRY, SYMBOL_FREE,
-    SYMBOL_SERVICE_DISPATCH,
+    OP_CALL_SERVICE, OP_EMIT_EVENT, OP_LOG, OP_PROVIDE_SERVICE, STATUS_CODEC_UNSUPPORTED,
+    STATUS_INTERNAL_ERROR, STATUS_INVALID_ARGUMENT, STATUS_OK, STATUS_UNAVAILABLE, SYMBOL_ALLOC,
+    SYMBOL_ENTRY, SYMBOL_FREE, SYMBOL_SERVICE_DISPATCH,
 };
 use libloading::Library;
 use parking_lot::Mutex as SyncMutex;
@@ -30,7 +29,7 @@ use thiserror::Error;
 
 use crate::dual_lane::{
     CodecId, CodecRequest, CodecResponse, CodecServiceError, CodecSet, bind_codec_service,
-    provide_codec_service,
+    default_portable_contract, provide_codec_service,
 };
 use crate::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
@@ -203,16 +202,6 @@ struct LoadedCAbiLibrary {
 unsafe impl Send for LoadedCAbiLibrary {}
 unsafe impl Sync for LoadedCAbiLibrary {}
 
-/// Shared `c_abi_v1` codec tag conversion helper.
-pub(crate) fn codec_id_to_c_tag(codec: CodecId) -> u8 {
-    match codec {
-        CodecId::Rkyv => CODEC_RKYV,
-        CodecId::Cbor => CODEC_CBOR,
-        CodecId::Json => CODEC_JSON,
-        CodecId::Postcard => cordis_plugin_abi::c_abi_v1::CODEC_POSTCARD,
-    }
-}
-
 /// Parse codec names from a `c_abi_v1` JSON registration descriptor.
 pub(crate) fn parse_c_abi_codec_set(
     names: Option<&[serde_json::Value]>,
@@ -225,14 +214,8 @@ pub(crate) fn parse_c_abi_codec_set(
     }
     let mut codecs = Vec::new();
     for item in list {
-        if let Some(s) = item.as_str() {
-            match s {
-                "rkyv" => codecs.push(CodecId::Rkyv),
-                "cbor" => codecs.push(CodecId::Cbor),
-                "json" => codecs.push(CodecId::Json),
-                "postcard" => codecs.push(CodecId::Postcard),
-                _ => {}
-            }
+        if let Some(codec) = item.as_str().and_then(CodecId::parse) {
+            codecs.push(codec);
         }
     }
     if codecs.is_empty() {
@@ -308,14 +291,16 @@ pub(crate) fn decode_codec_bytes_to_json(
 /// `OP_CALL_SERVICE`, `OP_EMIT_EVENT`, `OP_LOG`), used directly by Core Wasm
 /// `func_wrap_async` and via `Handle::block_on` on a `spawn_blocking` thread
 /// for native C ABI plugins.
-pub(crate) async fn dispatch_c_abi_host_op_async<F>(
+pub(crate) async fn dispatch_c_abi_host_op_async<A, F>(
     context: &ForeignContext,
     retained: &Arc<SyncMutex<Vec<Box<dyn Any + Send + Sync>>>>,
     op: u32,
     req_bytes: &[u8],
+    authorize: A,
     register_service: F,
 ) -> Result<Vec<u8>, i32>
 where
+    A: FnOnce(&str, &str) -> Result<(), i32>,
     F: FnOnce(&str, CodecSet) -> Result<(), i32>,
 {
     match op {
@@ -326,6 +311,7 @@ where
                 .get("service")
                 .and_then(|v| v.as_str())
                 .ok_or(STATUS_INVALID_ARGUMENT)?;
+            authorize("service:provide", service)?;
             let codecs = parse_c_abi_codec_set(
                 req.get("codecs")
                     .and_then(|v| v.as_array())
@@ -341,6 +327,7 @@ where
                 .get("service")
                 .and_then(|v| v.as_str())
                 .ok_or(STATUS_INVALID_ARGUMENT)?;
+            authorize("service:call", service)?;
             let method = req
                 .get("method")
                 .and_then(|v| v.as_str())
@@ -369,14 +356,7 @@ where
                 CodecSet::new(filtered)
             };
 
-            let contract = PortableContract::new(
-                "cordis.portable",
-                "codec-v1",
-                service,
-                "1.0.0",
-                [0u8; 32],
-            )
-            .map_err(|_| STATUS_INVALID_ARGUMENT)?;
+            let contract = default_portable_contract(service).map_err(|_| STATUS_INVALID_ARGUMENT)?;
 
             let svc_name = ServiceName::new(service.to_owned());
             let bound = bind_codec_service(context, &svc_name, &contract, &preferred)
@@ -404,6 +384,7 @@ where
                 .and_then(|v| v.as_str())
                 .ok_or(STATUS_INVALID_ARGUMENT)?
                 .to_owned();
+            authorize("event:emit", &event_name)?;
             let payload_val = req
                 .get("payload")
                 .cloned()
@@ -508,20 +489,15 @@ unsafe extern "C" fn native_c_abi_host_call(
             &retained,
             op,
             req_bytes,
+            |_, _| Ok(()),
             |service_name, codecs| {
                 let Some(dispatch_fn) = lib.service_dispatch else {
                     return Err(STATUS_UNAVAILABLE);
                 };
                 let lib_for_svc = Arc::clone(&lib);
                 let svc_name_owned = service_name.to_owned();
-                let contract = PortableContract::new(
-                    "cordis.portable",
-                    "codec-v1",
-                    service_name,
-                    "1.0.0",
-                    [0u8; 32],
-                )
-                .map_err(|_| STATUS_INVALID_ARGUMENT)?;
+                let contract =
+                    default_portable_contract(service_name).map_err(|_| STATUS_INVALID_ARGUMENT)?;
                 let publication = provide_codec_service(
                     &ctx,
                     ServiceName::from(service_name.to_owned()),
@@ -534,7 +510,7 @@ unsafe extern "C" fn native_c_abi_host_call(
                             let req_codec = request.codec;
                             let req_payload = request.payload;
                             let out = tokio::task::spawn_blocking(move || {
-                                let tag = codec_id_to_c_tag(req_codec);
+                                let tag = req_codec.to_abi_byte();
                                 let mut resp_ptr: *mut u8 = std::ptr::null_mut();
                                 let mut resp_len: usize = 0;
                                 let status = catch_unwind(AssertUnwindSafe(|| unsafe {

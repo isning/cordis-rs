@@ -656,6 +656,54 @@ impl CodecId {
     }
 }
 
+/// Bitmask of all known `c_abi_v1::CODEC_BIT_*` wire codecs (`0x01..=0x08`).
+pub(crate) const KNOWN_CODEC_BITS: u8 = c_abi_v1::CODEC_BIT_RKYV
+    | c_abi_v1::CODEC_BIT_CBOR
+    | c_abi_v1::CODEC_BIT_JSON
+    | c_abi_v1::CODEC_BIT_POSTCARD;
+
+/// Validate that `codec_mask` is non-zero and only sets known codec bits (`0x01..=0x08`).
+pub(crate) fn validate_codec_mask(codec_mask: u8) -> Result<u8, String> {
+    if codec_mask == 0 || (codec_mask & !KNOWN_CODEC_BITS) != 0 {
+        return Err(format!(
+            "invalid codec_mask `{codec_mask:#04x}`: must be non-zero with only known codec bits (0x01..=0x08)"
+        ));
+    }
+    Ok(codec_mask)
+}
+
+/// Validate that `codec_mask` selects exactly one known codec bit (`0x01..=0x08`).
+pub(crate) fn validate_single_codec_mask(codec_mask: u8) -> Result<CodecId, String> {
+    if (codec_mask & !KNOWN_CODEC_BITS) != 0 || codec_mask.count_ones() != 1 {
+        return Err("codec_mask must select exactly one known codec bit".to_owned());
+    }
+    CodecId::from_bit(codec_mask)
+        .ok_or_else(|| "codec_mask must select exactly one known codec bit".to_owned())
+}
+
+/// Construct the canonical `cordis.portable` `codec-v1` [`PortableContract`] for `contract_id`.
+pub(crate) fn default_portable_contract(
+    contract_id: &str,
+) -> Result<PortableContract, String> {
+    PortableContract::new("cordis.portable", "codec-v1", contract_id, "1.0.0", [0u8; 32])
+        .map_err(|e| e.to_string())
+}
+
+/// Build [`cordis_core::event::ListenerOptions`] from `c_abi_v1::LISTENER_FLAG_*` bits.
+pub(crate) fn listener_options_from_flags(flags: u8) -> cordis_core::event::ListenerOptions {
+    let mut opts = cordis_core::event::ListenerOptions::default();
+    if (flags & c_abi_v1::LISTENER_FLAG_GLOBAL) != 0 {
+        opts = opts.global();
+    }
+    if (flags & c_abi_v1::LISTENER_FLAG_PREPEND) != 0 {
+        opts = opts.prepend();
+    }
+    if (flags & c_abi_v1::LISTENER_FLAG_ONCE) != 0 {
+        opts = opts.once();
+    }
+    opts
+}
+
 /// Ordered preference list of supported codecs.
 ///
 /// Earlier entries have higher priority during negotiation.
@@ -818,35 +866,39 @@ fn encode_request_packet(request: CodecRequest) -> ValuePacket {
 }
 
 fn decode_request_packet(packet: ValuePacket) -> Result<CodecRequest, PortableServiceFailure> {
-    match packet.nodes.as_slice() {
-        [
-            PortableValueNode::Fields(fields),
-            PortableValueNode::Text(codec_str),
-            PortableValueNode::Text(method),
-            PortableValueNode::Bytes(payload),
-        ] if packet.root == 0
-            && fields.len() == 3
-            && fields[0] == ("codec".to_owned(), 1)
-            && fields[1] == ("method".to_owned(), 2)
-            && fields[2] == ("payload".to_owned(), 3) =>
-        {
-            let codec = CodecId::parse(codec_str).ok_or_else(|| PortableServiceFailure {
-                code: "cordis/codec-unsupported".into(),
-                message: format!("unknown codec '{codec_str}'"),
-                receipt: None,
-            })?;
-            Ok(CodecRequest {
-                codec,
-                method: method.clone(),
-                payload: payload.clone(),
-            })
-        }
-        _ => Err(PortableServiceFailure {
-            code: "cordis/codec-envelope-invalid".into(),
-            message: "request packet did not match multi-codec envelope layout".into(),
+    if packet.root == 0
+        && let Ok(
+            [
+                PortableValueNode::Fields(fields),
+                PortableValueNode::Text(codec_str),
+                PortableValueNode::Text(method),
+                PortableValueNode::Bytes(payload),
+            ],
+        ) = <[PortableValueNode; 4]>::try_from(packet.nodes)
+        && fields.len() == 3
+        && fields[0].0 == "codec"
+        && fields[0].1 == 1
+        && fields[1].0 == "method"
+        && fields[1].1 == 2
+        && fields[2].0 == "payload"
+        && fields[2].1 == 3
+    {
+        let codec = CodecId::parse(&codec_str).ok_or_else(|| PortableServiceFailure {
+            code: "cordis/codec-unsupported".into(),
+            message: format!("unknown codec '{codec_str}'"),
             receipt: None,
-        }),
+        })?;
+        return Ok(CodecRequest {
+            codec,
+            method,
+            payload,
+        });
     }
+    Err(PortableServiceFailure {
+        code: "cordis/codec-envelope-invalid".into(),
+        message: "request packet did not match multi-codec envelope layout".into(),
+        receipt: None,
+    })
 }
 
 fn encode_response_packet(response: CodecResponse) -> ValuePacket {
@@ -861,30 +913,30 @@ fn encode_response_packet(response: CodecResponse) -> ValuePacket {
 }
 
 fn decode_response_packet(packet: ValuePacket) -> Result<CodecResponse, CodecServiceError> {
-    match packet.nodes.as_slice() {
-        [
-            PortableValueNode::Fields(fields),
-            PortableValueNode::Text(codec_str),
-            PortableValueNode::Bytes(payload),
-        ] if packet.root == 0
-            && fields.len() == 2
-            && fields[0] == ("codec".to_owned(), 1)
-            && fields[1] == ("payload".to_owned(), 2) =>
-        {
-            let codec = CodecId::parse(codec_str).ok_or_else(|| {
-                CodecServiceError::MalformedEnvelope {
-                    reason: format!("unknown response codec '{codec_str}'"),
-                }
-            })?;
-            Ok(CodecResponse {
-                codec,
-                payload: payload.clone(),
-            })
-        }
-        _ => Err(CodecServiceError::MalformedEnvelope {
-            reason: "response packet did not match multi-codec envelope layout".into(),
-        }),
+    if packet.root == 0
+        && let Ok(
+            [
+                PortableValueNode::Fields(fields),
+                PortableValueNode::Text(codec_str),
+                PortableValueNode::Bytes(payload),
+            ],
+        ) = <[PortableValueNode; 3]>::try_from(packet.nodes)
+        && fields.len() == 2
+        && fields[0].0 == "codec"
+        && fields[0].1 == 1
+        && fields[1].0 == "payload"
+        && fields[1].1 == 2
+    {
+        let codec = CodecId::parse(&codec_str).ok_or_else(|| {
+            CodecServiceError::MalformedEnvelope {
+                reason: format!("unknown response codec '{codec_str}'"),
+            }
+        })?;
+        return Ok(CodecResponse { codec, payload });
     }
+    Err(CodecServiceError::MalformedEnvelope {
+        reason: "response packet did not match multi-codec envelope layout".into(),
+    })
 }
 
 /// Build a multi-codec [`PortableServiceEndpoint`] that validates the incoming
@@ -1054,9 +1106,12 @@ pub fn bind_codec_service_sync(
 /// Per-`(realm_key, ServiceName)` cache storing
 /// `(ServicePublicationId, PortableServiceRef, CodecId)` and invalidating
 /// automatically on `PortableServiceError::StaleOccurrence`.
+type CodecCacheEntry = (ServicePublicationId, Arc<PortableServiceRef>, CodecId);
+
 #[derive(Default)]
+/// Per-executor cache of negotiated [`BoundCodecService`] handles keyed by `(realm_key, service_name)`.
 pub struct PortableCodecCache {
-    entries: RwLock<HashMap<(u64, ServiceName), (ServicePublicationId, Arc<PortableServiceRef>, CodecId)>>,
+    entries: RwLock<HashMap<u64, HashMap<ServiceName, CodecCacheEntry>>>,
 }
 
 impl PortableCodecCache {
@@ -1067,12 +1122,12 @@ impl PortableCodecCache {
 
     /// Number of currently cached `(realm_key, ServiceName)` entries.
     pub fn len(&self) -> usize {
-        self.entries.read().len()
+        self.entries.read().values().map(HashMap::len).sum()
     }
 
     /// Whether the cache is empty.
     pub fn is_empty(&self) -> bool {
-        self.entries.read().is_empty()
+        self.entries.read().values().all(HashMap::is_empty)
     }
 
     /// Resolve a cached [`BoundCodecService`] or perform O(1) `codec_mask()`
@@ -1085,8 +1140,11 @@ impl PortableCodecCache {
         contract: &PortableContract,
         consumer_codecs: &CodecSet,
     ) -> Result<BoundCodecService, CodecServiceError> {
-        let cache_key = (realm_key, name.clone());
-        if let Some((_, service_ref, codec)) = self.entries.read().get(&cache_key)
+        if let Some((_, service_ref, codec)) = self
+            .entries
+            .read()
+            .get(&realm_key)
+            .and_then(|realm| realm.get(name))
             && service_ref.contract() == contract
             && consumer_codecs.contains(*codec)
         {
@@ -1096,14 +1154,18 @@ impl PortableCodecCache {
             });
         }
         let bound = bind_codec_service_sync(context, name, contract, consumer_codecs)?;
-        self.entries.write().insert(
-            cache_key,
-            (
-                bound.service_ref.publication_id(),
-                Arc::clone(&bound.service_ref),
-                bound.negotiated_codec,
-            ),
-        );
+        self.entries
+            .write()
+            .entry(realm_key)
+            .or_default()
+            .insert(
+                name.clone(),
+                (
+                    bound.service_ref.publication_id(),
+                    Arc::clone(&bound.service_ref),
+                    bound.negotiated_codec,
+                ),
+            );
         Ok(bound)
     }
 
@@ -1114,22 +1176,26 @@ impl PortableCodecCache {
         name: &ServiceName,
         stale_pub_id: Option<&ServicePublicationId>,
     ) {
-        let cache_key = (realm_key, name.clone());
         let mut guard = self.entries.write();
-        let should_remove = match (guard.get(&cache_key), stale_pub_id) {
-            (Some((cached_id, _, _)), Some(stale)) => cached_id == stale,
-            (Some(_), None) => true,
-            (None, _) => false,
-        };
-        if should_remove {
-            guard.remove(&cache_key);
+        if let Some(realm) = guard.get_mut(&realm_key) {
+            let should_remove = match (realm.get(name), stale_pub_id) {
+                (Some((cached_id, _, _)), Some(stale)) => cached_id == stale,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if should_remove {
+                realm.remove(name);
+                if realm.is_empty() {
+                    guard.remove(&realm_key);
+                }
+            }
         }
     }
 
     /// Evict all cached entries associated with `realm_key` (e.g. when a derived
     /// context handle is dropped).
     pub fn invalidate_realm(&self, realm_key: u64) {
-        self.entries.write().retain(|(k, _), _| *k != realm_key);
+        self.entries.write().remove(&realm_key);
     }
 
     /// Clear all cached entries across every realm key (e.g. on Wasm hibernation).
