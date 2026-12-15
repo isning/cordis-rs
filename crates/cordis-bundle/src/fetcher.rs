@@ -208,12 +208,14 @@ fn is_non_public_v4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_non_public_v6(ip: Ipv6Addr) -> bool {
+    // IPv4-mapped IPv6 (::ffff:0:0/96)
     if let Some(mapped) = ip.to_ipv4_mapped() {
         return is_non_public_v4(mapped);
     }
     let segs = ip.segments();
     let seg0 = segs[0];
-    ip.is_loopback()
+    let seg1 = segs[1];
+    if ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
         // Unique local (fc00::/7)
@@ -223,9 +225,47 @@ fn is_non_public_v6(ip: Ipv6Addr) -> bool {
         // Deprecated site-local (fec0::/10)
         || (seg0 & 0xffc0) == 0xfec0
         // Discard-Only Address Block (100::/64)
-        || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+        || (seg0 == 0x0100 && seg1 == 0 && segs[2] == 0 && segs[3] == 0)
         // Local-use NAT64 (64:ff9b:1::/48)
-        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
+        || (seg0 == 0x0064 && seg1 == 0xff9b && segs[2] == 0x0001)
+        // Teredo (2001::/32)
+        || (seg0 == 0x2001 && seg1 == 0x0000)
+        // Benchmarking (2001:2::/48)
+        || (seg0 == 0x2001 && seg1 == 0x0002 && segs[2] == 0x0000)
+        // ORCHID (2001:10::/28)
+        || (seg0 == 0x2001 && (seg1 & 0xfff0) == 0x0010)
+        // ORCHIDv2 (2001:20::/28)
+        || (seg0 == 0x2001 && (seg1 & 0xfff0) == 0x0020)
+        // Documentation (2001:db8::/32)
+        || (seg0 == 0x2001 && seg1 == 0x0db8)
+        // Documentation (3fff::/20)
+        || (seg0 == 0x3fff && (seg1 & 0xf000) == 0x0000)
+        // SRv6 SIDs (5f00::/16)
+        || seg0 == 0x5f00
+    {
+        return true;
+    }
+    // Deprecated IPv4-compatible IPv6 (::/96, excluding :: and ::1 already caught above)
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+        let v4 = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
+        return is_non_public_v4(v4);
+    }
+    // IPv4-translated (::ffff:0:0:0/96)
+    if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
+        let v4 = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
+        return is_non_public_v4(v4);
+    }
+    // NAT64 well-known prefix (64:ff9b::/96)
+    if seg0 == 0x0064 && seg1 == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+        let v4 = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
+        return is_non_public_v4(v4);
+    }
+    // 6to4 (2002::/16) — embeds IPv4 in segs[1..3]
+    if seg0 == 0x2002 {
+        let v4 = Ipv4Addr::from((u32::from(segs[1]) << 16) | u32::from(segs[2]));
+        return is_non_public_v4(v4);
+    }
+    false
 }
 
 /// Synchronous, bounded runtime archive fetcher.
@@ -545,7 +585,9 @@ impl ParsedHttpUrl {
 
     fn resolve_redirect(&self, location: &str) -> Result<String, FetchError> {
         let loc = location.trim();
-        if loc.starts_with("http://") || loc.starts_with("https://") {
+        if loc.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || loc.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        {
             return Ok(loc.to_owned());
         }
         if loc.starts_with("//") {
@@ -821,8 +863,9 @@ fn read_stream_bounded<R: io::Read>(
     url: &str,
 ) -> Result<Vec<u8>, FetchError> {
     use io::Read as _;
+    const MAX_INITIAL_CAPACITY: usize = 64 * 1024;
     let cap = content_length
-        .map(|l| usize::try_from(l.min(max_bytes)).unwrap_or(0))
+        .map(|l| usize::try_from(l.min(max_bytes)).unwrap_or(0).min(MAX_INITIAL_CAPACITY))
         .unwrap_or(0);
     let mut out = Vec::with_capacity(cap);
     let limit = max_bytes.saturating_add(1);
@@ -906,13 +949,26 @@ fn read_chunked_bounded<R: io::Read>(
             });
         }
         let start = out.len();
-        out.resize(start + chunk_len, 0);
         buf_reader
-            .read_exact(&mut out[start..])
+            .by_ref()
+            .take(chunk_len as u64)
+            .read_to_end(&mut out)
             .map_err(|source| FetchError::Io {
                 url: url.to_owned(),
                 source,
             })?;
+        if out.len() - start != chunk_len {
+            return Err(FetchError::Io {
+                url: url.to_owned(),
+                source: io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "truncated chunk payload: expected {chunk_len} bytes, received {}",
+                        out.len() - start
+                    ),
+                ),
+            });
+        }
         // Consume and verify trailing CRLF after chunk payload.
         let mut crlf = [0u8; 2];
         buf_reader

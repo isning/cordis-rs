@@ -485,6 +485,17 @@ fn local_mirror_and_url_policy_enforce_ssrf_and_confinement() {
         IpAddr::V6("fec0::1".parse().unwrap()),
         IpAddr::V6("100::1".parse().unwrap()),
         IpAddr::V6("64:ff9b:1::1".parse().unwrap()),
+        IpAddr::V6("64:ff9b::169.254.169.254".parse().unwrap()),
+        IpAddr::V6("2002:a9fe:a9fe::".parse().unwrap()),
+        IpAddr::V6("2001::1".parse().unwrap()),
+        IpAddr::V6("::169.254.169.254".parse().unwrap()),
+        IpAddr::V6("2001:db8::1".parse().unwrap()),
+        IpAddr::V6("::ffff:0:127.0.0.1".parse().unwrap()),
+        IpAddr::V6("2001:2::1".parse().unwrap()),
+        IpAddr::V6("2001:10::1".parse().unwrap()),
+        IpAddr::V6("2001:20::1".parse().unwrap()),
+        IpAddr::V6("3fff::1".parse().unwrap()),
+        IpAddr::V6("5f00::1".parse().unwrap()),
     ] {
         assert!(is_non_public_ip(ip), "expected {ip} to be non-public");
         assert!(
@@ -625,4 +636,31 @@ mod http_fetch_tests {
 
         server.join().unwrap();
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn runtime_store_gc_does_not_traverse_or_delete_symlinked_abi_dir() {
+    use std::os::unix::fs::symlink;
+
+    let store_dir = tempfile::tempdir().unwrap();
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside_bundle = outside_dir.path().join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    fs::create_dir_all(&outside_bundle).unwrap();
+    let sentinel = outside_bundle.join("precious.txt");
+    fs::write(&sentinel, b"do-not-delete").unwrap();
+
+    let runtimes_root = store_dir.path().join("runtimes");
+    fs::create_dir_all(&runtimes_root).unwrap();
+    symlink(outside_dir.path(), runtimes_root.join("symlinked_abi")).unwrap();
+
+    let store = RuntimeStore::new(store_dir.path());
+    let report = store.gc(&HashSet::new()).unwrap();
+    assert!(report.removed.is_empty(), "gc must skip symlinked ABI dirs");
+    assert_eq!(report.reclaimed_bytes, 0);
+    assert!(
+        sentinel.is_file(),
+        "gc must never traverse into or delete files inside a symlinked ABI directory"
+    );
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do-not-delete");
 }

@@ -709,13 +709,17 @@ impl RuntimeStore {
             removed: Vec::new(),
             reclaimed_bytes: 0,
         };
-        if !runtimes_root.is_dir() {
+        let Ok(root_meta) = fs::symlink_metadata(&runtimes_root) else {
+            return Ok(report);
+        };
+        if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
             return Ok(report);
         }
 
         let mut abi_dirs: Vec<PathBuf> = fs::read_dir(&runtimes_root)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_dir())
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir() && !ft.is_symlink()))
+            .map(|e| e.path())
             .collect();
         abi_dirs.sort();
 
@@ -724,8 +728,9 @@ impl RuntimeStore {
                 continue;
             };
             let mut bundle_dirs: Vec<PathBuf> = fs::read_dir(&abi_dir)?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.is_dir())
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir() && !ft.is_symlink()))
+                .map(|e| e.path())
                 .collect();
             bundle_dirs.sort();
 
@@ -833,9 +838,14 @@ fn dir_size_bytes(path: &Path) -> u64 {
     let mut total = 0u64;
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                total = total.saturating_add(dir_size_bytes(&p));
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&entry.path()));
             } else if let Ok(meta) = entry.metadata() {
                 total = total.saturating_add(meta.len());
             }
