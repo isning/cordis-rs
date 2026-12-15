@@ -174,7 +174,9 @@ pub mod stabby_v1 {
         }
     }
 
-    fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
+    /// Safely drops a panic payload across an FFI boundary, leaking any
+    /// secondary panic payload to prevent abort-on-double-panic across FFI.
+    pub fn drop_panic_payload(payload: Box<dyn std::any::Any + Send>) {
         if let Err(secondary) =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
         {
@@ -182,7 +184,9 @@ pub mod stabby_v1 {
         }
     }
 
-    fn normalize_and_drop_panic(payload: Box<dyn std::any::Any + Send>) -> String {
+    /// Extracts a diagnostic string from a panic payload and safely drops the
+    /// payload without risking a double-panic unwind across FFI.
+    pub fn normalize_and_drop_panic(payload: Box<dyn std::any::Any + Send>) -> String {
         let msg = if let Some(msg) = payload.downcast_ref::<&str>() {
             (*msg).to_owned()
         } else if let Some(msg) = payload.downcast_ref::<String>() {
@@ -195,7 +199,8 @@ pub mod stabby_v1 {
     }
 
     struct SyncFuture<F> {
-        inner: Option<Pin<Box<F>>>,
+        inner: core::mem::MaybeUninit<F>,
+        active: bool,
     }
 
     // SAFETY: `SyncFuture` exposes no `&self` access to the inner future;
@@ -203,12 +208,26 @@ pub mod stabby_v1 {
     unsafe impl<F: Send> Sync for SyncFuture<F> {}
 
     impl<F> SyncFuture<F> {
+        fn new(future: F) -> Self {
+            Self {
+                inner: core::mem::MaybeUninit::new(future),
+                active: true,
+            }
+        }
+
         fn drop_inner_safely(&mut self) {
-            if let Some(inner) = self.inner.take()
-                && let Err(payload) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(inner)))
-            {
-                drop_panic_payload(payload);
+            if self.active {
+                // Clear `active` before dropping in place so a panicking
+                // `F::drop` cannot cause a double-drop on subsequent Drop.
+                self.active = false;
+                let ptr = self.inner.as_mut_ptr();
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                        core::ptr::drop_in_place(ptr);
+                    }))
+                {
+                    drop_panic_payload(payload);
+                }
             }
         }
     }
@@ -226,21 +245,23 @@ pub mod stabby_v1 {
     {
         type Output = F::Output;
 
-        fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-            let Some(inner) = self.inner.as_mut() else {
+        fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+            // SAFETY: `SyncFuture` structurally pins `inner` and never moves
+            // `F` out; `drop_inner_safely` drops `F` strictly in place.
+            let this = unsafe { self.get_unchecked_mut() };
+            if !this.active {
                 return Poll::Pending;
-            };
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                inner.as_mut().poll(cx)
-            })) {
+            }
+            let inner = unsafe { Pin::new_unchecked(this.inner.assume_init_mut()) };
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| inner.poll(cx))) {
                 Ok(Poll::Pending) => Poll::Pending,
                 Ok(Poll::Ready(val)) => {
-                    self.drop_inner_safely();
+                    this.drop_inner_safely();
                     Poll::Ready(val)
                 }
                 Err(payload) => {
                     let diag = normalize_and_drop_panic(payload);
-                    self.drop_inner_safely();
+                    this.drop_inner_safely();
                     Poll::Ready(F::Output::from_panic(diag))
                 }
             }
@@ -253,10 +274,7 @@ pub mod stabby_v1 {
     where
         F: Future<Output = AbiStatus> + Send + 'static,
     {
-        StabbyBox::new(SyncFuture {
-            inner: Some(Box::pin(future)),
-        })
-        .into()
+        StabbyBox::new(SyncFuture::new(future)).into()
     }
 
     /// Converts any ordinary `Send + 'static` Rust future resolving to
@@ -265,10 +283,7 @@ pub mod stabby_v1 {
     where
         F: Future<Output = AbiBytesResult> + Send + 'static,
     {
-        StabbyBox::new(SyncFuture {
-            inner: Some(Box::pin(future)),
-        })
-        .into()
+        StabbyBox::new(SyncFuture::new(future)).into()
     }
 
     /// Re-exported `stabby` structural ABI type report used for zero-hash
@@ -1392,22 +1407,36 @@ pub mod stabby_v1 {
         where
             F: Future<Output = T> + Send + 'static,
         {
+            // SAFETY: `F: 'static` satisfies the lifetime invariant unconditionally.
+            unsafe { Self::new_unchecked_lifetime(future) }
+        }
+
+        /// Single-box FFI future constructor allowing non-`'static` futures
+        /// when the caller guarantees all borrowed references outlive the
+        /// returned `FfiFuture`.
+        #[doc(hidden)]
+        pub unsafe fn new_unchecked_lifetime<'a, F>(future: F) -> Self
+        where
+            F: Future<Output = T> + Send + 'a,
+        {
             extern "C" fn poll_impl<F, T>(
                 state: *mut c_void,
                 waker: FfiWaker,
                 out: *mut core::mem::MaybeUninit<T>,
             ) -> u8
             where
-                F: Future<Output = T> + Send + 'static,
+                F: Future<Output = T>,
             {
                 if state.is_null() || out.is_null() {
                     return 2;
                 }
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let fut = unsafe { &mut *(state as *mut Pin<Box<F>>) };
+                    // SAFETY: `state` was created by `Box::into_raw(Box::new(future))`
+                    // and is never moved before `drop_impl` drops it in place.
+                    let fut = unsafe { Pin::new_unchecked(&mut *(state as *mut F)) };
                     let std_waker = waker.into_waker();
                     let mut cx = TaskContext::from_waker(&std_waker);
-                    match fut.as_mut().poll(&mut cx) {
+                    match fut.poll(&mut cx) {
                         Poll::Pending => 0u8,
                         Poll::Ready(val) => {
                             unsafe {
@@ -1419,11 +1448,7 @@ pub mod stabby_v1 {
                 })) {
                     Ok(code) => code,
                     Err(payload) => {
-                        if let Err(secondary) =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
-                        {
-                            core::mem::forget(secondary);
-                        }
+                        drop_panic_payload(payload);
                         2
                     }
                 }
@@ -1433,16 +1458,14 @@ pub mod stabby_v1 {
                 if !state.is_null()
                     && let Err(payload) =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                            drop(Box::from_raw(state as *mut Pin<Box<F>>));
+                            drop(Box::from_raw(state as *mut F));
                         }))
-                    && let Err(secondary) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
                 {
-                    core::mem::forget(secondary);
+                    drop_panic_payload(payload);
                 }
             }
 
-            let boxed = Box::new(Box::pin(future));
+            let boxed = Box::new(future);
             Self {
                 state: Box::into_raw(boxed) as *mut c_void,
                 poll_fn: poll_impl::<F, T>,
@@ -1602,7 +1625,10 @@ pub mod stabby_v1 {
 
         #[test]
         fn sync_future_poll_after_none_returns_pending() {
-            let mut fut: SyncFuture<core::future::Ready<AbiStatus>> = SyncFuture { inner: None };
+            let mut fut: SyncFuture<core::future::Ready<AbiStatus>> = SyncFuture {
+                inner: core::mem::MaybeUninit::uninit(),
+                active: false,
+            };
             let waker = core::task::Waker::noop();
             let mut cx = TaskContext::from_waker(waker);
             assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));

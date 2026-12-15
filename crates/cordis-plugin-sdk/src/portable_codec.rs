@@ -535,9 +535,12 @@ impl AlignedBytes16 {
     /// Creates an empty zero-allocation [`AlignedBytes16`].
     #[must_use]
     pub fn empty() -> Self {
-        Self(Arc::new(AlignedBytes16Backing::AlignedVec(
-            rkyv::util::AlignedVec::<16>::new(),
-        )))
+        static EMPTY: std::sync::OnceLock<Arc<AlignedBytes16Backing>> = std::sync::OnceLock::new();
+        Self(Arc::clone(EMPTY.get_or_init(|| {
+            Arc::new(AlignedBytes16Backing::AlignedVec(
+                rkyv::util::AlignedVec::<16>::new(),
+            ))
+        })))
     }
 
     /// Wraps an already-aligned `rkyv::util::AlignedVec<16>` with zero copy.
@@ -663,14 +666,16 @@ impl AlignedBytes16 {
     }
 
     /// Moves ownership into a 16-byte-aligned `AbiOwnedBytes` in `O(1)` with
-    /// zero copy when uniquely owned (`AlignedVec<16>` or `AbiOwnedBytes`);
-    /// falls back to a 16-byte-aligned copy when shared.
+    /// zero copy when uniquely owned (`AlignedVec<16>`, 16-byte-aligned
+    /// `OwnedVec`, or `AbiOwnedBytes`); falls back to a 16-byte-aligned copy
+    /// when shared.
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn into_abi_owned_bytes(self) -> cordis_plugin_abi::stabby_v1::AbiOwnedBytes {
         use cordis_plugin_abi::stabby_v1::AbiOwnedBytes;
         match Arc::try_unwrap(self.0) {
             Ok(AlignedBytes16Backing::AbiOwned(owned)) => owned,
+            Ok(AlignedBytes16Backing::OwnedVec(vec)) => AbiOwnedBytes::from_vec(vec),
             Ok(AlignedBytes16Backing::AlignedVec(vec)) => {
                 if vec.capacity() == 0 {
                     AbiOwnedBytes::EMPTY
@@ -876,11 +881,11 @@ where
 }
 
 /// Default codec preference order for Rust Wasm Component plugins:
-/// prefers `rkyv` with Rust peers and falls back to `CBOR` then `JSON`.
+/// prefers `rkyv` then `postcard` with Rust peers and falls back to `CBOR` then `JSON`.
 pub const RUST_WASM_CODECS: &[WireCodec] = &[
     WireCodec::Rkyv,
-    WireCodec::Cbor,
     WireCodec::Postcard,
+    WireCodec::Cbor,
     WireCodec::Json,
 ];
 

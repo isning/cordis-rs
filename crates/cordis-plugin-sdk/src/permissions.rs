@@ -393,19 +393,47 @@ where
     ScopedTlsFuture::new(&ACTIVE_CONTAINER_DIRS, dirs, future)
 }
 
+/// Returns the canonical plugin ID from poll-scoped `ACTIVE_CALLER` TLS, if set.
+pub(crate) fn active_caller_plugin_id() -> Option<String> {
+    ACTIVE_CALLER.with(|cell| {
+        cell.get().map(|ptr| {
+            // SAFETY: `ptr` is only bound while `ScopedTlsFuture::poll` owns
+            // the live `CallerContext` on the active call stack.
+            unsafe { ptr.as_ref().plugin_id.clone() }
+        })
+    })
+}
+
+/// Evaluates `permission_id` against poll-scoped `ACTIVE_CALLER` TLS, returning
+/// `None` if no `ACTIVE_CALLER` frame is active.
+pub(crate) fn active_caller_has_permission(permission_id: &str) -> Option<bool> {
+    ACTIVE_CALLER.with(|cell| {
+        cell.get().map(|ptr| {
+            // SAFETY: `ptr` is only bound while `ScopedTlsFuture::poll` owns
+            // the live `CallerContext` on the active call stack.
+            let c = unsafe { ptr.as_ref() };
+            c.checker.has_permission(&c.plugin_id, permission_id)
+        })
+    })
+}
+
+/// Builds the canonical `cordis/permission-denied` [`PluginError`] for a denied
+/// caller permission check.
+pub(crate) fn permission_denied_error(caller: Option<String>, permission_id: &str) -> PluginError {
+    let caller = caller.unwrap_or_else(|| "<anonymous>".to_owned());
+    PluginError::permission_denied(
+        permission_id,
+        format!("caller `{caller}` lacks required permission `{permission_id}`"),
+    )
+}
+
 /// Returns the canonical plugin ID of the current caller, if running inside a
 /// caller-attributed service invocation.
 ///
 /// Checks poll-scoped `CallerContext` first and falls back to the
 /// host-vtable-backed [`RawHostPermissionCheck`] in `cdylib` mode.
 pub fn current_caller_plugin_id() -> Option<String> {
-    if let Some(id) = ACTIVE_CALLER.with(|cell| {
-        cell.get().map(|ptr| {
-            // SAFETY: `ptr` is only bound while `ScopedTlsFuture::poll` owns
-            // the live `CallerContext` on the active call stack.
-            unsafe { ptr.as_ref().plugin_id.clone() }
-        })
-    }) {
+    if let Some(id) = active_caller_plugin_id() {
         return Some(id);
     }
     ACTIVE_HOST_PERMISSION_CHECK
@@ -418,14 +446,7 @@ pub fn current_caller_plugin_id() -> Option<String> {
 /// Defaults to `false` (fail-closed) if called outside a caller-attributed
 /// service invocation.
 pub fn current_caller_has_permission(permission_id: &str) -> bool {
-    if let Some(allowed) = ACTIVE_CALLER.with(|cell| {
-        cell.get().map(|ptr| {
-            // SAFETY: `ptr` is only bound while `ScopedTlsFuture::poll` owns
-            // the live `CallerContext` on the active call stack.
-            let c = unsafe { ptr.as_ref() };
-            c.checker.has_permission(&c.plugin_id, permission_id)
-        })
-    }) {
+    if let Some(allowed) = active_caller_has_permission(permission_id) {
         return allowed;
     }
     ACTIVE_HOST_PERMISSION_CHECK
@@ -439,10 +460,9 @@ pub fn require_caller_permission(permission_id: &str) -> Result<(), PluginError>
     if current_caller_has_permission(permission_id) {
         Ok(())
     } else {
-        let caller = current_caller_plugin_id().unwrap_or_else(|| "<anonymous>".to_owned());
-        Err(PluginError::permission_denied(
+        Err(permission_denied_error(
+            current_caller_plugin_id(),
             permission_id,
-            format!("caller `{caller}` lacks required permission `{permission_id}`"),
         ))
     }
 }

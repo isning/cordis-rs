@@ -99,6 +99,10 @@ impl AbiStatusCode {
 
 /// Validate a plugin identifier against path-traversal and namespace-squatting
 /// attacks (`^[a-z0-9][a-z0-9._-]{0,63}$`, no `..`, `/`, or `\`).
+///
+/// NOTE: Keep acceptance rules aligned with `cordis_plugin_macros::validate_plugin_id_str`
+/// (which intentionally avoids depending on `cordis-plugin-abi` to keep the proc-macro
+/// build graph free of `serde`/`stabby` and preserve span-specific compile diagnostics).
 pub fn validate_plugin_id(id: &str) -> Result<(), &'static str> {
     if id.is_empty() || id.len() > 64 {
         return Err("plugin_id must be 1..=64 ASCII characters");
@@ -136,10 +140,9 @@ pub fn validate_permission_id(id: &str) -> Result<(), &'static str> {
     validate_plugin_id(ns)?;
     validate_plugin_id(action)?;
     const RESERVED: &[&str] = &["cordis", "fs", "net", "env", "sys", "wasi"];
-    if RESERVED
-        .iter()
-        .any(|prefix| ns == *prefix || ns.starts_with(&format!("{prefix}.")))
-    {
+    if RESERVED.iter().any(|prefix| {
+        ns == *prefix || ns.strip_prefix(*prefix).is_some_and(|rest| rest.starts_with('.'))
+    }) {
         return Err("custom permission namespace cannot use a reserved built-in prefix");
     }
     Ok(())

@@ -152,6 +152,12 @@ impl Parse for PluginArgs {
     }
 }
 
+/// Compile-time plugin ID validator mirroring `cordis_plugin_abi::v1::validate_plugin_id`
+/// (`^[a-z0-9][a-z0-9._-]{0,63}$`, no `..`, `/`, `\`, or trailing `.`/`-`).
+///
+/// Kept local rather than depending on `cordis-plugin-abi` so this proc-macro
+/// crate stays free of `serde`/`stabby` in the host build graph and preserves
+/// span-specific compile diagnostics.
 fn validate_plugin_id_str(id: &str, span: proc_macro2::Span) -> syn::Result<()> {
     if id.is_empty() || id.len() > 64 {
         return Err(syn::Error::new(
@@ -2060,164 +2066,28 @@ fn expand_cordis_service(
     };
     let into_portable_endpoint_body = if is_portable {
         quote! {
-            struct __CordisPortableState {
-                svc: #service_ident,
-                host_perm: ::core::option::Option<
-                    ::cordis_plugin_sdk::permissions::OwnedHostPermissionCheck,
-                >,
-            }
-
-            extern "C" fn __cordis_portable_dispatch(
-                state: *mut ::core::ffi::c_void,
-                codec: u8,
-                method_ptr: *const u8,
-                method_len: usize,
-                payload_ptr: *const u8,
-                payload_len: usize,
-            ) -> ::cordis_plugin_sdk::__private::stabby::future::DynFuture<
-                'static,
-                ::cordis_plugin_sdk::__private::cordis_plugin_abi::stabby_v1::AbiBytesResult,
-            > {
-                use ::cordis_plugin_sdk::__private::cordis_plugin_abi::stabby_v1::{
-                    AbiBytesResult, into_bytes_future,
-                };
-                match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-                    if state.is_null() {
-                        return into_bytes_future(async {
-                            AbiBytesResult::Err {
-                                code: "cordis/portable-dispatch".to_owned().into(),
-                                message: "null portable service state".to_owned().into(),
-                            }
-                        });
-                    }
-                    let Some(wire_codec) = ::cordis_plugin_sdk::WireCodec::from_abi_tag(codec) else {
-                        return into_bytes_future(async move {
-                            AbiBytesResult::Err {
-                                code: "cordis/codec-unsupported".to_owned().into(),
-                                message: ::std::format!("unsupported portable codec tag: {codec}").into(),
-                            }
-                        });
-                    };
-                    if method_len > isize::MAX as usize || (method_len > 0 && method_ptr.is_null()) {
-                        return into_bytes_future(async {
-                            AbiBytesResult::Err {
-                                code: "cordis/invalid-slice".to_owned().into(),
-                                message: "invalid portable method slice".to_owned().into(),
-                            }
-                        });
-                    }
-                    if payload_len > isize::MAX as usize || (payload_len > 0 && payload_ptr.is_null()) {
-                        return into_bytes_future(async {
-                            AbiBytesResult::Err {
-                                code: "cordis/invalid-slice".to_owned().into(),
-                                message: "invalid portable payload slice".to_owned().into(),
-                            }
-                        });
-                    }
-                    if payload_len > ::cordis_plugin_sdk::portable_codec::MAX_PORTABLE_PAYLOAD_BYTES {
-                        return into_bytes_future(async move {
-                            AbiBytesResult::Err {
-                                code: "cordis/payload-too-large".to_owned().into(),
-                                message: ::std::format!(
-                                    "portable payload of {payload_len} bytes exceeds limit of {} bytes",
-                                    ::cordis_plugin_sdk::portable_codec::MAX_PORTABLE_PAYLOAD_BYTES
-                                )
-                                .into(),
-                            }
-                        });
-                    }
-                    let method_bytes = if method_len == 0 {
-                        &[][..]
-                    } else {
-                        unsafe { ::core::slice::from_raw_parts(method_ptr, method_len) }
-                    };
-                    let Ok(method_str) = ::core::str::from_utf8(method_bytes) else {
-                        return into_bytes_future(async {
-                            AbiBytesResult::Err {
-                                code: "cordis/invalid-utf8".to_owned().into(),
-                                message: "portable method name is not valid UTF-8".to_owned().into(),
-                            }
-                        });
-                    };
-                    let method = method_str.to_owned();
-                    let payload = if payload_len == 0 {
-                        ::std::vec::Vec::new()
-                    } else {
-                        unsafe { ::core::slice::from_raw_parts(payload_ptr, payload_len) }.to_vec()
-                    };
-                    let state_ref = unsafe { &*(state as *const __CordisPortableState) };
-                    let svc = state_ref.svc.clone();
-                    let call_perm = state_ref
-                        .host_perm
-                        .as_ref()
-                        .and_then(::cordis_plugin_sdk::permissions::OwnedHostPermissionCheck::clone_owned);
-                    let caught = ::cordis_plugin_sdk::__private::CatchPanicFuture::new(async move {
-                        let _perm_guard = call_perm;
-                        let run = svc.dispatch_portable(&method, wire_codec, &payload);
-                        if let ::core::option::Option::Some(ref perm) = _perm_guard {
-                            ::cordis_plugin_sdk::permissions::with_host_permission_check(
-                                perm.raw(),
-                                run,
-                            )
-                            .await
-                        } else {
-                            run.await
+            ::core::option::Option::Some(
+                ::cordis_plugin_sdk::__private::make_portable_endpoint(
+                    self,
+                    ::cordis_plugin_sdk::permissions::OwnedHostPermissionCheck::capture_current(),
+                    |svc: &#service_ident, codec, method, payload| {
+                        let svc = svc.clone();
+                        async move {
+                            let ::core::option::Option::Some(wire_codec) =
+                                ::cordis_plugin_sdk::WireCodec::from_abi_tag(codec)
+                            else {
+                                return ::core::result::Result::Err(
+                                    ::cordis_plugin_sdk::PluginError::with_code(
+                                        "cordis/codec-unsupported",
+                                        ::std::format!("unsupported portable codec tag: {codec}"),
+                                    ),
+                                );
+                            };
+                            svc.dispatch_portable(&method, wire_codec, payload.as_slice()).await
                         }
-                    });
-                    into_bytes_future(async move {
-                        match caught.await {
-                            ::core::result::Result::Ok(::core::result::Result::Ok(out_bytes)) => {
-                                AbiBytesResult::Ok {
-                                    codec,
-                                    payload: out_bytes.into_abi_owned_bytes(),
-                                }
-                            }
-                            ::core::result::Result::Ok(::core::result::Result::Err(err)) => {
-                                AbiBytesResult::Err {
-                                    code: err
-                                        .code
-                                        .unwrap_or_else(|| "cordis/portable-error".to_owned())
-                                        .into(),
-                                    message: err.message.into(),
-                                }
-                            }
-                            ::core::result::Result::Err(diag) => AbiBytesResult::Panicked {
-                                diagnostic: diag.into(),
-                            },
-                        }
-                    })
-                })) {
-                    ::core::result::Result::Ok(fut) => fut,
-                    ::core::result::Result::Err(payload) => {
-                        let diag = ::cordis_plugin_sdk::__private::normalize_and_drop_panic(payload);
-                        into_bytes_future(async move {
-                            AbiBytesResult::Panicked {
-                                diagnostic: diag.into(),
-                            }
-                        })
-                    }
-                }
-            }
-
-            extern "C" fn __cordis_portable_drop(state: *mut ::core::ffi::c_void) {
-                if let ::core::result::Result::Err(payload) =
-                    ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
-                        if !state.is_null() {
-                            unsafe {
-                                drop(::std::boxed::Box::from_raw(state as *mut __CordisPortableState));
-                            }
-                        }
-                    }))
-                {
-                    ::cordis_plugin_sdk::__private::drop_panic_payload(payload);
-                }
-            }
-
-            let raw = ::std::boxed::Box::into_raw(::std::boxed::Box::new(__CordisPortableState {
-                svc: self,
-                host_perm: ::cordis_plugin_sdk::permissions::OwnedHostPermissionCheck::capture_current(),
-            })) as *mut ::core::ffi::c_void;
-            ::core::option::Option::Some((raw, __cordis_portable_dispatch, __cordis_portable_drop))
+                    },
+                )
+            )
         }
     } else {
         quote! {
@@ -2778,8 +2648,7 @@ fn expand_cordis_service(
                 > {
                     let __setup = ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(
                         || -> ::core::result::Result<
-                            ::cordis_plugin_sdk::BoxFuture<
-                                'static,
+                            ::cordis_plugin_sdk::__private::cordis_plugin_abi::stabby_v1::FfiFuture<
                                 ::cordis_plugin_sdk::AbiResult<
                                     <#ret_ty as ::cordis_plugin_sdk::CordisFfiTransfer>::Abi,
                                     ::cordis_plugin_sdk::AbiOwnedString,
@@ -2795,82 +2664,55 @@ fn expand_cordis_service(
                                 &*(__cordis_data as *const ::std::sync::Arc<#provider_state_ident>)
                             });
                             #(#ffi_callee_reconstruct)*
-                            let __cordis_mapped: ::cordis_plugin_sdk::BoxFuture<
-                                '_,
-                                ::cordis_plugin_sdk::AbiResult<
-                                    <#ret_ty as ::cordis_plugin_sdk::CordisFfiTransfer>::Abi,
-                                    ::cordis_plugin_sdk::AbiOwnedString,
-                                >,
-                            > = ::std::boxed::Box::pin(async move {
-                                let __cordis_caught = ::cordis_plugin_sdk::__private::CatchPanicFuture::new(async move {
-                                    let __cordis_perm = __cordis_state.host_perm.as_ref().map(|__p| __p.raw());
-                                    let __cordis_work = async {
-                                        #(#ffi_callee_borrows)*
-                                        let __cordis_fut: ::cordis_plugin_sdk::BoxFuture<'_, #ret_ty> =
-                                            __cordis_state.inner.#method_ident(#(#arg_pats),*);
-                                        let __val = __cordis_fut.await;
-                                        <#ret_ty as ::cordis_plugin_sdk::CordisFfiTransfer>::into_abi(__val)
-                                    };
-                                    if let ::core::option::Option::Some(__perm) = __cordis_perm {
-                                        ::cordis_plugin_sdk::permissions::with_host_permission_check(
-                                            __perm,
-                                            __cordis_work,
-                                        )
-                                        .await
-                                    } else {
-                                        __cordis_work.await
-                                    }
-                                });
-                                match __cordis_caught.await {
-                                    ::core::result::Result::Ok(__abi_val) => {
-                                        ::cordis_plugin_sdk::AbiResult::Ok(__abi_val)
-                                    }
-                                    ::core::result::Result::Err(__diag) => {
-                                        ::cordis_plugin_sdk::AbiResult::Err(
-                                            <::std::string::String as ::cordis_plugin_sdk::CordisFfiTransfer>::into_abi(
-                                                ::std::format!("__cordis_panic__:{__diag}"),
-                                            )
-                                        )
-                                    }
+                            let __cordis_body = async move {
+                                let __cordis_perm = __cordis_state.host_perm.as_ref().map(|__p| __p.raw());
+                                let __cordis_work = async {
+                                    #(#ffi_callee_borrows)*
+                                    let __cordis_fut: ::cordis_plugin_sdk::BoxFuture<'_, #ret_ty> =
+                                        __cordis_state.inner.#method_ident(#(#arg_pats),*);
+                                    let __val = __cordis_fut.await;
+                                    <#ret_ty as ::cordis_plugin_sdk::CordisFfiTransfer>::into_abi(__val)
+                                };
+                                if let ::core::option::Option::Some(__perm) = __cordis_perm {
+                                    ::cordis_plugin_sdk::permissions::with_host_permission_check(
+                                        __perm,
+                                        __cordis_work,
+                                    )
+                                    .await
+                                } else {
+                                    __cordis_work.await
                                 }
-                            });
+                            };
                             // SAFETY: The caller's `async fn` holds all borrowed
                             // references alive across the `.await` of this `FfiFuture`.
-                            let __cordis_static_fut: ::cordis_plugin_sdk::BoxFuture<
-                                'static,
-                                ::cordis_plugin_sdk::AbiResult<
-                                    <#ret_ty as ::cordis_plugin_sdk::CordisFfiTransfer>::Abi,
-                                    ::cordis_plugin_sdk::AbiOwnedString,
-                                >,
-                            > = unsafe { ::core::mem::transmute(__cordis_mapped) };
-                            ::core::result::Result::Ok(__cordis_static_fut)
+                            ::core::result::Result::Ok(unsafe {
+                                ::cordis_plugin_sdk::__private::cordis_plugin_abi::stabby_v1::FfiFuture::new_unchecked_lifetime(
+                                    ::cordis_plugin_sdk::__private::CatchPanicAbiFuture::new(__cordis_body),
+                                )
+                            })
                         },
                     ));
                     match __setup {
-                        ::core::result::Result::Ok(::core::result::Result::Ok(__fut)) => {
-                            ::cordis_plugin_sdk::__private::cordis_plugin_abi::stabby_v1::FfiFuture::new(__fut)
+                        ::core::result::Result::Ok(::core::result::Result::Ok(__ffi_fut)) => {
+                            __ffi_fut
                         }
                         ::core::result::Result::Ok(::core::result::Result::Err(__msg)) => {
                             ::cordis_plugin_sdk::__private::cordis_plugin_abi::stabby_v1::FfiFuture::new(
-                                ::std::boxed::Box::pin(async move {
-                                    ::cordis_plugin_sdk::AbiResult::Err(
-                                        <::std::string::String as ::cordis_plugin_sdk::CordisFfiTransfer>::into_abi(
-                                            ::std::string::String::from(__msg)
-                                        )
+                                ::core::future::ready(::cordis_plugin_sdk::AbiResult::Err(
+                                    <::std::string::String as ::cordis_plugin_sdk::CordisFfiTransfer>::into_abi(
+                                        ::std::string::String::from(__msg)
                                     )
-                                })
+                                ))
                             )
                         }
                         ::core::result::Result::Err(__payload) => {
                             let __diag = ::cordis_plugin_sdk::__private::normalize_and_drop_panic(__payload);
                             ::cordis_plugin_sdk::__private::cordis_plugin_abi::stabby_v1::FfiFuture::new(
-                                ::std::boxed::Box::pin(async move {
-                                    ::cordis_plugin_sdk::AbiResult::Err(
-                                        <::std::string::String as ::cordis_plugin_sdk::CordisFfiTransfer>::into_abi(
-                                            ::std::format!("__cordis_panic__:{__diag}"),
-                                        )
+                                ::core::future::ready(::cordis_plugin_sdk::AbiResult::Err(
+                                    <::std::string::String as ::cordis_plugin_sdk::CordisFfiTransfer>::into_abi(
+                                        ::std::format!("__cordis_panic__:{__diag}"),
                                     )
-                                })
+                                ))
                             )
                         }
                     }

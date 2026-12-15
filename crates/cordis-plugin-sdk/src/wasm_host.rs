@@ -275,10 +275,17 @@ pub fn register_sync_cleanup(cleanup: Box<dyn FnOnce() + Send>) {
 }
 
 fn block_on_wasm<F: std::future::Future>(fut: F) -> PluginResult<F::Output> {
+    static WASM_RT: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
     if tokio::runtime::Handle::try_current().is_err() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .map_err(|e| PluginError::with_code("cordis/wasm-runtime", e.to_string()))?;
+        let rt = WASM_RT
+            .get_or_init(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| PluginError::with_code("cordis/wasm-runtime", e.clone()))?;
         return Ok(rt.block_on(fut));
     }
     // Re-entrant guest callback while already inside a Tokio runtime:
