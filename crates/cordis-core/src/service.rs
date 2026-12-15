@@ -18,7 +18,9 @@
 
 use crate::context::{Context, RealmKey, Root};
 use crate::fiber::Fiber;
+#[cfg(any(all(test, feature = "experimental-foreign"), all(feature = "internal-api", feature = "experimental-foreign")))]
 use parking_lot::Mutex;
+use parking_lot::RwLock;
 use std::any::Any;
 use std::collections::HashMap;
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
@@ -421,47 +423,185 @@ impl std::fmt::Debug for ServiceOccurrenceId {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-enum ServiceContractIdentity {
-    Native(std::any::TypeId),
-    ExecutorLocal(ExecutorLocalContract),
-    #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
-    Portable(PortableContract),
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BindingMode {
+    SingleLane,
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    MultiLane,
 }
 
-#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
-enum ServicePayload {
-    Native(Arc<dyn Any + Send + Sync>),
+/// Runtime-wide monotonic per-lane contract binding for one `ServiceName`.
+///
+/// Separate `SingleLane` publications of different lanes remain mutually
+/// exclusive (`ContractMismatch`). A `MultiLane` publication binds all of its
+/// lanes atomically into one `ServiceSlot` under one `ServiceOccurrenceId`, and
+/// later `MultiLane` publications in other realms may monotonically bind
+/// additional unoccupied lanes while enforcing exact equality on every already
+/// bound lane.
+#[derive(Clone, PartialEq, Eq)]
+struct ServiceContractBinding {
+    mode: BindingMode,
+    native: Option<std::any::TypeId>,
     #[cfg(feature = "internal-api")]
-    ExecutorLocal(ExecutorLocalValue),
+    executor_local: Option<ExecutorLocalContract>,
     #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
-    Portable(PortableEndpointOccurrence),
+    portable: Option<PortableContract>,
+}
+
+impl ServiceContractBinding {
+    fn is_compatible(&self, incoming: &Self) -> bool {
+        if self.mode == BindingMode::SingleLane {
+            return incoming.mode == BindingMode::SingleLane && *self == *incoming;
+        }
+        if let (Some(a), Some(b)) = (self.native, incoming.native)
+            && a != b
+        {
+            return false;
+        }
+        #[cfg(feature = "internal-api")]
+        if let (Some(a), Some(b)) = (&self.executor_local, &incoming.executor_local)
+            && a != b
+        {
+            return false;
+        }
+        #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+        if let (Some(a), Some(b)) = (&self.portable, &incoming.portable)
+            && a != b
+        {
+            return false;
+        }
+        if incoming.mode == BindingMode::SingleLane {
+            if incoming.native.is_some() && self.native.is_none() {
+                return false;
+            }
+            #[cfg(feature = "internal-api")]
+            if incoming.executor_local.is_some() && self.executor_local.is_none() {
+                return false;
+            }
+            #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+            if incoming.portable.is_some() && self.portable.is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn merge_from(&mut self, incoming: &Self) {
+        if self.mode == BindingMode::MultiLane && incoming.mode == BindingMode::MultiLane {
+            if self.native.is_none() {
+                self.native = incoming.native;
+            }
+            #[cfg(feature = "internal-api")]
+            if self.executor_local.is_none() {
+                self.executor_local = incoming.executor_local.clone();
+            }
+            #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+            if self.portable.is_none() {
+                self.portable = incoming.portable.clone();
+            }
+        }
+    }
 }
 
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
-struct PortableEndpointOccurrence {
-    endpoint: Arc<dyn PortableServiceEndpoint>,
-    domain: PortableExecutionDomain,
-    provider_generation: crate::fiber::GenerationId,
+pub(crate) struct PortableLaneSlot {
+    pub(crate) contract: PortableContract,
+    /// Opaque wire-codec bitmask; `cordis-core` does not interpret bits.
+    pub(crate) codec_mask: u8,
+    pub(crate) domain: PortableExecutionDomain,
+    pub(crate) endpoint: Arc<dyn PortableServiceEndpoint>,
 }
 
-struct ServiceSlot {
-    occurrence: ServiceOccurrenceId,
-    value: ServicePayload,
-    contract: ServiceContractIdentity,
-    fiber: Weak<Fiber>,
+pub(crate) struct ServiceSlot {
+    pub(crate) owner: Weak<Fiber>,
+    #[cfg(feature = "internal-api")]
+    #[allow(dead_code)]
+    pub(crate) generation: crate::fiber::GenerationId,
+    pub(crate) occurrence_id: ServiceOccurrenceId,
+    pub(crate) native: Option<(std::any::TypeId, Arc<dyn Any + Send + Sync>)>,
+    #[cfg(feature = "internal-api")]
+    pub(crate) executor_local: Option<Box<(ExecutorLocalContract, ExecutorLocalValue)>>,
+    #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+    pub(crate) portable: Option<Box<PortableLaneSlot>>,
+}
+
+impl ServiceSlot {
+    fn binding(&self, mode: BindingMode) -> ServiceContractBinding {
+        ServiceContractBinding {
+            mode,
+            native: self.native.as_ref().map(|(ty, _)| *ty),
+            #[cfg(feature = "internal-api")]
+            executor_local: self.executor_local.as_ref().map(|entry| entry.0.clone()),
+            #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+            portable: self
+                .portable
+                .as_ref()
+                .map(|entry| entry.contract.clone()),
+        }
+    }
 }
 
 #[derive(Default)]
 struct ServiceState {
-    /// A Service name binds one typed contract for the Runtime lifetime.
-    contracts: HashMap<ServiceName, ServiceContractIdentity>,
-    /// Exactly one current occupied occurrence per `(Service, realm)` slot.
-    slots: HashMap<(RealmKey, ServiceName), ServiceSlot>,
+    /// A Service name binds one contract (SingleLane or MultiLane) for the Runtime lifetime.
+    contracts: HashMap<ServiceName, ServiceContractBinding>,
+    /// Two-level map: `RealmKey -> (ServiceName -> ServiceSlot)`.
+    /// `ServiceName: Borrow<str>` enables zero-allocation lookups by `(realm, name: &str)`.
+    slots: HashMap<RealmKey, HashMap<ServiceName, ServiceSlot>>,
+    /// Inverted index from Fiber allocation address (`Arc::as_ptr(&fiber) as usize`)
+    /// to `(RealmKey, ServiceName)` pairs owned by that Fiber for O(k) teardown.
+    slots_by_fiber: HashMap<usize, Vec<(RealmKey, ServiceName)>>,
 }
 
-#[derive(Clone, Copy)]
+impl ServiceState {
+    fn get_slot(&self, key: RealmKey, name: &str) -> Option<&ServiceSlot> {
+        self.slots.get(&key)?.get(name)
+    }
+
+    fn get_slot_mut(&mut self, key: RealmKey, name: &str) -> Option<&mut ServiceSlot> {
+        self.slots.get_mut(&key)?.get_mut(name)
+    }
+
+    fn index_remove(&mut self, owner_ptr: usize, key: RealmKey, name: &str) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.slots_by_fiber.entry(owner_ptr)
+        {
+            let list = entry.get_mut();
+            if let Some(pos) = list
+                .iter()
+                .position(|(k, n)| *k == key && n.as_str() == name)
+            {
+                list.swap_remove(pos);
+            }
+            if list.is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
+    fn index_insert(&mut self, owner_ptr: usize, key: RealmKey, name: ServiceName) {
+        self.slots_by_fiber
+            .entry(owner_ptr)
+            .or_default()
+            .push((key, name));
+    }
+
+    fn remove_slot(&mut self, key: RealmKey, name: &str) -> Option<ServiceSlot> {
+        let removed = {
+            let realm = self.slots.get_mut(&key)?;
+            let removed = realm.remove(name)?;
+            if realm.is_empty() {
+                self.slots.remove(&key);
+            }
+            removed
+        };
+        let owner_ptr = removed.owner.as_ptr() as usize;
+        self.index_remove(owner_ptr, key, name);
+        Some(removed)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 enum ServiceInstallRefusal {
     Duplicate,
     ContractMismatch,
@@ -542,6 +682,7 @@ struct ServiceSlotPublish<'a> {
     store: &'a ServiceStore,
     key: RealmKey,
     name: ServiceName,
+    mode: BindingMode,
     slot: Option<ServiceSlot>,
     evicted: Option<ServiceSlot>,
     drift: Option<CommittedServiceDrift>,
@@ -550,10 +691,14 @@ struct ServiceSlotPublish<'a> {
 
 impl crate::gated::PublishStep for ServiceSlotPublish<'_> {
     fn publish(&mut self) -> std::result::Result<(), crate::gated::PublishRefused> {
-        match self
-            .store
-            .install(self.root, self.owner, &mut self.slot, self.key, &self.name)
-        {
+        match self.store.install(
+            self.root,
+            self.owner,
+            &mut self.slot,
+            self.key,
+            &self.name,
+            self.mode,
+        ) {
             Ok((evicted, drift)) => {
                 self.evicted = evicted;
                 self.drift = drift;
@@ -583,7 +728,7 @@ struct PortableTestProbes {
 
 #[derive(Default)]
 pub(crate) struct ServiceStore {
-    state: Mutex<ServiceState>,
+    state: RwLock<ServiceState>,
     #[cfg(all(test, feature = "experimental-foreign"))]
     portable_probes: PortableTestProbes,
 }
@@ -591,6 +736,7 @@ pub(crate) struct ServiceStore {
 pub(crate) enum ServiceDependencyResolution {
     Assigned(ServiceOccurrenceId),
     Missing,
+    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
     ContractMismatch,
 }
 
@@ -615,22 +761,19 @@ impl ServiceStore {
         slot: &mut Option<ServiceSlot>,
         key: RealmKey,
         name: &ServiceName,
+        mode: BindingMode,
     ) -> std::result::Result<ServiceInstallSuccess, ServiceInstallRefusal> {
-        let mut state = self.state.lock();
-        let contract_to_install = &slot.as_ref().expect("publish runs once").contract;
-        if let Some(contract) = state.contracts.get(name.as_str()) {
-            if contract != contract_to_install {
-                return Err(ServiceInstallRefusal::ContractMismatch);
-            }
-        } else {
-            state
-                .contracts
-                .insert(name.clone(), contract_to_install.clone());
+        let mut state = self.state.write();
+        let incoming_binding = slot.as_ref().expect("publish runs once").binding(mode);
+        if let Some(existing_binding) = state.contracts.get(name.as_str())
+            && !existing_binding.is_compatible(&incoming_binding)
+        {
+            return Err(ServiceInstallRefusal::ContractMismatch);
         }
 
-        if let Some(existing) = state.slots.get(&(key, name.clone()))
+        if let Some(existing) = state.get_slot(key, name.as_str())
             && existing
-                .fiber
+                .owner
                 .upgrade()
                 .is_some_and(|fiber| fiber.is_alive())
         {
@@ -639,22 +782,45 @@ impl ServiceStore {
 
         // Visibility and its durable affected-set obligation are one semantic
         // commit (ADR 0031). Commit the revision before mutating the slot while
-        // holding the ServiceStore lock: target reconstruction cannot observe
+        // holding the ServiceStore write lock: target reconstruction cannot observe
         // the new slot until every pre-existing dependent already carries the
         // obligation. A dependent registered after this snapshot blocks on this
         // same lock in its initial target read and therefore sees the new slot.
         let drift = (owner.state() == crate::fiber::FiberState::Active)
             .then(|| CommittedServiceDrift::commit(root, &[(name.as_str().to_owned(), key)]));
-        let evicted = state.slots.insert(
-            (key, name.clone()),
-            slot.take()
-                .expect("validated slot remains owned by the publish step"),
-        );
+
+        if let Some(existing_binding) = state.contracts.get_mut(name.as_str()) {
+            existing_binding.merge_from(&incoming_binding);
+        } else {
+            state.contracts.insert(name.clone(), incoming_binding);
+        }
+
+        let evicted = state
+            .slots
+            .entry(key)
+            .or_default()
+            .insert(
+                name.clone(),
+                slot.take()
+                    .expect("validated slot remains owned by the publish step"),
+            );
+
+        // ABA cleanup: on every eviction (whether the old Fiber Arc was dropped
+        // or is dead), remove its `(key, name)` entry from `slots_by_fiber`
+        // BEFORE inserting the new owner's entry so heap-address reuse by a
+        // future `Arc<Fiber>` can never inherit stale slot entries.
+        if let Some(ref old_slot) = evicted {
+            let old_owner_ptr = old_slot.owner.as_ptr() as usize;
+            state.index_remove(old_owner_ptr, key, name.as_str());
+        }
+        let new_owner_ptr = Arc::as_ptr(owner) as usize;
+        state.index_insert(new_owner_ptr, key, name.clone());
+
         Ok((evicted, drift))
     }
 
     fn visible(slot: &ServiceSlot) -> bool {
-        slot.fiber.upgrade().is_some_and(|fiber| {
+        slot.owner.upgrade().is_some_and(|fiber| {
             fiber.is_alive() && fiber.state() == crate::fiber::FiberState::Active
         })
     }
@@ -665,26 +831,40 @@ impl ServiceStore {
         name: &str,
         executor_local_contract: Option<&ExecutorLocalContract>,
     ) -> ServiceDependencyResolution {
-        let state = self.state.lock();
-        let Some((canonical_name, bound_contract)) = state.contracts.get_key_value(name) else {
+        let state = self.state.read();
+        let Some(bound_contract) = state.contracts.get(name) else {
             return ServiceDependencyResolution::Missing;
         };
+        #[cfg(feature = "internal-api")]
         if let Some(contract) = executor_local_contract {
-            let expected = ServiceContractIdentity::ExecutorLocal(contract.clone());
-            if *bound_contract != expected {
+            if bound_contract.mode == BindingMode::SingleLane {
+                if bound_contract.executor_local.as_ref() != Some(contract) {
+                    return ServiceDependencyResolution::ContractMismatch;
+                }
+            } else if bound_contract
+                .executor_local
+                .as_ref()
+                .is_some_and(|bound| bound != contract)
+            {
                 return ServiceDependencyResolution::ContractMismatch;
             }
         }
-        let Some(slot) = state.slots.get(&(*key, canonical_name.clone())) else {
+        #[cfg(not(feature = "internal-api"))]
+        let _ = (bound_contract, executor_local_contract);
+
+        let Some(slot) = state.get_slot(*key, name) else {
             return ServiceDependencyResolution::Missing;
         };
-        if let Some(contract) = executor_local_contract
-            && slot.contract != ServiceContractIdentity::ExecutorLocal(contract.clone())
-        {
-            return ServiceDependencyResolution::ContractMismatch;
+        #[cfg(feature = "internal-api")]
+        if let Some(contract) = executor_local_contract {
+            match slot.executor_local.as_deref() {
+                Some((slot_contract, _)) if slot_contract == contract => {}
+                Some(_) => return ServiceDependencyResolution::ContractMismatch,
+                None => return ServiceDependencyResolution::Missing,
+            }
         }
         if Self::visible(slot) {
-            ServiceDependencyResolution::Assigned(slot.occurrence.clone())
+            ServiceDependencyResolution::Assigned(slot.occurrence_id.clone())
         } else {
             ServiceDependencyResolution::Missing
         }
@@ -695,30 +875,32 @@ impl ServiceStore {
         key: RealmKey,
     ) -> std::result::Result<Arc<S>, ServiceLookupError> {
         let value = {
-            let state = self.state.lock();
-            let Some((name, contract)) = state.contracts.get_key_value(S::NAME) else {
+            let state = self.state.read();
+            let Some(binding) = state.contracts.get(S::NAME) else {
                 return Err(ServiceLookupError::Unavailable { service: S::NAME });
             };
-            if *contract != ServiceContractIdentity::Native(std::any::TypeId::of::<S>()) {
-                return Err(ServiceLookupError::ContractMismatch { service: S::NAME });
+            let expected_ty = std::any::TypeId::of::<S>();
+            if binding.mode == BindingMode::SingleLane {
+                if binding.native != Some(expected_ty) {
+                    return Err(ServiceLookupError::ContractMismatch { service: S::NAME });
+                }
+            } else if let Some(bound_ty) = binding.native {
+                if bound_ty != expected_ty {
+                    return Err(ServiceLookupError::ContractMismatch { service: S::NAME });
+                }
+            } else {
+                return Err(ServiceLookupError::Unavailable { service: S::NAME });
             }
             let Some(slot) = state
-                .slots
-                .get(&(key, name.clone()))
+                .get_slot(key, S::NAME)
                 .filter(|slot| Self::visible(slot))
             else {
                 return Err(ServiceLookupError::Unavailable { service: S::NAME });
             };
-            match &slot.value {
-                ServicePayload::Native(value) => value.clone(),
-                #[cfg(feature = "internal-api")]
-                ServicePayload::ExecutorLocal(_) => {
-                    return Err(ServiceLookupError::ContractMismatch { service: S::NAME });
-                }
-                #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
-                ServicePayload::Portable(_) => {
-                    return Err(ServiceLookupError::ContractMismatch { service: S::NAME });
-                }
+            match &slot.native {
+                Some((ty, value)) if *ty == expected_ty => value.clone(),
+                Some(_) => return Err(ServiceLookupError::ContractMismatch { service: S::NAME }),
+                None => return Err(ServiceLookupError::Unavailable { service: S::NAME }),
             }
         };
         value
@@ -743,21 +925,27 @@ impl ServiceStore {
         if !consumer_fiber.admits_generation(generation) {
             return Err(ExecutorLocalLookupError::StaleGeneration);
         }
-        let state = self.state.lock();
-        let expected_contract = ServiceContractIdentity::ExecutorLocal(contract.clone());
-        if state
-            .contracts
-            .get(name.as_str())
-            .is_some_and(|bound| *bound != expected_contract)
-        {
-            return Err(ExecutorLocalLookupError::ContractMismatch {
-                service: name.clone(),
-            });
+        let state = self.state.read();
+        if let Some(binding) = state.contracts.get(name.as_str()) {
+            if binding.mode == BindingMode::SingleLane {
+                if binding.executor_local.as_ref() != Some(contract) {
+                    return Err(ExecutorLocalLookupError::ContractMismatch {
+                        service: name.clone(),
+                    });
+                }
+            } else if binding
+                .executor_local
+                .as_ref()
+                .is_some_and(|bound| bound != contract)
+            {
+                return Err(ExecutorLocalLookupError::ContractMismatch {
+                    service: name.clone(),
+                });
+            }
         }
         let Some(slot) = state
-            .slots
-            .get(&(key, name.clone()))
-            .filter(|slot| Self::visible(slot) || Weak::ptr_eq(&slot.fiber, consumer))
+            .get_slot(key, name.as_str())
+            .filter(|slot| Self::visible(slot) || Weak::ptr_eq(&slot.owner, consumer))
         else {
             return Err(match expected {
                 Some(_) => ExecutorLocalLookupError::StaleOccurrence {
@@ -768,22 +956,27 @@ impl ServiceStore {
                 },
             });
         };
-        if slot.contract != expected_contract {
-            return Err(ExecutorLocalLookupError::ContractMismatch {
-                service: name.clone(),
-            });
-        }
-        if expected.is_some_and(|expected| slot.occurrence != *expected) {
+        if expected.is_some_and(|expected| slot.occurrence_id != *expected) {
             return Err(ExecutorLocalLookupError::StaleOccurrence {
                 service: name.clone(),
             });
         }
-        let ServicePayload::ExecutorLocal(value) = &slot.value else {
-            return Err(ExecutorLocalLookupError::ContractMismatch {
+        match slot.executor_local.as_deref() {
+            Some((slot_contract, value)) if slot_contract == contract => {
+                Ok((slot.occurrence_id.clone(), value.clone()))
+            }
+            Some(_) => Err(ExecutorLocalLookupError::ContractMismatch {
                 service: name.clone(),
-            });
-        };
-        Ok((slot.occurrence.clone(), value.clone()))
+            }),
+            None => Err(match expected {
+                Some(_) => ExecutorLocalLookupError::StaleOccurrence {
+                    service: name.clone(),
+                },
+                None => ExecutorLocalLookupError::Unavailable {
+                    service: name.clone(),
+                },
+            }),
+        }
     }
 
     #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
@@ -802,19 +995,26 @@ impl ServiceStore {
         if !consumer.admits_generation(generation) {
             return Err(PortableServiceError::StaleGeneration);
         }
-        let state = self.state.lock();
-        let identity = ServiceContractIdentity::Portable(contract.clone());
-        if state
-            .contracts
-            .get(name.as_str())
-            .is_some_and(|bound| *bound != identity)
-        {
-            return Err(PortableServiceError::ContractMismatch {
-                service: name.clone(),
-            });
+        let state = self.state.read();
+        if let Some(binding) = state.contracts.get(name.as_str()) {
+            if binding.mode == BindingMode::SingleLane {
+                if binding.portable.as_ref() != Some(contract) {
+                    return Err(PortableServiceError::ContractMismatch {
+                        service: name.clone(),
+                    });
+                }
+            } else if binding
+                .portable
+                .as_ref()
+                .is_some_and(|bound| bound != contract)
+            {
+                return Err(PortableServiceError::ContractMismatch {
+                    service: name.clone(),
+                });
+            }
         }
-        let Some(slot) = state.slots.get(&(key, name.clone())).filter(|slot| {
-            Self::visible(slot) || Weak::ptr_eq(&slot.fiber, &Arc::downgrade(&consumer))
+        let Some(slot) = state.get_slot(key, name.as_str()).filter(|slot| {
+            Self::visible(slot) || Weak::ptr_eq(&slot.owner, &Arc::downgrade(&consumer))
         }) else {
             return Err(match expected {
                 Some(_) => PortableServiceError::StaleOccurrence {
@@ -825,28 +1025,34 @@ impl ServiceStore {
                 },
             });
         };
-        if slot.contract != identity {
-            return Err(PortableServiceError::ContractMismatch {
-                service: name.clone(),
-            });
-        }
-        if expected.is_some_and(|expected| slot.occurrence != *expected) {
+        if expected.is_some_and(|expected| slot.occurrence_id != *expected) {
             return Err(PortableServiceError::StaleOccurrence {
                 service: name.clone(),
             });
         }
-        let ServicePayload::Portable(portable) = &slot.value else {
+        let Some(portable) = slot.portable.as_deref() else {
+            return Err(match expected {
+                Some(_) => PortableServiceError::StaleOccurrence {
+                    service: name.clone(),
+                },
+                None => PortableServiceError::Unavailable {
+                    service: name.clone(),
+                },
+            });
+        };
+        if portable.contract != *contract {
             return Err(PortableServiceError::ContractMismatch {
                 service: name.clone(),
             });
-        };
+        }
         Ok((
-            slot.occurrence.clone(),
+            slot.occurrence_id.clone(),
             PortableAdmissionTarget {
-                provider: slot.fiber.clone(),
-                provider_generation: portable.provider_generation.clone(),
+                provider: slot.owner.clone(),
+                provider_generation: slot.generation.clone(),
                 domain: portable.domain.clone(),
                 endpoint: portable.endpoint.clone(),
+                codec_mask: portable.codec_mask,
             },
         ))
     }
@@ -865,37 +1071,44 @@ impl ServiceStore {
         if !owner.admits_generation_while_gated(generation) {
             return Err(ExecutorLocalSetError::StaleGeneration);
         }
-        let mut state = self.state.lock();
-        let expected_contract = ServiceContractIdentity::ExecutorLocal(contract.clone());
-        if state
-            .contracts
-            .get(name.as_str())
-            .is_some_and(|bound| *bound != expected_contract)
-        {
-            return Err(ExecutorLocalSetError::ContractMismatch {
-                service: name.clone(),
-            });
+        let mut state = self.state.write();
+        if let Some(binding) = state.contracts.get(name.as_str()) {
+            if binding.mode == BindingMode::SingleLane {
+                if binding.executor_local.as_ref() != Some(contract) {
+                    return Err(ExecutorLocalSetError::ContractMismatch {
+                        service: name.clone(),
+                    });
+                }
+            } else if binding
+                .executor_local
+                .as_ref()
+                .is_some_and(|bound| bound != contract)
+            {
+                return Err(ExecutorLocalSetError::ContractMismatch {
+                    service: name.clone(),
+                });
+            }
         }
-        let Some(slot) = state.slots.get_mut(&(key, name.clone())) else {
+        let Some(slot) = state.get_slot_mut(key, name.as_str()) else {
             return Err(ExecutorLocalSetError::Unavailable {
                 service: name.clone(),
             });
         };
-        if slot.contract != expected_contract {
-            return Err(ExecutorLocalSetError::ContractMismatch {
-                service: name.clone(),
-            });
-        }
-        if !Weak::ptr_eq(&slot.fiber, &Arc::downgrade(owner)) {
+        if !Weak::ptr_eq(&slot.owner, &Arc::downgrade(owner)) {
             return Err(ExecutorLocalSetError::ForeignProvider {
                 service: name.clone(),
             });
         }
-        let ServicePayload::ExecutorLocal(current) = &mut slot.value else {
+        let Some((slot_contract, current)) = slot.executor_local.as_deref_mut() else {
             return Err(ExecutorLocalSetError::ContractMismatch {
                 service: name.clone(),
             });
         };
+        if slot_contract != contract {
+            return Err(ExecutorLocalSetError::ContractMismatch {
+                service: name.clone(),
+            });
+        }
         Ok(std::mem::replace(current, value))
     }
 
@@ -915,10 +1128,9 @@ impl ServiceStore {
         // the canonical gate -> store order.
         if !self
             .state
-            .lock()
-            .slots
-            .get(&(key, name.clone()))
-            .is_some_and(|slot| slot.occurrence == *occurrence)
+            .read()
+            .get_slot(key, name.as_str())
+            .is_some_and(|slot| slot.occurrence_id == *occurrence)
         {
             return Err(ExecutorLocalControlError::StaleOccurrence {
                 service: name.clone(),
@@ -935,22 +1147,21 @@ impl ServiceStore {
                 service: name.clone(),
             });
         }
-        let mut state = self.state.lock();
-        let entry = match state.slots.entry((key, name.clone())) {
-            std::collections::hash_map::Entry::Occupied(entry)
-                if entry.get().occurrence == *occurrence =>
-            {
-                entry
-            }
-            _ => {
-                return Err(ExecutorLocalControlError::StaleOccurrence {
-                    service: name.clone(),
-                });
-            }
-        };
+        let mut state = self.state.write();
+        if !state
+            .get_slot(key, name.as_str())
+            .is_some_and(|slot| slot.occurrence_id == *occurrence)
+        {
+            return Err(ExecutorLocalControlError::StaleOccurrence {
+                service: name.clone(),
+            });
+        }
         let drift = (owner.state() == crate::fiber::FiberState::Active)
             .then(|| CommittedServiceDrift::commit(root, &[(name.as_str().to_owned(), key)]));
-        Ok((entry.remove(), drift))
+        let removed = state
+            .remove_slot(key, name.as_str())
+            .expect("verified slot exists under write lock");
+        Ok((removed, drift))
     }
 
     fn set_exact(
@@ -964,13 +1175,11 @@ impl ServiceStore {
         Arc<dyn Any + Send + Sync>,
         (ServiceControlError, Arc<dyn Any + Send + Sync>),
     > {
-        let service_name = ServiceName::from(name);
         if !self
             .state
-            .lock()
-            .slots
-            .get(&(key, service_name.clone()))
-            .is_some_and(|slot| slot.occurrence == *occurrence)
+            .read()
+            .get_slot(key, name)
+            .is_some_and(|slot| slot.occurrence_id == *occurrence)
         {
             return Err((
                 ServiceControlError::StalePublication { service: name },
@@ -987,28 +1196,24 @@ impl ServiceStore {
         {
             return Err((ServiceControlError::MutationClosed { service: name }, value));
         }
-        let mut state = self.state.lock();
-        let Some(slot) = state.slots.get_mut(&(key, service_name)) else {
+        let mut state = self.state.write();
+        let Some(slot) = state.get_slot_mut(key, name) else {
             return Err((
                 ServiceControlError::StalePublication { service: name },
                 value,
             ));
         };
-        if slot.occurrence != *occurrence {
+        if slot.occurrence_id != *occurrence {
             return Err((
                 ServiceControlError::StalePublication { service: name },
                 value,
             ));
         }
-        let current = match &mut slot.value {
-            ServicePayload::Native(current) => current,
-            #[cfg(feature = "internal-api")]
-            _ => {
-                return Err((
-                    ServiceControlError::StalePublication { service: name },
-                    value,
-                ));
-            }
+        let Some((_, current)) = slot.native.as_mut() else {
+            return Err((
+                ServiceControlError::StalePublication { service: name },
+                value,
+            ));
         };
         Ok(std::mem::replace(current, value))
     }
@@ -1022,13 +1227,11 @@ impl ServiceStore {
         owner: &Weak<Fiber>,
     ) -> std::result::Result<(ServiceSlot, Option<CommittedServiceDrift>), ServiceControlError>
     {
-        let service_name = ServiceName::from(name);
         if !self
             .state
-            .lock()
-            .slots
-            .get(&(key, service_name.clone()))
-            .is_some_and(|slot| slot.occurrence == *occurrence)
+            .read()
+            .get_slot(key, name)
+            .is_some_and(|slot| slot.occurrence_id == *occurrence)
         {
             return Err(ServiceControlError::StalePublication { service: name });
         }
@@ -1043,22 +1246,186 @@ impl ServiceStore {
         else {
             return Err(ServiceControlError::MutationClosed { service: name });
         };
-        let mut state = self.state.lock();
-        let entry = match state.slots.entry((key, service_name)) {
-            std::collections::hash_map::Entry::Occupied(entry)
-                if entry.get().occurrence == *occurrence =>
-            {
-                entry
-            }
-            _ => return Err(ServiceControlError::StalePublication { service: name }),
-        };
+        let mut state = self.state.write();
+        if !state
+            .get_slot(key, name)
+            .is_some_and(|slot| slot.occurrence_id == *occurrence)
+        {
+            return Err(ServiceControlError::StalePublication { service: name });
+        }
         let drift = (owner_state == crate::fiber::FiberState::Active).then(|| {
             // Commit before removing the visible slot while the ServiceStore
-            // lock excludes target reconstruction. This closes the same
+            // write lock excludes target reconstruction. This closes the same
             // publication-to-revision window as active late publication.
             CommittedServiceDrift::commit(root, &[(name.to_owned(), key)])
         });
-        Ok((entry.remove(), drift))
+        let removed = state
+            .remove_slot(key, name)
+            .expect("verified slot exists under write lock");
+        Ok((removed, drift))
+    }
+
+    #[cfg(feature = "internal-api")]
+    #[allow(clippy::too_many_arguments)]
+    fn set_multi_lane(
+        &self,
+        key: RealmKey,
+        name: &ServiceName,
+        occurrence: &ServiceOccurrenceId,
+        owner: &Weak<Fiber>,
+        generation: Option<&crate::fiber::GenerationId>,
+        native: Option<(std::any::TypeId, Arc<dyn Any + Send + Sync>)>,
+        executor_local: Option<(ExecutorLocalContract, ExecutorLocalValue)>,
+        #[cfg(feature = "experimental-foreign")] portable: Option<PortableLaneSlot>,
+    ) -> std::result::Result<ReplacedLanes, (MultiLaneSetError, ReplacedLanes)> {
+        let mut incoming = ReplacedLanes {
+            native,
+            executor_local: executor_local.map(Box::new),
+            #[cfg(feature = "experimental-foreign")]
+            portable: portable.map(Box::new),
+        };
+        if !self
+            .state
+            .read()
+            .get_slot(key, name.as_str())
+            .is_some_and(|slot| slot.occurrence_id == *occurrence)
+        {
+            return Err((
+                MultiLaneSetError::StalePublication {
+                    service: name.clone(),
+                },
+                incoming,
+            ));
+        }
+        let Some(fiber) = owner.upgrade() else {
+            return Err((
+                MultiLaneSetError::MutationClosed {
+                    service: name.clone(),
+                },
+                incoming,
+            ));
+        };
+        let _gate = fiber.service_mutation_gate.lock();
+        let admitted = match generation {
+            Some(gen_id) => fiber.admits_generation_while_gated(gen_id),
+            None => fiber.assert_can_register().is_ok(),
+        };
+        if !admitted {
+            return Err((
+                MultiLaneSetError::MutationClosed {
+                    service: name.clone(),
+                },
+                incoming,
+            ));
+        }
+        let mut state = self.state.write();
+        let incoming_binding = ServiceContractBinding {
+            mode: BindingMode::MultiLane,
+            native: incoming.native.as_ref().map(|(ty, _)| *ty),
+            executor_local: incoming.executor_local.as_ref().map(|entry| entry.0.clone()),
+            #[cfg(feature = "experimental-foreign")]
+            portable: incoming
+                .portable
+                .as_ref()
+                .map(|entry| entry.contract.clone()),
+        };
+        if let Some(bound) = state.contracts.get(name.as_str())
+            && !bound.is_compatible(&incoming_binding)
+        {
+            return Err((
+                MultiLaneSetError::ContractMismatch {
+                    service: name.clone(),
+                },
+                incoming,
+            ));
+        }
+        let Some(slot) = state.get_slot_mut(key, name.as_str()) else {
+            return Err((
+                MultiLaneSetError::StalePublication {
+                    service: name.clone(),
+                },
+                incoming,
+            ));
+        };
+        if slot.occurrence_id != *occurrence {
+            return Err((
+                MultiLaneSetError::StalePublication {
+                    service: name.clone(),
+                },
+                incoming,
+            ));
+        }
+        // Atomically update all provided lanes under the single write lock so
+        // concurrent readers never observe divergent values across lanes.
+        let mut replaced = ReplacedLanes::default();
+        if let Some(new_native) = incoming.native.take() {
+            replaced.native = slot.native.replace(new_native);
+        }
+        if let Some(new_el) = incoming.executor_local.take() {
+            replaced.executor_local = slot.executor_local.replace(new_el);
+        }
+        #[cfg(feature = "experimental-foreign")]
+        if let Some(new_portable) = incoming.portable.take() {
+            replaced.portable = slot.portable.replace(new_portable);
+        }
+        if let Some(bound) = state.contracts.get_mut(name.as_str()) {
+            bound.merge_from(&incoming_binding);
+        }
+        Ok(replaced)
+    }
+
+    #[cfg(feature = "internal-api")]
+    fn remove_multi_lane(
+        &self,
+        root: &Root,
+        key: RealmKey,
+        name: &ServiceName,
+        occurrence: &ServiceOccurrenceId,
+        owner: &Weak<Fiber>,
+        generation: Option<&crate::fiber::GenerationId>,
+    ) -> std::result::Result<(ServiceSlot, Option<CommittedServiceDrift>), MultiLaneControlError>
+    {
+        if !self
+            .state
+            .read()
+            .get_slot(key, name.as_str())
+            .is_some_and(|slot| slot.occurrence_id == *occurrence)
+        {
+            return Err(MultiLaneControlError::StalePublication {
+                service: name.clone(),
+            });
+        }
+        let Some(fiber) = owner.upgrade() else {
+            return Err(MultiLaneControlError::MutationClosed {
+                service: name.clone(),
+            });
+        };
+        let _gate = fiber.service_mutation_gate.lock();
+        let admitted = match generation {
+            Some(gen_id) => fiber.admits_generation_while_gated(gen_id),
+            None => fiber.assert_can_register().is_ok(),
+        };
+        if !admitted {
+            return Err(MultiLaneControlError::MutationClosed {
+                service: name.clone(),
+            });
+        }
+        let owner_state = fiber.state();
+        let mut state = self.state.write();
+        if !state
+            .get_slot(key, name.as_str())
+            .is_some_and(|slot| slot.occurrence_id == *occurrence)
+        {
+            return Err(MultiLaneControlError::StalePublication {
+                service: name.clone(),
+            });
+        }
+        let drift = (owner_state == crate::fiber::FiberState::Active)
+            .then(|| CommittedServiceDrift::commit(root, &[(name.as_str().to_owned(), key)]));
+        let removed = state
+            .remove_slot(key, name.as_str())
+            .expect("verified slot exists under write lock");
+        Ok((removed, drift))
     }
 
     fn withdraw_exact_name(
@@ -1068,14 +1435,14 @@ impl ServiceStore {
         occurrence: &ServiceOccurrenceId,
     ) {
         let removed = {
-            let mut state = self.state.lock();
-            match state.slots.entry((key, name.clone())) {
-                std::collections::hash_map::Entry::Occupied(entry)
-                    if entry.get().occurrence == *occurrence =>
-                {
-                    Some(entry.remove())
-                }
-                _ => None,
+            let mut state = self.state.write();
+            if state
+                .get_slot(key, name.as_str())
+                .is_some_and(|slot| slot.occurrence_id == *occurrence)
+            {
+                state.remove_slot(key, name.as_str())
+            } else {
+                None
             }
         };
         // The slot contains an Arc<S>; destroy it only after bookkeeping
@@ -1083,25 +1450,30 @@ impl ServiceStore {
         drop(removed);
     }
 
-    /// Exact occupied slots owned by `fiber`. Called immediately after a
-    /// lifecycle state transition; because visibility is exactly Active,
-    /// entering or leaving Active makes precisely these slots change visibility.
+    /// Exact occupied slots owned by `fiber`. O(k) via the `slots_by_fiber`
+    /// inverted index.
     pub(crate) fn slots_owned_by(&self, fiber: &Arc<Fiber>) -> Vec<(String, RealmKey)> {
-        let owner = Arc::downgrade(fiber);
-        self.state
-            .lock()
-            .slots
+        let state = self.state.read();
+        let owner_ptr = Arc::as_ptr(fiber) as usize;
+        let owner_weak = Arc::downgrade(fiber);
+        let Some(entries) = state.slots_by_fiber.get(&owner_ptr) else {
+            return Vec::new();
+        };
+        entries
             .iter()
-            .filter(|(_, slot)| Weak::ptr_eq(&slot.fiber, &owner))
-            .map(|((key, name), _)| (name.as_str().to_owned(), *key))
+            .filter_map(|(key, name)| {
+                let slot = state.get_slot(*key, name.as_str())?;
+                Weak::ptr_eq(&slot.owner, &owner_weak).then(|| (name.as_str().to_owned(), *key))
+            })
             .collect()
     }
 
     /// Publish an Active-visibility lifecycle boundary together with the
     /// complete dependent recheck obligation in one ServiceStore critical
-    /// section (ADR 0031). Target reconstruction takes this same lock, so it
-    /// cannot observe the new provider state before pre-existing dependents
-    /// carry the matching durable revision.
+    /// section (ADR 0031). Target reconstruction takes a read lock on this
+    /// same `RwLock`, so acquiring the write lock here ensures it cannot
+    /// observe the new provider state before pre-existing dependents carry
+    /// the matching durable revision.
     pub(crate) fn commit_fiber_transition(
         &self,
         root: &Root,
@@ -1119,18 +1491,28 @@ impl ServiceStore {
             "only Active visibility boundaries use the Service semantic commit"
         );
 
-        let state = self.state.lock();
-        let owner = Arc::downgrade(fiber);
+        let state = self.state.write();
+        let owner_ptr = Arc::as_ptr(fiber) as usize;
+        let owner_weak = Arc::downgrade(fiber);
         let visibility = state
-            .slots
-            .iter()
-            .filter(|(_, slot)| Weak::ptr_eq(&slot.fiber, &owner))
-            .map(|((key, name), slot)| ServiceVisibilityOccurrence {
-                service: name.as_str().to_owned(),
-                realm: *key,
-                occurrence: slot.occurrence.clone(),
+            .slots_by_fiber
+            .get(&owner_ptr)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|(key, name)| {
+                        let slot = state.get_slot(*key, name.as_str())?;
+                        Weak::ptr_eq(&slot.owner, &owner_weak).then(|| {
+                            ServiceVisibilityOccurrence {
+                                service: name.as_str().to_owned(),
+                                realm: *key,
+                                occurrence: slot.occurrence_id.clone(),
+                            }
+                        })
+                    })
+                    .collect::<Vec<_>>()
             })
-            .collect::<Vec<_>>();
+            .unwrap_or_default();
         let drift = (!visibility.is_empty()).then(|| {
             let edges = visibility
                 .iter()
@@ -1139,38 +1521,49 @@ impl ServiceStore {
             CommittedServiceDrift::commit(root, &edges)
         });
 
-        // Revision first, visibility second, under the one lock target readers
-        // also take. A holder that already read the old target will observe the
-        // new revision and retry; a holder retrying after that observation blocks
-        // here until the new provider state is visible.
+        // Revision first, visibility second, under the write lock that target
+        // readers also synchronize against. A holder that already read the old
+        // target will observe the new revision and retry; a holder retrying
+        // after that observation blocks here until the new provider state is visible.
         fiber.set_state(next);
         drop(state);
         (visibility, drift)
     }
 
     pub(crate) fn snapshot_occurrences(&self) -> Vec<ServiceOccurrenceSnapshot> {
-        let state = self.state.lock();
+        let state = self.state.read();
         state
             .slots
             .iter()
-            .filter_map(|((realm, service), slot)| {
-                let fiber = slot.fiber.upgrade()?;
-                let fiber_state = fiber.state();
-                // Current publication truth follows the same generation gate as
-                // mutation/registration. A restart/dispose closes that gate
-                // synchronously before the later Unloading publication, so an
-                // Active-looking physical row can already be stale.
-                let current = fiber.assert_can_register().is_ok();
-                current.then(|| ServiceOccurrenceSnapshot {
-                    id: slot.occurrence.clone(),
-                    service: service.as_str().to_owned(),
-                    realm: *realm,
-                    provider: fiber.id().clone(),
-                    visible: fiber_state == crate::fiber::FiberState::Active,
+            .flat_map(|(realm, realm_slots)| {
+                realm_slots.iter().filter_map(move |(service, slot)| {
+                    let fiber = slot.owner.upgrade()?;
+                    let fiber_state = fiber.state();
+                    // Current publication truth follows the same generation gate as
+                    // mutation/registration. A restart/dispose closes that gate
+                    // synchronously before the later Unloading publication, so an
+                    // Active-looking physical row can already be stale.
+                    let current = fiber.assert_can_register().is_ok();
+                    current.then(|| ServiceOccurrenceSnapshot {
+                        id: slot.occurrence_id.clone(),
+                        service: service.as_str().to_owned(),
+                        realm: *realm,
+                        provider: fiber.id().clone(),
+                        visible: fiber_state == crate::fiber::FiberState::Active,
+                    })
                 })
             })
             .collect()
     }
+}
+
+#[cfg(feature = "internal-api")]
+#[derive(Default)]
+struct ReplacedLanes {
+    native: Option<(std::any::TypeId, Arc<dyn Any + Send + Sync>)>,
+    executor_local: Option<Box<(ExecutorLocalContract, ExecutorLocalValue)>>,
+    #[cfg(feature = "experimental-foreign")]
+    portable: Option<Box<PortableLaneSlot>>,
 }
 
 pub(crate) struct ServiceVisibilityOccurrence {
@@ -1193,6 +1586,7 @@ struct PortableAdmissionTarget {
     provider_generation: crate::fiber::GenerationId,
     domain: PortableExecutionDomain,
     endpoint: Arc<dyn PortableServiceEndpoint>,
+    codec_mask: u8,
 }
 
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
@@ -1288,22 +1682,20 @@ impl crate::gated::PublishStep for PortableInvocationAdmission<'_> {
     fn publish(&mut self) -> Result<(), crate::gated::PublishRefused> {
         #[cfg(test)]
         probe_portable_admission_publish(self.store);
-        let state = self.store.state.lock();
-        let identity = ServiceContractIdentity::Portable(self.contract.clone());
+        let state = self.store.state.read();
         let slot = state
-            .slots
-            .get(&(self.key, self.name.clone()))
+            .get_slot(self.key, self.name.as_str())
             .filter(|slot| {
                 (ServiceStore::visible(slot)
-                    || Weak::ptr_eq(&slot.fiber, &Arc::downgrade(self.consumer)))
-                    && slot.occurrence == *self.occurrence
-                    && slot.contract == identity
+                    || Weak::ptr_eq(&slot.owner, &Arc::downgrade(self.consumer)))
+                    && slot.occurrence_id == *self.occurrence
+                    && slot.generation == *self.provider_generation
             })
             .ok_or(crate::gated::PublishRefused)?;
-        let ServicePayload::Portable(portable) = &slot.value else {
+        let Some(portable) = slot.portable.as_deref() else {
             return Err(crate::gated::PublishRefused);
         };
-        if portable.provider_generation != *self.provider_generation {
+        if portable.contract != *self.contract {
             return Err(crate::gated::PublishRefused);
         }
         if let Some(claims) = self.claims
@@ -1334,6 +1726,7 @@ pub struct PortableServiceRef {
     contract: PortableContract,
     occurrence: ServiceOccurrenceId,
     consumer_domain: PortableExecutionDomain,
+    codec_mask: u8,
 }
 
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
@@ -1359,6 +1752,15 @@ impl PortableServiceRef {
     #[doc(hidden)]
     pub fn contract(&self) -> &PortableContract {
         &self.contract
+    }
+
+    /// Opaque wire-codec bitmask advertised by the provider's portable lane.
+    ///
+    /// `cordis-core` does not interpret individual bits and never exposes codec
+    /// metadata on public `RuntimeObservation::ServiceVisibility`.
+    #[doc(hidden)]
+    pub fn codec_mask(&self) -> u8 {
+        self.codec_mask
     }
 
     /// Validate the request, invoke the exact current provider callback, and validate the response.
@@ -1764,15 +2166,19 @@ impl crate::context::ForeignContextCapability {
             store: &root.services,
             key,
             name: name.clone(),
+            mode: BindingMode::SingleLane,
             slot: Some(ServiceSlot {
-                occurrence: occurrence.clone(),
-                value: ServicePayload::Portable(PortableEndpointOccurrence {
-                    endpoint,
+                owner: Arc::downgrade(&owner),
+                generation: generation.clone(),
+                occurrence_id: occurrence.clone(),
+                native: None,
+                executor_local: None,
+                portable: Some(Box::new(PortableLaneSlot {
+                    contract,
+                    codec_mask: 0,
                     domain,
-                    provider_generation: generation.clone(),
-                }),
-                contract: ServiceContractIdentity::Portable(contract),
-                fiber: Arc::downgrade(&owner),
+                    endpoint,
+                })),
             }),
             evicted: None,
             drift: None,
@@ -1828,7 +2234,7 @@ impl crate::context::ForeignContextCapability {
         let (root, consumer, generation, key) = self
             .service_parts(name.as_str())
             .map_err(|_| PortableServiceError::StaleGeneration)?;
-        let (occurrence, _) = root.services.visible_portable(
+        let (occurrence, target) = root.services.visible_portable(
             key,
             name,
             contract,
@@ -1845,6 +2251,7 @@ impl crate::context::ForeignContextCapability {
             contract: contract.clone(),
             occurrence,
             consumer_domain,
+            codec_mask: target.codec_mask,
         })
     }
 
@@ -1912,11 +2319,15 @@ impl crate::context::ForeignContextCapability {
             store: &root.services,
             key,
             name: name.clone(),
+            mode: BindingMode::SingleLane,
             slot: Some(ServiceSlot {
-                occurrence: occurrence.clone(),
-                value: ServicePayload::ExecutorLocal(value),
-                contract: ServiceContractIdentity::ExecutorLocal(contract),
-                fiber: Arc::downgrade(&owner),
+                owner: Arc::downgrade(&owner),
+                generation: generation.clone(),
+                occurrence_id: occurrence.clone(),
+                native: None,
+                executor_local: Some(Box::new((contract, value))),
+                #[cfg(feature = "experimental-foreign")]
+                portable: None,
             }),
             evicted: None,
             drift: None,
@@ -2169,6 +2580,13 @@ impl Context {
         generation: crate::gated::RegistrationGeneration,
     ) -> std::result::Result<ServicePublication<S>, ServicePublishError> {
         let fiber = self.fiber().clone();
+        #[cfg(feature = "internal-api")]
+        let slot_generation = match &generation {
+            crate::gated::RegistrationGeneration::Current => fiber
+                .capture_generation()
+                .map_err(|_| ServicePublishError::InactiveContext)?,
+            crate::gated::RegistrationGeneration::Exact(gen_id) => gen_id.clone(),
+        };
         let key = self.isolate_key(S::NAME);
         let name = ServiceName::from(S::NAME);
         let occurrence = ServiceOccurrenceId::fresh();
@@ -2181,11 +2599,17 @@ impl Context {
             store: &self.root.services,
             key,
             name,
+            mode: BindingMode::SingleLane,
             slot: Some(ServiceSlot {
-                occurrence: occurrence.clone(),
-                value: ServicePayload::Native(value),
-                contract: ServiceContractIdentity::Native(std::any::TypeId::of::<S>()),
-                fiber: Arc::downgrade(&fiber),
+                owner: Arc::downgrade(&fiber),
+                #[cfg(feature = "internal-api")]
+                generation: slot_generation,
+                occurrence_id: occurrence.clone(),
+                native: Some((std::any::TypeId::of::<S>(), value)),
+                #[cfg(feature = "internal-api")]
+                executor_local: None,
+                #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+                portable: None,
             }),
             evicted: None,
             drift: None,
@@ -2262,6 +2686,570 @@ impl Context {
     }
 }
 
+
+/// Portable lane payload for a multi-lane Service publication or atomic update.
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+pub struct PortableLane {
+    /// Exact portable contract identity.
+    pub contract: PortableContract,
+    /// Opaque wire-codec bitmask (`cordis-core` does not interpret bits).
+    pub codec_mask: u8,
+    /// Portable service callback endpoint.
+    pub endpoint: Arc<dyn PortableServiceEndpoint>,
+}
+
+/// Multi-lane payload bundling up to three coexisting lanes into one atomic
+/// `ServiceSlot` under a single `ServiceOccurrenceId`.
+#[cfg(feature = "internal-api")]
+#[derive(Default)]
+pub struct MultiLanePayload {
+    /// Optional native Rust lane `(TypeId, Arc<dyn Any + Send + Sync>)`.
+    pub native: Option<(std::any::TypeId, Arc<dyn Any + Send + Sync>)>,
+    /// Optional executor-local lane `(ExecutorLocalContract, ExecutorLocalValue)`.
+    pub executor_local: Option<(ExecutorLocalContract, ExecutorLocalValue)>,
+    /// Optional portable ABI lane.
+    #[cfg(feature = "experimental-foreign")]
+    pub portable: Option<PortableLane>,
+}
+
+#[cfg(feature = "internal-api")]
+impl MultiLanePayload {
+    /// Construct an empty multi-lane payload builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attach a typed native Rust lane.
+    pub fn with_native<S: Service>(mut self, value: Arc<S>) -> Self {
+        self.native = Some((std::any::TypeId::of::<S>(), value));
+        self
+    }
+
+    /// Attach a type-erased native Rust lane.
+    pub fn with_native_erased(
+        mut self,
+        type_id: std::any::TypeId,
+        value: Arc<dyn Any + Send + Sync>,
+    ) -> Self {
+        self.native = Some((type_id, value));
+        self
+    }
+
+    /// Attach an executor-local lane.
+    pub fn with_executor_local(
+        mut self,
+        contract: ExecutorLocalContract,
+        value: ExecutorLocalValue,
+    ) -> Self {
+        self.executor_local = Some((contract, value));
+        self
+    }
+
+    /// Attach a portable ABI lane with an opaque `codec_mask`.
+    #[cfg(feature = "experimental-foreign")]
+    pub fn with_portable(
+        mut self,
+        contract: PortableContract,
+        codec_mask: u8,
+        endpoint: Arc<dyn PortableServiceEndpoint>,
+    ) -> Self {
+        self.portable = Some(PortableLane {
+            contract,
+            codec_mask,
+            endpoint,
+        });
+        self
+    }
+
+    fn is_empty(&self) -> bool {
+        #[cfg(feature = "experimental-foreign")]
+        {
+            self.native.is_none() && self.executor_local.is_none() && self.portable.is_none()
+        }
+        #[cfg(not(feature = "experimental-foreign"))]
+        {
+            self.native.is_none() && self.executor_local.is_none()
+        }
+    }
+}
+
+/// Admission failure for a multi-lane Service publication.
+#[cfg(feature = "internal-api")]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MultiLanePublishError {
+    /// The issuing Context generation is closed or stale.
+    #[error("the current Context generation is closed")]
+    InactiveContext,
+    /// No lanes were supplied in the multi-lane payload.
+    #[error("service `{service}` multi-lane publication must include at least one lane")]
+    EmptyPayload {
+        /// The Service name.
+        service: ServiceName,
+    },
+    /// The exact slot already has an eligible current publication.
+    #[error("service `{service}` already has a publication in this realm")]
+    DuplicatePublication {
+        /// The occupied Service name.
+        service: ServiceName,
+    },
+    /// The Runtime already binds this name to an incompatible contract.
+    #[error("service `{service}` belongs to a different contract")]
+    ContractMismatch {
+        /// The conflicting Service name.
+        service: ServiceName,
+    },
+    /// The executor-local value belongs to a closed or replaced generation.
+    #[error("service `{service}` received a stale executor-local value")]
+    StaleExecutorLocalValue {
+        /// The Service name.
+        service: ServiceName,
+    },
+    /// The executor-local value belongs to another generation.
+    #[error("service `{service}` received a value from another generation")]
+    ExecutorLocalValueGenerationMismatch {
+        /// The Service name.
+        service: ServiceName,
+    },
+    /// The portable lane requires a bound execution domain on the provider generation.
+    #[cfg(feature = "experimental-foreign")]
+    #[error("the provider generation has no bound portable execution domain")]
+    ExecutionDomainUnbound,
+}
+
+/// Failure to atomically update lanes on an existing multi-lane publication.
+#[cfg(feature = "internal-api")]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MultiLaneSetError {
+    /// No lanes were supplied in the update payload.
+    #[error("service `{service}` multi-lane update must include at least one lane")]
+    EmptyPayload {
+        /// The Service name.
+        service: ServiceName,
+    },
+    /// The capability no longer names the current occurrence in its exact slot.
+    #[error("service `{service}` publication is stale")]
+    StalePublication {
+        /// The Service name.
+        service: ServiceName,
+    },
+    /// The exact occurrence is still current, but its generation no longer admits mutation.
+    #[error("service `{service}` publication mutation is closed")]
+    MutationClosed {
+        /// The Service name.
+        service: ServiceName,
+    },
+    /// One or more lanes conflict with the Runtime-wide contract binding.
+    #[error("service `{service}` belongs to a different contract")]
+    ContractMismatch {
+        /// The conflicting Service name.
+        service: ServiceName,
+    },
+    /// The executor-local value belongs to a closed or replaced generation.
+    #[error("service `{service}` received a stale executor-local value")]
+    StaleExecutorLocalValue {
+        /// The Service name.
+        service: ServiceName,
+    },
+    /// The executor-local value belongs to another generation.
+    #[error("service `{service}` received a value from another generation")]
+    ExecutorLocalValueGenerationMismatch {
+        /// The Service name.
+        service: ServiceName,
+    },
+    /// The portable lane requires a bound execution domain on the provider generation.
+    #[cfg(feature = "experimental-foreign")]
+    #[error("the provider generation has no bound portable execution domain")]
+    ExecutionDomainUnbound,
+}
+
+/// Failure to withdraw an exact multi-lane publication occurrence.
+#[cfg(feature = "internal-api")]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MultiLaneControlError {
+    /// The capability no longer names the current occurrence in its exact slot.
+    #[error("service `{service}` publication is stale")]
+    StalePublication {
+        /// The Service name.
+        service: ServiceName,
+    },
+    /// The exact occurrence is still current, but its generation no longer admits mutation.
+    #[error("service `{service}` publication mutation is closed")]
+    MutationClosed {
+        /// The Service name.
+        service: ServiceName,
+    },
+}
+
+/// Move-only authority for one atomic multi-lane Service publication occurrence.
+#[cfg(feature = "internal-api")]
+#[must_use = "dropping a MultiLaneServicePublication leaves generation-owned cleanup armed"]
+pub struct MultiLaneServicePublication {
+    root: Arc<Root>,
+    owner: Weak<Fiber>,
+    owner_generation: Option<crate::fiber::GenerationId>,
+    key: RealmKey,
+    name: ServiceName,
+    occurrence: ServiceOccurrenceId,
+    cleanup: crate::effect::DisposableToken,
+}
+
+#[cfg(feature = "internal-api")]
+impl MultiLaneServicePublication {
+    /// Read-only identity of this multi-lane publication occurrence.
+    pub fn publication_id(&self) -> crate::observation::ServicePublicationId {
+        crate::observation::ServicePublicationId(self.occurrence.clone())
+    }
+
+    /// Atomically replace all provided lanes in this exact publication occurrence
+    /// under a single write lock, preserving occurrence identity.
+    pub fn set(&self, payload: MultiLanePayload) -> std::result::Result<(), MultiLaneSetError> {
+        if payload.is_empty() {
+            return Err(MultiLaneSetError::EmptyPayload {
+                service: self.name.clone(),
+            });
+        }
+        let Some(owner_fiber) = self.owner.upgrade() else {
+            return Err(MultiLaneSetError::MutationClosed {
+                service: self.name.clone(),
+            });
+        };
+        if let Some((ref contract, ref value)) = payload.executor_local {
+            if value.contract() != contract {
+                return Err(MultiLaneSetError::ContractMismatch {
+                    service: self.name.clone(),
+                });
+            }
+            if value.validate().is_err() {
+                return Err(MultiLaneSetError::StaleExecutorLocalValue {
+                    service: self.name.clone(),
+                });
+            }
+            let expected_gen = match &self.owner_generation {
+                Some(gen_id) => gen_id.clone(),
+                None => owner_fiber
+                    .capture_generation()
+                    .map_err(|_| MultiLaneSetError::MutationClosed {
+                        service: self.name.clone(),
+                    })?,
+            };
+            if !Weak::ptr_eq(&value.owner, &self.owner) || value.owner_generation != expected_gen {
+                return Err(MultiLaneSetError::ExecutorLocalValueGenerationMismatch {
+                    service: self.name.clone(),
+                });
+            }
+        }
+        #[cfg(feature = "experimental-foreign")]
+        let portable_slot = match payload.portable {
+            Some(lane) => {
+                let gen_id = match &self.owner_generation {
+                    Some(gen_id) => gen_id.clone(),
+                    None => owner_fiber
+                        .capture_generation()
+                        .map_err(|_| MultiLaneSetError::MutationClosed {
+                            service: self.name.clone(),
+                        })?,
+                };
+                let domain = owner_fiber
+                    .portable_execution_domain(&gen_id)
+                    .map_err(|_| MultiLaneSetError::MutationClosed {
+                        service: self.name.clone(),
+                    })?
+                    .ok_or(MultiLaneSetError::ExecutionDomainUnbound)?;
+                Some(PortableLaneSlot {
+                    contract: lane.contract,
+                    codec_mask: lane.codec_mask,
+                    domain,
+                    endpoint: lane.endpoint,
+                })
+            }
+            None => None,
+        };
+        match self.root.services.set_multi_lane(
+            self.key,
+            &self.name,
+            &self.occurrence,
+            &self.owner,
+            self.owner_generation.as_ref(),
+            payload.native,
+            payload.executor_local,
+            #[cfg(feature = "experimental-foreign")]
+            portable_slot,
+        ) {
+            Ok(replaced) => {
+                drop(replaced);
+                Ok(())
+            }
+            Err((error, rejected)) => {
+                drop(rejected);
+                Err(error)
+            }
+        }
+    }
+
+    /// Consume this authority and remove only its exact multi-lane occurrence.
+    pub fn remove(self) -> std::result::Result<(), MultiLaneControlError> {
+        let (removed, drift) = self.root.services.remove_multi_lane(
+            &self.root,
+            self.key,
+            &self.name,
+            &self.occurrence,
+            &self.owner,
+            self.owner_generation.as_ref(),
+        )?;
+        let was_visible = drift.is_some();
+        let claimed_cleanup = self
+            .owner
+            .upgrade()
+            .and_then(|fiber| fiber.remove_disposable(self.cleanup));
+        if let Some(drift) = drift {
+            drift.kick(&self.root);
+        }
+        if was_visible {
+            self.root.observations.publish(
+                crate::observation::RuntimeObservation::ServiceVisibility {
+                    service: self.name.as_str().to_owned(),
+                    realm: ServiceRealm::new(self.root.realm_membership.clone(), self.key),
+                    previous: Some(crate::observation::ServicePublicationId(
+                        self.occurrence.clone(),
+                    )),
+                    current: None,
+                },
+            );
+        }
+        drop(claimed_cleanup);
+        drop(removed);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "internal-api")]
+impl<S: Service> ServicePublication<S> {
+    /// Atomically replace lanes on this exact publication occurrence under a
+    /// single write lock.
+    #[doc(hidden)]
+    pub fn set_multi_lane(
+        &self,
+        payload: MultiLanePayload,
+    ) -> std::result::Result<(), MultiLaneSetError> {
+        let name = ServiceName::from(S::NAME);
+        if payload.is_empty() {
+            return Err(MultiLaneSetError::EmptyPayload { service: name });
+        }
+        #[cfg_attr(not(feature = "experimental-foreign"), allow(unused_variables))]
+        let Some(owner_fiber) = self.owner.upgrade() else {
+            return Err(MultiLaneSetError::MutationClosed { service: name });
+        };
+        #[cfg(feature = "experimental-foreign")]
+        let portable_slot = match payload.portable {
+            Some(lane) => {
+                let gen_id = owner_fiber
+                    .capture_generation()
+                    .map_err(|_| MultiLaneSetError::MutationClosed {
+                        service: name.clone(),
+                    })?;
+                let domain = owner_fiber
+                    .portable_execution_domain(&gen_id)
+                    .map_err(|_| MultiLaneSetError::MutationClosed {
+                        service: name.clone(),
+                    })?
+                    .ok_or(MultiLaneSetError::ExecutionDomainUnbound)?;
+                Some(PortableLaneSlot {
+                    contract: lane.contract,
+                    codec_mask: lane.codec_mask,
+                    domain,
+                    endpoint: lane.endpoint,
+                })
+            }
+            None => None,
+        };
+        match self.root.services.set_multi_lane(
+            self.key,
+            &name,
+            &self.occurrence,
+            &self.owner,
+            None,
+            payload.native,
+            payload.executor_local,
+            #[cfg(feature = "experimental-foreign")]
+            portable_slot,
+        ) {
+            Ok(replaced) => {
+                drop(replaced);
+                Ok(())
+            }
+            Err((error, rejected)) => {
+                drop(rejected);
+                Err(error)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "internal-api")]
+impl Context {
+    /// Atomically publish a multi-lane Service occurrence (Native, ExecutorLocal,
+    /// and/or Portable) into one `ServiceSlot` under a single `ServiceOccurrenceId`.
+    #[doc(hidden)]
+    pub fn provide_multi_lane(
+        &self,
+        name: ServiceName,
+        payload: MultiLanePayload,
+    ) -> std::result::Result<MultiLaneServicePublication, MultiLanePublishError> {
+        self.provide_multi_lane_for_generation(
+            name,
+            payload,
+            crate::gated::RegistrationGeneration::Current,
+        )
+    }
+
+    fn provide_multi_lane_for_generation(
+        &self,
+        name: ServiceName,
+        payload: MultiLanePayload,
+        generation: crate::gated::RegistrationGeneration,
+    ) -> std::result::Result<MultiLaneServicePublication, MultiLanePublishError> {
+        if payload.is_empty() {
+            return Err(MultiLanePublishError::EmptyPayload { service: name });
+        }
+        let fiber = self.fiber().clone();
+        let (slot_generation, exact_generation) = match &generation {
+            crate::gated::RegistrationGeneration::Current => (
+                fiber
+                    .capture_generation()
+                    .map_err(|_| MultiLanePublishError::InactiveContext)?,
+                None,
+            ),
+            crate::gated::RegistrationGeneration::Exact(gen_id) => {
+                (gen_id.clone(), Some(gen_id.clone()))
+            }
+        };
+        if let Some((ref contract, ref value)) = payload.executor_local {
+            if value.contract() != contract {
+                return Err(MultiLanePublishError::ContractMismatch { service: name });
+            }
+            if value.validate().is_err() {
+                return Err(MultiLanePublishError::StaleExecutorLocalValue { service: name });
+            }
+            if !Weak::ptr_eq(&value.owner, &Arc::downgrade(&fiber))
+                || value.owner_generation != slot_generation
+            {
+                return Err(MultiLanePublishError::ExecutorLocalValueGenerationMismatch {
+                    service: name,
+                });
+            }
+        }
+        #[cfg(feature = "experimental-foreign")]
+        let portable_slot = match payload.portable {
+            Some(lane) => {
+                let domain = fiber
+                    .portable_execution_domain(&slot_generation)
+                    .map_err(|_| MultiLanePublishError::InactiveContext)?
+                    .ok_or(MultiLanePublishError::ExecutionDomainUnbound)?;
+                Some(Box::new(PortableLaneSlot {
+                    contract: lane.contract,
+                    codec_mask: lane.codec_mask,
+                    domain,
+                    endpoint: lane.endpoint,
+                }))
+            }
+            None => None,
+        };
+        let has_executor_local = payload.executor_local.is_some();
+        let key = self.isolate_key(name.as_str());
+        let occurrence = ServiceOccurrenceId::fresh();
+        let cleanup_root = self.root.clone();
+        let cleanup_owner = Arc::downgrade(&fiber);
+        let cleanup_name = name.clone();
+        let cleanup_occurrence = occurrence.clone();
+        let mut step = ServiceSlotPublish {
+            root: &self.root,
+            owner: &fiber,
+            store: &self.root.services,
+            key,
+            name: name.clone(),
+            mode: BindingMode::MultiLane,
+            slot: Some(ServiceSlot {
+                owner: Arc::downgrade(&fiber),
+                generation: slot_generation,
+                occurrence_id: occurrence.clone(),
+                native: payload.native,
+                executor_local: payload.executor_local.map(Box::new),
+                #[cfg(feature = "experimental-foreign")]
+                portable: portable_slot,
+            }),
+            evicted: None,
+            drift: None,
+            refusal: None,
+        };
+        let cleanup_obligation = if has_executor_local {
+            crate::effect::normalized_async_cleanup(move || async move {
+                if let Some(owner) = cleanup_owner.upgrade() {
+                    let edge = [(cleanup_name.as_str().to_owned(), key)];
+                    for dependent in cleanup_root.dependents_for_edges(&edge) {
+                        if Arc::ptr_eq(&owner, &dependent) {
+                            continue;
+                        }
+                        let _ = crate::fiber::FiberHandle::new(dependent).ready().await;
+                    }
+                }
+                cleanup_root
+                    .services
+                    .withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
+            })
+        } else {
+            crate::effect::sync_cleanup(move || {
+                cleanup_root
+                    .services
+                    .withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
+            })
+        };
+        let committed =
+            crate::gated::push_gated_for(&fiber, generation, cleanup_obligation, &mut step);
+        let cleanup = match committed {
+            Ok(cleanup) => cleanup,
+            Err(_) => {
+                return Err(match step.refusal.take() {
+                    Some(ServiceInstallRefusal::Duplicate) => {
+                        MultiLanePublishError::DuplicatePublication { service: name }
+                    }
+                    Some(ServiceInstallRefusal::ContractMismatch) => {
+                        MultiLanePublishError::ContractMismatch { service: name }
+                    }
+                    None => MultiLanePublishError::InactiveContext,
+                });
+            }
+        };
+        let drift = step.drift.take();
+        let became_visible = drift.is_some();
+        drop(step);
+        if let Some(drift) = drift {
+            drift.kick(&self.root);
+        }
+        if became_visible {
+            self.root.observations.publish(
+                crate::observation::RuntimeObservation::ServiceVisibility {
+                    service: name.as_str().to_owned(),
+                    realm: ServiceRealm::new(self.root.realm_membership.clone(), key),
+                    previous: None,
+                    current: Some(crate::observation::ServicePublicationId(occurrence.clone())),
+                },
+            );
+        }
+        Ok(MultiLaneServicePublication {
+            root: self.root.clone(),
+            owner: Arc::downgrade(&fiber),
+            owner_generation: exact_generation,
+            key,
+            name,
+            occurrence,
+            cleanup,
+        })
+    }
+}
+
 #[cfg(feature = "internal-api")]
 impl crate::context::ForeignContextCapability {
     /// Publish through this capability's exact generation and isolate axis.
@@ -2292,6 +3280,24 @@ impl crate::context::ForeignContextCapability {
         let (context, _) = self.semantic_context()?;
         Ok(context.try_service::<S>())
     }
+
+    /// Atomically publish a multi-lane Service occurrence through this
+    /// capability's exact generation and isolate axis.
+    #[doc(hidden)]
+    pub fn provide_multi_lane(
+        &self,
+        name: ServiceName,
+        payload: MultiLanePayload,
+    ) -> std::result::Result<MultiLaneServicePublication, MultiLanePublishError> {
+        let (context, generation) = self
+            .semantic_context()
+            .map_err(|_| MultiLanePublishError::InactiveContext)?;
+        context.provide_multi_lane_for_generation(
+            name,
+            payload,
+            crate::gated::RegistrationGeneration::Exact(generation),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -2299,3 +3305,177 @@ mod semantic_commit_tests;
 
 #[cfg(all(test, feature = "internal-api", feature = "experimental-foreign"))]
 pub(crate) mod portable_admission_tests;
+
+#[cfg(test)]
+mod c1_index_invariants {
+    use super::*;
+    use crate::fiber::Fiber;
+
+    struct SvcA;
+    impl Service for SvcA {
+        const NAME: &'static str = "c1/svc-a";
+    }
+
+    struct SvcB;
+    impl Service for SvcB {
+        const NAME: &'static str = "c1/svc-b";
+    }
+
+    #[test]
+    fn two_level_slots_and_fiber_index_stay_in_sync_and_prune_on_removal() {
+        let root = Context::new();
+        let realm_1 = root.with_isolated_service(SvcA::NAME);
+        let pub_a_default = root.provide(Arc::new(SvcA)).unwrap();
+        let pub_a_realm1 = realm_1.provide(Arc::new(SvcA)).unwrap();
+        let pub_b_default = root.provide(Arc::new(SvcB)).unwrap();
+
+        let root_ptr = Arc::as_ptr(root.fiber()) as usize;
+        {
+            let state = root.root.services.state.read();
+            assert_eq!(state.slots.len(), 2, "two distinct realms occupied");
+            assert_eq!(
+                state.slots_by_fiber.get(&root_ptr).map(Vec::len),
+                Some(3),
+                "root fiber inverted index tracks all 3 slots"
+            );
+        }
+        assert_eq!(root.root.services.slots_owned_by(root.fiber()).len(), 3);
+
+        pub_a_realm1.remove().unwrap();
+        {
+            let state = root.root.services.state.read();
+            assert_eq!(
+                state.slots.len(),
+                1,
+                "empty realm inner map is pruned on removal"
+            );
+            assert_eq!(state.slots_by_fiber.get(&root_ptr).map(Vec::len), Some(2));
+        }
+
+        pub_a_default.remove().unwrap();
+        pub_b_default.remove().unwrap();
+        {
+            let state = root.root.services.state.read();
+            assert!(state.slots.is_empty());
+            assert!(
+                !state.slots_by_fiber.contains_key(&root_ptr),
+                "empty fiber index entry is pruned on removal"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn aba_safe_eviction_cleans_dead_fiber_index_entries() {
+        struct NoopPlugin;
+        impl crate::Plugin for NoopPlugin {
+            type Config = ();
+            type Input = ();
+            type PrepareError = std::convert::Infallible;
+            type ApplyError = std::convert::Infallible;
+            fn prepare(&self, (): ()) -> Result<(), std::convert::Infallible> {
+                Ok(())
+            }
+            async fn apply(&self, _ctx: Context, (): &()) -> Result<(), std::convert::Infallible> {
+                Ok(())
+            }
+        }
+
+        let root = Context::new();
+        let key = RealmKey::DEFAULT;
+        let name = ServiceName::from(SvcA::NAME);
+
+        // Case 1: Dead fiber whose Arc is still alive (!is_alive())
+        let handle = root
+            .spawn(crate::PreparedPlugin::from_input(NoopPlugin, ()))
+            .await
+            .unwrap();
+        let dead_fiber = handle.fiber.clone();
+        handle.dispose().await.unwrap();
+        assert!(!dead_fiber.is_alive());
+        let dead_ptr = Arc::as_ptr(&dead_fiber) as usize;
+        let mut dead_slot = Some(ServiceSlot {
+            owner: Arc::downgrade(&dead_fiber),
+            #[cfg(feature = "internal-api")]
+            generation: root.fiber().capture_generation().unwrap(),
+            occurrence_id: ServiceOccurrenceId::fresh(),
+            native: Some((std::any::TypeId::of::<SvcA>(), Arc::new(SvcA))),
+            #[cfg(feature = "internal-api")]
+            executor_local: None,
+            #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+            portable: None,
+        });
+        root.root
+            .services
+            .install(&root.root, &dead_fiber, &mut dead_slot, key, &name, BindingMode::SingleLane)
+            .unwrap();
+        assert_eq!(
+            root.root.services.state.read().slots_by_fiber.get(&dead_ptr).map(Vec::len),
+            Some(1)
+        );
+
+        // Evict with a live replacement fiber.
+        let replacement = root.provide(Arc::new(SvcA)).unwrap();
+        {
+            let state = root.root.services.state.read();
+            assert!(
+                !state.slots_by_fiber.contains_key(&dead_ptr),
+                "evicting a dead fiber slot must remove its slots_by_fiber entry"
+            );
+            assert_eq!(
+                state
+                    .slots_by_fiber
+                    .get(&(Arc::as_ptr(root.fiber()) as usize))
+                    .map(Vec::len),
+                Some(1)
+            );
+        }
+        replacement.remove().unwrap();
+
+        // Case 2: Dropped fiber whose Weak::upgrade() is None.
+        let dropped_ptr = {
+            let ephemeral = Fiber::new("ephemeral-owner");
+            let ptr = Arc::as_ptr(&ephemeral) as usize;
+            let mut slot = Some(ServiceSlot {
+                owner: Arc::downgrade(&ephemeral),
+                #[cfg(feature = "internal-api")]
+                generation: root.fiber().capture_generation().unwrap(),
+                occurrence_id: ServiceOccurrenceId::fresh(),
+                native: Some((std::any::TypeId::of::<SvcA>(), Arc::new(SvcA))),
+                #[cfg(feature = "internal-api")]
+                executor_local: None,
+                #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+                portable: None,
+            });
+            root.root
+                .services
+                .install(&root.root, &ephemeral, &mut slot, key, &name, BindingMode::SingleLane)
+                .unwrap();
+            ptr
+        };
+        assert!(
+            root.root
+                .services
+                .state
+                .read()
+                .slots_by_fiber
+                .contains_key(&dropped_ptr)
+        );
+
+        let replacement2 = root.provide(Arc::new(SvcA)).unwrap();
+        {
+            let state = root.root.services.state.read();
+            // If allocator happened to reuse `dropped_ptr` for `root.fiber()`,
+            // the count must still be exactly 1 (never 2). Otherwise `dropped_ptr`
+            // must be completely absent.
+            let root_ptr = Arc::as_ptr(root.fiber()) as usize;
+            if dropped_ptr != root_ptr {
+                assert!(
+                    !state.slots_by_fiber.contains_key(&dropped_ptr),
+                    "evicting a dropped fiber slot must prune its slots_by_fiber entry"
+                );
+            }
+            assert_eq!(state.slots_by_fiber.get(&root_ptr).map(Vec::len), Some(1));
+        }
+        replacement2.remove().unwrap();
+    }
+}
