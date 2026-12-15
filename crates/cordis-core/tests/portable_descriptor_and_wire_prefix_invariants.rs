@@ -404,7 +404,33 @@ async fn wire_prefix_participates_in_query_wire_and_waterfall_wire() {
 
 #[tokio::test]
 async fn wire_prefix_once_and_fiber_dispose_cleanup() {
+    use cordis_core::observation::{ListenerChange, RuntimeObservation};
+
     let root = Context::new();
+    let (obs_tx, mut obs_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _obs_reg = root
+        .observe_runtime(observer_sync(move |_ctx, record: RuntimeObservation| {
+            if let RuntimeObservation::ListenerRegistration {
+                change,
+                listener,
+                event,
+                #[cfg(feature = "experimental-foreign")]
+                runtime_event,
+                ..
+            } = record
+            {
+                let _ = obs_tx.send((
+                    change,
+                    listener,
+                    event,
+                    #[cfg(feature = "experimental-foreign")]
+                    runtime_event,
+                ));
+            }
+            Ok::<_, Infallible>(())
+        }))
+        .unwrap();
+
     let once_hits = Arc::new(AtomicUsize::new(0));
     let once_hits_cb = once_hits.clone();
 
@@ -431,6 +457,33 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
     // Claiming once must remove the prefix hook and restore codec mask
     assert_eq!(once_hits.load(Ordering::SeqCst), 1);
     assert_eq!(root.event_wire_codec_mask("once/a"), 0xFF);
+
+    let reg_obs = tokio::time::timeout(std::time::Duration::from_secs(2), obs_rx.recv())
+        .await
+        .expect("timed out waiting for Registered observation")
+        .expect("observation channel closed");
+    let unreg_obs = tokio::time::timeout(std::time::Duration::from_secs(2), obs_rx.recv())
+        .await
+        .expect("timed out waiting for Unregistered observation")
+        .expect("observation channel closed");
+    assert_eq!(reg_obs.0, ListenerChange::Registered);
+    assert_eq!(unreg_obs.0, ListenerChange::Unregistered);
+    assert_eq!(
+        reg_obs.1, unreg_obs.1,
+        "Registered and Unregistered must reference the same listener id"
+    );
+    assert_eq!(
+        reg_obs.2, unreg_obs.2,
+        "Registered and Unregistered must report identical contract event"
+    );
+    #[cfg(feature = "experimental-foreign")]
+    {
+        assert_eq!(reg_obs.3, "once/");
+        assert_eq!(
+            reg_obs.3, unreg_obs.3,
+            "Registered and Unregistered must report identical runtime_event prefix"
+        );
+    }
 
     root.emit_wire(
         "once/b",

@@ -4,7 +4,10 @@
 use super::listener::{
     CallbackValue, Listener, ListenerOptions, ListenerRegistration, NextFn,
 };
-use super::store::{EventContract, HookEntry, HookKind, HookLane, HookSlice, PreflightSnapshot};
+use super::store::{
+    ClaimedUnregistration, EventContract, HookEntry, HookKind, HookLane, HookSlice,
+    PreflightSnapshot,
+};
 use super::types::{
     DispatchError, ErasedPayload, Event, EventName, EventOperation, InvocationFailure,
     ListenerRegistrationError, ListenerRegistrationId, OpaqueWirePayload, ParallelFailures,
@@ -52,12 +55,19 @@ fn publish_listener_change(
 }
 
 fn claim_entry<E: Event>(root: &Root, event: &EventName, entry: &HookEntry) -> bool {
-    let (claimed, unregistered) = root.events.claim_entry(event, entry);
-    if unregistered && root.observations.has_observers() {
+    let (claimed, unregistration) = root.events.claim_entry(event, entry);
+    if !matches!(unregistration, ClaimedUnregistration::None) && root.observations.has_observers() {
+        let (obs_event, contract_event) = match unregistration {
+            ClaimedUnregistration::WirePrefix(prefix) => {
+                (EventName::dynamic(prefix.into_string()), WireEvent::NAME)
+            }
+            ClaimedUnregistration::Exact => (event.clone(), E::NAME),
+            ClaimedUnregistration::None => unreachable!(),
+        };
         let meta = ListenerObservationMeta {
             id: entry.id.clone(),
-            event: event.clone(),
-            contract_event: E::NAME,
+            event: obs_event,
+            contract_event,
             role: entry.lane.role(),
             scope: crate::observation::ScopeId::from_layer(
                 &root.scope_membership,

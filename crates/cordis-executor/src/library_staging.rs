@@ -315,15 +315,15 @@ fn direct_immutable_library_lease(source: &Path) -> io::Result<Arc<StagedFileLea
     }
     check_readonly_metadata(source, &sym_meta)?;
 
-    // Open with `O_NOFOLLOW` on Unix and re-verify metadata + device/inode identity
-    // on the descriptor so symlinks or concurrently replaced files are rejected
-    // before `dlopen`.
+    // Open with `O_NOFOLLOW | O_NONBLOCK` on Unix and re-verify metadata +
+    // device/inode identity on the descriptor so symlinks, FIFOs, or
+    // concurrently replaced files are rejected without blocking before `dlopen`.
     #[cfg(unix)]
     let src_file = {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(source)?
     };
     #[cfg(not(unix))]

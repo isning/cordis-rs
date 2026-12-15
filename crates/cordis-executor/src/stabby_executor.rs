@@ -2112,39 +2112,55 @@ impl NativeBridgeOps for RuntimeNativeBridge {
             Box::pin(async move {
                 let codec_tag = wire_bit_to_abi_codec(req.codec.to_bit());
                 let method_bytes = req.method.as_bytes();
-                let res = dispatch(
-                    owned_state.ptr,
-                    codec_tag,
-                    method_bytes.as_ptr(),
-                    method_bytes.len(),
-                    req.payload.as_ptr(),
-                    req.payload.len(),
-                )
-                .await;
-                match res {
-                    AbiBytesResult::Ok { codec, payload } => Ok(CodecResponse {
-                        codec: match codec {
-                            c_abi_v1::CODEC_RKYV => CodecId::Rkyv,
-                            c_abi_v1::CODEC_CBOR => CodecId::Cbor,
-                            c_abi_v1::CODEC_JSON => CodecId::Json,
-                            c_abi_v1::CODEC_POSTCARD => CodecId::Postcard,
-                            _ => req.codec,
-                        },
-                        payload: payload.as_slice().to_vec(),
-                    }),
-                    AbiBytesResult::Miss => Err(PortableServiceFailure {
+                let dyn_fut = catch_boundary_panic(BoundaryPhase::ServiceCall, || {
+                    dispatch(
+                        owned_state.ptr,
+                        codec_tag,
+                        method_bytes.as_ptr(),
+                        method_bytes.len(),
+                        req.payload.as_ptr(),
+                        req.payload.len(),
+                    )
+                })
+                .map_err(|err| PortableServiceFailure {
+                    code: "cordis/portable-panic".into(),
+                    message: err.to_string(),
+                    receipt: None,
+                })?;
+                match PanicSafeFuture::new(BoundaryPhase::ServiceCall, dyn_fut).await {
+                    Ok(AbiBytesResult::Ok { codec, payload }) => {
+                        let Some(resp_codec) = CodecId::from_abi_byte(codec) else {
+                            return Err(PortableServiceFailure {
+                                code: "cordis/codec-unsupported".into(),
+                                message: format!(
+                                    "dynamic portable service returned unsupported codec id `{codec}`"
+                                ),
+                                receipt: None,
+                            });
+                        };
+                        Ok(CodecResponse {
+                            codec: resp_codec,
+                            payload: payload.as_slice().to_vec(),
+                        })
+                    }
+                    Ok(AbiBytesResult::Miss) => Err(PortableServiceFailure {
                         code: "cordis/portable-miss".into(),
                         message: "dynamic portable service returned miss".into(),
                         receipt: None,
                     }),
-                    AbiBytesResult::Err { code, message } => Err(PortableServiceFailure {
+                    Ok(AbiBytesResult::Err { code, message }) => Err(PortableServiceFailure {
                         code: code.as_str().to_owned(),
                         message: message.as_str().to_owned(),
                         receipt: None,
                     }),
-                    AbiBytesResult::Panicked { diagnostic } => Err(PortableServiceFailure {
+                    Ok(AbiBytesResult::Panicked { diagnostic }) => Err(PortableServiceFailure {
                         code: "cordis/portable-panic".into(),
                         message: diagnostic.as_str().to_owned(),
+                        receipt: None,
+                    }),
+                    Err(err) => Err(PortableServiceFailure {
+                        code: "cordis/portable-panic".into(),
+                        message: err.to_string(),
                         receipt: None,
                     }),
                 }
@@ -2177,12 +2193,7 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         preferred_codec: u8,
     ) -> Result<u64, String> {
         host_stream_registry()
-            .register_native_rx(
-                ctx,
-                rx,
-                preferred_codec,
-                CordisStreamLimits::default().max_frame_bytes,
-            )
+            .register_native_rx(ctx, rx, preferred_codec, CordisStreamLimits::default())
             .map_err(|e| e.to_string())
     }
 
@@ -3034,27 +3045,32 @@ extern "C" fn host_on_wire_prefix(
                         Some(t) => (1u8, t),
                         None => (0u8, 0u64),
                     };
-                    let status = callback(
-                        owned.ptr,
-                        event_name.as_ptr(),
-                        event_name.len(),
-                        codec_tag,
-                        bytes.as_ptr(),
-                        bytes.len(),
-                        has_tag,
-                        tag_val,
-                    )
-                    .await;
-                    match status {
-                        AbiStatus::Ok => Ok::<Option<OpaqueWirePayload>, WireEventCallbackError>(None),
-                        AbiStatus::Err { code, message } => Err(WireEventCallbackError(format!(
+                    let dyn_fut = catch_boundary_panic(BoundaryPhase::EventCallback, || {
+                        callback(
+                            owned.ptr,
+                            event_name.as_ptr(),
+                            event_name.len(),
+                            codec_tag,
+                            bytes.as_ptr(),
+                            bytes.len(),
+                            has_tag,
+                            tag_val,
+                        )
+                    })
+                    .map_err(|e| WireEventCallbackError(e.to_string()))?;
+                    match PanicSafeFuture::new(BoundaryPhase::EventCallback, dyn_fut).await {
+                        Ok(AbiStatus::Ok) => {
+                            Ok::<Option<OpaqueWirePayload>, WireEventCallbackError>(None)
+                        }
+                        Ok(AbiStatus::Err { code, message }) => Err(WireEventCallbackError(format!(
                             "{}: {}",
                             code.as_str(),
                             message.as_str()
                         ))),
-                        AbiStatus::Panicked { diagnostic } => {
+                        Ok(AbiStatus::Panicked { diagnostic }) => {
                             Err(WireEventCallbackError(diagnostic.as_str().to_owned()))
                         }
+                        Err(e) => Err(WireEventCallbackError(e.to_string())),
                     }
                 }
             },
@@ -3701,6 +3717,14 @@ extern "C" fn host_stream_send(
         if bridge.context.validate().is_err() {
             return into_status_future(async {
                 AbiStatus::err("cordis/stale-generation", "plugin generation is closed")
+            });
+        }
+        if CodecId::from_abi_byte(codec).is_none() {
+            return into_status_future(async move {
+                AbiStatus::err(
+                    "cordis/codec-unsupported",
+                    format!("unsupported stream codec tag `{codec}`"),
+                )
             });
         }
         let payload = match unsafe { slice_from_ffi(payload_ptr, payload_len) } {

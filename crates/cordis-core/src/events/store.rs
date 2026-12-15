@@ -527,6 +527,12 @@ struct EventState {
     prefix_hooks: Vec<(String, Arc<HookEntry>)>,
 }
 
+pub(crate) enum ClaimedUnregistration {
+    None,
+    Exact,
+    WirePrefix(Box<str>),
+}
+
 #[derive(Default)]
 pub(crate) struct EventStore {
     state: RwLock<EventState>,
@@ -674,16 +680,20 @@ impl EventStore {
     /// - `once` listeners atomically CAS `entry.live` from `true` to `false`;
     ///   the winner synchronously COW-removes the entry and recomputes
     ///   `(wire_only_hook_count, bucket_wire_codec_mask)` under the write lock.
-    pub(crate) fn claim_entry(&self, name: &EventName, entry: &HookEntry) -> (bool, bool) {
+    pub(crate) fn claim_entry(
+        &self,
+        name: &EventName,
+        entry: &HookEntry,
+    ) -> (bool, ClaimedUnregistration) {
         if !entry.once {
-            return (entry.live.load(Ordering::Acquire), false);
+            return (entry.live.load(Ordering::Acquire), ClaimedUnregistration::None);
         }
         if entry
             .live
             .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return (false, false);
+            return (false, ClaimedUnregistration::None);
         }
         if matches!(entry.lane.wire_kind(), Some(HookKind::WirePrefix { .. })) {
             let removed = {
@@ -694,13 +704,19 @@ impl EventStore {
                     .position(|(_, candidate)| candidate.id == entry.id)
                     .map(|pos| state.prefix_hooks.remove(pos))
             };
-            drop(removed);
-            return (true, true);
+            let unreg = match removed {
+                Some((prefix, removed_entry)) => {
+                    drop(removed_entry);
+                    ClaimedUnregistration::WirePrefix(prefix.into_boxed_str())
+                }
+                None => ClaimedUnregistration::Exact,
+            };
+            return (true, unreg);
         }
         let removed = {
             let mut state = self.state.write();
             let Some(bucket) = state.hooks.get_mut(name) else {
-                return (true, true);
+                return (true, ClaimedUnregistration::Exact);
             };
             let removed = bucket.remove_by_id(&entry.id, false);
             if bucket.is_empty() {
@@ -712,7 +728,7 @@ impl EventStore {
             removed
         };
         drop(removed);
-        (true, true)
+        (true, ClaimedUnregistration::Exact)
     }
 
     #[cfg(feature = "experimental-foreign")]

@@ -91,15 +91,6 @@ fn wire_codec_to_abi_tag(codec: WireCodec) -> u8 {
     }
 }
 
-fn abi_tag_to_wire_codec(tag: u8) -> WireCodec {
-    match tag {
-        cordis_plugin_abi::c_abi_v1::CODEC_RKYV => WireCodec::Rkyv,
-        cordis_plugin_abi::c_abi_v1::CODEC_CBOR => WireCodec::Cbor,
-        cordis_plugin_abi::c_abi_v1::CODEC_POSTCARD => WireCodec::Postcard,
-        _ => WireCodec::Json,
-    }
-}
-
 /// Encode `item` for wire stream transport, performing zero-serialization raw
 /// byte passthrough when `T` is [`AlignedBytes16`].
 fn encode_stream_item<T: CordisPortableCodec + 'static>(
@@ -260,7 +251,14 @@ where
         cordis_plugin_abi::stabby_v1::AbiBytesResult,
     > {
         let queue = Arc::clone(&self.queue);
-        let codec = abi_tag_to_wire_codec(preferred_codec);
+        let Some(codec) = WireCodec::from_abi_tag(preferred_codec) else {
+            return cordis_plugin_abi::stabby_v1::into_bytes_future(async move {
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Err {
+                    code: "cordis/codec-unsupported".into(),
+                    message: format!("unsupported stream wire codec tag {preferred_codec}").into(),
+                }
+            });
+        };
         cordis_plugin_abi::stabby_v1::into_bytes_future(async move {
             match queue.recv().await {
                 Ok(Some(item)) => match encode_stream_item(&item, codec) {
@@ -303,27 +301,34 @@ where
 
 #[cfg(not(target_arch = "wasm32"))]
 std::thread_local! {
-    static STREAM_CONSUMER_CTX: std::cell::RefCell<Option<Context>> = const { std::cell::RefCell::new(None) };
+    static STREAM_CONSUMER_CTX: std::cell::Cell<Option<std::ptr::NonNull<Context>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Returns the ambient consumer [`Context`] bound for cross-ABI stream handoff.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn current_stream_consumer_context() -> Option<Context> {
-    STREAM_CONSUMER_CTX.with(|cell| cell.borrow().clone())
+    STREAM_CONSUMER_CTX.with(|cell| {
+        cell.get().map(|ptr| {
+            // SAFETY: `with_stream_consumer_context` keeps the pointed-to `Context`
+            // alive on the stack for the entire duration of the TLS binding and
+            // restores the previous pointer via a stack RAII guard on return/unwind.
+            unsafe { ptr.as_ref().clone() }
+        })
+    })
 }
 
 /// Runs `f` with `ctx` bound as the ambient stream consumer [`Context`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn with_stream_consumer_context<R>(ctx: Option<Context>, f: impl FnOnce() -> R) -> R {
-    struct Guard(Option<Context>);
+    struct Guard(Option<std::ptr::NonNull<Context>>);
     impl Drop for Guard {
         fn drop(&mut self) {
-            STREAM_CONSUMER_CTX.with(|cell| {
-                *cell.borrow_mut() = self.0.take();
-            });
+            STREAM_CONSUMER_CTX.with(|cell| cell.set(self.0));
         }
     }
-    let prev = STREAM_CONSUMER_CTX.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), ctx));
+    let next = ctx.as_ref().map(std::ptr::NonNull::from);
+    let prev = STREAM_CONSUMER_CTX.with(|cell| cell.replace(next));
     let _guard = Guard(prev);
     f()
 }
@@ -598,8 +603,14 @@ where
                     .map_err(|e| PluginError::with_code("cordis/bridge-missing", e.to_string()))?;
                 match bridge.ops().stream_recv(ctx, *rx_handle).await {
                     cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok { codec, payload } => {
+                        let wire_codec = WireCodec::from_abi_tag(codec).ok_or_else(|| {
+                            PluginError::with_code(
+                                "cordis/codec-unsupported",
+                                format!("unsupported stream wire codec tag {codec}"),
+                            )
+                        })?;
                         let aligned = AlignedBytes16::from_abi_owned_bytes(payload);
-                        let item = decode_stream_item::<T>(abi_tag_to_wire_codec(codec), aligned)?;
+                        let item = decode_stream_item::<T>(wire_codec, aligned)?;
                         Ok(Some(item))
                     }
                     cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss => Ok(None),
@@ -629,8 +640,14 @@ where
                 };
                 match (vtable.stream_recv)(host.host_data, *rx_handle).await {
                     cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok { codec, payload } => {
+                        let wire_codec = WireCodec::from_abi_tag(codec).ok_or_else(|| {
+                            PluginError::with_code(
+                                "cordis/codec-unsupported",
+                                format!("unsupported stream wire codec tag {codec}"),
+                            )
+                        })?;
                         let aligned = AlignedBytes16::from_abi_owned_bytes(payload);
-                        let item = decode_stream_item::<T>(abi_tag_to_wire_codec(codec), aligned)?;
+                        let item = decode_stream_item::<T>(wire_codec, aligned)?;
                         Ok(Some(item))
                     }
                     cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss => Ok(None),
@@ -986,7 +1003,12 @@ where
                 "received null stream receiver handle",
             ));
         }
-        let codec = abi_tag_to_wire_codec(handle.codec);
+        let codec = WireCodec::from_abi_tag(handle.codec).ok_or_else(|| {
+            PluginError::with_code(
+                "cordis/codec-unsupported",
+                format!("unsupported stream wire codec tag {}", handle.codec),
+            )
+        })?;
         let ctx = match ctx {
             Some(c) => c,
             None => {

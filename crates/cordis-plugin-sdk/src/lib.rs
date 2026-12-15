@@ -1232,7 +1232,6 @@ impl SdkEffectRegistration {
         Self { core: Some(reg) }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn host_owned() -> Self {
         Self {
             #[cfg(feature = "host-static")]
@@ -3195,9 +3194,13 @@ impl Context {
 
         extern "C" fn drop_state(state: *mut core::ffi::c_void) {
             if !state.is_null() {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                    drop(Box::from_raw(state as *mut DynPortableHandler));
-                }));
+                if let Err(payload) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                        drop(Box::from_raw(state as *mut DynPortableHandler));
+                    }))
+                {
+                    crate::__private::drop_panic_payload(payload);
+                }
             }
         }
 
@@ -4801,9 +4804,13 @@ impl Context {
                 }
                 extern "C" fn drop_state(state: *mut core::ffi::c_void) {
                     if !state.is_null() {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                            drop(Box::from_raw(state as *mut ErasedPrefixHandler));
-                        }));
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                                drop(Box::from_raw(state as *mut ErasedPrefixHandler));
+                            }))
+                        {
+                            crate::__private::drop_panic_payload(payload);
+                        }
                     }
                 }
                 let erased: ErasedPrefixHandler = Box::new(move |name, codec, payload, tag| {
@@ -6698,6 +6705,7 @@ mod tests {
         assert_eq!(err.code.as_deref(), Some("cordis/stream-context-missing"));
     }
 
+    #[cfg(feature = "host-static")]
     #[tokio::test]
     async fn stream_rx_closed_handle_rejects_into_wire_handle_and_aligned_bytes_zero_copy_roundtrip() {
         let core_ctx = cordis_core::Context::new();
@@ -6722,6 +6730,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "host-static")]
     #[tokio::test]
     async fn wire_prefix_normalizes_core_codec_tag_and_listener_flags_include_once() {
         let opts = event::ListenerOptions::default().global().prepend().once();

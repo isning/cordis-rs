@@ -3,7 +3,7 @@ use cordis_core::{FiberId, ServiceRealm};
 
 fn construct_service(id: ServicePublicationId, realm: ServiceRealm, provider: FiberId) {
     let _ = ServiceSnapshot {
-        id, service: String::new(), realm, provider, visible: false,
+        id, service: String::new(), realm, provider, visible: false, portable: Default::default(),
     };
 }
 

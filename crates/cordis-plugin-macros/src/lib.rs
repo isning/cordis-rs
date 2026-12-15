@@ -2503,6 +2503,12 @@ fn expand_cordis_service(
             }
         }
         if let ReturnType::Type(_, ret_type) = &method.sig.output {
+            if !is_async && type_contains_stream_rx(ret_type) {
+                return Err(syn::Error::new_spanned(
+                    ret_type,
+                    "`CordisStreamRx<T>` is only supported as the return type of `async fn` `#[cordis_service]` methods",
+                ));
+            }
             reject_unsupported_pointer_sized_ints(ret_type, true)?;
         }
 

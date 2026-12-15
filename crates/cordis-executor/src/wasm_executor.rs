@@ -1107,12 +1107,13 @@ fn wit_codec_to_abi_tag(codec: WitCodec) -> u8 {
     }
 }
 
-fn abi_tag_to_wit_codec(tag: u8) -> WitCodec {
+fn abi_tag_to_wit_codec(tag: u8) -> Option<WitCodec> {
     match tag {
-        CODEC_RKYV => WitCodec::Rkyv,
-        CODEC_CBOR => WitCodec::Cbor,
-        CODEC_POSTCARD => WitCodec::Postcard,
-        _ => WitCodec::Json,
+        CODEC_RKYV => Some(WitCodec::Rkyv),
+        CODEC_CBOR => Some(WitCodec::Cbor),
+        CODEC_JSON => Some(WitCodec::Json),
+        CODEC_POSTCARD => Some(WitCodec::Postcard),
+        _ => None,
     }
 }
 
@@ -2143,9 +2144,12 @@ impl wit_host::Host for WasmStoreState {
             )));
         }
         let limits = CordisStreamLimits::default();
-        match host_stream_registry().open_wire_stream(&self.context, initial_credit, limits) {
+        let reg = host_stream_registry();
+        match reg.open_wire_stream(&self.context, initial_credit, limits) {
             Ok((tx_handle, rx_handle)) => {
-                self.open_streams.lock().push((tx_handle, rx_handle));
+                let mut open = self.open_streams.lock();
+                open.retain(|&(tx, rx)| reg.is_live(tx) || reg.is_live(rx));
+                open.push((tx_handle, rx_handle));
                 Ok(Ok(WitStreamPair {
                     tx_handle,
                     rx_handle,
@@ -2221,10 +2225,18 @@ impl wit_host::Host for WasmStoreState {
                 "wasm instance is closing",
             ))),
             res = host_stream_registry().recv(rx_handle) => match res {
-                Ok(Some((codec_tag, owned))) => Ok(Ok(Some(WitStreamFrame {
-                    codec: abi_tag_to_wit_codec(codec_tag),
-                    payload: owned.as_slice().to_vec(),
-                }))),
+                Ok(Some((codec_tag, owned))) => {
+                    let Some(codec) = abi_tag_to_wit_codec(codec_tag) else {
+                        return Ok(Err(plugin_err(
+                            "cordis/codec-unsupported",
+                            format!("stream frame carried unsupported codec tag `{codec_tag}`"),
+                        )));
+                    };
+                    Ok(Ok(Some(WitStreamFrame {
+                        codec,
+                        payload: owned.as_slice().to_vec(),
+                    })))
+                }
                 Ok(None) => Ok(Ok(None)),
                 Err(err) => Ok(Err(plugin_err(
                     "cordis/stream-recv-failed",
@@ -2258,10 +2270,16 @@ impl wit_host::Host for WasmStoreState {
         &mut self,
         handle: u64,
     ) -> wasmtime::Result<Result<(), WitPluginError>> {
-        self.open_streams
-            .lock()
-            .retain(|&(_, rx)| rx != handle);
-        match host_stream_registry().close(handle) {
+        let reg = host_stream_registry();
+        let res = reg.close(handle);
+        self.open_streams.lock().retain(|&(tx, rx)| {
+            if rx == handle {
+                false
+            } else {
+                reg.is_live(tx) || reg.is_live(rx)
+            }
+        });
+        match res {
             Ok(()) => Ok(Ok(())),
             Err(err) => Ok(Err(plugin_err(
                 "cordis/stream-close-failed",

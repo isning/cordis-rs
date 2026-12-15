@@ -685,14 +685,34 @@ pub(crate) struct WireFrame {
 
 #[cfg(not(target_arch = "wasm32"))]
 struct HostStreamSlotPermit {
-    live_streams: Arc<AtomicUsize>,
+    owner: cordis_core::FiberId,
+    owner_streams: Arc<Mutex<HashMap<cordis_core::FiberId, usize>>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for HostStreamSlotPermit {
     fn drop(&mut self) {
-        self.live_streams.fetch_sub(1, Ordering::AcqRel);
+        let mut map = self.owner_streams.lock();
+        if let Some(count) = map.get_mut(&self.owner) {
+            if *count <= 1 {
+                map.remove(&self.owner);
+            } else {
+                *count -= 1;
+            }
+        }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WireAnchorState {
+    closed: bool,
+    anchor: Option<CoreStreamAnchor>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct NativeRxCleanupState {
+    closed: bool,
+    effect: Option<cordis_core::effect::EffectRegistration>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -700,7 +720,7 @@ struct HostTxEntry {
     queue: Arc<BoundedCreditQueue<WireFrame>>,
     max_frame_bytes: usize,
     _paired_rx: u64,
-    _anchor: Arc<Mutex<Option<CoreStreamAnchor>>>,
+    _anchor: Arc<Mutex<WireAnchorState>>,
     _permit: Arc<HostStreamSlotPermit>,
 }
 
@@ -710,14 +730,15 @@ enum HostRxKind {
         queue: Arc<BoundedCreditQueue<WireFrame>>,
         max_frame_bytes: usize,
         paired_tx: u64,
-        _anchor: Arc<Mutex<Option<CoreStreamAnchor>>>,
+        _anchor: Arc<Mutex<WireAnchorState>>,
         _permit: Arc<HostStreamSlotPermit>,
     },
     NativeBridge {
         ops: Arc<dyn WireStreamRxOps>,
         preferred_codec: u8,
         max_frame_bytes: usize,
-        cleanup: Mutex<Option<cordis_core::effect::EffectRegistration>>,
+        cleanup: Arc<Mutex<NativeRxCleanupState>>,
+        _permit: Arc<HostStreamSlotPermit>,
     },
 }
 
@@ -728,7 +749,7 @@ enum HostRxKind {
 pub(crate) struct HostStreamRegistry {
     next_id: AtomicU64,
     id_seed: u64,
-    live_streams: Arc<AtomicUsize>,
+    owner_streams: Arc<Mutex<HashMap<cordis_core::FiberId, usize>>>,
     tx_table: Mutex<HashMap<u64, Arc<HostTxEntry>>>,
     rx_table: Mutex<HashMap<u64, Arc<HostRxKind>>>,
 }
@@ -749,7 +770,7 @@ impl HostStreamRegistry {
         Self {
             next_id: AtomicU64::new(1),
             id_seed,
-            live_streams: Arc::new(AtomicUsize::new(0)),
+            owner_streams: Arc::new(Mutex::new(HashMap::new())),
             tx_table: Mutex::new(HashMap::new()),
             rx_table: Mutex::new(HashMap::new()),
         }
@@ -775,29 +796,26 @@ impl HostStreamRegistry {
 
     fn claim_live_stream(
         &self,
+        owner: cordis_core::FiberId,
         max_concurrent_streams: usize,
     ) -> Result<Arc<HostStreamSlotPermit>, CordisStreamError> {
-        let mut current = self.live_streams.load(Ordering::Acquire);
-        loop {
-            if current >= max_concurrent_streams {
-                return Err(CordisStreamError::MaxConcurrentStreamsExceeded {
-                    limit: max_concurrent_streams,
-                });
-            }
-            match self.live_streams.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Ok(Arc::new(HostStreamSlotPermit {
-                        live_streams: Arc::clone(&self.live_streams),
-                    }));
-                }
-                Err(observed) => current = observed,
-            }
+        let mut map = self.owner_streams.lock();
+        let current = map.get(&owner).copied().unwrap_or(0);
+        if current >= max_concurrent_streams {
+            return Err(CordisStreamError::MaxConcurrentStreamsExceeded {
+                limit: max_concurrent_streams,
+            });
         }
+        map.insert(owner.clone(), current + 1);
+        drop(map);
+        Ok(Arc::new(HostStreamSlotPermit {
+            owner,
+            owner_streams: Arc::clone(&self.owner_streams),
+        }))
+    }
+
+    pub(crate) fn is_live(&self, handle: u64) -> bool {
+        self.tx_table.lock().contains_key(&handle) || self.rx_table.lock().contains_key(&handle)
     }
 
     /// Open a generation-bound wire stream pair `(tx_handle, rx_handle)` on
@@ -809,46 +827,69 @@ impl HostStreamRegistry {
         initial_credit: u32,
         limits: CordisStreamLimits,
     ) -> Result<(u64, u64), CordisStreamError> {
-        let permit = self.claim_live_stream(limits.max_concurrent_streams)?;
+        let owner = ctx
+            .fiber_projection()
+            .map_err(|_| CordisStreamError::Capability(PortableCapabilityError::StaleGeneration))?
+            .fiber_id()
+            .clone();
+        let permit = self.claim_live_stream(owner, limits.max_concurrent_streams)?;
         let tx_handle = self.alloc_id();
         let rx_handle = self.alloc_id();
         let queue = Arc::new(BoundedCreditQueue::new(initial_credit as usize));
-        let anchor_slot: Arc<Mutex<Option<CoreStreamAnchor>>> = Arc::new(Mutex::new(None));
+        let anchor_state = Arc::new(Mutex::new(WireAnchorState {
+            closed: false,
+            anchor: None,
+        }));
 
         let close_q = Arc::clone(&queue);
-        let cleanup_anchor_slot = Arc::clone(&anchor_slot);
+        let cleanup_state = Arc::clone(&anchor_state);
         let anchor = CoreStreamAnchor::open_on_foreign_context(
             ctx,
             initial_credit as usize,
             Box::new(move || {
                 close_q.close();
-                let reg = host_stream_registry();
-                let removed_tx = reg.tx_table.lock().remove(&tx_handle);
-                let removed_rx = reg.rx_table.lock().remove(&rx_handle);
-                let taken_anchor = cleanup_anchor_slot.lock().take();
+                let (taken_anchor, removed_tx, removed_rx) = {
+                    let mut state = cleanup_state.lock();
+                    state.closed = true;
+                    let taken_anchor = state.anchor.take();
+                    let reg = host_stream_registry();
+                    let removed_tx = reg.tx_table.lock().remove(&tx_handle);
+                    let removed_rx = reg.rx_table.lock().remove(&rx_handle);
+                    (taken_anchor, removed_tx, removed_rx)
+                };
                 drop(taken_anchor);
                 drop(removed_tx);
                 drop(removed_rx);
             }),
         )?;
-        *anchor_slot.lock() = Some(anchor);
 
         let tx_entry = Arc::new(HostTxEntry {
             queue: Arc::clone(&queue),
             max_frame_bytes: limits.max_frame_bytes,
             _paired_rx: rx_handle,
-            _anchor: Arc::clone(&anchor_slot),
+            _anchor: Arc::clone(&anchor_state),
             _permit: Arc::clone(&permit),
         });
         let rx_entry = Arc::new(HostRxKind::Wire {
             queue,
             max_frame_bytes: limits.max_frame_bytes,
             paired_tx: tx_handle,
-            _anchor: anchor_slot,
+            _anchor: Arc::clone(&anchor_state),
             _permit: permit,
         });
-        self.tx_table.lock().insert(tx_handle, tx_entry);
-        self.rx_table.lock().insert(rx_handle, rx_entry);
+        {
+            let mut state = anchor_state.lock();
+            if state.closed {
+                drop(state);
+                drop(anchor);
+                drop(tx_entry);
+                drop(rx_entry);
+                return Err(CordisStreamError::Closed);
+            }
+            state.anchor = Some(anchor);
+            self.tx_table.lock().insert(tx_handle, tx_entry);
+            self.rx_table.lock().insert(rx_handle, rx_entry);
+        }
         Ok((tx_handle, rx_handle))
     }
 
@@ -861,29 +902,58 @@ impl HostStreamRegistry {
         ctx: &cordis_core::Context,
         rx: Arc<dyn WireStreamRxOps>,
         preferred_codec: u8,
-        max_frame_bytes: usize,
+        limits: CordisStreamLimits,
     ) -> Result<u64, CordisStreamError> {
+        let fctx = ForeignContext::try_new(ctx.clone())
+            .map_err(|_| CordisStreamError::Capability(PortableCapabilityError::StaleGeneration))?;
+        let owner = fctx
+            .fiber_projection()
+            .map_err(|_| CordisStreamError::Capability(PortableCapabilityError::StaleGeneration))?
+            .fiber_id()
+            .clone();
+        let permit = self.claim_live_stream(owner, limits.max_concurrent_streams)?;
         let rx_handle = self.alloc_id();
         let cleanup_ops = Arc::clone(&rx);
+        let cleanup_state = Arc::new(Mutex::new(NativeRxCleanupState {
+            closed: false,
+            effect: None,
+        }));
+        let cleanup_state_cb = Arc::clone(&cleanup_state);
         let effect = ctx
             .effect_sync(move || {
-                let removed = host_stream_registry().rx_table.lock().remove(&rx_handle);
+                let (taken_effect, removed) = {
+                    let mut state = cleanup_state_cb.lock();
+                    state.closed = true;
+                    let taken_effect = state.effect.take();
+                    let removed = host_stream_registry().rx_table.lock().remove(&rx_handle);
+                    (taken_effect, removed)
+                };
                 let _ = cleanup_ops.close();
+                drop(taken_effect);
                 drop(removed);
                 Ok::<(), std::convert::Infallible>(())
             })
             .map_err(|_| {
                 CordisStreamError::Capability(PortableCapabilityError::StaleGeneration)
             })?;
-        self.rx_table.lock().insert(
-            rx_handle,
-            Arc::new(HostRxKind::NativeBridge {
-                ops: rx,
-                preferred_codec,
-                max_frame_bytes,
-                cleanup: Mutex::new(Some(effect)),
-            }),
-        );
+        let entry = Arc::new(HostRxKind::NativeBridge {
+            ops: rx,
+            preferred_codec,
+            max_frame_bytes: limits.max_frame_bytes,
+            cleanup: Arc::clone(&cleanup_state),
+            _permit: permit,
+        });
+        {
+            let mut state = cleanup_state.lock();
+            if state.closed {
+                drop(state);
+                let _ = effect.disarm();
+                drop(entry);
+                return Err(CordisStreamError::Closed);
+            }
+            state.effect = Some(effect);
+            self.rx_table.lock().insert(rx_handle, entry);
+        }
         Ok(rx_handle)
     }
 
@@ -893,6 +963,11 @@ impl HostStreamRegistry {
         codec: u8,
         payload: AbiOwnedBytes,
     ) -> Result<(), CordisStreamError> {
+        if CodecId::from_abi_byte(codec).is_none() {
+            return Err(CordisStreamError::Codec(format!(
+                "unsupported stream codec tag `{codec}`"
+            )));
+        }
         let entry = self
             .tx_table
             .lock()
@@ -994,17 +1069,26 @@ impl HostStreamRegistry {
                     _anchor,
                     ..
                 } => {
-                    let paired = self.tx_table.lock().remove(paired_tx);
-                    queue.close();
                     // Take anchor out of mutex BEFORE dropping so CoreStreamAnchor
                     // is never dropped while holding `_anchor.lock()`.
-                    let anchor = _anchor.lock().take();
+                    let (anchor, paired) = {
+                        let mut state = _anchor.lock();
+                        state.closed = true;
+                        let anchor = state.anchor.take();
+                        let paired = self.tx_table.lock().remove(paired_tx);
+                        (anchor, paired)
+                    };
+                    queue.close();
                     drop(anchor);
                     drop(paired);
                 }
                 HostRxKind::NativeBridge { ops, cleanup, .. } => {
+                    let reg = {
+                        let mut state = cleanup.lock();
+                        state.closed = true;
+                        state.effect.take()
+                    };
                     let _ = ops.close();
-                    let reg = cleanup.lock().take();
                     if let Some(effect) = reg {
                         let _ = effect.disarm();
                     }
