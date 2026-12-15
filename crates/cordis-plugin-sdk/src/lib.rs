@@ -2095,7 +2095,7 @@ impl DynamicPortableClient {
     {
         let req_bytes = request.encode_wire(self.codec)?;
         let resp_bytes = self.call_raw_aligned(method, req_bytes).await?;
-        Resp::decode_wire(self.codec, &resp_bytes)
+        Resp::decode_wire_aligned(self.codec, resp_bytes)
     }
 
     /// Encodes `request`, invokes `method`, and returns a zero-copy
@@ -4223,7 +4223,7 @@ impl Context {
                             format!("unsupported portable event codec tag {codec}"),
                         )
                     })?;
-                    let args: E::Args = E::Args::decode_wire(wire_codec, &payload)?;
+                    let args: E::Args = E::Args::decode_wire_aligned(wire_codec, payload)?;
                     handler(args).await?;
                     Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
                         codec,
