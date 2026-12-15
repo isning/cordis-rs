@@ -767,7 +767,7 @@ impl<'a> WasmComponentSlotCancelGuard<'a> {
 
 impl Drop for WasmComponentSlotCancelGuard<'_> {
     fn drop(&mut self) {
-        if !self.completed {
+        if !self.completed && matches!(*self.guard, WasmSlotState::Live(_)) {
             *self.guard = WasmSlotState::Closed;
         }
     }

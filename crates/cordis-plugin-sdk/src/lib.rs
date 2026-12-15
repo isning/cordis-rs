@@ -5571,7 +5571,13 @@ fn select_serde_event_codec(mask: u8) -> u8 {
 #[cfg(not(target_arch = "wasm32"))]
 fn fallback_serde_event_codec(refreshed_mask: u8, previous_codec: u8) -> u8 {
     use cordis_plugin_abi::c_abi_v1;
-    if refreshed_mask & c_abi_v1::CODEC_BIT_CBOR != 0 && previous_codec != c_abi_v1::CODEC_CBOR {
+    if refreshed_mask & c_abi_v1::CODEC_BIT_POSTCARD != 0
+        && previous_codec != c_abi_v1::CODEC_POSTCARD
+    {
+        c_abi_v1::CODEC_POSTCARD
+    } else if refreshed_mask & c_abi_v1::CODEC_BIT_CBOR != 0
+        && previous_codec != c_abi_v1::CODEC_CBOR
+    {
         c_abi_v1::CODEC_CBOR
     } else {
         c_abi_v1::CODEC_JSON
@@ -6972,6 +6978,17 @@ mod tests {
                 c_abi_v1::CODEC_RKYV
             ),
             c_abi_v1::CODEC_POSTCARD
+        );
+        assert_eq!(
+            fallback_serde_event_codec(c_abi_v1::CODEC_BIT_POSTCARD, c_abi_v1::CODEC_JSON),
+            c_abi_v1::CODEC_POSTCARD
+        );
+        assert_eq!(
+            fallback_serde_event_codec(
+                c_abi_v1::CODEC_BIT_POSTCARD | c_abi_v1::CODEC_BIT_CBOR,
+                c_abi_v1::CODEC_POSTCARD
+            ),
+            c_abi_v1::CODEC_CBOR
         );
     }
 
