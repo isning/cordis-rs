@@ -4,36 +4,135 @@
 //! structs (`#[cordis_plugin]`, [`Context`], [`PluginConfig`]) without
 //! touching low-level lifecycle boilerplate or modifying `cordis-core`.
 //!
-//! In this static lifecycle foundation, plugins mount directly as real
-//! `cordis_core::Plugin` fibers with typed pre-admission config validation,
-//! generation-owned `effect` cleanups, and automatically cancelled and drained
-//! background tasks.
+//! When built with `default` (`host-static`), plugins mount directly as
+//! `cordis_core::Plugin` fibers with full static runtime integration. When
+//! built with `--no-default-features --features cdylib-export`, the SDK
+//! compiles as a thin `cdylib` target with zero `cordis-core`, zero
+//! `tokio/rt`, zero `parking_lot_core`, and zero `Drop`-bearing TLS
+//! destructors.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use cordis_core::effect::{EffectRegistration, EffectRegistrationError};
-use cordis_core::event::{
-    DispatchError, Event, Listener, ListenerOptions, ListenerRegistration,
-    ListenerRegistrationError, QueryOutcome, Routing, Scope,
-};
-use cordis_core::service::{ServiceLookupError, ServicePublication, ServicePublishError};
-use cordis_core::{Plugin, PreparedChange, PreparedPlugin, Service, ServiceRealm};
-
-/// Typed Event contracts, listener role adapters, and Scope routing re-exported
-/// for ergonomic plugin authoring.
-pub mod event {
-    pub use cordis_core::event::{
-        DispatchError, Event, Listener, ListenerOptions, ListenerRegistration,
-        ListenerRegistrationError, ListenerRole, Next, QueryOutcome, Routing, Scope, around,
-        mapper, mapper_sync, observer, observer_sync, responder, responder_sync, with_state,
-    };
-}
+#[cfg(feature = "host-static")]
+use cordis_core::{Plugin, PreparedChange, PreparedPlugin};
+#[cfg(feature = "host-static")]
 use parking_lot::Mutex;
 use thiserror::Error;
-use tokio::sync::{Notify, oneshot};
+#[cfg(not(target_arch = "wasm32"))]
+use tokio::sync::Notify;
+use tokio::sync::oneshot;
+#[cfg(feature = "host-static")]
 use tokio::task::JoinHandle;
+
+/// Typed Event contracts, listener role adapters, and Scope routing.
+pub mod event {
+    #[cfg(feature = "host-static")]
+    pub use cordis_core::event::{
+        DispatchError, Event, Listener, ListenerOptions, ListenerRegistration,
+        ListenerRegistrationError, ListenerRole, Next, QueryOutcome, around, mapper, mapper_sync,
+        observer, observer_sync, responder, responder_sync, with_state,
+    };
+
+    /// Backend-agnostic scope handle alias.
+    pub type Scope = crate::SdkScope;
+
+    /// Dispatch routing target for typed events across both static and `cdylib`
+    /// backends.
+    #[derive(Clone, Debug)]
+    pub enum Routing {
+        /// Dispatch to all matching listeners regardless of scope.
+        Unscoped,
+        /// Dispatch only to global listeners and listeners in ancestor scopes of
+        /// the given [`Scope`].
+        Scoped(Scope),
+    }
+
+    #[cfg(feature = "host-static")]
+    impl From<cordis_core::event::Routing> for Routing {
+        fn from(routing: cordis_core::event::Routing) -> Self {
+            match routing {
+                cordis_core::event::Routing::Unscoped => Self::Unscoped,
+                cordis_core::event::Routing::Scoped(scope) => {
+                    Self::Scoped(crate::SdkScope::from(scope))
+                }
+                _ => Self::Unscoped,
+            }
+        }
+    }
+
+    /// Typed event contract used across `cdylib` and portable boundaries when
+    /// `host-static` (`cordis-core`) is disabled.
+    #[cfg(not(feature = "host-static"))]
+    pub trait Event: 'static {
+        /// Canonical event channel name.
+        const NAME: &'static str;
+        /// Event input payload type.
+        type Args: Send + 'static;
+        /// Event output payload type.
+        type Output: Send + 'static;
+    }
+
+    /// Listener registration options (`global`, `prepend`) for thin `cdylib`
+    /// builds without `cordis-core`.
+    #[cfg(not(feature = "host-static"))]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct ListenerOptions {
+        global: bool,
+        prepend: bool,
+    }
+
+    #[cfg(not(feature = "host-static"))]
+    impl ListenerOptions {
+        /// Creates default scoped, appended listener options.
+        #[must_use]
+        pub const fn new() -> Self {
+            Self {
+                global: false,
+                prepend: false,
+            }
+        }
+
+        /// Marks the listener as global (receives scoped events from any scope).
+        #[must_use]
+        pub const fn global(mut self) -> Self {
+            self.global = true;
+            self
+        }
+
+        /// Prepends the listener ahead of previously registered listeners.
+        #[must_use]
+        pub const fn prepend(mut self) -> Self {
+            self.prepend = true;
+            self
+        }
+
+        /// Returns `true` if the listener is global.
+        #[must_use]
+        pub const fn is_global(self) -> bool {
+            self.global
+        }
+
+        /// Returns `true` if the listener is prepended.
+        #[must_use]
+        pub const fn is_prepend(self) -> bool {
+            self.prepend
+        }
+    }
+
+    /// Outcome of a `query` event dispatch in thin `cdylib` builds.
+    #[cfg(not(feature = "host-static"))]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum QueryOutcome<T> {
+        /// A responder produced an answer.
+        Answer(T),
+        /// No responder answered the query.
+        Miss,
+    }
+}
 
 pub use cordis_plugin_macros::{
     PluginConfig, cordis_data, cordis_plugin, cordis_require_permission, cordis_service,
@@ -42,21 +141,22 @@ pub use cordis_plugin_macros::{
 pub mod permissions;
 pub use permissions::{
     CallerContext, CallerPermissionCheck, ConfigFieldSchema, ContainerDirKind, ContainerDirs,
-    LocalizedText, PermissionEntitlements,
+    LocalizedText, PermissionEntitlements, ScopedCopyTlsFuture, ScopedTlsFuture,
 };
 
 pub mod portable_codec;
 pub use portable_codec::{
-    CONFIG_CODECS, CordisPortableCodec, POLYGLOT_CODECS, PortableTransport, RUST_WASM_CODECS,
-    WasmGuestDescriptor,
-    WasmGuestPlugin, WireCodec, decode_cbor, decode_json, decode_postcard, encode_postcard, decode_multi, decode_rkyv, encode_cbor,
-    encode_json, encode_multi, encode_rkyv, negotiate_codec,
+    AlignedBytes16, CONFIG_CODECS, CordisPortableCodec, POLYGLOT_CODECS, PortableTransport,
+    RUST_WASM_CODECS, WasmGuestDescriptor, WasmGuestPlugin, WireCodec, decode_cbor, decode_json,
+    decode_multi, decode_postcard, decode_rkyv, encode_cbor, encode_json, encode_multi,
+    encode_postcard, encode_rkyv, encode_rkyv_aligned, negotiate_codec,
 };
 
 /// Internal re-exports used by SDK procedural macro expansions.
 #[doc(hidden)]
 pub mod __private {
     pub use ciborium;
+    #[cfg(feature = "host-static")]
     pub use cordis_core;
     pub use cordis_plugin_abi;
     pub use rkyv;
@@ -66,13 +166,23 @@ pub mod __private {
     #[cfg(not(target_arch = "wasm32"))]
     pub use cordis_plugin_abi::stabby_v1::stabby;
 
+    /// Returns the default `AbiPluginDescriptor::flags` bitmask for this build.
+    ///
+    /// Sets [`ABI_FLAG_SAFE_UNLOAD`](cordis_plugin_abi::stabby_v1::ABI_FLAG_SAFE_UNLOAD)
+    /// when built with `--features shared-std` (shared `std` runtime + zero TLS
+    /// destructors), and `0` otherwise.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub const fn default_abi_plugin_flags() -> u32 {
+        if cfg!(feature = "shared-std") {
+            cordis_plugin_abi::stabby_v1::ABI_FLAG_SAFE_UNLOAD
+        } else {
+            0
+        }
+    }
+
     /// Caller-side RAII slot for passing an owned `CordisFfiTransfer::Abi`
     /// value across a `#[cordis_service]` FFI trampoline.
-    ///
-    /// If a panic unwinds while preparing subsequent arguments before the
-    /// callee is invoked, [`Drop`] destroys the stored value instead of
-    /// leaking it. Calling [`FfiArgSlot::take_ptr`] disarms the guard right as
-    /// ownership transfers to the callee.
     pub struct FfiArgSlot<T> {
         slot: core::mem::MaybeUninit<T>,
         armed: bool,
@@ -101,15 +211,12 @@ pub mod __private {
         fn drop(&mut self) {
             if self.armed {
                 self.armed = false;
-                // SAFETY: `self.slot` was initialized in `new` and `take_ptr` was never called.
                 unsafe { self.slot.assume_init_drop() };
             }
         }
     }
 
-    /// Autoref specialization probe used by `#[derive(PluginConfig)]` to
-    /// delegate to [`crate::ConfigFieldSchema`] when implemented and fall back
-    /// to `{}` for opaque runtime handles (such as `Arc<T>`).
+    /// Autoref specialization probe used by `#[derive(PluginConfig)]`.
     pub struct ConfigFieldSchemaProbe<T: ?Sized>(core::marker::PhantomData<fn() -> T>);
 
     impl<T: ?Sized> ConfigFieldSchemaProbe<T> {
@@ -311,12 +418,7 @@ pub mod __private {
                     format!("plugin config validation failed: {err}"),
                 );
             }
-            // Keep a cloned `AbiHostContext` alive for the entire duration of
-            // `with_host_permission_check` so `host.host_data` cannot be freed
-            // even if `apply_fn` drops its `Context` early.
             let _host_keepalive = host.clone();
-            // SAFETY: `_host_keepalive` is a live host context from the host
-            // bridge and remains alive until after `body` completes.
             let raw_perm_check =
                 unsafe { crate::permissions::RawHostPermissionCheck::from_host(&_host_keepalive) };
             let body = async move {
@@ -953,11 +1055,20 @@ impl_identity_ffi_transfer!(
 );
 
 /// Marker trait implemented by `#[cordis_service]` generated service wrappers,
-/// supporting both direct static resolution and zero-serialization FFI bridging
-/// across `stabby` `cdylib` boundaries.
-pub trait CordisServiceContract: Service + Clone + Send + Sync + 'static {
+/// supporting direct static resolution (`Native`), zero-serialization
+/// `ExecutorLocal` FFI bridging across `stabby` `cdylib` boundaries, and
+/// optional `Portable` multi-codec transport (`#[cordis_service(portable)]`).
+pub trait CordisServiceContract: Clone + Send + Sync + 'static {
     /// Canonical Cordis service slot name.
     const SERVICE_NAME: &'static str;
+
+    /// Whether `#[cordis_service(portable)]` enabled the `Portable` wire lane
+    /// for cross-language / Wasm / cross-toolchain interoperability.
+    const PORTABLE_ENABLED: bool = false;
+
+    /// Bitmask of supported portable codecs (`c_abi_v1::CODEC_BIT_*`), or `0`
+    /// when [`Self::PORTABLE_ENABLED`] is `false`.
+    const PORTABLE_CODEC_MASK: u8 = 0;
 
     /// Structural `stabby` layout report describing this service's native ABI
     /// vtable and every argument/return DTO layout.
@@ -978,29 +1089,516 @@ pub trait CordisServiceContract: Service + Clone + Send + Sync + 'static {
     /// pointer obtained from the host `NativeAbiTable`.
     ///
     /// # Safety
-    /// `ptr` must have been produced by `into_native_endpoint` for a service
-    /// with a compatible `ABI_REPORT` and must remain live while cloned.
+    /// `lease.endpoint_ptr` must have been produced by `into_native_endpoint`
+    /// for a service with a compatible `ABI_REPORT` and must remain live while
+    /// cloned.
     #[cfg(not(target_arch = "wasm32"))]
     unsafe fn from_native_endpoint(lease: cordis_plugin_abi::stabby_v1::AbiNativeServiceLease) -> Self;
+
+    /// Reconstructs a typed service client backed by a `Portable` transport
+    /// when [`Self::PORTABLE_ENABLED`] is `true`.
+    fn from_portable_transport_contract(_transport: Arc<dyn PortableTransport>) -> Option<Self> {
+        None
+    }
+
+    /// Converts this service handle into a raw `Portable` dispatch endpoint
+    /// `(state, dispatch_fn, drop_fn)` when [`Self::PORTABLE_ENABLED`] is `true`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn into_portable_endpoint(
+        self,
+    ) -> Option<(
+        *mut core::ffi::c_void,
+        cordis_plugin_abi::stabby_v1::PortableDispatchFn,
+        extern "C" fn(*mut core::ffi::c_void),
+    )> {
+        None
+    }
+}
+
+/// Blanket trait uniting [`CordisServiceContract`] with `cordis_core::Service`
+/// under `host-static`, and equating to [`CordisServiceContract`] in thin
+/// `cdylib` builds.
+#[cfg(feature = "host-static")]
+pub trait CordisServiceBound: CordisServiceContract + cordis_core::Service {}
+#[cfg(feature = "host-static")]
+impl<T: CordisServiceContract + cordis_core::Service> CordisServiceBound for T {}
+
+/// Blanket trait equating to [`CordisServiceContract`] in thin `cdylib` builds.
+#[cfg(not(feature = "host-static"))]
+pub trait CordisServiceBound: CordisServiceContract {}
+#[cfg(not(feature = "host-static"))]
+impl<T: CordisServiceContract> CordisServiceBound for T {}
+
+/// Log severity level routed via [`Context::log`] to the host tracing/logging
+/// subscriber.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum LogLevel {
+    /// Error severity (`0`).
+    Error = 0,
+    /// Warning severity (`1`).
+    Warn = 1,
+    /// Informational severity (`2`).
+    Info = 2,
+    /// Debug severity (`3`).
+    Debug = 3,
+    /// Trace severity (`4`).
+    Trace = 4,
+}
+
+/// Backend-agnostic handle for an effect cleanup registered via
+/// [`Context::effect`] or [`Context::effect_sync`].
+pub struct SdkEffectRegistration {
+    #[cfg(feature = "host-static")]
+    core: Option<cordis_core::effect::EffectRegistration>,
+}
+
+impl SdkEffectRegistration {
+    #[cfg(feature = "host-static")]
+    fn from_core(reg: cordis_core::effect::EffectRegistration) -> Self {
+        Self { core: Some(reg) }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn host_owned() -> Self {
+        Self {
+            #[cfg(feature = "host-static")]
+            core: None,
+        }
+    }
+
+    /// Cancels this effect registration on static `Core` backends.
+    pub fn cancel(self) {
+        #[cfg(feature = "host-static")]
+        if let Some(reg) = self.core {
+            let _ = reg.disarm();
+        }
+    }
+}
+
+#[cfg(feature = "host-static")]
+impl From<cordis_core::effect::EffectRegistration> for SdkEffectRegistration {
+    fn from(reg: cordis_core::effect::EffectRegistration) -> Self {
+        Self::from_core(reg)
+    }
+}
+
+/// Backend-agnostic error returned when registering an effect cleanup fails.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum SdkEffectRegistrationError {
+    /// The target plugin generation context is already disposed or inactive.
+    #[error("plugin context is inactive or disposed")]
+    InactiveContext,
+    /// The host rejected effect registration with a diagnostic message.
+    #[error("effect registration failed: {0}")]
+    Host(String),
+}
+
+#[cfg(feature = "host-static")]
+impl From<cordis_core::effect::EffectRegistrationError> for SdkEffectRegistrationError {
+    fn from(err: cordis_core::effect::EffectRegistrationError) -> Self {
+        match err {
+            cordis_core::effect::EffectRegistrationError::InactiveContext => Self::InactiveContext,
+            other => Self::Host(other.to_string()),
+        }
+    }
+}
+
+impl From<SdkEffectRegistrationError> for PluginError {
+    fn from(err: SdkEffectRegistrationError) -> Self {
+        Self::with_code("cordis/effect-registration", err.to_string())
+    }
+}
+
+/// Backend-agnostic handle for a published service occurrence returned by
+/// [`Context::provide`].
+///
+/// Calling [`ServicePublicationHandle::remove`] idempotently withdraws the
+/// service across both static `Core` (`ServicePublication::remove`) and dynamic
+/// `Stabby` (`AbiHostVtable::unpublish_service`) backends.
+pub struct ServicePublicationHandle<S: CordisServiceBound> {
+    inner: ServicePublicationInner<S>,
+}
+
+enum ServicePublicationInner<S: CordisServiceBound> {
+    #[cfg(feature = "host-static")]
+    Core(cordis_core::service::ServicePublication<S>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Stabby {
+        host: cordis_plugin_abi::stabby_v1::AbiHostContext,
+        pub_id: u64,
+        removed: AtomicBool,
+        _marker: core::marker::PhantomData<fn() -> S>,
+    },
+}
+
+impl<S: CordisServiceBound> ServicePublicationHandle<S> {
+    #[cfg(feature = "host-static")]
+    fn from_core(pub_: cordis_core::service::ServicePublication<S>) -> Self {
+        Self {
+            inner: ServicePublicationInner::Core(pub_),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_stabby(host: cordis_plugin_abi::stabby_v1::AbiHostContext, pub_id: u64) -> Self {
+        Self {
+            inner: ServicePublicationInner::Stabby {
+                host,
+                pub_id,
+                removed: AtomicBool::new(false),
+                _marker: core::marker::PhantomData,
+            },
+        }
+    }
+
+    /// Returns the host-assigned publication ID when backed by `Stabby`, or
+    /// `None` on static `Core` backends.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn pub_id(&self) -> Option<u64> {
+        match &self.inner {
+            #[cfg(feature = "host-static")]
+            ServicePublicationInner::Core(_) => None,
+            ServicePublicationInner::Stabby { pub_id, .. } => Some(*pub_id),
+        }
+    }
+
+    /// Replaces the published service instance in place (static `Core` backend).
+    #[cfg(feature = "host-static")]
+    pub fn set(&self, service: Arc<S>) -> Result<(), ServiceError>
+    where
+        S: cordis_core::Service,
+    {
+        match &self.inner {
+            ServicePublicationInner::Core(pub_) => {
+                pub_.set(service)?;
+                Ok(())
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ServicePublicationInner::Stabby { .. } => Err(ServiceError::Bridge(
+                "in-place service replacement is only supported on static Core publications"
+                    .to_owned(),
+            )),
+        }
+    }
+
+    /// Idempotently withdraws this service publication from the runtime.
+    pub fn remove(self) -> Result<(), ServiceError>
+    where
+        S: CordisServiceBound,
+    {
+        match self.inner {
+            #[cfg(feature = "host-static")]
+            ServicePublicationInner::Core(pub_) => {
+                pub_.remove()?;
+                Ok(())
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ServicePublicationInner::Stabby {
+                host,
+                pub_id,
+                removed,
+                ..
+            } => {
+                if removed.swap(true, Ordering::AcqRel) {
+                    return Ok(());
+                }
+                let Some(vtable) = (unsafe { host_vtable(&host) }) else {
+                    return Err(ServiceError::Host {
+                        status: cordis_plugin_abi::c_abi_v1::STATUS_INVALID_ARGUMENT,
+                    });
+                };
+                match (vtable.unpublish_service)(host.host_data, pub_id) {
+                    cordis_plugin_abi::stabby_v1::AbiStatus::Ok => Ok(()),
+                    cordis_plugin_abi::stabby_v1::AbiStatus::Err { message, .. } => {
+                        Err(ServiceError::Bridge(message.as_str().to_owned()))
+                    }
+                    cordis_plugin_abi::stabby_v1::AbiStatus::Panicked { diagnostic } => {
+                        Err(ServiceError::Bridge(diagnostic.as_str().to_owned()))
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "host-static")]
+impl<S: CordisServiceBound> From<cordis_core::service::ServicePublication<S>> for ServicePublicationHandle<S> {
+    fn from(pub_: cordis_core::service::ServicePublication<S>) -> Self {
+        Self::from_core(pub_)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct StabbyHandleGuard {
+    host: cordis_plugin_abi::stabby_v1::AbiHostContext,
+    kind: u8,
+    id: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for StabbyHandleGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StabbyHandleGuard")
+            .field("kind", &self.kind)
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for StabbyHandleGuard {
+    fn drop(&mut self) {
+        if self.id != 0
+            && let Some(vtable) = unsafe { host_vtable(&self.host) }
+        {
+            (vtable.drop_handle)(self.host.host_data, self.kind, self.id);
+        }
+    }
+}
+
+/// Backend-agnostic handle for an isolated `ServiceRealm`.
+///
+/// On `Stabby` (`cdylib`) backends, dropping the last clone releases the host
+/// handle via `AbiHostVtable::drop_handle(HANDLE_KIND_SERVICE_REALM, id)`.
+#[derive(Clone, Debug)]
+pub struct SdkServiceRealm {
+    inner: SdkServiceRealmInner,
+}
+
+#[derive(Clone, Debug)]
+enum SdkServiceRealmInner {
+    #[cfg(feature = "host-static")]
+    Core(cordis_core::ServiceRealm),
+    #[cfg(not(target_arch = "wasm32"))]
+    Stabby(Arc<StabbyHandleGuard>),
+}
+
+impl SdkServiceRealm {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_stabby(host: cordis_plugin_abi::stabby_v1::AbiHostContext, id: u64) -> Self {
+        Self {
+            inner: SdkServiceRealmInner::Stabby(Arc::new(StabbyHandleGuard {
+                host,
+                kind: cordis_plugin_abi::c_abi_v1::HANDLE_KIND_SERVICE_REALM,
+                id,
+            })),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stabby_null() -> Self {
+        Self::from_stabby(cordis_plugin_abi::stabby_v1::AbiHostContext::NULL, 0)
+    }
+
+    /// Returns the host-assigned handle ID when backed by `Stabby`, or `None`
+    /// on static `Core` backends.
+    #[must_use]
+    pub fn handle_id(&self) -> Option<u64> {
+        match &self.inner {
+            #[cfg(feature = "host-static")]
+            SdkServiceRealmInner::Core(_) => None,
+            #[cfg(not(target_arch = "wasm32"))]
+            SdkServiceRealmInner::Stabby(guard) => Some(guard.id),
+        }
+    }
+}
+
+#[cfg(feature = "host-static")]
+impl From<cordis_core::ServiceRealm> for SdkServiceRealm {
+    fn from(realm: cordis_core::ServiceRealm) -> Self {
+        Self {
+            inner: SdkServiceRealmInner::Core(realm),
+        }
+    }
+}
+
+/// Backend-agnostic error returned by [`Context::with_service_realms`].
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum SdkRealmMappingError {
+    /// Invalid or incompatible service realm mapping.
+    #[error("invalid service realm mapping: {0}")]
+    Invalid(String),
+}
+
+#[cfg(feature = "host-static")]
+impl From<cordis_core::service::RealmMappingError> for SdkRealmMappingError {
+    fn from(err: cordis_core::service::RealmMappingError) -> Self {
+        Self::Invalid(err.to_string())
+    }
+}
+
+impl From<SdkRealmMappingError> for PluginError {
+    fn from(err: SdkRealmMappingError) -> Self {
+        Self::with_code("cordis/realm-mapping", err.to_string())
+    }
+}
+
+/// Backend-agnostic handle for an event routing `Scope`.
+///
+/// On `Stabby` (`cdylib`) backends, dropping the last clone releases the host
+/// handle via `AbiHostVtable::drop_handle(HANDLE_KIND_SCOPE, id)`.
+#[derive(Clone, Debug)]
+pub struct SdkScope {
+    inner: SdkScopeInner,
+}
+
+#[derive(Clone, Debug)]
+enum SdkScopeInner {
+    #[cfg(feature = "host-static")]
+    Core(cordis_core::event::Scope),
+    #[cfg(not(target_arch = "wasm32"))]
+    Stabby(Arc<StabbyHandleGuard>),
+}
+
+impl SdkScope {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_stabby(host: cordis_plugin_abi::stabby_v1::AbiHostContext, id: u64) -> Self {
+        Self {
+            inner: SdkScopeInner::Stabby(Arc::new(StabbyHandleGuard {
+                host,
+                kind: cordis_plugin_abi::c_abi_v1::HANDLE_KIND_SCOPE,
+                id,
+            })),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stabby_null() -> Self {
+        Self::from_stabby(cordis_plugin_abi::stabby_v1::AbiHostContext::NULL, 0)
+    }
+
+    /// Returns the host-assigned handle ID when backed by `Stabby`, or `None`
+    /// on static `Core` backends.
+    #[must_use]
+    pub fn handle_id(&self) -> Option<u64> {
+        match &self.inner {
+            #[cfg(feature = "host-static")]
+            SdkScopeInner::Core(_) => None,
+            #[cfg(not(target_arch = "wasm32"))]
+            SdkScopeInner::Stabby(guard) => Some(guard.id),
+        }
+    }
+
+    #[cfg(feature = "host-static")]
+    fn as_core(&self) -> Option<cordis_core::event::Scope> {
+        match &self.inner {
+            SdkScopeInner::Core(scope) => Some(scope.clone()),
+            #[cfg(not(target_arch = "wasm32"))]
+            SdkScopeInner::Stabby(_) => None,
+        }
+    }
+}
+
+#[cfg(feature = "host-static")]
+impl From<cordis_core::event::Scope> for SdkScope {
+    fn from(scope: cordis_core::event::Scope) -> Self {
+        Self {
+            inner: SdkScopeInner::Core(scope),
+        }
+    }
+}
+
+/// Backend-agnostic handle for a registered event listener.
+pub struct SdkListenerRegistration {
+    #[cfg(feature = "host-static")]
+    core: Option<cordis_core::event::ListenerRegistration>,
+}
+
+impl SdkListenerRegistration {
+    #[cfg(feature = "host-static")]
+    fn from_core(reg: cordis_core::event::ListenerRegistration) -> Self {
+        Self { core: Some(reg) }
+    }
+
+    /// Cancels the listener registration on static `Core` backends.
+    pub fn cancel(self) {
+        #[cfg(feature = "host-static")]
+        if let Some(reg) = self.core {
+            let _ = reg.remove();
+        }
+    }
+}
+
+#[cfg(feature = "host-static")]
+impl From<cordis_core::event::ListenerRegistration> for SdkListenerRegistration {
+    fn from(reg: cordis_core::event::ListenerRegistration) -> Self {
+        Self::from_core(reg)
+    }
+}
+
+/// Backend-agnostic error returned when registering an event listener fails.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum SdkListenerRegistrationError {
+    /// Event listener registration failed.
+    #[error("event listener registration failed: {0}")]
+    Failed(String),
+}
+
+#[cfg(feature = "host-static")]
+impl From<cordis_core::event::ListenerRegistrationError> for SdkListenerRegistrationError {
+    fn from(err: cordis_core::event::ListenerRegistrationError) -> Self {
+        Self::Failed(err.to_string())
+    }
+}
+
+impl From<SdkListenerRegistrationError> for PluginError {
+    fn from(err: SdkListenerRegistrationError) -> Self {
+        Self::with_code("cordis/event-registration", err.to_string())
+    }
+}
+
+/// Backend-agnostic error returned when event dispatch fails.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum SdkDispatchError {
+    /// Event dispatch failed.
+    #[error("event dispatch failed: {0}")]
+    Failed(String),
+}
+
+#[cfg(feature = "host-static")]
+impl From<cordis_core::event::DispatchError> for SdkDispatchError {
+    fn from(err: cordis_core::event::DispatchError) -> Self {
+        Self::Failed(err.to_string())
+    }
+}
+
+impl From<SdkDispatchError> for PluginError {
+    fn from(err: SdkDispatchError) -> Self {
+        Self::with_code("cordis/event-dispatch", err.to_string())
+    }
 }
 
 /// Service publication or lookup failure surfaced on [`Context`].
 #[derive(Debug, Error)]
 pub enum ServiceError {
-    /// Publishing a service into the current slot failed.
+    /// Publishing a service into the current slot failed (static `Core`).
+    #[cfg(feature = "host-static")]
     #[error(transparent)]
-    Publish(#[from] ServicePublishError),
-    /// Looking up a service in the current realm failed.
+    Publish(#[from] cordis_core::service::ServicePublishError),
+    /// Looking up a service in the current realm failed (static `Core`).
+    #[cfg(feature = "host-static")]
     #[error(transparent)]
-    Lookup(#[from] ServiceLookupError),
+    Lookup(#[from] cordis_core::service::ServiceLookupError),
+    /// Mutating or removing a published service failed (static `Core`).
+    #[cfg(feature = "host-static")]
+    #[error(transparent)]
+    Control(#[from] cordis_core::service::ServiceControlError),
+    /// Requested service is not currently published or available in this realm.
+    #[error("service `{name}` is unavailable in the active realm")]
+    Unavailable {
+        /// Canonical service slot name.
+        name: String,
+    },
     /// Host FFI service operation failed with a non-OK ABI status code.
     #[error("host service operation failed with ABI status {status}")]
     Host {
         /// Numeric ABI status code returned by the host.
         status: i32,
     },
-    /// Bridging a statically published service into the native ABI table failed.
-    #[error("native service bridge failed: {0}")]
+    /// Bridging or atomic multi-lane publication failed.
+    #[error("service bridge failed: {0}")]
     Bridge(String),
 }
 
@@ -1010,19 +1608,192 @@ impl From<ServiceError> for PluginError {
     }
 }
 
-impl From<ServicePublishError> for PluginError {
-    fn from(err: ServicePublishError) -> Self {
+#[cfg(feature = "host-static")]
+impl From<cordis_core::service::ServicePublishError> for PluginError {
+    fn from(err: cordis_core::service::ServicePublishError) -> Self {
         Self::with_code("cordis/service-publish", err.to_string())
     }
 }
 
-impl From<ServiceLookupError> for PluginError {
-    fn from(err: ServiceLookupError) -> Self {
+#[cfg(feature = "host-static")]
+impl From<cordis_core::service::ServiceLookupError> for PluginError {
+    fn from(err: cordis_core::service::ServiceLookupError) -> Self {
         Self::with_code("cordis/service-lookup", err.to_string())
     }
 }
 
-/// Configuration validation error returned during [`Plugin::prepare`] before
+/// Dynamic client for invoking a `Portable` service by string name without a
+/// compile-time Rust trait definition (e.g., polyglot or Wasm services).
+#[derive(Clone)]
+pub struct DynamicPortableClient {
+    service_name: String,
+    codec: WireCodec,
+    transport: Arc<dyn PortableTransport>,
+}
+
+impl DynamicPortableClient {
+    /// Returns the target service slot name.
+    #[must_use]
+    pub fn service_name(&self) -> &str {
+        &self.service_name
+    }
+
+    /// Returns the negotiated wire codec for this client.
+    #[must_use]
+    pub const fn codec(&self) -> WireCodec {
+        self.codec
+    }
+
+    /// Invokes `method` with a raw pre-encoded payload in [`Self::codec`].
+    pub async fn call_raw(&self, method: &str, payload: &[u8]) -> PluginResult<Vec<u8>> {
+        self.transport.invoke(method, payload.to_vec()).await
+    }
+
+    /// Encodes `request`, invokes `method`, and decodes `Resp` using
+    /// [`Self::codec`].
+    pub async fn call<Req, Resp>(&self, method: &str, request: &Req) -> PluginResult<Resp>
+    where
+        Req: CordisPortableCodec,
+        Resp: CordisPortableCodec,
+    {
+        let req_bytes = request.encode_wire(self.codec)?;
+        let resp_bytes = self.call_raw(method, &req_bytes).await?;
+        Resp::decode_wire(self.codec, &resp_bytes)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct StabbyPortableTransport {
+    host: cordis_plugin_abi::stabby_v1::AbiHostContext,
+    service_name: String,
+    codec: WireCodec,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PortableTransport for StabbyPortableTransport {
+    fn codec(&self) -> WireCodec {
+        self.codec
+    }
+
+    fn invoke_sync(&self, method: &str, _payload: Vec<u8>) -> Result<Vec<u8>, PluginError> {
+        Err(PluginError::with_code(
+            "cordis/portable-sync-unsupported",
+            format!(
+                "portable service `{}.{method}` requires async invocation over stabby ABI",
+                self.service_name
+            ),
+        ))
+    }
+
+    fn invoke<'a>(
+        &'a self,
+        method: &'a str,
+        payload: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, PluginError>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(vtable) = (unsafe { host_vtable(&self.host) }) else {
+                return Err(PluginError::with_code(
+                    "cordis/invalid-host",
+                    "null host vtable",
+                ));
+            };
+            let res = (vtable.call_portable_service)(
+                self.host.host_data,
+                self.service_name.as_ptr(),
+                self.service_name.len(),
+                self.codec.to_bit(),
+                method.as_ptr(),
+                method.len(),
+                payload.as_ptr(),
+                payload.len(),
+            )
+            .await;
+            match res {
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok { payload, .. } => {
+                    Ok(payload.as_slice().to_vec())
+                }
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss => Err(PluginError::with_code(
+                    "cordis/portable-miss",
+                    format!(
+                        "portable service `{}.{method}` returned miss",
+                        self.service_name
+                    ),
+                )),
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Err { code, message } => {
+                    Err(PluginError::with_code(code.as_str(), message.as_str()))
+                }
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Panicked { diagnostic } => {
+                    Err(PluginError::with_code("cordis/panic", diagnostic.as_str()))
+                }
+            }
+        })
+    }
+}
+
+#[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+struct CoreBridgePortableTransport {
+    ctx: cordis_core::Context,
+    bridge: cordis_plugin_abi::core_bridge::NativeBridgeService,
+    service_name: String,
+    codec: WireCodec,
+}
+
+#[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+impl PortableTransport for CoreBridgePortableTransport {
+    fn codec(&self) -> WireCodec {
+        self.codec
+    }
+
+    fn invoke_sync(&self, method: &str, _payload: Vec<u8>) -> Result<Vec<u8>, PluginError> {
+        Err(PluginError::with_code(
+            "cordis/portable-sync-unsupported",
+            format!(
+                "portable service `{}.{method}` requires async invocation over native bridge",
+                self.service_name
+            ),
+        ))
+    }
+
+    fn invoke<'a>(
+        &'a self,
+        method: &'a str,
+        payload: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, PluginError>> + Send + 'a>> {
+        Box::pin(async move {
+            let res = self
+                .bridge
+                .ops()
+                .call_portable(
+                    &self.ctx,
+                    &self.service_name,
+                    self.codec.to_bit(),
+                    method,
+                    payload,
+                )
+                .await;
+            match res {
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok { payload, .. } => {
+                    Ok(payload.as_slice().to_vec())
+                }
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss => Err(PluginError::with_code(
+                    "cordis/portable-miss",
+                    format!(
+                        "portable service `{}.{method}` returned miss",
+                        self.service_name
+                    ),
+                )),
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Err { code, message } => {
+                    Err(PluginError::with_code(code.as_str(), message.as_str()))
+                }
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Panicked { diagnostic } => {
+                    Err(PluginError::with_code("cordis/panic", diagnostic.as_str()))
+                }
+            }
+        })
+    }
+}
+
+/// Configuration validation error returned during plugin preparation before
 /// any runtime or lifecycle state is admitted.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ConfigError {
@@ -1054,8 +1825,8 @@ impl ConfigError {
     }
 }
 
-/// Typed plugin configuration trait validated synchronously during
-/// [`Plugin::prepare`] before lifecycle admission.
+/// Typed plugin configuration trait validated synchronously before lifecycle
+/// admission.
 pub trait PluginConfig: Clone + Send + Sync + 'static {
     /// Validates the configuration before the plugin enters lifecycle
     /// admission. The default implementation accepts all values.
@@ -1149,24 +1920,28 @@ impl From<std::io::Error> for PluginError {
     }
 }
 
-impl From<EffectRegistrationError> for PluginError {
-    fn from(err: EffectRegistrationError) -> Self {
+#[cfg(feature = "host-static")]
+impl From<cordis_core::effect::EffectRegistrationError> for PluginError {
+    fn from(err: cordis_core::effect::EffectRegistrationError) -> Self {
         Self::with_code("cordis/effect-registration", err.to_string())
     }
 }
 
-impl From<ListenerRegistrationError> for PluginError {
-    fn from(err: ListenerRegistrationError) -> Self {
+#[cfg(feature = "host-static")]
+impl From<cordis_core::event::ListenerRegistrationError> for PluginError {
+    fn from(err: cordis_core::event::ListenerRegistrationError) -> Self {
         Self::with_code("cordis/event-registration", err.to_string())
     }
 }
 
-impl From<DispatchError> for PluginError {
-    fn from(err: DispatchError) -> Self {
+#[cfg(feature = "host-static")]
+impl From<cordis_core::event::DispatchError> for PluginError {
+    fn from(err: cordis_core::event::DispatchError) -> Self {
         Self::with_code("cordis/event-dispatch", err.to_string())
     }
 }
 
+#[cfg(feature = "host-static")]
 impl From<cordis_core::event::InvocationFailure> for PluginError {
     fn from(err: cordis_core::event::InvocationFailure) -> Self {
         Self::with_code("cordis/event-invocation", err.to_string())
@@ -1176,24 +1951,27 @@ impl From<cordis_core::event::InvocationFailure> for PluginError {
 /// Convenience result alias for plugin entrypoints.
 pub type PluginResult<T = ()> = Result<T, PluginError>;
 
+#[cfg(feature = "host-static")]
 #[derive(Debug, Default)]
 struct TaskScopeState {
     closing: bool,
     active_tasks: usize,
 }
 
+#[cfg(feature = "host-static")]
 struct TaskScopeInner {
     state: Mutex<TaskScopeState>,
-    cancel_notify: Notify,
-    drain_notify: Notify,
+    cancel_notify: tokio::sync::Notify,
+    drain_notify: tokio::sync::Notify,
 }
 
+#[cfg(feature = "host-static")]
 impl TaskScopeInner {
     fn new() -> Self {
         Self {
             state: Mutex::new(TaskScopeState::default()),
-            cancel_notify: Notify::new(),
-            drain_notify: Notify::new(),
+            cancel_notify: tokio::sync::Notify::new(),
+            drain_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -1227,10 +2005,12 @@ impl TaskScopeInner {
     }
 }
 
+#[cfg(feature = "host-static")]
 struct TaskGuard {
     inner: Option<Arc<TaskScopeInner>>,
 }
 
+#[cfg(feature = "host-static")]
 impl Drop for TaskGuard {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
@@ -1250,9 +2030,10 @@ impl Drop for TaskGuard {
 /// [`Context::spawn_task`].
 pub struct TaskHandle<T> {
     result_rx: oneshot::Receiver<Option<T>>,
+    #[cfg(feature = "host-static")]
     join: Option<JoinHandle<()>>,
     #[cfg(not(target_arch = "wasm32"))]
-    stabby_abort: Option<(Arc<std::sync::atomic::AtomicBool>, Arc<Notify>)>,
+    stabby_abort: Option<(Arc<AtomicBool>, Arc<Notify>)>,
 }
 
 impl<T> TaskHandle<T> {
@@ -1260,6 +2041,7 @@ impl<T> TaskHandle<T> {
     /// because the owning plugin generation disposed, updated, restarted, or
     /// was explicitly aborted via [`TaskHandle::abort`].
     pub async fn join(self) -> Option<T> {
+        #[cfg(feature = "host-static")]
         if let Some(join) = self.join {
             let _ = join.await;
         }
@@ -1267,18 +2049,14 @@ impl<T> TaskHandle<T> {
     }
 
     /// Explicitly aborts the background task early.
-    ///
-    /// On the static `Core` backend this aborts the underlying Tokio
-    /// `JoinHandle`. On the dynamic `Stabby` (`cdylib`) backend this signals
-    /// cooperative cancellation so the host-spawned future drops at its next
-    /// poll point and [`TaskHandle::join`] resolves to `None`.
     pub fn abort(&self) {
+        #[cfg(feature = "host-static")]
         if let Some(join) = &self.join {
             join.abort();
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some((flag, notify)) = &self.stabby_abort {
-            flag.store(true, std::sync::atomic::Ordering::Release);
+            flag.store(true, Ordering::Release);
             notify.notify_waiters();
         }
     }
@@ -1286,6 +2064,7 @@ impl<T> TaskHandle<T> {
 
 #[derive(Clone)]
 enum ContextBackend {
+    #[cfg(feature = "host-static")]
     Core {
         inner: cordis_core::Context,
         tasks: Arc<TaskScopeInner>,
@@ -1307,6 +2086,7 @@ pub struct Context {
 impl Context {
     /// Wraps a `cordis_core::Context` and attaches a generation-owned task
     /// drain effect to it.
+    #[cfg(feature = "host-static")]
     pub fn from_core(inner: cordis_core::Context) -> Self {
         let tasks = Arc::new(TaskScopeInner::new());
         let drain_tasks = Arc::clone(&tasks);
@@ -1333,13 +2113,12 @@ impl Context {
         }
     }
 
-    fn core_parts(&self) -> (&cordis_core::Context, &Arc<TaskScopeInner>) {
+    #[cfg(feature = "host-static")]
+    fn core_parts(&self) -> Option<(&cordis_core::Context, &Arc<TaskScopeInner>)> {
         match &self.backend {
-            ContextBackend::Core { inner, tasks } => (inner, tasks),
+            ContextBackend::Core { inner, tasks } => Some((inner, tasks)),
             #[cfg(not(target_arch = "wasm32"))]
-            ContextBackend::Stabby(_) => {
-                panic!("this operation requires a static core Context backend")
-            }
+            ContextBackend::Stabby(_) => None,
         }
     }
 
@@ -1348,17 +2127,42 @@ impl Context {
     ///
     /// # Panics
     /// Panics if called on a dynamic `Stabby` (`cdylib`) backend context.
+    #[cfg(feature = "host-static")]
     pub fn inner(&self) -> &cordis_core::Context {
-        self.core_parts().0
+        self.core_parts()
+            .expect("Context::inner() requires a static Core backend")
+            .0
+    }
+
+    /// Routes a structured log message to the host's tracing/logging subscriber.
+    pub fn log(&self, level: LogLevel, target: &str, message: &str) {
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { .. } => {
+                let _ = (level, target, message);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ContextBackend::Stabby(host) => {
+                if let Some(vtable) = unsafe { host_vtable(host) } {
+                    (vtable.log)(
+                        host.host_data,
+                        level as u8,
+                        target.as_ptr(),
+                        target.len(),
+                        message.as_ptr(),
+                        message.len(),
+                    );
+                }
+            }
+        }
     }
 
     /// Registers an asynchronous cleanup callback tied to this plugin
-    /// generation (alias for [`Context::effect`], aligned with JS Cordis
-    /// `ctx.on('dispose', ...)`).
+    /// generation (alias for [`Context::effect`]).
     pub fn on_dispose<F, Fut>(
         &self,
         cleanup: F,
-    ) -> Result<EffectRegistration, EffectRegistrationError>
+    ) -> Result<SdkEffectRegistration, SdkEffectRegistrationError>
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
@@ -1371,7 +2175,7 @@ impl Context {
     pub fn on_dispose_sync<F>(
         &self,
         cleanup: F,
-    ) -> Result<EffectRegistration, EffectRegistrationError>
+    ) -> Result<SdkEffectRegistration, SdkEffectRegistrationError>
     where
         F: FnOnce() + Send + 'static,
     {
@@ -1382,6 +2186,7 @@ impl Context {
     /// invoked inside a caller-attributed service call.
     pub fn caller_plugin_id(&self) -> Option<String> {
         match &self.backend {
+            #[cfg(feature = "host-static")]
             ContextBackend::Core { .. } => crate::permissions::current_caller_plugin_id(),
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {
@@ -1399,11 +2204,10 @@ impl Context {
     }
 
     /// Returns `true` if the active service caller has been granted
-    /// `permission_id` (Android-style third-party permission check).
-    ///
-    /// Fails closed (`false`) if called outside a caller-attributed context.
+    /// `permission_id` (fail-closed outside caller-attributed calls).
     pub fn caller_has_permission(&self, permission_id: &str) -> bool {
         match &self.backend {
+            #[cfg(feature = "host-static")]
             ContextBackend::Core { .. } => {
                 crate::permissions::current_caller_has_permission(permission_id)
             }
@@ -1444,6 +2248,7 @@ impl Context {
         label: &str,
     ) -> PluginResult<std::path::PathBuf> {
         match &self.backend {
+            #[cfg(feature = "host-static")]
             ContextBackend::Core { .. } => {
                 if let Some(dir) = crate::permissions::current_container_dir(kind) {
                     return Ok(dir);
@@ -1490,26 +2295,27 @@ impl Context {
 
     /// Registers an asynchronous cleanup callback tied to this plugin
     /// generation.
-    ///
-    /// Under the `Stabby` (`cdylib`) backend, teardown ownership lives in the
-    /// host `Fiber` generation's effect journal; the returned
-    /// [`EffectRegistration`] is a detached placeholder handle (calling
-    /// `.cancel()` on it does not unregister the host-owned effect, which runs
-    /// deterministically when the generation disposes).
-    pub fn effect<F, Fut>(&self, cleanup: F) -> Result<EffectRegistration, EffectRegistrationError>
+    pub fn effect<F, Fut>(
+        &self,
+        cleanup: F,
+    ) -> Result<SdkEffectRegistration, SdkEffectRegistrationError>
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         match &self.backend {
-            ContextBackend::Core { inner, .. } => inner.effect(move || async move {
-                cleanup().await;
-                Ok::<(), std::convert::Infallible>(())
-            }),
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, .. } => inner
+                .effect(move || async move {
+                    cleanup().await;
+                    Ok::<(), std::convert::Infallible>(())
+                })
+                .map(SdkEffectRegistration::from_core)
+                .map_err(SdkEffectRegistrationError::from),
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {
                 let Some(vtable) = (unsafe { host_vtable(host) }) else {
-                    return Err(EffectRegistrationError::InactiveContext);
+                    return Err(SdkEffectRegistrationError::InactiveContext);
                 };
                 extern "C" fn run_async_cleanup<F, Fut>(
                     data: *mut core::ffi::c_void,
@@ -1565,36 +2371,35 @@ impl Context {
                     drop_async_cleanup::<F>,
                 );
                 if status == cordis_plugin_abi::c_abi_v1::STATUS_OK {
-                    Ok(cordis_core::Context::new()
-                        .effect_sync(|| Ok::<(), std::convert::Infallible>(()))
-                        .expect("fresh root context accepts effect"))
+                    Ok(SdkEffectRegistration::host_owned())
                 } else {
-                    Err(EffectRegistrationError::InactiveContext)
+                    Err(SdkEffectRegistrationError::InactiveContext)
                 }
             }
         }
     }
 
     /// Registers a synchronous cleanup callback tied to this plugin generation.
-    ///
-    /// Under the `Stabby` (`cdylib`) backend, teardown ownership lives in the
-    /// host `Fiber` generation's effect journal; the returned
-    /// [`EffectRegistration`] is a detached placeholder handle (calling
-    /// `.cancel()` on it does not unregister the host-owned effect, which runs
-    /// deterministically when the generation disposes).
-    pub fn effect_sync<F>(&self, cleanup: F) -> Result<EffectRegistration, EffectRegistrationError>
+    pub fn effect_sync<F>(
+        &self,
+        cleanup: F,
+    ) -> Result<SdkEffectRegistration, SdkEffectRegistrationError>
     where
         F: FnOnce() + Send + 'static,
     {
         match &self.backend {
-            ContextBackend::Core { inner, .. } => inner.effect_sync(move || {
-                cleanup();
-                Ok::<(), std::convert::Infallible>(())
-            }),
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, .. } => inner
+                .effect_sync(move || {
+                    cleanup();
+                    Ok::<(), std::convert::Infallible>(())
+                })
+                .map(SdkEffectRegistration::from_core)
+                .map_err(SdkEffectRegistrationError::from),
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {
                 let Some(vtable) = (unsafe { host_vtable(host) }) else {
-                    return Err(EffectRegistrationError::InactiveContext);
+                    return Err(SdkEffectRegistrationError::InactiveContext);
                 };
                 extern "C" fn run_cleanup<F: FnOnce() + Send + 'static>(
                     data: *mut core::ffi::c_void,
@@ -1624,10 +2429,6 @@ impl Context {
                     }
                 }
                 let raw = Box::into_raw(Box::new(Some(cleanup))) as *mut core::ffi::c_void;
-                // Ownership of `raw` transfers unconditionally into
-                // `register_effect` (the host invokes `drop_cleanup(raw)` on
-                // error or after running `run_cleanup`), so we must NOT drop
-                // `raw` here on non-OK status.
                 let status = (vtable.register_effect)(
                     host.host_data,
                     run_cleanup::<F>,
@@ -1635,29 +2436,22 @@ impl Context {
                     drop_cleanup::<F>,
                 );
                 if status == cordis_plugin_abi::c_abi_v1::STATUS_OK {
-                    // Return a lightweight no-op handle; teardown ownership lives
-                    // in the host Fiber generation's Effect journal.
-                    Ok(cordis_core::Context::new()
-                        .effect_sync(|| Ok::<(), std::convert::Infallible>(()))
-                        .expect("fresh root context accepts effect"))
+                    Ok(SdkEffectRegistration::host_owned())
                 } else {
-                    Err(EffectRegistrationError::InactiveContext)
+                    Err(SdkEffectRegistrationError::InactiveContext)
                 }
             }
         }
     }
 
     /// Spawns a generation-owned background task on the host Tokio runtime.
-    ///
-    /// When the plugin generation disposes, restarts, updates, or era-swaps,
-    /// the task is deterministically cancelled and dropped before teardown
-    /// completes.
     pub fn spawn_task<F, T>(&self, future: F) -> Option<TaskHandle<T>>
     where
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
         match &self.backend {
+            #[cfg(feature = "host-static")]
             ContextBackend::Core { tasks, .. } => {
                 let guard = tasks.try_enter()?;
                 let scope = Arc::clone(tasks);
@@ -1691,7 +2485,7 @@ impl Context {
             ContextBackend::Stabby(host) => {
                 let vtable = unsafe { host_vtable(host) }?;
                 let (tx, rx) = oneshot::channel();
-                let abort_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let abort_flag = Arc::new(AtomicBool::new(false));
                 let abort_notify = Arc::new(Notify::new());
                 let task_abort_flag = Arc::clone(&abort_flag);
                 let task_abort_notify = Arc::clone(&abort_notify);
@@ -1703,7 +2497,7 @@ impl Context {
                     let cancelled = task_abort_notify.notified();
                     tokio::pin!(cancelled);
                     cancelled.as_mut().enable();
-                    if task_abort_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    if task_abort_flag.load(Ordering::Acquire) {
                         return cordis_plugin_abi::stabby_v1::AbiStatus::Ok;
                     }
                     tokio::select! {
@@ -1719,6 +2513,7 @@ impl Context {
                 if status == cordis_plugin_abi::c_abi_v1::STATUS_OK {
                     Some(TaskHandle {
                         result_rx: rx,
+                        #[cfg(feature = "host-static")]
                         join: None,
                         stabby_abort: Some((abort_flag, abort_notify)),
                     })
@@ -1731,33 +2526,27 @@ impl Context {
 
     /// Publishes a typed `#[cordis_service]` into this context's active service
     /// realm for the current generation.
-    ///
-    /// Automatically bridges into the `NativeAbi` zero-serialization lane when
-    /// running under `StabbyExecutor` or when `install_native_bridge` is
-    /// mounted on the runtime, enabling seamless static ↔ `.so` ↔ `.so`
-    /// interop.
-    ///
-    /// Under the `Stabby` (`cdylib`) backend, publication ownership lives in
-    /// the host `Fiber` generation's service journal; the returned
-    /// [`ServicePublication`] is a detached placeholder handle (calling
-    /// `.remove()` or `.set()` on it does not mutate the host-owned service
-    /// slot, which is deterministically withdrawn when the generation disposes).
-    pub fn provide<S: CordisServiceContract>(
+    pub fn provide<S: CordisServiceBound>(
         &self,
         service: S,
-    ) -> Result<ServicePublication<S>, ServiceError> {
+    ) -> Result<ServicePublicationHandle<S>, ServiceError> {
         match &self.backend {
+            #[cfg(feature = "host-static")]
             ContextBackend::Core { inner, .. } => {
                 #[cfg(not(target_arch = "wasm32"))]
                 let bridged = service.clone();
+                #[cfg(not(target_arch = "wasm32"))]
+                let portable_clone = if S::PORTABLE_ENABLED {
+                    Some(service.clone())
+                } else {
+                    None
+                };
                 let publication = inner.provide(Arc::new(service))?;
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Ok(bridge) =
                     inner.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
                 {
                     let (ptr, drop_fn) = bridged.into_native_endpoint();
-                    // `provide_native` takes ownership of `(ptr, drop_fn)` and
-                    // drops it on error.
                     if let Err(err) = bridge.ops().provide_native(
                         inner,
                         S::SERVICE_NAME,
@@ -1769,97 +2558,104 @@ impl Context {
                         let _ = publication.remove();
                         return Err(ServiceError::Bridge(err));
                     }
+                    if let Some(p_svc) = portable_clone
+                        && let Some((p_state, p_dispatch, p_drop)) = p_svc.into_portable_endpoint()
+                    {
+                        let _ = bridge.ops().provide_portable(
+                            inner,
+                            S::SERVICE_NAME,
+                            S::PORTABLE_CODEC_MASK,
+                            p_state,
+                            p_dispatch,
+                            p_drop,
+                        );
+                    }
                 }
-                Ok(publication)
+                Ok(ServicePublicationHandle::from_core(publication))
             }
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {
-                let dummy = service.clone();
                 let Some(vtable) = (unsafe { host_vtable(host) }) else {
                     return Err(ServiceError::Host {
                         status: cordis_plugin_abi::c_abi_v1::STATUS_INVALID_ARGUMENT,
                     });
                 };
-                let (ptr, drop_fn) = if let Some(check) =
+                let portable_clone = if S::PORTABLE_ENABLED {
+                    Some(service.clone())
+                } else {
+                    None
+                };
+                let build_endpoints = || {
+                    let (native_ptr, native_drop) = service.into_native_endpoint();
+                    let portable =
+                        portable_clone.and_then(CordisServiceContract::into_portable_endpoint);
+                    (native_ptr, native_drop, portable)
+                };
+                let (native_ptr, native_drop, portable) = if let Some(check) =
                     unsafe { crate::permissions::RawHostPermissionCheck::from_host(host) }
                 {
-                    crate::permissions::with_host_permission_check_sync(check, || {
-                        service.into_native_endpoint()
-                    })
+                    crate::permissions::with_host_permission_check_sync(check, build_endpoints)
                 } else {
-                    service.into_native_endpoint()
+                    build_endpoints()
                 };
-                // Ownership of `(ptr, drop_fn)` transfers unconditionally into
-                // `provide_native_service` (which invokes `drop_fn(ptr)` on failure).
-                let status = (vtable.provide_native_service)(
+                let (portable_mask, portable_state, portable_dispatch, portable_drop) =
+                    match portable {
+                        Some((state, dispatch, drop_fn)) => (
+                            S::PORTABLE_CODEC_MASK,
+                            state,
+                            Some(dispatch),
+                            Some(drop_fn),
+                        ),
+                        None => (0u8, core::ptr::null_mut(), None, None),
+                    };
+                let res = (vtable.provide_service)(
                     host.host_data,
                     S::SERVICE_NAME.as_ptr(),
                     S::SERVICE_NAME.len(),
                     S::ABI_REPORT as *const AbiTypeReport,
-                    ptr,
-                    drop_fn,
+                    native_ptr,
+                    Some(native_drop),
+                    portable_mask,
+                    portable_state,
+                    portable_dispatch,
+                    portable_drop,
                 );
-                if status == cordis_plugin_abi::c_abi_v1::STATUS_OK {
-                    Ok(cordis_core::Context::new()
-                        .provide(Arc::new(dummy))
-                        .expect("fresh root context accepts publication"))
-                } else {
-                    Err(ServiceError::Host { status })
+                match res.status {
+                    cordis_plugin_abi::stabby_v1::AbiStatus::Ok => {
+                        Ok(ServicePublicationHandle::from_stabby(host.clone(), res.pub_id))
+                    }
+                    cordis_plugin_abi::stabby_v1::AbiStatus::Err { message, .. } => {
+                        Err(ServiceError::Bridge(message.as_str().to_owned()))
+                    }
+                    cordis_plugin_abi::stabby_v1::AbiStatus::Panicked { diagnostic } => {
+                        Err(ServiceError::Bridge(diagnostic.as_str().to_owned()))
+                    }
                 }
             }
         }
     }
 
     /// Resolves a live service occurrence from this context's active service
-    /// realm, failing deterministically if unavailable or stale.
-    pub fn service<S: CordisServiceContract>(&self) -> Result<Arc<S>, ServiceError> {
+    /// realm using 3-tier resolution (`Native -> ExecutorLocal -> Portable`).
+    pub fn service<S: CordisServiceBound>(&self) -> Result<Arc<S>, ServiceError> {
+        if let Some(svc) = self.try_service::<S>() {
+            return Ok(svc);
+        }
         match &self.backend {
-            ContextBackend::Core { inner, .. } => {
-                if let Some(svc) = self.try_service::<S>() {
-                    Ok(svc)
-                } else {
-                    Ok(inner.try_service::<S>()?)
-                }
-            }
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, .. } => Ok(inner.try_service::<S>()?),
             #[cfg(not(target_arch = "wasm32"))]
-            ContextBackend::Stabby(host) => {
-                let Some(vtable) = (unsafe { host_vtable(host) }) else {
-                    return Err(ServiceError::Host {
-                        status: cordis_plugin_abi::c_abi_v1::STATUS_INVALID_ARGUMENT,
-                    });
-                };
-                let mut out_lease = cordis_plugin_abi::stabby_v1::AbiNativeServiceLease::EMPTY;
-                let status = (vtable.lookup_native_service)(
-                    host.host_data,
-                    S::SERVICE_NAME.as_ptr(),
-                    S::SERVICE_NAME.len(),
-                    S::ABI_REPORT as *const AbiTypeReport,
-                    &mut out_lease,
-                );
-                if status == cordis_plugin_abi::c_abi_v1::STATUS_OK {
-                    if !out_lease.endpoint_ptr.is_null() {
-                        Ok(Arc::new(unsafe { S::from_native_endpoint(out_lease) }))
-                    } else {
-                        Err(ServiceError::Host {
-                            status: cordis_plugin_abi::c_abi_v1::STATUS_INTERNAL_ERROR,
-                        })
-                    }
-                } else if status == cordis_plugin_abi::c_abi_v1::STATUS_UNAVAILABLE {
-                    match cordis_core::Context::new().try_service::<S>() {
-                        Err(err) => Err(ServiceError::Lookup(err)),
-                        Ok(_) => unreachable!("fresh root context lacks service"),
-                    }
-                } else {
-                    Err(ServiceError::Host { status })
-                }
-            }
+            ContextBackend::Stabby(_) => Err(ServiceError::Unavailable {
+                name: S::SERVICE_NAME.to_owned(),
+            }),
         }
     }
 
-    /// Attempts to resolve a live service occurrence, returning `None` if
-    /// unavailable.
-    pub fn try_service<S: CordisServiceContract>(&self) -> Option<Arc<S>> {
+    /// Attempts to resolve a live service occurrence using 3-tier resolution:
+    /// `Native -> ExecutorLocal -> Portable`.
+    pub fn try_service<S: CordisServiceBound>(&self) -> Option<Arc<S>> {
         match &self.backend {
+            #[cfg(feature = "host-static")]
             ContextBackend::Core { inner, .. } => {
                 if let Ok(svc) = inner.try_service::<S>() {
                     return Some(svc);
@@ -1867,13 +2663,33 @@ impl Context {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Ok(bridge) =
                     inner.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
-                    && let Ok(lease) =
+                {
+                    if let Ok(lease) =
                         bridge
                             .ops()
                             .lookup_native(inner, S::SERVICE_NAME, S::ABI_REPORT)
-                    && !lease.endpoint_ptr.is_null()
-                {
-                    return Some(Arc::new(unsafe { S::from_native_endpoint(lease) }));
+                        && !lease.endpoint_ptr.is_null()
+                    {
+                        return Some(Arc::new(unsafe { S::from_native_endpoint(lease) }));
+                    }
+                    if S::PORTABLE_ENABLED {
+                        let mask = bridge
+                            .ops()
+                            .portable_service_codec_mask(inner, S::SERVICE_NAME)
+                            & S::PORTABLE_CODEC_MASK;
+                        if let Some(codec) = WireCodec::select_from_mask(mask) {
+                            let transport: Arc<dyn PortableTransport> =
+                                Arc::new(CoreBridgePortableTransport {
+                                    ctx: inner.clone(),
+                                    bridge: (*bridge).clone(),
+                                    service_name: S::SERVICE_NAME.to_owned(),
+                                    codec,
+                                });
+                            if let Some(client) = S::from_portable_transport_contract(transport) {
+                                return Some(Arc::new(client));
+                            }
+                        }
+                    }
                 }
                 None
             }
@@ -1889,155 +2705,420 @@ impl Context {
                     &mut out_lease,
                 );
                 if status == cordis_plugin_abi::c_abi_v1::STATUS_OK && !out_lease.endpoint_ptr.is_null() {
-                    Some(Arc::new(unsafe { S::from_native_endpoint(out_lease) }))
+                    return Some(Arc::new(unsafe { S::from_native_endpoint(out_lease) }));
+                }
+                drop(out_lease);
+                if S::PORTABLE_ENABLED {
+                    let mask = (vtable.portable_service_codec_mask)(
+                        host.host_data,
+                        S::SERVICE_NAME.as_ptr(),
+                        S::SERVICE_NAME.len(),
+                    ) & S::PORTABLE_CODEC_MASK;
+                    if let Some(codec) = WireCodec::select_from_mask(mask) {
+                        let transport: Arc<dyn PortableTransport> =
+                            Arc::new(StabbyPortableTransport {
+                                host: host.clone(),
+                                service_name: S::SERVICE_NAME.to_owned(),
+                                codec,
+                            });
+                        if let Some(client) = S::from_portable_transport_contract(transport) {
+                            return Some(Arc::new(client));
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Resolves a dynamic string-named `Portable` service client for calling
+    /// polyglot or Wasm services without a compile-time Rust trait definition.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn try_dynamic_portable_service(&self, service_name: &str) -> Option<DynamicPortableClient> {
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, .. } => {
+                let bridge = inner
+                    .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                    .ok()?;
+                let mask = bridge.ops().portable_service_codec_mask(inner, service_name);
+                let codec = WireCodec::select_from_mask(mask)?;
+                Some(DynamicPortableClient {
+                    service_name: service_name.to_owned(),
+                    codec,
+                    transport: Arc::new(CoreBridgePortableTransport {
+                        ctx: inner.clone(),
+                        bridge: (*bridge).clone(),
+                        service_name: service_name.to_owned(),
+                        codec,
+                    }),
+                })
+            }
+            ContextBackend::Stabby(host) => {
+                let vtable = unsafe { host_vtable(host) }?;
+                let mask = (vtable.portable_service_codec_mask)(
+                    host.host_data,
+                    service_name.as_ptr(),
+                    service_name.len(),
+                );
+                let codec = WireCodec::select_from_mask(mask)?;
+                Some(DynamicPortableClient {
+                    service_name: service_name.to_owned(),
+                    codec,
+                    transport: Arc::new(StabbyPortableTransport {
+                        host: host.clone(),
+                        service_name: service_name.to_owned(),
+                        codec,
+                    }),
+                })
+            }
+        }
+    }
+
+    /// Allocates a new isolated [`SdkServiceRealm`] on the runtime.
+    pub fn new_service_realm(&self) -> SdkServiceRealm {
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, .. } => SdkServiceRealm::from(inner.new_service_realm()),
+            #[cfg(not(target_arch = "wasm32"))]
+            ContextBackend::Stabby(host) => {
+                let Some(vtable) = (unsafe { host_vtable(host) }) else {
+                    return SdkServiceRealm::stabby_null();
+                };
+                let res = (vtable.new_service_realm)(host.host_data);
+                if matches!(res.status, cordis_plugin_abi::stabby_v1::AbiStatus::Ok)
+                    && res.handle_id != 0
+                {
+                    SdkServiceRealm::from_stabby(host.clone(), res.handle_id)
                 } else {
-                    // `out_lease` implements `Drop` and releases any host lease handle automatically.
-                    None
+                    SdkServiceRealm::stabby_null()
                 }
             }
         }
     }
 
-    /// Allocates a new isolated [`ServiceRealm`] on the runtime.
-    ///
-    /// # Panics
-    /// Panics if called on a dynamic `Stabby` (`cdylib`) backend context.
-    pub fn new_service_realm(&self) -> ServiceRealm {
-        self.core_parts().0.new_service_realm()
-    }
-
     /// Returns a derived context with an isolated realm for `service_name`.
-    ///
-    /// # Panics
-    /// Panics if called on a dynamic `Stabby` (`cdylib`) backend context.
     pub fn with_isolated_service(&self, service_name: &str) -> Self {
-        let (inner, tasks) = self.core_parts();
-        Self {
-            backend: ContextBackend::Core {
-                inner: inner.with_isolated_service(service_name),
-                tasks: Arc::clone(tasks),
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, tasks } => Self {
+                backend: ContextBackend::Core {
+                    inner: inner.with_isolated_service(service_name),
+                    tasks: Arc::clone(tasks),
+                },
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            ContextBackend::Stabby(host) => {
+                let Some(vtable) = (unsafe { host_vtable(host) }) else {
+                    return Self::from_stabby(cordis_plugin_abi::stabby_v1::AbiHostContext::NULL);
+                };
+                let res = (vtable.with_isolated_service)(
+                    host.host_data,
+                    service_name.as_ptr(),
+                    service_name.len(),
+                );
+                if matches!(res.status, cordis_plugin_abi::stabby_v1::AbiStatus::Ok)
+                    && !res.host_data.is_null()
+                {
+                    Self::from_stabby(cordis_plugin_abi::stabby_v1::AbiHostContext {
+                        host_data: res.host_data,
+                        vtable: host.vtable,
+                    })
+                } else {
+                    Self::from_stabby(cordis_plugin_abi::stabby_v1::AbiHostContext::NULL)
+                }
+            }
         }
     }
 
-    /// Returns a derived context bound to explicit `ServiceRealm` overrides.
-    ///
-    /// # Panics
-    /// Panics if called on a dynamic `Stabby` (`cdylib`) backend context.
-    pub fn with_service_realms<I, K>(
+    /// Returns a derived context bound to explicit [`SdkServiceRealm`] overrides.
+    pub fn with_service_realms<I, K, R>(
         &self,
         realms: I,
-    ) -> Result<Self, cordis_core::service::RealmMappingError>
+    ) -> Result<Self, SdkRealmMappingError>
     where
-        I: IntoIterator<Item = (K, ServiceRealm)>,
+        I: IntoIterator<Item = (K, R)>,
         K: Into<String>,
+        R: Into<SdkServiceRealm>,
     {
-        let (inner, tasks) = self.core_parts();
-        Ok(Self {
-            backend: ContextBackend::Core {
-                inner: inner.with_service_realms(realms)?,
-                tasks: Arc::clone(tasks),
-            },
-        })
-    }
-
-    /// Returns this context's current [`Scope`].
-    ///
-    /// # Panics
-    /// Panics if called on a dynamic `Stabby` (`cdylib`) backend context.
-    pub fn scope(&self) -> Scope {
-        self.core_parts().0.scope()
-    }
-
-    /// Derives a child [`Context`] with a fresh descendant [`Scope`].
-    ///
-    /// # Panics
-    /// Panics if called on a dynamic `Stabby` (`cdylib`) backend context.
-    pub fn with_child_scope(&self) -> Self {
-        let (inner, tasks) = self.core_parts();
-        Self {
-            backend: ContextBackend::Core {
-                inner: inner.with_child_scope(),
-                tasks: Arc::clone(tasks),
-            },
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, tasks } => {
+                let mut core_realms = Vec::new();
+                for (k, r) in realms {
+                    let sdk_realm: SdkServiceRealm = r.into();
+                    match sdk_realm.inner {
+                        SdkServiceRealmInner::Core(core_r) => core_realms.push((k.into(), core_r)),
+                        #[cfg(not(target_arch = "wasm32"))]
+                        SdkServiceRealmInner::Stabby(_) => {
+                            return Err(SdkRealmMappingError::Invalid(
+                                "cannot bind a Stabby ServiceRealm handle to a static Core context"
+                                    .to_owned(),
+                            ));
+                        }
+                    }
+                }
+                Ok(Self {
+                    backend: ContextBackend::Core {
+                        inner: inner.with_service_realms(core_realms)?,
+                        tasks: Arc::clone(tasks),
+                    },
+                })
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ContextBackend::Stabby(host) => {
+                let Some(vtable) = (unsafe { host_vtable(host) }) else {
+                    return Err(SdkRealmMappingError::Invalid("null host vtable".to_owned()));
+                };
+                let owned: Vec<(String, SdkServiceRealm)> = realms
+                    .into_iter()
+                    .map(|(k, r)| (k.into(), r.into()))
+                    .collect();
+                let mut mappings = Vec::with_capacity(owned.len());
+                for (name, realm) in &owned {
+                    let Some(handle_id) = realm.handle_id() else {
+                        return Err(SdkRealmMappingError::Invalid(
+                            "cannot bind a static Core ServiceRealm to a Stabby context".to_owned(),
+                        ));
+                    };
+                    if handle_id == 0 {
+                        return Err(SdkRealmMappingError::Invalid(
+                            "invalid null ServiceRealm handle".to_owned(),
+                        ));
+                    }
+                    mappings.push(cordis_plugin_abi::stabby_v1::AbiRealmMapping {
+                        name_ptr: name.as_ptr(),
+                        name_len: name.len(),
+                        realm_handle: handle_id,
+                    });
+                }
+                let res = (vtable.with_service_realms)(
+                    host.host_data,
+                    mappings.as_ptr(),
+                    mappings.len(),
+                );
+                match res.status {
+                    cordis_plugin_abi::stabby_v1::AbiStatus::Ok if !res.host_data.is_null() => {
+                        Ok(Self::from_stabby(cordis_plugin_abi::stabby_v1::AbiHostContext {
+                            host_data: res.host_data,
+                            vtable: host.vtable,
+                        }))
+                    }
+                    cordis_plugin_abi::stabby_v1::AbiStatus::Ok => Err(
+                        SdkRealmMappingError::Invalid("host returned null derived context".to_owned()),
+                    ),
+                    cordis_plugin_abi::stabby_v1::AbiStatus::Err { message, .. } => {
+                        Err(SdkRealmMappingError::Invalid(message.as_str().to_owned()))
+                    }
+                    cordis_plugin_abi::stabby_v1::AbiStatus::Panicked { diagnostic } => {
+                        Err(SdkRealmMappingError::Invalid(diagnostic.as_str().to_owned()))
+                    }
+                }
+            }
         }
     }
 
-    /// Registers a typed event listener (`observer`, `responder`, `mapper`, or
-    /// `around`) owned by this plugin generation.
-    ///
-    /// # Panics
-    /// Panics if called on a dynamic `Stabby` (`cdylib`) backend context.
-    pub fn on<E, L>(&self, listener: L) -> Result<ListenerRegistration, ListenerRegistrationError>
-    where
-        E: Event,
-        L: Listener<E>,
-    {
-        self.core_parts().0.on::<E, L>(listener)
+    /// Returns this context's current [`SdkScope`].
+    pub fn scope(&self) -> SdkScope {
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, .. } => SdkScope::from(inner.scope()),
+            #[cfg(not(target_arch = "wasm32"))]
+            ContextBackend::Stabby(host) => {
+                let Some(vtable) = (unsafe { host_vtable(host) }) else {
+                    return SdkScope::stabby_null();
+                };
+                let res = (vtable.scope)(host.host_data);
+                if matches!(res.status, cordis_plugin_abi::stabby_v1::AbiStatus::Ok)
+                    && res.handle_id != 0
+                {
+                    SdkScope::from_stabby(host.clone(), res.handle_id)
+                } else {
+                    SdkScope::stabby_null()
+                }
+            }
+        }
     }
 
-    /// Registers a typed event listener with explicit [`ListenerOptions`] (for
-    /// example, `.global()` or `.prepend()`).
-    ///
-    /// # Panics
-    /// Panics if called on a dynamic `Stabby` (`cdylib`) backend context.
+    /// Derives a child [`Context`] with a fresh descendant [`SdkScope`].
+    pub fn with_child_scope(&self) -> Self {
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, tasks } => Self {
+                backend: ContextBackend::Core {
+                    inner: inner.with_child_scope(),
+                    tasks: Arc::clone(tasks),
+                },
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            ContextBackend::Stabby(host) => {
+                let Some(vtable) = (unsafe { host_vtable(host) }) else {
+                    return Self::from_stabby(cordis_plugin_abi::stabby_v1::AbiHostContext::NULL);
+                };
+                let res = (vtable.with_child_scope)(host.host_data);
+                if matches!(res.status, cordis_plugin_abi::stabby_v1::AbiStatus::Ok)
+                    && !res.host_data.is_null()
+                {
+                    Self::from_stabby(cordis_plugin_abi::stabby_v1::AbiHostContext {
+                        host_data: res.host_data,
+                        vtable: host.vtable,
+                    })
+                } else {
+                    Self::from_stabby(cordis_plugin_abi::stabby_v1::AbiHostContext::NULL)
+                }
+            }
+        }
+    }
+
+    /// Registers a typed event listener (static `Core` backend).
+    #[cfg(feature = "host-static")]
+    pub fn on<E, L>(
+        &self,
+        listener: L,
+    ) -> Result<SdkListenerRegistration, SdkListenerRegistrationError>
+    where
+        E: cordis_core::event::Event,
+        L: cordis_core::event::Listener<E>,
+    {
+        let Some((inner, _)) = self.core_parts() else {
+            return Err(SdkListenerRegistrationError::Failed(
+                "Context::on requires a static Core backend; use on_observer/on_responder/on_mapper/on_around for cross-ABI events".to_owned(),
+            ));
+        };
+        inner
+            .on::<E, L>(listener)
+            .map(SdkListenerRegistration::from_core)
+            .map_err(SdkListenerRegistrationError::from)
+    }
+
+    /// Registers a typed event listener with explicit [`ListenerOptions`](event::ListenerOptions)
+    /// (static `Core` backend).
+    #[cfg(feature = "host-static")]
     pub fn on_with<E, L>(
         &self,
         listener: L,
-        options: ListenerOptions,
-    ) -> Result<ListenerRegistration, ListenerRegistrationError>
+        options: cordis_core::event::ListenerOptions,
+    ) -> Result<SdkListenerRegistration, SdkListenerRegistrationError>
     where
-        E: Event,
-        L: Listener<E>,
+        E: cordis_core::event::Event,
+        L: cordis_core::event::Listener<E>,
     {
-        self.core_parts().0.on_with::<E, L>(listener, options)
+        let Some((inner, _)) = self.core_parts() else {
+            return Err(SdkListenerRegistrationError::Failed(
+                "Context::on_with requires a static Core backend; use on_observer/on_responder/on_mapper/on_around for cross-ABI events".to_owned(),
+            ));
+        };
+        inner
+            .on_with::<E, L>(listener, options)
+            .map(SdkListenerRegistration::from_core)
+            .map_err(SdkListenerRegistrationError::from)
     }
 
-    /// Dispatches a notification event sequentially with explicit [`Routing`].
-    ///
-    /// # Panics
-    /// Panics if called on a dynamic `Stabby` (`cdylib`) backend context.
-    pub async fn emit<E>(&self, routing: Routing, args: E::Args) -> Result<(), DispatchError>
+    /// Dispatches a notification event sequentially with explicit [`Routing`](event::Routing)
+    /// (static `Core` backend).
+    #[cfg(feature = "host-static")]
+    pub async fn emit<E>(
+        &self,
+        routing: impl Into<event::Routing>,
+        args: E::Args,
+    ) -> Result<(), SdkDispatchError>
     where
-        E: Event,
+        E: cordis_core::event::Event,
         E::Args: Clone,
     {
-        self.core_parts().0.emit::<E>(routing, args).await
+        let Some((inner, _)) = self.core_parts() else {
+            return Err(SdkDispatchError::Failed(
+                "Context::emit requires a static Core backend; use emit_event for cross-ABI events"
+                    .to_owned(),
+            ));
+        };
+        let core_routing = match routing.into() {
+            event::Routing::Unscoped => cordis_core::event::Routing::Unscoped,
+            event::Routing::Scoped(scope) => {
+                let core_scope = scope.as_core().ok_or_else(|| {
+                    SdkDispatchError::Failed(
+                        "cannot route static Core emit with a Stabby SdkScope".to_owned(),
+                    )
+                })?;
+                cordis_core::event::Routing::Scoped(core_scope)
+            }
+        };
+        inner
+            .emit::<E>(core_routing, args)
+            .await
+            .map_err(SdkDispatchError::from)
     }
 
-    /// Dispatches a query event sequentially, returning the first [`QueryOutcome::Answer`].
-    ///
-    /// # Panics
-    /// Panics if called on a dynamic `Stabby` (`cdylib`) backend context.
+    /// Dispatches a query event sequentially (static `Core` backend).
+    #[cfg(feature = "host-static")]
     pub async fn query<E>(
         &self,
-        routing: Routing,
+        routing: impl Into<event::Routing>,
         args: E::Args,
-    ) -> Result<QueryOutcome<E::Output>, DispatchError>
+    ) -> Result<cordis_core::event::QueryOutcome<E::Output>, SdkDispatchError>
     where
-        E: Event,
+        E: cordis_core::event::Event,
         E::Args: Clone,
     {
-        self.core_parts().0.query::<E>(routing, args).await
+        let Some((inner, _)) = self.core_parts() else {
+            return Err(SdkDispatchError::Failed(
+                "Context::query requires a static Core backend; use query_event for cross-ABI events"
+                    .to_owned(),
+            ));
+        };
+        let core_routing = match routing.into() {
+            event::Routing::Unscoped => cordis_core::event::Routing::Unscoped,
+            event::Routing::Scoped(scope) => {
+                let core_scope = scope.as_core().ok_or_else(|| {
+                    SdkDispatchError::Failed(
+                        "cannot route static Core query with a Stabby SdkScope".to_owned(),
+                    )
+                })?;
+                cordis_core::event::Routing::Scoped(core_scope)
+            }
+        };
+        inner
+            .query::<E>(core_routing, args)
+            .await
+            .map_err(SdkDispatchError::from)
     }
 
-    /// Dispatches a waterfall pipeline (`Mapper` + `Around` listeners) ending in `tail`.
-    ///
-    /// # Panics
-    /// Panics if called on a dynamic `Stabby` (`cdylib`) backend context.
+    /// Dispatches a waterfall pipeline (`Mapper` + `Around` listeners) ending in
+    /// `tail` (static `Core` backend).
+    #[cfg(feature = "host-static")]
     pub async fn waterfall<E, F, Fut, Err>(
         &self,
-        routing: Routing,
+        routing: impl Into<event::Routing>,
         args: E::Args,
         tail: F,
-    ) -> Result<E::Output, DispatchError>
+    ) -> Result<E::Output, SdkDispatchError>
     where
-        E: Event,
+        E: cordis_core::event::Event,
         F: FnOnce(E::Args) -> Fut + Send + 'static,
         Fut: Future<Output = Result<E::Output, Err>> + Send + 'static,
         Err: std::error::Error + Send + Sync + 'static,
     {
-        self.core_parts().0.waterfall::<E, F, Fut, Err>(routing, args, tail).await
+        let Some((inner, _)) = self.core_parts() else {
+            return Err(SdkDispatchError::Failed(
+                "Context::waterfall requires a static Core backend; use waterfall_event for cross-ABI events"
+                    .to_owned(),
+            ));
+        };
+        let core_routing = match routing.into() {
+            event::Routing::Unscoped => cordis_core::event::Routing::Unscoped,
+            event::Routing::Scoped(scope) => {
+                let core_scope = scope.as_core().ok_or_else(|| {
+                    SdkDispatchError::Failed(
+                        "cannot route static Core waterfall with a Stabby SdkScope".to_owned(),
+                    )
+                })?;
+                cordis_core::event::Routing::Scoped(core_scope)
+            }
+        };
+        inner
+            .waterfall::<E, F, Fut, Err>(core_routing, args, tail)
+            .await
+            .map_err(SdkDispatchError::from)
     }
 
     /// Registers a cross-boundary `Observer` event listener that works
@@ -2045,11 +3126,11 @@ impl Context {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn on_observer<E, F, Fut>(
         &self,
-        options: ListenerOptions,
+        options: event::ListenerOptions,
         handler: F,
     ) -> Result<(), PluginError>
     where
-        E: Event,
+        E: event::Event,
         E::Args: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
         F: Fn(E::Args) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = PluginResult> + Send + 'static,
@@ -2057,18 +3138,17 @@ impl Context {
         let handler = Arc::new(handler);
         self.register_bridged_event(
             E::NAME,
-            cordis_plugin_abi::core_bridge::ROLE_OBSERVER,
+            cordis_plugin_abi::c_abi_v1::ROLE_OBSERVER,
             listener_options_flags(options),
-            move |payload: Vec<u8>, _next| {
+            SERDE_EVENT_CODEC_MASK,
+            move |codec: u8, payload: Vec<u8>, _next| {
                 let handler = Arc::clone(&handler);
                 async move {
-                    let args: E::Args = crate::portable_codec::decode_json(&payload).map_err(|e| {
-                        PluginError::with_code("cordis/event-decode", e.message)
-                    })?;
+                    let args: E::Args = decode_serde_event(codec, &payload)?;
                     handler(args).await?;
                     Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
-                        codec: cordis_plugin_abi::c_abi_v1::CODEC_JSON,
-                        payload: (&[][..]).into(),
+                        codec,
+                        payload: cordis_plugin_abi::stabby_v1::AbiOwnedBytes::EMPTY,
                     })
                 }
             },
@@ -2079,11 +3159,11 @@ impl Context {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn on_observer_sync<E, F>(
         &self,
-        options: ListenerOptions,
+        options: event::ListenerOptions,
         handler: F,
     ) -> Result<(), PluginError>
     where
-        E: Event,
+        E: event::Event,
         E::Args: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
         F: Fn(E::Args) -> PluginResult + Send + Sync + 'static,
     {
@@ -2094,16 +3174,15 @@ impl Context {
         })
     }
 
-    /// Registers a cross-boundary `Responder` event listener that works
-    /// identically across static and `stabby` `cdylib` Fibers.
+    /// Registers a cross-boundary `Responder` event listener.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn on_responder<E, F, Fut>(
         &self,
-        options: ListenerOptions,
+        options: event::ListenerOptions,
         handler: F,
     ) -> Result<(), PluginError>
     where
-        E: Event,
+        E: event::Event,
         E::Args: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
         E::Output: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
         F: Fn(E::Args) -> Fut + Send + Sync + 'static,
@@ -2112,22 +3191,19 @@ impl Context {
         let handler = Arc::new(handler);
         self.register_bridged_event(
             E::NAME,
-            cordis_plugin_abi::core_bridge::ROLE_RESPONDER,
+            cordis_plugin_abi::c_abi_v1::ROLE_RESPONDER,
             listener_options_flags(options),
-            move |payload: Vec<u8>, _next| {
+            SERDE_EVENT_CODEC_MASK,
+            move |codec: u8, payload: Vec<u8>, _next| {
                 let handler = Arc::clone(&handler);
                 async move {
-                    let args: E::Args = crate::portable_codec::decode_json(&payload).map_err(|e| {
-                        PluginError::with_code("cordis/event-decode", e.message)
-                    })?;
+                    let args: E::Args = decode_serde_event(codec, &payload)?;
                     match handler(args).await? {
                         Some(out) => {
-                            let bytes = serde_json::to_vec(&out).map_err(|e| {
-                                PluginError::with_code("cordis/event-encode", e.to_string())
-                            })?;
+                            let bytes = encode_serde_event(codec, &out)?;
                             Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
-                                codec: cordis_plugin_abi::c_abi_v1::CODEC_JSON,
-                                payload: bytes.as_slice().into(),
+                                codec,
+                                payload: cordis_plugin_abi::stabby_v1::AbiOwnedBytes::from_vec(bytes),
                             })
                         }
                         None => Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss),
@@ -2141,11 +3217,11 @@ impl Context {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn on_responder_sync<E, F>(
         &self,
-        options: ListenerOptions,
+        options: event::ListenerOptions,
         handler: F,
     ) -> Result<(), PluginError>
     where
-        E: Event,
+        E: event::Event,
         E::Args: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
         E::Output: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
         F: Fn(E::Args) -> PluginResult<Option<E::Output>> + Send + Sync + 'static,
@@ -2161,11 +3237,11 @@ impl Context {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn on_mapper<E, F, Fut>(
         &self,
-        options: ListenerOptions,
+        options: event::ListenerOptions,
         handler: F,
     ) -> Result<(), PluginError>
     where
-        E: Event,
+        E: event::Event,
         E::Args: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
         F: Fn(E::Args) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = PluginResult<E::Args>> + Send + 'static,
@@ -2173,21 +3249,18 @@ impl Context {
         let handler = Arc::new(handler);
         self.register_bridged_event(
             E::NAME,
-            cordis_plugin_abi::core_bridge::ROLE_MAPPER,
+            cordis_plugin_abi::c_abi_v1::ROLE_MAPPER,
             listener_options_flags(options),
-            move |payload: Vec<u8>, _next| {
+            SERDE_EVENT_CODEC_MASK,
+            move |codec: u8, payload: Vec<u8>, _next| {
                 let handler = Arc::clone(&handler);
                 async move {
-                    let args: E::Args = crate::portable_codec::decode_json(&payload).map_err(|e| {
-                        PluginError::with_code("cordis/event-decode", e.message)
-                    })?;
+                    let args: E::Args = decode_serde_event(codec, &payload)?;
                     let mapped = handler(args).await?;
-                    let bytes = serde_json::to_vec(&mapped).map_err(|e| {
-                        PluginError::with_code("cordis/event-encode", e.to_string())
-                    })?;
+                    let bytes = encode_serde_event(codec, &mapped)?;
                     Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
-                        codec: cordis_plugin_abi::c_abi_v1::CODEC_JSON,
-                        payload: bytes.as_slice().into(),
+                        codec,
+                        payload: cordis_plugin_abi::stabby_v1::AbiOwnedBytes::from_vec(bytes),
                     })
                 }
             },
@@ -2198,11 +3271,11 @@ impl Context {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn on_mapper_sync<E, F>(
         &self,
-        options: ListenerOptions,
+        options: event::ListenerOptions,
         handler: F,
     ) -> Result<(), PluginError>
     where
-        E: Event,
+        E: event::Event,
         E::Args: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
         F: Fn(E::Args) -> PluginResult<E::Args> + Send + Sync + 'static,
     {
@@ -2218,11 +3291,11 @@ impl Context {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn on_around<E, F, Fut>(
         &self,
-        options: ListenerOptions,
+        options: event::ListenerOptions,
         handler: F,
     ) -> Result<(), PluginError>
     where
-        E: Event,
+        E: event::Event,
         E::Args: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
         E::Output: serde::Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
         F: Fn(E::Args, SdkNext<E>) -> Fut + Send + Sync + 'static,
@@ -2231,185 +3304,259 @@ impl Context {
         let handler = Arc::new(handler);
         self.register_bridged_event(
             E::NAME,
-            cordis_plugin_abi::core_bridge::ROLE_AROUND,
+            cordis_plugin_abi::c_abi_v1::ROLE_AROUND,
             listener_options_flags(options),
-            move |payload: Vec<u8>, next| {
+            SERDE_EVENT_CODEC_MASK,
+            move |codec: u8, payload: Vec<u8>, next| {
                 let handler = Arc::clone(&handler);
                 async move {
-                    let args: E::Args = crate::portable_codec::decode_json(&payload).map_err(|e| {
-                        PluginError::with_code("cordis/event-decode", e.message)
-                    })?;
+                    let args: E::Args = decode_serde_event(codec, &payload)?;
                     let sdk_next = next.ok_or_else(|| {
                         PluginError::with_code("cordis/event-around", "missing next continuation")
                     })?;
-                    let out = handler(args, SdkNext::new(sdk_next)).await?;
-                    let bytes = serde_json::to_vec(&out).map_err(|e| {
-                        PluginError::with_code("cordis/event-encode", e.to_string())
-                    })?;
+                    let out = handler(args, SdkNext::new(sdk_next, codec)).await?;
+                    let bytes = encode_serde_event(codec, &out)?;
                     Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
-                        codec: cordis_plugin_abi::c_abi_v1::CODEC_JSON,
-                        payload: bytes.as_slice().into(),
+                        codec,
+                        payload: cordis_plugin_abi::stabby_v1::AbiOwnedBytes::from_vec(bytes),
                     })
                 }
             },
         )
     }
 
-    /// Emits a cross-boundary notification event (`Observer` listeners) across
-    /// both static and `stabby` `cdylib` Fibers.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn query_event_codec_mask(&self, event_name: &str) -> u8 {
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, .. } => inner
+                .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                .map(|b| b.ops().event_codec_mask(inner, event_name))
+                .unwrap_or(0xFF),
+            ContextBackend::Stabby(host) => unsafe { host_vtable(host) }
+                .map(|vt| {
+                    (vt.event_codec_mask)(host.host_data, event_name.as_ptr(), event_name.len())
+                })
+                .unwrap_or(0xFF),
+        }
+    }
+
+    /// Emits a cross-boundary notification event (`Observer` listeners) with
+    /// codec negotiation and a single `CBOR`/`JSON` fallback retry.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn emit_event<E>(&self, scoped: bool, args: E::Args) -> PluginResult
     where
-        E: Event,
+        E: event::Event,
         E::Args: serde::Serialize + Send + Sync + 'static,
     {
-        let payload = serde_json::to_vec(&args)
-            .map_err(|e| PluginError::with_code("cordis/event-encode", e.to_string()))?;
-        let status = match &self.backend {
-            ContextBackend::Core { inner, .. } => {
-                let bridge = inner
-                    .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
-                    .map_err(|e| PluginError::with_code("cordis/bridge-missing", e.to_string()))?;
-                bridge.ops().emit_event(inner, E::NAME, scoped, payload).await
-            }
-            ContextBackend::Stabby(host) => {
-                let Some(vtable) = (unsafe { host_vtable(host) }) else {
-                    return Err(PluginError::with_code(
-                        "cordis/invalid-host",
-                        "null host vtable",
-                    ));
-                };
-                (vtable.emit_event)(
-                    host.host_data,
-                    E::NAME.as_ptr(),
-                    E::NAME.len(),
-                    u8::from(scoped),
-                    payload.as_ptr(),
-                    payload.len(),
-                )
-                .await
-            }
-        };
-        match status {
-            cordis_plugin_abi::stabby_v1::AbiStatus::Ok => Ok(()),
-            cordis_plugin_abi::stabby_v1::AbiStatus::Err { code, message } => {
-                Err(PluginError::with_code(code.as_str(), message.as_str()))
-            }
-            cordis_plugin_abi::stabby_v1::AbiStatus::Panicked { diagnostic } => {
-                Err(PluginError::with_code("cordis/panic", diagnostic.as_str()))
+        let initial_mask = self.query_event_codec_mask(E::NAME);
+        let mut codec = select_serde_event_codec(initial_mask);
+        let mut retried = false;
+
+        loop {
+            let payload = encode_serde_event(codec, &args)?;
+            let status = match &self.backend {
+                #[cfg(feature = "host-static")]
+                ContextBackend::Core { inner, .. } => {
+                    let bridge = inner
+                        .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                        .map_err(|e| {
+                            PluginError::with_code("cordis/bridge-missing", e.to_string())
+                        })?;
+                    bridge
+                        .ops()
+                        .emit_event(inner, E::NAME, scoped, codec, payload)
+                        .await
+                }
+                ContextBackend::Stabby(host) => {
+                    let Some(vtable) = (unsafe { host_vtable(host) }) else {
+                        return Err(PluginError::with_code(
+                            "cordis/invalid-host",
+                            "null host vtable",
+                        ));
+                    };
+                    (vtable.emit_event)(
+                        host.host_data,
+                        E::NAME.as_ptr(),
+                        E::NAME.len(),
+                        u8::from(scoped),
+                        codec,
+                        payload.as_ptr(),
+                        payload.len(),
+                    )
+                    .await
+                }
+            };
+            match status {
+                cordis_plugin_abi::stabby_v1::AbiStatus::Ok => return Ok(()),
+                cordis_plugin_abi::stabby_v1::AbiStatus::Err { code, message } => {
+                    if !retried && is_codec_retry_error(code.as_str()) {
+                        retried = true;
+                        let refreshed = self.query_event_codec_mask(E::NAME);
+                        codec = fallback_serde_event_codec(refreshed, codec);
+                        continue;
+                    }
+                    return Err(PluginError::with_code(code.as_str(), message.as_str()));
+                }
+                cordis_plugin_abi::stabby_v1::AbiStatus::Panicked { diagnostic } => {
+                    return Err(PluginError::with_code("cordis/panic", diagnostic.as_str()));
+                }
             }
         }
     }
 
-    /// Dispatches a cross-boundary query event (`Responder` listeners) across
-    /// both static and `stabby` `cdylib` Fibers.
+    /// Dispatches a cross-boundary query event (`Responder` listeners) with
+    /// codec negotiation and a single `CBOR`/`JSON` fallback retry.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn query_event<E>(
         &self,
         scoped: bool,
         args: E::Args,
-    ) -> PluginResult<QueryOutcome<E::Output>>
+    ) -> PluginResult<event::QueryOutcome<E::Output>>
     where
-        E: Event,
+        E: event::Event,
         E::Args: serde::Serialize + Send + Sync + 'static,
         E::Output: serde::de::DeserializeOwned + Send + Sync + 'static,
     {
-        let payload = serde_json::to_vec(&args)
-            .map_err(|e| PluginError::with_code("cordis/event-encode", e.to_string()))?;
-        let res = match &self.backend {
-            ContextBackend::Core { inner, .. } => {
-                let bridge = inner
-                    .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
-                    .map_err(|e| PluginError::with_code("cordis/bridge-missing", e.to_string()))?;
-                bridge.ops().query_event(inner, E::NAME, scoped, payload).await
-            }
-            ContextBackend::Stabby(host) => {
-                let Some(vtable) = (unsafe { host_vtable(host) }) else {
-                    return Err(PluginError::with_code(
-                        "cordis/invalid-host",
-                        "null host vtable",
-                    ));
-                };
-                (vtable.query_event)(
-                    host.host_data,
-                    E::NAME.as_ptr(),
-                    E::NAME.len(),
-                    u8::from(scoped),
-                    payload.as_ptr(),
-                    payload.len(),
-                )
-                .await
-            }
-        };
-        match res {
-            cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok { payload, .. } => {
-                let out: E::Output = crate::portable_codec::decode_json(payload.as_slice())
-                    .map_err(|e| PluginError::with_code("cordis/event-decode", e.message))?;
-                Ok(QueryOutcome::Answer(out))
-            }
-            cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss => Ok(QueryOutcome::Miss),
-            cordis_plugin_abi::stabby_v1::AbiBytesResult::Err { code, message } => {
-                Err(PluginError::with_code(code.as_str(), message.as_str()))
-            }
-            cordis_plugin_abi::stabby_v1::AbiBytesResult::Panicked { diagnostic } => {
-                Err(PluginError::with_code("cordis/panic", diagnostic.as_str()))
+        let initial_mask = self.query_event_codec_mask(E::NAME);
+        let mut codec = select_serde_event_codec(initial_mask);
+        let mut retried = false;
+
+        loop {
+            let payload = encode_serde_event(codec, &args)?;
+            let res = match &self.backend {
+                #[cfg(feature = "host-static")]
+                ContextBackend::Core { inner, .. } => {
+                    let bridge = inner
+                        .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                        .map_err(|e| {
+                            PluginError::with_code("cordis/bridge-missing", e.to_string())
+                        })?;
+                    bridge
+                        .ops()
+                        .query_event(inner, E::NAME, scoped, codec, payload)
+                        .await
+                }
+                ContextBackend::Stabby(host) => {
+                    let Some(vtable) = (unsafe { host_vtable(host) }) else {
+                        return Err(PluginError::with_code(
+                            "cordis/invalid-host",
+                            "null host vtable",
+                        ));
+                    };
+                    (vtable.query_event)(
+                        host.host_data,
+                        E::NAME.as_ptr(),
+                        E::NAME.len(),
+                        u8::from(scoped),
+                        codec,
+                        payload.as_ptr(),
+                        payload.len(),
+                    )
+                    .await
+                }
+            };
+            match res {
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
+                    codec: resp_codec,
+                    payload,
+                } => {
+                    let out: E::Output = decode_serde_event(resp_codec, payload.as_slice())?;
+                    return Ok(event::QueryOutcome::Answer(out));
+                }
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss => {
+                    return Ok(event::QueryOutcome::Miss);
+                }
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Err { code, message } => {
+                    if !retried && is_codec_retry_error(code.as_str()) {
+                        retried = true;
+                        let refreshed = self.query_event_codec_mask(E::NAME);
+                        codec = fallback_serde_event_codec(refreshed, codec);
+                        continue;
+                    }
+                    return Err(PluginError::with_code(code.as_str(), message.as_str()));
+                }
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Panicked { diagnostic } => {
+                    return Err(PluginError::with_code("cordis/panic", diagnostic.as_str()));
+                }
             }
         }
     }
 
     /// Dispatches a cross-boundary waterfall event (`Mapper` + `Around`
-    /// listeners) across both static and `stabby` `cdylib` Fibers.
+    /// listeners) with codec negotiation and a single `CBOR`/`JSON` fallback
+    /// retry.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn waterfall_event<E>(&self, scoped: bool, args: E::Args) -> PluginResult<E::Output>
     where
-        E: Event,
+        E: event::Event,
         E::Args: serde::Serialize + Send + Sync + 'static,
         E::Output: serde::de::DeserializeOwned + Send + Sync + 'static,
     {
-        let payload = serde_json::to_vec(&args)
-            .map_err(|e| PluginError::with_code("cordis/event-encode", e.to_string()))?;
-        let res = match &self.backend {
-            ContextBackend::Core { inner, .. } => {
-                let bridge = inner
-                    .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
-                    .map_err(|e| PluginError::with_code("cordis/bridge-missing", e.to_string()))?;
-                bridge
-                    .ops()
-                    .waterfall_event(inner, E::NAME, scoped, payload)
+        let initial_mask = self.query_event_codec_mask(E::NAME);
+        let mut codec = select_serde_event_codec(initial_mask);
+        let mut retried = false;
+
+        loop {
+            let payload = encode_serde_event(codec, &args)?;
+            let res = match &self.backend {
+                #[cfg(feature = "host-static")]
+                ContextBackend::Core { inner, .. } => {
+                    let bridge = inner
+                        .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                        .map_err(|e| {
+                            PluginError::with_code("cordis/bridge-missing", e.to_string())
+                        })?;
+                    bridge
+                        .ops()
+                        .waterfall_event(inner, E::NAME, scoped, codec, payload)
+                        .await
+                }
+                ContextBackend::Stabby(host) => {
+                    let Some(vtable) = (unsafe { host_vtable(host) }) else {
+                        return Err(PluginError::with_code(
+                            "cordis/invalid-host",
+                            "null host vtable",
+                        ));
+                    };
+                    (vtable.waterfall_event)(
+                        host.host_data,
+                        E::NAME.as_ptr(),
+                        E::NAME.len(),
+                        u8::from(scoped),
+                        codec,
+                        payload.as_ptr(),
+                        payload.len(),
+                    )
                     .await
-            }
-            ContextBackend::Stabby(host) => {
-                let Some(vtable) = (unsafe { host_vtable(host) }) else {
+                }
+            };
+            match res {
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
+                    codec: resp_codec,
+                    payload,
+                } => {
+                    let out: E::Output = decode_serde_event(resp_codec, payload.as_slice())?;
+                    return Ok(out);
+                }
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss => {
                     return Err(PluginError::with_code(
-                        "cordis/invalid-host",
-                        "null host vtable",
+                        "cordis/event-miss",
+                        "waterfall returned miss",
                     ));
-                };
-                (vtable.waterfall_event)(
-                    host.host_data,
-                    E::NAME.as_ptr(),
-                    E::NAME.len(),
-                    u8::from(scoped),
-                    payload.as_ptr(),
-                    payload.len(),
-                )
-                .await
-            }
-        };
-        match res {
-            cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok { payload, .. } => {
-                let out: E::Output = crate::portable_codec::decode_json(payload.as_slice())
-                    .map_err(|e| PluginError::with_code("cordis/event-decode", e.message))?;
-                Ok(out)
-            }
-            cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss => {
-                Err(PluginError::with_code("cordis/event-miss", "waterfall returned miss"))
-            }
-            cordis_plugin_abi::stabby_v1::AbiBytesResult::Err { code, message } => {
-                Err(PluginError::with_code(code.as_str(), message.as_str()))
-            }
-            cordis_plugin_abi::stabby_v1::AbiBytesResult::Panicked { diagnostic } => {
-                Err(PluginError::with_code("cordis/panic", diagnostic.as_str()))
+                }
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Err { code, message } => {
+                    if !retried && is_codec_retry_error(code.as_str()) {
+                        retried = true;
+                        let refreshed = self.query_event_codec_mask(E::NAME);
+                        codec = fallback_serde_event_codec(refreshed, codec);
+                        continue;
+                    }
+                    return Err(PluginError::with_code(code.as_str(), message.as_str()));
+                }
+                cordis_plugin_abi::stabby_v1::AbiBytesResult::Panicked { diagnostic } => {
+                    return Err(PluginError::with_code("cordis/panic", diagnostic.as_str()));
+                }
             }
         }
     }
@@ -2420,10 +3567,12 @@ impl Context {
         event_name: &str,
         role: u8,
         flags: u8,
+        codec_mask: u8,
         handler: F,
     ) -> Result<(), PluginError>
     where
         F: Fn(
+                u8,
                 Vec<u8>,
                 Option<RawNextInvoker>,
             ) -> Fut
@@ -2436,6 +3585,7 @@ impl Context {
     {
         type ErasedEventHandler = Box<
             dyn Fn(
+                    u8,
                     Vec<u8>,
                     Option<RawNextInvoker>,
                 ) -> Pin<
@@ -2455,12 +3605,14 @@ impl Context {
 
         extern "C" fn trampoline(
             state: *mut core::ffi::c_void,
+            codec: u8,
             payload_ptr: *const u8,
             payload_len: usize,
             next_ctx: *mut core::ffi::c_void,
             next_fn: Option<
                 extern "C" fn(
                     *mut core::ffi::c_void,
+                    u8,
                     *const u8,
                     usize,
                 ) -> cordis_plugin_abi::stabby_v1::stabby::future::DynFuture<
@@ -2475,8 +3627,6 @@ impl Context {
         > {
             use cordis_plugin_abi::stabby_v1::{AbiBytesResult, into_bytes_future};
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // Take ownership of `next_ctx` immediately so any early error
-                // or panic drops it cleanly via `drop_next`.
                 let next = match next_fn {
                     Some(f) => Some(RawNextInvoker {
                         ctx: next_ctx,
@@ -2528,7 +3678,7 @@ impl Context {
                     .host_perm
                     .as_ref()
                     .and_then(crate::permissions::OwnedHostPermissionCheck::clone_owned);
-                let fut = (state_ref.handler)(payload, next);
+                let fut = (state_ref.handler)(codec, payload, next);
                 let caught = crate::__private::CatchPanicFuture::new(fut);
                 into_bytes_future(async move {
                     let _perm_guard = call_perm;
@@ -2575,6 +3725,7 @@ impl Context {
         }
 
         let host_perm = match &self.backend {
+            #[cfg(feature = "host-static")]
             ContextBackend::Core { .. } => None,
             ContextBackend::Stabby(host) => {
                 unsafe { crate::permissions::RawHostPermissionCheck::from_host(host) }
@@ -2582,13 +3733,14 @@ impl Context {
             }
         };
         let erased: ErasedEventHandler =
-            Box::new(move |payload, next| Box::pin(handler(payload, next)));
+            Box::new(move |codec, payload, next| Box::pin(handler(codec, payload, next)));
         let raw_state = Box::into_raw(Box::new(BridgedEventState {
             handler: erased,
             host_perm,
         })) as *mut core::ffi::c_void;
 
         match &self.backend {
+            #[cfg(feature = "host-static")]
             ContextBackend::Core { inner, .. } => {
                 let bridge = match inner
                     .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
@@ -2599,13 +3751,12 @@ impl Context {
                         return Err(PluginError::with_code("cordis/bridge-missing", e.to_string()));
                     }
                 };
-                // Ownership of `raw_state` transfers unconditionally into
-                // `register_event` (which invokes `drop_handler` on failure).
                 if let Err(err) = bridge.ops().register_event(
                     inner,
                     event_name,
                     role,
                     flags,
+                    codec_mask,
                     raw_state,
                     trampoline,
                     drop_handler,
@@ -2622,14 +3773,13 @@ impl Context {
                         "null host vtable",
                     ));
                 };
-                // Ownership of `raw_state` transfers unconditionally into
-                // `register_event_listener` (which invokes `drop_handler` on failure).
                 let status = (vtable.register_event_listener)(
                     host.host_data,
                     event_name.as_ptr(),
                     event_name.len(),
                     role,
                     flags,
+                    codec_mask,
                     raw_state,
                     trampoline,
                     drop_handler,
@@ -2648,13 +3798,74 @@ impl Context {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn listener_options_flags(options: ListenerOptions) -> u8 {
+const SERDE_EVENT_CODEC_MASK: u8 = cordis_plugin_abi::c_abi_v1::CODEC_BIT_POSTCARD
+    | cordis_plugin_abi::c_abi_v1::CODEC_BIT_CBOR
+    | cordis_plugin_abi::c_abi_v1::CODEC_BIT_JSON;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn select_serde_event_codec(mask: u8) -> u8 {
+    use cordis_plugin_abi::c_abi_v1;
+    if mask & c_abi_v1::CODEC_BIT_POSTCARD != 0 {
+        c_abi_v1::CODEC_POSTCARD
+    } else if mask & c_abi_v1::CODEC_BIT_CBOR != 0 {
+        c_abi_v1::CODEC_CBOR
+    } else {
+        c_abi_v1::CODEC_JSON
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fallback_serde_event_codec(refreshed_mask: u8, previous_codec: u8) -> u8 {
+    use cordis_plugin_abi::c_abi_v1;
+    if refreshed_mask & c_abi_v1::CODEC_BIT_CBOR != 0 && previous_codec != c_abi_v1::CODEC_CBOR {
+        c_abi_v1::CODEC_CBOR
+    } else {
+        c_abi_v1::CODEC_JSON
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_codec_retry_error(code: &str) -> bool {
+    code == cordis_plugin_abi::c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED
+        || code == "cordis/codec-unsupported"
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_serde_event<T: serde::Serialize>(codec: u8, value: &T) -> PluginResult<Vec<u8>> {
+    use cordis_plugin_abi::c_abi_v1;
+    match codec {
+        c_abi_v1::CODEC_POSTCARD => crate::portable_codec::encode_postcard(value),
+        c_abi_v1::CODEC_CBOR => crate::portable_codec::encode_cbor(value),
+        c_abi_v1::CODEC_JSON => crate::portable_codec::encode_json(value),
+        other => Err(PluginError::with_code(
+            c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED,
+            format!("unsupported serde event codec tag {other}"),
+        )),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_serde_event<T: serde::de::DeserializeOwned>(codec: u8, bytes: &[u8]) -> PluginResult<T> {
+    use cordis_plugin_abi::c_abi_v1;
+    match codec {
+        c_abi_v1::CODEC_POSTCARD => crate::portable_codec::decode_postcard(bytes),
+        c_abi_v1::CODEC_CBOR => crate::portable_codec::decode_cbor(bytes),
+        c_abi_v1::CODEC_JSON => crate::portable_codec::decode_json(bytes),
+        other => Err(PluginError::with_code(
+            c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED,
+            format!("unsupported serde event codec tag {other}"),
+        )),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn listener_options_flags(options: event::ListenerOptions) -> u8 {
     let mut flags = 0u8;
     if options.is_global() {
-        flags |= cordis_plugin_abi::core_bridge::LISTENER_FLAG_GLOBAL;
+        flags |= cordis_plugin_abi::c_abi_v1::LISTENER_FLAG_GLOBAL;
     }
     if options.is_prepend() {
-        flags |= cordis_plugin_abi::core_bridge::LISTENER_FLAG_PREPEND;
+        flags |= cordis_plugin_abi::c_abi_v1::LISTENER_FLAG_PREPEND;
     }
     flags
 }
@@ -2675,6 +3886,7 @@ struct RawNextInvoker {
     ctx: *mut core::ffi::c_void,
     call: extern "C" fn(
         *mut core::ffi::c_void,
+        u8,
         *const u8,
         usize,
     ) -> cordis_plugin_abi::stabby_v1::stabby::future::DynFuture<
@@ -2684,8 +3896,6 @@ struct RawNextInvoker {
     drop_next: Option<extern "C" fn(*mut core::ffi::c_void)>,
 }
 
-// SAFETY: `ctx` is an owned single-use continuation pointer transferred from
-// the host `BridgedWireEvent` `Around` dispatcher.
 #[cfg(not(target_arch = "wasm32"))]
 unsafe impl Send for RawNextInvoker {}
 
@@ -2705,16 +3915,18 @@ impl Drop for RawNextInvoker {
 /// Single-use continuation handle passed to cross-boundary `Around` event
 /// listeners registered via [`Context::on_around`].
 #[cfg(not(target_arch = "wasm32"))]
-pub struct SdkNext<E: Event> {
+pub struct SdkNext<E: event::Event> {
     raw: RawNextInvoker,
+    codec: u8,
     _marker: core::marker::PhantomData<fn(E::Args) -> E::Output>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl<E: Event> SdkNext<E> {
-    fn new(raw: RawNextInvoker) -> Self {
+impl<E: event::Event> SdkNext<E> {
+    fn new(raw: RawNextInvoker, codec: u8) -> Self {
         Self {
             raw,
+            codec,
             _marker: core::marker::PhantomData,
         }
     }
@@ -2725,15 +3937,13 @@ impl<E: Event> SdkNext<E> {
         E::Args: serde::Serialize,
         E::Output: serde::de::DeserializeOwned,
     {
-        let payload = serde_json::to_vec(&args)
-            .map_err(|e| PluginError::with_code("cordis/event-encode", e.to_string()))?;
+        let payload = encode_serde_event(self.codec, &args)?;
         let ctx = core::mem::replace(&mut self.raw.ctx, core::ptr::null_mut());
         self.raw.drop_next = None;
-        let res = (self.raw.call)(ctx, payload.as_ptr(), payload.len()).await;
+        let res = (self.raw.call)(ctx, self.codec, payload.as_ptr(), payload.len()).await;
         match res {
-            cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok { payload, .. } => {
-                crate::portable_codec::decode_json(payload.as_slice())
-                    .map_err(|e| PluginError::with_code("cordis/event-decode", e.message))
+            cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok { codec, payload } => {
+                decode_serde_event(codec, payload.as_slice())
             }
             cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss => Err(PluginError::with_code(
                 "cordis/event-miss",
@@ -2751,6 +3961,7 @@ impl<E: Event> SdkNext<E> {
 
 /// Ergonomic preparation helpers for any `cordis_core::Plugin` (including
 /// plugins generated by `#[cordis_plugin]`).
+#[cfg(feature = "host-static")]
 pub trait PluginExt: Plugin + Sized {
     /// Validates `config` synchronously and seals a [`PreparedPlugin`] ready
     /// for `root.spawn(...)`.
@@ -2767,27 +3978,34 @@ pub trait PluginExt: Plugin + Sized {
     }
 }
 
+#[cfg(feature = "host-static")]
 impl<P: Plugin + Sized> PluginExt for P {}
 
 /// Common imports for authoring Cordis plugins.
 pub mod prelude {
+    pub use crate::event::{self, Event, ListenerOptions, QueryOutcome, Routing, Scope};
+    #[cfg(feature = "host-static")]
     pub use crate::event::{
-        self, Event, ListenerOptions, Next, QueryOutcome, Routing, Scope, around, mapper,
-        mapper_sync, observer, observer_sync, responder, responder_sync,
+        Next, around, mapper, mapper_sync, observer, observer_sync, responder, responder_sync,
     };
+    #[cfg(feature = "host-static")]
+    pub use crate::PluginExt;
     #[cfg(not(target_arch = "wasm32"))]
-    pub use crate::SdkNext;
+    pub use crate::{DynamicPortableClient, SdkNext};
     pub use crate::{
-        ConfigError, ContainerDirKind, Context, CordisData, CordisServiceContract, LocalizedText,
-        PermissionEntitlements, PluginConfig, PluginError, PluginExt, PluginResult, ServiceError,
-        TaskHandle, cordis_data, cordis_plugin, cordis_require_permission, cordis_service,
+        AlignedBytes16, ConfigError, ContainerDirKind, Context, CordisData, CordisServiceContract,
+        LocalizedText, LogLevel, PermissionEntitlements, PluginConfig, PluginError, PluginResult,
+        SdkDispatchError, SdkEffectRegistration, SdkEffectRegistrationError,
+        SdkListenerRegistration, SdkListenerRegistrationError, SdkRealmMappingError, SdkScope,
+        SdkServiceRealm, ServiceError, ServicePublicationHandle, TaskHandle, cordis_data,
+        cordis_plugin, cordis_require_permission, cordis_service,
     };
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     #[test]
     fn cordis_ffi_transfer_round_trips_core_types() {
@@ -2820,6 +4038,100 @@ mod tests {
         );
     }
 
+    #[test]
+    fn aligned_bytes_16_and_rkyv_local_arena_roundtrip_invariant() {
+        let payload = vec![
+            "alpha".to_owned(),
+            "beta-cordis-zero-tls".to_owned(),
+            "gamma".to_owned(),
+        ];
+        let aligned = encode_rkyv_aligned(&payload).expect("local-arena rkyv encode");
+        assert!(aligned.is_aligned_16());
+        assert!(!aligned.is_empty());
+
+        let abi_bytes = aligned.to_abi_owned_bytes();
+        assert!(abi_bytes.is_aligned_16());
+        assert_eq!(abi_bytes.as_slice(), aligned.as_slice());
+
+        let decoded: Vec<String> = decode_rkyv(abi_bytes.as_slice()).expect("rkyv decode");
+        assert_eq!(decoded, payload);
+
+        #[cfg(feature = "host-static")]
+        {
+            let wire = cordis_core::event::WireBytes::Owned(aligned.clone().into_erased_arc());
+            assert_eq!(wire.as_slice(), aligned.as_slice());
+            assert!((wire.as_slice().as_ptr() as usize).is_multiple_of(16));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn scoped_tls_future_isolates_concurrent_tasks_and_restores_nested_scopes() {
+        struct PrefixPermChecker(&'static str);
+        impl CallerPermissionCheck for PrefixPermChecker {
+            fn has_permission(&self, caller_plugin_id: &str, permission_id: &str) -> bool {
+                caller_plugin_id.starts_with(self.0) && permission_id == "op:read"
+            }
+        }
+
+        let mut handles = Vec::new();
+        for idx in 0..32usize {
+            let caller_id = format!("tenant.{idx}");
+            let expected_data = std::path::PathBuf::from(format!("/sandbox/tenant-{idx}/data"));
+            let dirs = ContainerDirs {
+                data_dir: expected_data.clone(),
+                cache_dir: std::path::PathBuf::from(format!("/sandbox/tenant-{idx}/cache")),
+                tmp_dir: std::path::PathBuf::from(format!("/sandbox/tenant-{idx}/tmp")),
+            };
+            let caller = CallerContext {
+                plugin_id: caller_id.clone(),
+                checker: Arc::new(PrefixPermChecker("tenant.")),
+            };
+            handles.push(tokio::spawn(crate::permissions::with_caller_context(
+                caller,
+                crate::permissions::with_container_dirs(dirs, async move {
+                    for _ in 0..8 {
+                        assert_eq!(
+                            crate::permissions::current_caller_plugin_id().as_deref(),
+                            Some(caller_id.as_str())
+                        );
+                        assert!(crate::permissions::current_caller_has_permission("op:read"));
+                        assert!(!crate::permissions::current_caller_has_permission("op:write"));
+                        assert_eq!(
+                            crate::permissions::current_container_dir(ContainerDirKind::Data),
+                            Some(expected_data.clone())
+                        );
+                        tokio::task::yield_now().await;
+                    }
+                    let nested = CallerContext {
+                        plugin_id: format!("nested.{idx}"),
+                        checker: Arc::new(PrefixPermChecker("nested.")),
+                    };
+                    crate::permissions::with_caller_context(nested, async {
+                        assert_eq!(
+                            crate::permissions::current_caller_plugin_id().as_deref(),
+                            Some(format!("nested.{idx}").as_str())
+                        );
+                        tokio::task::yield_now().await;
+                    })
+                    .await;
+                    assert_eq!(
+                        crate::permissions::current_caller_plugin_id().as_deref(),
+                        Some(caller_id.as_str())
+                    );
+                }),
+            )));
+        }
+
+        for h in handles {
+            h.await.expect("concurrent scoped TLS task must succeed");
+        }
+        assert_eq!(crate::permissions::current_caller_plugin_id(), None);
+        assert_eq!(
+            crate::permissions::current_container_dir(ContainerDirKind::Data),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn ffi_future_resolves_and_drops_cleanly() {
         use cordis_plugin_abi::stabby_v1::FfiFuture;
@@ -2833,7 +4145,6 @@ mod tests {
         });
         assert_eq!(pending_then_ready.await, "done");
 
-        // Dropping an unpolled FfiFuture must run the inner future's destructor.
         let drops = Arc::new(AtomicUsize::new(0));
         struct DropCounter(Arc<AtomicUsize>);
         impl Drop for DropCounter {
@@ -2862,7 +4173,6 @@ mod tests {
             }
         }
 
-        // Dropping a populated lease invokes `drop_lease` exactly once.
         let before = DROPS.load(Ordering::SeqCst);
         {
             let lease = AbiNativeServiceLease {
@@ -2874,7 +4184,6 @@ mod tests {
         }
         assert_eq!(DROPS.load(Ordering::SeqCst), before + 1);
 
-        // `into_parts` transfers ownership without running `Drop`.
         let before = DROPS.load(Ordering::SeqCst);
         let raw_data = Box::into_raw(Box::new(1usize)) as *mut core::ffi::c_void;
         let lease = AbiNativeServiceLease {
@@ -2887,18 +4196,21 @@ mod tests {
         assert_eq!(data, raw_data);
         assert!(drop_fn.is_some());
         assert_eq!(DROPS.load(Ordering::SeqCst), before);
-        // Manually invoke returned destructor once to avoid leaking in ASan/LSan.
         drop_fn.unwrap()(data);
         assert_eq!(DROPS.load(Ordering::SeqCst), before + 1);
     }
 
     fn make_mock_host_vtable() -> &'static cordis_plugin_abi::stabby_v1::AbiHostVtable {
         use cordis_plugin_abi::stabby_v1::{
-            AbiBytesResult, AbiHostVtable, AbiNativeServiceLease, AbiStatus, AbiTypeReport,
+            AbiBytesResult, AbiDerivedContextResult, AbiHandleResult, AbiHostVtable,
+            AbiNativeServiceLease, AbiPubResult, AbiRealmMapping, AbiStatus, AbiTypeReport,
             EventCallbackFn, PortableDispatchFn, into_bytes_future, into_status_future,
             stabby::future::DynFuture,
         };
         use core::ffi::c_void;
+
+        static NEXT_PUB_ID: AtomicU64 = AtomicU64::new(1);
+        static NEXT_HANDLE_ID: AtomicU64 = AtomicU64::new(100);
 
         extern "C" fn noop_reg_eff(
             _: *mut c_void,
@@ -2927,16 +4239,28 @@ mod tests {
             });
             cordis_plugin_abi::c_abi_v1::STATUS_OK
         }
-        extern "C" fn noop_provide_native(
+        extern "C" fn noop_provide_service(
             _: *mut c_void,
             _: *const u8,
             _: usize,
             _: *const AbiTypeReport,
-            p: *mut c_void,
-            drop_p: extern "C" fn(*mut c_void),
-        ) -> i32 {
-            drop_p(p);
-            0
+            native_state: *mut c_void,
+            native_drop: Option<extern "C" fn(*mut c_void)>,
+            _: u8,
+            portable_state: *mut c_void,
+            _: Option<PortableDispatchFn>,
+            portable_drop: Option<extern "C" fn(*mut c_void)>,
+        ) -> AbiPubResult {
+            if let Some(f) = native_drop {
+                f(native_state);
+            }
+            if let Some(f) = portable_drop {
+                f(portable_state);
+            }
+            AbiPubResult::ok(NEXT_PUB_ID.fetch_add(1, Ordering::SeqCst))
+        }
+        extern "C" fn noop_unpublish_service(_: *mut c_void, _: u64) -> AbiStatus {
+            AbiStatus::Ok
         }
         extern "C" fn noop_lookup_native(
             _: *mut c_void,
@@ -2947,16 +4271,7 @@ mod tests {
         ) -> i32 {
             -2
         }
-        extern "C" fn noop_provide_portable(
-            _: *mut c_void,
-            _: *const u8,
-            _: usize,
-            _: u8,
-            s: *mut c_void,
-            _: PortableDispatchFn,
-            drop_s: extern "C" fn(*mut c_void),
-        ) -> i32 {
-            drop_s(s);
+        extern "C" fn noop_portable_mask(_: *mut c_void, _: *const u8, _: usize) -> u8 {
             0
         }
         extern "C" fn noop_call_portable(
@@ -2977,6 +4292,7 @@ mod tests {
             _: usize,
             _: u8,
             _: u8,
+            _: u8,
             s: *mut c_void,
             _: EventCallbackFn,
             drop_s: extern "C" fn(*mut c_void),
@@ -2984,10 +4300,14 @@ mod tests {
             drop_s(s);
             0
         }
+        extern "C" fn noop_event_codec_mask(_: *mut c_void, _: *const u8, _: usize) -> u8 {
+            0xFF
+        }
         extern "C" fn noop_emit_event(
             _: *mut c_void,
             _: *const u8,
             _: usize,
+            _: u8,
             _: u8,
             _: *const u8,
             _: usize,
@@ -2999,11 +4319,34 @@ mod tests {
             _: *const u8,
             _: usize,
             _: u8,
+            _: u8,
             _: *const u8,
             _: usize,
         ) -> DynFuture<'static, AbiBytesResult> {
             into_bytes_future(async { AbiBytesResult::Miss })
         }
+        extern "C" fn mock_new_handle(_: *mut c_void) -> AbiHandleResult {
+            AbiHandleResult::ok(NEXT_HANDLE_ID.fetch_add(1, Ordering::SeqCst))
+        }
+        extern "C" fn mock_with_isolated(
+            data: *mut c_void,
+            _: *const u8,
+            _: usize,
+        ) -> AbiDerivedContextResult {
+            AbiDerivedContextResult::ok(mock_clone_host(data))
+        }
+        extern "C" fn mock_with_realms(
+            data: *mut c_void,
+            _: *const AbiRealmMapping,
+            _: usize,
+        ) -> AbiDerivedContextResult {
+            AbiDerivedContextResult::ok(mock_clone_host(data))
+        }
+        extern "C" fn mock_with_child_scope(data: *mut c_void) -> AbiDerivedContextResult {
+            AbiDerivedContextResult::ok(mock_clone_host(data))
+        }
+        extern "C" fn noop_drop_handle(_: *mut c_void, _: u8, _: u64) {}
+        extern "C" fn noop_log(_: *mut c_void, _: u8, _: *const u8, _: usize, _: *const u8, _: usize) {}
         extern "C" fn mock_clone_host(data: *mut c_void) -> *mut c_void {
             if data.is_null() {
                 return core::ptr::null_mut();
@@ -3039,14 +4382,23 @@ mod tests {
             register_effect: noop_reg_eff,
             register_async_effect: noop_reg_async_eff,
             spawn_task: mock_spawn_task,
-            provide_native_service: noop_provide_native,
+            provide_service: noop_provide_service,
+            unpublish_service: noop_unpublish_service,
             lookup_native_service: noop_lookup_native,
-            provide_portable_service: noop_provide_portable,
+            portable_service_codec_mask: noop_portable_mask,
             call_portable_service: noop_call_portable,
             register_event_listener: noop_reg_event,
+            event_codec_mask: noop_event_codec_mask,
             emit_event: noop_emit_event,
             query_event: noop_query_or_waterfall,
             waterfall_event: noop_query_or_waterfall,
+            new_service_realm: mock_new_handle,
+            with_isolated_service: mock_with_isolated,
+            with_service_realms: mock_with_realms,
+            scope: mock_new_handle,
+            with_child_scope: mock_with_child_scope,
+            drop_handle: noop_drop_handle,
+            log: noop_log,
             clone_host: mock_clone_host,
             drop_host: mock_drop_host,
             caller_plugin_id: mock_caller_id,
@@ -3054,6 +4406,163 @@ mod tests {
             container_dir: noop_container_dir,
         };
         &VTABLE
+    }
+
+    #[tokio::test]
+    async fn stabby_handles_unpublish_scope_realm_and_codec_fallback_retry_invariants() {
+        use cordis_plugin_abi::c_abi_v1;
+        use cordis_plugin_abi::stabby_v1::{
+            AbiDerivedContextResult, AbiHostContext, AbiHostVtable, AbiRealmMapping, AbiStatus,
+            into_status_future, stabby::future::DynFuture,
+        };
+        use core::ffi::c_void;
+        use std::sync::Mutex as StdMutex;
+
+        struct TrackingHost {
+            unpublished: StdMutex<Vec<u64>>,
+            dropped_handles: StdMutex<Vec<(u8, u64)>>,
+            emit_codecs: StdMutex<Vec<u8>>,
+        }
+
+        extern "C" fn track_unpublish(data: *mut c_void, pub_id: u64) -> AbiStatus {
+            let h = unsafe { &*(data as *const Arc<TrackingHost>) };
+            h.unpublished.lock().unwrap().push(pub_id);
+            AbiStatus::Ok
+        }
+        extern "C" fn track_drop_handle(data: *mut c_void, kind: u8, id: u64) {
+            let h = unsafe { &*(data as *const Arc<TrackingHost>) };
+            h.dropped_handles.lock().unwrap().push((kind, id));
+        }
+        extern "C" fn dynamic_event_mask(data: *mut c_void, _: *const u8, _: usize) -> u8 {
+            let h = unsafe { &*(data as *const Arc<TrackingHost>) };
+            if h.emit_codecs.lock().unwrap().is_empty() {
+                c_abi_v1::CODEC_BIT_POSTCARD | c_abi_v1::CODEC_BIT_JSON
+            } else {
+                c_abi_v1::CODEC_BIT_JSON
+            }
+        }
+        extern "C" fn retry_emit_event(
+            data: *mut c_void,
+            _: *const u8,
+            _: usize,
+            _: u8,
+            codec: u8,
+            _: *const u8,
+            _: usize,
+        ) -> DynFuture<'static, AbiStatus> {
+            let h = unsafe { &*(data as *const Arc<TrackingHost>) };
+            let mut seen = h.emit_codecs.lock().unwrap();
+            let first = seen.is_empty();
+            seen.push(codec);
+            drop(seen);
+            if first {
+                into_status_future(async {
+                    AbiStatus::err(
+                        c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED,
+                        "bucket narrowed concurrently",
+                    )
+                })
+            } else {
+                into_status_future(async { AbiStatus::Ok })
+            }
+        }
+        extern "C" fn clone_tracking(data: *mut c_void) -> *mut c_void {
+            let h = unsafe { &*(data as *const Arc<TrackingHost>) };
+            Box::into_raw(Box::new(Arc::clone(h))) as *mut c_void
+        }
+        extern "C" fn drop_tracking(data: *mut c_void) {
+            if !data.is_null() {
+                unsafe { drop(Box::from_raw(data as *mut Arc<TrackingHost>)) };
+            }
+        }
+        extern "C" fn track_with_realms(
+            data: *mut c_void,
+            _: *const AbiRealmMapping,
+            _: usize,
+        ) -> AbiDerivedContextResult {
+            AbiDerivedContextResult::ok(clone_tracking(data))
+        }
+
+        let base = make_mock_host_vtable();
+        let vtable = Box::leak(Box::new(AbiHostVtable {
+            unpublish_service: track_unpublish,
+            drop_handle: track_drop_handle,
+            event_codec_mask: dynamic_event_mask,
+            emit_event: retry_emit_event,
+            with_service_realms: track_with_realms,
+            clone_host: clone_tracking,
+            drop_host: drop_tracking,
+            ..*base
+        }));
+
+        let tracker = Arc::new(TrackingHost {
+            unpublished: StdMutex::new(Vec::new()),
+            dropped_handles: StdMutex::new(Vec::new()),
+            emit_codecs: StdMutex::new(Vec::new()),
+        });
+        let host = AbiHostContext {
+            host_data: Box::into_raw(Box::new(Arc::clone(&tracker))) as *mut c_void,
+            vtable: vtable as *const AbiHostVtable,
+        };
+        let ctx = Context::from_stabby(host);
+
+        let realm = ctx.new_service_realm();
+        let realm_id = realm.handle_id().expect("stabby realm handle");
+        assert_ne!(realm_id, 0);
+        let child_ctx = ctx
+            .with_service_realms([("demo.svc", realm.clone())])
+            .expect("with_service_realms should succeed");
+        let scope = child_ctx.scope();
+        let scope_id = scope.handle_id().expect("stabby scope handle");
+        assert_ne!(scope_id, 0);
+        drop(realm);
+        drop(scope);
+        assert_eq!(
+            *tracker.dropped_handles.lock().unwrap(),
+            vec![
+                (c_abi_v1::HANDLE_KIND_SERVICE_REALM, realm_id),
+                (c_abi_v1::HANDLE_KIND_SCOPE, scope_id),
+            ]
+        );
+
+        #[derive(Clone)]
+        struct MockSvc;
+        #[cfg(feature = "host-static")]
+        impl cordis_core::Service for MockSvc {
+            const NAME: &'static str = "test.stabby.unpublish";
+        }
+        impl CordisServiceContract for MockSvc {
+            const SERVICE_NAME: &'static str = "test.stabby.unpublish";
+            const ABI_REPORT: &'static AbiTypeReport =
+                <u8 as cordis_plugin_abi::stabby_v1::stabby::abi::IStable>::REPORT;
+            fn into_native_endpoint(self) -> (*mut c_void, extern "C" fn(*mut c_void)) {
+                extern "C" fn noop_drop(_: *mut c_void) {}
+                (core::ptr::null_mut(), noop_drop)
+            }
+            unsafe fn from_native_endpoint(
+                _: cordis_plugin_abi::stabby_v1::AbiNativeServiceLease,
+            ) -> Self {
+                MockSvc
+            }
+        }
+        let pub_handle = ctx.provide(MockSvc).expect("stabby provide");
+        let pub_id = pub_handle.pub_id().expect("pub_id");
+        pub_handle.remove().expect("unpublish_service");
+        assert_eq!(*tracker.unpublished.lock().unwrap(), vec![pub_id]);
+
+        struct TestEv;
+        impl event::Event for TestEv {
+            const NAME: &'static str = "test.event.codec_retry";
+            type Args = String;
+            type Output = ();
+        }
+        ctx.emit_event::<TestEv>(false, "hello".to_owned())
+            .await
+            .expect("single codec fallback retry should succeed");
+        assert_eq!(
+            *tracker.emit_codecs.lock().unwrap(),
+            vec![c_abi_v1::CODEC_POSTCARD, c_abi_v1::CODEC_JSON]
+        );
     }
 
     #[tokio::test]
@@ -3065,14 +4574,12 @@ mod tests {
             }
         }
 
-        // Dropping a pending CatchPanicFuture whose inner future panics on Drop must not unwind.
         let pending_bomb = crate::__private::CatchPanicFuture::new(async {
             let _bomb = DropBomb;
             std::future::pending::<()>().await;
         });
         drop(pending_bomb);
 
-        // Panicking with a payload whose own Drop panics must not abort or unwind.
         struct PanickingPayload;
         impl Drop for PanickingPayload {
             fn drop(&mut self) {
@@ -3098,10 +4605,7 @@ mod tests {
             }
         }
 
-        let host = AbiHostContext {
-            host_data: core::ptr::null_mut(),
-            vtable: core::ptr::null(),
-        };
+        let host = AbiHostContext::NULL;
         let status = crate::__private::run_stabby_apply::<PanickingConfig, _, _>(
             host,
             core::ptr::null(),
@@ -3124,7 +4628,6 @@ mod tests {
         extern "C" fn deny_all(_: *mut core::ffi::c_void, _: *const u8, _: usize) -> i32 {
             0
         }
-        // Without clone_host/drop_host, OwnedHostPermissionCheck::capture_current returns None.
         let bare = unsafe {
             crate::permissions::RawHostPermissionCheck::new(
                 core::ptr::dangling_mut::<core::ffi::c_void>(),
@@ -3136,7 +4639,6 @@ mod tests {
         })
         .await;
 
-        // With AbiHostContext, require_caller_permission propagates the real caller plugin ID.
         let drops = Arc::new(AtomicUsize::new(0));
         let host = AbiHostContext {
             host_data: Box::into_raw(Box::new(Arc::clone(&drops))) as *mut core::ffi::c_void,
@@ -3163,16 +4665,14 @@ mod tests {
         })
         .await;
         drop(host);
-        // Both the owned clone and the original host handle must have been dropped.
         assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn provide_on_stabby_scopes_host_permission_check_outside_apply() {
         use cordis_plugin_abi::stabby_v1::{AbiHostContext, AbiNativeServiceLease, AbiTypeReport};
         use core::ffi::c_void;
-        use parking_lot::Mutex;
+        use std::sync::Mutex as StdMutex;
 
         let drops = Arc::new(AtomicUsize::new(0));
         let host = AbiHostContext {
@@ -3180,7 +4680,6 @@ mod tests {
             vtable: make_mock_host_vtable(),
         };
 
-        // 1. Direct sync scoping via `with_host_permission_check_sync` outside `run_stabby_apply`.
         let raw = unsafe { crate::permissions::RawHostPermissionCheck::from_host(&host) }
             .expect("from_host should succeed");
         let sync_owned = crate::permissions::with_host_permission_check_sync(raw, || {
@@ -3193,13 +4692,11 @@ mod tests {
         .expect("capture_current should succeed inside with_host_permission_check_sync");
         drop(sync_owned);
 
-        // 2. `Context::provide` on `ContextBackend::Stabby` called from a spawned task
-        //    outside `run_stabby_apply` must scope the host permission checker around
-        //    `into_native_endpoint()`.
         #[derive(Clone)]
         struct CapturingSvc {
-            captured: Arc<Mutex<Option<crate::permissions::OwnedHostPermissionCheck>>>,
+            captured: Arc<StdMutex<Option<crate::permissions::OwnedHostPermissionCheck>>>,
         }
+        #[cfg(feature = "host-static")]
         impl cordis_core::Service for CapturingSvc {
             const NAME: &'static str = "test.stabby.capture_perm";
         }
@@ -3210,7 +4707,7 @@ mod tests {
             fn into_native_endpoint(self) -> (*mut c_void, extern "C" fn(*mut c_void)) {
                 extern "C" fn noop_drop(_: *mut c_void) {}
                 let owned = crate::permissions::OwnedHostPermissionCheck::capture_current();
-                *self.captured.lock() = owned;
+                *self.captured.lock().unwrap() = owned;
                 (core::ptr::null_mut(), noop_drop)
             }
             unsafe fn from_native_endpoint(_: AbiNativeServiceLease) -> Self {
@@ -3218,7 +4715,7 @@ mod tests {
             }
         }
 
-        let captured = Arc::new(Mutex::new(None));
+        let captured = Arc::new(StdMutex::new(None));
         let ctx = Context::from_stabby(host);
         let svc = CapturingSvc {
             captured: Arc::clone(&captured),
@@ -3231,6 +4728,7 @@ mod tests {
 
         let owned = captured
             .lock()
+            .unwrap()
             .take()
             .expect("into_native_endpoint must capture OwnedHostPermissionCheck outside apply");
         crate::permissions::with_host_permission_check_sync(owned.raw(), || {
@@ -3239,8 +4737,9 @@ mod tests {
         });
         drop(owned);
 
-        // Drops: 1 (sync_owned) + 1 (ctx's host dropped in spawned task) + 1 (owned) = 3.
-        assert_eq!(drops.load(Ordering::SeqCst), 3);
+        // 4 balanced drops: ctx, provide's scoped host clone, captured owned check,
+        // and the returned ServicePublicationHandle's host clone.
+        assert_eq!(drops.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]
@@ -3254,22 +4753,19 @@ mod tests {
         };
         let ctx = Context::from_stabby(host);
         let handle = ctx
-            .spawn_task(async {
-                std::future::pending::<u32>().await
-            })
+            .spawn_task(async { std::future::pending::<u32>().await })
             .expect("spawn_task should succeed");
         handle.abort();
         assert_eq!(handle.join().await, None);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn stabby_spawn_task_contains_output_drop_panic_when_receiver_dropped() {
         use cordis_plugin_abi::stabby_v1::{
             AbiHostContext, AbiHostVtable, AbiStatus, stabby::future::DynFuture,
         };
         use core::ffi::c_void;
-        use parking_lot::Mutex;
+        use std::sync::Mutex as StdMutex;
 
         struct PanickingOutput;
         impl Drop for PanickingOutput {
@@ -3279,7 +4775,7 @@ mod tests {
         }
 
         struct CaptureHost {
-            tx: Mutex<Option<tokio::sync::oneshot::Sender<DynFuture<'static, AbiStatus>>>>,
+            tx: StdMutex<Option<tokio::sync::oneshot::Sender<DynFuture<'static, AbiStatus>>>>,
         }
 
         extern "C" fn capture_spawn_task(
@@ -3287,7 +4783,7 @@ mod tests {
             fut: DynFuture<'static, AbiStatus>,
         ) -> i32 {
             let host = unsafe { &*(data as *const CaptureHost) };
-            if let Some(tx) = host.tx.lock().take() {
+            if let Some(tx) = host.tx.lock().unwrap().take() {
                 let _ = tx.send(fut);
             }
             cordis_plugin_abi::c_abi_v1::STATUS_OK
@@ -3301,22 +4797,9 @@ mod tests {
 
         let base = make_mock_host_vtable();
         let vtable = Box::leak(Box::new(AbiHostVtable {
-            register_effect: base.register_effect,
-            register_async_effect: base.register_async_effect,
             spawn_task: capture_spawn_task,
-            provide_native_service: base.provide_native_service,
-            lookup_native_service: base.lookup_native_service,
-            provide_portable_service: base.provide_portable_service,
-            call_portable_service: base.call_portable_service,
-            register_event_listener: base.register_event_listener,
-            emit_event: base.emit_event,
-            query_event: base.query_event,
-            waterfall_event: base.waterfall_event,
-            clone_host: base.clone_host,
             drop_host: drop_capture_host,
-            caller_plugin_id: base.caller_plugin_id,
-            caller_has_permission: base.caller_has_permission,
-            container_dir: base.container_dir,
+            ..*base
         }));
 
         let (fut_tx, fut_rx) = tokio::sync::oneshot::channel();
@@ -3324,7 +4807,7 @@ mod tests {
 
         let host = AbiHostContext {
             host_data: Box::into_raw(Box::new(CaptureHost {
-                tx: Mutex::new(Some(fut_tx)),
+                tx: StdMutex::new(Some(fut_tx)),
             })) as *mut c_void,
             vtable: vtable as *const AbiHostVtable,
         };
@@ -3336,8 +4819,6 @@ mod tests {
             })
             .expect("spawn_task should succeed");
 
-        // Drop the TaskHandle before the task finishes so `tx.send(Some(val))` fails
-        // and drops `PanickingOutput` inside the task.
         drop(handle);
         let _ = gate_tx.send(());
 
@@ -3356,6 +4837,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "host-static")]
     #[test]
     fn provide_propagates_native_bridge_error_and_rolls_back() {
         use cordis_plugin_abi::core_bridge::{NativeBridgeOps, NativeBridgeService};
@@ -3393,6 +4875,7 @@ mod tests {
                 _: &str,
                 _: u8,
                 _: u8,
+                _: u8,
                 state: *mut c_void,
                 _: EventCallbackFn,
                 drop_fn: extern "C" fn(*mut c_void),
@@ -3405,6 +4888,7 @@ mod tests {
                 _: &cordis_core::Context,
                 _: &str,
                 _: bool,
+                _: u8,
                 _: Vec<u8>,
             ) -> DynFuture<'static, AbiStatus> {
                 into_status_future(async { AbiStatus::Ok })
@@ -3414,6 +4898,7 @@ mod tests {
                 _: &cordis_core::Context,
                 _: &str,
                 _: bool,
+                _: u8,
                 _: Vec<u8>,
             ) -> DynFuture<'static, AbiBytesResult> {
                 into_bytes_future(async { AbiBytesResult::Miss })
@@ -3423,6 +4908,7 @@ mod tests {
                 _: &cordis_core::Context,
                 _: &str,
                 _: bool,
+                _: u8,
                 _: Vec<u8>,
             ) -> DynFuture<'static, AbiBytesResult> {
                 into_bytes_future(async { AbiBytesResult::Miss })
@@ -3461,11 +4947,9 @@ mod tests {
             matches!(err, ServiceError::Bridge(ref msg) if msg.contains("simulated native bridge conflict")),
             "unexpected error: {err:?}"
         );
-        // Static publication must have been rolled back when bridging failed.
         assert!(sdk_ctx.try_service::<DummySvc>().is_none());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn stabby_prepare_and_apply_reject_null_ptr_with_nonzero_len() {
         use cordis_plugin_abi::stabby_v1::{AbiHostContext, AbiStatus};
@@ -3487,16 +4971,12 @@ mod tests {
             other => panic!("expected config-invalid error, got {other:?}"),
         }
 
-        // Zero length with null pointer still treats config as `null`.
         assert!(matches!(
             __private::run_stabby_prepare::<()>(core::ptr::null(), 0),
             AbiStatus::Ok
         ));
 
-        let dummy_host = AbiHostContext {
-            host_data: core::ptr::null_mut(),
-            vtable: core::ptr::null(),
-        };
+        let dummy_host = AbiHostContext::NULL;
         let apply_fut = __private::run_stabby_apply::<EmptyCfg, _, _>(
             dummy_host,
             core::ptr::null(),
@@ -3519,8 +4999,6 @@ mod tests {
 
     #[test]
     fn abi_owned_vec_misaligned_pointer_drop_is_safe_noop() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         static DROP_CALLED: AtomicBool = AtomicBool::new(false);
         extern "C" fn track_drop_all(_ptr: *mut u64, _len: usize, _cap: usize) {
             DROP_CALLED.store(true, Ordering::SeqCst);
@@ -3529,11 +5007,9 @@ mod tests {
         let misaligned = core::ptr::without_provenance_mut::<u64>(1);
         assert!(!misaligned.is_aligned());
 
-        // Direct drop helpers must ignore misaligned pointers without calling Vec::from_raw_parts.
         drop_abi_owned_vec_all::<u64>(misaligned, 1, 1);
         drop_abi_owned_vec_buf::<u64>(misaligned, 1);
 
-        // Dropping an AbiOwnedVec with a misaligned pointer must not invoke drop_all_fn or UB.
         DROP_CALLED.store(false, Ordering::SeqCst);
         let bad_vec = AbiOwnedVec {
             ptr: misaligned,

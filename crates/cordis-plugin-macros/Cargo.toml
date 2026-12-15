@@ -13,6 +13,7 @@ proc-macro = true
 
 [features]
 default = []
+host-static = []
 cdylib-export = []
 wasm-component = []
 

@@ -29,6 +29,7 @@ struct PluginArgs {
     permissions: Vec<LitStr>,
     locales: Option<LitStr>,
     export: Option<bool>,
+    safe_unload: Option<bool>,
 }
 
 impl Parse for PluginArgs {
@@ -41,6 +42,7 @@ impl Parse for PluginArgs {
         let mut seen_permissions = false;
         let mut locales = None;
         let mut export = None;
+        let mut safe_unload = None;
 
         while !input.is_empty() {
             let key: Ident = input.parse()?;
@@ -57,6 +59,20 @@ impl Parse for PluginArgs {
                     export = Some(lit.value);
                 } else {
                     export = Some(true);
+                }
+            } else if key == "safe_unload" {
+                if safe_unload.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        key,
+                        "duplicate `#[cordis_plugin]` attribute argument `safe_unload`",
+                    ));
+                }
+                if input.peek(Token![=]) {
+                    input.parse::<Token![=]>()?;
+                    let lit: syn::LitBool = input.parse()?;
+                    safe_unload = Some(lit.value);
+                } else {
+                    safe_unload = Some(true);
                 }
             } else {
                 input.parse::<Token![=]>()?;
@@ -131,6 +147,7 @@ impl Parse for PluginArgs {
             permissions,
             locales,
             export,
+            safe_unload,
         })
     }
 }
@@ -481,6 +498,10 @@ fn expand_cordis_plugin(
         }
     };
 
+    let abi_flags_expr = match args.safe_unload {
+        Some(false) => quote! { 0u32 },
+        Some(true) | None => quote! { ::cordis_plugin_sdk::__private::default_abi_plugin_flags() },
+    };
     let stabby_export_mod_ident = format_ident!("__cordis_stabby_export_{}", fn_ident);
     let stabby_cfg_alias_ident = format_ident!("__cordis_stabby_cfg_{}", fn_ident);
     let stabby_export_tokens = if should_export {
@@ -531,6 +552,7 @@ fn expand_cordis_plugin(
                     #(#inject_stabby_pushes)*
                     ::cordis_plugin_sdk::__private::cordis_plugin_abi::stabby_v1::AbiPluginDescriptor {
                         abi_version: ::cordis_plugin_sdk::__private::cordis_plugin_abi::stabby_v1::ABI_VERSION,
+                        flags: #abi_flags_expr,
                         name: stabby::string::String::from(::std::string::String::from(#plugin_name)),
                         inject,
                         prepare: __cordis_prepare,
@@ -600,6 +622,51 @@ fn expand_cordis_plugin(
         quote! {}
     };
 
+    let core_plugin_impl = if cfg!(feature = "host-static") {
+        quote! {
+            impl ::cordis_plugin_sdk::__private::cordis_core::Plugin for #struct_ident {
+                type Config = #config_type_tokens;
+                type Input = #config_type_tokens;
+                type PrepareError = ::cordis_plugin_sdk::ConfigError;
+                type ApplyError = ::cordis_plugin_sdk::PluginError;
+
+                fn name(&self) -> ::std::borrow::Cow<'_, str> {
+                    ::std::borrow::Cow::Borrowed(#plugin_name)
+                }
+
+                fn inject(&self) -> ::cordis_plugin_sdk::__private::cordis_core::InjectSpec {
+                    let mut spec = ::cordis_plugin_sdk::__private::cordis_core::InjectSpec::none();
+                    #(#inject_calls)*
+                    spec
+                }
+
+                fn prepare(
+                    &self,
+                    config: Self::Config,
+                ) -> ::core::result::Result<Self::Input, Self::PrepareError> {
+                    #prepare_body
+                }
+
+                fn apply(
+                    &self,
+                    ctx: ::cordis_plugin_sdk::__private::cordis_core::Context,
+                    input: &Self::Input,
+                ) -> impl ::core::future::Future<
+                    Output = ::core::result::Result<(), Self::ApplyError>,
+                > + Send {
+                    let input = input.clone();
+                    async move {
+                        let sdk_ctx = ::cordis_plugin_sdk::Context::from_core(ctx);
+                        let result = #apply_call;
+                        result.map_err(::core::convert::Into::into)
+                    }
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
+
     Ok(quote! {
         #(#doc_attrs)*
         #[allow(non_camel_case_types)]
@@ -615,44 +682,7 @@ fn expand_cordis_plugin(
 
         #inner_func
 
-        impl ::cordis_plugin_sdk::__private::cordis_core::Plugin for #struct_ident {
-            type Config = #config_type_tokens;
-            type Input = #config_type_tokens;
-            type PrepareError = ::cordis_plugin_sdk::ConfigError;
-            type ApplyError = ::cordis_plugin_sdk::PluginError;
-
-            fn name(&self) -> ::std::borrow::Cow<'_, str> {
-                ::std::borrow::Cow::Borrowed(#plugin_name)
-            }
-
-            fn inject(&self) -> ::cordis_plugin_sdk::__private::cordis_core::InjectSpec {
-                let mut spec = ::cordis_plugin_sdk::__private::cordis_core::InjectSpec::none();
-                #(#inject_calls)*
-                spec
-            }
-
-            fn prepare(
-                &self,
-                config: Self::Config,
-            ) -> ::core::result::Result<Self::Input, Self::PrepareError> {
-                #prepare_body
-            }
-
-            fn apply(
-                &self,
-                ctx: ::cordis_plugin_sdk::__private::cordis_core::Context,
-                input: &Self::Input,
-            ) -> impl ::core::future::Future<
-                Output = ::core::result::Result<(), Self::ApplyError>,
-            > + Send {
-                let input = input.clone();
-                async move {
-                    let sdk_ctx = ::cordis_plugin_sdk::Context::from_core(ctx);
-                    let result = #apply_call;
-                    result.map_err(::core::convert::Into::into)
-                }
-            }
-        }
+        #core_plugin_impl
 
         #wasm_export_tokens
         #stabby_export_tokens
@@ -1699,38 +1729,56 @@ fn expand_cordis_data(item: Item) -> syn::Result<proc_macro2::TokenStream> {
 struct ServiceArgs {
     name: LitStr,
     service_struct: Option<Ident>,
+    portable: bool,
 }
 
 impl Parse for ServiceArgs {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mut name = None;
         let mut service_struct = None;
+        let mut portable: Option<bool> = None;
 
         while !input.is_empty() {
             let key: Ident = input.parse()?;
-            input.parse::<Token![=]>()?;
-
-            if key == "name" {
-                if name.is_some() {
+            if key == "portable" {
+                if portable.is_some() {
                     return Err(syn::Error::new_spanned(
                         key,
-                        "duplicate `#[cordis_service]` attribute argument `name`",
+                        "duplicate `#[cordis_service]` attribute argument `portable`",
                     ));
                 }
-                name = Some(input.parse::<LitStr>()?);
-            } else if key == "service_struct" {
-                if service_struct.is_some() {
-                    return Err(syn::Error::new_spanned(
-                        key,
-                        "duplicate `#[cordis_service]` attribute argument `service_struct`",
-                    ));
+                if input.peek(Token![=]) {
+                    input.parse::<Token![=]>()?;
+                    let lit: syn::LitBool = input.parse()?;
+                    portable = Some(lit.value);
+                } else {
+                    portable = Some(true);
                 }
-                service_struct = Some(input.parse::<Ident>()?);
             } else {
-                return Err(syn::Error::new_spanned(
-                    key,
-                    "unsupported `#[cordis_service]` attribute argument; expected `name` or `service_struct`",
-                ));
+                input.parse::<Token![=]>()?;
+
+                if key == "name" {
+                    if name.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            key,
+                            "duplicate `#[cordis_service]` attribute argument `name`",
+                        ));
+                    }
+                    name = Some(input.parse::<LitStr>()?);
+                } else if key == "service_struct" {
+                    if service_struct.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            key,
+                            "duplicate `#[cordis_service]` attribute argument `service_struct`",
+                        ));
+                    }
+                    service_struct = Some(input.parse::<Ident>()?);
+                } else {
+                    return Err(syn::Error::new_spanned(
+                        key,
+                        "unsupported `#[cordis_service]` attribute argument; expected `name`, `service_struct`, or `portable`",
+                    ));
+                }
             }
 
             if !input.is_empty() {
@@ -1748,6 +1796,7 @@ impl Parse for ServiceArgs {
         Ok(Self {
             name,
             service_struct,
+            portable: portable.unwrap_or(false),
         })
     }
 }
@@ -1909,6 +1958,157 @@ fn expand_cordis_service(
         trait_name_clean.to_uppercase()
     );
     let service_name = args.name.value();
+    let is_portable = args.portable;
+    let portable_codec_mask = if is_portable {
+        quote! { ::cordis_plugin_sdk::__private::cordis_plugin_abi::c_abi_v1::CODEC_MASK_ALL_RUST }
+    } else {
+        quote! { 0u8 }
+    };
+    let core_service_impl = if cfg!(feature = "host-static") {
+        quote! {
+            impl ::cordis_plugin_sdk::__private::cordis_core::Service for #service_ident {
+                const NAME: &'static str = #service_name;
+            }
+        }
+    } else {
+        quote! {}
+    };
+    let into_portable_endpoint_body = if is_portable {
+        quote! {
+            extern "C" fn __cordis_portable_dispatch(
+                state: *mut ::core::ffi::c_void,
+                codec: u8,
+                method_ptr: *const u8,
+                method_len: usize,
+                payload_ptr: *const u8,
+                payload_len: usize,
+            ) -> ::cordis_plugin_sdk::__private::stabby::future::DynFuture<
+                'static,
+                ::cordis_plugin_sdk::__private::cordis_plugin_abi::stabby_v1::AbiBytesResult,
+            > {
+                use ::cordis_plugin_sdk::__private::cordis_plugin_abi::stabby_v1::{
+                    AbiBytesResult, AbiOwnedBytes, into_bytes_future,
+                };
+                match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                    if state.is_null() {
+                        return into_bytes_future(async {
+                            AbiBytesResult::Err {
+                                code: "cordis/portable-dispatch".to_owned().into(),
+                                message: "null portable service state".to_owned().into(),
+                            }
+                        });
+                    }
+                    let Some(wire_codec) = ::cordis_plugin_sdk::WireCodec::from_abi_tag(codec) else {
+                        return into_bytes_future(async move {
+                            AbiBytesResult::Err {
+                                code: "cordis/codec-unsupported".to_owned().into(),
+                                message: ::std::format!("unsupported portable codec tag: {codec}").into(),
+                            }
+                        });
+                    };
+                    if method_len > isize::MAX as usize || (method_len > 0 && method_ptr.is_null()) {
+                        return into_bytes_future(async {
+                            AbiBytesResult::Err {
+                                code: "cordis/invalid-slice".to_owned().into(),
+                                message: "invalid portable method slice".to_owned().into(),
+                            }
+                        });
+                    }
+                    if payload_len > isize::MAX as usize || (payload_len > 0 && payload_ptr.is_null()) {
+                        return into_bytes_future(async {
+                            AbiBytesResult::Err {
+                                code: "cordis/invalid-slice".to_owned().into(),
+                                message: "invalid portable payload slice".to_owned().into(),
+                            }
+                        });
+                    }
+                    let method_bytes = if method_len == 0 {
+                        &[][..]
+                    } else {
+                        unsafe { ::core::slice::from_raw_parts(method_ptr, method_len) }
+                    };
+                    let Ok(method_str) = ::core::str::from_utf8(method_bytes) else {
+                        return into_bytes_future(async {
+                            AbiBytesResult::Err {
+                                code: "cordis/invalid-utf8".to_owned().into(),
+                                message: "portable method name is not valid UTF-8".to_owned().into(),
+                            }
+                        });
+                    };
+                    let method = method_str.to_owned();
+                    let payload = if payload_len == 0 {
+                        ::std::vec::Vec::new()
+                    } else {
+                        unsafe { ::core::slice::from_raw_parts(payload_ptr, payload_len) }.to_vec()
+                    };
+                    let svc = unsafe { &*(state as *const #service_ident) }.clone();
+                    let caught = ::cordis_plugin_sdk::__private::CatchPanicFuture::new(async move {
+                        svc.dispatch_portable(&method, wire_codec, &payload).await
+                    });
+                    into_bytes_future(async move {
+                        match caught.await {
+                            ::core::result::Result::Ok(::core::result::Result::Ok(out_bytes)) => {
+                                let owned = if matches!(wire_codec, ::cordis_plugin_sdk::WireCodec::Rkyv) {
+                                    AbiOwnedBytes::from_slice_aligned_16(&out_bytes)
+                                } else {
+                                    AbiOwnedBytes::from_vec(out_bytes)
+                                };
+                                AbiBytesResult::Ok {
+                                    codec,
+                                    payload: owned,
+                                }
+                            }
+                            ::core::result::Result::Ok(::core::result::Result::Err(err)) => {
+                                AbiBytesResult::Err {
+                                    code: err
+                                        .code
+                                        .unwrap_or_else(|| "cordis/portable-error".to_owned())
+                                        .into(),
+                                    message: err.message.into(),
+                                }
+                            }
+                            ::core::result::Result::Err(diag) => AbiBytesResult::Panicked {
+                                diagnostic: diag.into(),
+                            },
+                        }
+                    })
+                })) {
+                    ::core::result::Result::Ok(fut) => fut,
+                    ::core::result::Result::Err(payload) => {
+                        let diag = ::cordis_plugin_sdk::__private::normalize_and_drop_panic(payload);
+                        into_bytes_future(async move {
+                            AbiBytesResult::Panicked {
+                                diagnostic: diag.into(),
+                            }
+                        })
+                    }
+                }
+            }
+
+            extern "C" fn __cordis_portable_drop(state: *mut ::core::ffi::c_void) {
+                if let ::core::result::Result::Err(payload) =
+                    ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
+                        if !state.is_null() {
+                            unsafe {
+                                drop(::std::boxed::Box::from_raw(state as *mut #service_ident));
+                            }
+                        }
+                    }))
+                {
+                    ::cordis_plugin_sdk::__private::drop_panic_payload(payload);
+                }
+            }
+
+            let raw = ::std::boxed::Box::into_raw(::std::boxed::Box::new(self))
+                as *mut ::core::ffi::c_void;
+            ::core::option::Option::Some((raw, __cordis_portable_dispatch, __cordis_portable_drop))
+        }
+    } else {
+        quote! {
+            let _ = self;
+            ::core::option::Option::None
+        }
+    };
 
     let mut clean_trait = tr.clone();
     let mut erased_methods = Vec::new();
@@ -2868,12 +3068,29 @@ fn expand_cordis_service(
             #(#wrapper_methods)*
         }
 
-        impl ::cordis_plugin_sdk::__private::cordis_core::Service for #service_ident {
-            const NAME: &'static str = #service_name;
-        }
+        #core_service_impl
 
         impl ::cordis_plugin_sdk::CordisServiceContract for #service_ident {
             const SERVICE_NAME: &'static str = #service_name;
+            const PORTABLE_ENABLED: bool = #is_portable;
+            const PORTABLE_CODEC_MASK: u8 = #portable_codec_mask;
+
+            fn from_portable_transport_contract(
+                transport: ::std::sync::Arc<dyn ::cordis_plugin_sdk::PortableTransport>,
+            ) -> ::core::option::Option<Self> {
+                ::core::option::Option::Some(Self::from_portable_transport(transport))
+            }
+
+            #[cfg(not(target_arch = "wasm32"))]
+            fn into_portable_endpoint(
+                self,
+            ) -> ::core::option::Option<(
+                *mut ::core::ffi::c_void,
+                ::cordis_plugin_sdk::__private::cordis_plugin_abi::stabby_v1::PortableDispatchFn,
+                extern "C" fn(*mut ::core::ffi::c_void),
+            )> {
+                #into_portable_endpoint_body
+            }
             #[cfg(not(target_arch = "wasm32"))]
             const ABI_REPORT: &'static ::cordis_plugin_sdk::AbiTypeReport = &const {
                 ::cordis_plugin_sdk::abi_report::struct_report(

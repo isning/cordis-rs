@@ -6,7 +6,8 @@
 //!
 //! 1. [`stabby_v1`] (non-wasm): `stabby`-checked Rust-to-Rust `cdylib` ABI
 //!    with runtime layout canary verification, host-driven `DynFuture` async
-//!    execution, zero-serialization `NativeAbi` service handles, and panic
+//!    execution, zero-serialization `NativeAbi` service handles, atomic
+//!    multi-lane publication, lease-guarded `AbiOwnedBytes`, and panic
 //!    containment.
 //! 2. [`c_abi_v1`] (all targets, including `wasm32` and C shared libraries):
 //!    minimal `extern "C"` thin-waist protocol (`cordis_alloc`, `cordis_free`,
@@ -70,6 +71,58 @@ pub mod c_abi_v1 {
     /// Compact universal binary wire codec (`postcard`).
     pub const CODEC_POSTCARD: u8 = 4;
 
+    /// Codec capability bit for `rkyv`.
+    pub const CODEC_BIT_RKYV: u8 = 1 << 0;
+    /// Codec capability bit for `CBOR`.
+    pub const CODEC_BIT_CBOR: u8 = 1 << 1;
+    /// Codec capability bit for `JSON`.
+    pub const CODEC_BIT_JSON: u8 = 1 << 2;
+    /// Codec capability bit for `postcard`.
+    pub const CODEC_BIT_POSTCARD: u8 = 1 << 3;
+    /// Bitmask for all four Rust-supported portable codecs.
+    pub const CODEC_MASK_ALL_RUST: u8 =
+        CODEC_BIT_RKYV | CODEC_BIT_CBOR | CODEC_BIT_JSON | CODEC_BIT_POSTCARD;
+    /// Bitmask for universal polyglot codecs (`CBOR | JSON`).
+    pub const CODEC_MASK_POLYGLOT: u8 = CODEC_BIT_CBOR | CODEC_BIT_JSON;
+
+    /// Converts a wire codec tag (`CODEC_*`) to its single-bit capability mask (`CODEC_BIT_*`).
+    #[must_use]
+    pub const fn codec_to_bit(codec: u8) -> u8 {
+        match codec {
+            CODEC_RKYV => CODEC_BIT_RKYV,
+            CODEC_CBOR => CODEC_BIT_CBOR,
+            CODEC_JSON => CODEC_BIT_JSON,
+            CODEC_POSTCARD => CODEC_BIT_POSTCARD,
+            _ => 0,
+        }
+    }
+
+    /// Role constant for `Observer` event listeners.
+    pub const ROLE_OBSERVER: u8 = 0;
+    /// Role constant for `Responder` event listeners.
+    pub const ROLE_RESPONDER: u8 = 1;
+    /// Role constant for `Mapper` event listeners.
+    pub const ROLE_MAPPER: u8 = 2;
+    /// Role constant for `Around` event listeners.
+    pub const ROLE_AROUND: u8 = 3;
+
+    /// Listener flag bit for global listeners.
+    pub const LISTENER_FLAG_GLOBAL: u8 = 1 << 0;
+    /// Listener flag bit for prepended listeners.
+    pub const LISTENER_FLAG_PREPEND: u8 = 1 << 1;
+    /// Listener flag bit for single-fire (`once`) listeners.
+    pub const LISTENER_FLAG_ONCE: u8 = 1 << 2;
+
+    /// Handle kind tag for `ServiceRealm` handles in `AbiHostVtable::drop_handle`.
+    pub const HANDLE_KIND_SERVICE_REALM: u8 = 1;
+    /// Handle kind tag for `Scope` handles in `AbiHostVtable::drop_handle`.
+    pub const HANDLE_KIND_SCOPE: u8 = 2;
+
+    /// Canonical error code returned when an event bucket's codec mask narrowed
+    /// concurrently between `event_codec_mask` and dispatch (triggering a single
+    /// `CBOR`/`JSON` fallback retry in the SDK).
+    pub const ERR_CODE_EVENT_CODEC_CHANGED: &str = "cordis/event-codec-changed";
+
     /// Status code indicating success.
     pub const STATUS_OK: i32 = 0;
     /// Status code indicating a malformed request or buffer.
@@ -82,11 +135,12 @@ pub mod c_abi_v1 {
     pub const STATUS_INTERNAL_ERROR: i32 = -4;
 }
 
-/// `stabby`-verified native Rust `cdylib` ABI v1.
+/// `stabby`-verified native Rust `cdylib` ABI.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod stabby_v1 {
     use core::ffi::c_void;
     use core::future::Future;
+    use core::ops::Deref;
     use core::pin::Pin;
     use core::task::{Context as TaskContext, Poll};
 
@@ -215,11 +269,282 @@ pub mod stabby_v1 {
     /// native service contract verification across `cdylib` boundaries.
     pub use stabby::abi::report::TypeReport as AbiTypeReport;
 
-    /// Current `stabby` plugin ABI version.
-    pub const ABI_VERSION: u32 = 1;
+    /// Current `stabby` plugin ABI version (bumped in Phase 2A for `AbiOwnedBytes`,
+    /// `AbiPluginDescriptor::flags`, atomic `provide_service`, event codec
+    /// negotiation, and cross-ABI `Scope`/`ServiceRealm` handles).
+    pub const ABI_VERSION: u32 = 2;
+
+    /// Plugin descriptor flag indicating the plugin was built against a shared
+    /// `std` runtime and passed the zero-TLS-destructor audit, allowing
+    /// `StabbyExecutor` to safely `dlclose` (`UnloadOnDrop`) after teardown.
+    pub const ABI_FLAG_SAFE_UNLOAD: u32 = 1 << 0;
 
     /// Canonical exported symbol name checked via `StabbyLibrary::get_canaried`.
     pub const ENTRY_SYMBOL: &[u8] = b"cordis_stabby_plugin_entry_v1";
+
+    /// Allocator-affine, alignment-preserving owned byte buffer transferred
+    /// across FFI boundaries without copying.
+    ///
+    /// # Cross-Allocator Rule
+    /// Consumers MUST access the buffer strictly as an immutable slice via
+    /// [`AbiOwnedBytes::as_slice`] and MUST NEVER reconstruct a `Vec<u8>` from
+    /// its raw parts across FFI. Memory is always released by invoking
+    /// `drop_fn(ptr, len, cap, align)` on the allocator that created it.
+    #[stabby::stabby]
+    #[repr(C)]
+    pub struct AbiOwnedBytes {
+        /// Pointer to the start of the byte buffer (may be null/dangling when `len == 0`).
+        pub ptr: *mut u8,
+        /// Number of initialized bytes in the buffer.
+        pub len: usize,
+        /// Allocated capacity in bytes.
+        pub cap: usize,
+        /// Allocation alignment in bytes (e.g., `1` for `Vec<u8>`, `16` for `AlignedVec<16>`).
+        pub align: usize,
+        /// Originating allocator's destructor; `None` for empty or static buffers.
+        pub drop_fn: Option<extern "C" fn(ptr: *mut u8, len: usize, cap: usize, align: usize)>,
+    }
+
+    // SAFETY: `AbiOwnedBytes` uniquely owns its backing allocation (or borrows
+    // an immutable `'static` / empty slice) and frees it through `drop_fn`.
+    unsafe impl Send for AbiOwnedBytes {}
+    // SAFETY: `AbiOwnedBytes` exposes only immutable `&[u8]` access.
+    unsafe impl Sync for AbiOwnedBytes {}
+
+    extern "C" fn drop_std_vec_bytes(ptr: *mut u8, len: usize, cap: usize, _align: usize) {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !ptr.is_null() && cap > 0 && len <= cap && cap <= isize::MAX as usize {
+                // SAFETY: Allocated by `Vec<u8>` in this allocator with `(ptr, len, cap)`.
+                unsafe {
+                    drop(Vec::from_raw_parts(ptr, len, cap));
+                }
+            }
+        })) {
+            drop_panic_payload(payload);
+        }
+    }
+
+    extern "C" fn drop_aligned_layout_bytes(ptr: *mut u8, _len: usize, cap: usize, align: usize) {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !ptr.is_null()
+                && cap > 0
+                && align.is_power_of_two()
+                && let Ok(layout) = std::alloc::Layout::from_size_align(cap, align)
+            {
+                // SAFETY: Allocated via `std::alloc::alloc(layout)` in this allocator.
+                unsafe {
+                    std::alloc::dealloc(ptr, layout);
+                }
+            }
+        })) {
+            drop_panic_payload(payload);
+        }
+    }
+
+    impl AbiOwnedBytes {
+        /// An empty zero-allocation `AbiOwnedBytes`.
+        pub const EMPTY: Self = Self {
+            ptr: core::ptr::null_mut(),
+            len: 0,
+            cap: 0,
+            align: 1,
+            drop_fn: None,
+        };
+
+        /// Wraps a `Vec<u8>` without copying, attaching this allocator's drop function.
+        #[must_use]
+        pub fn from_vec(vec: Vec<u8>) -> Self {
+            if vec.capacity() == 0 {
+                return Self::EMPTY;
+            }
+            let mut vec = core::mem::ManuallyDrop::new(vec);
+            Self {
+                ptr: vec.as_mut_ptr(),
+                len: vec.len(),
+                cap: vec.capacity(),
+                align: core::mem::align_of::<u8>(),
+                drop_fn: Some(drop_std_vec_bytes),
+            }
+        }
+
+        /// Copies `slice` into a newly allocated `AbiOwnedBytes`.
+        #[must_use]
+        pub fn from_slice(slice: &[u8]) -> Self {
+            if slice.is_empty() {
+                Self::EMPTY
+            } else {
+                Self::from_vec(slice.to_vec())
+            }
+        }
+
+        /// Copies `slice` into a newly allocated 16-byte-aligned `AbiOwnedBytes`
+        /// suitable for zero-copy `rkyv::access`.
+        #[must_use]
+        pub fn from_slice_aligned_16(slice: &[u8]) -> Self {
+            if slice.is_empty() {
+                return Self {
+                    ptr: core::ptr::null_mut(),
+                    len: 0,
+                    cap: 0,
+                    align: 16,
+                    drop_fn: None,
+                };
+            }
+            let cap = slice.len();
+            let layout =
+                std::alloc::Layout::from_size_align(cap, 16).expect("valid 16-byte layout");
+            // SAFETY: `cap > 0` and `16` is a valid power-of-two alignment.
+            let ptr = unsafe { std::alloc::alloc(layout) };
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            // SAFETY: `ptr` points to `cap` writable bytes; `slice` is `cap` readable bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(slice.as_ptr(), ptr, cap);
+            }
+            Self {
+                ptr,
+                len: cap,
+                cap,
+                align: 16,
+                drop_fn: Some(drop_aligned_layout_bytes),
+            }
+        }
+
+        /// Constructs an `AbiOwnedBytes` from raw allocation parts and a custom destructor.
+        ///
+        /// # Safety
+        /// - If `len > 0`, `ptr` must be valid for reads of `len` bytes and aligned to `align`.
+        /// - `drop_fn` (when `Some`) must safely release `(ptr, len, cap, align)` when dropped.
+        #[must_use]
+        pub unsafe fn from_raw_parts(
+            ptr: *mut u8,
+            len: usize,
+            cap: usize,
+            align: usize,
+            drop_fn: Option<extern "C" fn(ptr: *mut u8, len: usize, cap: usize, align: usize)>,
+        ) -> Self {
+            Self {
+                ptr,
+                len,
+                cap,
+                align,
+                drop_fn,
+            }
+        }
+
+        /// Returns the buffer contents as an immutable byte slice.
+        #[inline]
+        #[must_use]
+        pub fn as_slice(&self) -> &[u8] {
+            if self.len == 0 || self.ptr.is_null() || self.len > isize::MAX as usize {
+                &[]
+            } else {
+                // SAFETY: Non-null pointer valid for `self.len` immutable bytes until `Drop`.
+                unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+            }
+        }
+
+        /// Returns the byte length of the buffer.
+        #[inline]
+        #[must_use]
+        pub fn len(&self) -> usize {
+            self.as_slice().len()
+        }
+
+        /// Returns `true` if the buffer is empty.
+        #[inline]
+        #[must_use]
+        pub fn is_empty(&self) -> bool {
+            self.len() == 0
+        }
+
+        /// Returns `true` if the buffer pointer is 16-byte aligned (or empty),
+        /// enabling zero-copy `rkyv` validation without realignment.
+        #[inline]
+        #[must_use]
+        pub fn is_aligned_16(&self) -> bool {
+            self.len == 0 || (!self.ptr.is_null() && (self.ptr as usize).is_multiple_of(16))
+        }
+
+        /// Creates an explicit deep copy owned by the current allocator,
+        /// preserving 16-byte alignment when the source was 16-byte aligned.
+        #[must_use]
+        pub fn deep_copy(&self) -> Self {
+            if self.align >= 16 || self.is_aligned_16() && !self.is_empty() {
+                Self::from_slice_aligned_16(self.as_slice())
+            } else {
+                Self::from_slice(self.as_slice())
+            }
+        }
+    }
+
+    impl Default for AbiOwnedBytes {
+        fn default() -> Self {
+            Self::EMPTY
+        }
+    }
+
+    impl AsRef<[u8]> for AbiOwnedBytes {
+        #[inline]
+        fn as_ref(&self) -> &[u8] {
+            self.as_slice()
+        }
+    }
+
+    impl Deref for AbiOwnedBytes {
+        type Target = [u8];
+
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            self.as_slice()
+        }
+    }
+
+    impl PartialEq for AbiOwnedBytes {
+        fn eq(&self, other: &Self) -> bool {
+            self.as_slice() == other.as_slice()
+        }
+    }
+
+    impl Eq for AbiOwnedBytes {}
+
+    impl core::fmt::Debug for AbiOwnedBytes {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("AbiOwnedBytes")
+                .field("len", &self.len)
+                .field("cap", &self.cap)
+                .field("align", &self.align)
+                .field("aligned_16", &self.is_aligned_16())
+                .finish()
+        }
+    }
+
+    impl From<Vec<u8>> for AbiOwnedBytes {
+        fn from(value: Vec<u8>) -> Self {
+            Self::from_vec(value)
+        }
+    }
+
+    impl From<&[u8]> for AbiOwnedBytes {
+        fn from(value: &[u8]) -> Self {
+            Self::from_slice(value)
+        }
+    }
+
+    impl Drop for AbiOwnedBytes {
+        fn drop(&mut self) {
+            let ptr = core::mem::replace(&mut self.ptr, core::ptr::null_mut());
+            let len = core::mem::replace(&mut self.len, 0);
+            let cap = core::mem::replace(&mut self.cap, 0);
+            let align = self.align;
+            if let Some(drop_fn) = self.drop_fn.take()
+                && !ptr.is_null()
+            {
+                drop_fn(ptr, len, cap, align);
+            }
+        }
+    }
 
     /// Outcome returned across the `stabby` boundary from `apply`, tasks, or
     /// host callbacks.
@@ -264,18 +589,131 @@ pub mod stabby_v1 {
         }
     }
 
+    /// Outcome returned by atomic multi-lane `AbiHostVtable::provide_service`.
+    #[stabby::stabby]
+    #[repr(C)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AbiPubResult {
+        /// Host-assigned publication identifier used with `unpublish_service` (`0` on error).
+        pub pub_id: u64,
+        /// Structured publication status.
+        pub status: AbiStatus,
+    }
+
+    impl AbiPubResult {
+        /// Constructs a successful publication result.
+        #[must_use]
+        pub fn ok(pub_id: u64) -> Self {
+            Self {
+                pub_id,
+                status: AbiStatus::Ok,
+            }
+        }
+
+        /// Constructs an error publication result.
+        #[must_use]
+        pub fn err(code: impl Into<String>, message: impl Into<String>) -> Self {
+            Self {
+                pub_id: 0,
+                status: AbiStatus::err(code, message),
+            }
+        }
+    }
+
+    /// Outcome returned by `new_service_realm` and `scope` on [`AbiHostVtable`].
+    #[stabby::stabby]
+    #[repr(C)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AbiHandleResult {
+        /// Generation-scoped host handle ID (`0` on error).
+        pub handle_id: u64,
+        /// Structured status.
+        pub status: AbiStatus,
+    }
+
+    impl AbiHandleResult {
+        /// Constructs a successful handle result.
+        #[must_use]
+        pub fn ok(handle_id: u64) -> Self {
+            Self {
+                handle_id,
+                status: AbiStatus::Ok,
+            }
+        }
+
+        /// Constructs an error handle result.
+        #[must_use]
+        pub fn err(code: impl Into<String>, message: impl Into<String>) -> Self {
+            Self {
+                handle_id: 0,
+                status: AbiStatus::err(code, message),
+            }
+        }
+    }
+
+    /// Outcome returned by derived-context vtable methods (`with_isolated_service`,
+    /// `with_service_realms`, `with_child_scope`).
+    #[stabby::stabby]
+    #[repr(C)]
+    #[derive(Debug)]
+    pub struct AbiDerivedContextResult {
+        /// Newly derived host context `host_data` pointer (paired with the
+        /// caller's existing `vtable`; null on error).
+        pub host_data: *mut c_void,
+        /// Structured status.
+        pub status: AbiStatus,
+    }
+
+    // SAFETY: `host_data` is an `Arc`-backed `Send + Sync` host bridge handle.
+    unsafe impl Send for AbiDerivedContextResult {}
+    unsafe impl Sync for AbiDerivedContextResult {}
+
+    impl AbiDerivedContextResult {
+        /// Constructs a successful derived context result.
+        #[must_use]
+        pub fn ok(host_data: *mut c_void) -> Self {
+            Self {
+                host_data,
+                status: AbiStatus::Ok,
+            }
+        }
+
+        /// Constructs an error derived context result.
+        #[must_use]
+        pub fn err(code: impl Into<String>, message: impl Into<String>) -> Self {
+            Self {
+                host_data: core::ptr::null_mut(),
+                status: AbiStatus::err(code, message),
+            }
+        }
+    }
+
+    /// Single `(service_name, realm_handle)` mapping entry passed to
+    /// [`AbiHostVtable::with_service_realms`].
+    #[stabby::stabby]
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct AbiRealmMapping {
+        /// UTF-8 pointer to the service slot name.
+        pub name_ptr: *const u8,
+        /// Byte length of the service slot name.
+        pub name_len: usize,
+        /// Host-assigned `ServiceRealm` handle ID from `new_service_realm`.
+        pub realm_handle: u64,
+    }
+
     /// Outcome returning raw bytes across the `stabby` boundary (for portable
     /// service calls or event queries).
     #[stabby::stabby]
     #[repr(C, u8)]
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub enum AbiBytesResult {
         /// Operation succeeded with an encoded payload and selected codec byte.
         Ok {
             /// Selected codec tag (`c_abi_v1::CODEC_*`).
             codec: u8,
-            /// Encoded response bytes.
-            payload: StabbyVec<u8>,
+            /// Allocator-affine owned response bytes.
+            payload: AbiOwnedBytes,
         },
         /// Query produced no answer (`QueryOutcome::Miss`).
         Miss,
@@ -291,6 +729,28 @@ pub mod stabby_v1 {
             /// Normalized panic payload message.
             diagnostic: StabbyString,
         },
+    }
+
+    impl AbiBytesResult {
+        /// Explicit deep-copy helper replacing `#[derive(Clone)]` because
+        /// [`AbiOwnedBytes`] is move-only and allocator-affine.
+        #[must_use]
+        pub fn deep_copy(&self) -> Self {
+            match self {
+                Self::Ok { codec, payload } => Self::Ok {
+                    codec: *codec,
+                    payload: payload.deep_copy(),
+                },
+                Self::Miss => Self::Miss,
+                Self::Err { code, message } => Self::Err {
+                    code: code.clone(),
+                    message: message.clone(),
+                },
+                Self::Panicked { diagnostic } => Self::Panicked {
+                    diagnostic: diagnostic.clone(),
+                },
+            }
+        }
     }
 
     /// Type-erased callback registered by a `cdylib` for portable service
@@ -309,17 +769,18 @@ pub mod stabby_v1 {
     ///
     /// For `Around` listeners, the host passes `(next_ctx, next_fn, drop_next)`.
     /// Ownership of `next_ctx` transfers to the callback: invoking
-    /// `next_fn(next_ctx, ...)` consumes `next_ctx`; if the callback drops the
-    /// continuation without calling `next_fn` (or returns early / panics), it
-    /// MUST invoke `drop_next(next_ctx)` when `drop_next` is `Some` and
-    /// `!next_ctx.is_null()` so host continuation state is never leaked.
+    /// `next_fn(next_ctx, codec, ...)` consumes `next_ctx`; if the callback
+    /// drops the continuation without calling `next_fn` (or returns early /
+    /// panics), it MUST invoke `drop_next(next_ctx)` when `drop_next` is `Some`
+    /// and `!next_ctx.is_null()` so host continuation state is never leaked.
     pub type EventCallbackFn = extern "C" fn(
         state: *mut c_void,
+        codec: u8,
         payload_ptr: *const u8,
         payload_len: usize,
         next_ctx: *mut c_void,
         next_fn: Option<
-            extern "C" fn(*mut c_void, *const u8, usize) -> DynFuture<'static, AbiBytesResult>,
+            extern "C" fn(*mut c_void, u8, *const u8, usize) -> DynFuture<'static, AbiBytesResult>,
         >,
         drop_next: Option<extern "C" fn(*mut c_void)>,
     ) -> DynFuture<'static, AbiBytesResult>;
@@ -394,23 +855,15 @@ pub mod stabby_v1 {
     ///
     /// Whenever a registration method accepts a guest-owned pointer paired with
     /// a `drop_fn` / `drop_data` destructor (`register_effect`,
-    /// `register_async_effect`, `provide_native_service`,
-    /// `provide_portable_service`, `register_event_listener`), ownership of the
-    /// guest pointer transfers **unconditionally** to the host on call. If
-    /// registration fails (returns a non-`STATUS_OK` code), the host MUST
-    /// invoke the destructor before returning; the caller MUST NOT drop the
-    /// pointer after invoking the vtable method.
+    /// `register_async_effect`, `provide_service`, `register_event_listener`),
+    /// ownership of the guest pointer(s) transfers **unconditionally** to the
+    /// host on call. If registration fails, the host MUST invoke the destructor(s)
+    /// before returning; the caller MUST NOT drop the pointer(s) after invoking
+    /// the vtable method.
     #[stabby::stabby]
     #[repr(C)]
     pub struct AbiHostVtable {
         /// Registers a synchronous cleanup hook on the active `Fiber` generation.
-        ///
-        /// # Ownership
-        /// Ownership of `cleanup_data` transfers unconditionally to the host.
-        /// On success, the host invokes `cleanup(cleanup_data)` during `Fiber`
-        /// disposal and then invokes `drop_data(cleanup_data)`. On error
-        /// (non-`STATUS_OK`), the host invokes `drop_data(cleanup_data)` without
-        /// running `cleanup`; the caller must not drop `cleanup_data`.
         pub register_effect: extern "C" fn(
             host_data: *mut c_void,
             cleanup: extern "C" fn(*mut c_void),
@@ -419,13 +872,6 @@ pub mod stabby_v1 {
         ) -> i32,
 
         /// Registers an asynchronous cleanup hook awaited during `Fiber` disposal.
-        ///
-        /// # Ownership
-        /// Ownership of `cleanup_data` transfers unconditionally to the host.
-        /// On success, the host awaits `cleanup(cleanup_data)` during `Fiber`
-        /// disposal and then invokes `drop_data(cleanup_data)`. On error
-        /// (non-`STATUS_OK`), the host invokes `drop_data(cleanup_data)` before
-        /// returning; the caller must not drop `cleanup_data`.
         pub register_async_effect: extern "C" fn(
             host_data: *mut c_void,
             cleanup: extern "C" fn(*mut c_void) -> DynFuture<'static, AbiStatus>,
@@ -435,45 +881,37 @@ pub mod stabby_v1 {
 
         /// Submits a host-driven `DynFuture` to the host Tokio runtime under
         /// the active `Fiber` generation's `HostAsyncScope`.
-        ///
-        /// # Ownership
-        /// Ownership of `future` transfers unconditionally to the host, which
-        /// drops it on completion, cancellation, or registration error.
         pub spawn_task: extern "C" fn(
             host_data: *mut c_void,
             future: DynFuture<'static, AbiStatus>,
         ) -> i32,
 
-        /// Publishes a zero-serialization `NativeAbi` endpoint pointer under
-        /// `name` + its `stabby` structural [`AbiTypeReport`].
+        /// Atomically publishes a service carrying an optional `ExecutorLocal` /
+        /// `NativeAbi` lane AND an optional `Portable` lane under a single
+        /// `ServiceOccurrenceId` and host `pub_id`.
         ///
         /// # Ownership
-        /// Ownership of `endpoint_ptr` transfers unconditionally to the host.
-        /// On error (non-`STATUS_OK`) or upon service withdrawal/disposal, the
-        /// host invokes `drop_fn(endpoint_ptr)`; the caller must not drop
-        /// `endpoint_ptr` after calling this method.
-        pub provide_native_service: extern "C" fn(
+        /// Ownership of `native_state` (when non-null) and `portable_state`
+        /// (when non-null) transfers unconditionally to the host, which invokes
+        /// `native_drop_fn` / `portable_drop_fn` on error or upon unpublish/disposal.
+        pub provide_service: extern "C" fn(
             host_data: *mut c_void,
             name_ptr: *const u8,
             name_len: usize,
-            abi_report: *const AbiTypeReport,
-            endpoint_ptr: *mut c_void,
-            drop_fn: extern "C" fn(*mut c_void),
-        ) -> i32,
+            native_type_report: *const AbiTypeReport,
+            native_state: *mut c_void,
+            native_drop_fn: Option<extern "C" fn(*mut c_void)>,
+            portable_codec_mask: u8,
+            portable_state: *mut c_void,
+            portable_dispatch: Option<PortableDispatchFn>,
+            portable_drop_fn: Option<extern "C" fn(*mut c_void)>,
+        ) -> AbiPubResult,
+
+        /// Idempotently withdraws a service previously published via `provide_service`.
+        pub unpublish_service: extern "C" fn(host_data: *mut c_void, pub_id: u64) -> AbiStatus,
 
         /// Resolves a zero-serialization `NativeAbi` endpoint lease for
         /// `name` + its `stabby` structural [`AbiTypeReport`].
-        ///
-        /// # Ownership
-        /// `out_lease` is a **write-only** out-parameter: the host overwrites
-        /// `*out_lease` without running `Drop` on any prior value, so callers
-        /// must initialize it to [`AbiNativeServiceLease::EMPTY`] (or drop any
-        /// previous lease) before passing or reusing the slot.
-        ///
-        /// On `STATUS_OK`, writes an owned [`AbiNativeServiceLease`] into
-        /// `out_lease`; the caller owns the lease and releases it via [`Drop`]
-        /// or [`AbiNativeServiceLease::into_parts`]. On error, `out_lease` is
-        /// left empty (or any written lease is owned by the caller).
         pub lookup_native_service: extern "C" fn(
             host_data: *mut c_void,
             name_ptr: *const u8,
@@ -482,21 +920,13 @@ pub mod stabby_v1 {
             out_lease: *mut AbiNativeServiceLease,
         ) -> i32,
 
-        /// Publishes a multi-codec portable service handler.
-        ///
-        /// # Ownership
-        /// Ownership of `state` transfers unconditionally to the host. On error
-        /// (non-`STATUS_OK`) or upon service withdrawal/disposal, the host
-        /// invokes `drop_fn(state)`; the caller must not drop `state`.
-        pub provide_portable_service: extern "C" fn(
+        /// Returns the `O(1)` supported codec bitmask (`CODEC_BIT_*`) of a
+        /// published `Portable` service in the active realm, or `0` if absent.
+        pub portable_service_codec_mask: extern "C" fn(
             host_data: *mut c_void,
             name_ptr: *const u8,
             name_len: usize,
-            codec_mask: u8,
-            state: *mut c_void,
-            dispatch: PortableDispatchFn,
-            drop_fn: extern "C" fn(*mut c_void),
-        ) -> i32,
+        ) -> u8,
 
         /// Calls a portable service using the negotiated codec.
         pub call_portable_service: extern "C" fn(
@@ -511,53 +941,99 @@ pub mod stabby_v1 {
         ) -> DynFuture<'static, AbiBytesResult>,
 
         /// Registers an event listener (`role`: 0=Observer, 1=Responder,
-        /// 2=Mapper, 3=Around; `flags`: bit 0 = global, bit 1 = prepend).
-        ///
-        /// # Ownership
-        /// Ownership of `state` transfers unconditionally to the host. On error
-        /// (non-`STATUS_OK`) or upon listener disposal, the host invokes
-        /// `drop_fn(state)`; the caller must not drop `state`.
+        /// 2=Mapper, 3=Around; `flags`: bit 0 = global, bit 1 = prepend,
+        /// bit 2 = once; `codec_mask`: supported `CODEC_BIT_*` bitmask).
         pub register_event_listener: extern "C" fn(
             host_data: *mut c_void,
             event_ptr: *const u8,
             event_len: usize,
             role: u8,
             flags: u8,
+            codec_mask: u8,
             state: *mut c_void,
             callback: EventCallbackFn,
             drop_fn: extern "C" fn(*mut c_void),
         ) -> i32,
 
-        /// Emits a JSON/CBOR-encoded event (`scoped`: 0=Unscoped, 1=Scoped to
-        /// current context scope).
+        /// Queries `cordis-core::EventStore::wire_codec_mask` directly for the
+        /// bucket's currently supported wire codec bitmask (`0xFF` when no wire
+        /// listeners are registered).
+        pub event_codec_mask: extern "C" fn(
+            host_data: *mut c_void,
+            event_ptr: *const u8,
+            event_len: usize,
+        ) -> u8,
+
+        /// Emits a codec-tagged event (`scoped`: 0=Unscoped, 1=Scoped to
+        /// current context scope; `codec`: `c_abi_v1::CODEC_*`).
         pub emit_event: extern "C" fn(
             host_data: *mut c_void,
             event_ptr: *const u8,
             event_len: usize,
             scoped: u8,
+            codec: u8,
             payload_ptr: *const u8,
             payload_len: usize,
         ) -> DynFuture<'static, AbiStatus>,
 
-        /// Queries an event (`scoped`: 0=Unscoped, 1=Scoped).
+        /// Queries a codec-tagged event (`scoped`: 0=Unscoped, 1=Scoped).
         pub query_event: extern "C" fn(
             host_data: *mut c_void,
             event_ptr: *const u8,
             event_len: usize,
             scoped: u8,
+            codec: u8,
             payload_ptr: *const u8,
             payload_len: usize,
         ) -> DynFuture<'static, AbiBytesResult>,
 
-        /// Runs a waterfall event (`scoped`: 0=Unscoped, 1=Scoped).
+        /// Runs a codec-tagged waterfall event (`scoped`: 0=Unscoped, 1=Scoped).
         pub waterfall_event: extern "C" fn(
             host_data: *mut c_void,
             event_ptr: *const u8,
             event_len: usize,
             scoped: u8,
+            codec: u8,
             payload_ptr: *const u8,
             payload_len: usize,
         ) -> DynFuture<'static, AbiBytesResult>,
+
+        /// Allocates a new isolated `ServiceRealm` handle on the host runtime.
+        pub new_service_realm: extern "C" fn(host_data: *mut c_void) -> AbiHandleResult,
+
+        /// Derives a child context with an isolated `ServiceRealm` for `name`.
+        pub with_isolated_service: extern "C" fn(
+            host_data: *mut c_void,
+            name_ptr: *const u8,
+            name_len: usize,
+        ) -> AbiDerivedContextResult,
+
+        /// Derives a child context bound to explicit `(service_name, realm_handle)` overrides.
+        pub with_service_realms: extern "C" fn(
+            host_data: *mut c_void,
+            mappings_ptr: *const AbiRealmMapping,
+            mappings_len: usize,
+        ) -> AbiDerivedContextResult,
+
+        /// Returns a host handle representing this context's current `Scope`.
+        pub scope: extern "C" fn(host_data: *mut c_void) -> AbiHandleResult,
+
+        /// Derives a child context with a fresh descendant `Scope`.
+        pub with_child_scope: extern "C" fn(host_data: *mut c_void) -> AbiDerivedContextResult,
+
+        /// Releases a host handle (`HANDLE_KIND_SERVICE_REALM` or `HANDLE_KIND_SCOPE`).
+        pub drop_handle: extern "C" fn(host_data: *mut c_void, handle_kind: u8, handle_id: u64),
+
+        /// Routes a structured log record to the host's tracing/logging subscriber.
+        /// `level`: `0=ERROR, 1=WARN, 2=INFO, 3=DEBUG, 4=TRACE`.
+        pub log: extern "C" fn(
+            host_data: *mut c_void,
+            level: u8,
+            target_ptr: *const u8,
+            target_len: usize,
+            msg_ptr: *const u8,
+            msg_len: usize,
+        ),
 
         /// Clones the host context handle for async tasks.
         pub clone_host: extern "C" fn(host_data: *mut c_void) -> *mut c_void,
@@ -593,6 +1069,14 @@ pub mod stabby_v1 {
         pub host_data: *mut c_void,
         /// Pointer to static host vtable.
         pub vtable: *const AbiHostVtable,
+    }
+
+    impl AbiHostContext {
+        /// Inert null host context handle (all operations fail closed).
+        pub const NULL: Self = Self {
+            host_data: core::ptr::null_mut(),
+            vtable: core::ptr::null(),
+        };
     }
 
     // SAFETY: `AbiHostContext` points to an `Arc`-backed `Send + Sync` host
@@ -631,6 +1115,8 @@ pub mod stabby_v1 {
     pub struct AbiPluginDescriptor {
         /// Must equal [`ABI_VERSION`].
         pub abi_version: u32,
+        /// Capability/lifecycle flags (e.g. [`ABI_FLAG_SAFE_UNLOAD`]).
+        pub flags: u32,
         /// Diagnostic plugin name.
         pub name: StabbyString,
         /// Required service slot names declared via `inject = [...]`.
@@ -899,8 +1385,45 @@ pub mod stabby_v1 {
         use super::*;
         use std::sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         };
+
+        #[test]
+        fn abi_owned_bytes_alignment_slice_and_custom_drop_invariant() {
+            // 1. 16-byte aligned allocation preserves alignment and content.
+            let data = b"cordis-aligned-16-payload-bytes!";
+            let aligned = AbiOwnedBytes::from_slice_aligned_16(data);
+            assert!(aligned.is_aligned_16());
+            assert_eq!(aligned.align, 16);
+            assert_eq!(aligned.as_slice(), data);
+            assert_eq!(aligned.len(), data.len());
+            assert!(!aligned.is_empty());
+
+            // 2. Deep copy preserves content and alignment independently.
+            let copied = aligned.deep_copy();
+            assert_eq!(copied, aligned);
+            assert!(copied.is_aligned_16());
+            assert_ne!(copied.ptr, aligned.ptr);
+
+            // 3. Custom drop_fn is invoked exactly once with exact (ptr, len, cap, align).
+            static DROP_COUNT: AtomicUsize = AtomicUsize::new(0);
+            static LAST_ALIGN: AtomicUsize = AtomicUsize::new(0);
+            extern "C" fn custom_drop(ptr: *mut u8, _len: usize, cap: usize, align: usize) {
+                DROP_COUNT.fetch_add(1, Ordering::SeqCst);
+                LAST_ALIGN.store(align, Ordering::SeqCst);
+                let layout = std::alloc::Layout::from_size_align(cap, align).unwrap();
+                unsafe { std::alloc::dealloc(ptr, layout) };
+            }
+            let layout = std::alloc::Layout::from_size_align(32, 16).unwrap();
+            let raw_ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+            let custom = unsafe { AbiOwnedBytes::from_raw_parts(raw_ptr, 12, 32, 16, Some(custom_drop)) };
+            assert!(custom.is_aligned_16());
+            assert_eq!(custom.as_slice().len(), 12);
+            let before = DROP_COUNT.load(Ordering::SeqCst);
+            drop(custom);
+            assert_eq!(DROP_COUNT.load(Ordering::SeqCst), before + 1);
+            assert_eq!(LAST_ALIGN.load(Ordering::SeqCst), 16);
+        }
 
         struct PanickingDropFuture {
             dropped: Arc<AtomicBool>,
@@ -1070,21 +1593,14 @@ pub mod core_bridge {
     use std::sync::Arc;
 
     use crate::stabby_v1::{
-        AbiBytesResult, AbiStatus, AbiTypeReport, EventCallbackFn, stabby::future::DynFuture,
+        AbiBytesResult, AbiStatus, AbiTypeReport, EventCallbackFn, PortableDispatchFn,
+        stabby::future::DynFuture,
     };
 
-    /// Role constants for bridged event listeners.
-    pub const ROLE_OBSERVER: u8 = 0;
-    /// Role constant for `Responder` event listeners.
-    pub const ROLE_RESPONDER: u8 = 1;
-    /// Role constant for `Mapper` event listeners.
-    pub const ROLE_MAPPER: u8 = 2;
-    /// Role constant for `Around` event listeners.
-    pub const ROLE_AROUND: u8 = 3;
-    /// Listener flag bit for global listeners.
-    pub const LISTENER_FLAG_GLOBAL: u8 = 1 << 0;
-    /// Listener flag bit for prepended listeners.
-    pub const LISTENER_FLAG_PREPEND: u8 = 1 << 1;
+    pub use crate::c_abi_v1::{
+        LISTENER_FLAG_GLOBAL, LISTENER_FLAG_ONCE, LISTENER_FLAG_PREPEND, ROLE_AROUND, ROLE_MAPPER,
+        ROLE_OBSERVER, ROLE_RESPONDER,
+    };
 
     /// Runtime bridge operations implemented by `cordis-executor` and consumed
     /// transparently by `cordis-plugin-sdk`.
@@ -1102,6 +1618,21 @@ pub mod core_bridge {
             library_keepalive: Option<Arc<dyn std::any::Any + Send + Sync>>,
         ) -> Result<(), String>;
 
+        /// Optionally publishes a `Portable` lane alongside a static service.
+        #[allow(clippy::too_many_arguments)]
+        fn provide_portable(
+            &self,
+            _ctx: &cordis_core::Context,
+            _name: &str,
+            _codec_mask: u8,
+            state: *mut c_void,
+            _dispatch: PortableDispatchFn,
+            drop_fn: extern "C" fn(*mut c_void),
+        ) -> Result<(), String> {
+            drop_fn(state);
+            Err("portable lane bridge not implemented".to_owned())
+        }
+
         /// Resolves a zero-serialization `NativeAbi` endpoint lease from the
         /// caller context's active `ServiceRealm`.
         fn lookup_native(
@@ -1111,6 +1642,28 @@ pub mod core_bridge {
             abi_report: &AbiTypeReport,
         ) -> Result<crate::stabby_v1::AbiNativeServiceLease, String>;
 
+        /// Returns the `O(1)` codec bitmask of a published portable service, or `0` if absent.
+        fn portable_service_codec_mask(&self, _ctx: &cordis_core::Context, _name: &str) -> u8 {
+            0
+        }
+
+        /// Calls a portable service in the caller context's active `ServiceRealm`.
+        fn call_portable(
+            &self,
+            _ctx: &cordis_core::Context,
+            _name: &str,
+            _codec_mask: u8,
+            _method: &str,
+            _payload: Vec<u8>,
+        ) -> DynFuture<'static, AbiBytesResult> {
+            crate::stabby_v1::into_bytes_future(async {
+                AbiBytesResult::Err {
+                    code: "cordis/portable-unavailable".to_owned().into(),
+                    message: "portable service bridge not implemented".to_owned().into(),
+                }
+            })
+        }
+
         /// Registers a bridged event listener tied to `ctx`'s generation and `Scope`.
         #[allow(clippy::too_many_arguments)]
         fn register_event(
@@ -1119,10 +1672,16 @@ pub mod core_bridge {
             event_name: &str,
             role: u8,
             flags: u8,
+            codec_mask: u8,
             state: *mut c_void,
             callback: EventCallbackFn,
             drop_fn: extern "C" fn(*mut c_void),
         ) -> Result<(), String>;
+
+        /// Reads `EventStore::wire_codec_mask` directly for `event_name`.
+        fn event_codec_mask(&self, _ctx: &cordis_core::Context, _event_name: &str) -> u8 {
+            0xFF
+        }
 
         /// Dispatches a bridged notification event (`Observer` listeners).
         fn emit_event(
@@ -1130,6 +1689,7 @@ pub mod core_bridge {
             ctx: &cordis_core::Context,
             event_name: &str,
             scoped: bool,
+            codec: u8,
             payload: Vec<u8>,
         ) -> DynFuture<'static, AbiStatus>;
 
@@ -1139,6 +1699,7 @@ pub mod core_bridge {
             ctx: &cordis_core::Context,
             event_name: &str,
             scoped: bool,
+            codec: u8,
             payload: Vec<u8>,
         ) -> DynFuture<'static, AbiBytesResult>;
 
@@ -1148,6 +1709,7 @@ pub mod core_bridge {
             ctx: &cordis_core::Context,
             event_name: &str,
             scoped: bool,
+            codec: u8,
             payload: Vec<u8>,
         ) -> DynFuture<'static, AbiBytesResult>;
     }

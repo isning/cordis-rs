@@ -6,7 +6,9 @@
 //! and automatically fall back to universal `CBOR`/`JSON` with non-Rust peers.
 
 use std::future::Future;
+use std::ops::Deref;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use crate::{Context, PluginError};
 
@@ -326,6 +328,147 @@ impl WireCodec {
             _ => None,
         }
     }
+
+    /// Converts a `c_abi_v1::CODEC_*` tag byte into a [`WireCodec`].
+    #[must_use]
+    pub const fn from_abi_tag(tag: u8) -> Option<Self> {
+        use cordis_plugin_abi::c_abi_v1;
+        match tag {
+            c_abi_v1::CODEC_RKYV => Some(Self::Rkyv),
+            c_abi_v1::CODEC_CBOR => Some(Self::Cbor),
+            c_abi_v1::CODEC_JSON => Some(Self::Json),
+            c_abi_v1::CODEC_POSTCARD => Some(Self::Postcard),
+            _ => None,
+        }
+    }
+
+    /// Returns the `c_abi_v1::CODEC_*` tag byte for this codec.
+    #[must_use]
+    pub const fn to_abi_tag(self) -> u8 {
+        use cordis_plugin_abi::c_abi_v1;
+        match self {
+            Self::Rkyv => c_abi_v1::CODEC_RKYV,
+            Self::Cbor => c_abi_v1::CODEC_CBOR,
+            Self::Json => c_abi_v1::CODEC_JSON,
+            Self::Postcard => c_abi_v1::CODEC_POSTCARD,
+        }
+    }
+
+    /// Returns the `c_abi_v1::CODEC_BIT_*` single-bit capability mask for this codec.
+    #[must_use]
+    pub const fn to_bit(self) -> u8 {
+        use cordis_plugin_abi::c_abi_v1;
+        match self {
+            Self::Rkyv => c_abi_v1::CODEC_BIT_RKYV,
+            Self::Cbor => c_abi_v1::CODEC_BIT_CBOR,
+            Self::Json => c_abi_v1::CODEC_BIT_JSON,
+            Self::Postcard => c_abi_v1::CODEC_BIT_POSTCARD,
+        }
+    }
+
+    /// Selects the highest-priority codec present in `mask`
+    /// (`Rkyv -> Postcard -> Cbor -> Json`).
+    #[must_use]
+    pub const fn select_from_mask(mask: u8) -> Option<Self> {
+        use cordis_plugin_abi::c_abi_v1;
+        if mask & c_abi_v1::CODEC_BIT_RKYV != 0 {
+            Some(Self::Rkyv)
+        } else if mask & c_abi_v1::CODEC_BIT_POSTCARD != 0 {
+            Some(Self::Postcard)
+        } else if mask & c_abi_v1::CODEC_BIT_CBOR != 0 {
+            Some(Self::Cbor)
+        } else if mask & c_abi_v1::CODEC_BIT_JSON != 0 {
+            Some(Self::Json)
+        } else {
+            None
+        }
+    }
+}
+
+/// 16-byte-aligned shared byte buffer (`Arc<rkyv::util::AlignedVec<16>>`)
+/// preserving alignment for zero-copy `rkyv::access` validation across both
+/// `AbiOwnedBytes` and `cordis_core::event::WireBytes::Owned`.
+#[derive(Clone, Debug)]
+pub struct AlignedBytes16(Arc<rkyv::util::AlignedVec<16>>);
+
+impl AlignedBytes16 {
+    /// Wraps an already-aligned `rkyv::util::AlignedVec<16>` with zero copy.
+    #[must_use]
+    pub fn from_aligned_vec(vec: rkyv::util::AlignedVec<16>) -> Self {
+        Self(Arc::new(vec))
+    }
+
+    /// Copies `slice` into a newly allocated 16-byte-aligned buffer.
+    #[must_use]
+    pub fn from_slice(slice: &[u8]) -> Self {
+        let mut vec = rkyv::util::AlignedVec::<16>::with_capacity(slice.len());
+        vec.extend_from_slice(slice);
+        Self(Arc::new(vec))
+    }
+
+    /// Returns the underlying immutable byte slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    /// Returns the byte length of the buffer.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` if the buffer is empty.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Returns `true` if the buffer pointer is 16-byte aligned (or empty).
+    #[inline]
+    #[must_use]
+    pub fn is_aligned_16(&self) -> bool {
+        self.0.is_empty() || (self.0.as_ptr() as usize).is_multiple_of(16)
+    }
+
+    /// Converts into an erased `Arc<dyn AsRef<[u8]> + Send + Sync>` suitable for
+    /// `cordis_core::event::WireBytes::Owned` with zero copy.
+    #[must_use]
+    pub fn into_erased_arc(self) -> Arc<dyn AsRef<[u8]> + Send + Sync> {
+        self.0
+    }
+
+    /// Converts into a 16-byte-aligned `AbiOwnedBytes` for cross-FFI transfer.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn to_abi_owned_bytes(&self) -> cordis_plugin_abi::stabby_v1::AbiOwnedBytes {
+        cordis_plugin_abi::stabby_v1::AbiOwnedBytes::from_slice_aligned_16(self.as_slice())
+    }
+}
+
+impl AsRef<[u8]> for AlignedBytes16 {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl Deref for AlignedBytes16 {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl From<rkyv::util::AlignedVec<16>> for AlignedBytes16 {
+    fn from(value: rkyv::util::AlignedVec<16>) -> Self {
+        Self::from_aligned_vec(value)
+    }
 }
 
 /// Default codec preference order for Rust Wasm Component plugins:
@@ -362,7 +505,26 @@ pub trait CordisPortableCodec: Sized {
     fn decode_wire(codec: WireCodec, bytes: &[u8]) -> Result<Self, PluginError>;
 }
 
-/// Encode any `rkyv`-serializable value with `rkyv::to_bytes`.
+/// Encode any `rkyv`-serializable value into a 16-byte-aligned [`AlignedBytes16`]
+/// using a stack-local [`rkyv::ser::allocator::Arena`] (zero `THREAD_ARENA` TLS).
+pub fn encode_rkyv_aligned<T>(value: &T) -> Result<AlignedBytes16, PluginError>
+where
+    T: for<'a> rkyv::Serialize<
+            rkyv::api::high::HighSerializer<
+                rkyv::util::AlignedVec,
+                rkyv::ser::allocator::ArenaHandle<'a>,
+                rkyv::rancor::Error,
+            >,
+        >,
+{
+    let mut arena = rkyv::ser::allocator::Arena::new();
+    rkyv::api::high::to_bytes_with_alloc::<_, rkyv::rancor::Error>(value, arena.acquire())
+        .map(AlignedBytes16::from_aligned_vec)
+        .map_err(|e| PluginError::with_code("cordis/rkyv-encode", e.to_string()))
+}
+
+/// Encode any `rkyv`-serializable value using a stack-local
+/// [`rkyv::ser::allocator::Arena`] (zero `THREAD_ARENA` TLS).
 pub fn encode_rkyv<T>(value: &T) -> Result<Vec<u8>, PluginError>
 where
     T: for<'a> rkyv::Serialize<
@@ -373,7 +535,8 @@ where
             >,
         >,
 {
-    rkyv::to_bytes::<rkyv::rancor::Error>(value)
+    let mut arena = rkyv::ser::allocator::Arena::new();
+    rkyv::api::high::to_bytes_with_alloc::<_, rkyv::rancor::Error>(value, arena.acquire())
         .map(|aligned| aligned.to_vec())
         .map_err(|e| PluginError::with_code("cordis/rkyv-encode", e.to_string()))
 }
@@ -1275,7 +1438,12 @@ where
                 // so the leading rkyv slice preserves 16-byte alignment on decode.
                 match self {
                     Ok(val) => {
-                        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(val).map_err(|e| {
+                        let mut arena = rkyv::ser::allocator::Arena::new();
+                        let bytes = rkyv::api::high::to_bytes_with_alloc::<_, rkyv::rancor::Error>(
+                            val,
+                            arena.acquire(),
+                        )
+                        .map_err(|e| {
                             PluginError::with_code(
                                 "cordis/portable-encode",
                                 format!("rkyv encode failed: {e}"),
@@ -1288,13 +1456,17 @@ where
                     }
                     Err(err) => {
                         let wire_err = WirePluginError::from(err);
-                        let bytes =
-                            rkyv::to_bytes::<rkyv::rancor::Error>(&wire_err).map_err(|e| {
-                                PluginError::with_code(
-                                    "cordis/portable-encode",
-                                    format!("rkyv encode failed: {e}"),
-                                )
-                            })?;
+                        let mut arena = rkyv::ser::allocator::Arena::new();
+                        let bytes = rkyv::api::high::to_bytes_with_alloc::<_, rkyv::rancor::Error>(
+                            &wire_err,
+                            arena.acquire(),
+                        )
+                        .map_err(|e| {
+                            PluginError::with_code(
+                                "cordis/portable-encode",
+                                format!("rkyv encode failed: {e}"),
+                            )
+                        })?;
                         let mut out = Vec::with_capacity(bytes.len() + 1);
                         out.extend_from_slice(&bytes);
                         out.push(1u8);

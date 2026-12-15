@@ -2,13 +2,18 @@
 //!
 //! These helpers propagate `caller_plugin_id`, custom permission checks, and
 //! scoped container directories (`data_dir`, `cache_dir`, `tmp_dir`) across
-//! async service calls using Tokio task-local storage, requiring zero changes
-//! to `cordis-core`.
+//! async service calls using poll-scoped `Copy`, non-`Drop` thread-local slots
+//! (`ScopedTlsFuture`) with stack RAII restore guards — registering zero
+//! `__cxa_thread_atexit` TLS destructors on host Tokio worker threads.
 
+use std::cell::Cell;
 use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context as TaskContext, Poll};
+use std::thread::LocalKey;
 
 pub use cordis_plugin_abi::v1::{
     AbiStatusCode, ContainerDirKind, LocalizedText, PermissionDefinition, PermissionEntitlements,
@@ -122,8 +127,8 @@ impl RawHostPermissionCheck {
         })
     }
 
-    /// Returns the currently active `RawHostPermissionCheck` from task-local
-    /// storage, if any.
+    /// Returns the currently active `RawHostPermissionCheck` from poll-scoped
+    /// thread-local storage, if any.
     pub fn current() -> Option<Self> {
         active_host_permission_check()
     }
@@ -232,85 +237,180 @@ impl Drop for OwnedHostPermissionCheck {
     }
 }
 
-/// Non-Drop atomic guards ensuring `Drop` task-locals (`ACTIVE_CALLER`,
-/// `ACTIVE_CONTAINER_DIRS`) are never touched on host Tokio worker threads
-/// inside a `cdylib` (which would otherwise register `__cxa_thread_atexit`
-/// destructors pointing into unloaded `.so` text after `dlclose`).
-static HAS_LOCAL_CALLER: AtomicBool = AtomicBool::new(false);
-static HAS_LOCAL_DIRS: AtomicBool = AtomicBool::new(false);
+/// Stack-allocated RAII guard that binds a `Copy`, non-`Drop` TLS cell for the
+/// duration of a synchronous call or single `Future::poll()` invocation and
+/// unconditionally restores the previous value on exit (including panics).
+struct TlsRestoreGuard<V: Copy + 'static> {
+    key: &'static LocalKey<Cell<Option<V>>>,
+    prev: Option<V>,
+}
 
-tokio::task_local! {
-    static ACTIVE_CALLER: CallerContext;
-    static ACTIVE_HOST_PERMISSION_CHECK: RawHostPermissionCheck;
-    static ACTIVE_CONTAINER_DIRS: ContainerDirs;
+impl<V: Copy + 'static> TlsRestoreGuard<V> {
+    #[inline]
+    fn enter(key: &'static LocalKey<Cell<Option<V>>>, value: Option<V>) -> Self {
+        let prev = key.with(|cell| cell.replace(value));
+        Self { key, prev }
+    }
+}
+
+impl<V: Copy + 'static> Drop for TlsRestoreGuard<V> {
+    #[inline]
+    fn drop(&mut self) {
+        self.key.with(|cell| cell.set(self.prev));
+    }
+}
+
+/// Poll-scoped future that binds a `Copy`, non-`Drop` pointer (`NonNull<T>`) to
+/// a `const`-initialized thread-local `Cell<Option<NonNull<T>>>` strictly for
+/// the duration of each `Future::poll()` call.
+///
+/// Unlike `tokio::task_local!`, this stores only a raw `Copy` pointer in TLS
+/// and owns `value: T` inside the future itself, so zero `__cxa_thread_atexit`
+/// TLS destructors are ever registered on host Tokio worker threads.
+pub struct ScopedTlsFuture<T: 'static, Fut> {
+    key: &'static LocalKey<Cell<Option<NonNull<T>>>>,
+    value: T,
+    future: Fut,
+}
+
+impl<T: 'static, Fut> ScopedTlsFuture<T, Fut> {
+    /// Creates a poll-scoped future binding `&value` into `key` during each poll.
+    #[inline]
+    pub const fn new(
+        key: &'static LocalKey<Cell<Option<NonNull<T>>>>,
+        value: T,
+        future: Fut,
+    ) -> Self {
+        Self { key, value, future }
+    }
+}
+
+impl<T: 'static, Fut: Future> Future for ScopedTlsFuture<T, Fut> {
+    type Output = Fut::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        // SAFETY: `self.future` is structurally pinned and never moved out.
+        // `self.value` is never moved while pinned and only shared `&T`
+        // references are derived from the bound `NonNull<T>` strictly during
+        // this synchronous `poll` frame before `_guard` restores the prior slot.
+        let this = unsafe { self.get_unchecked_mut() };
+        let ptr = NonNull::from(&this.value);
+        let _guard = TlsRestoreGuard::enter(this.key, Some(ptr));
+        let future = unsafe { Pin::new_unchecked(&mut this.future) };
+        future.poll(cx)
+    }
+}
+
+/// Poll-scoped future that binds a `Copy`, non-`Drop` value directly into a
+/// `const`-initialized thread-local `Cell<Option<V>>` strictly during each
+/// `Future::poll()` call.
+pub struct ScopedCopyTlsFuture<V: Copy + 'static, Fut> {
+    key: &'static LocalKey<Cell<Option<V>>>,
+    value: V,
+    future: Fut,
+}
+
+impl<V: Copy + 'static, Fut> ScopedCopyTlsFuture<V, Fut> {
+    /// Creates a poll-scoped future binding `value` into `key` during each poll.
+    #[inline]
+    pub const fn new(key: &'static LocalKey<Cell<Option<V>>>, value: V, future: Fut) -> Self {
+        Self { key, value, future }
+    }
+}
+
+impl<V: Copy + 'static, Fut: Future> Future for ScopedCopyTlsFuture<V, Fut> {
+    type Output = Fut::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        // SAFETY: `self.future` is structurally pinned and never moved out.
+        let this = unsafe { self.get_unchecked_mut() };
+        let _guard = TlsRestoreGuard::enter(this.key, Some(this.value));
+        let future = unsafe { Pin::new_unchecked(&mut this.future) };
+        future.poll(cx)
+    }
+}
+
+thread_local! {
+    static ACTIVE_CALLER: Cell<Option<NonNull<CallerContext>>> = const { Cell::new(None) };
+    static ACTIVE_HOST_PERMISSION_CHECK: Cell<Option<RawHostPermissionCheck>> =
+        const { Cell::new(None) };
+    static ACTIVE_CONTAINER_DIRS: Cell<Option<NonNull<ContainerDirs>>> = const { Cell::new(None) };
 }
 
 /// Returns the active host-vtable-backed [`RawHostPermissionCheck`] bound in
-/// task-local storage, if running inside a `Stabby` plugin `apply()` or
-/// `#[cordis_service]` trampoline.
+/// poll-scoped thread-local storage, if running inside a `Stabby` plugin
+/// `apply()` or `#[cordis_service]` trampoline.
 pub fn active_host_permission_check() -> Option<RawHostPermissionCheck> {
-    ACTIVE_HOST_PERMISSION_CHECK.try_with(|check| *check).ok()
+    ACTIVE_HOST_PERMISSION_CHECK.with(Cell::get)
 }
 
 /// Runs `future` with a host-vtable-backed caller permission checker bound in
-/// task-local storage so `#[cordis_require_permission]` works identically inside
+/// poll-scoped TLS so `#[cordis_require_permission]` works identically inside
 /// independently compiled `Stabby` (`cdylib`) plugins without registering TLS
 /// destructors across `dlclose`.
-pub async fn with_host_permission_check<Fut>(
+pub fn with_host_permission_check<Fut>(
     checker: RawHostPermissionCheck,
     future: Fut,
-) -> Fut::Output
+) -> ScopedCopyTlsFuture<RawHostPermissionCheck, Fut>
 where
     Fut: Future,
 {
-    ACTIVE_HOST_PERMISSION_CHECK.scope(checker, future).await
+    ScopedCopyTlsFuture::new(&ACTIVE_HOST_PERMISSION_CHECK, checker, future)
 }
 
 /// Runs synchronous closure `f` with a host-vtable-backed caller permission
-/// checker bound in task-local storage so `#[cordis_require_permission]` works
+/// checker bound in thread-local storage so `#[cordis_require_permission]` works
 /// in synchronous `#[cordis_service]` methods inside `cdylib` plugins.
 pub fn with_host_permission_check_sync<R>(
     checker: RawHostPermissionCheck,
     f: impl FnOnce() -> R,
 ) -> R {
-    ACTIVE_HOST_PERMISSION_CHECK.sync_scope(checker, f)
+    let _guard = TlsRestoreGuard::enter(&ACTIVE_HOST_PERMISSION_CHECK, Some(checker));
+    f()
 }
 
 /// Executes `future` with `caller` bound as the active caller context for
 /// `ctx.caller_plugin_id()` and `ctx.caller_has_permission(...)`.
-pub async fn with_caller_context<Fut>(caller: CallerContext, future: Fut) -> Fut::Output
+pub fn with_caller_context<Fut>(
+    caller: CallerContext,
+    future: Fut,
+) -> ScopedTlsFuture<CallerContext, Fut>
 where
     Fut: Future,
 {
-    HAS_LOCAL_CALLER.store(true, Ordering::Release);
-    ACTIVE_CALLER.scope(caller, future).await
+    ScopedTlsFuture::new(&ACTIVE_CALLER, caller, future)
 }
 
 /// Executes `future` with `dirs` bound as the active plugin's scoped container
 /// directories (`data_dir`, `cache_dir`, `tmp_dir`).
-pub async fn with_container_dirs<Fut>(dirs: ContainerDirs, future: Fut) -> Fut::Output
+pub fn with_container_dirs<Fut>(
+    dirs: ContainerDirs,
+    future: Fut,
+) -> ScopedTlsFuture<ContainerDirs, Fut>
 where
     Fut: Future,
 {
-    HAS_LOCAL_DIRS.store(true, Ordering::Release);
-    ACTIVE_CONTAINER_DIRS.scope(dirs, future).await
+    ScopedTlsFuture::new(&ACTIVE_CONTAINER_DIRS, dirs, future)
 }
 
 /// Returns the canonical plugin ID of the current caller, if running inside a
 /// caller-attributed service invocation.
 ///
-/// Checks static task-local `CallerContext` first and falls back to the
+/// Checks poll-scoped `CallerContext` first and falls back to the
 /// host-vtable-backed [`RawHostPermissionCheck`] in `cdylib` mode.
 pub fn current_caller_plugin_id() -> Option<String> {
-    if HAS_LOCAL_CALLER.load(Ordering::Acquire)
-        && let Ok(id) = ACTIVE_CALLER.try_with(|c| c.plugin_id.clone())
-    {
+    if let Some(id) = ACTIVE_CALLER.with(|cell| {
+        cell.get().map(|ptr| {
+            // SAFETY: `ptr` is only bound while `ScopedTlsFuture::poll` owns
+            // the live `CallerContext` on the active call stack.
+            unsafe { ptr.as_ref().plugin_id.clone() }
+        })
+    }) {
         return Some(id);
     }
     ACTIVE_HOST_PERMISSION_CHECK
-        .try_with(|check| check.caller_plugin_id())
-        .ok()
-        .flatten()
+        .with(Cell::get)
+        .and_then(RawHostPermissionCheck::caller_plugin_id)
 }
 
 /// Returns `true` if the active caller holds `permission_id`.
@@ -318,15 +418,19 @@ pub fn current_caller_plugin_id() -> Option<String> {
 /// Defaults to `false` (fail-closed) if called outside a caller-attributed
 /// service invocation.
 pub fn current_caller_has_permission(permission_id: &str) -> bool {
-    if HAS_LOCAL_CALLER.load(Ordering::Acquire)
-        && let Ok(allowed) =
-            ACTIVE_CALLER.try_with(|c| c.checker.has_permission(&c.plugin_id, permission_id))
-    {
+    if let Some(allowed) = ACTIVE_CALLER.with(|cell| {
+        cell.get().map(|ptr| {
+            // SAFETY: `ptr` is only bound while `ScopedTlsFuture::poll` owns
+            // the live `CallerContext` on the active call stack.
+            let c = unsafe { ptr.as_ref() };
+            c.checker.has_permission(&c.plugin_id, permission_id)
+        })
+    }) {
         return allowed;
     }
     ACTIVE_HOST_PERMISSION_CHECK
-        .try_with(|check| check.check(permission_id))
-        .unwrap_or(false)
+        .with(Cell::get)
+        .is_some_and(|check| check.check(permission_id))
 }
 
 /// Asserts that the active caller holds `permission_id`, returning a structured
@@ -345,12 +449,13 @@ pub fn require_caller_permission(permission_id: &str) -> Result<(), PluginError>
 
 /// Resolves a scoped container directory for the active plugin, if mounted.
 pub fn current_container_dir(kind: ContainerDirKind) -> Option<PathBuf> {
-    if !HAS_LOCAL_DIRS.load(Ordering::Acquire) {
-        return None;
-    }
-    ACTIVE_CONTAINER_DIRS
-        .try_with(|dirs| dirs.get(kind).clone())
-        .ok()
+    ACTIVE_CONTAINER_DIRS.with(|cell| {
+        cell.get().map(|ptr| {
+            // SAFETY: `ptr` is only bound while `ScopedTlsFuture::poll` owns
+            // the live `ContainerDirs` on the active call stack.
+            unsafe { ptr.as_ref().get(kind).clone() }
+        })
+    })
 }
 
 /// Lightweight JSON Schema Draft 2020-12 descriptor for a single config field.

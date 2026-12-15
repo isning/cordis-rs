@@ -62,6 +62,12 @@ interface types {
         message: string,
     }
 
+    /// Single `(service-name, realm-handle)` override for `with-service-realms`.
+    record realm-mapping {
+        service-name: string,
+        realm-handle: u64,
+    }
+
     /// Static descriptor returned by a plugin before activation.
     record plugin-descriptor {
         id: string,
@@ -74,7 +80,7 @@ interface types {
 
 /// Host capabilities imported by a Cordis Wasm Component plugin.
 interface host {
-    use types.{codec, event-envelope, event-role, plugin-error, service-envelope};
+    use types.{codec, event-envelope, event-role, plugin-error, realm-mapping, service-envelope};
 
     /// Return the current Fiber generation identifier.
     generation: func() -> u64;
@@ -136,6 +142,24 @@ interface host {
         codec: codec,
         payload: list<u8>,
     ) -> result<event-envelope, plugin-error>;
+
+    /// Allocate a new isolated `ServiceRealm` handle on the host runtime.
+    new-service-realm: func() -> result<u64, plugin-error>;
+
+    /// Derive a child context handle with an isolated `ServiceRealm` for `service-name`.
+    with-isolated-service: func(service-name: string) -> result<u64, plugin-error>;
+
+    /// Derive a child context handle bound to explicit `(service-name, realm-handle)` overrides.
+    with-service-realms: func(mappings: list<realm-mapping>) -> result<u64, plugin-error>;
+
+    /// Return a host handle representing the active context's current `Scope`.
+    scope: func() -> result<u64, plugin-error>;
+
+    /// Derive a child context handle with a fresh descendant `Scope`.
+    with-child-scope: func() -> result<u64, plugin-error>;
+
+    /// Release a host-managed `ServiceRealm`, `Scope`, or derived context handle.
+    drop-handle: func(handle-kind: u8, handle-id: u64);
 }
 
 /// Guest entrypoints exported by every Cordis Wasm Component plugin.
