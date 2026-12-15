@@ -340,7 +340,7 @@ impl cordis_plugin_sdk::CordisPortableCodec for PanicOnDropBorrowedArg {
     fn encode_wire(
         &self,
         codec: cordis_plugin_sdk::WireCodec,
-    ) -> Result<Vec<u8>, cordis_plugin_sdk::PluginError> {
+    ) -> Result<cordis_plugin_sdk::AlignedBytes16, cordis_plugin_sdk::PluginError> {
         self.panic_on_drop.encode_wire(codec)
     }
     fn decode_wire(
@@ -394,7 +394,7 @@ impl cordis_plugin_sdk::CordisPortableCodec for TrackedReturn {
     fn encode_wire(
         &self,
         codec: cordis_plugin_sdk::WireCodec,
-    ) -> Result<Vec<u8>, cordis_plugin_sdk::PluginError> {
+    ) -> Result<cordis_plugin_sdk::AlignedBytes16, cordis_plugin_sdk::PluginError> {
         ().encode_wire(codec)
     }
     fn decode_wire(

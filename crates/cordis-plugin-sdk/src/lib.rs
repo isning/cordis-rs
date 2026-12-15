@@ -146,10 +146,10 @@ pub use permissions::{
 
 pub mod portable_codec;
 pub use portable_codec::{
-    AlignedBytes16, CONFIG_CODECS, CordisPortableCodec, POLYGLOT_CODECS, PortableTransport,
-    RUST_WASM_CODECS, WasmGuestDescriptor, WasmGuestPlugin, WireCodec, decode_cbor, decode_json,
-    decode_multi, decode_postcard, decode_rkyv, encode_cbor, encode_json, encode_multi,
-    encode_postcard, encode_rkyv, encode_rkyv_aligned, negotiate_codec,
+    AbiAlignedBytes16, AlignedBytes16, ArchivedView, CONFIG_CODECS, CordisPortableCodec,
+    POLYGLOT_CODECS, PortableTransport, RUST_WASM_CODECS, WasmGuestDescriptor, WasmGuestPlugin,
+    WireCodec, decode_cbor, decode_json, decode_multi, decode_postcard, decode_rkyv, encode_cbor,
+    encode_json, encode_multi, encode_postcard, encode_rkyv, encode_rkyv_aligned, negotiate_codec,
 };
 
 /// Internal re-exports used by SDK procedural macro expansions.
@@ -721,6 +721,46 @@ impl CordisFfiTransfer for String {
         };
         drop(abi);
         out
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+static ABI_ALIGNED_BYTES16_REPORT: AbiTypeReport = abi_report::struct_report(
+    "AbiAlignedBytes16",
+    "cordis_plugin_sdk",
+    Some(&abi_report::field(
+        "ptr",
+        <*const u8 as cordis_plugin_abi::stabby_v1::stabby::abi::IStable>::REPORT,
+        Some(&abi_report::field(
+            "len",
+            <usize as cordis_plugin_abi::stabby_v1::stabby::abi::IStable>::REPORT,
+            Some(&abi_report::field(
+                "owner",
+                <*const core::ffi::c_void as cordis_plugin_abi::stabby_v1::stabby::abi::IStable>::REPORT,
+                Some(&abi_report::field(
+                    "drop_fn",
+                    <Option<extern "C" fn(*const core::ffi::c_void)> as cordis_plugin_abi::stabby_v1::stabby::abi::IStable>::REPORT,
+                    None,
+                )),
+            )),
+        )),
+    )),
+);
+
+impl CordisFfiTransfer for AlignedBytes16 {
+    type Abi = AbiAlignedBytes16;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    const ABI_REPORT: &'static AbiTypeReport = &ABI_ALIGNED_BYTES16_REPORT;
+
+    #[inline]
+    fn into_abi(self) -> Self::Abi {
+        self.into_ffi_abi()
+    }
+
+    #[inline]
+    fn from_abi(abi: Self::Abi) -> Self {
+        Self::from_ffi_abi(abi)
     }
 }
 
@@ -1659,6 +1699,20 @@ pub struct DynamicPortableClient {
 }
 
 impl DynamicPortableClient {
+    /// Wraps an explicit [`PortableTransport`] behind a dynamic client handle.
+    #[must_use]
+    pub fn from_transport(
+        service_name: impl Into<String>,
+        codec: WireCodec,
+        transport: Arc<dyn PortableTransport>,
+    ) -> Self {
+        Self {
+            service_name: service_name.into(),
+            codec,
+            transport,
+        }
+    }
+
     /// Returns the target service slot name.
     #[must_use]
     pub fn service_name(&self) -> &str {
@@ -1673,7 +1727,20 @@ impl DynamicPortableClient {
 
     /// Invokes `method` with a raw pre-encoded payload in [`Self::codec`].
     pub async fn call_raw(&self, method: &str, payload: &[u8]) -> PluginResult<Vec<u8>> {
-        self.transport.invoke(method, payload.to_vec()).await
+        self.transport
+            .invoke(method, AlignedBytes16::from_slice(payload))
+            .await
+            .map(|b| b.as_slice().to_vec())
+    }
+
+    /// Invokes `method` with a pre-encoded 16-byte-aligned payload in
+    /// [`Self::codec`], returning the aligned response buffer with zero copy.
+    pub async fn call_raw_aligned(
+        &self,
+        method: &str,
+        payload: AlignedBytes16,
+    ) -> PluginResult<AlignedBytes16> {
+        self.transport.invoke(method, payload).await
     }
 
     /// Encodes `request`, invokes `method`, and decodes `Resp` using
@@ -1684,8 +1751,36 @@ impl DynamicPortableClient {
         Resp: CordisPortableCodec,
     {
         let req_bytes = request.encode_wire(self.codec)?;
-        let resp_bytes = self.call_raw(method, &req_bytes).await?;
+        let resp_bytes = self.call_raw_aligned(method, req_bytes).await?;
         Resp::decode_wire(self.codec, &resp_bytes)
+    }
+
+    /// Encodes `request`, invokes `method`, and returns a zero-copy
+    /// [`ArchivedView<Resp>`] when [`Self::codec`] is [`WireCodec::Rkyv`].
+    pub async fn call_archived<Req, Resp>(
+        &self,
+        method: &str,
+        request: &Req,
+    ) -> PluginResult<ArchivedView<Resp>>
+    where
+        Req: CordisPortableCodec,
+        Resp: rkyv::Archive,
+        Resp::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+        >,
+    {
+        if self.codec != WireCodec::Rkyv {
+            return Err(PluginError::with_code(
+                "cordis/codec-unsupported",
+                format!(
+                    "DynamicPortableClient::call_archived requires WireCodec::Rkyv, got {:?}",
+                    self.codec
+                ),
+            ));
+        }
+        let req_bytes = request.encode_wire(WireCodec::Rkyv)?;
+        let resp_bytes = self.call_raw_aligned(method, req_bytes).await?;
+        ArchivedView::access(resp_bytes)
     }
 }
 
@@ -1702,7 +1797,11 @@ impl PortableTransport for StabbyPortableTransport {
         self.codec
     }
 
-    fn invoke_sync(&self, method: &str, _payload: Vec<u8>) -> Result<Vec<u8>, PluginError> {
+    fn invoke_sync(
+        &self,
+        method: &str,
+        _payload: AlignedBytes16,
+    ) -> Result<AlignedBytes16, PluginError> {
         Err(PluginError::with_code(
             "cordis/portable-sync-unsupported",
             format!(
@@ -1715,8 +1814,8 @@ impl PortableTransport for StabbyPortableTransport {
     fn invoke<'a>(
         &'a self,
         method: &'a str,
-        payload: Vec<u8>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, PluginError>> + Send + 'a>> {
+        payload: AlignedBytes16,
+    ) -> Pin<Box<dyn Future<Output = Result<AlignedBytes16, PluginError>> + Send + 'a>> {
         Box::pin(async move {
             let Some(vtable) = (unsafe { host_vtable(&self.host) }) else {
                 return Err(PluginError::with_code(
@@ -1737,7 +1836,7 @@ impl PortableTransport for StabbyPortableTransport {
             .await;
             match res {
                 cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok { payload, .. } => {
-                    Ok(payload.as_slice().to_vec())
+                    Ok(AlignedBytes16::from_abi_owned_bytes(payload))
                 }
                 cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss => Err(PluginError::with_code(
                     "cordis/portable-miss",
@@ -1771,7 +1870,11 @@ impl PortableTransport for CoreBridgePortableTransport {
         self.codec
     }
 
-    fn invoke_sync(&self, method: &str, _payload: Vec<u8>) -> Result<Vec<u8>, PluginError> {
+    fn invoke_sync(
+        &self,
+        method: &str,
+        _payload: AlignedBytes16,
+    ) -> Result<AlignedBytes16, PluginError> {
         Err(PluginError::with_code(
             "cordis/portable-sync-unsupported",
             format!(
@@ -1784,8 +1887,8 @@ impl PortableTransport for CoreBridgePortableTransport {
     fn invoke<'a>(
         &'a self,
         method: &'a str,
-        payload: Vec<u8>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, PluginError>> + Send + 'a>> {
+        payload: AlignedBytes16,
+    ) -> Pin<Box<dyn Future<Output = Result<AlignedBytes16, PluginError>> + Send + 'a>> {
         Box::pin(async move {
             let res = self
                 .bridge
@@ -1795,12 +1898,12 @@ impl PortableTransport for CoreBridgePortableTransport {
                     &self.service_name,
                     self.codec.to_bit(),
                     method,
-                    payload,
+                    payload.as_slice().to_vec(),
                 )
                 .await;
             match res {
                 cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok { payload, .. } => {
-                    Ok(payload.as_slice().to_vec())
+                    Ok(AlignedBytes16::from_abi_owned_bytes(payload))
                 }
                 cordis_plugin_abi::stabby_v1::AbiBytesResult::Miss => Err(PluginError::with_code(
                     "cordis/portable-miss",
@@ -3160,7 +3263,7 @@ impl Context {
             cordis_plugin_abi::c_abi_v1::ROLE_OBSERVER,
             listener_options_flags(options),
             SERDE_EVENT_CODEC_MASK,
-            move |codec: u8, payload: Vec<u8>, _next| {
+            move |codec: u8, payload: AlignedBytes16, _next| {
                 let handler = Arc::clone(&handler);
                 async move {
                     let args: E::Args = decode_serde_event(codec, &payload)?;
@@ -3193,6 +3296,170 @@ impl Context {
         })
     }
 
+    /// Registers a zero-deserialization cross-boundary `Observer` listener that
+    /// negotiates `CODEC_BIT_RKYV` and receives a bytecheck-validated
+    /// [`ArchivedView<E::Args>`] directly over the 16-byte-aligned wire buffer.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn on_observer_archived<E, F, Fut>(
+        &self,
+        options: event::ListenerOptions,
+        handler: F,
+    ) -> Result<(), PluginError>
+    where
+        E: event::Event,
+        E::Args: rkyv::Archive + Send + Sync + 'static,
+        <E::Args as rkyv::Archive>::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+        >,
+        F: Fn(ArchivedView<E::Args>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = PluginResult> + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, .. } => {
+                let listener = cordis_core::event::observer(
+                    move |_ctx: cordis_core::Context,
+                          payload: cordis_core::event::OpaqueWirePayload| {
+                        let handler = Arc::clone(&handler);
+                        async move {
+                            if payload.codec != cordis_plugin_abi::c_abi_v1::CODEC_BIT_RKYV {
+                                return Err(PluginError::with_code(
+                                    cordis_plugin_abi::c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED,
+                                    format!(
+                                        "on_observer_archived requires CODEC_BIT_RKYV, got bitmask {}",
+                                        payload.codec
+                                    ),
+                                ));
+                            }
+                            let aligned = AlignedBytes16::from_wire_bytes(payload.bytes);
+                            let view = ArchivedView::<E::Args>::access(aligned)?;
+                            handler(view).await
+                        }
+                    },
+                );
+                inner
+                    .on_wire_with(
+                        E::NAME,
+                        cordis_plugin_abi::c_abi_v1::CODEC_BIT_RKYV,
+                        listener,
+                        options,
+                    )
+                    .map(|_| ())
+                    .map_err(|e| PluginError::with_code("cordis/event-register", e.to_string()))
+            }
+            ContextBackend::Stabby(_) => self.register_bridged_event(
+                E::NAME,
+                cordis_plugin_abi::c_abi_v1::ROLE_OBSERVER,
+                listener_options_flags(options),
+                cordis_plugin_abi::c_abi_v1::CODEC_BIT_RKYV,
+                move |codec: u8, payload: AlignedBytes16, _next| {
+                    let handler = Arc::clone(&handler);
+                    async move {
+                        if codec != cordis_plugin_abi::c_abi_v1::CODEC_RKYV {
+                            return Err(PluginError::with_code(
+                                cordis_plugin_abi::c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED,
+                                format!(
+                                    "on_observer_archived requires CODEC_RKYV, got tag {codec}"
+                                ),
+                            ));
+                        }
+                        let view = ArchivedView::<E::Args>::access(payload)?;
+                        handler(view).await?;
+                        Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
+                            codec,
+                            payload: cordis_plugin_abi::stabby_v1::AbiOwnedBytes::EMPTY,
+                        })
+                    }
+                },
+            ),
+        }
+    }
+
+    /// Registers a synchronous zero-deserialization `Observer` event listener
+    /// receiving [`ArchivedView<E::Args>`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn on_observer_archived_sync<E, F>(
+        &self,
+        options: event::ListenerOptions,
+        handler: F,
+    ) -> Result<(), PluginError>
+    where
+        E: event::Event,
+        E::Args: rkyv::Archive + Send + Sync + 'static,
+        <E::Args as rkyv::Archive>::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+        >,
+        F: Fn(ArchivedView<E::Args>) -> PluginResult + Send + Sync + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.on_observer_archived::<E, _, _>(options, move |view| {
+            let handler = Arc::clone(&handler);
+            async move { handler(view) }
+        })
+    }
+
+    /// Registers a multi-codec `Observer` listener for `#[cordis_data]` /
+    /// [`CordisPortableCodec`] event payloads, negotiating `CODEC_BIT_RKYV`
+    /// alongside `POSTCARD`, `CBOR`, and `JSON`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn on_observer_portable<E, F, Fut>(
+        &self,
+        options: event::ListenerOptions,
+        handler: F,
+    ) -> Result<(), PluginError>
+    where
+        E: event::Event,
+        E::Args: CordisPortableCodec + Send + Sync + 'static,
+        F: Fn(E::Args) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = PluginResult> + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.register_bridged_event(
+            E::NAME,
+            cordis_plugin_abi::c_abi_v1::ROLE_OBSERVER,
+            listener_options_flags(options),
+            PORTABLE_EVENT_CODEC_MASK,
+            move |codec: u8, payload: AlignedBytes16, _next| {
+                let handler = Arc::clone(&handler);
+                async move {
+                    let wire_codec = WireCodec::from_abi_tag(codec).ok_or_else(|| {
+                        PluginError::with_code(
+                            cordis_plugin_abi::c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED,
+                            format!("unsupported portable event codec tag {codec}"),
+                        )
+                    })?;
+                    let args: E::Args = E::Args::decode_wire(wire_codec, &payload)?;
+                    handler(args).await?;
+                    Ok(cordis_plugin_abi::stabby_v1::AbiBytesResult::Ok {
+                        codec,
+                        payload: cordis_plugin_abi::stabby_v1::AbiOwnedBytes::EMPTY,
+                    })
+                }
+            },
+        )
+    }
+
+    /// Registers a synchronous multi-codec `Observer` listener for
+    /// `#[cordis_data]` / [`CordisPortableCodec`] event payloads.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn on_observer_portable_sync<E, F>(
+        &self,
+        options: event::ListenerOptions,
+        handler: F,
+    ) -> Result<(), PluginError>
+    where
+        E: event::Event,
+        E::Args: CordisPortableCodec + Send + Sync + 'static,
+        F: Fn(E::Args) -> PluginResult + Send + Sync + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.on_observer_portable::<E, _, _>(options, move |args| {
+            let handler = Arc::clone(&handler);
+            async move { handler(args) }
+        })
+    }
+
     /// Registers a cross-boundary `Responder` event listener.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn on_responder<E, F, Fut>(
@@ -3213,7 +3480,7 @@ impl Context {
             cordis_plugin_abi::c_abi_v1::ROLE_RESPONDER,
             listener_options_flags(options),
             SERDE_EVENT_CODEC_MASK,
-            move |codec: u8, payload: Vec<u8>, _next| {
+            move |codec: u8, payload: AlignedBytes16, _next| {
                 let handler = Arc::clone(&handler);
                 async move {
                     let args: E::Args = decode_serde_event(codec, &payload)?;
@@ -3271,7 +3538,7 @@ impl Context {
             cordis_plugin_abi::c_abi_v1::ROLE_MAPPER,
             listener_options_flags(options),
             SERDE_EVENT_CODEC_MASK,
-            move |codec: u8, payload: Vec<u8>, _next| {
+            move |codec: u8, payload: AlignedBytes16, _next| {
                 let handler = Arc::clone(&handler);
                 async move {
                     let args: E::Args = decode_serde_event(codec, &payload)?;
@@ -3326,7 +3593,7 @@ impl Context {
             cordis_plugin_abi::c_abi_v1::ROLE_AROUND,
             listener_options_flags(options),
             SERDE_EVENT_CODEC_MASK,
-            move |codec: u8, payload: Vec<u8>, next| {
+            move |codec: u8, payload: AlignedBytes16, next| {
                 let handler = Arc::clone(&handler);
                 async move {
                     let args: E::Args = decode_serde_event(codec, &payload)?;
@@ -3351,7 +3618,7 @@ impl Context {
             ContextBackend::Core { inner, .. } => inner
                 .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
                 .map(|b| b.ops().event_codec_mask(inner, event_name))
-                .unwrap_or(0xFF),
+                .unwrap_or_else(|_| inner.event_wire_codec_mask(event_name)),
             ContextBackend::Stabby(host) => unsafe { host_vtable(host) }
                 .map(|vt| {
                     (vt.event_codec_mask)(host.host_data, event_name.as_ptr(), event_name.len())
@@ -3419,6 +3686,159 @@ impl Context {
                 }
                 cordis_plugin_abi::stabby_v1::AbiStatus::Panicked { diagnostic } => {
                     return Err(PluginError::with_code("cordis/panic", diagnostic.as_str()));
+                }
+            }
+        }
+    }
+
+    /// Emits a cross-boundary notification event for `#[cordis_data]` /
+    /// [`CordisPortableCodec`] payloads, negotiating `CODEC_BIT_RKYV` first
+    /// (zero realignment copy via [`AlignedBytes16`] on the static Core path)
+    /// with automatic fallback to `POSTCARD`/`CBOR`/`JSON`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn emit_event_portable<E>(&self, scoped: bool, args: E::Args) -> PluginResult
+    where
+        E: event::Event,
+        E::Args: CordisPortableCodec + Send + Sync + 'static,
+    {
+        let initial_mask = self.query_event_codec_mask(E::NAME);
+        let mut codec = select_portable_event_codec(initial_mask);
+        let mut retried = false;
+
+        loop {
+            let wire_codec = WireCodec::from_abi_tag(codec).ok_or_else(|| {
+                PluginError::with_code(
+                    cordis_plugin_abi::c_abi_v1::ERR_CODE_EVENT_CODEC_CHANGED,
+                    format!("unsupported portable event codec tag {codec}"),
+                )
+            })?;
+            let payload = args.encode_wire(wire_codec)?;
+            match &self.backend {
+                #[cfg(feature = "host-static")]
+                ContextBackend::Core { inner, .. } => {
+                    let routing = if scoped {
+                        cordis_core::event::Routing::Scoped(inner.scope())
+                    } else {
+                        cordis_core::event::Routing::Unscoped
+                    };
+                    let wire_payload = cordis_core::event::OpaqueWirePayload {
+                        codec: wire_codec.to_bit(),
+                        bytes: payload.into_wire_bytes(),
+                        origin_tag: None,
+                    };
+                    match inner.emit_wire(E::NAME, routing, wire_payload).await {
+                        Ok(()) => return Ok(()),
+                        Err(cordis_core::event::DispatchError::WireCodecUnsupported { .. })
+                            if !retried =>
+                        {
+                            retried = true;
+                            let refreshed = self.query_event_codec_mask(E::NAME);
+                            codec = fallback_portable_event_codec(refreshed, codec);
+                            continue;
+                        }
+                        Err(e) => {
+                            return Err(PluginError::with_code(
+                                "cordis/event-dispatch",
+                                e.to_string(),
+                            ));
+                        }
+                    }
+                }
+                ContextBackend::Stabby(host) => {
+                    let Some(vtable) = (unsafe { host_vtable(host) }) else {
+                        return Err(PluginError::with_code(
+                            "cordis/invalid-host",
+                            "null host vtable",
+                        ));
+                    };
+                    let status = (vtable.emit_event)(
+                        host.host_data,
+                        E::NAME.as_ptr(),
+                        E::NAME.len(),
+                        u8::from(scoped),
+                        codec,
+                        payload.as_ptr(),
+                        payload.len(),
+                    )
+                    .await;
+                    match status {
+                        cordis_plugin_abi::stabby_v1::AbiStatus::Ok => return Ok(()),
+                        cordis_plugin_abi::stabby_v1::AbiStatus::Err { code, message } => {
+                            if !retried && is_codec_retry_error(code.as_str()) {
+                                retried = true;
+                                let refreshed = self.query_event_codec_mask(E::NAME);
+                                codec = fallback_portable_event_codec(refreshed, codec);
+                                continue;
+                            }
+                            return Err(PluginError::with_code(code.as_str(), message.as_str()));
+                        }
+                        cordis_plugin_abi::stabby_v1::AbiStatus::Panicked { diagnostic } => {
+                            return Err(PluginError::with_code(
+                                "cordis/panic",
+                                diagnostic.as_str(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Emits a pre-encoded 16-byte-aligned `rkyv` [`AlignedBytes16`] payload
+    /// directly onto the wire lane (`CODEC_BIT_RKYV`) with zero realignment
+    /// allocation or buffer copy on the static Core path.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn emit_event_aligned<E>(
+        &self,
+        scoped: bool,
+        payload: AlignedBytes16,
+    ) -> PluginResult
+    where
+        E: event::Event,
+    {
+        match &self.backend {
+            #[cfg(feature = "host-static")]
+            ContextBackend::Core { inner, .. } => {
+                let routing = if scoped {
+                    cordis_core::event::Routing::Scoped(inner.scope())
+                } else {
+                    cordis_core::event::Routing::Unscoped
+                };
+                let wire_payload = cordis_core::event::OpaqueWirePayload {
+                    codec: cordis_plugin_abi::c_abi_v1::CODEC_BIT_RKYV,
+                    bytes: payload.into_wire_bytes(),
+                    origin_tag: None,
+                };
+                inner
+                    .emit_wire(E::NAME, routing, wire_payload)
+                    .await
+                    .map_err(|e| PluginError::with_code("cordis/event-dispatch", e.to_string()))
+            }
+            ContextBackend::Stabby(host) => {
+                let Some(vtable) = (unsafe { host_vtable(host) }) else {
+                    return Err(PluginError::with_code(
+                        "cordis/invalid-host",
+                        "null host vtable",
+                    ));
+                };
+                match (vtable.emit_event)(
+                    host.host_data,
+                    E::NAME.as_ptr(),
+                    E::NAME.len(),
+                    u8::from(scoped),
+                    cordis_plugin_abi::c_abi_v1::CODEC_RKYV,
+                    payload.as_ptr(),
+                    payload.len(),
+                )
+                .await
+                {
+                    cordis_plugin_abi::stabby_v1::AbiStatus::Ok => Ok(()),
+                    cordis_plugin_abi::stabby_v1::AbiStatus::Err { code, message } => {
+                        Err(PluginError::with_code(code.as_str(), message.as_str()))
+                    }
+                    cordis_plugin_abi::stabby_v1::AbiStatus::Panicked { diagnostic } => {
+                        Err(PluginError::with_code("cordis/panic", diagnostic.as_str()))
+                    }
                 }
             }
         }
@@ -3592,7 +4012,7 @@ impl Context {
     where
         F: Fn(
                 u8,
-                Vec<u8>,
+                AlignedBytes16,
                 Option<RawNextInvoker>,
             ) -> Fut
             + Send
@@ -3605,7 +4025,7 @@ impl Context {
         type ErasedEventHandler = Box<
             dyn Fn(
                     u8,
-                    Vec<u8>,
+                    AlignedBytes16,
                     Option<RawNextInvoker>,
                 ) -> Pin<
                     Box<
@@ -3670,7 +4090,7 @@ impl Context {
                     });
                 }
                 let payload = if payload_len == 0 {
-                    Vec::new()
+                    AlignedBytes16::empty()
                 } else if payload_ptr.is_null() || payload_len > isize::MAX as usize {
                     return into_bytes_future(async {
                         AbiBytesResult::Err {
@@ -3690,7 +4110,9 @@ impl Context {
                         }
                     });
                 } else {
-                    unsafe { std::slice::from_raw_parts(payload_ptr, payload_len) }.to_vec()
+                    AlignedBytes16::from_slice(unsafe {
+                        std::slice::from_raw_parts(payload_ptr, payload_len)
+                    })
                 };
                 let state_ref = unsafe { &*(state as *const BridgedEventState) };
                 let call_perm = state_ref
@@ -3820,6 +4242,42 @@ impl Context {
 const SERDE_EVENT_CODEC_MASK: u8 = cordis_plugin_abi::c_abi_v1::CODEC_BIT_POSTCARD
     | cordis_plugin_abi::c_abi_v1::CODEC_BIT_CBOR
     | cordis_plugin_abi::c_abi_v1::CODEC_BIT_JSON;
+
+#[cfg(not(target_arch = "wasm32"))]
+const PORTABLE_EVENT_CODEC_MASK: u8 = cordis_plugin_abi::c_abi_v1::CODEC_BIT_RKYV
+    | cordis_plugin_abi::c_abi_v1::CODEC_BIT_POSTCARD
+    | cordis_plugin_abi::c_abi_v1::CODEC_BIT_CBOR
+    | cordis_plugin_abi::c_abi_v1::CODEC_BIT_JSON;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn select_portable_event_codec(mask: u8) -> u8 {
+    use cordis_plugin_abi::c_abi_v1;
+    if mask & c_abi_v1::CODEC_BIT_RKYV != 0 {
+        c_abi_v1::CODEC_RKYV
+    } else if mask & c_abi_v1::CODEC_BIT_POSTCARD != 0 {
+        c_abi_v1::CODEC_POSTCARD
+    } else if mask & c_abi_v1::CODEC_BIT_CBOR != 0 {
+        c_abi_v1::CODEC_CBOR
+    } else {
+        c_abi_v1::CODEC_JSON
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fallback_portable_event_codec(refreshed_mask: u8, previous_codec: u8) -> u8 {
+    use cordis_plugin_abi::c_abi_v1;
+    if refreshed_mask & c_abi_v1::CODEC_BIT_POSTCARD != 0
+        && previous_codec != c_abi_v1::CODEC_POSTCARD
+    {
+        c_abi_v1::CODEC_POSTCARD
+    } else if refreshed_mask & c_abi_v1::CODEC_BIT_CBOR != 0
+        && previous_codec != c_abi_v1::CODEC_CBOR
+    {
+        c_abi_v1::CODEC_CBOR
+    } else {
+        c_abi_v1::CODEC_JSON
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn select_serde_event_codec(mask: u8) -> u8 {
@@ -4012,7 +4470,7 @@ pub mod prelude {
     #[cfg(not(target_arch = "wasm32"))]
     pub use crate::{DynamicPortableClient, SdkNext};
     pub use crate::{
-        AlignedBytes16, ConfigError, ContainerDirKind, Context, CordisData, CordisServiceContract,
+        AlignedBytes16, ArchivedView, ConfigError, ContainerDirKind, Context, CordisData, CordisServiceContract,
         LocalizedText, LogLevel, PermissionEntitlements, PluginConfig, PluginError, PluginResult,
         SdkDispatchError, SdkEffectRegistration, SdkEffectRegistrationError,
         SdkListenerRegistration, SdkListenerRegistrationError, SdkRealmMappingError, SdkScope,

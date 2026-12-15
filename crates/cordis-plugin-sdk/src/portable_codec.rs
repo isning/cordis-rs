@@ -385,17 +385,156 @@ impl WireCodec {
     }
 }
 
-/// 16-byte-aligned shared byte buffer (`Arc<rkyv::util::AlignedVec<16>>`)
-/// preserving alignment for zero-copy `rkyv::access` validation across both
-/// `AbiOwnedBytes` and `cordis_core::event::WireBytes::Owned`.
+/// `#[repr(C)]` ABI-stable 16-byte-aligned byte buffer with `O(1)` pointer
+/// ownership transfer and allocator-affine drop function across `cdylib`
+/// boundaries.
+#[repr(C)]
+pub struct AbiAlignedBytes16 {
+    pub(crate) ptr: *const u8,
+    pub(crate) len: usize,
+    pub(crate) owner: *const core::ffi::c_void,
+    pub(crate) drop_fn: Option<extern "C" fn(*const core::ffi::c_void)>,
+}
+
+// SAFETY: `AbiAlignedBytes16` uniquely owns a reference-counted immutable byte
+// buffer paired with its originating allocator's `drop_fn`.
+unsafe impl Send for AbiAlignedBytes16 {}
+// SAFETY: `AbiAlignedBytes16` exposes only immutable `&[u8]` access.
+unsafe impl Sync for AbiAlignedBytes16 {}
+
+impl AbiAlignedBytes16 {
+    /// Returns the immutable byte slice referenced by this ABI handle.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        if self.len == 0 || self.ptr.is_null() || self.len > isize::MAX as usize {
+            &[]
+        } else {
+            // SAFETY: Non-null pointer valid for `self.len` immutable bytes until `Drop`.
+            unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+}
+
+impl Drop for AbiAlignedBytes16 {
+    fn drop(&mut self) {
+        if let Some(drop_fn) = self.drop_fn.take()
+            && !self.owner.is_null()
+        {
+            let owner = core::mem::replace(&mut self.owner, core::ptr::null());
+            self.ptr = core::ptr::null();
+            self.len = 0;
+            drop_fn(owner);
+        }
+    }
+}
+
+enum AlignedBytes16Backing {
+    AlignedVec(rkyv::util::AlignedVec<16>),
+    #[cfg(not(target_arch = "wasm32"))]
+    AbiOwned(cordis_plugin_abi::stabby_v1::AbiOwnedBytes),
+    Ffi(AbiAlignedBytes16),
+    Shared(Arc<dyn AsRef<[u8]> + Send + Sync>),
+}
+
+impl AlignedBytes16Backing {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::AlignedVec(vec) => vec.as_slice(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::AbiOwned(bytes) => bytes.as_slice(),
+            Self::Ffi(abi) => abi.as_slice(),
+            Self::Shared(shared) => (**shared).as_ref(),
+        }
+    }
+}
+
+impl AsRef<[u8]> for AlignedBytes16Backing {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl core::fmt::Debug for AlignedBytes16Backing {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let slice = self.as_slice();
+        f.debug_struct("AlignedBytes16")
+            .field("len", &slice.len())
+            .field(
+                "aligned_16",
+                &(slice.is_empty() || (slice.as_ptr() as usize).is_multiple_of(16)),
+            )
+            .finish()
+    }
+}
+
+extern "C" fn drop_aligned_bytes16_owner(owner: *const core::ffi::c_void) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !owner.is_null() {
+            // SAFETY: `owner` was created by `Arc::into_raw` on `Arc<AlignedBytes16Backing>`
+            // in this same allocator/crate instance.
+            unsafe {
+                drop(Arc::from_raw(owner as *const AlignedBytes16Backing));
+            }
+        }
+    })) {
+        crate::__private::drop_panic_payload(payload);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+extern "C" fn drop_aligned_vec_16_abi(ptr: *mut u8, len: usize, cap: usize, align: usize) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if align == 16
+            && cap > 0
+            && len <= cap
+            && let Some(nn) = core::ptr::NonNull::new(ptr)
+        {
+            // SAFETY: Allocated by `rkyv::util::AlignedVec::<16>` in this allocator
+            // and decomposed via `AlignedVec::into_parts`.
+            unsafe {
+                drop(rkyv::util::AlignedVec::<16>::from_parts(nn, len, cap));
+            }
+        }
+    })) {
+        crate::__private::drop_panic_payload(payload);
+    }
+}
+
+/// 16-byte-aligned shared byte buffer preserving alignment for zero-copy
+/// `rkyv::access` validation across `PortableTransport`, `AbiOwnedBytes`,
+/// `CordisFfiTransfer`, and `cordis_core::event::WireBytes::Owned`.
 #[derive(Clone, Debug)]
-pub struct AlignedBytes16(Arc<rkyv::util::AlignedVec<16>>);
+pub struct AlignedBytes16(Arc<AlignedBytes16Backing>);
 
 impl AlignedBytes16 {
+    /// Creates an empty zero-allocation [`AlignedBytes16`].
+    #[must_use]
+    pub fn empty() -> Self {
+        Self(Arc::new(AlignedBytes16Backing::AlignedVec(
+            rkyv::util::AlignedVec::<16>::new(),
+        )))
+    }
+
     /// Wraps an already-aligned `rkyv::util::AlignedVec<16>` with zero copy.
     #[must_use]
     pub fn from_aligned_vec(vec: rkyv::util::AlignedVec<16>) -> Self {
-        Self(Arc::new(vec))
+        Self(Arc::new(AlignedBytes16Backing::AlignedVec(vec)))
+    }
+
+    /// Wraps a `Vec<u8>` with zero copy if its buffer is already 16-byte
+    /// aligned (or empty); otherwise copies into a 16-byte-aligned buffer.
+    #[must_use]
+    pub fn from_vec(vec: Vec<u8>) -> Self {
+        if vec.is_empty() {
+            Self::empty()
+        } else if (vec.as_ptr() as usize).is_multiple_of(16) {
+            Self(Arc::new(AlignedBytes16Backing::Shared(Arc::new(vec))))
+        } else {
+            Self::from_slice(&vec)
+        }
     }
 
     /// Copies `slice` into a newly allocated 16-byte-aligned buffer.
@@ -403,7 +542,51 @@ impl AlignedBytes16 {
     pub fn from_slice(slice: &[u8]) -> Self {
         let mut vec = rkyv::util::AlignedVec::<16>::with_capacity(slice.len());
         vec.extend_from_slice(slice);
-        Self(Arc::new(vec))
+        Self::from_aligned_vec(vec)
+    }
+
+    /// Adopts an [`AbiOwnedBytes`](cordis_plugin_abi::stabby_v1::AbiOwnedBytes)
+    /// with zero copy when already 16-byte aligned (or empty); otherwise copies
+    /// into a newly aligned buffer.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn from_abi_owned_bytes(bytes: cordis_plugin_abi::stabby_v1::AbiOwnedBytes) -> Self {
+        if bytes.is_empty() {
+            Self::empty()
+        } else if bytes.is_aligned_16() {
+            Self(Arc::new(AlignedBytes16Backing::AbiOwned(bytes)))
+        } else {
+            Self::from_slice(bytes.as_slice())
+        }
+    }
+
+    /// Adopts a `cordis_core::event::WireBytes` with zero copy when its
+    /// underlying buffer is already 16-byte aligned (or empty); otherwise copies
+    /// into a newly aligned buffer.
+    #[cfg(feature = "host-static")]
+    #[must_use]
+    pub fn from_wire_bytes(bytes: cordis_core::event::WireBytes) -> Self {
+        match bytes {
+            cordis_core::event::WireBytes::Owned(arc) => {
+                let slice = (*arc).as_ref();
+                if slice.is_empty() {
+                    Self::empty()
+                } else if (slice.as_ptr() as usize).is_multiple_of(16) {
+                    Self(Arc::new(AlignedBytes16Backing::Shared(arc)))
+                } else {
+                    Self::from_slice(slice)
+                }
+            }
+            cordis_core::event::WireBytes::Shared(arc) => {
+                if arc.is_empty() {
+                    Self::empty()
+                } else if (arc.as_ptr() as usize).is_multiple_of(16) {
+                    Self(Arc::new(AlignedBytes16Backing::Shared(Arc::new(arc))))
+                } else {
+                    Self::from_slice(&arc)
+                }
+            }
+        }
     }
 
     /// Returns the underlying immutable byte slice.
@@ -417,21 +600,22 @@ impl AlignedBytes16 {
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.as_slice().len()
     }
 
     /// Returns `true` if the buffer is empty.
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.as_slice().is_empty()
     }
 
     /// Returns `true` if the buffer pointer is 16-byte aligned (or empty).
     #[inline]
     #[must_use]
     pub fn is_aligned_16(&self) -> bool {
-        self.0.is_empty() || (self.0.as_ptr() as usize).is_multiple_of(16)
+        let slice = self.as_slice();
+        slice.is_empty() || (slice.as_ptr() as usize).is_multiple_of(16)
     }
 
     /// Converts into an erased `Arc<dyn AsRef<[u8]> + Send + Sync>` suitable for
@@ -441,13 +625,98 @@ impl AlignedBytes16 {
         self.0
     }
 
-    /// Converts into a 16-byte-aligned `AbiOwnedBytes` for cross-FFI transfer.
+    /// Converts directly into `cordis_core::event::WireBytes::Owned` with zero
+    /// copy and zero realignment allocation.
+    #[cfg(feature = "host-static")]
+    #[must_use]
+    pub fn into_wire_bytes(self) -> cordis_core::event::WireBytes {
+        cordis_core::event::WireBytes::Owned(self.into_erased_arc())
+    }
+
+    /// Copies into a 16-byte-aligned `AbiOwnedBytes` for cross-FFI transfer.
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn to_abi_owned_bytes(&self) -> cordis_plugin_abi::stabby_v1::AbiOwnedBytes {
         cordis_plugin_abi::stabby_v1::AbiOwnedBytes::from_slice_aligned_16(self.as_slice())
     }
+
+    /// Moves ownership into a 16-byte-aligned `AbiOwnedBytes` in `O(1)` with
+    /// zero copy when uniquely owned (`AlignedVec<16>` or `AbiOwnedBytes`);
+    /// falls back to a 16-byte-aligned copy when shared.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn into_abi_owned_bytes(self) -> cordis_plugin_abi::stabby_v1::AbiOwnedBytes {
+        use cordis_plugin_abi::stabby_v1::AbiOwnedBytes;
+        match Arc::try_unwrap(self.0) {
+            Ok(AlignedBytes16Backing::AbiOwned(owned)) => owned,
+            Ok(AlignedBytes16Backing::AlignedVec(vec)) => {
+                if vec.capacity() == 0 {
+                    AbiOwnedBytes::EMPTY
+                } else {
+                    let (ptr, len, cap) = vec.into_parts();
+                    // SAFETY: `ptr` comes from `AlignedVec::<16>::into_parts` (16-byte aligned,
+                    // valid for `len` initialized bytes within `cap`), and `drop_aligned_vec_16_abi`
+                    // reconstructs `AlignedVec::<16>::from_parts` in this allocator on drop.
+                    unsafe {
+                        AbiOwnedBytes::from_raw_parts(
+                            ptr.as_ptr(),
+                            len,
+                            cap,
+                            16,
+                            Some(drop_aligned_vec_16_abi),
+                        )
+                    }
+                }
+            }
+            Ok(other) => AbiOwnedBytes::from_slice_aligned_16(other.as_slice()),
+            Err(arc) => AbiOwnedBytes::from_slice_aligned_16(arc.as_slice()),
+        }
+    }
+
+    pub(crate) fn into_ffi_abi(self) -> AbiAlignedBytes16 {
+        let slice = self.as_slice();
+        let ptr = slice.as_ptr();
+        let len = slice.len();
+        if len == 0 {
+            return AbiAlignedBytes16 {
+                ptr: core::ptr::null(),
+                len: 0,
+                owner: core::ptr::null(),
+                drop_fn: None,
+            };
+        }
+        let owner = Arc::into_raw(self.0) as *const core::ffi::c_void;
+        AbiAlignedBytes16 {
+            ptr,
+            len,
+            owner,
+            drop_fn: Some(drop_aligned_bytes16_owner),
+        }
+    }
+
+    pub(crate) fn from_ffi_abi(abi: AbiAlignedBytes16) -> Self {
+        if abi.len == 0 || abi.ptr.is_null() || abi.len > isize::MAX as usize {
+            drop(abi);
+            return Self::empty();
+        }
+        if (abi.ptr as usize).is_multiple_of(16) {
+            Self(Arc::new(AlignedBytes16Backing::Ffi(abi)))
+        } else {
+            let copied = Self::from_slice(abi.as_slice());
+            drop(abi);
+            copied
+        }
+    }
 }
+
+impl PartialEq for AlignedBytes16 {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for AlignedBytes16 {}
 
 impl AsRef<[u8]> for AlignedBytes16 {
     #[inline]
@@ -468,6 +737,107 @@ impl Deref for AlignedBytes16 {
 impl From<rkyv::util::AlignedVec<16>> for AlignedBytes16 {
     fn from(value: rkyv::util::AlignedVec<16>) -> Self {
         Self::from_aligned_vec(value)
+    }
+}
+
+impl From<Vec<u8>> for AlignedBytes16 {
+    fn from(value: Vec<u8>) -> Self {
+        Self::from_vec(value)
+    }
+}
+
+/// Zero-copy, bytecheck-validated view over an `rkyv`-archived value backed by
+/// a 16-byte-aligned [`AlignedBytes16`] buffer.
+pub struct ArchivedView<T: rkyv::Archive> {
+    backing: AlignedBytes16,
+    _marker: core::marker::PhantomData<T>,
+}
+
+impl<T: rkyv::Archive> Clone for ArchivedView<T> {
+    fn clone(&self) -> Self {
+        Self {
+            backing: self.backing.clone(),
+            _marker: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<T: rkyv::Archive> core::fmt::Debug for ArchivedView<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ArchivedView")
+            .field("type", &core::any::type_name::<T>())
+            .field("len", &self.backing.len())
+            .finish()
+    }
+}
+
+impl<T> ArchivedView<T>
+where
+    T: rkyv::Archive,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+        rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+    >,
+{
+    /// Validates `backing` with `rkyv::access` and payload size bounds,
+    /// returning a zero-copy [`ArchivedView<T>`] without copying payload bytes.
+    pub fn access(backing: AlignedBytes16) -> Result<Self, PluginError> {
+        check_payload_size(backing.as_slice())?;
+        if !backing.is_aligned_16() {
+            return Err(PluginError::with_code(
+                "cordis/rkyv-unaligned",
+                "ArchivedView requires a 16-byte-aligned backing buffer",
+            ));
+        }
+        let _ = rkyv::access::<T::Archived, rkyv::rancor::Error>(backing.as_slice())
+            .map_err(|e| PluginError::with_code("cordis/rkyv-validate", e.to_string()))?;
+        Ok(Self {
+            backing,
+            _marker: core::marker::PhantomData,
+        })
+    }
+
+    /// Borrows the validated archived root directly from the 16-byte-aligned
+    /// backing buffer with zero deserialization.
+    #[inline]
+    #[must_use]
+    pub fn get(&self) -> &T::Archived {
+        // SAFETY: `backing` is immutable, 16-byte aligned, and validated in `Self::access`.
+        unsafe { rkyv::access_unchecked::<T::Archived>(self.backing.as_slice()) }
+    }
+
+    /// Returns a reference to the underlying 16-byte-aligned backing buffer.
+    #[inline]
+    #[must_use]
+    pub fn backing(&self) -> &AlignedBytes16 {
+        &self.backing
+    }
+
+    /// Consumes the view and returns the underlying [`AlignedBytes16`] buffer.
+    #[inline]
+    #[must_use]
+    pub fn into_backing(self) -> AlignedBytes16 {
+        self.backing
+    }
+
+    /// Returns the raw validated archived byte slice.
+    #[inline]
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.backing.as_slice()
+    }
+}
+
+impl<T> ArchivedView<T>
+where
+    T: rkyv::Archive,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+        > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+{
+    /// Materializes an owned `T` from the validated archived view on demand.
+    pub fn deserialize(&self) -> Result<T, PluginError> {
+        rkyv::deserialize::<T, rkyv::rancor::Error>(self.get())
+            .map_err(|e| PluginError::with_code("cordis/rkyv-decode", e.to_string()))
     }
 }
 
@@ -499,10 +869,16 @@ pub fn negotiate_codec(consumer: &[WireCodec], provider: &[WireCodec]) -> Option
 /// `#[cordis_data]` types and standard Rust primitives/containers.
 pub trait CordisPortableCodec: Sized {
     /// Encode `self` using the negotiated [`WireCodec`].
-    fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError>;
+    fn encode_wire(&self, codec: WireCodec) -> Result<AlignedBytes16, PluginError>;
 
     /// Decode `Self` from bytes encoded with the negotiated [`WireCodec`].
     fn decode_wire(codec: WireCodec, bytes: &[u8]) -> Result<Self, PluginError>;
+
+    /// Decode `Self` from an owned 16-byte-aligned [`AlignedBytes16`] buffer,
+    /// enabling zero-copy adoption for aligned byte types on [`WireCodec::Rkyv`].
+    fn decode_wire_aligned(codec: WireCodec, bytes: AlignedBytes16) -> Result<Self, PluginError> {
+        Self::decode_wire(codec, &bytes)
+    }
 }
 
 /// Encode any `rkyv`-serializable value into a 16-byte-aligned [`AlignedBytes16`]
@@ -1218,7 +1594,7 @@ pub fn decode_postcard<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T
 }
 
 /// Blanket helper for types implementing both `rkyv` and `serde`.
-pub fn encode_multi<T>(value: &T, codec: WireCodec) -> Result<Vec<u8>, PluginError>
+pub fn encode_multi<T>(value: &T, codec: WireCodec) -> Result<AlignedBytes16, PluginError>
 where
     T: serde::Serialize
         + for<'a> rkyv::Serialize<
@@ -1230,10 +1606,10 @@ where
         >,
 {
     match codec {
-        WireCodec::Rkyv => encode_rkyv(value),
-        WireCodec::Cbor => encode_cbor(value),
-        WireCodec::Json => encode_json(value),
-        WireCodec::Postcard => encode_postcard(value),
+        WireCodec::Rkyv => encode_rkyv_aligned(value),
+        WireCodec::Cbor => encode_cbor(value).map(AlignedBytes16::from_vec),
+        WireCodec::Json => encode_json(value).map(AlignedBytes16::from_vec),
+        WireCodec::Postcard => encode_postcard(value).map(AlignedBytes16::from_vec),
     }
 }
 
@@ -1257,7 +1633,7 @@ macro_rules! impl_portable_codec_for_primitives {
     ($($ty:ty),* $(,)?) => {
         $(
             impl CordisPortableCodec for $ty {
-                fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError> {
+                fn encode_wire(&self, codec: WireCodec) -> Result<AlignedBytes16, PluginError> {
                     encode_multi(self, codec)
                 }
 
@@ -1291,7 +1667,7 @@ impl_portable_codec_for_primitives!(
 /// and multi-parameter tuples) require `rkyv::Archive`, which is intentionally not
 /// implemented for pointer-width `usize`/`isize`; use `u64`/`i64` inside composite types.
 impl CordisPortableCodec for usize {
-    fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError> {
+    fn encode_wire(&self, codec: WireCodec) -> Result<AlignedBytes16, PluginError> {
         let wide = *self as u64;
         encode_multi(&wide, codec)
     }
@@ -1304,7 +1680,7 @@ impl CordisPortableCodec for usize {
 }
 
 impl CordisPortableCodec for isize {
-    fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError> {
+    fn encode_wire(&self, codec: WireCodec) -> Result<AlignedBytes16, PluginError> {
         let wide = *self as i64;
         encode_multi(&wide, codec)
     }
@@ -1332,7 +1708,7 @@ where
             rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
         > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
-    fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError> {
+    fn encode_wire(&self, codec: WireCodec) -> Result<AlignedBytes16, PluginError> {
         encode_multi(self, codec)
     }
 
@@ -1357,7 +1733,7 @@ where
             rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
         > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
-    fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError> {
+    fn encode_wire(&self, codec: WireCodec) -> Result<AlignedBytes16, PluginError> {
         encode_multi(self, codec)
     }
 
@@ -1390,8 +1766,39 @@ impl From<WirePluginError> for PluginError {
     }
 }
 
+impl CordisPortableCodec for AlignedBytes16 {
+    fn encode_wire(&self, codec: WireCodec) -> Result<AlignedBytes16, PluginError> {
+        match codec {
+            WireCodec::Rkyv => Ok(self.clone()),
+            WireCodec::Cbor => encode_cbor(&self.as_slice().to_vec()).map(AlignedBytes16::from_vec),
+            WireCodec::Json => encode_json(&self.as_slice().to_vec()).map(AlignedBytes16::from_vec),
+            WireCodec::Postcard => {
+                encode_postcard(&self.as_slice().to_vec()).map(AlignedBytes16::from_vec)
+            }
+        }
+    }
+
+    fn decode_wire(codec: WireCodec, bytes: &[u8]) -> Result<Self, PluginError> {
+        check_payload_size(bytes)?;
+        match codec {
+            WireCodec::Rkyv => Ok(AlignedBytes16::from_slice(bytes)),
+            WireCodec::Cbor => decode_cbor::<Vec<u8>>(bytes).map(AlignedBytes16::from_vec),
+            WireCodec::Json => decode_json::<Vec<u8>>(bytes).map(AlignedBytes16::from_vec),
+            WireCodec::Postcard => decode_postcard::<Vec<u8>>(bytes).map(AlignedBytes16::from_vec),
+        }
+    }
+
+    fn decode_wire_aligned(codec: WireCodec, bytes: AlignedBytes16) -> Result<Self, PluginError> {
+        check_payload_size(&bytes)?;
+        match codec {
+            WireCodec::Rkyv => Ok(bytes),
+            _ => Self::decode_wire(codec, &bytes),
+        }
+    }
+}
+
 impl CordisPortableCodec for PluginError {
-    fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError> {
+    fn encode_wire(&self, codec: WireCodec) -> Result<AlignedBytes16, PluginError> {
         let wire = WirePluginError::from(self);
         encode_multi(&wire, codec)
     }
@@ -1430,47 +1837,46 @@ where
             rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
         > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
-    fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError> {
+    fn encode_wire(&self, codec: WireCodec) -> Result<AlignedBytes16, PluginError> {
         match codec {
             WireCodec::Rkyv => {
                 // Single-pass rkyv envelope without cloning `T`: rkyv payload
                 // followed by a trailing 1-byte discriminant (0 = Ok, 1 = Err)
-                // so the leading rkyv slice preserves 16-byte alignment on decode.
+                // appended directly onto the same `AlignedVec<16>` so the base
+                // address preserves 16-byte alignment with zero secondary `Vec` copy.
                 match self {
                     Ok(val) => {
                         let mut arena = rkyv::ser::allocator::Arena::new();
-                        let bytes = rkyv::api::high::to_bytes_with_alloc::<_, rkyv::rancor::Error>(
-                            val,
-                            arena.acquire(),
-                        )
-                        .map_err(|e| {
-                            PluginError::with_code(
-                                "cordis/portable-encode",
-                                format!("rkyv encode failed: {e}"),
+                        let mut bytes =
+                            rkyv::api::high::to_bytes_with_alloc::<_, rkyv::rancor::Error>(
+                                val,
+                                arena.acquire(),
                             )
-                        })?;
-                        let mut out = Vec::with_capacity(bytes.len() + 1);
-                        out.extend_from_slice(&bytes);
-                        out.push(0u8);
-                        Ok(out)
+                            .map_err(|e| {
+                                PluginError::with_code(
+                                    "cordis/portable-encode",
+                                    format!("rkyv encode failed: {e}"),
+                                )
+                            })?;
+                        bytes.push(0u8);
+                        Ok(AlignedBytes16::from_aligned_vec(bytes))
                     }
                     Err(err) => {
                         let wire_err = WirePluginError::from(err);
                         let mut arena = rkyv::ser::allocator::Arena::new();
-                        let bytes = rkyv::api::high::to_bytes_with_alloc::<_, rkyv::rancor::Error>(
-                            &wire_err,
-                            arena.acquire(),
-                        )
-                        .map_err(|e| {
-                            PluginError::with_code(
-                                "cordis/portable-encode",
-                                format!("rkyv encode failed: {e}"),
+                        let mut bytes =
+                            rkyv::api::high::to_bytes_with_alloc::<_, rkyv::rancor::Error>(
+                                &wire_err,
+                                arena.acquire(),
                             )
-                        })?;
-                        let mut out = Vec::with_capacity(bytes.len() + 1);
-                        out.extend_from_slice(&bytes);
-                        out.push(1u8);
-                        Ok(out)
+                            .map_err(|e| {
+                                PluginError::with_code(
+                                    "cordis/portable-encode",
+                                    format!("rkyv encode failed: {e}"),
+                                )
+                            })?;
+                        bytes.push(1u8);
+                        Ok(AlignedBytes16::from_aligned_vec(bytes))
                     }
                 }
             }
@@ -1486,26 +1892,28 @@ where
                         format!("cbor encode failed: {e}"),
                     )
                 })?;
-                Ok(buf)
+                Ok(AlignedBytes16::from_vec(buf))
             }
             WireCodec::Json => {
                 let wire = match self {
                     Ok(val) => WireResultSer::Ok(val),
                     Err(err) => WireResultSer::Err(WirePluginError::from(err)),
                 };
-                serde_json::to_vec(&wire).map_err(|e| {
-                    PluginError::with_code(
-                        "cordis/portable-encode",
-                        format!("json encode failed: {e}"),
-                    )
-                })
+                serde_json::to_vec(&wire)
+                    .map(AlignedBytes16::from_vec)
+                    .map_err(|e| {
+                        PluginError::with_code(
+                            "cordis/portable-encode",
+                            format!("json encode failed: {e}"),
+                        )
+                    })
             }
             WireCodec::Postcard => {
                 let wire = match self {
                     Ok(val) => WireResultSer::Ok(val),
                     Err(err) => WireResultSer::Err(WirePluginError::from(err)),
                 };
-                encode_postcard(&wire)
+                encode_postcard(&wire).map(AlignedBytes16::from_vec)
             }
         }
     }
@@ -1574,7 +1982,7 @@ macro_rules! impl_portable_tuple {
                     > + rkyv::Deserialize<$T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
             )+
         {
-            fn encode_wire(&self, codec: WireCodec) -> Result<Vec<u8>, PluginError> {
+            fn encode_wire(&self, codec: WireCodec) -> Result<AlignedBytes16, PluginError> {
                 encode_multi(self, codec)
             }
 
@@ -1599,17 +2007,21 @@ pub trait PortableTransport: Send + Sync {
     /// Negotiated wire codec for this bound Service client.
     fn codec(&self) -> WireCodec;
 
-    /// Invoke `method` synchronously with a pre-encoded request payload and
-    /// return the encoded response payload.
-    fn invoke_sync(&self, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, PluginError>;
+    /// Invoke `method` synchronously with a pre-encoded 16-byte-aligned request
+    /// payload and return the encoded response payload.
+    fn invoke_sync(
+        &self,
+        method: &str,
+        payload: AlignedBytes16,
+    ) -> Result<AlignedBytes16, PluginError>;
 
-    /// Invoke `method` asynchronously with a pre-encoded request payload and
-    /// return the encoded response payload.
+    /// Invoke `method` asynchronously with a pre-encoded 16-byte-aligned request
+    /// payload and return the encoded response payload.
     fn invoke<'a>(
         &'a self,
         method: &'a str,
-        payload: Vec<u8>,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, PluginError>> + Send + 'a>>;
+        payload: AlignedBytes16,
+    ) -> Pin<Box<dyn Future<Output = Result<AlignedBytes16, PluginError>> + Send + 'a>>;
 }
 
 /// Static descriptor emitted by `#[cordis_plugin]` for Wasm Component hosts.

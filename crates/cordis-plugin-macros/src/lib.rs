@@ -1487,11 +1487,24 @@ fn expand_cordis_data(item: Item) -> syn::Result<proc_macro2::TokenStream> {
                     fn from_abi(abi: Self::Abi) -> Self { #from_abi_body }
                 }
 
+                impl #generics_tokens #ident #ty_tokens #portable_where {
+                    /// Validates a 16-byte-aligned `rkyv` wire buffer and returns a
+                    /// zero-copy [`cordis_plugin_sdk::ArchivedView<Self>`].
+                    pub fn access_archived(
+                        backing: ::cordis_plugin_sdk::AlignedBytes16,
+                    ) -> ::core::result::Result<
+                        ::cordis_plugin_sdk::ArchivedView<Self>,
+                        ::cordis_plugin_sdk::PluginError,
+                    > {
+                        ::cordis_plugin_sdk::ArchivedView::<Self>::access(backing)
+                    }
+                }
+
                 impl #generics_tokens ::cordis_plugin_sdk::CordisPortableCodec for #ident #ty_tokens #portable_where {
                     fn encode_wire(
                         &self,
                         codec: ::cordis_plugin_sdk::WireCodec,
-                    ) -> ::core::result::Result<::std::vec::Vec<u8>, ::cordis_plugin_sdk::PluginError> {
+                    ) -> ::core::result::Result<::cordis_plugin_sdk::AlignedBytes16, ::cordis_plugin_sdk::PluginError> {
                         ::cordis_plugin_sdk::encode_multi(self, codec)
                     }
 
@@ -1702,11 +1715,24 @@ fn expand_cordis_data(item: Item) -> syn::Result<proc_macro2::TokenStream> {
                     }
                 }
 
+                impl #impl_generics #ident #ty_generics #portable_where {
+                    /// Validates a 16-byte-aligned `rkyv` wire buffer and returns a
+                    /// zero-copy [`cordis_plugin_sdk::ArchivedView<Self>`].
+                    pub fn access_archived(
+                        backing: ::cordis_plugin_sdk::AlignedBytes16,
+                    ) -> ::core::result::Result<
+                        ::cordis_plugin_sdk::ArchivedView<Self>,
+                        ::cordis_plugin_sdk::PluginError,
+                    > {
+                        ::cordis_plugin_sdk::ArchivedView::<Self>::access(backing)
+                    }
+                }
+
                 impl #impl_generics ::cordis_plugin_sdk::CordisPortableCodec for #ident #ty_generics #portable_where {
                     fn encode_wire(
                         &self,
                         codec: ::cordis_plugin_sdk::WireCodec,
-                    ) -> ::core::result::Result<::std::vec::Vec<u8>, ::cordis_plugin_sdk::PluginError> {
+                    ) -> ::core::result::Result<::cordis_plugin_sdk::AlignedBytes16, ::cordis_plugin_sdk::PluginError> {
                         ::cordis_plugin_sdk::encode_multi(self, codec)
                     }
 
@@ -1987,7 +2013,7 @@ fn expand_cordis_service(
                 ::cordis_plugin_sdk::__private::cordis_plugin_abi::stabby_v1::AbiBytesResult,
             > {
                 use ::cordis_plugin_sdk::__private::cordis_plugin_abi::stabby_v1::{
-                    AbiBytesResult, AbiOwnedBytes, into_bytes_future,
+                    AbiBytesResult, into_bytes_future,
                 };
                 match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| {
                     if state.is_null() {
@@ -2048,14 +2074,9 @@ fn expand_cordis_service(
                     into_bytes_future(async move {
                         match caught.await {
                             ::core::result::Result::Ok(::core::result::Result::Ok(out_bytes)) => {
-                                let owned = if matches!(wire_codec, ::cordis_plugin_sdk::WireCodec::Rkyv) {
-                                    AbiOwnedBytes::from_slice_aligned_16(&out_bytes)
-                                } else {
-                                    AbiOwnedBytes::from_vec(out_bytes)
-                                };
                                 AbiBytesResult::Ok {
                                     codec,
-                                    payload: owned,
+                                    payload: out_bytes.into_abi_owned_bytes(),
                                 }
                             }
                             ::core::result::Result::Ok(::core::result::Result::Err(err)) => {
@@ -2489,7 +2510,7 @@ fn expand_cordis_service(
                         ::std::boxed::Box::pin(async move {
                             let __payload = __encoded?;
                             let __resp = self.transport.invoke(#method_name_str, __payload).await?;
-                            <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire(__codec, &__resp)?
+                            <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire_aligned(__codec, __resp)?
                         })
                     }
                 });
@@ -2505,7 +2526,7 @@ fn expand_cordis_service(
                             let __payload = __encoded.expect("cordis portable arg encode failed");
                             let __resp = self.transport.invoke(#method_name_str, __payload).await
                                 .expect("cordis portable transport invoke failed");
-                            <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire(__codec, &__resp)
+                            <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire_aligned(__codec, __resp)
                                 .expect("cordis portable response decode failed")
                         })
                     }
@@ -2724,7 +2745,7 @@ fn expand_cordis_service(
                         let __codec = self.transport.codec();
                         let __payload = (#portable_encode_args)?;
                         let __resp = self.transport.invoke_sync(#method_name_str, __payload)?;
-                        <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire(__codec, &__resp)?
+                        <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire_aligned(__codec, __resp)?
                     }
                 });
             } else {
@@ -2735,7 +2756,7 @@ fn expand_cordis_service(
                             .expect("cordis portable arg encode failed");
                         let __resp = self.transport.invoke_sync(#method_name_str, __payload)
                             .expect("cordis portable transport invoke_sync failed");
-                        <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire(__codec, &__resp)
+                        <#ret_ty as ::cordis_plugin_sdk::CordisPortableCodec>::decode_wire_aligned(__codec, __resp)
                             .expect("cordis portable response decode failed")
                     }
                 });
@@ -3050,7 +3071,10 @@ fn expand_cordis_service(
                 __cordis_args_bytes: &'__cordis [u8],
             ) -> ::cordis_plugin_sdk::BoxFuture<
                 '__cordis,
-                ::core::result::Result<::std::vec::Vec<u8>, ::cordis_plugin_sdk::PluginError>,
+                ::core::result::Result<
+                    ::cordis_plugin_sdk::AlignedBytes16,
+                    ::cordis_plugin_sdk::PluginError,
+                >,
             > {
                 ::std::boxed::Box::pin(async move {
                     match __cordis_method {
