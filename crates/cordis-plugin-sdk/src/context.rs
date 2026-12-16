@@ -113,7 +113,7 @@ fn provide_static_slot<S: CordisService + cordis_core::Service>(
         let unpub = bridge
             .ops()
             .provide_service(ctx, req)
-            .map_err(|e| ServiceError::new(e.message.as_str()))?;
+            .map_err(|e| ServiceError::from_abi_error(S::SERVICE_NAME, e))?;
         return Ok(StaticPublicationSlot::Bridged(unpub));
     }
     let pub_handle = ctx
@@ -199,7 +199,7 @@ impl<S: CordisService> ServicePublicationHandle<S> {
                 Ok(())
             }
             StaticPublicationSlot::Bridged(unpub) => {
-                unpub().map_err(|e| ServiceError::new(e.message.as_str()))
+                unpub().map_err(|e| ServiceError::from_abi_error(S::SERVICE_NAME, e))
             }
         }
     }
@@ -338,7 +338,7 @@ impl<S: CordisService> ServicePublicationHandle<S> {
                     && let Some(reg) = runtime.take_service_registration(old_id)
                 {
                     reg.unregister()
-                        .map_err(|e| ServiceError::new(e.to_string()))?;
+                        .map_err(|e| ServiceError::from_plugin_error(S::SERVICE_NAME, e))?;
                 }
                 Ok(())
             }
@@ -364,7 +364,7 @@ impl<S: CordisService> ServicePublicationHandle<S> {
                     && let Some(reg) = runtime.take_service_registration(old_id)
                 {
                     reg.unregister()
-                        .map_err(|e| ServiceError::new(e.to_string()))?;
+                        .map_err(|e| ServiceError::from_plugin_error(S::SERVICE_NAME, e))?;
                 }
                 Ok(())
             }
@@ -3835,7 +3835,9 @@ impl Context {
             }
             ContextBackend::Wasm { resource, runtime } => {
                 let handler = Arc::new(handler);
-                let wasm_ctx = self.clone();
+                let ctx_resource = resource.clone();
+                let weak_runtime = Arc::downgrade(runtime);
+                let container_dirs = self.container_dirs.clone();
                 let cb_id = runtime.register_service(Arc::new(move |method, codec, payload| {
                     if !codec_mask.contains(codec) {
                         return Box::pin(async move {
@@ -3847,6 +3849,21 @@ impl Context {
                             ))
                         });
                     }
+                    let Some(rt) = weak_runtime.upgrade() else {
+                        return Box::pin(async {
+                            Err(PluginError::with_status(
+                                AbiStatusCode::Draining,
+                                "wasm plugin runtime has been disposed",
+                            ))
+                        });
+                    };
+                    let wasm_ctx = Context {
+                        backend: ContextBackend::Wasm {
+                            resource: ctx_resource.clone(),
+                            runtime: rt,
+                        },
+                        container_dirs: container_dirs.clone(),
+                    };
                     let caller = wasm_ctx.capture_caller_context();
                     let handler = Arc::clone(&handler);
                     Box::pin(crate::permissions::with_optional_caller_context(
