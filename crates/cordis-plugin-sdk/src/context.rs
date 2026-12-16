@@ -1745,56 +1745,34 @@ impl Context {
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             ContextBackend::Static(ctx) => {
-                if let Ok(bridge) =
-                    ctx.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
-                {
-                    for attempt in 0..2u8 {
-                        let remote = bridge.ops().event_codec_mask(ctx, event_name);
-                        let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
-                            EventError::new(format!(
-                                "no mutually supported wire codec for event `{event_name}`"
-                            ))
-                        })?;
-                        let payload = encode_portable(codec, args)
-                            .map_err(|e| EventError::new(e.to_string()))?;
-                        match bridge
-                            .ops()
-                            .emit_event(ctx, event_name, scoped, codec, payload, Some(origin_tag))
-                            .await
+                for attempt in 0..2u8 {
+                    let remote = CodecMask::from_bits(
+                        ctx.event_wire_codec_mask(event_name).bits() & CodecMask::ALL.bits(),
+                    )
+                    .unwrap_or(CodecMask::EMPTY);
+                    let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
+                        EventError::new(format!(
+                            "no mutually supported wire codec for event `{event_name}`"
+                        ))
+                    })?;
+                    let payload =
+                        encode_portable(codec, args).map_err(|e| EventError::new(e.to_string()))?;
+                    let wire = cordis_core::event::OpaqueWirePayload {
+                        codec: cordis_core::WireCodecId::from(codec),
+                        bytes: cordis_core::event::WireBytes::Shared(Arc::from(payload.as_slice())),
+                        origin_tag: Some(origin_tag),
+                    };
+                    match ctx.emit_wire(event_name, routing.clone(), wire).await {
+                        Ok(()) => return Ok(()),
+                        Err(cordis_core::event::DispatchError::WireCodecUnsupported { .. })
+                            if attempt == 0 =>
                         {
-                            AbiOutcome::Ok(()) => return Ok(()),
-                            AbiOutcome::Err(e)
-                                if e.status == AbiStatusCode::CodecChanged && attempt == 0 =>
-                            {
-                                continue;
-                            }
-                            AbiOutcome::Err(e) => return Err(EventError::new(e.message.as_str())),
-                            AbiOutcome::Panicked(diag) => {
-                                return Err(EventError::new(format!(
-                                    "host emit_event panicked: {}",
-                                    diag.as_str()
-                                )));
-                            }
+                            continue;
                         }
+                        Err(e) => return Err(EventError::new(e.to_string())),
                     }
-                    return Err(EventError::new("event codec changed repeatedly"));
                 }
-                let remote = CodecMask::from_bits(ctx.event_wire_codec_mask(event_name).bits() & CodecMask::ALL.bits()).unwrap_or(CodecMask::EMPTY);
-                let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
-                    EventError::new(format!(
-                        "no mutually supported wire codec for event `{event_name}`"
-                    ))
-                })?;
-                let payload =
-                    encode_portable(codec, args).map_err(|e| EventError::new(e.to_string()))?;
-                let wire = cordis_core::event::OpaqueWirePayload {
-                    codec: cordis_core::WireCodecId::from(codec),
-                    bytes: cordis_core::event::WireBytes::Shared(Arc::from(payload.as_slice())),
-                    origin_tag: Some(origin_tag),
-                };
-                ctx.emit_wire(event_name, routing, wire)
-                    .await
-                    .map_err(|e| EventError::new(e.to_string()))
+                Err(EventError::new("event codec changed repeatedly"))
             }
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {
@@ -1880,75 +1858,42 @@ impl Context {
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             ContextBackend::Static(ctx) => {
-                if let Ok(bridge) =
-                    ctx.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
-                {
-                    for attempt in 0..2u8 {
-                        let remote = bridge.ops().event_codec_mask(ctx, event_name);
-                        let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
-                            EventError::new(format!(
-                                "no mutually supported wire codec for event `{event_name}`"
-                            ))
-                        })?;
-                        let payload = encode_portable(codec, args)
-                            .map_err(|e| EventError::new(e.to_string()))?;
-                        match bridge
-                            .ops()
-                            .query_event(ctx, event_name, scoped, codec, payload, Some(origin_tag))
-                            .await
-                        {
-                            AbiOutcome::Ok(opt) => match Option::<AbiEnvelope>::from(opt) {
-                                Some(env) => {
-                                    let out: Out = decode_portable(env.codec, &env.payload)
-                                        .map_err(|e| EventError::new(e.to_string()))?;
-                                    return Ok(QueryOutcome::Answer(out));
-                                }
-                                None => return Ok(QueryOutcome::Miss),
-                            },
-                            AbiOutcome::Err(e)
-                                if e.status == AbiStatusCode::CodecChanged && attempt == 0 =>
-                            {
-                                continue;
-                            }
-                            AbiOutcome::Err(e) => return Err(EventError::new(e.message.as_str())),
-                            AbiOutcome::Panicked(diag) => {
-                                return Err(EventError::new(format!(
-                                    "host query_event panicked: {}",
-                                    diag.as_str()
-                                )));
-                            }
+                for attempt in 0..2u8 {
+                    let remote = CodecMask::from_bits(
+                        ctx.event_wire_codec_mask(event_name).bits() & CodecMask::ALL.bits(),
+                    )
+                    .unwrap_or(CodecMask::EMPTY);
+                    let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
+                        EventError::new(format!(
+                            "no mutually supported wire codec for event `{event_name}`"
+                        ))
+                    })?;
+                    let payload =
+                        encode_portable(codec, args).map_err(|e| EventError::new(e.to_string()))?;
+                    let wire = cordis_core::event::OpaqueWirePayload {
+                        codec: cordis_core::WireCodecId::from(codec),
+                        bytes: cordis_core::event::WireBytes::Shared(Arc::from(payload.as_slice())),
+                        origin_tag: Some(origin_tag),
+                    };
+                    match ctx.query_wire(event_name, routing.clone(), wire).await {
+                        Ok(QueryOutcome::Answer(resp)) => {
+                            let resp_codec = WireCodec::try_from(resp.codec)
+                                .map_err(|_| EventError::new("invalid response wire codec"))?;
+                            let resp_bytes = AbiBytes::from_slice(resp.bytes.as_slice());
+                            let out: Out = decode_portable(resp_codec, &resp_bytes)
+                                .map_err(|e| EventError::new(e.to_string()))?;
+                            return Ok(QueryOutcome::Answer(out));
                         }
+                        Ok(QueryOutcome::Miss) => return Ok(QueryOutcome::Miss),
+                        Err(cordis_core::event::DispatchError::WireCodecUnsupported { .. })
+                            if attempt == 0 =>
+                        {
+                            continue;
+                        }
+                        Err(e) => return Err(EventError::new(e.to_string())),
                     }
-                    return Err(EventError::new("event codec changed repeatedly"));
                 }
-                let remote = CodecMask::from_bits(ctx.event_wire_codec_mask(event_name).bits() & CodecMask::ALL.bits()).unwrap_or(CodecMask::EMPTY);
-                let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
-                    EventError::new(format!(
-                        "no mutually supported wire codec for event `{event_name}`"
-                    ))
-                })?;
-                let payload =
-                    encode_portable(codec, args).map_err(|e| EventError::new(e.to_string()))?;
-                let wire = cordis_core::event::OpaqueWirePayload {
-                    codec: cordis_core::WireCodecId::from(codec),
-                    bytes: cordis_core::event::WireBytes::Shared(Arc::from(payload.as_slice())),
-                    origin_tag: Some(origin_tag),
-                };
-                match ctx
-                    .query_wire(event_name, routing, wire)
-                    .await
-                    .map_err(|e| EventError::new(e.to_string()))?
-                {
-                    QueryOutcome::Answer(resp) => {
-                        let resp_codec = WireCodec::try_from(resp.codec)
-                            .map_err(|_| EventError::new("invalid response wire codec"))?;
-                        let resp_bytes = AbiBytes::from_slice(resp.bytes.as_slice());
-                        let out: Out = decode_portable(resp_codec, &resp_bytes)
-                            .map_err(|e| EventError::new(e.to_string()))?;
-                        Ok(QueryOutcome::Answer(out))
-                    }
-                    QueryOutcome::Miss => Ok(QueryOutcome::Miss),
-                }
+                Err(EventError::new("event codec changed repeatedly"))
             }
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {
@@ -2052,66 +1997,45 @@ impl Context {
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             ContextBackend::Static(ctx) => {
-                if let Ok(bridge) =
-                    ctx.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
-                {
-                    for attempt in 0..2u8 {
-                        let remote = bridge.ops().event_codec_mask(ctx, event_name);
-                        let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
-                            EventError::new(format!(
-                                "no mutually supported wire codec for event `{event_name}`"
-                            ))
-                        })?;
-                        let payload = encode_portable(codec, value)
-                            .map_err(|e| EventError::new(e.to_string()))?;
-                        match bridge
-                            .ops()
-                            .waterfall_event(ctx, event_name, scoped, codec, payload, Some(origin_tag))
-                            .await
-                        {
-                            AbiOutcome::Ok(env) => {
-                                return decode_portable(env.codec, &env.payload)
-                                    .map_err(|e| EventError::new(e.to_string()));
-                            }
-                            AbiOutcome::Err(e)
-                                if e.status == AbiStatusCode::CodecChanged && attempt == 0 =>
-                            {
-                                continue;
-                            }
-                            AbiOutcome::Err(e) => return Err(EventError::new(e.message.as_str())),
-                            AbiOutcome::Panicked(diag) => {
-                                return Err(EventError::new(format!(
-                                    "host waterfall_event panicked: {}",
-                                    diag.as_str()
-                                )));
-                            }
+                for attempt in 0..2u8 {
+                    let remote = CodecMask::from_bits(
+                        ctx.event_wire_codec_mask(event_name).bits() & CodecMask::ALL.bits(),
+                    )
+                    .unwrap_or(CodecMask::EMPTY);
+                    let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
+                        EventError::new(format!(
+                            "no mutually supported wire codec for event `{event_name}`"
+                        ))
+                    })?;
+                    let payload =
+                        encode_portable(codec, value).map_err(|e| EventError::new(e.to_string()))?;
+                    let wire = cordis_core::event::OpaqueWirePayload {
+                        codec: cordis_core::WireCodecId::from(codec),
+                        bytes: cordis_core::event::WireBytes::Shared(Arc::from(payload.as_slice())),
+                        origin_tag: Some(origin_tag),
+                    };
+                    match ctx
+                        .waterfall_wire(event_name, routing.clone(), wire, |w| async move {
+                            Ok::<_, std::convert::Infallible>(w)
+                        })
+                        .await
+                    {
+                        Ok(out) => {
+                            let out_codec = WireCodec::try_from(out.codec)
+                                .map_err(|_| EventError::new("invalid waterfall wire codec"))?;
+                            let out_bytes = AbiBytes::from_slice(out.bytes.as_slice());
+                            return decode_portable(out_codec, &out_bytes)
+                                .map_err(|e| EventError::new(e.to_string()));
                         }
+                        Err(cordis_core::event::DispatchError::WireCodecUnsupported { .. })
+                            if attempt == 0 =>
+                        {
+                            continue;
+                        }
+                        Err(e) => return Err(EventError::new(e.to_string())),
                     }
-                    return Err(EventError::new("event codec changed repeatedly"));
                 }
-                let remote = CodecMask::from_bits(ctx.event_wire_codec_mask(event_name).bits() & CodecMask::ALL.bits()).unwrap_or(CodecMask::EMPTY);
-                let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
-                    EventError::new(format!(
-                        "no mutually supported wire codec for event `{event_name}`"
-                    ))
-                })?;
-                let payload =
-                    encode_portable(codec, value).map_err(|e| EventError::new(e.to_string()))?;
-                let wire = cordis_core::event::OpaqueWirePayload {
-                    codec: cordis_core::WireCodecId::from(codec),
-                    bytes: cordis_core::event::WireBytes::Shared(Arc::from(payload.as_slice())),
-                    origin_tag: Some(origin_tag),
-                };
-                let out = ctx
-                    .waterfall_wire(event_name, routing, wire, |w| async move {
-                        Ok::<_, std::convert::Infallible>(w)
-                    })
-                    .await
-                    .map_err(|e| EventError::new(e.to_string()))?;
-                let out_codec = WireCodec::try_from(out.codec)
-                    .map_err(|_| EventError::new("invalid waterfall wire codec"))?;
-                let out_bytes = AbiBytes::from_slice(out.bytes.as_slice());
-                decode_portable(out_codec, &out_bytes).map_err(|e| EventError::new(e.to_string()))
+                Err(EventError::new("event codec changed repeatedly"))
             }
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {
