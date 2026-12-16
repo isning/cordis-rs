@@ -2128,7 +2128,7 @@ async fn sdk_context_portable_events_dynamic_service_and_direct_stream_return() 
     sdk_ctx
         .emit_portable(
             "sdk.demo/ping",
-            cordis_core::event::Routing::Unscoped,
+            cordis_plugin_sdk::Routing::Unscoped,
             &"hello-zero-copy".to_owned(),
             CodecMask::ALL,
         )
@@ -2146,7 +2146,7 @@ async fn sdk_context_portable_events_dynamic_service_and_direct_stream_return() 
     let wf_out = sdk_ctx
         .waterfall_portable(
             "sdk.demo/waterfall",
-            cordis_core::event::Routing::Unscoped,
+            cordis_plugin_sdk::Routing::Unscoped,
             &42u64,
             CodecMask::ALL,
         )

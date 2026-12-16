@@ -397,7 +397,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                             __cordis_transport.as_ref(),
                             Self::SERVICE_NAME,
                             Self::CONTRACT_FINGERPRINT,
-                            Self::PORTABLE_CODECS,
+                            <Self as #sdk::CordisService>::PORTABLE_CODECS,
                             #method_name_str,
                             &__cordis_req_tuple,
                         )

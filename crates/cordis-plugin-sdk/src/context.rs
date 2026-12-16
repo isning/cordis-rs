@@ -1219,6 +1219,12 @@ enum EventSubscriptionBackend {
 /// Like [`ServicePublicationHandle`] and `cordis_core::event::ListenerRegistration`,
 /// dropping this handle is inert so subscriptions remain active for the plugin
 /// generation until disposal. Call [`Self::unsubscribe`] to remove early.
+type WireReplyHandler = Arc<
+    dyn Fn(WireCodec, AbiBytes) -> BoxFuture<'static, PluginResult<Option<(WireCodec, AbiBytes)>>>
+        + Send
+        + Sync,
+>;
+
 /// Continuation handle passed to [`Context::on_portable_around`] middleware.
 pub struct PortableNext<T> {
     invoke: Box<dyn FnOnce(T) -> BoxFuture<'static, PluginResult<T>> + Send>,
@@ -2664,7 +2670,7 @@ impl Context {
                                 }
                             },
                         ),
-                        opts.into(),
+                        opts,
                     )
                     .map_err(|e| EventError::new(e.to_string()))?;
                 Ok(EventSubscription {
@@ -2674,7 +2680,7 @@ impl Context {
                 })
             }
             #[cfg(not(target_arch = "wasm32"))]
-            ContextBackend::Stabby(host) => self.register_stabby_reply_listener(
+            ContextBackend::Stabby(host) => Self::register_stabby_reply_listener(
                 host,
                 event_name,
                 cordis_plugin_abi::c_abi_v1::ROLE_RESPONDER,
@@ -2682,7 +2688,7 @@ impl Context {
                 opts,
                 raw,
             ),
-            ContextBackend::Wasm { resource, runtime } => self.register_wasm_reply_listener(
+            ContextBackend::Wasm { resource, runtime } => Self::register_wasm_reply_listener(
                 resource,
                 runtime,
                 event_name,
@@ -2766,7 +2772,7 @@ impl Context {
                                 }
                             },
                         ),
-                        opts.into(),
+                        opts,
                     )
                     .map_err(|e| EventError::new(e.to_string()))?;
                 Ok(EventSubscription {
@@ -2776,7 +2782,7 @@ impl Context {
                 })
             }
             #[cfg(not(target_arch = "wasm32"))]
-            ContextBackend::Stabby(host) => self.register_stabby_reply_listener(
+            ContextBackend::Stabby(host) => Self::register_stabby_reply_listener(
                 host,
                 event_name,
                 cordis_plugin_abi::c_abi_v1::ROLE_MAPPER,
@@ -2784,7 +2790,7 @@ impl Context {
                 opts,
                 raw,
             ),
-            ContextBackend::Wasm { resource, runtime } => self.register_wasm_reply_listener(
+            ContextBackend::Wasm { resource, runtime } => Self::register_wasm_reply_listener(
                 resource,
                 runtime,
                 event_name,
@@ -2891,7 +2897,7 @@ impl Context {
                                 }
                             },
                         ),
-                        opts.into(),
+                        opts,
                     )
                     .map_err(|e| EventError::new(e.to_string()))?;
                 Ok(EventSubscription {
@@ -3013,30 +3019,18 @@ impl Context {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn register_stabby_reply_listener(
-        &self,
         host: &AbiHostContext,
         event_name: &str,
         role: u8,
         codecs: CodecMask,
         opts: crate::event::ListenerOptions,
-        handler: Arc<
-            dyn Fn(WireCodec, AbiBytes) -> BoxFuture<'static, PluginResult<Option<(WireCodec, AbiBytes)>>>
-                + Send
-                + Sync,
-        >,
+        handler: WireReplyHandler,
     ) -> Result<EventSubscription, EventError> {
         if host.is_null() {
             return Err(EventError::new("null AbiHostContext"));
         }
         struct ReplyState {
-            handler: Arc<
-                dyn Fn(
-                        WireCodec,
-                        AbiBytes,
-                    ) -> BoxFuture<'static, PluginResult<Option<(WireCodec, AbiBytes)>>>
-                    + Send
-                    + Sync,
-            >,
+            handler: WireReplyHandler,
         }
         extern "C" fn trampoline(
             state: *mut core::ffi::c_void,
@@ -3102,18 +3096,13 @@ impl Context {
     }
 
     fn register_wasm_reply_listener(
-        &self,
         resource: &WasmContextResource,
         runtime: &Arc<WasmPluginRuntime>,
         event_name: &str,
         role: WasmEventRole,
         codecs: CodecMask,
         opts: crate::event::ListenerOptions,
-        handler: Arc<
-            dyn Fn(WireCodec, AbiBytes) -> BoxFuture<'static, PluginResult<Option<(WireCodec, AbiBytes)>>>
-                + Send
-                + Sync,
-        >,
+        handler: WireReplyHandler,
     ) -> Result<EventSubscription, EventError> {
         let cb_id = runtime.register_event(Arc::new(move |_name, codec, payload| {
             handler(codec, payload)
@@ -3174,7 +3163,7 @@ impl Context {
                                 }
                             },
                         ),
-                        opts.into(),
+                        opts,
                     )
                     .map_err(|e| EventError::new(e.to_string()))?;
                 Ok(EventSubscription {
@@ -3186,7 +3175,7 @@ impl Context {
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {
                 let handler = Arc::new(handler);
-                self.register_stabby_reply_listener(
+                Self::register_stabby_reply_listener(
                     host,
                     event_name,
                     cordis_plugin_abi::c_abi_v1::ROLE_OBSERVER,
@@ -3203,7 +3192,7 @@ impl Context {
             }
             ContextBackend::Wasm { resource, runtime } => {
                 let handler = Arc::new(handler);
-                self.register_wasm_reply_listener(
+                Self::register_wasm_reply_listener(
                     resource,
                     runtime,
                     event_name,
@@ -3305,7 +3294,7 @@ impl Context {
                                 }
                             }
                         },
-                        opts.into(),
+                        opts,
                     )
                     .map_err(|e| EventError::new(e.to_string()))?;
                 Ok(EventSubscription {
