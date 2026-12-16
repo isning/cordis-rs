@@ -1113,7 +1113,7 @@ async fn ensure_live_component_store(
         };
         match rehydrate_export {
             RehydrateExport::ResultVoid(func) => {
-                match with_active_wasm_slot(slot_id, func.call_async(&mut store, ())).await {
+                match with_host_caller_authority(None, with_active_wasm_slot(slot_id, func.call_async(&mut store, ()))).await {
                     Ok((Ok(()),)) => {}
                     Ok((Err(plugin_err),)) => {
                         // Structured plugin error leaves blueprint intact in Hibernated state.
@@ -1130,7 +1130,7 @@ async fn ensure_live_component_store(
                 }
             }
             RehydrateExport::Void(func) => {
-                match with_active_wasm_slot(slot_id, func.call_async(&mut store, ())).await {
+                match with_host_caller_authority(None, with_active_wasm_slot(slot_id, func.call_async(&mut store, ()))).await {
                     Ok(()) => {}
                     Err(trap) => {
                         restore.bp().metrics.record_trap();
@@ -1431,11 +1431,14 @@ impl WasmComponentInvoker {
             return Err(WasmEventError(err.to_string()));
         }
         live.store.data_mut().active_exec_permit = Some(exec_permit);
-        let event_result = with_active_wasm_slot(
-            slot_id,
-            live.bindings
-                .cordis_plugin_guest()
-                .call_invoke_event(&mut live.store, callback_id, env),
+        let event_result = with_host_caller_authority(
+            None,
+            with_active_wasm_slot(
+                slot_id,
+                live.bindings
+                    .cordis_plugin_guest()
+                    .call_invoke_event(&mut live.store, callback_id, env),
+            ),
         )
         .await;
         live.store.data_mut().active_exec_permit = None;
@@ -2846,6 +2849,7 @@ struct CoreWasmStoreState {
     soft_yield_ticks: u64,
     hard_deadline_epoch: u64,
     execution_semaphore: Arc<Semaphore>,
+    active_exec_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl EpochDeadlineState for CoreWasmStoreState {
@@ -3087,8 +3091,9 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
 
                     let authority_for_auth = Arc::clone(&authority_ref);
                     let metrics_for_auth = Arc::clone(&metrics_ref);
+                    let had_exec_permit = caller.data_mut().active_exec_permit.take().is_some();
 
-                    let resp_bytes = match with_host_caller_authority(
+                    let host_op_res = with_host_caller_authority(
                         Some(Arc::clone(&authority_ref)),
                         dispatch_c_abi_host_op_async(
                         &ctx,
@@ -3149,7 +3154,9 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                                                 "reentrant call into Core Wasm instance is not supported",
                                             ));
                                         }
-                                        let Ok(_exec_permit) = execution_semaphore_for_svc.acquire().await else {
+                                        let Ok(exec_permit) =
+                                            Arc::clone(&execution_semaphore_for_svc).acquire_owned().await
+                                        else {
                                             metrics_for_svc.record_error();
                                             return Err(psf(
                                                 "cordis/executor-closed",
@@ -3173,6 +3180,7 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                                                 "missing cordis_service_dispatch export",
                                             ));
                                         };
+                                        live.store.data_mut().active_exec_permit = Some(exec_permit);
                                         if let Err(err) = refill_store_quotas(
                                             &mut live.store,
                                             &limits_for_svc,
@@ -3415,6 +3423,9 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                                             })
                                             .await;
 
+                                        if let Some(live) = slot_guard.guard.as_mut() {
+                                            live.store.data_mut().active_exec_permit = None;
+                                        }
                                         let (status, resp_bytes) = match dispatch_res {
                                             Ok(v) => v,
                                             Err((err, trapped)) => {
@@ -3452,8 +3463,12 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                         },
                     ),
                     )
-                    .await
-                    {
+                    .await;
+                    if had_exec_permit {
+                        caller.data_mut().active_exec_permit =
+                            Arc::clone(&execution_semaphore_ref).acquire_owned().await.ok();
+                    }
+                    let resp_bytes = match host_op_res {
                         Ok(bytes) => bytes,
                         Err(code) => return Ok(code as i32),
                     };
@@ -3547,8 +3562,8 @@ async fn activate_core_wasm_module(
     execution_semaphore: Arc<Semaphore>,
     context: ForeignContext,
 ) -> Result<(), WasmLoadError> {
-    let _exec_permit = execution_semaphore
-        .acquire()
+    let exec_permit = Arc::clone(&execution_semaphore)
+        .acquire_owned()
         .await
         .map_err(|_| WasmLoadError::Engine("wasm execution semaphore closed".into()))?;
     live_stores.fetch_add(1, Ordering::AcqRel);
@@ -3584,6 +3599,7 @@ async fn activate_core_wasm_module(
         soft_yield_ticks,
         hard_deadline_epoch: u64::MAX,
         execution_semaphore: Arc::clone(&execution_semaphore),
+        active_exec_permit: Some(exec_permit),
     };
     let mut store = Store::new(&engine, state);
     store.limiter(|s| &mut s.store_limits);
@@ -3690,6 +3706,7 @@ async fn activate_core_wasm_module(
         });
     }
 
+    store.data_mut().active_exec_permit = None;
     *core_slot_guard = Some(CoreWasmLiveStore {
         store,
         memory,

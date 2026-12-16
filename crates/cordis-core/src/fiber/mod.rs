@@ -1320,15 +1320,21 @@ impl Fiber {
                 self.transition(FiberState::Unloading).await;
                 self.drain_disposables().await;
             }
-            // Pending: never applied, no effects to drain. Unloading: the
-            // drain is already owned by whoever set that state (reload or
-            // dispose) — running a second one here would double-dispose.
+            // Recover any remaining un-popped disposables if a prior inline
+            // settle pass was cancelled mid-Unloading. Because every caller of
+            // `settle_once_inner` holds the exclusive `InertiaSlot` and
+            // `drain_disposables` pops each token before running it, re-entry
+            // is idempotent and cannot double-dispose already-drained tokens.
+            FiberState::Unloading => {
+                self.drain_disposables().await;
+            }
+            // Pending: never applied, no effects to drain.
             // Disposed: unreachable through the liveness guard above, kept
             // explicit so the match stays exhaustive. Every arm is spelled
             // out so a future FiberState variant breaks this match at
             // compile time instead of silently landing in a no-op
             // (fail-fast, STATE_TABLE posture).
-            FiberState::Pending | FiberState::Unloading | FiberState::Disposed => {}
+            FiberState::Pending | FiberState::Disposed => {}
         }
         if target.has_missing() {
             // Pending attests no apply outcome. Clear any stale parked failure

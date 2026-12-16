@@ -1564,7 +1564,7 @@ fn build_portable_endpoint_for_ffi(
             let method = AbiStr::from(req.method.as_str());
             let payload = AbiBytes::from_vec(req.payload);
             let abi_fut = catch_boundary_panic(BoundaryPhase::ServiceCall, || {
-                let _caller_guard = caller.as_ref().map(enter_host_caller_authority);
+                let _caller_guard = enter_host_caller_authority(caller.as_ref());
                 (portable_state.dispatch)(
                     portable_state.state.as_ptr(),
                     method,

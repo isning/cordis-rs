@@ -746,6 +746,8 @@ type PermissionStoreConfig = (Arc<RwLock<HostPermissionStore>>, PathBuf);
 type EmbeddedBunDomainConfig = (
     Arc<cordis_executor::LazyRuntimeDomain<cordis_executor::embedded_bun::Domain>>,
     Arc<cordis_executor::embedded_bun::WorkerProjections>,
+    &'static std::ffi::CStr,
+    &'static std::ffi::CStr,
 );
 
 impl HostRuntimeEnv {
@@ -817,8 +819,10 @@ impl HostRuntimeEnv {
         &self,
         domain: Arc<cordis_executor::LazyRuntimeDomain<cordis_executor::embedded_bun::Domain>>,
         projections: Arc<cordis_executor::embedded_bun::WorkerProjections>,
+        activate: &'static std::ffi::CStr,
+        retire: &'static std::ffi::CStr,
     ) {
-        *self.embedded_bun_domain.write() = Some((domain, projections));
+        *self.embedded_bun_domain.write() = Some((domain, projections, activate, retire));
     }
 
     /// Returns the configured lazy `embedded_bun` runtime domain manager and its
@@ -836,7 +840,7 @@ impl HostRuntimeEnv {
         #[allow(unused_mut)]
         let mut count = self.js_domains_started.load(Ordering::Acquire);
         #[cfg(all(feature = "embedded-bun", target_os = "linux"))]
-        if let Some((domain, _)) = self.embedded_bun_domain.read().as_ref()
+        if let Some((domain, _, _, _)) = self.embedded_bun_domain.read().as_ref()
             && domain.is_started()
         {
             count = count.max(1);
@@ -1394,11 +1398,15 @@ impl PluginResolver for UnifiedArtifactResolver {
                     return Ok(Some(prepared));
                 }
                 #[cfg(all(feature = "embedded-bun", target_os = "linux"))]
-                if let Some((lazy_domain, projections)) = self.host_env.embedded_bun_domain() {
+                if let Some((lazy_domain, projections, activate, retire)) =
+                    self.host_env.embedded_bun_domain()
+                {
                     let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                     let exec = Arc::new(LazyEmbeddedBunExecutor {
                         lazy_domain,
                         projections,
+                        activate,
+                        retire,
                     });
                     let plugin = cordis_executor::ForeignPlugin::new(request.resolve_key().to_owned(), exec);
                     let worker_cfg = cordis_executor::embedded_bun::WorkerConfig {
@@ -1433,15 +1441,21 @@ impl PluginResolver for UnifiedArtifactResolver {
 struct LazyEmbeddedBunExecutor {
     lazy_domain: Arc<cordis_executor::LazyRuntimeDomain<cordis_executor::embedded_bun::Domain>>,
     projections: Arc<cordis_executor::embedded_bun::WorkerProjections>,
+    activate: &'static std::ffi::CStr,
+    retire: &'static std::ffi::CStr,
 }
 
 #[cfg(all(feature = "embedded-bun", target_os = "linux"))]
 struct LazyEmbeddedBunInstance {
     lazy_domain: Arc<cordis_executor::LazyRuntimeDomain<cordis_executor::embedded_bun::Domain>>,
     projections: Arc<cordis_executor::embedded_bun::WorkerProjections>,
+    activate: &'static std::ffi::CStr,
+    retire: &'static std::ffi::CStr,
     config: cordis_executor::embedded_bun::WorkerConfig,
-    lease: Option<cordis_executor::DomainLease<cordis_executor::embedded_bun::Domain>>,
+    // Declare `inner` before `lease` so drop order always releases the worker
+    // instance before decrementing the runtime domain lease count.
     inner: Option<cordis_executor::embedded_bun::WorkerInstance>,
+    lease: Option<cordis_executor::DomainLease<cordis_executor::embedded_bun::Domain>>,
 }
 
 #[cfg(all(feature = "embedded-bun", target_os = "linux"))]
@@ -1464,13 +1478,17 @@ impl cordis_executor::PluginExecutor for LazyEmbeddedBunExecutor {
     ) -> cordis_executor::ExecutorFuture<'a, Result<Self::Instance, Self::Error>> {
         let lazy_domain = Arc::clone(&self.lazy_domain);
         let projections = Arc::clone(&self.projections);
+        let activate = self.activate;
+        let retire = self.retire;
         Box::pin(async move {
             Ok(LazyEmbeddedBunInstance {
                 lazy_domain,
                 projections,
+                activate,
+                retire,
                 config: definition,
-                lease: None,
                 inner: None,
+                lease: None,
             })
         })
     }
@@ -1489,15 +1507,21 @@ impl cordis_executor::ForeignInstance for LazyEmbeddedBunInstance {
             let worker = cordis_executor::embedded_bun::WorkerExecutor::new(
                 Arc::clone(lease.domain()),
                 Arc::clone(&self.projections),
-                c"cordis_activate",
-                c"cordis_retire",
+                self.activate,
+                self.retire,
             );
             use cordis_executor::PluginExecutor as _;
             let def = worker.prepare(self.config.clone())?;
-            let mut inner = worker.instantiate(def).await?;
-            inner.activate(context).await?;
+            let inner = worker.instantiate(def).await?;
+            // Store `lease` and `inner` BEFORE calling `activate` so if JS activation
+            // fails after binding a projection, `close()` still retires the generation.
             self.lease = Some(lease);
             self.inner = Some(inner);
+            self.inner
+                .as_mut()
+                .expect("inner just stored")
+                .activate(context)
+                .await?;
             Ok(())
         })
     }

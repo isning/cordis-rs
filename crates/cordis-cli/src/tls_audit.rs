@@ -141,7 +141,7 @@ pub fn check_symbol_name(raw_name: &str) -> Option<TlsAuditViolation> {
 
     // Attempt Rust symbol demangling (both legacy and v0 schemes). On Mach-O /
     // COFF, Rust symbols carry an extra leading `_` (e.g. `__ZN...` or `__R...`).
-    let demangle_candidates = [base, without_leading_underscore];
+    let demangle_candidates = [base, without_imp, without_leading_underscore];
     for candidate in demangle_candidates {
         if let Ok(demangled) = rustc_demangle::try_demangle(candidate) {
             let formatted = format!("{demangled:#}");

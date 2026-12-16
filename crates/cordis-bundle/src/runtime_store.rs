@@ -614,7 +614,7 @@ impl RuntimeStore {
         }
 
         let target_dir = self.runtime_dir(&deps.abi_hash, &deps.bundle_sha256);
-        if self.is_installed_complete(deps)? {
+        if matches!(self.is_installed_complete(deps), Ok(true)) {
             return Ok(target_dir);
         }
 
@@ -694,7 +694,7 @@ impl RuntimeStore {
         lock_file.lock()?;
         let _lock_guard = lock_file;
 
-        if self.is_installed_complete(deps)? {
+        if matches!(self.is_installed_complete(deps), Ok(true)) {
             return Ok(target_dir);
         }
 
@@ -704,13 +704,17 @@ impl RuntimeStore {
                 Ok(target_dir)
             }
             Err(err) => {
-                if self.is_installed_complete(deps)? {
+                if matches!(self.is_installed_complete(deps), Ok(true)) {
                     return Ok(target_dir);
                 }
                 // Recover from an incomplete/corrupted pre-existing target directory
                 // (or dangling symlink) under the per-bundle lock and retry once.
                 if let Ok(meta) = fs::symlink_metadata(&target_dir) {
-                    if meta.file_type().is_symlink() || meta.is_file() {
+                    if meta.file_type().is_symlink() {
+                        if fs::remove_file(&target_dir).is_err() {
+                            let _ = fs::remove_dir(&target_dir);
+                        }
+                    } else if meta.is_file() {
                         let _ = fs::remove_file(&target_dir);
                     } else {
                         static STALE_SEQ: std::sync::atomic::AtomicU64 =
@@ -731,7 +735,7 @@ impl RuntimeStore {
                             guard.disarm();
                             return Ok(target_dir);
                         }
-                        Err(_) if self.is_installed_complete(deps)? => {
+                        Err(_) if matches!(self.is_installed_complete(deps), Ok(true)) => {
                             return Ok(target_dir);
                         }
                         Err(retry_err) => return Err(RuntimeStoreError::Io(retry_err)),

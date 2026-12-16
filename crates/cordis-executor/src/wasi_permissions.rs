@@ -86,8 +86,10 @@ impl Drop for HostCallerGuard {
 }
 
 #[inline]
-pub(crate) fn enter_host_caller_authority(authority: &Arc<PluginAuthority>) -> HostCallerGuard {
-    let prev = ACTIVE_HOST_CALLER.with(|cell| cell.replace(Some(NonNull::from(authority))));
+pub(crate) fn enter_host_caller_authority(
+    authority: Option<&Arc<PluginAuthority>>,
+) -> HostCallerGuard {
+    let prev = ACTIVE_HOST_CALLER.with(|cell| cell.replace(authority.map(NonNull::from)));
     HostCallerGuard { prev }
 }
 
@@ -112,7 +114,7 @@ impl<F: Future> Future for ScopedHostCallerFuture<F> {
         // SAFETY: `self` is pinned for the duration of `poll`, so `&this.authority`
         // remains valid for the entire `_guard` lifetime, and `inner` is structurally pinned.
         let this = unsafe { self.get_unchecked_mut() };
-        let _guard = this.authority.as_ref().map(enter_host_caller_authority);
+        let _guard = enter_host_caller_authority(this.authority.as_ref());
         let inner = unsafe { Pin::new_unchecked(&mut this.inner) };
         inner.poll(cx)
     }

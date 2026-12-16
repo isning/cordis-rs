@@ -528,10 +528,17 @@ fn resolve_shared_runtime(
     host_triple: &TargetTriple,
     target_triple: &TargetTriple,
 ) -> Result<(RustcWrapperConfig, RuntimeDeps), String> {
-    let store_root = opts
+    let raw_store_root = opts
         .store_root
         .clone()
         .unwrap_or_else(default_runtime_store_root);
+    let store_root = if raw_store_root.is_absolute() {
+        raw_store_root
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("failed to resolve current directory for runtime store: {e}"))?
+            .join(raw_store_root)
+    };
     let store = RuntimeStore::new(&store_root);
 
     let abi_hash = opts.abi_hash.clone().ok_or_else(|| {

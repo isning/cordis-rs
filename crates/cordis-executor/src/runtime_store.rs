@@ -159,6 +159,7 @@ impl PreloadedRuntime {
 pub struct RuntimeStore {
     inner: cordis_bundle::runtime_store::RuntimeStore,
     preloaded: Mutex<HashMap<RuntimeCacheKey, Weak<PreloadedRuntime>>>,
+    gc_lock: parking_lot::RwLock<()>,
 }
 
 impl RuntimeStore {
@@ -176,6 +177,7 @@ impl RuntimeStore {
         Self {
             inner: cordis_bundle::runtime_store::RuntimeStore::new(abs_root),
             preloaded: Mutex::new(HashMap::new()),
+            gc_lock: parking_lot::RwLock::new(()),
         }
     }
 
@@ -232,6 +234,7 @@ impl RuntimeStore {
         deps: &RuntimeDeps,
         bytes: &[u8],
     ) -> Result<PathBuf, RuntimeStoreError> {
+        let _gc = self.gc_lock.read();
         Ok(self.inner.install_verified_bytes(deps, bytes)?)
     }
 
@@ -239,6 +242,7 @@ impl RuntimeStore {
     /// in the local store, auto-fetching via the configured [`RuntimeFetcher`]
     /// if missing.
     pub fn ensure_runtime(&self, deps: &RuntimeDeps) -> Result<PathBuf, RuntimeStoreError> {
+        let _gc = self.gc_lock.read();
         Ok(self.inner.ensure_runtime(deps)?)
     }
 
@@ -246,7 +250,8 @@ impl RuntimeStore {
     /// lease keyed by [`RuntimeCacheKey`] (covering `abi_hash`, `bundle_sha256`,
     /// `filename`, `sdk_filename`, and `sdk_soname`).
     pub fn preload(&self, deps: &RuntimeDeps) -> Result<Arc<PreloadedRuntime>, RuntimeStoreError> {
-        let store_dir = self.ensure_runtime(deps)?;
+        let _gc = self.gc_lock.read();
+        let store_dir = self.inner.ensure_runtime(deps)?;
         let key = deps.cache_key();
         {
             let cache = self.preloaded.lock();
@@ -272,6 +277,7 @@ impl RuntimeStore {
     /// Sweeps unreferenced runtime directories under `<root>/runtimes/`, preserving
     /// any runtime currently pinned by a live [`PreloadedRuntime`] handle.
     pub fn gc(&self, referenced_hashes: &HashSet<String>) -> Result<GcReport, RuntimeStoreError> {
+        let _gc = self.gc_lock.write();
         let mut effective = referenced_hashes.clone();
         {
             let mut cache = self.preloaded.lock();
