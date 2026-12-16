@@ -1272,6 +1272,12 @@ impl WasmComponentInvoker {
                 receipt: None,
             });
         }
+        // Enforce global lock order `slot -> execution_semaphore` so
+        // `run_without_exec_permit` (which reacquires the semaphore while
+        // holding `slot`) can never AB-BA deadlock with a concurrent caller.
+        // Arm `SlotCancelGuard` only after obtaining the permit so cancelling
+        // a queued caller never poisons a healthy `Live` store.
+        let raw_slot_guard = slot.lock().await;
         let Ok(exec_permit) = Arc::clone(&self.execution_semaphore).acquire_owned().await else {
             self.metrics.record_error();
             return Err(PortableServiceFailure {
@@ -1280,7 +1286,7 @@ impl WasmComponentInvoker {
                 receipt: None,
             });
         };
-        let mut slot_guard = SlotCancelGuard::new(slot.lock().await);
+        let mut slot_guard = SlotCancelGuard::new(raw_slot_guard);
         let live = match ensure_live_component_store(&mut slot_guard.guard, slot_id).await {
             Ok(live) => live,
             Err(RehydrateError::Plugin { code, message }) => {
@@ -1402,10 +1408,14 @@ impl WasmComponentInvoker {
                 "cordis/wasm-reentrant-call: reentrant event {role_label} call into wasm store"
             )));
         }
+        // Enforce global lock order `slot -> execution_semaphore` (matching
+        // `run_without_exec_permit`) and arm `SlotCancelGuard` after permit
+        // acquisition so cancelling while queued never poisons the store.
+        let raw_slot_guard = slot.lock().await;
         let Ok(exec_permit) = Arc::clone(&self.execution_semaphore).acquire_owned().await else {
             return Ok(None);
         };
-        let mut slot_guard = SlotCancelGuard::new(slot.lock().await);
+        let mut slot_guard = SlotCancelGuard::new(raw_slot_guard);
         let live = match ensure_live_component_store(&mut slot_guard.guard, slot_id).await {
             Ok(live) => live,
             Err(RehydrateError::Plugin { message, .. }) => {
@@ -3154,6 +3164,10 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                                                 "reentrant call into Core Wasm instance is not supported",
                                             ));
                                         }
+                                        // Enforce global lock order `slot -> execution_semaphore`
+                                        // (matching `cordis_host_call`'s permit release/reacquire)
+                                        // and arm `SlotCancelGuard` only after acquiring the permit.
+                                        let raw_slot_guard = slot_arc.lock().await;
                                         let Ok(exec_permit) =
                                             Arc::clone(&execution_semaphore_for_svc).acquire_owned().await
                                         else {
@@ -3163,7 +3177,7 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                                                 "Core Wasm execution semaphore closed",
                                             ));
                                         };
-                                        let mut slot_guard = SlotCancelGuard::new(slot_arc.lock().await);
+                                        let mut slot_guard = SlotCancelGuard::new(raw_slot_guard);
                                         let Some(live) = slot_guard.guard.as_mut() else {
                                             slot_guard.disarm();
                                             metrics_for_svc.record_error();

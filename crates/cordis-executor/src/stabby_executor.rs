@@ -855,6 +855,7 @@ impl ForeignInstance for StabbyInstance {
 
             let config_bytes = AbiBytes::from_vec(config_json);
             let abi_future = catch_boundary_panic(BoundaryPhase::Apply, || {
+                let _caller_guard = enter_host_caller_authority(None);
                 (library.entry.apply)(host_ctx, config_bytes)
             })
             .map_err(|err| match err {
@@ -864,7 +865,11 @@ impl ForeignInstance for StabbyInstance {
                 other => StabbyLoadError::Boundary(other),
             })?;
 
-            let polled = PanicSafeFuture::new(BoundaryPhase::FuturePoll, abi_future).await;
+            let polled = with_host_caller_authority(
+                None,
+                PanicSafeFuture::new(BoundaryPhase::FuturePoll, abi_future),
+            )
+            .await;
             match polled {
                 Ok(AbiOutcome::Ok(())) => Ok(()),
                 Ok(AbiOutcome::Err(err)) => {
@@ -1292,11 +1297,16 @@ async fn invoke_bridged_event_cb(
     let codec = WireCodec::try_from(payload.codec).unwrap_or(WireCodec::Json);
     let bytes = AbiBytes::from_slice(payload.bytes.as_slice());
     let abi_fut = catch_boundary_panic(BoundaryPhase::EventCallback, || {
+        let _caller_guard = enter_host_caller_authority(None);
         (cb_state.callback)(cb_state.state.as_ptr(), codec, bytes, next)
     })
     .map_err(|e| WireEventCallbackError(e.to_string()))?;
 
-    match PanicSafeFuture::new(BoundaryPhase::EventCallback, abi_fut).await {
+    match with_host_caller_authority(
+        None,
+        PanicSafeFuture::new(BoundaryPhase::EventCallback, abi_fut),
+    )
+    .await {
         Ok(AbiOutcome::Ok(opt_env)) => match Option::<AbiEnvelope>::from(opt_env) {
             Some(env) => {
                 let env = env.ensure_host_owned();
@@ -2164,6 +2174,7 @@ extern "C" fn host_register_effect(
         match bridge.context.effect_sync(move || {
             let send_cleanup = send_cleanup;
             let res = catch_boundary_panic(BoundaryPhase::Dispose, || {
+                let _caller_guard = enter_host_caller_authority(None);
                 (send_cleanup.cleanup)(send_cleanup.state.as_ptr())
             });
             drop(send_cleanup);
@@ -2206,9 +2217,14 @@ extern "C" fn host_register_async_effect(
         match bridge.context.effect(move || async move {
             let async_state = async_state;
             let outcome = match catch_boundary_panic(BoundaryPhase::Dispose, || {
+                let _caller_guard = enter_host_caller_authority(None);
                 (async_state.cleanup)(async_state.state.as_ptr())
             }) {
-                Ok(abi_fut) => match PanicSafeFuture::new(BoundaryPhase::Dispose, abi_fut).await {
+                Ok(abi_fut) => match with_host_caller_authority(
+                    None,
+                    PanicSafeFuture::new(BoundaryPhase::Dispose, abi_fut),
+                )
+                .await {
                     Ok(AbiOutcome::Ok(())) => Ok(()),
                     Ok(AbiOutcome::Err(err)) => {
                         let err = err.ensure_host_owned();
@@ -2750,6 +2766,7 @@ extern "C" fn host_on_wire_prefix(
                     let wire_codec = WireCodec::try_from(payload.codec).unwrap_or(WireCodec::Json);
                     let bytes = AbiBytes::from_slice(payload.bytes.as_slice());
                     let abi_fut = catch_boundary_panic(BoundaryPhase::EventCallback, || {
+                        let _caller_guard = enter_host_caller_authority(None);
                         callback(
                             owned.state.as_ptr(),
                             AbiStr::from(event_name_str.as_str()),
@@ -2758,7 +2775,11 @@ extern "C" fn host_on_wire_prefix(
                         )
                     })
                     .map_err(|e| WireEventCallbackError(e.to_string()))?;
-                    match PanicSafeFuture::new(BoundaryPhase::EventCallback, abi_fut).await {
+                    match with_host_caller_authority(
+                        None,
+                        PanicSafeFuture::new(BoundaryPhase::EventCallback, abi_fut),
+                    )
+                    .await {
                         Ok(AbiOutcome::Ok(_)) => {
                             Ok::<Option<OpaqueWirePayload>, WireEventCallbackError>(None)
                         }

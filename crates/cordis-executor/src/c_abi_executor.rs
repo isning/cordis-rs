@@ -40,7 +40,9 @@ use crate::library_staging::{
     NativeLibraryLoader, NativeUnloadPolicy, StagePolicy, StagedFileLease,
 };
 use crate::runtime_store::PreloadedRuntime;
-use crate::wasi_permissions::{check_authority_capability, default_restricted_authority};
+use crate::wasi_permissions::{
+    check_authority_capability, default_restricted_authority, with_host_caller_authority,
+};
 
 /// Function signature for guest allocator `cordis_alloc`.
 pub type CordisAllocFn = unsafe extern "C" fn(len: usize) -> *mut u8;
@@ -583,7 +585,10 @@ unsafe extern "C" fn native_c_abi_host_call(
         }
         let mut pending_publication = PendingPubGuard(None);
 
-        let resp_bytes = match state.runtime.block_on(dispatch_c_abi_host_op_async(
+        let caller_authority = Arc::clone(&authority);
+        let resp_bytes = match state.runtime.block_on(with_host_caller_authority(
+            Some(caller_authority),
+            dispatch_c_abi_host_op_async(
             &ctx,
             op,
             req_bytes,
@@ -725,7 +730,7 @@ unsafe extern "C" fn native_c_abi_host_call(
                 pending_publication.0 = Some(RetainedServicePublication::MultiLane(publication));
                 Ok(())
             },
-        )) {
+        ))) {
             Ok(bytes) => bytes,
             Err(code) => return code,
         };
