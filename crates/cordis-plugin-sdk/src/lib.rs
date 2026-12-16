@@ -31,7 +31,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub use config::{JsonSchemaType, PluginConfig};
 pub use context::{
-    Context, CordisService, ScopeHandle, ServicePublicationHandle, ServiceRealmHandle, TaskHandle,
+    Context, CordisService, DynamicServiceHandle, EventSubscription, ScopeHandle,
+    ServicePublicationHandle, ServiceRealmHandle, TaskHandle,
 };
 pub use entry::{CordisPluginEntry, WasmGuestPlugin};
 pub use error::{ConfigError, EventError, PluginError, PluginResult, ServiceError};
