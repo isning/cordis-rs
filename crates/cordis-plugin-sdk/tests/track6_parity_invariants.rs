@@ -503,3 +503,104 @@ fn wasm_guest_rehydrate_rebuilds_callback_tables_and_streams_auto_close() {
     assert!(!disposed.load(Ordering::Relaxed));
     guest.dispose(WasmCloseReason::Dispose).expect("dispose");
 }
+
+// ---------------------------------------------------------------------------
+// Round 1 security/soundness invariants
+// ---------------------------------------------------------------------------
+
+#[test]
+fn aligned_bytes_cbor_rejects_forged_huge_array_length_without_oom() {
+    // 5-byte CBOR array header declaring 0xFFFF_FFFF elements (4 GiB)
+    let forged = AbiBytes::from_slice(&[0x9A, 0xFF, 0xFF, 0xFF, 0xFF]);
+    let err = decode_portable::<AlignedBytes>(WireCodec::Cbor, &forged)
+        .expect_err("forged CBOR length must error cleanly without OOM");
+    assert_eq!(err.status_code(), AbiStatusCode::InvalidArg);
+}
+
+#[cordis_service(name = "track6.guarded", portable)]
+trait GuardedSvc {
+    async fn secret(&self) -> PluginResult<u32>;
+}
+
+struct GuardedSvcImpl;
+impl GuardedSvc for GuardedSvcImpl {
+    #[cordis_require_permission("track6:secret")]
+    async fn secret(&self) -> PluginResult<u32> {
+        Ok(99)
+    }
+}
+
+struct CallerHost {
+    allow: bool,
+}
+
+impl WasmHostOps for CallerHost {
+    fn generation(&self) -> u64 { 1 }
+    fn provide_service(&self, _: &str, _: ContractFingerprint, _: CodecMask, _: u32) -> PluginResult<WasmRegistrationResource> {
+        Ok(WasmRegistrationResource::new(NoopReg))
+    }
+    fn negotiate_service_codec(&self, _: &str, _: ContractFingerprint, _: &[WireCodec]) -> PluginResult<WireCodec> {
+        Ok(WireCodec::Json)
+    }
+    fn call_service(&self, _: &str, _: ContractFingerprint, c: WireCodec, _: &str, p: AbiBytes) -> PluginResult<(WireCodec, AbiBytes)> {
+        Ok((c, p))
+    }
+    fn subscribe_event(&self, _: &str, _: WasmEventRole, _: CodecMask, _: u32, _: WasmListenerFlags) -> PluginResult<WasmRegistrationResource> {
+        Ok(WasmRegistrationResource::new(NoopReg))
+    }
+    fn emit_event(&self, _: &str, _: bool, _: WireCodec, _: AbiBytes, _: Option<u64>) -> PluginResult<()> { Ok(()) }
+    fn query_event(&self, _: &str, _: bool, _: WireCodec, _: AbiBytes, _: Option<u64>) -> PluginResult<Option<(WireCodec, AbiBytes)>> { Ok(None) }
+    fn waterfall_event(&self, _: &str, _: bool, c: WireCodec, p: AbiBytes, _: Option<u64>) -> PluginResult<(WireCodec, AbiBytes)> { Ok((c, p)) }
+    fn new_service_realm(&self) -> PluginResult<WasmServiceRealmResource> { Err(PluginError::new("unused")) }
+    fn with_isolated_service(&self, _: &str) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
+    fn with_service_realms(&self, _: &[(&str, &WasmServiceRealmResource)]) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
+    fn scope(&self) -> PluginResult<WasmScopeResource> { Err(PluginError::new("unused")) }
+    fn with_child_scope(&self) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
+    fn log(&self, _: WasmLogLevel, _: &str, _: &str) {}
+    fn caller_plugin_id(&self) -> Option<String> { Some("caller.plugin".to_owned()) }
+    fn caller_has_permission(&self, permission_id: &str) -> bool {
+        self.allow && permission_id == "track6:secret"
+    }
+    fn container_dir(&self, _: ContainerDirKind) -> PluginResult<String> { Err(PluginError::new("unused")) }
+    fn stream_open(&self, _: u32) -> PluginResult<(WasmStreamTxResource, WasmStreamRxResource)> { Err(PluginError::new("unused")) }
+}
+
+#[tokio::test]
+async fn portable_service_require_permission_does_not_recurse_and_enforces_caller_check() {
+    use cordis_plugin_sdk::PortableDispatch;
+
+    let svc = GuardedSvcService::new(GuardedSvcImpl);
+    let req = encode_portable(WireCodec::Json, &()).expect("encode");
+
+    let allow_ctx = Context::from_wasm(
+        WasmContextResource::new(Arc::new(CallerHost { allow: true })),
+        Arc::new(cordis_plugin_sdk::WasmPluginRuntime::new()),
+    );
+    let ok_bytes = svc
+        .dispatch_portable_with_ctx(Some(&allow_ctx), "secret".to_owned(), WireCodec::Json, req.clone())
+        .await
+        .expect("permitted caller must succeed without stack overflow");
+    let ok_val: cordis_plugin_sdk::WireResult<u32> =
+        decode_portable(WireCodec::Json, &ok_bytes).expect("decode");
+    match ok_val {
+        cordis_plugin_sdk::WireResult::Ok(v) => assert_eq!(v, 99),
+        cordis_plugin_sdk::WireResult::Err(e) => panic!("unexpected err: {e:?}"),
+    }
+
+    let deny_ctx = Context::from_wasm(
+        WasmContextResource::new(Arc::new(CallerHost { allow: false })),
+        Arc::new(cordis_plugin_sdk::WasmPluginRuntime::new()),
+    );
+    let deny_bytes = svc
+        .dispatch_portable_with_ctx(Some(&deny_ctx), "secret".to_owned(), WireCodec::Json, req)
+        .await
+        .expect("dispatch returns WireResult::Err");
+    match decode_portable::<cordis_plugin_sdk::WireResult<u32>>(WireCodec::Json, &deny_bytes)
+        .expect("decode err")
+    {
+        cordis_plugin_sdk::WireResult::Err(denied) => {
+            assert_eq!(denied.status_code(), AbiStatusCode::PermissionDenied);
+        }
+        cordis_plugin_sdk::WireResult::Ok(v) => panic!("unpermitted caller succeeded with {v}"),
+    }
+}

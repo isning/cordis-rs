@@ -297,21 +297,27 @@ impl<S: CordisService> ServicePublicationHandle<S> {
             PublicationBackend::Stabby {
                 instance, pub_id, ..
             } => {
-                let state = pub_id.lock();
-                if state.removed {
-                    return Err(ServiceError::new("service publication was removed"));
-                }
-                *instance.lock() = Arc::new(service);
+                let old = {
+                    let state = pub_id.lock();
+                    if state.removed {
+                        return Err(ServiceError::new("service publication was removed"));
+                    }
+                    core::mem::replace(&mut *instance.lock(), Arc::new(service))
+                };
+                drop(old);
                 Ok(())
             }
             PublicationBackend::Wasm {
                 instance, cb_id, ..
             } => {
-                let state = cb_id.lock();
-                if state.removed {
-                    return Err(ServiceError::new("service publication was removed"));
-                }
-                *instance.lock() = Arc::new(service);
+                let old = {
+                    let state = cb_id.lock();
+                    if state.removed {
+                        return Err(ServiceError::new("service publication was removed"));
+                    }
+                    core::mem::replace(&mut *instance.lock(), Arc::new(service))
+                };
+                drop(old);
                 Ok(())
             }
             PublicationBackend::_Phantom(_) => unreachable!(),
@@ -326,21 +332,27 @@ impl<S: CordisService> ServicePublicationHandle<S> {
             PublicationBackend::Stabby {
                 instance, pub_id, ..
             } => {
-                let state = pub_id.lock();
-                if state.removed {
-                    return Err(ServiceError::new("service publication was removed"));
-                }
-                *instance.lock() = Arc::new(service);
+                let old = {
+                    let state = pub_id.lock();
+                    if state.removed {
+                        return Err(ServiceError::new("service publication was removed"));
+                    }
+                    core::mem::replace(&mut *instance.lock(), Arc::new(service))
+                };
+                drop(old);
                 Ok(())
             }
             PublicationBackend::Wasm {
                 instance, cb_id, ..
             } => {
-                let state = cb_id.lock();
-                if state.removed {
-                    return Err(ServiceError::new("service publication was removed"));
-                }
-                *instance.lock() = Arc::new(service);
+                let old = {
+                    let state = cb_id.lock();
+                    if state.removed {
+                        return Err(ServiceError::new("service publication was removed"));
+                    }
+                    core::mem::replace(&mut *instance.lock(), Arc::new(service))
+                };
+                drop(old);
                 Ok(())
             }
             PublicationBackend::_Phantom(_) => unreachable!(),
@@ -4208,7 +4220,7 @@ impl Context {
         }
     }
 
-    fn caller_has_permission_backend_only(&self, permission_id: &str) -> bool {
+    pub(crate) fn caller_has_permission_backend_only(&self, permission_id: &str) -> bool {
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             ContextBackend::Static(_) => false,

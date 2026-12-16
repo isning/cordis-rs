@@ -167,7 +167,7 @@ pub fn with_optional_context_caller<'a, F: Future + Send + 'a>(
 
     impl CallerPermissionCheck for ContextCallerBridge {
         fn has_permission(&self, _caller_plugin_id: &str, permission_id: &str) -> bool {
-            self.0.caller_has_permission(permission_id)
+            self.0.caller_has_permission_backend_only(permission_id)
         }
     }
 

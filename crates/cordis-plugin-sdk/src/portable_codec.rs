@@ -976,7 +976,7 @@ impl<'de> Deserialize<'de> for AlignedBytes {
                 self,
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
                 while let Some(b) = seq.next_element::<u8>()? {
                     out.push(b);
                 }

@@ -1181,15 +1181,18 @@ impl WasmPluginRuntime {
     /// deterministically rebuild identical `callback_id` registrations on
     /// `rehydrate()` (`#11`).
     pub fn reset_for_rehydrate(&self) {
+        let mut cleanups = core::mem::take(&mut *self.cleanups.lock());
+        let exec = WasmExecutor::new();
+        while let Some(cleanup) = cleanups.pop() {
+            let _ = exec.block_on(cleanup());
+        }
         let drained_services = core::mem::take(&mut *self.services.lock());
         let drained_events = core::mem::take(&mut *self.events.lock());
         let drained_streams = core::mem::take(&mut *self.stream_rxs.lock());
-        let drained_cleanups = core::mem::take(&mut *self.cleanups.lock());
         self.next_callback_id.store(1, Ordering::Release);
         drop(drained_services);
         drop(drained_events);
         drop(drained_streams);
-        drop(drained_cleanups);
     }
 
     /// Drains all registered cleanups in LIFO order and releases all retained
