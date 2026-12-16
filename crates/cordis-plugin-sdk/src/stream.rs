@@ -792,12 +792,16 @@ impl<T: 'static> CordisFfiTransfer for CordisStreamRx<T> {
             StreamRxBackend::Stabby {
                 rx_handle, codec, ..
             } => Ok(AbiStreamRxHandle::new(rx_handle, codec)),
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            StreamRxBackend::StaticBridged {
+                rx_handle, codec, ..
+            } => Ok(AbiStreamRxHandle::new(rx_handle, codec)),
             other => {
-                // Restore non-Stabby backend so `Drop` still closes it cleanly.
+                // Restore non-bridged backend so `Drop` still closes it cleanly.
                 self.backend = other;
                 Err(PluginError::with_status(
                     AbiStatusCode::InvalidArg,
-                    "cannot convert non-Stabby CordisStreamRx directly to AbiStreamRxHandle",
+                    "cannot convert local Native/Wasm CordisStreamRx directly to AbiStreamRxHandle without Context",
                 ))
             }
         }

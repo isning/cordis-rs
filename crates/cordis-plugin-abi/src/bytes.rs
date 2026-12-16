@@ -286,15 +286,18 @@ impl AbiBytesWriter {
         if needed <= self.cap {
             return;
         }
+        const MAX_PAYLOAD_CAP: usize = (isize::MAX as usize) - (ABI_BYTES_ALIGN - 1) - HEADER_SIZE;
+        assert!(
+            needed <= MAX_PAYLOAD_CAP,
+            "AbiBytesWriter allocation size overflow"
+        );
         let new_cap = self
             .cap
-            .checked_mul(2)
-            .unwrap_or(needed)
+            .saturating_mul(2)
+            .min(MAX_PAYLOAD_CAP)
             .max(needed)
             .max(64);
-        let new_total = HEADER_SIZE
-            .checked_add(new_cap)
-            .expect("AbiBytesWriter allocation size overflow");
+        let new_total = HEADER_SIZE + new_cap;
         let new_layout = Layout::from_size_align(new_total, ABI_BYTES_ALIGN)
             .expect("valid 16-byte aligned layout");
         let new_ptr = if let Some(old_base) = self.base {

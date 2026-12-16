@@ -86,7 +86,7 @@ impl BunChild {
         }
     }
 
-    fn claim_projection(&self) -> io::Result<(bool, bool)> {
+    fn claim_projection(&self) -> io::Result<bool> {
         let mut state = self.state.lock();
         if state.detached || state.dispose_waiter.is_some() {
             return Err(io::Error::other("Bun child activation cancelled"));
@@ -95,13 +95,8 @@ impl BunChild {
             return Err(io::Error::other("Bun child already has an unsettled apply"));
         }
         let first = !state.projected;
-        let automatic = if first {
-            state.status == ActivationStatus::WaitingDependencies
-        } else {
-            !state.restarting || state.status != ActivationStatus::PendingAdmission
-        };
         state.projected = true;
-        Ok((first, automatic))
+        Ok(first)
     }
 
     pub(super) fn begin_restart(&self) -> Option<FiberHandle> {
@@ -246,7 +241,31 @@ impl BunChild {
         status: ActivationStatus,
         apply: Option<oneshot::Sender<bool>>,
     ) {
-        let notify = {
+        let _ = self.settle_admission_inner(id, status, apply, None);
+    }
+
+    /// Atomically commits an activation settlement and decides whether the
+    /// caller must fire `table.notify_child_reactivation(id)` under the same
+    /// `self.state.lock()` critical section, closing the race with
+    /// `cancel_replacements` between `claim_projection` and `settle_admission`.
+    fn settle_activation(
+        &self,
+        id: i32,
+        first: bool,
+        status: ActivationStatus,
+        apply: oneshot::Sender<bool>,
+    ) -> bool {
+        self.settle_admission_inner(id, status, Some(apply), Some(first))
+    }
+
+    fn settle_admission_inner(
+        &self,
+        id: i32,
+        status: ActivationStatus,
+        apply: Option<oneshot::Sender<bool>>,
+        activation_first: Option<bool>,
+    ) -> bool {
+        let (notify, should_notify_reactivation) = {
             let mut state = self.state.lock();
             let cancelled = state.detached || state.dispose_waiter.is_some();
             let effective = if cancelled
@@ -258,18 +277,30 @@ impl BunChild {
             } else {
                 status
             };
+            let should_notify = match activation_first {
+                Some(first) if !cancelled && state.waiter.is_none() => {
+                    if first {
+                        state.status == ActivationStatus::WaitingDependencies
+                    } else {
+                        !state.restarting || state.status != ActivationStatus::PendingAdmission
+                    }
+                }
+                _ => false,
+            };
             state.status = effective;
             state.apply = if cancelled { None } else { apply };
-            state
+            let notify = state
                 .waiter
                 .take()
-                .map(|waiter| (waiter, effective.to_wire_code()))
+                .map(|waiter| (waiter, effective.to_wire_code()));
+            (notify, should_notify)
         };
         // Unlock before invoking external C callback (`AP-35`).
         if let Some((waiter, wire_code)) = notify {
             waiter(id, wire_code);
         }
         self.handle_changed.notify_waiters();
+        should_notify_reactivation
     }
 
     pub(super) fn wait(&self, waiter: extern "C" fn(i32, i32)) -> i32 {
@@ -440,7 +471,7 @@ impl ForeignInstance for ChildInstance {
     fn activate(&mut self, context: ForeignContext) -> ExecutorFuture<'_, io::Result<()>> {
         Box::pin(async move {
             let executor = &self.executor;
-            let (first, automatic) = executor.child.claim_projection()?;
+            let first = executor.child.claim_projection()?;
             let table = executor
                 .table
                 .upgrade()
@@ -458,9 +489,9 @@ impl ForeignInstance for ChildInstance {
             };
             self.projection = Some(projection);
             let (finish, result) = oneshot::channel();
-            executor
+            let automatic = executor
                 .child
-                .settle_admission(executor.id, status, Some(finish));
+                .settle_activation(executor.id, first, status, finish);
             if automatic && !table.notify_child_reactivation(executor.id) {
                 executor.child.finish(false);
                 return Err(io::Error::other("Bun child activation dispatcher stopped"));

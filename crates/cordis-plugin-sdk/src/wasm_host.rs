@@ -936,7 +936,9 @@ pub struct WasmPluginRuntime {
     services: crate::sync_lock::FastMutex<
         HashMap<u32, (WasmServiceHandler, Option<WasmRegistrationResource>)>,
     >,
-    events: crate::sync_lock::FastMutex<HashMap<u32, WasmEventHandler>>,
+    events: crate::sync_lock::FastMutex<
+        HashMap<u32, (WasmEventHandler, Option<WasmRegistrationResource>)>,
+    >,
     cleanups: crate::sync_lock::FastMutex<Vec<WasmCleanupFn>>,
 }
 
@@ -1036,11 +1038,41 @@ impl WasmPluginRuntime {
     /// Registers an event callback and returns its `callback_id`.
     pub fn register_event(&self, handler: WasmEventHandler) -> u32 {
         let id = self.alloc_id();
-        self.events.lock().insert(id, handler);
+        self.events.lock().insert(id, (handler, None));
         id
     }
 
-    /// Unregisters an event callback.
+    /// Attaches a host [`WasmRegistrationResource`] to an already-registered
+    /// event `callback_id` so its subscription lives for the plugin generation
+    /// rather than dropping with `EventSubscription`.
+    pub fn attach_event_registration(&self, callback_id: u32, reg: WasmRegistrationResource) {
+        let dropped_reg = {
+            let mut guard = self.events.lock();
+            if let Some(entry) = guard.get_mut(&callback_id) {
+                entry.1.replace(reg)
+            } else {
+                Some(reg)
+            }
+        };
+        drop(dropped_reg);
+    }
+
+    /// Removes both the event callback and its retained host registration,
+    /// dropping the callback outside the lock and returning the registration so
+    /// the caller can `unregister()` it lock-free.
+    pub fn take_event_registration(&self, callback_id: u32) -> Option<WasmRegistrationResource> {
+        let removed = self.events.lock().remove(&callback_id);
+        match removed {
+            Some((handler, reg)) => {
+                drop(handler);
+                reg
+            }
+            None => None,
+        }
+    }
+
+    /// Unregisters an event callback and drops any retained registration
+    /// outside the lock.
     pub fn unregister_event(&self, callback_id: u32) {
         let removed = self.events.lock().remove(&callback_id);
         drop(removed);
@@ -1058,7 +1090,7 @@ impl WasmPluginRuntime {
             .events
             .lock()
             .get(&callback_id)
-            .cloned()
+            .map(|(h, _)| Arc::clone(h))
             .ok_or_else(|| {
                 PluginError::with_status(
                     AbiStatusCode::NotFound,

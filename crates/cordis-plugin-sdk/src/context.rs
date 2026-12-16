@@ -813,8 +813,18 @@ fn publish_wasm_service<S: CordisService>(
         )));
     }
     let handler_arc = Arc::clone(&svc_arc);
-    let wasm_ctx = Context::from_wasm(resource.clone(), Arc::clone(runtime));
+    let weak_runtime = Arc::downgrade(runtime);
+    let ctx_resource = resource.clone();
     let cb_id = runtime.register_service(Arc::new(move |method, codec, payload| {
+        let Some(rt) = weak_runtime.upgrade() else {
+            return Box::pin(async {
+                Err(PluginError::with_status(
+                    AbiStatusCode::Unavailable,
+                    "WasmPluginRuntime has been disposed",
+                ))
+            });
+        };
+        let wasm_ctx = Context::from_wasm(ctx_resource.clone(), rt);
         match handler_arc.as_portable_dispatch() {
             Some(d) => d.dispatch_portable_with_ctx(Some(&wasm_ctx), method, codec, payload),
             None => Box::pin(async {
@@ -881,12 +891,19 @@ enum EventSubscriptionBackend {
     Static(crate::sync_lock::FastMutex<Option<cordis_core::event::ListenerRegistration>>),
     #[cfg(not(target_arch = "wasm32"))]
     Stabby { reg_id: u64 },
-    Wasm(crate::sync_lock::FastMutex<Option<WasmRegistrationResource>>),
+    Wasm {
+        runtime: Arc<WasmPluginRuntime>,
+        cb_id: crate::sync_lock::FastMutex<Option<u32>>,
+    },
 }
 
-/// RAII handle for a portable or prefix wire event subscription registered via
-/// [`Context::on_portable`], [`Context::on_archived`], or
+/// Generation-scoped handle for a portable or prefix wire event subscription
+/// registered via [`Context::on_portable`], [`Context::on_archived`], or
 /// [`Context::on_wire_prefix`].
+///
+/// Like [`ServicePublicationHandle`] and `cordis_core::event::ListenerRegistration`,
+/// dropping this handle is inert so subscriptions remain active for the plugin
+/// generation until disposal. Call [`Self::unsubscribe`] to remove early.
 pub struct EventSubscription {
     backend: EventSubscriptionBackend,
 }
@@ -907,8 +924,10 @@ impl EventSubscription {
             }
             #[cfg(not(target_arch = "wasm32"))]
             EventSubscriptionBackend::Stabby { .. } => Ok(()),
-            EventSubscriptionBackend::Wasm(slot) => {
-                if let Some(reg) = slot.lock().take() {
+            EventSubscriptionBackend::Wasm { runtime, cb_id } => {
+                if let Some(id) = cb_id.lock().take()
+                    && let Some(reg) = runtime.take_event_registration(id)
+                {
                     reg.unregister().map_err(|e| EventError::new(e.to_string()))?;
                 }
                 Ok(())
@@ -2134,17 +2153,29 @@ impl Context {
                     _next: cordis_plugin_abi::stabby_v1::AbiAroundNext,
                 ) -> cordis_plugin_abi::future::AbiFuture<cordis_plugin_abi::stabby_v1::stabby::option::Option<AbiEnvelope>>
                 {
-                    // SAFETY: `state` was constructed via `AbiOwnedPtr::new(ObsState { .. })`.
-                    let st = unsafe { &*(state as *const ObsState) };
-                    let fut = (st.handler)(codec, payload);
-                    cordis_plugin_abi::future::AbiFuture::new(async move {
-                        match fut.await {
-                            Ok(()) => AbiOutcome::Ok(
-                                cordis_plugin_abi::stabby_v1::stabby::option::Option::None(),
-                            ),
-                            Err(e) => AbiOutcome::Err(e.to_abi_error()),
-                        }
-                    })
+                    if state.is_null() {
+                        return cordis_plugin_abi::future::AbiFuture::err(cordis_plugin_abi::v1::AbiError::invalid_arg(
+                            "null event observer state",
+                        ));
+                    }
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // SAFETY: Non-null `state` was constructed via `AbiOwnedPtr::new(ObsState { .. })`.
+                        let st = unsafe { &*(state as *const ObsState) };
+                        let fut = (st.handler)(codec, payload);
+                        cordis_plugin_abi::future::AbiFuture::new(async move {
+                            match fut.await {
+                                Ok(()) => AbiOutcome::Ok(
+                                    cordis_plugin_abi::stabby_v1::stabby::option::Option::None(),
+                                ),
+                                Err(e) => AbiOutcome::Err(e.to_abi_error()),
+                            }
+                        })
+                    })) {
+                        Ok(fut) => fut,
+                        Err(payload) => cordis_plugin_abi::future::AbiFuture::panicked(
+                            cordis_plugin_abi::future::normalize_and_drop_panic(payload),
+                        ),
+                    }
                 }
                 let state = AbiOwnedPtr::new(ObsState {
                     handler: Arc::new(handler),
@@ -2170,28 +2201,36 @@ impl Context {
                     ))),
                 }
             }
-            ContextBackend::Wasm { .. } => {
+            ContextBackend::Wasm { resource, runtime } => {
                 let handler = Arc::new(handler);
-                let reg = self
-                    .subscribe_wasm_event(
-                        event_name,
-                        WasmEventRole::Observer,
-                        codecs,
-                        WasmListenerFlags::default(),
-                        move |_name, codec, payload| {
-                            let handler = Arc::clone(&handler);
-                            Box::pin(async move {
-                                handler(codec, payload).await?;
-                                Ok(None)
-                            })
-                        },
-                    )
-                    .map_err(|e| EventError::new(e.to_string()))?;
-                Ok(EventSubscription {
-                    backend: EventSubscriptionBackend::Wasm(crate::sync_lock::FastMutex::new(Some(
-                        reg,
-                    ))),
-                })
+                let cb_id = runtime.register_event(Arc::new(move |_name, codec, payload| {
+                    let handler = Arc::clone(&handler);
+                    Box::pin(async move {
+                        handler(codec, payload).await?;
+                        Ok(None)
+                    })
+                }));
+                match resource.ops().subscribe_event(
+                    event_name,
+                    WasmEventRole::Observer,
+                    codecs,
+                    cb_id,
+                    WasmListenerFlags::default(),
+                ) {
+                    Ok(reg) => {
+                        runtime.attach_event_registration(cb_id, reg);
+                        Ok(EventSubscription {
+                            backend: EventSubscriptionBackend::Wasm {
+                                runtime: Arc::clone(runtime),
+                                cb_id: crate::sync_lock::FastMutex::new(Some(cb_id)),
+                            },
+                        })
+                    }
+                    Err(e) => {
+                        runtime.unregister_event(cb_id);
+                        Err(EventError::new(e.to_string()))
+                    }
+                }
             }
         }
     }
@@ -2270,17 +2309,29 @@ impl Context {
                     payload: AbiBytes,
                 ) -> cordis_plugin_abi::future::AbiFuture<cordis_plugin_abi::stabby_v1::stabby::option::Option<AbiEnvelope>>
                 {
-                    // SAFETY: `state` was constructed via `AbiOwnedPtr::new(PrefixState { .. })`.
-                    let st = unsafe { &*(state as *const PrefixState) };
-                    let fut = (st.handler)(event_name.as_str().to_owned(), codec, payload, None);
-                    cordis_plugin_abi::future::AbiFuture::new(async move {
-                        match fut.await {
-                            Ok(()) => AbiOutcome::Ok(
-                                cordis_plugin_abi::stabby_v1::stabby::option::Option::None(),
-                            ),
-                            Err(e) => AbiOutcome::Err(e.to_abi_error()),
-                        }
-                    })
+                    if state.is_null() {
+                        return cordis_plugin_abi::future::AbiFuture::err(cordis_plugin_abi::v1::AbiError::invalid_arg(
+                            "null prefix listener state",
+                        ));
+                    }
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // SAFETY: Non-null `state` was constructed via `AbiOwnedPtr::new(PrefixState { .. })`.
+                        let st = unsafe { &*(state as *const PrefixState) };
+                        let fut = (st.handler)(event_name.as_str().to_owned(), codec, payload, None);
+                        cordis_plugin_abi::future::AbiFuture::new(async move {
+                            match fut.await {
+                                Ok(()) => AbiOutcome::Ok(
+                                    cordis_plugin_abi::stabby_v1::stabby::option::Option::None(),
+                                ),
+                                Err(e) => AbiOutcome::Err(e.to_abi_error()),
+                            }
+                        })
+                    })) {
+                        Ok(fut) => fut,
+                        Err(payload) => cordis_plugin_abi::future::AbiFuture::panicked(
+                            cordis_plugin_abi::future::normalize_and_drop_panic(payload),
+                        ),
+                    }
                 }
                 let state = AbiOwnedPtr::new(PrefixState {
                     handler: Arc::new(move |name, codec, payload, origin| {
@@ -2347,15 +2398,27 @@ impl Context {
             codec: WireCodec,
             payload: AbiBytes,
         ) -> cordis_plugin_abi::future::AbiFuture<AbiEnvelope> {
-            // SAFETY: `state` was constructed via `AbiOwnedPtr::new(DynPortableState { .. })`.
-            let st = unsafe { &*(state as *const DynPortableState) };
-            let fut = (st.handler)(method.as_str().to_owned(), codec, payload);
-            cordis_plugin_abi::future::AbiFuture::new(async move {
-                match fut.await {
-                    Ok(bytes) => AbiOutcome::Ok(AbiEnvelope::new(codec, bytes)),
-                    Err(e) => AbiOutcome::Err(e.to_abi_error()),
-                }
-            })
+            if state.is_null() {
+                return cordis_plugin_abi::future::AbiFuture::err(cordis_plugin_abi::v1::AbiError::invalid_arg(
+                    "null dynamic service state",
+                ));
+            }
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: Non-null `state` was constructed via `AbiOwnedPtr::new(DynPortableState { .. })`.
+                let st = unsafe { &*(state as *const DynPortableState) };
+                let fut = (st.handler)(method.as_str().to_owned(), codec, payload);
+                cordis_plugin_abi::future::AbiFuture::new(async move {
+                    match fut.await {
+                        Ok(bytes) => AbiOutcome::Ok(AbiEnvelope::new(codec, bytes)),
+                        Err(e) => AbiOutcome::Err(e.to_abi_error()),
+                    }
+                })
+            })) {
+                Ok(fut) => fut,
+                Err(payload) => cordis_plugin_abi::future::AbiFuture::panicked(
+                    cordis_plugin_abi::future::normalize_and_drop_panic(payload),
+                ),
+            }
         }
 
         match &self.backend {
