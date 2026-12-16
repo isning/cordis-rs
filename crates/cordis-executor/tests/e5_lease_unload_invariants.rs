@@ -190,10 +190,23 @@ async fn host_owned_abi_bytes_survives_executor_drop_and_drops_cleanly() {
 #[tokio::test]
 async fn real_cdylib_responder_wire_bytes_owned_survives_provider_disposal() {
     let provider_so = provider_so_path();
+    let grant = cordis_permissions::PermissionGrant::compile(
+        "e5-provider",
+        &cordis_permissions::PermissionEntitlements::default(),
+        None,
+        &cordis_permissions::PermissionPolicyConfig {
+            preset: cordis_permissions::PermissionPreset::Standard,
+            ..Default::default()
+        },
+        cordis_permissions::ContainerDirs::new("", "", ""),
+    )
+    .expect("compile trusted grant");
+    let authority = std::sync::Arc::new(cordis_permissions::PluginAuthority::from_grant(grant));
     let executor = Arc::new(
         StabbyExecutor::load_with_policy_async(&provider_so, StabbyUnloadPolicy::UnloadOnDrop)
             .await
-            .expect("load provider cdylib"),
+            .expect("load provider cdylib")
+            .with_authority(authority),
     );
 
     let root = CoreContext::new();

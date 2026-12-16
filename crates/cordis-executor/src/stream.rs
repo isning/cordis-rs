@@ -165,13 +165,16 @@ impl<Item> BoundedCreditQueue<Item> {
     }
 
     pub(crate) fn grant(&self, credit: usize) -> Result<(), CordisStreamError> {
+        const MAX_STREAM_CREDIT: usize = 65_536;
         let mut state = self.state.lock();
         if state.closed {
             return Err(CordisStreamError::Closed);
         }
-        state.credits = state.credits.saturating_add(credit);
+        let next = state.credits.saturating_add(credit).min(MAX_STREAM_CREDIT);
+        let added = next.saturating_sub(state.credits);
+        state.credits = next;
         drop(state);
-        if credit > 0 {
+        if added > 0 {
             self.credit_notify.notify_waiters();
         }
         Ok(())
@@ -908,10 +911,20 @@ impl HostStreamRegistry {
     }
 
     fn alloc_id(&self) -> u64 {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+
         loop {
             let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let token = Self::splitmix64(seq ^ self.id_seed);
-            if token != 0 {
+            // Fresh OS-entropy-seeded SipHash per allocation -> non-invertible capability token.
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(seq);
+            h.write_u64(self.id_seed);
+            let token = Self::splitmix64(h.finish());
+            if token != 0
+                && !self.tx_table.lock().contains_key(&token)
+                && !self.rx_table.lock().contains_key(&token)
+            {
                 return token;
             }
         }
@@ -979,7 +992,9 @@ impl HostStreamRegistry {
         let permit = self.claim_live_stream(owner, limits.max_concurrent_streams)?;
         let tx_handle = self.alloc_id();
         let rx_handle = self.alloc_id();
-        let queue = Arc::new(BoundedCreditQueue::new(initial_credit as usize));
+        const MAX_STREAM_CREDIT: usize = 65_536;
+        let capped_credit = (initial_credit as usize).min(MAX_STREAM_CREDIT);
+        let queue = Arc::new(BoundedCreditQueue::new(capped_credit));
         let anchor_state = Arc::new(Mutex::new(WireAnchorState {
             closed: false,
             anchor: None,
@@ -1155,6 +1170,8 @@ impl HostStreamRegistry {
                 ..
             } => {
                 let Some(frame) = queue.recv().await? else {
+                    // Stream reached clean EOF: reclaim rx_table entry & quota permit immediately.
+                    let _ = self.close(rx_handle);
                     return Ok(None);
                 };
                 let len = frame.payload.as_slice().len();
@@ -1183,7 +1200,10 @@ impl HostStreamRegistry {
                         }
                         Ok(Some((env.codec, env.payload.ensure_host_owned())))
                     }
-                    None => Ok(None),
+                    None => {
+                        let _ = self.close(rx_handle);
+                        Ok(None)
+                    }
                 },
                 AbiOutcome::Err(err) => Err(CordisStreamError::Codec(format!(
                     "{}: {}",

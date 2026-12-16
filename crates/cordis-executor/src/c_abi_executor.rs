@@ -529,6 +529,8 @@ struct NativeCAbiHostState {
     cancelled: Arc<AtomicBool>,
     runtime: tokio::runtime::Handle,
     authority: Arc<PluginAuthority>,
+    in_flight_calls: Arc<AtomicUsize>,
+    in_flight_notify: Arc<tokio::sync::Notify>,
 }
 
 unsafe extern "C" fn native_c_abi_host_call(
@@ -571,7 +573,15 @@ unsafe extern "C" fn native_c_abi_host_call(
         let lib = Arc::clone(&state.library);
         let retained = Arc::clone(&state.retained);
         let authority = Arc::clone(&state.authority);
-        let mut pending_publication: Option<RetainedServicePublication> = None;
+        struct PendingPubGuard(Option<RetainedServicePublication>);
+        impl Drop for PendingPubGuard {
+            fn drop(&mut self) {
+                if let Some(pub_guard) = self.0.take() {
+                    let _ = pub_guard.remove();
+                }
+            }
+        }
+        let mut pending_publication = PendingPubGuard(None);
 
         let resp_bytes = match state.runtime.block_on(dispatch_c_abi_host_op_async(
             &ctx,
@@ -592,6 +602,8 @@ unsafe extern "C" fn native_c_abi_host_call(
                     return Err(STATUS_UNAVAILABLE);
                 }
                 let lib_for_svc = Arc::clone(&lib);
+                let in_flight_for_svc = Arc::clone(&state.in_flight_calls);
+                let notify_for_svc = Arc::clone(&state.in_flight_notify);
                 let svc_name_owned = service_name.to_owned();
                 let contract =
                     default_portable_contract(service_name).map_err(|_| STATUS_INVALID_ARG)?;
@@ -602,11 +614,30 @@ unsafe extern "C" fn native_c_abi_host_call(
                     codecs,
                     move |request: CodecRequest| {
                         let lib_inner = Arc::clone(&lib_for_svc);
+                        let in_flight_inner = Arc::clone(&in_flight_for_svc);
+                        let notify_inner = Arc::clone(&notify_for_svc);
                         let svc_name = svc_name_owned.clone();
                         Box::pin(async move {
                             let req_codec = request.codec;
                             let req_payload = request.payload;
+                            struct InFlightGuard {
+                                count: Arc<AtomicUsize>,
+                                notify: Arc<tokio::sync::Notify>,
+                            }
+                            impl Drop for InFlightGuard {
+                                fn drop(&mut self) {
+                                    if self.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                        self.notify.notify_waiters();
+                                    }
+                                }
+                            }
+                            in_flight_inner.fetch_add(1, Ordering::AcqRel);
+                            let in_flight_guard = InFlightGuard {
+                                count: in_flight_inner,
+                                notify: notify_inner,
+                            };
                             let out = tokio::task::spawn_blocking(move || {
+                                let _guard = in_flight_guard;
                                 let tag = req_codec.to_abi_byte();
                                 let mut resp_ptr: *mut u8 = std::ptr::null_mut();
                                 let mut resp_len: usize = 0;
@@ -640,6 +671,11 @@ unsafe extern "C" fn native_c_abi_host_call(
                                 if (resp_len > 0 && resp_ptr.is_null())
                                     || resp_len > MAX_PORTABLE_PAYLOAD_BYTES
                                 {
+                                    if !resp_ptr.is_null() {
+                                        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+                                            (lib_inner.free)(resp_ptr, resp_len);
+                                        }));
+                                    }
                                     return Err(PortableServiceFailure {
                                         code: "cordis/c-abi-invalid-response".into(),
                                         message: format!(
@@ -686,7 +722,7 @@ unsafe extern "C" fn native_c_abi_host_call(
                     let _ = publication.remove();
                     return Err(STATUS_UNAVAILABLE);
                 }
-                pending_publication = Some(RetainedServicePublication::MultiLane(publication));
+                pending_publication.0 = Some(RetainedServicePublication::MultiLane(publication));
                 Ok(())
             },
         )) {
@@ -698,7 +734,7 @@ unsafe extern "C" fn native_c_abi_host_call(
         if !out_ptr.is_null() && !out_len.is_null() && !resp_bytes.is_empty() {
             let guest_buf = unsafe { (state.library.alloc)(resp_bytes.len()) };
             if guest_buf.is_null() {
-                if let Some(publication) = pending_publication.take() {
+                if let Some(publication) = pending_publication.0.take() {
                     let _ = publication.remove();
                 }
                 return STATUS_INTERNAL;
@@ -709,9 +745,9 @@ unsafe extern "C" fn native_c_abi_host_call(
             allocated_reply = Some((guest_buf, resp_bytes.len()));
         }
 
-        if let Some(publication) = pending_publication.take() {
+        if let Some(publication) = pending_publication.0.take() {
             let mut guard = retained.lock();
-            if state.cancelled.load(Ordering::Acquire) {
+            if state.cancelled.load(Ordering::Acquire) || guard.len() >= MAX_HOST_HANDLES_PER_PLUGIN {
                 drop(guard);
                 let _ = publication.remove();
                 if let Some((ptr, len)) = allocated_reply {
@@ -748,6 +784,8 @@ pub struct CAbiInstance {
     library: Arc<LoadedCAbiLibrary>,
     retained: Arc<SyncMutex<Vec<RetainedServicePublication>>>,
     live_instances: Arc<AtomicUsize>,
+    in_flight_calls: Arc<AtomicUsize>,
+    in_flight_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for CAbiInstance {
@@ -768,6 +806,8 @@ impl ForeignInstance for CAbiInstance {
         let config_bytes = self.definition.config_bytes.clone();
         let plugin_name = self.definition.name.clone();
         let authority = Arc::clone(&self.definition.authority);
+        let in_flight_calls = Arc::clone(&self.in_flight_calls);
+        let in_flight_notify = Arc::clone(&self.in_flight_notify);
 
         Box::pin(async move {
             context.bind_portable_execution_domain(
@@ -811,6 +851,8 @@ impl ForeignInstance for CAbiInstance {
                 cancelled,
                 runtime,
                 authority,
+                in_flight_calls,
+                in_flight_notify,
             });
 
             let status = match tokio::task::spawn_blocking(move || {
@@ -856,6 +898,13 @@ impl ForeignInstance for CAbiInstance {
             let drained = std::mem::take(&mut *self.retained.lock());
             for publication in drained {
                 let _ = publication.remove();
+            }
+            loop {
+                let notified = self.in_flight_notify.notified();
+                if self.in_flight_calls.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                notified.await;
             }
             Ok(())
         })
@@ -1049,6 +1098,8 @@ impl PluginExecutor for CAbiExecutor {
                 definition: definition.definition,
                 library: definition.library,
                 retained: Arc::new(SyncMutex::new(Vec::new())),
+                in_flight_calls: Arc::new(AtomicUsize::new(0)),
+                in_flight_notify: Arc::new(tokio::sync::Notify::new()),
                 live_instances,
             })
         })

@@ -556,7 +556,13 @@ fn open_dir_nofollow(dir: &Path) -> Result<std::fs::File, WasmLoadError> {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    opts.open(dir).map_err(|err| {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_BACKUP_SEMANTICS (0x0200_0000) is required to open directory handles on Windows.
+        opts.custom_flags(0x0200_0000);
+    }
+    let file = opts.open(dir).map_err(|err| {
         #[cfg(unix)]
         if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
             return WasmLoadError::Engine(format!(
@@ -565,7 +571,20 @@ fn open_dir_nofollow(dir: &Path) -> Result<std::fs::File, WasmLoadError> {
             ));
         }
         WasmLoadError::Io(err)
-    })
+    })?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        let meta = file.metadata()?;
+        if !meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(WasmLoadError::Engine(format!(
+                "cwasm cache directory `{}` must be a real non-symlink directory",
+                dir.display()
+            )));
+        }
+    }
+    Ok(file)
 }
 
 fn validate_cwasm_cache_dir_impl(dir: &Path) -> Result<(), WasmLoadError> {
@@ -696,14 +715,16 @@ pub struct WasmContextResource {
     realm_key: u64,
     context: ForeignContext,
     is_root: bool,
-    derived_context_count: Arc<AtomicUsize>,
+    plugin_derived_context_count: Arc<AtomicUsize>,
+    executor_derived_context_count: Arc<AtomicUsize>,
     codec_cache: Arc<PortableCodecCache>,
 }
 
 impl Drop for WasmContextResource {
     fn drop(&mut self) {
         if !self.is_root {
-            self.derived_context_count.fetch_sub(1, Ordering::AcqRel);
+            self.plugin_derived_context_count.fetch_sub(1, Ordering::AcqRel);
+            self.executor_derived_context_count.fetch_sub(1, Ordering::AcqRel);
             self.codec_cache.invalidate_realm(self.realm_key);
         }
     }
@@ -726,7 +747,8 @@ struct WasmHibernationBlueprint {
     stream_cancel: Arc<Notify>,
     stream_cancelled: Arc<AtomicBool>,
     live_stores: Arc<AtomicUsize>,
-    derived_context_count: Arc<AtomicUsize>,
+    plugin_derived_context_count: Arc<AtomicUsize>,
+    executor_derived_context_count: Arc<AtomicUsize>,
     limits: WasmResourceLimits,
     metrics: Arc<ExecutorMetrics>,
     authority: Arc<PluginAuthority>,
@@ -815,7 +837,8 @@ struct ComponentStoreParams<'a> {
     open_streams: Arc<SyncMutex<Vec<(u64, u64)>>>,
     stream_cancel: Arc<Notify>,
     stream_cancelled: Arc<AtomicBool>,
-    derived_context_count: Arc<AtomicUsize>,
+    plugin_derived_context_count: Arc<AtomicUsize>,
+    executor_derived_context_count: Arc<AtomicUsize>,
     live_stores: Arc<AtomicUsize>,
     limits: WasmResourceLimits,
     metrics: Arc<ExecutorMetrics>,
@@ -850,7 +873,8 @@ fn build_component_store(
         open_streams: params.open_streams,
         stream_cancel: params.stream_cancel,
         stream_cancelled: params.stream_cancelled,
-        derived_context_count: params.derived_context_count,
+        plugin_derived_context_count: params.plugin_derived_context_count,
+        executor_derived_context_count: params.executor_derived_context_count,
         live_stores: params.live_stores,
         store_limits: build_store_limits(&limits),
         limits: limits.clone(),
@@ -867,6 +891,7 @@ fn build_component_store(
         soft_yield_ticks,
         hard_deadline_epoch: u64::MAX,
         execution_semaphore: params.execution_semaphore,
+        active_exec_permit: None,
     };
     let mut store = Store::new(params.engine, state);
     store.limiter(|s| &mut s.store_limits);
@@ -1038,7 +1063,8 @@ async fn ensure_live_component_store(
             open_streams: Arc::clone(&bp.open_streams),
             stream_cancel: Arc::clone(&bp.stream_cancel),
             stream_cancelled: Arc::clone(&bp.stream_cancelled),
-            derived_context_count: Arc::clone(&bp.derived_context_count),
+            plugin_derived_context_count: Arc::clone(&bp.plugin_derived_context_count),
+            executor_derived_context_count: Arc::clone(&bp.executor_derived_context_count),
             live_stores: Arc::clone(&bp.live_stores),
             limits: bp.limits.clone(),
             metrics: Arc::clone(&bp.metrics),
@@ -1138,7 +1164,8 @@ struct WasmStoreState {
     stream_cancel: Arc<Notify>,
     stream_cancelled: Arc<AtomicBool>,
     live_stores: Arc<AtomicUsize>,
-    derived_context_count: Arc<AtomicUsize>,
+    plugin_derived_context_count: Arc<AtomicUsize>,
+    executor_derived_context_count: Arc<AtomicUsize>,
     limits: WasmResourceLimits,
     metrics: Arc<ExecutorMetrics>,
     authority: Arc<PluginAuthority>,
@@ -1150,6 +1177,21 @@ struct WasmStoreState {
     soft_yield_ticks: u64,
     hard_deadline_epoch: u64,
     execution_semaphore: Arc<Semaphore>,
+    active_exec_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl WasmStoreState {
+    async fn run_without_exec_permit<F, T>(&mut self, fut: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        let had_permit = self.active_exec_permit.take().is_some();
+        let output = fut.await;
+        if had_permit {
+            self.active_exec_permit = self.execution_semaphore.clone().acquire_owned().await.ok();
+        }
+        output
+    }
 }
 
 impl EpochDeadlineState for WasmStoreState {
@@ -1227,7 +1269,7 @@ impl WasmComponentInvoker {
                 receipt: None,
             });
         }
-        let Ok(_exec_permit) = self.execution_semaphore.acquire().await else {
+        let Ok(exec_permit) = Arc::clone(&self.execution_semaphore).acquire_owned().await else {
             self.metrics.record_error();
             return Err(PortableServiceFailure {
                 code: "cordis/executor-closed".into(),
@@ -1286,6 +1328,7 @@ impl WasmComponentInvoker {
             payload: request.payload,
         };
         let prev_caller = std::mem::replace(&mut live.store.data_mut().active_caller, caller);
+        live.store.data_mut().active_exec_permit = Some(exec_permit);
         let invoke_result = with_active_wasm_slot(
             slot_id,
             live.bindings
@@ -1293,6 +1336,7 @@ impl WasmComponentInvoker {
                 .call_invoke_service(&mut live.store, callback_id, &envelope),
         )
         .await;
+        live.store.data_mut().active_exec_permit = None;
         live.store.data_mut().active_caller = prev_caller;
         match invoke_result {
             Ok(Ok(reply)) => {
@@ -1352,7 +1396,7 @@ impl WasmComponentInvoker {
                 "cordis/wasm-reentrant-call: reentrant event {role_label} call into wasm store"
             )));
         }
-        let Ok(_exec_permit) = self.execution_semaphore.acquire().await else {
+        let Ok(exec_permit) = Arc::clone(&self.execution_semaphore).acquire_owned().await else {
             return Ok(None);
         };
         let mut slot_guard = SlotCancelGuard::new(slot.lock().await);
@@ -1380,13 +1424,16 @@ impl WasmComponentInvoker {
             slot_guard.disarm();
             return Err(WasmEventError(err.to_string()));
         }
-        match with_active_wasm_slot(
+        live.store.data_mut().active_exec_permit = Some(exec_permit);
+        let event_result = with_active_wasm_slot(
             slot_id,
             live.bindings
                 .cordis_plugin_guest()
                 .call_invoke_event(&mut live.store, callback_id, env),
         )
-        .await
+        .await;
+        live.store.data_mut().active_exec_permit = None;
+        match event_result
         {
             Ok(Ok(reply)) => {
                 slot_guard.disarm();
@@ -1524,8 +1571,13 @@ impl WasmStoreState {
         &mut self,
         derived: ForeignContext,
     ) -> Result<Resource<WasmContextResource>, WitPluginError> {
-        let current = self.derived_context_count.load(Ordering::Acquire);
-        if current >= MAX_HOST_HANDLES_PER_PLUGIN {
+        if self
+            .plugin_derived_context_count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur < MAX_HOST_HANDLES_PER_PLUGIN).then_some(cur + 1)
+            })
+            .is_err()
+        {
             return Err(plugin_err_with_status(
                 WitStatusCode::QuotaExceeded,
                 "cordis/resource-limit-exceeded",
@@ -1534,13 +1586,15 @@ impl WasmStoreState {
                 ),
             ));
         }
+        self.executor_derived_context_count
+            .fetch_add(1, Ordering::AcqRel);
         let realm_key = self.next_id();
-        self.derived_context_count.fetch_add(1, Ordering::AcqRel);
         let res = WasmContextResource {
             realm_key,
             context: derived,
             is_root: false,
-            derived_context_count: Arc::clone(&self.derived_context_count),
+            plugin_derived_context_count: Arc::clone(&self.plugin_derived_context_count),
+            executor_derived_context_count: Arc::clone(&self.executor_derived_context_count),
             codec_cache: Arc::clone(&self.codec_cache),
         };
         self.resource_table.push(res).map_err(|e| {
@@ -1775,31 +1829,36 @@ impl wit_host::HostStreamTx for WasmStoreState {
             _ => AbiBytes::from_vec(payload),
         };
         let wire_codec = wit_codec_to_wire(codec);
-        let mut cancel = std::pin::pin!(self.stream_cancel.notified());
-        cancel.as_mut().enable();
-        if self.stream_cancelled.load(Ordering::Acquire) {
-            return Ok(Err(plugin_err_with_status(
-                WitStatusCode::Cancelled,
-                "cordis/stream-cancelled",
-                "wasm instance is closing",
-            )));
-        }
-        tokio::select! {
-            biased;
-            _ = cancel => Ok(Err(plugin_err_with_status(
-                WitStatusCode::Cancelled,
-                "cordis/stream-cancelled",
-                "wasm instance is closing",
-            ))),
-            res = reg.send(tx_handle, wire_codec, owned) => match res {
-                Ok(()) => Ok(Ok(())),
-                Err(err) => Ok(Err(plugin_err_with_status(
-                    WitStatusCode::Internal,
-                    "cordis/stream-send-failed",
-                    err.to_string(),
+        let stream_cancel = Arc::clone(&self.stream_cancel);
+        let stream_cancelled = Arc::clone(&self.stream_cancelled);
+        self.run_without_exec_permit(async move {
+            let mut cancel = std::pin::pin!(stream_cancel.notified());
+            cancel.as_mut().enable();
+            if stream_cancelled.load(Ordering::Acquire) {
+                return Ok(Err(plugin_err_with_status(
+                    WitStatusCode::Cancelled,
+                    "cordis/stream-cancelled",
+                    "wasm instance is closing",
+                )));
+            }
+            tokio::select! {
+                biased;
+                _ = cancel => Ok(Err(plugin_err_with_status(
+                    WitStatusCode::Cancelled,
+                    "cordis/stream-cancelled",
+                    "wasm instance is closing",
                 ))),
-            },
-        }
+                res = reg.send(tx_handle, wire_codec, owned) => match res {
+                    Ok(()) => Ok(Ok(())),
+                    Err(err) => Ok(Err(plugin_err_with_status(
+                        WitStatusCode::Internal,
+                        "cordis/stream-send-failed",
+                        err.to_string(),
+                    ))),
+                },
+            }
+        })
+        .await
     }
 
     async fn close(
@@ -1850,37 +1909,42 @@ impl wit_host::HostStreamRx for WasmStoreState {
             }
         };
         let reg = Arc::clone(&self.stream_registry);
-        let mut cancel = std::pin::pin!(self.stream_cancel.notified());
-        cancel.as_mut().enable();
-        if self.stream_cancelled.load(Ordering::Acquire) {
-            return Ok(Err(plugin_err_with_status(
-                WitStatusCode::Cancelled,
-                "cordis/stream-cancelled",
-                "wasm instance is closing",
-            )));
-        }
-        tokio::select! {
-            biased;
-            _ = cancel => Ok(Err(plugin_err_with_status(
-                WitStatusCode::Cancelled,
-                "cordis/stream-cancelled",
-                "wasm instance is closing",
-            ))),
-            res = reg.recv(rx_handle) => match res {
-                Ok(Some((wire_codec, owned))) => {
-                    Ok(Ok(Some(WitStreamFrame {
-                        codec: wire_codec_to_wit(wire_codec),
-                        payload: owned.as_slice().to_vec(),
-                    })))
-                }
-                Ok(None) => Ok(Ok(None)),
-                Err(err) => Ok(Err(plugin_err_with_status(
-                    WitStatusCode::Internal,
-                    "cordis/stream-recv-failed",
-                    err.to_string(),
+        let stream_cancel = Arc::clone(&self.stream_cancel);
+        let stream_cancelled = Arc::clone(&self.stream_cancelled);
+        self.run_without_exec_permit(async move {
+            let mut cancel = std::pin::pin!(stream_cancel.notified());
+            cancel.as_mut().enable();
+            if stream_cancelled.load(Ordering::Acquire) {
+                return Ok(Err(plugin_err_with_status(
+                    WitStatusCode::Cancelled,
+                    "cordis/stream-cancelled",
+                    "wasm instance is closing",
+                )));
+            }
+            tokio::select! {
+                biased;
+                _ = cancel => Ok(Err(plugin_err_with_status(
+                    WitStatusCode::Cancelled,
+                    "cordis/stream-cancelled",
+                    "wasm instance is closing",
                 ))),
-            },
-        }
+                res = reg.recv(rx_handle) => match res {
+                    Ok(Some((wire_codec, owned))) => {
+                        Ok(Ok(Some(WitStreamFrame {
+                            codec: wire_codec_to_wit(wire_codec),
+                            payload: owned.as_slice().to_vec(),
+                        })))
+                    }
+                    Ok(None) => Ok(Ok(None)),
+                    Err(err) => Ok(Err(plugin_err_with_status(
+                        WitStatusCode::Internal,
+                        "cordis/stream-recv-failed",
+                        err.to_string(),
+                    ))),
+                },
+            }
+        })
+        .await
     }
 
     async fn grant(
@@ -2064,11 +2128,7 @@ impl wit_host::HostContext for WasmStoreState {
             .bind_fresh(realm_key, &target_ctx, &name, &contract, &consumer_codecs)
         {
             Ok(bound) => Ok(Ok(dual_codec_to_wit(bound.codec()))),
-            Err(err) => Ok(Err(plugin_err_with_status(
-                WitStatusCode::CodecUnsupported,
-                "cordis/codec-negotiation-failed",
-                err.to_string(),
-            ))),
+            Err(err) => Ok(Err(map_codec_service_error_to_wit(err))),
         }
     }
 
@@ -2111,39 +2171,33 @@ impl wit_host::HostContext for WasmStoreState {
         };
         let name = ServiceName::new(service_name);
         let caller_authority = Arc::clone(&self.authority);
-        match with_host_caller_authority(
-            Some(caller_authority),
-            self.codec_cache
-                .call_with_fixed_codec_invalidation_and_fingerprint(
-                    realm_key,
-                    &target_ctx,
-                    &name,
-                    &contract,
-                    dual_codec,
-                    &method,
-                    payload,
-                    contract_fingerprint,
-                ),
-        )
-        .await
-        {
-            Ok(reply_bytes) => Ok(Ok(WitServiceEnvelope {
+        let codec_cache = Arc::clone(&self.codec_cache);
+        let call_res = self
+            .run_without_exec_permit(async move {
+                with_host_caller_authority(
+                    Some(caller_authority),
+                    codec_cache.call_with_fixed_codec_invalidation_and_fingerprint(
+                        realm_key,
+                        &target_ctx,
+                        &name,
+                        &contract,
+                        dual_codec,
+                        &method,
+                        payload,
+                        contract_fingerprint,
+                    ),
+                )
+                .await
+                .map(|reply_bytes| (method, reply_bytes))
+            })
+            .await;
+        match call_res {
+            Ok((method, reply_bytes)) => Ok(Ok(WitServiceEnvelope {
                 codec: dual_codec_to_wit(dual_codec),
                 method,
                 payload: reply_bytes,
             })),
-            Err(crate::dual_lane::CodecServiceError::Service(
-                cordis_core::service::PortableServiceError::Provider(failure),
-            )) if failure.code == "cordis/abi-mismatch" => Ok(Err(plugin_err_with_status(
-                WitStatusCode::AbiMismatch,
-                failure.code,
-                failure.message,
-            ))),
-            Err(err) => Ok(Err(plugin_err_with_status(
-                WitStatusCode::Unavailable,
-                "cordis/service-call-failed",
-                err.to_string(),
-            ))),
+            Err(err) => Ok(Err(map_codec_service_error_to_wit(err))),
         }
     }
 
@@ -2352,10 +2406,12 @@ impl wit_host::HostContext for WasmStoreState {
             Ok(v) => v,
             Err(err) => return Ok(Err(err)),
         };
-        match target_ctx
-            .emit_wire(event_name, routing, wire_payload)
-            .await
-        {
+        let emit_res = self
+            .run_without_exec_permit(async move {
+                target_ctx.emit_wire(event_name, routing, wire_payload).await
+            })
+            .await;
+        match emit_res {
             Ok(()) => Ok(Ok(())),
             Err(err) => Ok(Err(map_wire_dispatch_error(
                 "cordis/event-emit-failed",
@@ -2398,10 +2454,13 @@ impl wit_host::HostContext for WasmStoreState {
             Ok(v) => v,
             Err(err) => return Ok(Err(err)),
         };
-        match target_ctx
-            .query_wire(event_name.clone(), routing, wire_payload)
-            .await
-        {
+        let query_name = event_name.clone();
+        let query_res = self
+            .run_without_exec_permit(async move {
+                target_ctx.query_wire(query_name, routing, wire_payload).await
+            })
+            .await;
+        match query_res {
             Ok(QueryOutcome::Answer(reply)) => {
                 Ok(Ok(Some(wire_reply_to_wit_envelope(event_name, dual_codec, reply))))
             }
@@ -2447,15 +2506,17 @@ impl wit_host::HostContext for WasmStoreState {
             Ok(v) => v,
             Err(err) => return Ok(Err(err)),
         };
-        match target_ctx
-            .waterfall_wire(
-                event_name.clone(),
-                routing,
-                wire_payload,
-                |p| async move { Ok::<OpaqueWirePayload, std::convert::Infallible>(p) },
-            )
-            .await
-        {
+        let wf_name = event_name.clone();
+        let wf_res = self
+            .run_without_exec_permit(async move {
+                target_ctx
+                    .waterfall_wire(wf_name, routing, wire_payload, |p| async move {
+                        Ok::<OpaqueWirePayload, std::convert::Infallible>(p)
+                    })
+                    .await
+            })
+            .await;
+        match wf_res {
             Ok(reply) => Ok(Ok(wire_reply_to_wit_envelope(event_name, dual_codec, reply))),
             Err(err) => Ok(Err(map_wire_dispatch_error(
                 "cordis/event-waterfall-failed",
@@ -2821,17 +2882,18 @@ const CORE_STATUS_OK: i32 = STATUS_OK as i32;
 const CORE_STATUS_INVALID_ARG: i32 = STATUS_INVALID_ARG as i32;
 const CORE_STATUS_INTERNAL: i32 = STATUS_INTERNAL as i32;
 
-fn read_core_mem(
+fn read_core_mem_with_limit(
     memory: &Memory,
     store: &impl wasmtime::AsContext,
     ptr: i32,
     len: i32,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, i32> {
     if len < 0 {
         return Err(CORE_STATUS_INVALID_ARG);
     }
     let size = usize::try_from(len).map_err(|_| CORE_STATUS_INVALID_ARG)?;
-    if size > MAX_HOST_CALL_PAYLOAD_BYTES {
+    if size > max_bytes {
         return Err(CORE_STATUS_INVALID_ARG);
     }
     let start = (ptr as u32) as usize;
@@ -2841,6 +2903,15 @@ fn read_core_mem(
         return Err(CORE_STATUS_INVALID_ARG);
     }
     Ok(data[start..end].to_vec())
+}
+
+fn read_core_mem(
+    memory: &Memory,
+    store: &impl wasmtime::AsContext,
+    ptr: i32,
+    len: i32,
+) -> Result<Vec<u8>, i32> {
+    read_core_mem_with_limit(memory, store, ptr, len, MAX_HOST_CALL_PAYLOAD_BYTES)
 }
 
 fn write_core_mem(
@@ -2859,6 +2930,69 @@ fn write_core_mem(
     }
     data[start..end].copy_from_slice(bytes);
     Ok(())
+}
+
+fn map_codec_service_error_to_wit(err: crate::dual_lane::CodecServiceError) -> WitPluginError {
+    use crate::dual_lane::CodecServiceError;
+    use cordis_core::service::PortableServiceError;
+    match err {
+        CodecServiceError::Service(PortableServiceError::Provider(failure)) => {
+            let status = match failure.code.as_str() {
+                "cordis/abi-mismatch" => WitStatusCode::AbiMismatch,
+                "cordis/permission-denied" | "cordis/capability-denied" => {
+                    WitStatusCode::PermissionDenied
+                }
+                "cordis/not-found" => WitStatusCode::NotFound,
+                "cordis/codec-unsupported" => WitStatusCode::CodecUnsupported,
+                "cordis/invalid-arg" => WitStatusCode::InvalidArg,
+                "cordis/draining" | "cordis/stale-generation" => WitStatusCode::Draining,
+                "cordis/unavailable" => WitStatusCode::Unavailable,
+                "cordis/timeout" => WitStatusCode::Timeout,
+                "cordis/cancelled" => WitStatusCode::Cancelled,
+                "cordis/quota-exceeded" | "cordis/payload-too-large" => {
+                    WitStatusCode::QuotaExceeded
+                }
+                _ => WitStatusCode::Internal,
+            };
+            plugin_err_with_status(status, failure.code, failure.message)
+        }
+        CodecServiceError::Service(PortableServiceError::Unavailable { .. }) => {
+            plugin_err_with_status(WitStatusCode::NotFound, "cordis/not-found", err.to_string())
+        }
+        CodecServiceError::Service(PortableServiceError::ContractMismatch { .. }) => {
+            plugin_err_with_status(
+                WitStatusCode::AbiMismatch,
+                "cordis/contract-mismatch",
+                err.to_string(),
+            )
+        }
+        CodecServiceError::Service(
+            PortableServiceError::StaleGeneration | PortableServiceError::StaleOccurrence { .. },
+        ) => plugin_err_with_status(
+            WitStatusCode::Draining,
+            "cordis/stale-generation",
+            err.to_string(),
+        ),
+        CodecServiceError::Negotiation(_) | CodecServiceError::ResponseCodecMismatch { .. } => {
+            plugin_err_with_status(
+                WitStatusCode::CodecUnsupported,
+                "cordis/codec-unsupported",
+                err.to_string(),
+            )
+        }
+        CodecServiceError::MalformedEnvelope { .. } | CodecServiceError::EncodeFailed { .. } => {
+            plugin_err_with_status(
+                WitStatusCode::InvalidArg,
+                "cordis/invalid-arg",
+                err.to_string(),
+            )
+        }
+        other => plugin_err_with_status(
+            WitStatusCode::Internal,
+            "cordis/service-call-failed",
+            other.to_string(),
+        ),
+    }
 }
 
 fn psf(code: &str, message: impl Into<String>) -> PortableServiceFailure {
@@ -2935,7 +3069,15 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                     // Hold any newly created `OP_PROVIDE_SERVICE` publication until
                     // the reply is successfully written back to guest memory so
                     // reply failures or traps roll back the publication automatically.
-                    let mut pending_publication: Option<RetainedServicePublication> = None;
+                    struct PendingCorePubGuard(Option<RetainedServicePublication>);
+                    impl Drop for PendingCorePubGuard {
+                        fn drop(&mut self) {
+                            if let Some(pub_guard) = self.0.take() {
+                                let _ = pub_guard.remove();
+                            }
+                        }
+                    }
+                    let mut pending_publication = PendingCorePubGuard(None);
 
                     let authority_for_auth = Arc::clone(&authority_ref);
                     let metrics_for_auth = Arc::clone(&metrics_ref);
@@ -3205,18 +3347,30 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                                                 }
 
                                                 let resp_bytes = if status == CORE_STATUS_OK && resp_len_u32 > 0 {
-                                                    match read_core_mem(&live.memory, &live.store, resp_ptr, resp_len) {
+                                                    match read_core_mem_with_limit(
+                                                        &live.memory,
+                                                        &live.store,
+                                                        resp_ptr,
+                                                        resp_len,
+                                                        MAX_PORTABLE_PAYLOAD_BYTES,
+                                                    ) {
                                                         Ok(b) => b,
                                                         Err(_) => {
-                                                            let trapped = free_core_buffers(
+                                                            let mut trapped = free_core_buffers(
                                                                 live,
                                                                 &[(svc_ptr, svc_alloc_len), (req_ptr, req_alloc_len), (out_slots, 8)],
                                                             )
                                                             .await;
+                                                            if !trapped
+                                                                && resp_ptr_u32 != 0
+                                                                && free_core_buffers(live, &[(resp_ptr, resp_len)]).await
+                                                            {
+                                                                trapped = true;
+                                                            }
                                                             return Err((
                                                                 psf(
                                                                     "cordis/wasm-memory",
-                                                                    "out-of-bounds response buffer from Core Wasm",
+                                                                    "out-of-bounds or oversized response buffer from Core Wasm",
                                                                 ),
                                                                 trapped,
                                                             ));
@@ -3283,7 +3437,7 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                                 },
                             )
                             .map_err(|err| crate::c_abi_executor::portable_service_error_to_status(&err))?;
-                            pending_publication = Some(RetainedServicePublication::MultiLane(publication));
+                            pending_publication.0 = Some(RetainedServicePublication::MultiLane(publication));
                             Ok(())
                         },
                     )
@@ -3354,7 +3508,7 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                         }
                     }
 
-                    if let Some(publication) = pending_publication.take() {
+                    if let Some(publication) = pending_publication.0.take() {
                         retained_ref.lock().push(publication);
                     }
                     Ok(CORE_STATUS_OK)
@@ -3395,7 +3549,9 @@ async fn activate_core_wasm_module(
         fn drop(&mut self) {
             if self.armed {
                 let drained = std::mem::take(&mut *self.retained.lock());
-                drop(drained);
+                for pub_guard in drained {
+                    let _ = pub_guard.remove();
+                }
             }
         }
     }
@@ -3486,9 +3642,11 @@ async fn activate_core_wasm_module(
         0
     };
 
-    // Mark the Core Wasm slot active during entry so reentrant self-calls
-    // into services published during activation fail deterministically with
-    // `cordis/wasm-reentrant-call`.
+    // Hold `core_live_slot` across activation so concurrent callers of
+    // services published during `cordis_plugin_entry` wait for activation to
+    // finish instead of observing `None` (false `cordis/wasm-disposed`), while
+    // reentrant self-calls fail deterministically via `with_active_wasm_slot`.
+    let mut core_slot_guard = core_live_slot.lock().await;
     let status = with_active_wasm_slot(
         core_slot_id,
         entry.call_async(&mut store, (cfg_ptr, cfg_len)),
@@ -3521,13 +3679,14 @@ async fn activate_core_wasm_module(
         });
     }
 
-    *core_live_slot.lock().await = Some(CoreWasmLiveStore {
+    *core_slot_guard = Some(CoreWasmLiveStore {
         store,
         memory,
         alloc,
         free,
         service_dispatch,
     });
+    drop(core_slot_guard);
     drain_guard.armed = false;
     Ok(())
 }
@@ -3540,7 +3699,8 @@ pub struct WasmComponentInstance {
     core_linker: Arc<CoreLinker<CoreWasmStoreState>>,
     compiled: CompiledWasmArtifact,
     live_stores: Arc<AtomicUsize>,
-    derived_context_count: Arc<AtomicUsize>,
+    plugin_derived_context_count: Arc<AtomicUsize>,
+    executor_derived_context_count: Arc<AtomicUsize>,
     limits: WasmResourceLimits,
     metrics: Arc<ExecutorMetrics>,
     mirrored_epoch: Arc<AtomicU64>,
@@ -3572,14 +3732,14 @@ impl ForeignInstance for WasmComponentInstance {
         let core_linker = Arc::clone(&self.core_linker);
         let compiled = self.compiled.clone();
         let live_stores = Arc::clone(&self.live_stores);
-        let derived_context_count = Arc::clone(&self.derived_context_count);
+        let plugin_derived_context_count = Arc::clone(&self.plugin_derived_context_count);
+        let executor_derived_context_count = Arc::clone(&self.executor_derived_context_count);
         let mut limits = self.limits.clone();
-        let pooling_mem_err = if matches!(limits.allocation_mode, WasmAllocationMode::Pooling { .. })
-            && let Some(cap) = self.definition.max_memory_bytes
+        let pooling_mem_err = if let Some(cap) = self.definition.max_memory_bytes
             && cap > limits.max_memory_bytes
         {
             Some(WasmLoadError::Engine(format!(
-                "plugin max_memory_bytes ({cap}) exceeds Pooling executor max_memory_bytes ({})",
+                "plugin max_memory_bytes ({cap}) exceeds executor max_memory_bytes ({})",
                 limits.max_memory_bytes
             )))
         } else {
@@ -3639,8 +3799,8 @@ impl ForeignInstance for WasmComponentInstance {
                 CompiledWasmArtifact::Component(component) => component,
             };
 
-            let _exec_permit = execution_semaphore
-                .acquire()
+            let exec_permit = Arc::clone(&execution_semaphore)
+                .acquire_owned()
                 .await
                 .map_err(|_| WasmLoadError::Engine("wasm execution semaphore closed".into()))?;
 
@@ -3688,7 +3848,8 @@ impl ForeignInstance for WasmComponentInstance {
                 open_streams: Arc::clone(&open_streams),
                 stream_cancel: Arc::clone(&stream_cancel),
                 stream_cancelled: Arc::clone(&stream_cancelled),
-                derived_context_count: Arc::clone(&derived_context_count),
+                plugin_derived_context_count: Arc::clone(&plugin_derived_context_count),
+                executor_derived_context_count: Arc::clone(&executor_derived_context_count),
                 live_stores: Arc::clone(&live_stores),
                 limits: limits.clone(),
                 metrics: Arc::clone(&metrics),
@@ -3733,35 +3894,82 @@ impl ForeignInstance for WasmComponentInstance {
                     }
                 })?;
             let perms_raw = descriptor.permissions_json.trim();
-            if !perms_raw.is_empty()
-                && let Ok(serde_json::Value::Array(items)) =
-                    serde_json::from_str::<serde_json::Value>(perms_raw)
-            {
-                for item in items {
-                    let (cap_name, cap_scope) = match item {
-                        serde_json::Value::String(name) => (name, "*".to_owned()),
-                        serde_json::Value::Object(map) => {
-                            let name = map
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_owned();
-                            let scope = map
-                                .get("scope")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("*")
-                                .to_owned();
-                            (name, scope)
+            if !perms_raw.is_empty() {
+                let parsed: serde_json::Value = serde_json::from_str(perms_raw).map_err(|err| {
+                    WasmLoadError::Engine(format!(
+                        "invalid permissions_json in Wasm plugin descriptor: {err}"
+                    ))
+                })?;
+                match parsed {
+                    serde_json::Value::Array(items) => {
+                        for item in items {
+                            let (cap_name, cap_scope) = match item {
+                                serde_json::Value::String(name) if !name.trim().is_empty() => {
+                                    (name, "*".to_owned())
+                                }
+                                serde_json::Value::Object(map) => {
+                                    let Some(name) = map
+                                        .get("name")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                    else {
+                                        return Err(WasmLoadError::Engine(
+                                            "permissions_json object entry missing non-empty `name`".into(),
+                                        ));
+                                    };
+                                    let scope = match map.get("scope") {
+                                        None | Some(serde_json::Value::Null) => "*".to_owned(),
+                                        Some(serde_json::Value::String(s)) => s.clone(),
+                                        Some(_) => {
+                                            return Err(WasmLoadError::Engine(
+                                                "permissions_json `scope` must be a string".into(),
+                                            ));
+                                        }
+                                    };
+                                    (name.to_owned(), scope)
+                                }
+                                _ => {
+                                    return Err(WasmLoadError::Engine(
+                                        "permissions_json array contains invalid capability entry".into(),
+                                    ));
+                                }
+                            };
+                            if store.data().require_capability(&cap_name, &cap_scope).is_err() {
+                                return Err(WasmLoadError::CapabilityDenied {
+                                    name: cap_name,
+                                    scope: cap_scope,
+                                });
+                            }
                         }
-                        _ => continue,
-                    };
-                    if !cap_name.is_empty()
-                        && store.data().require_capability(&cap_name, &cap_scope).is_err()
-                    {
-                        return Err(WasmLoadError::CapabilityDenied {
-                            name: cap_name,
-                            scope: cap_scope,
-                        });
+                    }
+                    serde_json::Value::Object(_) => {
+                        let entitlements: cordis_permissions::PermissionEntitlements =
+                            serde_json::from_value(parsed).map_err(|err| {
+                                WasmLoadError::Engine(format!(
+                                    "invalid PermissionEntitlements object in permissions_json: {err}"
+                                ))
+                            })?;
+                        let required_only = cordis_permissions::PermissionEntitlements {
+                            optional: Vec::new(),
+                            defines: Vec::new(),
+                            ..entitlements
+                        };
+                        let items = store
+                            .data()
+                            .authority
+                            .checker()
+                            .audit_entitlements(&required_only, "en");
+                        if let Some(denied) = items.into_iter().find(|item| !item.granted) {
+                            return Err(WasmLoadError::CapabilityDenied {
+                                name: denied.id,
+                                scope: denied.description,
+                            });
+                        }
+                    }
+                    _ => {
+                        return Err(WasmLoadError::Engine(
+                            "permissions_json must be a JSON array or PermissionEntitlements object".into(),
+                        ));
                     }
                 }
             }
@@ -3775,15 +3983,22 @@ impl ForeignInstance for WasmComponentInstance {
                     realm_key: 0,
                     context: context.clone(),
                     is_root: true,
-                    derived_context_count: Arc::clone(&derived_context_count),
+                    plugin_derived_context_count: Arc::clone(&plugin_derived_context_count),
+                    executor_derived_context_count: Arc::clone(&executor_derived_context_count),
                     codec_cache: Arc::clone(&codec_cache),
                 })
                 .map_err(|e| {
                     WasmLoadError::Engine(format!("failed to allocate root context resource: {e}"))
                 })?;
 
+            // Hold `live_slot` across activation so concurrent callers of
+            // services/events registered during `activate()` wait cleanly
+            // instead of observing `WasmSlotState::Closed`. Reentrant self-calls
+            // are rejected before locking via `with_active_wasm_slot`.
+            let mut live_slot_guard = live_slot.lock().await;
             let slot_id = Arc::as_ptr(&live_slot) as usize;
-            match with_active_wasm_slot(
+            store.data_mut().active_exec_permit = Some(exec_permit);
+            let activate_res = with_active_wasm_slot(
                 slot_id,
                 bindings.cordis_plugin_guest().call_activate(
                     &mut store,
@@ -3792,8 +4007,9 @@ impl ForeignInstance for WasmComponentInstance {
                     &config_bytes,
                 ),
             )
-            .await
-            {
+            .await;
+            store.data_mut().active_exec_permit = None;
+            match activate_res {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
                     return Err(WasmLoadError::PluginFailed {
@@ -3831,7 +4047,8 @@ impl ForeignInstance for WasmComponentInstance {
                     stream_cancel,
                     stream_cancelled,
                     live_stores,
-                    derived_context_count,
+                    plugin_derived_context_count,
+                    executor_derived_context_count,
                     limits,
                     metrics,
                     authority,
@@ -3844,12 +4061,13 @@ impl ForeignInstance for WasmComponentInstance {
                 None
             };
 
-            *live_slot.lock().await = WasmSlotState::Live(WasmLiveStore {
+            *live_slot_guard = WasmSlotState::Live(WasmLiveStore {
                 store,
                 bindings,
                 hibernation_blueprint,
                 last_active: Instant::now(),
             });
+            drop(live_slot_guard);
             {
                 let mut slots = component_slots.lock();
                 slots.retain(|w| w.strong_count() > 0);
@@ -3910,13 +4128,15 @@ impl ForeignInstance for WasmComponentInstance {
                 }
             }
             if let WasmSlotState::Live(mut live) = slot_state {
-                let _exec_permit = self.execution_semaphore.acquire().await.ok();
+                live.store.data_mut().active_exec_permit =
+                    Arc::clone(&self.execution_semaphore).acquire_owned().await.ok();
                 if let Err(err) = refill_store_quotas(
                     &mut live.store,
                     &self.limits,
                     &self.mirrored_epoch,
                     self.soft_yield_ticks,
                 ) {
+                    live.store.data_mut().active_exec_permit = None;
                     cleanup_err.push("wasm.dispose.quota", err.to_string());
                 } else {
                     match live
@@ -4441,16 +4661,12 @@ impl WasmtimeExecutor {
             };
             if let WasmSlotState::Live(ref mut live) = *state
                 && live.last_active.elapsed() >= min_idle
+                && live
+                    .hibernation_blueprint
+                    .as_ref()
+                    .is_some_and(|bp| bp.open_streams.lock().is_empty())
                 && let Some(bp) = live.hibernation_blueprint.take()
             {
-                let streams: Vec<(u64, u64)> = {
-                    let mut open = bp.open_streams.lock();
-                    std::mem::take(&mut *open)
-                };
-                for (tx, rx) in streams {
-                    let _ = bp.stream_registry.close(tx);
-                    let _ = bp.stream_registry.close(rx);
-                }
                 bp.codec_cache.clear();
                 *state = WasmSlotState::Hibernated(bp);
                 evicted += 1;
@@ -4518,14 +4734,11 @@ impl PluginExecutor for WasmtimeExecutor {
 
     fn prepare(&self, config: Self::Config) -> Result<Self::Definition, Self::Error> {
         let _kind = detect_wasm_artifact_kind(&config.wasm_bytes)?;
-        if matches!(
-            self.limits.allocation_mode,
-            WasmAllocationMode::Pooling { .. }
-        ) && let Some(cap) = config.max_memory_bytes
+        if let Some(cap) = config.max_memory_bytes
             && cap > self.limits.max_memory_bytes
         {
             return Err(WasmLoadError::Engine(format!(
-                "plugin max_memory_bytes ({cap}) exceeds Pooling executor max_memory_bytes ({})",
+                "plugin max_memory_bytes ({cap}) exceeds executor max_memory_bytes ({})",
                 self.limits.max_memory_bytes
             )));
         }
@@ -4563,7 +4776,8 @@ impl PluginExecutor for WasmtimeExecutor {
                 core_linker: Arc::clone(&executor.core_linker),
                 compiled,
                 live_stores: Arc::clone(&executor.live_stores),
-                derived_context_count: Arc::clone(&executor.derived_context_count),
+                plugin_derived_context_count: Arc::new(AtomicUsize::new(0)),
+                executor_derived_context_count: Arc::clone(&executor.derived_context_count),
                 limits: executor.limits.clone(),
                 metrics: Arc::clone(&executor.metrics),
                 mirrored_epoch: Arc::clone(&executor.mirrored_epoch),

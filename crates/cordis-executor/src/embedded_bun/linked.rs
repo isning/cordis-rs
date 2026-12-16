@@ -295,9 +295,8 @@ impl Domain {
             .as_ref()
             .ok_or(Error::Unavailable)?
             .send(Box::new(move |vm| {
-                if !reply.is_closed() {
-                    let _ = reply.send(job(vm));
-                }
+                let outcome = job(vm);
+                let _ = reply.send(outcome);
             }))
             .map_err(|_| Error::Unavailable)?;
         if let Some(wake) = &self.wake {

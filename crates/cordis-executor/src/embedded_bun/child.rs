@@ -50,7 +50,7 @@ struct Activation {
     status: ActivationStatus,
     waiter: Option<extern "C" fn(i32, i32)>,
     apply: Option<oneshot::Sender<bool>>,
-    ready_waiter: Option<extern "C" fn(i32, i32)>,
+    ready_waiters: Vec<extern "C" fn(i32, i32)>,
     dispose_waiter: Option<extern "C" fn(i32, i32)>,
 }
 
@@ -79,7 +79,7 @@ impl BunChild {
                 status: ActivationStatus::PendingAdmission,
                 waiter: None,
                 apply: None,
-                ready_waiter: None,
+                ready_waiters: Vec::new(),
                 dispose_waiter: None,
             }),
             handle_changed: Notify::new(),
@@ -357,13 +357,13 @@ impl BunChild {
     }
 
     pub(super) fn set_ready_waiter(&self, waiter: extern "C" fn(i32, i32)) {
-        self.state.lock().ready_waiter = Some(waiter);
+        self.state.lock().ready_waiters.push(waiter);
     }
 
     pub(super) fn settle_ready(&self, id: i32, status: i32) {
-        let waiter = self.state.lock().ready_waiter.take();
-        // Unlock before invoking external C callback (`AP-35`).
-        if let Some(waiter) = waiter {
+        let waiters = std::mem::take(&mut self.state.lock().ready_waiters);
+        // Unlock before invoking external C callbacks (`AP-35`).
+        for waiter in waiters {
             waiter(id, status);
         }
     }
@@ -424,7 +424,7 @@ impl BunChild {
             state.detached = true;
             state.restarting = false;
             state.waiter = None;
-            state.ready_waiter = None;
+            state.ready_waiters.clear();
             state.dispose_waiter = None;
             (state.apply.take(), stored.take())
         };

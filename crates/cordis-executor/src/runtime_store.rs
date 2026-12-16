@@ -165,8 +165,16 @@ impl RuntimeStore {
     /// Creates a [`RuntimeStore`] rooted at `root` with no auto-fetch backend (fail-closed).
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        let abs_root = if root.is_absolute() {
+            root
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(root)
+        } else {
+            root
+        };
         Self {
-            inner: cordis_bundle::runtime_store::RuntimeStore::new(root),
+            inner: cordis_bundle::runtime_store::RuntimeStore::new(abs_root),
             preloaded: Mutex::new(HashMap::new()),
         }
     }
@@ -261,9 +269,22 @@ impl RuntimeStore {
         Ok(arc)
     }
 
-    /// Sweeps unreferenced runtime directories under `<root>/runtimes/`.
+    /// Sweeps unreferenced runtime directories under `<root>/runtimes/`, preserving
+    /// any runtime currently pinned by a live [`PreloadedRuntime`] handle.
     pub fn gc(&self, referenced_hashes: &HashSet<String>) -> Result<GcReport, RuntimeStoreError> {
-        Ok(self.inner.gc(referenced_hashes)?)
+        let mut effective = referenced_hashes.clone();
+        {
+            let mut cache = self.preloaded.lock();
+            cache.retain(|_, weak| {
+                if let Some(rt) = weak.upgrade() {
+                    effective.insert(format!("{}/{}", rt.abi_hash, rt.bundle_sha256));
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        Ok(self.inner.gc(&effective)?)
     }
 }
 

@@ -340,6 +340,20 @@ async fn dual_hash_runtime_coexistence_and_cross_plugin_abi_owned_bytes_rpc() {
     assert_ne!(preloaded_a.bundle_sha256(), preloaded_b.bundle_sha256());
 
     let shared_abi_table = Arc::new(NativeAbiTable::new());
+    let mk_auth = |id: &str| {
+        let grant = cordis_permissions::PermissionGrant::compile(
+            id,
+            &cordis_permissions::PermissionEntitlements::default(),
+            None,
+            &cordis_permissions::PermissionPolicyConfig {
+                preset: cordis_permissions::PermissionPreset::Standard,
+                ..Default::default()
+            },
+            cordis_permissions::ContainerDirs::new("", "", ""),
+        )
+        .expect("compile standard test authority");
+        Arc::new(cordis_permissions::PluginAuthority::from_grant(grant))
+    };
     let provider_exec = Arc::new(
         StabbyExecutor::load_with_runtime(
             provider_so_path(),
@@ -347,7 +361,8 @@ async fn dual_hash_runtime_coexistence_and_cross_plugin_abi_owned_bytes_rpc() {
             Arc::clone(&preloaded_a),
         )
         .expect("load provider cdylib with runtime A")
-        .with_native_abi_table(Arc::clone(&shared_abi_table)),
+        .with_native_abi_table(Arc::clone(&shared_abi_table))
+        .with_authority(mk_auth("s2.provider")),
     );
     let consumer_exec = Arc::new(
         StabbyExecutor::load_with_runtime(
@@ -356,7 +371,8 @@ async fn dual_hash_runtime_coexistence_and_cross_plugin_abi_owned_bytes_rpc() {
             Arc::clone(&preloaded_b),
         )
         .expect("load consumer cdylib with runtime B")
-        .with_native_abi_table(shared_abi_table),
+        .with_native_abi_table(shared_abi_table)
+        .with_authority(mk_auth("s2.consumer")),
     );
 
     assert_eq!(

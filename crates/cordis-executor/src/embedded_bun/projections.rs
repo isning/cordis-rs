@@ -173,6 +173,12 @@ pub struct WorkerProjections {
     listeners: Mutex<ListenerIndex>,
 }
 
+impl Drop for WorkerProjections {
+    fn drop(&mut self) {
+        self.interrupt();
+    }
+}
+
 #[derive(Default)]
 struct EffectIndex {
     by_token: BTreeMap<i32, (i32, u32, EffectRegistration)>,
@@ -589,8 +595,14 @@ impl WorkerProjections {
                     child.set_ready_waiter(waiter);
                     child.clone()
                 };
+                let table = Arc::downgrade(&table);
                 cordis_core::__internal::detach_completion(async move {
-                    child.settle_ready(id, child.ready().await);
+                    let status = child.ready().await;
+                    if let Some(table) = table.upgrade()
+                        && !table.interrupted.load(Ordering::Acquire)
+                    {
+                        child.settle_ready(id, status);
+                    }
                 });
                 1
             })
@@ -610,10 +622,13 @@ impl WorkerProjections {
                 let Some(handle) = child.begin_restart() else {
                     return 0;
                 };
+                let table = Arc::downgrade(&table);
                 cordis_core::__internal::detach_completion(async move {
-                    match handle.restart().await {
-                        Ok(()) => child.settle_restart(id, true),
-                        Err(_) => child.settle_restart(id, false),
+                    let ok = handle.restart().await.is_ok();
+                    if let Some(table) = table.upgrade()
+                        && !table.interrupted.load(Ordering::Acquire)
+                    {
+                        child.settle_restart(id, ok);
                     }
                 });
                 1
@@ -644,13 +659,15 @@ impl WorkerProjections {
                 let table = Arc::downgrade(&table);
                 cordis_core::__internal::detach_completion(async move {
                     let disposed = child.dispose().await;
-                    if disposed && let Some(table) = table.upgrade() {
-                        let was_present = table.children.lock().remove(&id).is_some();
-                        if was_present && !table.interrupted.load(Ordering::Acquire) {
-                            child.settle_disposal(id, true);
+                    if let Some(table) = table.upgrade() {
+                        if disposed {
+                            let was_present = table.children.lock().remove(&id).is_some();
+                            if was_present && !table.interrupted.load(Ordering::Acquire) {
+                                child.settle_disposal(id, true);
+                            }
+                        } else if !table.interrupted.load(Ordering::Acquire) {
+                            child.settle_disposal(id, false);
                         }
-                    } else {
-                        child.settle_disposal(id, disposed);
                     }
                 });
                 1
@@ -993,11 +1010,11 @@ impl WorkerProjections {
                 let Some((root, identity)) = table.registry.lock().get(&token).copied() else {
                     return 0;
                 };
-                let Ok(context) = table.context(Self::root_event_anchor(root)) else {
+                if !table.registry_members(root, identity).is_empty() {
                     return 0;
-                };
-                if context.registry_identity_referenced(identity)
-                    || !table.registry_members(root, identity).is_empty()
+                }
+                if let Ok(context) = table.context(Self::root_event_anchor(root))
+                    && context.registry_identity_referenced(identity)
                 {
                     return 0;
                 }
@@ -1683,17 +1700,47 @@ impl Drop for Projection {
             let mut contexts = self.owner.contexts.lock();
             let retired = contexts.remove(&self.id);
             if let Some(ref retired) = retired {
-                let keep_fiber = contexts.values().any(|c| {
-                    c.fiber_id == retired.fiber_id || c.root_fiber_id == retired.fiber_id
-                });
-                let keep_root = contexts.values().any(|c| {
+                let has_root_context = contexts.values().any(|c| {
                     c.fiber_id == retired.root_fiber_id || c.root_fiber_id == retired.root_fiber_id
                 });
+                let has_root_children = self
+                    .owner
+                    .children
+                    .lock()
+                    .values()
+                    .any(|child| child.root == retired.root);
+                if !has_root_context && !has_root_children {
+                    self.owner
+                        .registry
+                        .lock()
+                        .retain(|_, (r, _)| *r != retired.root);
+                    self.owner
+                        .realms
+                        .lock()
+                        .retain(|(r, _), _| *r != retired.root);
+                }
+                let root_still_pinned = has_root_context
+                    || has_root_children
+                    || self
+                        .owner
+                        .registry
+                        .lock()
+                        .values()
+                        .any(|(r, _)| *r == retired.root)
+                    || self
+                        .owner
+                        .realms
+                        .lock()
+                        .keys()
+                        .any(|(r, _)| *r == retired.root);
+                let keep_fiber = contexts.values().any(|c| {
+                    c.fiber_id == retired.fiber_id || c.root_fiber_id == retired.fiber_id
+                }) || (retired.fiber_id == retired.root_fiber_id && root_still_pinned);
                 let mut ids = self.owner.fiber_ids.lock();
                 if !keep_fiber {
                     ids.remove(&retired.fiber_id);
                 }
-                if !keep_root && retired.root_fiber_id != retired.fiber_id {
+                if !root_still_pinned && retired.root_fiber_id != retired.fiber_id {
                     ids.remove(&retired.root_fiber_id);
                 }
             }

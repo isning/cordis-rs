@@ -257,12 +257,8 @@ fn open_platform_plugin_library(
 ) -> Result<libloading::Library, String> {
     #[cfg(target_os = "linux")]
     {
-        if use_shared_runtime_flags {
-            return crate::runtime_store::dlopen_rtld_local(staged_path)
-                .map_err(|err| err.to_string());
-        }
-        // SAFETY: Caller validates exported ABI entry symbols immediately after load.
-        unsafe { libloading::Library::new(staged_path) }.map_err(|err| err.to_string())
+        let _ = use_shared_runtime_flags;
+        crate::runtime_store::dlopen_rtld_local(staged_path).map_err(|err| err.to_string())
     }
     #[cfg(target_os = "windows")]
     {
@@ -840,6 +836,10 @@ impl ForeignInstance for StabbyInstance {
                 realm_id: 0,
                 _realm_cache_guard: None,
                 lib_keepalive_registered: Arc::new(Mutex::new(false)),
+                effect_count: Arc::new(AtomicUsize::new(0)),
+                spawned_task_count: Arc::new(AtomicUsize::new(0)),
+                derived_context_count: Arc::new(AtomicUsize::new(0)),
+                is_derived: false,
                 _library: Arc::clone(&library),
             });
 
@@ -896,7 +896,15 @@ impl ForeignInstance for StabbyInstance {
             let mut failures = Vec::new();
             for (pub_id, guard) in drained {
                 if let Err(err) = guard.remove() {
-                    failures.push(format!("pub_id={pub_id}: {err}"));
+                    // Core's LIFO disposal may already have withdrawn this publication
+                    // or closed the generation before `close()` runs — treat that as idempotent.
+                    let benign = err.contains("stale publication")
+                        || err.contains("mutation closed")
+                        || err.contains("StalePublication")
+                        || err.contains("MutationClosed");
+                    if !benign {
+                        failures.push(format!("pub_id={pub_id}: {err}"));
+                    }
                 }
             }
             drop(self.library);
@@ -989,12 +997,36 @@ struct StabbyHostBridge {
     realm_id: u64,
     _realm_cache_guard: Option<Arc<RealmCacheGuard>>,
     lib_keepalive_registered: Arc<Mutex<bool>>,
+    effect_count: Arc<AtomicUsize>,
+    spawned_task_count: Arc<AtomicUsize>,
+    derived_context_count: Arc<AtomicUsize>,
+    is_derived: bool,
     // Keep the loaded cdylib alive until after all retained publications drop.
     _library: Arc<StabbyLoadedLibrary>,
 }
 
+impl Drop for StabbyHostBridge {
+    fn drop(&mut self) {
+        if self.is_derived {
+            self.derived_context_count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 impl StabbyHostBridge {
-    fn derive_child(&self, context: ForeignContext, new_realm: bool) -> Arc<Self> {
+    fn derive_child(&self, context: ForeignContext, new_realm: bool) -> Result<Arc<Self>, AbiError> {
+        let prev = self
+            .derived_context_count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                (c < MAX_HOST_HANDLES_PER_PLUGIN).then_some(c + 1)
+            });
+        if prev.is_err() {
+            return Err(AbiError::new(
+                AbiStatusCode::QuotaExceeded,
+                "cordis/resource-exhausted",
+                format!("derived context limit of {MAX_HOST_HANDLES_PER_PLUGIN} reached"),
+            ));
+        }
         let (realm_id, realm_cache_guard) = if new_realm {
             let id = self.next_realm_id.fetch_add(1, Ordering::Relaxed);
             (
@@ -1007,7 +1039,7 @@ impl StabbyHostBridge {
         } else {
             (self.realm_id, self._realm_cache_guard.clone())
         };
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             context,
             scope: self.scope.clone(),
             native_abi_table: Arc::clone(&self.native_abi_table),
@@ -1023,8 +1055,12 @@ impl StabbyHostBridge {
             realm_id,
             _realm_cache_guard: realm_cache_guard,
             lib_keepalive_registered: Arc::clone(&self.lib_keepalive_registered),
+            effect_count: Arc::clone(&self.effect_count),
+            spawned_task_count: Arc::clone(&self.spawned_task_count),
+            derived_context_count: Arc::clone(&self.derived_context_count),
+            is_derived: true,
             _library: Arc::clone(&self._library),
-        })
+        }))
     }
 
     fn ensure_library_keepalive(&self) -> Result<(), ()> {
@@ -1580,6 +1616,54 @@ fn build_portable_endpoint_for_ffi(
     })
 }
 
+fn map_codec_service_error(err: CodecServiceError) -> AbiError {
+    match err {
+        CodecServiceError::Service(cordis_core::service::PortableServiceError::Provider(failure)) => {
+            let status = match failure.code.as_str() {
+                "cordis/abi-mismatch" => AbiStatusCode::AbiMismatch,
+                "cordis/permission-denied" | "cordis/capability-denied" => AbiStatusCode::PermissionDenied,
+                "cordis/not-found" => AbiStatusCode::NotFound,
+                "cordis/codec-unsupported" => AbiStatusCode::CodecUnsupported,
+                "cordis/invalid-arg" => AbiStatusCode::InvalidArg,
+                "cordis/draining" | "cordis/stale-generation" => AbiStatusCode::Draining,
+                "cordis/unavailable" => AbiStatusCode::Unavailable,
+                "cordis/timeout" => AbiStatusCode::Timeout,
+                "cordis/cancelled" => AbiStatusCode::Cancelled,
+                "cordis/quota-exceeded" | "cordis/payload-too-large" => AbiStatusCode::QuotaExceeded,
+                _ => AbiStatusCode::Internal,
+            };
+            AbiError::new(status, failure.code, failure.message)
+        }
+        CodecServiceError::Service(cordis_core::service::PortableServiceError::Unavailable { .. }) => {
+            AbiError::not_found(err.to_string())
+        }
+        CodecServiceError::Service(cordis_core::service::PortableServiceError::ContractMismatch { .. }) => {
+            AbiError::new(AbiStatusCode::AbiMismatch, "cordis/contract-mismatch", err.to_string())
+        }
+        CodecServiceError::Service(
+            cordis_core::service::PortableServiceError::StaleGeneration
+            | cordis_core::service::PortableServiceError::StaleOccurrence { .. },
+        ) => AbiError::new(
+            AbiStatusCode::Draining,
+            "cordis/stale-generation",
+            err.to_string(),
+        ),
+        CodecServiceError::Negotiation(_)
+        | CodecServiceError::ResponseCodecMismatch { .. } => AbiError::new(
+            AbiStatusCode::CodecUnsupported,
+            "cordis/codec-unsupported",
+            err.to_string(),
+        ),
+        CodecServiceError::MalformedEnvelope { .. }
+        | CodecServiceError::EncodeFailed { .. } => AbiError::new(
+            AbiStatusCode::InvalidArg,
+            "cordis/invalid-arg",
+            err.to_string(),
+        ),
+        other => AbiError::new(AbiStatusCode::Internal, "cordis/service-call", other.to_string()),
+    }
+}
+
 impl NativeBridgeOps for RuntimeNativeBridge {
     fn provide_service(
         &self,
@@ -1734,18 +1818,7 @@ impl NativeBridgeOps for RuntimeNativeBridge {
                     WireCodec::from(negotiated),
                     AbiBytes::from_vec(resp_bytes),
                 )),
-                Err(CodecServiceError::Service(
-                    cordis_core::service::PortableServiceError::Provider(failure),
-                )) if failure.code == "cordis/abi-mismatch" => AbiOutcome::Err(AbiError::new(
-                    AbiStatusCode::AbiMismatch,
-                    failure.code,
-                    failure.message,
-                )),
-                Err(err) => AbiOutcome::Err(AbiError::new(
-                    AbiStatusCode::Internal,
-                    "cordis/service-call",
-                    err.to_string(),
-                )),
+                Err(err) => AbiOutcome::Err(map_codec_service_error(err)),
             }
         })
     }
@@ -2070,6 +2143,19 @@ extern "C" fn host_register_effect(
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
             return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
+        if bridge
+            .effect_count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                (c < MAX_HOST_HANDLES_PER_PLUGIN).then_some(c + 1)
+            })
+            .is_err()
+        {
+            return AbiOutcome::Err(AbiError::new(
+                AbiStatusCode::QuotaExceeded,
+                "cordis/resource-exhausted",
+                format!("cleanup effect limit of {MAX_HOST_HANDLES_PER_PLUGIN} reached"),
+            ));
+        }
         let send_cleanup = SendCleanup {
             cleanup,
             state,
@@ -2099,6 +2185,19 @@ extern "C" fn host_register_async_effect(
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
             return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
+        if bridge
+            .effect_count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                (c < MAX_HOST_HANDLES_PER_PLUGIN).then_some(c + 1)
+            })
+            .is_err()
+        {
+            return AbiOutcome::Err(AbiError::new(
+                AbiStatusCode::QuotaExceeded,
+                "cordis/resource-exhausted",
+                format!("cleanup effect limit of {MAX_HOST_HANDLES_PER_PLUGIN} reached"),
+            ));
+        }
         let async_state = AsyncCleanupState {
             cleanup,
             state,
@@ -2150,8 +2249,28 @@ extern "C" fn host_spawn_task(host_data: *mut c_void, future: AbiFuture<()>) -> 
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
             return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
+        if bridge
+            .spawned_task_count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                (c < MAX_HOST_HANDLES_PER_PLUGIN).then_some(c + 1)
+            })
+            .is_err()
+        {
+            return AbiOutcome::Err(AbiError::new(
+                AbiStatusCode::QuotaExceeded,
+                "cordis/resource-exhausted",
+                format!("spawned task limit of {MAX_HOST_HANDLES_PER_PLUGIN} reached"),
+            ));
+        }
+        struct TaskSlotGuard(Arc<AtomicUsize>);
+        impl Drop for TaskSlotGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
         struct LibraryPinnedTask {
             future: std::pin::Pin<Box<PanicSafeFuture<AbiFuture<()>>>>,
+            _slot: TaskSlotGuard,
             _library: Arc<StabbyLoadedLibrary>,
         }
         impl std::future::Future for LibraryPinnedTask {
@@ -2168,6 +2287,7 @@ extern "C" fn host_spawn_task(host_data: *mut c_void, future: AbiFuture<()>) -> 
         }
         let task_future = LibraryPinnedTask {
             future: Box::pin(PanicSafeFuture::new(BoundaryPhase::FuturePoll, future)),
+            _slot: TaskSlotGuard(Arc::clone(&bridge.spawned_task_count)),
             _library: Arc::clone(&bridge._library),
         };
         match bridge.scope.spawn_task(task_future) {
@@ -2300,11 +2420,21 @@ extern "C" fn host_provide_service(
         {
             Ok(publication) => {
                 let committed = staged_native.map(|s| s.commit());
+                let guard = MultiLanePublicationGuard::new(publication, committed);
+                let mut pubs = bridge.publications.lock();
+                if pubs.len() >= MAX_HOST_HANDLES_PER_PLUGIN {
+                    drop(pubs);
+                    let _ = guard.remove();
+                    return AbiOutcome::Err(AbiError::new(
+                        AbiStatusCode::QuotaExceeded,
+                        "cordis/resource-exhausted",
+                        format!(
+                            "service publication table reached limit of {MAX_HOST_HANDLES_PER_PLUGIN}"
+                        ),
+                    ));
+                }
                 let pub_id = bridge.next_pub_id.fetch_add(1, Ordering::Relaxed);
-                bridge
-                    .publications
-                    .lock()
-                    .insert(pub_id, MultiLanePublicationGuard::new(publication, committed));
+                pubs.insert(pub_id, guard);
                 AbiOutcome::Ok(pub_id)
             }
             Err(err) => AbiOutcome::Err(AbiError::new(
@@ -2459,18 +2589,7 @@ extern "C" fn host_call_portable_service(
                     codec,
                     AbiBytes::from_vec(resp_bytes),
                 )),
-                Err(CodecServiceError::Service(
-                    cordis_core::service::PortableServiceError::Provider(failure),
-                )) if failure.code == "cordis/abi-mismatch" => AbiOutcome::Err(AbiError::new(
-                    AbiStatusCode::AbiMismatch,
-                    failure.code,
-                    failure.message,
-                )),
-                Err(err) => AbiOutcome::Err(AbiError::new(
-                    AbiStatusCode::Internal,
-                    "cordis/service-call",
-                    err.to_string(),
-                )),
+                Err(err) => AbiOutcome::Err(map_codec_service_error(err)),
             }
         })
     }))
@@ -2893,8 +3012,10 @@ extern "C" fn host_with_isolated_service(
             .with_isolated_service(ServiceName::from(name.as_str().to_owned()))
         {
             Ok(child_ctx) => {
-                let child_bridge = bridge.derive_child(child_ctx, true);
-                AbiOutcome::Ok(Arc::into_raw(child_bridge) as *mut c_void)
+                match bridge.derive_child(child_ctx, true) {
+                    Ok(child_bridge) => AbiOutcome::Ok(Arc::into_raw(child_bridge) as *mut c_void),
+                    Err(err) => AbiOutcome::Err(err),
+                }
             }
             Err(_) => AbiOutcome::Err(AbiError::unavailable("plugin generation is closed")),
         }
@@ -2927,8 +3048,10 @@ extern "C" fn host_with_service_realms(
 
         match bridge.context.with_service_realms(resolved) {
             Ok(Ok(child_ctx)) => {
-                let child_bridge = bridge.derive_child(child_ctx, true);
-                AbiOutcome::Ok(Arc::into_raw(child_bridge) as *mut c_void)
+                match bridge.derive_child(child_ctx, true) {
+                    Ok(child_bridge) => AbiOutcome::Ok(Arc::into_raw(child_bridge) as *mut c_void),
+                    Err(err) => AbiOutcome::Err(err),
+                }
             }
             Ok(Err(err)) => AbiOutcome::Err(AbiError::new(
                 AbiStatusCode::InvalidArg,
@@ -2968,8 +3091,10 @@ extern "C" fn host_with_child_scope(host_data: *mut c_void) -> AbiOutcome<*mut c
         };
         match bridge.context.with_child_scope() {
             Ok(child_ctx) => {
-                let child_bridge = bridge.derive_child(child_ctx, false);
-                AbiOutcome::Ok(Arc::into_raw(child_bridge) as *mut c_void)
+                match bridge.derive_child(child_ctx, false) {
+                    Ok(child_bridge) => AbiOutcome::Ok(Arc::into_raw(child_bridge) as *mut c_void),
+                    Err(err) => AbiOutcome::Err(err),
+                }
             }
             Err(_) => AbiOutcome::Err(AbiError::unavailable("plugin generation is closed")),
         }
@@ -3261,6 +3386,9 @@ extern "C" fn host_stream_close(host_data: *mut c_void, handle: u64) -> AbiOutco
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
             return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
+        if bridge.context.validate().is_err() {
+            return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
+        }
         let Ok(registry) = HostStreamRegistry::for_context(&bridge.context) else {
             return AbiOutcome::Err(AbiError::unavailable("stream registry unavailable"));
         };
@@ -3427,6 +3555,10 @@ mod tests {
             realm_id: 0,
             _realm_cache_guard: None,
             lib_keepalive_registered: Arc::new(Mutex::new(false)),
+            effect_count: Arc::new(AtomicUsize::new(0)),
+            spawned_task_count: Arc::new(AtomicUsize::new(0)),
+            derived_context_count: Arc::new(AtomicUsize::new(0)),
+            is_derived: false,
             _library: dummy_library,
         })
     }
