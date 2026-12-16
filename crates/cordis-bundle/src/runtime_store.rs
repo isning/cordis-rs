@@ -676,6 +676,28 @@ impl RuntimeStore {
 
         verify_staged_dir(guard.path(), deps, self.max_fetch_bytes)?;
 
+        // Serialize commit and stale-directory recovery per (abi_hash, bundle_sha256)
+        // across threads and processes via an exclusive advisory lock file outside `runtimes/`.
+        let locks_dir = self.root.join(".locks");
+        fs::create_dir_all(&locks_dir)?;
+        let lock_path = locks_dir.join(format!(
+            "{}-{}.lock",
+            deps.abi_hash,
+            deps.bundle_sha256.as_hex()
+        ));
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock_file.lock()?;
+        let _lock_guard = lock_file;
+
+        if self.is_installed_complete(deps)? {
+            return Ok(target_dir);
+        }
+
         match fs::rename(guard.path(), &target_dir) {
             Ok(()) => {
                 guard.disarm();
@@ -686,19 +708,23 @@ impl RuntimeStore {
                     return Ok(target_dir);
                 }
                 // Recover from an incomplete/corrupted pre-existing target directory
-                // (e.g. crashed prior install) by quarantining it out of the way and retrying once.
-                if target_dir.exists() {
-                    static STALE_SEQ: std::sync::atomic::AtomicU64 =
-                        std::sync::atomic::AtomicU64::new(1);
-                    let stale_dir = target_dir.with_file_name(format!(
-                        ".stale-{}-{}",
-                        std::process::id(),
-                        STALE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    ));
-                    if fs::rename(&target_dir, &stale_dir).is_ok() {
-                        let _ = fs::remove_dir_all(&stale_dir);
+                // (or dangling symlink) under the per-bundle lock and retry once.
+                if let Ok(meta) = fs::symlink_metadata(&target_dir) {
+                    if meta.file_type().is_symlink() || meta.is_file() {
+                        let _ = fs::remove_file(&target_dir);
                     } else {
-                        let _ = fs::remove_dir_all(&target_dir);
+                        static STALE_SEQ: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(1);
+                        let stale_dir = target_dir.with_file_name(format!(
+                            ".stale-{}-{}",
+                            std::process::id(),
+                            STALE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        ));
+                        if fs::rename(&target_dir, &stale_dir).is_ok() {
+                            let _ = fs::remove_dir_all(&stale_dir);
+                        } else {
+                            let _ = fs::remove_dir_all(&target_dir);
+                        }
                     }
                     match fs::rename(guard.path(), &target_dir) {
                         Ok(()) => {

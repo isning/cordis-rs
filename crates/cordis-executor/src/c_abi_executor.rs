@@ -901,6 +901,8 @@ impl ForeignInstance for CAbiInstance {
             }
             loop {
                 let notified = self.in_flight_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if self.in_flight_calls.load(Ordering::Acquire) == 0 {
                     break;
                 }

@@ -346,8 +346,13 @@ impl LocalMirrorFetcher {
             let strip_verbatim = |path: &Path| -> PathBuf {
                 #[cfg(windows)]
                 {
-                    if let Some(s) = path.to_str().and_then(|s| s.strip_prefix(r"\?")) {
-                        return PathBuf::from(s);
+                    if let Some(s) = path.to_str() {
+                        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                            return PathBuf::from(format!(r"\\{unc}"));
+                        }
+                        if let Some(rest) = s.strip_prefix(r"\\?\") {
+                            return PathBuf::from(rest);
+                        }
                     }
                 }
                 path.to_path_buf()

@@ -733,7 +733,9 @@ fn compile_rust_artifact(
             // Pass `--target` for cross-compilation (CLI1) AND whenever RUSTC_WRAPPER
             // is active so Cargo tags target crates with `--target` while omitting it
             // for host build scripts, proc-macros, and their rlib dependencies (CLI4).
-            if target_triple.as_str() != host_triple.as_str() || wrapper_cfg.is_some() {
+            let used_target_flag =
+                target_triple.as_str() != host_triple.as_str() || wrapper_cfg.is_some();
+            if used_target_flag {
                 cmd.args(["--target", target_triple.as_str()]);
             }
             if let Some(wcfg) = wrapper_cfg {
@@ -761,7 +763,7 @@ fn compile_rust_artifact(
                 if !status.success() {
                     return Err(format!("cargo build failed with status {status}"));
                 }
-                return locate_built_artifact(project_dir, manifest, target, target_triple, release);
+                return locate_built_artifact(project_dir, manifest, target, target_triple, release, true);
             }
         }
     }
@@ -772,7 +774,18 @@ fn compile_rust_artifact(
     if !status.success() {
         return Err(format!("cargo build failed with status {status}"));
     }
-    locate_built_artifact(project_dir, manifest, target, target_triple, release)
+    let used_target_flag = match target {
+        ArtifactKind::Wasm => true,
+        ArtifactKind::Native => target_triple.as_str() != host_triple.as_str() || wrapper_cfg.is_some(),
+    };
+    locate_built_artifact(
+        project_dir,
+        manifest,
+        target,
+        target_triple,
+        release,
+        used_target_flag,
+    )
 }
 
 fn locate_built_artifact(
@@ -781,6 +794,7 @@ fn locate_built_artifact(
     target: ArtifactKind,
     target_triple: &TargetTriple,
     release: bool,
+    used_target_flag: bool,
 ) -> Result<PathBuf, String> {
     let profile_dir = if release { "release" } else { "debug" };
     let (_, stem) = crate::cmd::derive_rust_pkg_and_crate_name(&manifest.plugin_id);
@@ -792,18 +806,25 @@ fn locate_built_artifact(
             .join(format!("{stem}.wasm")),
         ArtifactKind::Native => {
             let (prefix, ext) = native_lib_affixes(target_triple.as_str());
-            let mut p = project_dir
+            let filename = format!("{prefix}{stem}.{ext}");
+            let target_path = project_dir
                 .join("target")
                 .join(target_triple.as_str())
                 .join(profile_dir)
-                .join(format!("{prefix}{stem}.{ext}"));
-            if !p.is_file() {
-                p = project_dir
+                .join(&filename);
+            if used_target_flag {
+                target_path
+            } else {
+                let host_path = project_dir
                     .join("target")
                     .join(profile_dir)
-                    .join(format!("{prefix}{stem}.{ext}"));
+                    .join(&filename);
+                if host_path.is_file() {
+                    host_path
+                } else {
+                    target_path
+                }
             }
-            p
         }
     };
     if !candidate.is_file() {

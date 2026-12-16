@@ -277,7 +277,7 @@ impl RuntimeStore {
             let mut cache = self.preloaded.lock();
             cache.retain(|_, weak| {
                 if let Some(rt) = weak.upgrade() {
-                    effective.insert(format!("{}/{}", rt.abi_hash, rt.bundle_sha256));
+                    effective.insert(format!("{}/{}", rt.abi_hash, rt.bundle_sha256.as_hex()));
                     true
                 } else {
                     false

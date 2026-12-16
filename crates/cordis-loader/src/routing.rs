@@ -736,13 +736,17 @@ pub struct HostRuntimeEnv {
     runtime_store: RwLock<Option<Arc<RuntimeStore>>>,
     permission_config: RwLock<Option<PermissionStoreConfig>>,
     #[cfg(all(feature = "embedded-bun", target_os = "linux"))]
-    embedded_bun_domain: RwLock<
-        Option<Arc<cordis_executor::LazyRuntimeDomain<cordis_executor::embedded_bun::Domain>>>,
-    >,
+    embedded_bun_domain: RwLock<Option<EmbeddedBunDomainConfig>>,
     js_domains_started: AtomicUsize,
 }
 
 type PermissionStoreConfig = (Arc<RwLock<HostPermissionStore>>, PathBuf);
+
+#[cfg(all(feature = "embedded-bun", target_os = "linux"))]
+type EmbeddedBunDomainConfig = (
+    Arc<cordis_executor::LazyRuntimeDomain<cordis_executor::embedded_bun::Domain>>,
+    Arc<cordis_executor::embedded_bun::WorkerProjections>,
+);
 
 impl HostRuntimeEnv {
     /// Creates a fail-closed default [`HostRuntimeEnv`] with `PermissionPreset::Restricted`,
@@ -805,21 +809,23 @@ impl HostRuntimeEnv {
         self.permission_config.read().clone()
     }
 
-    /// Attaches a lazy `embedded_bun` runtime domain manager (`0` domains started until first use).
+    /// Attaches a lazy `embedded_bun` runtime domain manager and its worker-bound
+    /// [`WorkerProjections`](cordis_executor::embedded_bun::WorkerProjections) table
+    /// (`0` domains started until first use).
     #[cfg(all(feature = "embedded-bun", target_os = "linux"))]
     pub fn set_embedded_bun_domain(
         &self,
         domain: Arc<cordis_executor::LazyRuntimeDomain<cordis_executor::embedded_bun::Domain>>,
+        projections: Arc<cordis_executor::embedded_bun::WorkerProjections>,
     ) {
-        *self.embedded_bun_domain.write() = Some(domain);
+        *self.embedded_bun_domain.write() = Some((domain, projections));
     }
 
-    /// Returns the configured lazy `embedded_bun` runtime domain manager, if any.
+    /// Returns the configured lazy `embedded_bun` runtime domain manager and its
+    /// worker-bound projections table, if any.
     #[cfg(all(feature = "embedded-bun", target_os = "linux"))]
     #[must_use]
-    pub fn embedded_bun_domain(
-        &self,
-    ) -> Option<Arc<cordis_executor::LazyRuntimeDomain<cordis_executor::embedded_bun::Domain>>> {
+    pub fn embedded_bun_domain(&self) -> Option<EmbeddedBunDomainConfig> {
         self.embedded_bun_domain.read().clone()
     }
 
@@ -830,7 +836,7 @@ impl HostRuntimeEnv {
         #[allow(unused_mut)]
         let mut count = self.js_domains_started.load(Ordering::Acquire);
         #[cfg(all(feature = "embedded-bun", target_os = "linux"))]
-        if let Some(domain) = self.embedded_bun_domain.read().as_ref()
+        if let Some((domain, _)) = self.embedded_bun_domain.read().as_ref()
             && domain.is_started()
         {
             count = count.max(1);
@@ -1388,13 +1394,11 @@ impl PluginResolver for UnifiedArtifactResolver {
                     return Ok(Some(prepared));
                 }
                 #[cfg(all(feature = "embedded-bun", target_os = "linux"))]
-                if let Some(lazy_domain) = self.host_env.embedded_bun_domain() {
+                if let Some((lazy_domain, projections)) = self.host_env.embedded_bun_domain() {
                     let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                     let exec = Arc::new(LazyEmbeddedBunExecutor {
                         lazy_domain,
-                        projections: Arc::new(
-                            cordis_executor::embedded_bun::WorkerProjections::default(),
-                        ),
+                        projections,
                     });
                     let plugin = cordis_executor::ForeignPlugin::new(request.resolve_key().to_owned(), exec);
                     let worker_cfg = cordis_executor::embedded_bun::WorkerConfig {

@@ -638,8 +638,11 @@ mod fallback_impl {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt as _;
-            // FILE_FLAG_BACKUP_SEMANTICS (0x0200_0000) is required to open directory handles on Windows.
-            opts.custom_flags(0x0200_0000);
+            // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT opens the directory
+            // handle itself without following NTFS junctions or directory symlinks.
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let file = opts.open(&resolved).map_err(|source| SafeFsError::Io {
             path: resolved.clone(),
@@ -649,6 +652,17 @@ mod fallback_impl {
             path: resolved.clone(),
             source,
         })?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(SafeFsError::SymlinkOrEscape {
+                    path: resolved,
+                    detail: "refusing to follow reparse point".to_owned(),
+                });
+            }
+        }
         if !meta.is_dir() {
             return Err(SafeFsError::NotDirectory { path: resolved });
         }

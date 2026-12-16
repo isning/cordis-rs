@@ -559,8 +559,11 @@ fn open_dir_nofollow(dir: &Path) -> Result<std::fs::File, WasmLoadError> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        // FILE_FLAG_BACKUP_SEMANTICS (0x0200_0000) is required to open directory handles on Windows.
-        opts.custom_flags(0x0200_0000);
+        // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT opens the directory
+        // handle itself without following NTFS junctions or directory symlinks.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = opts.open(dir).map_err(|err| {
         #[cfg(unix)]
@@ -1329,11 +1332,14 @@ impl WasmComponentInvoker {
         };
         let prev_caller = std::mem::replace(&mut live.store.data_mut().active_caller, caller);
         live.store.data_mut().active_exec_permit = Some(exec_permit);
-        let invoke_result = with_active_wasm_slot(
-            slot_id,
-            live.bindings
-                .cordis_plugin_guest()
-                .call_invoke_service(&mut live.store, callback_id, &envelope),
+        let invoke_result = with_host_caller_authority(
+            None,
+            with_active_wasm_slot(
+                slot_id,
+                live.bindings
+                    .cordis_plugin_guest()
+                    .call_invoke_service(&mut live.store, callback_id, &envelope),
+            ),
         )
         .await;
         live.store.data_mut().active_exec_permit = None;
@@ -3082,7 +3088,9 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                     let authority_for_auth = Arc::clone(&authority_ref);
                     let metrics_for_auth = Arc::clone(&metrics_ref);
 
-                    let resp_bytes = match dispatch_c_abi_host_op_async(
+                    let resp_bytes = match with_host_caller_authority(
+                        Some(Arc::clone(&authority_ref)),
+                        dispatch_c_abi_host_op_async(
                         &ctx,
                         op,
                         &req_bytes,
@@ -3296,12 +3304,14 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                                                     ));
                                                 };
                                                 let out_len_slot = out_len_slot_u32 as i32;
-                                                let status = match dispatch_fn
-                                                    .call_async(
+                                                let status = match with_host_caller_authority(
+                                                    None,
+                                                    dispatch_fn.call_async(
                                                         &mut live.store,
                                                         (svc_ptr, svc_len, tag, req_ptr, req_len, out_slots, out_len_slot),
-                                                    )
-                                                    .await
+                                                    ),
+                                                )
+                                                .await
                                                 {
                                                     Ok(s) => s,
                                                     Err(e) => {
@@ -3440,6 +3450,7 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                             pending_publication.0 = Some(RetainedServicePublication::MultiLane(publication));
                             Ok(())
                         },
+                    ),
                     )
                     .await
                     {
@@ -3942,11 +3953,25 @@ impl ForeignInstance for WasmComponentInstance {
                             }
                         }
                     }
-                    serde_json::Value::Object(_) => {
+                    serde_json::Value::Object(ref map) => {
+                        const ALLOWED_KEYS: [&str; 4] =
+                            ["schema_version", "defines", "required", "optional"];
+                        if let Some(unknown) = map.keys().find(|k| !ALLOWED_KEYS.contains(&k.as_str())) {
+                            return Err(WasmLoadError::Engine(format!(
+                                "unknown field `{unknown}` in permissions_json PermissionEntitlements object"
+                            )));
+                        }
                         let entitlements: cordis_permissions::PermissionEntitlements =
                             serde_json::from_value(parsed).map_err(|err| {
                                 WasmLoadError::Engine(format!(
                                     "invalid PermissionEntitlements object in permissions_json: {err}"
+                                ))
+                            })?;
+                        entitlements
+                            .validate(store.data().authority.plugin_id())
+                            .map_err(|reason| {
+                                WasmLoadError::Engine(format!(
+                                    "invalid PermissionEntitlements in permissions_json: {reason}"
                                 ))
                             })?;
                         let required_only = cordis_permissions::PermissionEntitlements {

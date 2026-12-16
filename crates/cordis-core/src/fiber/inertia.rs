@@ -628,6 +628,28 @@ impl InertiaSlot {
         if !self.try_claim() {
             return;
         }
+        struct InlineSlotGuard<'a> {
+            slot: &'a InertiaSlot,
+            fiber: &'a Fiber,
+            armed: bool,
+        }
+        impl Drop for InlineSlotGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    if self.fiber.is_alive() {
+                        self.slot.commit_recheck();
+                    }
+                    if !self.slot.is_idle() {
+                        self.slot.abandon();
+                    }
+                }
+            }
+        }
+        let mut guard = InlineSlotGuard {
+            slot: self,
+            fiber,
+            armed: true,
+        };
         let revision = self.recheck_revision();
         let settled = self.target.lock().clone();
         if let Some(settled) = settled {
@@ -638,6 +660,7 @@ impl InertiaSlot {
             self.record_target(fiber.compute_target(root));
             self.convergence_pass(fiber, root).await;
         }
+        guard.armed = false;
     }
 
     /// Admit one explicit restart, commit generation replacement, then
