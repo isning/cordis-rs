@@ -75,6 +75,11 @@ fn field_has_serde_with(attrs: &[syn::Attribute]) -> bool {
                 while !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
                     let _ = meta.input.parse::<proc_macro2::TokenTree>();
                 }
+            } else if meta.input.peek(syn::token::Paren)
+                || meta.input.peek(syn::token::Bracket)
+                || meta.input.peek(syn::token::Brace)
+            {
+                let _ = meta.input.parse::<proc_macro2::TokenTree>();
             }
             Ok(())
         });

@@ -613,3 +613,273 @@ fn postcard_depth_limited_deserializer_preserves_binary_human_readable_flag() {
         decode_portable(WireCodec::Postcard, &bytes).expect("decode IpAddr postcard");
     assert_eq!(decoded, addr);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn static_portable_dispatch_preserves_tls_caller_permission_checker() {
+    use cordis_plugin_sdk::PortableDispatch;
+
+    struct StaticChecker(bool);
+    impl cordis_plugin_sdk::permissions::CallerPermissionCheck for StaticChecker {
+        fn has_permission(&self, _caller: &str, perm: &str) -> bool {
+            self.0 && perm == "track6:secret"
+        }
+    }
+
+    let root = cordis_core::Context::new();
+    let static_ctx = Context::from_core(root.clone());
+    let svc = GuardedSvcService::new(GuardedSvcImpl);
+    let req = encode_portable(WireCodec::Json, &()).expect("encode");
+
+    let allow_caller = cordis_plugin_sdk::permissions::CallerContext {
+        plugin_id: "static-caller-allow".to_owned(),
+        checker: Arc::new(StaticChecker(true)),
+    };
+    let ok_bytes = cordis_plugin_sdk::permissions::with_caller_context(
+        allow_caller,
+        svc.dispatch_portable_with_ctx(
+            Some(&static_ctx),
+            "secret".to_owned(),
+            WireCodec::Json,
+            req.clone(),
+        ),
+    )
+    .await
+    .expect("static caller with permission must succeed");
+    match decode_portable::<cordis_plugin_sdk::WireResult<u32>>(WireCodec::Json, &ok_bytes)
+        .expect("decode")
+    {
+        cordis_plugin_sdk::WireResult::Ok(v) => assert_eq!(v, 99),
+        cordis_plugin_sdk::WireResult::Err(e) => panic!("unexpected err: {e:?}"),
+    }
+
+    let deny_caller = cordis_plugin_sdk::permissions::CallerContext {
+        plugin_id: "static-caller-deny".to_owned(),
+        checker: Arc::new(StaticChecker(false)),
+    };
+    let deny_bytes = cordis_plugin_sdk::permissions::with_caller_context(
+        deny_caller,
+        svc.dispatch_portable_with_ctx(
+            Some(&static_ctx),
+            "secret".to_owned(),
+            WireCodec::Json,
+            req,
+        ),
+    )
+    .await
+    .expect("dispatch returns WireResult::Err");
+    match decode_portable::<cordis_plugin_sdk::WireResult<u32>>(WireCodec::Json, &deny_bytes)
+        .expect("decode err")
+    {
+        cordis_plugin_sdk::WireResult::Err(denied) => {
+            assert_eq!(denied.status_code(), AbiStatusCode::PermissionDenied);
+        }
+        cordis_plugin_sdk::WireResult::Ok(v) => panic!("denied static caller succeeded with {v}"),
+    }
+}
+
+#[test]
+fn dispatch_error_wire_codec_unsupported_preserves_codec_changed_status() {
+    let err = cordis_core::event::DispatchError::WireCodecUnsupported {
+        incoming_codec: cordis_core::WireCodecId::from(WireCodec::Json),
+        bucket_codec_mask: cordis_core::WireCodecMask::EMPTY,
+    };
+    let pe = PluginError::from(err);
+    assert_eq!(pe.status_code(), AbiStatusCode::CodecChanged);
+    let ee = EventError::from_plugin_error("demo/ev", pe);
+    assert!(matches!(ee, EventError::CodecChanged { ref event } if event == "demo/ev"));
+}
+
+#[derive(PluginConfig, serde::Serialize, serde::Deserialize)]
+struct CodecCfg {
+    label: String,
+}
+
+struct CodecCfgPlugin;
+impl CordisPluginEntry for CodecCfgPlugin {
+    type Config = CodecCfg;
+    const NAME: &'static str = "test.codec_cfg";
+    const VERSION: &'static str = "0.1.0";
+
+    fn apply(_ctx: Context, cfg: CodecCfg) -> BoxFuture<'static, PluginResult> {
+        Box::pin(async move {
+            assert!(!cfg.label.is_empty());
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn wasm_guest_init_with_codec_supports_cbor_postcard_and_rejects_rkyv() {
+    let guest = WasmGuestPlugin::<CodecCfgPlugin>::new();
+    let cfg = CodecCfg {
+        label: "cbor-cfg".to_owned(),
+    };
+
+    let mut cbor_buf = Vec::new();
+    ciborium::ser::into_writer(&cfg, &mut cbor_buf).expect("cbor encode");
+    let host1 = Arc::new(RehydrateHost {
+        provided_cb_ids: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        tx_closes: Arc::new(AtomicUsize::new(0)),
+        rx_closes: Arc::new(AtomicUsize::new(0)),
+    });
+    guest
+        .init_with_codec(WasmContextResource::new(host1), WireCodec::Cbor, &cbor_buf)
+        .expect("CBOR config init");
+
+    let postcard_buf = postcard::to_allocvec(&CodecCfg {
+        label: "postcard-cfg".to_owned(),
+    })
+    .expect("postcard encode");
+    let host2 = Arc::new(RehydrateHost {
+        provided_cb_ids: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        tx_closes: Arc::new(AtomicUsize::new(0)),
+        rx_closes: Arc::new(AtomicUsize::new(0)),
+    });
+    guest
+        .rehydrate_with_codec(
+            WasmContextResource::new(host2),
+            WireCodec::Postcard,
+            Some(&postcard_buf),
+        )
+        .expect("Postcard config rehydrate");
+
+    let host3 = Arc::new(RehydrateHost {
+        provided_cb_ids: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        tx_closes: Arc::new(AtomicUsize::new(0)),
+        rx_closes: Arc::new(AtomicUsize::new(0)),
+    });
+    let rkyv_err = guest
+        .init_with_codec(WasmContextResource::new(host3), WireCodec::Rkyv, b"raw")
+        .expect_err("rkyv config must be rejected");
+    assert_eq!(rkyv_err.status_code(), AbiStatusCode::CodecUnsupported);
+}
+
+#[cordis_service(name = "acme.hygiene_mask", portable)]
+#[allow(dead_code)]
+trait MaskNamedSvc {
+    async fn codec_mask(&self) -> PluginResult<u32>;
+}
+
+#[test]
+fn cordis_data_respects_nested_serde_attrs_before_custom_with_and_service_method_named_codec_mask() {
+    mod custom_arr {
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+        pub fn serialize<S: Serializer>(v: &[u8; 64], s: S) -> Result<S::Ok, S::Error> {
+            v.as_slice().serialize(s)
+        }
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 64], D::Error> {
+            let v = Vec::<u8>::deserialize(d)?;
+            v.try_into()
+                .map_err(|_| serde::de::Error::custom("expected 64 bytes"))
+        }
+    }
+
+    #[cordis_data]
+    #[derive(PartialEq, Eq)]
+    struct NestedAttrArr {
+        #[serde(rename(serialize = "buf", deserialize = "buf"), with = "custom_arr")]
+        data: [u8; 64],
+    }
+
+    let sample = NestedAttrArr { data: [7u8; 64] };
+    let enc = encode_portable(WireCodec::Json, &sample).expect("encode");
+    let dec: NestedAttrArr = decode_portable(WireCodec::Json, &enc).expect("decode");
+    assert_eq!(dec, sample);
+}
+
+#[test]
+fn stream_return_encoder_closes_wasm_rx_on_encode_failure_even_without_ctx() {
+    use cordis_plugin_sdk::portable_codec::PortableReturnEncoder;
+
+    struct RawHandleMockRx {
+        closes: Arc<AtomicUsize>,
+    }
+    impl WasmStreamRxOps for RawHandleMockRx {
+        fn recv(&self) -> PluginResult<Option<(WireCodec, AbiBytes)>> {
+            Ok(None)
+        }
+        fn grant(&self, _credit: u32) -> PluginResult<()> {
+            Ok(())
+        }
+        fn close(&self) -> PluginResult<()> {
+            self.closes.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+        fn raw_handle(&self) -> Option<u64> {
+            Some(999)
+        }
+    }
+
+    struct FailingMeta;
+    impl serde::Serialize for FailingMeta {
+        fn serialize<S: serde::Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("intentional meta serialize failure"))
+        }
+    }
+    impl<'a> rkyv::Serialize<cordis_plugin_sdk::portable_codec::PortableRkyvSerializer<'a>>
+        for FailingMeta
+    {
+        fn serialize(
+            &self,
+            _serializer: &mut cordis_plugin_sdk::portable_codec::PortableRkyvSerializer<'a>,
+        ) -> Result<Self::Resolver, rkyv::rancor::Error> {
+            Ok(())
+        }
+    }
+    impl rkyv::Archive for FailingMeta {
+        type Archived = ();
+        type Resolver = ();
+        fn resolve(&self, _resolver: Self::Resolver, _out: rkyv::Place<Self::Archived>) {}
+    }
+
+    struct RawStreamHost {
+        tx_closes: Arc<AtomicUsize>,
+        rx_closes: Arc<AtomicUsize>,
+    }
+    impl WasmHostOps for RawStreamHost {
+        fn generation(&self) -> u64 { 1 }
+        fn provide_service(&self, _: &str, _: ContractFingerprint, _: CodecMask, _: u32) -> PluginResult<WasmRegistrationResource> { Ok(WasmRegistrationResource::new(NoopReg)) }
+        fn negotiate_service_codec(&self, _: &str, _: ContractFingerprint, _: &[WireCodec]) -> PluginResult<WireCodec> { Ok(WireCodec::Json) }
+        fn call_service(&self, _: &str, _: ContractFingerprint, c: WireCodec, _: &str, p: AbiBytes) -> PluginResult<(WireCodec, AbiBytes)> { Ok((c, p)) }
+        fn subscribe_event(&self, _: &str, _: WasmEventRole, _: CodecMask, _: u32, _: WasmListenerFlags) -> PluginResult<WasmRegistrationResource> { Ok(WasmRegistrationResource::new(NoopReg)) }
+        fn emit_event(&self, _: &str, _: bool, _: WireCodec, _: AbiBytes, _: Option<u64>) -> PluginResult<()> { Ok(()) }
+        fn query_event(&self, _: &str, _: bool, _: WireCodec, _: AbiBytes, _: Option<u64>) -> PluginResult<Option<(WireCodec, AbiBytes)>> { Ok(None) }
+        fn waterfall_event(&self, _: &str, _: bool, c: WireCodec, p: AbiBytes, _: Option<u64>) -> PluginResult<(WireCodec, AbiBytes)> { Ok((c, p)) }
+        fn new_service_realm(&self) -> PluginResult<WasmServiceRealmResource> { Err(PluginError::new("unused")) }
+        fn with_isolated_service(&self, _: &str) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
+        fn with_service_realms(&self, _: &[(&str, &WasmServiceRealmResource)]) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
+        fn scope(&self) -> PluginResult<WasmScopeResource> { Err(PluginError::new("unused")) }
+        fn with_child_scope(&self) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
+        fn log(&self, _: WasmLogLevel, _: &str, _: &str) {}
+        fn caller_plugin_id(&self) -> Option<String> { None }
+        fn caller_has_permission(&self, _: &str) -> bool { false }
+        fn container_dir(&self, _: ContainerDirKind) -> PluginResult<String> { Err(PluginError::new("unused")) }
+        fn stream_open(&self, _: u32) -> PluginResult<(WasmStreamTxResource, WasmStreamRxResource)> {
+            Ok((
+                WasmStreamTxResource::new(MockTx(Arc::clone(&self.tx_closes))),
+                WasmStreamRxResource::new(RawHandleMockRx { closes: Arc::clone(&self.rx_closes) }),
+            ))
+        }
+    }
+
+    let closes = Arc::new(AtomicUsize::new(0));
+    let wasm_ctx = Context::from_wasm(
+        WasmContextResource::new(Arc::new(RawStreamHost {
+            tx_closes: Arc::new(AtomicUsize::new(0)),
+            rx_closes: Arc::clone(&closes),
+        })),
+        Arc::new(cordis_plugin_sdk::WasmPluginRuntime::new()),
+    );
+    let (_tx, rx) = wasm_ctx.open_stream::<u32>(std::num::NonZeroU32::new(4).unwrap()).expect("open stream");
+
+    let enc = PortableReturnEncoder::<(FailingMeta, cordis_plugin_sdk::CordisStreamRx<u32>)>::new();
+    let err = enc
+        .encode_return(None, WireCodec::Json, Ok((FailingMeta, rx)))
+        .expect_err("meta serialize failure must propagate");
+    assert_eq!(err.status_code(), AbiStatusCode::InvalidArg);
+    assert_eq!(
+        closes.load(Ordering::Acquire),
+        1,
+        "stream receiver must be closed exactly once on encode failure even when ctx is None"
+    );
+}

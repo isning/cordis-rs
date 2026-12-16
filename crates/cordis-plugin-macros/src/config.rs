@@ -417,11 +417,11 @@ pub fn expand(input: TokenStream) -> TokenStream {
                         );
                         root.insert(
                             ::std::string::String::from("minItems"),
-                            #sdk::__private::serde_json::Value::from(#count),
+                            <#sdk::__private::serde_json::Value as ::core::convert::From<_>>::from(#count),
                         );
                         root.insert(
                             ::std::string::String::from("maxItems"),
-                            #sdk::__private::serde_json::Value::from(#count),
+                            <#sdk::__private::serde_json::Value as ::core::convert::From<_>>::from(#count),
                         );
                         root.insert(
                             ::std::string::String::from("items"),

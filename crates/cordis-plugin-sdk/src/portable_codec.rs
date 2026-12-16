@@ -561,6 +561,63 @@ where
 }
 
 
+/// Decodes a `DeserializeOwned` configuration payload using `codec` under
+/// [`BoundaryLimits::DEFAULT`] size and nesting-depth caps.
+pub(crate) fn decode_serde_config<T: serde::de::DeserializeOwned>(
+    codec: WireCodec,
+    slice: &[u8],
+) -> PluginResult<T> {
+    let limits = BoundaryLimits::DEFAULT;
+    if slice.len() > limits.max_payload_bytes {
+        return Err(PluginError::with_status(
+            AbiStatusCode::QuotaExceeded,
+            format!(
+                "config payload size {} exceeds limit {}",
+                slice.len(),
+                limits.max_payload_bytes
+            ),
+        ));
+    }
+    match codec {
+        WireCodec::Json => {
+            validate_json_nesting_depth(slice, limits.max_nesting_depth)?;
+            serde_json::from_slice(slice).map_err(|e| {
+                PluginError::with_status(
+                    AbiStatusCode::InvalidArg,
+                    format!("failed to deserialize JSON config: {e}"),
+                )
+            })
+        }
+        WireCodec::Cbor => {
+            let mut limited = slice.take(limits.max_payload_bytes as u64);
+            ciborium::de::from_reader_with_recursion_limit(
+                &mut limited,
+                limits.max_nesting_depth,
+            )
+            .map_err(|e| {
+                PluginError::with_status(
+                    AbiStatusCode::InvalidArg,
+                    format!("failed to deserialize CBOR config: {e}"),
+                )
+            })
+        }
+        WireCodec::Postcard => {
+            let mut de = postcard::Deserializer::from_bytes(slice);
+            T::deserialize(DepthLimitedDeserializer::new(&mut de, limits.max_nesting_depth))
+                .map_err(|e| {
+                    PluginError::with_status(
+                        AbiStatusCode::InvalidArg,
+                        format!("failed to deserialize postcard config: {e}"),
+                    )
+                })
+        }
+        WireCodec::Rkyv => Err(PluginError::with_status(
+            AbiStatusCode::CodecUnsupported,
+            "Wasm guest config decoding does not support rkyv; use json, cbor, or postcard",
+        )),
+    }
+}
+
 /// Validates an `rkyv`-encoded [`AbiBytes`] payload in place and returns a
 /// zero-copy [`ArchivedView<T>`] without allocating or deserializing `T`.
 pub fn decode_archived<T>(codec: WireCodec, bytes: &AbiBytes) -> PluginResult<ArchivedView<T>>
@@ -758,12 +815,6 @@ impl<T> Default for PortableReturnEncoder<T> {
     }
 }
 
-fn rollback_stream_rx_handle(ctx: Option<&crate::Context>, handle: crate::AbiStreamRxHandle) {
-    if let Some(c) = ctx {
-        let _ = <crate::CordisStreamRx<()> as crate::CordisFfiTransfer>::from_abi(handle, c);
-    }
-}
-
 impl<T> PortableReturnEncoder<crate::CordisStreamRx<T>>
 where
     T: Send + 'static + Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
@@ -774,23 +825,18 @@ where
         codec: WireCodec,
         result: PluginResult<crate::CordisStreamRx<T>>,
     ) -> PluginResult<AbiBytes> {
-        let (wire, transferred): (
-            WireResult<crate::AbiStreamRxHandle, PluginError>,
-            Option<crate::AbiStreamRxHandle>,
-        ) = match result {
+        let (wire, guard) = match result {
             Ok(rx) => {
-                let handle = rx.into_abi_with_ctx(ctx, codec)?;
-                (WireResult::Ok(handle), Some(handle))
+                let (handle, guard) = rx.into_abi_guarded_with_ctx(ctx, codec)?;
+                (WireResult::Ok(handle), Some(guard))
             }
             Err(err) => (WireResult::Err(err), None),
         };
-        let encoded = encode_portable(codec, &wire);
-        if encoded.is_err()
-            && let Some(handle) = transferred
-        {
-            rollback_stream_rx_handle(ctx, handle);
+        let encoded = encode_portable(codec, &wire)?;
+        if let Some(guard) = guard {
+            guard.commit();
         }
-        encoded
+        Ok(encoded)
     }
 }
 
@@ -1044,23 +1090,18 @@ where
         codec: WireCodec,
         result: PluginResult<(A, crate::CordisStreamRx<T>)>,
     ) -> PluginResult<AbiBytes> {
-        let (wire, transferred): (
-            WireResult<(A, crate::AbiStreamRxHandle), PluginError>,
-            Option<crate::AbiStreamRxHandle>,
-        ) = match result {
+        let (wire, guard) = match result {
             Ok((meta, rx)) => {
-                let handle = rx.into_abi_with_ctx(ctx, codec)?;
-                (WireResult::Ok((meta, handle)), Some(handle))
+                let (handle, guard) = rx.into_abi_guarded_with_ctx(ctx, codec)?;
+                (WireResult::Ok((meta, handle)), Some(guard))
             }
             Err(err) => (WireResult::Err(err), None),
         };
-        let encoded = encode_portable(codec, &wire);
-        if encoded.is_err()
-            && let Some(handle) = transferred
-        {
-            rollback_stream_rx_handle(ctx, handle);
+        let encoded = encode_portable(codec, &wire)?;
+        if let Some(guard) = guard {
+            guard.commit();
         }
-        encoded
+        Ok(encoded)
     }
 }
 
@@ -1075,23 +1116,18 @@ where
         codec: WireCodec,
         result: PluginResult<(crate::CordisStreamRx<T>, B)>,
     ) -> PluginResult<AbiBytes> {
-        let (wire, transferred): (
-            WireResult<(crate::AbiStreamRxHandle, B), PluginError>,
-            Option<crate::AbiStreamRxHandle>,
-        ) = match result {
+        let (wire, guard) = match result {
             Ok((rx, meta)) => {
-                let handle = rx.into_abi_with_ctx(ctx, codec)?;
-                (WireResult::Ok((handle, meta)), Some(handle))
+                let (handle, guard) = rx.into_abi_guarded_with_ctx(ctx, codec)?;
+                (WireResult::Ok((handle, meta)), Some(guard))
             }
             Err(err) => (WireResult::Err(err), None),
         };
-        let encoded = encode_portable(codec, &wire);
-        if encoded.is_err()
-            && let Some(handle) = transferred
-        {
-            rollback_stream_rx_handle(ctx, handle);
+        let encoded = encode_portable(codec, &wire)?;
+        if let Some(guard) = guard {
+            guard.commit();
         }
-        encoded
+        Ok(encoded)
     }
 }
 

@@ -102,6 +102,17 @@ pub fn with_container_dirs<F: Future>(dirs: ContainerDirs, future: F) -> impl Fu
     }
 }
 
+/// Returns a clone of the active host-stamped [`CallerContext`], preserving
+/// both the caller plugin ID and its [`CallerPermissionCheck`] backend.
+#[must_use]
+pub fn current_caller_context() -> Option<CallerContext> {
+    ACTIVE_CALLER.with(|cell| {
+        cell.get()
+            // SAFETY: Pointer is valid for the duration of the enclosing poll/call.
+            .map(|ptr| unsafe { ptr.as_ref().clone() })
+    })
+}
+
 /// Returns the active host-stamped caller plugin ID if inside a caller-attributed call.
 #[must_use]
 pub fn current_caller_plugin_id() -> Option<String> {
@@ -153,34 +164,21 @@ pub fn current_container_dirs() -> Option<ContainerDirs> {
     })
 }
 
-/// Wraps `future` with a [`CallerContext`] backed by `ctx` when `ctx` is `Some`
-/// and no `ACTIVE_CALLER` TLS override is already bound on the current thread.
+/// Wraps `future` with the poll-scoped [`CallerContext`] captured from `ctx`
+/// (or the active TLS caller context when `ctx` has no backend-stamped caller).
 ///
-/// This enables `#[cordis_require_permission("...")]` inside portable service
-/// methods across Static, Stabby (`cdylib`), and Wasm Component targets.
+/// Always binds via [`ScopedTlsFuture`] on every poll so nested service calls
+/// (`A -> B -> C`) and cross-thread future migration preserve the exact caller
+/// identity and permission checker for `#[cordis_require_permission("...")]`.
 pub fn with_optional_context_caller<'a, F: Future + Send + 'a>(
     ctx: Option<&crate::context::Context>,
     future: F,
-) -> crate::BoxFuture<'a, F::Output>
-{
-    struct ContextCallerBridge(crate::context::Context);
-
-    impl CallerPermissionCheck for ContextCallerBridge {
-        fn has_permission(&self, _caller_plugin_id: &str, permission_id: &str) -> bool {
-            self.0.caller_has_permission_backend_only(permission_id)
-        }
+) -> crate::BoxFuture<'a, F::Output> {
+    let caller = ctx
+        .and_then(crate::context::Context::capture_caller_context)
+        .or_else(current_caller_context);
+    match caller {
+        Some(caller) => Box::pin(with_caller_context(caller, future)),
+        None => Box::pin(future),
     }
-
-    let already_bound = ACTIVE_CALLER.with(|cell| cell.get().is_some());
-    if !already_bound
-        && let Some(ctx) = ctx
-        && let Some(plugin_id) = ctx.caller_plugin_id()
-    {
-        let caller = CallerContext {
-            plugin_id,
-            checker: Arc::new(ContextCallerBridge(ctx.clone())),
-        };
-        return Box::pin(with_caller_context(caller, future));
-    }
-    Box::pin(future)
 }

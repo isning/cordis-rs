@@ -707,14 +707,14 @@ impl<T> CordisStreamRx<T> {
             StreamRxBackend::_Phantom(_) => unreachable!(),
         }
     }
-    /// Converts this stream receiver into a transferable [`AbiStreamRxHandle`],
-    /// automatically registering a `host-static` native queue with
-    /// `NativeBridgeService` when `ctx` is a static host [`Context`].
-    pub fn into_abi_with_ctx(
+    /// Converts this stream receiver into a transferable [`AbiStreamRxHandle`]
+    /// paired with a [`StreamRxTransferGuard`] that closes the handle on drop
+    /// unless [`StreamRxTransferGuard::commit`] is called after wire encoding succeeds.
+    pub(crate) fn into_abi_guarded_with_ctx(
         mut self,
         ctx: Option<&Context>,
         preferred_codec: WireCodec,
-    ) -> PluginResult<AbiStreamRxHandle>
+    ) -> PluginResult<(AbiStreamRxHandle, StreamRxTransferGuard)>
     where
         T: Send + 'static + Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
     {
@@ -722,12 +722,29 @@ impl<T> CordisStreamRx<T> {
         match backend {
             #[cfg(not(target_arch = "wasm32"))]
             StreamRxBackend::Stabby {
-                rx_handle, codec, ..
-            } => Ok(AbiStreamRxHandle::new(rx_handle, codec)),
+                host,
+                rx_handle,
+                codec,
+            } => Ok((
+                AbiStreamRxHandle::new(rx_handle, codec),
+                StreamRxTransferGuard {
+                    inner: StreamRxTransferRollback::Stabby { host, rx_handle },
+                },
+            )),
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             StreamRxBackend::StaticBridged {
-                rx_handle, codec, ..
-            } => Ok(AbiStreamRxHandle::new(rx_handle, codec)),
+                ctx: core_ctx,
+                rx_handle,
+                codec,
+            } => Ok((
+                AbiStreamRxHandle::new(rx_handle, codec),
+                StreamRxTransferGuard {
+                    inner: StreamRxTransferRollback::StaticBridged {
+                        core_ctx,
+                        rx_handle,
+                    },
+                },
+            )),
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             StreamRxBackend::Native { queue } => {
                 let Some(core_ctx) = ctx.and_then(Context::core_context) else {
@@ -813,16 +830,36 @@ impl<T> CordisStreamRx<T> {
                         return Err(PluginError::from(e));
                     }
                 };
-                Ok(AbiStreamRxHandle::new(rx_handle, preferred_codec))
+                Ok((
+                    AbiStreamRxHandle::new(rx_handle, preferred_codec),
+                    StreamRxTransferGuard {
+                        inner: StreamRxTransferRollback::StaticBridged {
+                            core_ctx: core_ctx.clone(),
+                            rx_handle,
+                        },
+                    },
+                ))
             }
             StreamRxBackend::Wasm { resource } => {
                 if let Some(handle) = resource.raw_handle() {
-                    resource.disarm_drop_close();
-                    return Ok(AbiStreamRxHandle::new(handle, preferred_codec));
+                    return Ok((
+                        AbiStreamRxHandle::new(handle, preferred_codec),
+                        StreamRxTransferGuard {
+                            inner: StreamRxTransferRollback::WasmRaw { resource },
+                        },
+                    ));
                 }
                 if let Some(runtime) = ctx.and_then(Context::wasm_runtime) {
                     let local_handle = runtime.register_stream_rx(resource);
-                    return Ok(AbiStreamRxHandle::new(local_handle, preferred_codec));
+                    return Ok((
+                        AbiStreamRxHandle::new(local_handle, preferred_codec),
+                        StreamRxTransferGuard {
+                            inner: StreamRxTransferRollback::WasmRuntime {
+                                runtime: Arc::clone(runtime),
+                                local_handle,
+                            },
+                        },
+                    ));
                 }
                 self.backend = StreamRxBackend::Wasm { resource };
                 Err(PluginError::with_status(
@@ -837,6 +874,99 @@ impl<T> CordisStreamRx<T> {
                     AbiStatusCode::InvalidArg,
                     "cannot convert this CordisStreamRx backend to AbiStreamRxHandle",
                 ))
+            }
+        }
+    }
+
+    /// Converts this stream receiver into a transferable [`AbiStreamRxHandle`],
+    /// automatically registering a `host-static` native queue with
+    /// `NativeBridgeService` when `ctx` is a static host [`Context`].
+    pub fn into_abi_with_ctx(
+        self,
+        ctx: Option<&Context>,
+        preferred_codec: WireCodec,
+    ) -> PluginResult<AbiStreamRxHandle>
+    where
+        T: Send + 'static + Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
+    {
+        let (handle, guard) = self.into_abi_guarded_with_ctx(ctx, preferred_codec)?;
+        guard.commit();
+        Ok(handle)
+    }
+}
+
+enum StreamRxTransferRollback {
+    Committed,
+    #[cfg(not(target_arch = "wasm32"))]
+    Stabby {
+        host: cordis_plugin_abi::stabby_v1::AbiHostContext,
+        rx_handle: u64,
+    },
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    StaticBridged {
+        core_ctx: cordis_core::Context,
+        rx_handle: u64,
+    },
+    WasmRaw {
+        resource: WasmStreamRxResource,
+    },
+    WasmRuntime {
+        runtime: Arc<crate::wasm_host::WasmPluginRuntime>,
+        local_handle: u64,
+    },
+}
+
+/// RAII rollback guard for transferred [`AbiStreamRxHandle`] values.
+///
+/// Closes the underlying stream receiver handle on drop unless [`Self::commit`]
+/// is called once wire serialization succeeds.
+pub(crate) struct StreamRxTransferGuard {
+    inner: StreamRxTransferRollback,
+}
+
+impl StreamRxTransferGuard {
+    pub(crate) fn commit(mut self) {
+        let prev = core::mem::replace(&mut self.inner, StreamRxTransferRollback::Committed);
+        if let StreamRxTransferRollback::WasmRaw { resource } = prev {
+            resource.disarm_drop_close();
+        }
+    }
+}
+
+impl Drop for StreamRxTransferGuard {
+    fn drop(&mut self) {
+        let prev = core::mem::replace(&mut self.inner, StreamRxTransferRollback::Committed);
+        match prev {
+            StreamRxTransferRollback::Committed => {}
+            #[cfg(not(target_arch = "wasm32"))]
+            StreamRxTransferRollback::Stabby { host, rx_handle } => {
+                if !host.is_null() {
+                    // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                    let vt = unsafe { &*host.vtable() };
+                    let _ = (vt.stream_close)(host.host_data(), rx_handle);
+                }
+            }
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            StreamRxTransferRollback::StaticBridged {
+                core_ctx,
+                rx_handle,
+            } => {
+                if let Ok(bridge) =
+                    core_ctx.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                {
+                    let _ = bridge.ops().stream_close(&core_ctx, rx_handle);
+                }
+            }
+            StreamRxTransferRollback::WasmRaw { resource } => {
+                let _ = resource.close();
+            }
+            StreamRxTransferRollback::WasmRuntime {
+                runtime,
+                local_handle,
+            } => {
+                if let Some(resource) = runtime.take_stream_rx(local_handle) {
+                    let _ = resource.close();
+                }
             }
         }
     }

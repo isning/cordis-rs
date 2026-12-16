@@ -394,7 +394,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                     __Backend::Portable(__cordis_transport) => {
                         let __cordis_req_tuple = (#(#arg_idents,)*);
                         let __cordis_resp_bytes = #sdk::portable_codec::PortableTransportExt::invoke_async_with_codecs(
-                            __cordis_transport.as_ref(),
+                            ::core::convert::AsRef::as_ref(__cordis_transport),
                             Self::SERVICE_NAME,
                             Self::CONTRACT_FINGERPRINT,
                             <Self as #sdk::CordisService>::PORTABLE_CODECS,
@@ -512,7 +512,13 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                     'static,
                     #sdk::PluginResult<#sdk::__private::cordis_plugin_abi::bytes::AbiBytes>,
                 > {
-                    self.dispatch_portable_with_ctx(::core::option::Option::None, method, codec, payload)
+                    <Self as #sdk::portable_codec::PortableDispatch>::dispatch_portable_with_ctx(
+                        self,
+                        ::core::option::Option::None,
+                        method,
+                        codec,
+                        payload,
+                    )
                 }
 
                 fn dispatch_portable_with_ctx(
@@ -525,7 +531,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                     'static,
                     #sdk::PluginResult<#sdk::__private::cordis_plugin_abi::bytes::AbiBytes>,
                 > {
-                    if !self.codec_mask().contains(codec) {
+                    if !<Self as #sdk::portable_codec::PortableDispatch>::codec_mask(self).contains(codec) {
                         return ::std::boxed::Box::pin(async move {
                             ::core::result::Result::Err(#sdk::PluginError::with_status(
                                 #sdk::AbiStatusCode::CodecUnsupported,
@@ -659,7 +665,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             #backend_clone_impl
 
             /// Generated Cordis service facade for [`#trait_ident`].
-            #[derive(Clone)]
+            #[derive(::core::clone::Clone)]
             pub struct #service_ident {
                 pub(super) backend: __Backend,
             }

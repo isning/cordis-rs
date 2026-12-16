@@ -354,6 +354,11 @@ impl EventError {
 #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
 impl From<cordis_core::event::DispatchError> for PluginError {
     fn from(err: cordis_core::event::DispatchError) -> Self {
-        Self::new(err.to_string())
+        match &err {
+            cordis_core::event::DispatchError::WireCodecUnsupported { .. } => {
+                Self::with_status(AbiStatusCode::CodecChanged, err.to_string())
+            }
+            _ => Self::new(err.to_string()),
+        }
     }
 }

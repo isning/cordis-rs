@@ -212,7 +212,7 @@ where
 /// guest lifecycle controller backed by [`WasmPluginRuntime`] and [`WasmExecutor`].
 pub struct WasmGuestPlugin<P: CordisPluginEntry> {
     runtime: Arc<WasmPluginRuntime>,
-    last_config: crate::sync_lock::FastMutex<Option<Vec<u8>>>,
+    last_config: crate::sync_lock::FastMutex<Option<(WireCodec, Vec<u8>)>>,
     _marker: PhantomData<P>,
 }
 
@@ -257,13 +257,18 @@ impl<P: CordisPluginEntry> WasmGuestPlugin<P> {
         }
     }
 
-    /// Initializes the guest plugin with `host_ctx` and JSON `config_json`.
-    pub fn init(&self, host_ctx: WasmContextResource, config_json: &[u8]) -> PluginResult<()>
+    /// Initializes the guest plugin with `host_ctx`, wire `config_codec`, and `config_bytes`.
+    pub fn init_with_codec(
+        &self,
+        host_ctx: WasmContextResource,
+        config_codec: WireCodec,
+        config_bytes: &[u8],
+    ) -> PluginResult<()>
     where
         P::Config: DeserializeOwned,
     {
-        *self.last_config.lock() = Some(config_json.to_vec());
-        let cfg: P::Config = if config_json.is_empty() {
+        *self.last_config.lock() = Some((config_codec, config_bytes.to_vec()));
+        let cfg: P::Config = if config_bytes.is_empty() {
             serde_json::from_str("null")
                 .or_else(|_| serde_json::from_str("{}"))
                 .map_err(|e| {
@@ -273,18 +278,47 @@ impl<P: CordisPluginEntry> WasmGuestPlugin<P> {
                     )
                 })?
         } else {
-            serde_json::from_slice(config_json).map_err(|e| {
-                PluginError::with_status(
-                    AbiStatusCode::InvalidArg,
-                    format!("failed to deserialize config: {e}"),
-                )
-            })?
+            crate::portable_codec::decode_serde_config(config_codec, config_bytes)?
         };
         let prepared = P::prepare(cfg)
             .map_err(|e| PluginError::with_status(AbiStatusCode::InvalidArg, e.to_string()))?;
         let ctx = Context::from_wasm(host_ctx, Arc::clone(&self.runtime));
         let exec = WasmExecutor::new();
         exec.block_on(P::apply(ctx, prepared))?
+    }
+
+    /// Initializes the guest plugin with `host_ctx` and JSON `config_json`.
+    pub fn init(&self, host_ctx: WasmContextResource, config_json: &[u8]) -> PluginResult<()>
+    where
+        P::Config: DeserializeOwned,
+    {
+        self.init_with_codec(host_ctx, WireCodec::Json, config_json)
+    }
+
+    /// Rebuilds the guest's [`WasmPluginRuntime`] callback tables after
+    /// hibernation Store re-instantiation (`#11`) with explicit `config_codec`.
+    pub fn rehydrate_with_codec(
+        &self,
+        host_ctx: WasmContextResource,
+        config_codec: WireCodec,
+        config_bytes: Option<&[u8]>,
+    ) -> PluginResult<()>
+    where
+        P::Config: DeserializeOwned,
+    {
+        let (codec, stored) = match config_bytes {
+            Some(bytes) => {
+                *self.last_config.lock() = Some((config_codec, bytes.to_vec()));
+                (config_codec, bytes.to_vec())
+            }
+            None => self
+                .last_config
+                .lock()
+                .clone()
+                .unwrap_or_else(|| (config_codec, Vec::new())),
+        };
+        self.runtime.reset_for_rehydrate();
+        self.init_with_codec(host_ctx, codec, &stored)
     }
 
     /// Rebuilds the guest's [`WasmPluginRuntime`] callback tables after
@@ -297,15 +331,7 @@ impl<P: CordisPluginEntry> WasmGuestPlugin<P> {
     where
         P::Config: DeserializeOwned,
     {
-        let stored = match config_json {
-            Some(bytes) => {
-                *self.last_config.lock() = Some(bytes.to_vec());
-                bytes.to_vec()
-            }
-            None => self.last_config.lock().clone().unwrap_or_default(),
-        };
-        self.runtime.reset_for_rehydrate();
-        self.init(host_ctx, &stored)
+        self.rehydrate_with_codec(host_ctx, WireCodec::Json, config_json)
     }
 
     /// Dispatches an inbound `guest.invoke-service` call.
@@ -365,8 +391,6 @@ macro_rules! export_plugin {
         }
 
         #[cfg(target_arch = "wasm32")]
-        const _: () = {
-            $crate::export_wasm_component_guest!($plugin);
-        };
+        $crate::export_wasm_component_guest!($plugin);
     };
 }

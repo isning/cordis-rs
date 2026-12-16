@@ -236,7 +236,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
         #inner_fn
 
         #[allow(non_camel_case_types)]
-        #[derive(Clone, Copy, Debug, Default)]
+        #[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, ::core::default::Default)]
         #vis struct #struct_ident;
 
         impl #struct_ident {
@@ -318,11 +318,11 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                 }
 
                 fn inject(&self) -> #sdk::__private::cordis_core::InjectSpec {
-                    <Self as #sdk::CordisPluginEntry>::INJECT
-                        .iter()
-                        .fold(#sdk::__private::cordis_core::InjectSpec::none(), |spec, dep| {
-                            spec.require(*dep)
-                        })
+                    ::core::iter::Iterator::fold(
+                        <Self as #sdk::CordisPluginEntry>::INJECT.iter(),
+                        #sdk::__private::cordis_core::InjectSpec::none(),
+                        |spec, dep| spec.require(*dep),
+                    )
                 }
 
                 fn prepare(

@@ -18,7 +18,12 @@ pub const CORDIS_PLUGIN_WIT: &str = include_str!("../../cordis-plugin-abi/wit/co
 #[macro_export]
 macro_rules! export_wasm_component_guest {
     ($plugin:ty $(,)?) => {
+        #[doc(hidden)]
+        type __CordisWasmExportedPlugin = $plugin;
+
+        #[doc(hidden)]
         mod __cordis_wit_bindings {
+            use super::__CordisWasmExportedPlugin;
             use ::std::any::Any;
             use ::std::sync::Arc;
 
@@ -201,15 +206,15 @@ world plugin {
                 let status = status_to_wit(err.status_code());
                 wit_types::PluginError {
                     status,
-                    code: err.code,
+                    code: err.code.unwrap_or_default(),
                     message: err.message,
                 }
             }
 
             fn error_from_wit(err: wit_types::PluginError) -> PluginError {
                 PluginError {
-                    status: status_from_wit(err.status).as_u32(),
-                    code: err.code,
+                    status: status_from_wit(err.status) as u32,
+                    code: if err.code.is_empty() { None } else { Some(err.code) },
                     message: err.message,
                 }
             }
@@ -359,11 +364,13 @@ world plugin {
             }
 
             struct ComponentGuest;
-            static GUEST: ::std::sync::OnceLock<$crate::entry::WasmGuestPlugin<$plugin>> = ::std::sync::OnceLock::new();
+            static GUEST: ::std::sync::OnceLock<
+                $crate::entry::WasmGuestPlugin<__CordisWasmExportedPlugin>,
+            > = ::std::sync::OnceLock::new();
             static ACTIVATED: ::std::sync::atomic::AtomicBool = ::std::sync::atomic::AtomicBool::new(false);
 
-            fn guest() -> &'static $crate::entry::WasmGuestPlugin<$plugin> {
-                GUEST.get_or_init($crate::entry::WasmGuestPlugin::<$plugin>::new)
+            fn guest() -> &'static $crate::entry::WasmGuestPlugin<__CordisWasmExportedPlugin> {
+                GUEST.get_or_init($crate::entry::WasmGuestPlugin::<__CordisWasmExportedPlugin>::new)
             }
 
             impl WitGuest for ComponentGuest {
@@ -382,15 +389,16 @@ world plugin {
 
                 fn activate(
                     ctx: wit_host::Context,
-                    _config_codec: wit_types::Codec,
+                    config_codec: wit_types::Codec,
                     config: Vec<u8>,
                 ) -> Result<(), wit_types::PluginError> {
                     let res = WitCtx::into_resource(ctx);
+                    let codec = codec_from_wit(config_codec);
                     let already = ACTIVATED.swap(true, ::std::sync::atomic::Ordering::AcqRel);
                     let out = if already {
-                        guest().rehydrate(res, Some(&config))
+                        guest().rehydrate_with_codec(res, codec, Some(&config))
                     } else {
-                        guest().init(res, &config)
+                        guest().init_with_codec(res, codec, &config)
                     };
                     out.map_err(error_to_wit)
                 }

@@ -2163,7 +2163,12 @@ impl Context {
                         {
                             continue;
                         }
-                        Err(e) => return Err(EventError::new(e.to_string())),
+                        Err(e) => {
+                            return Err(EventError::from_plugin_error(
+                                event_name,
+                                PluginError::from(e),
+                            ));
+                        }
                     }
                 }
                 Err(EventError::CodecChanged { event: event_name.to_owned() })
@@ -2285,7 +2290,12 @@ impl Context {
                         {
                             continue;
                         }
-                        Err(e) => return Err(EventError::new(e.to_string())),
+                        Err(e) => {
+                            return Err(EventError::from_plugin_error(
+                                event_name,
+                                PluginError::from(e),
+                            ));
+                        }
                     }
                 }
                 Err(EventError::CodecChanged { event: event_name.to_owned() })
@@ -2427,7 +2437,12 @@ impl Context {
                         {
                             continue;
                         }
-                        Err(e) => return Err(EventError::new(e.to_string())),
+                        Err(e) => {
+                            return Err(EventError::from_plugin_error(
+                                event_name,
+                                PluginError::from(e),
+                            ));
+                        }
                     }
                 }
                 Err(EventError::CodecChanged { event: event_name.to_owned() })
@@ -3429,7 +3444,7 @@ impl Context {
                 };
                 ctx.emit_wire(event_name, routing.to_core_routing()?, wire)
                     .await
-                    .map_err(|e| EventError::new(e.to_string()))
+                    .map_err(|e| EventError::from_plugin_error(event_name, PluginError::from(e)))
             }
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {
@@ -3485,7 +3500,7 @@ impl Context {
                 match ctx
                     .query_wire(event_name, routing.to_core_routing()?, wire)
                     .await
-                    .map_err(|e| EventError::new(e.to_string()))?
+                    .map_err(|e| EventError::from_plugin_error(event_name, PluginError::from(e)))?
                 {
                     QueryOutcome::Answer(resp) => {
                         let out_codec = WireCodec::try_from(resp.codec)
@@ -3561,7 +3576,7 @@ impl Context {
                         Ok::<_, std::convert::Infallible>(w)
                     })
                     .await
-                    .map_err(|e| EventError::new(e.to_string()))?;
+                    .map_err(|e| EventError::from_plugin_error(event_name, PluginError::from(e)))?;
                 let out_codec = WireCodec::try_from(out.codec)
                     .map_err(|_| EventError::new("invalid waterfall wire codec"))?;
                 Ok((out_codec, AbiBytes::from_slice(out.bytes.as_slice())))
@@ -4195,12 +4210,7 @@ impl Context {
     // Caller Attribution, Permissions, Container Directories & Logging
     // -----------------------------------------------------------------------
 
-    /// Returns the active caller plugin ID if executing inside a caller-attributed call.
-    #[must_use]
-    pub fn caller_plugin_id(&self) -> Option<String> {
-        if let Some(id) = current_caller_plugin_id() {
-            return Some(id);
-        }
+    pub(crate) fn caller_plugin_id_backend_only(&self) -> Option<String> {
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             ContextBackend::Static(_) => None,
@@ -4218,6 +4228,15 @@ impl Context {
             }
             ContextBackend::Wasm { resource, .. } => resource.ops().caller_plugin_id(),
         }
+    }
+
+    /// Returns the active caller plugin ID if executing inside a caller-attributed call.
+    #[must_use]
+    pub fn caller_plugin_id(&self) -> Option<String> {
+        if let Some(id) = current_caller_plugin_id() {
+            return Some(id);
+        }
+        self.caller_plugin_id_backend_only()
     }
 
     pub(crate) fn caller_has_permission_backend_only(&self, permission_id: &str) -> bool {
@@ -4240,17 +4259,13 @@ impl Context {
     }
 
     pub(crate) fn capture_caller_context(&self) -> Option<crate::permissions::CallerContext> {
-        if let Some(id) = current_caller_plugin_id() {
+        if let Some(id) = self.caller_plugin_id_backend_only() {
             return Some(crate::permissions::CallerContext {
                 plugin_id: id,
                 checker: Arc::new(ContextCallerPermissionCheck(self.clone())),
             });
         }
-        let id = self.caller_plugin_id()?;
-        Some(crate::permissions::CallerContext {
-            plugin_id: id,
-            checker: Arc::new(ContextCallerPermissionCheck(self.clone())),
-        })
+        crate::permissions::current_caller_context()
     }
 
     /// Returns `true` if the active caller holds `permission_id` (fail-closed).
