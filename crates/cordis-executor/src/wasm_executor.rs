@@ -355,6 +355,17 @@ impl WasmComponentDefinition {
         self
     }
 
+    /// Override whether `.cwasm` disk caching is used for this plugin's compiled artifact.
+    pub fn with_cache_compiled_module(mut self, enabled: bool) -> Self {
+        self.cache_compiled_module = Some(enabled);
+        self
+    }
+
+    /// Return the optional per-plugin `.cwasm` disk cache override.
+    pub fn cache_compiled_module(&self) -> Option<bool> {
+        self.cache_compiled_module
+    }
+
     /// Apply load-time Wasm settings from a [`WasmBundleExtension`] (`AP-33`).
     pub fn with_bundle_extension(mut self, ext: &WasmBundleExtension) -> Self {
         self.hibernatable = ext.hibernatable;
@@ -849,7 +860,11 @@ fn build_component_store(
         authority: params.authority,
         container_dirs: params.container_dirs,
         wasi_ctx,
-        resource_table: ResourceTable::new(),
+        resource_table: {
+            let mut table = ResourceTable::new();
+            table.set_max_capacity(limits.max_resource_table_entries.max(16));
+            table
+        },
         mirrored_epoch: Arc::clone(&mirrored_epoch),
         soft_yield_ticks,
         hard_deadline_epoch: u64::MAX,
@@ -1633,6 +1648,14 @@ struct WireEventDispatchInput<'a> {
 
 impl Drop for WasmStoreState {
     fn drop(&mut self) {
+        let streams: Vec<(u64, u64)> = {
+            let mut open = self.open_streams.lock();
+            std::mem::take(&mut *open)
+        };
+        for (tx, rx) in streams {
+            let _ = self.stream_registry.close(tx);
+            let _ = self.stream_registry.close(rx);
+        }
         self.live_stores.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -2036,7 +2059,7 @@ impl wit_host::HostContext for WasmStoreState {
         let name = ServiceName::new(service_name);
         match self
             .codec_cache
-            .get_or_bind(realm_key, &target_ctx, &name, &contract, &consumer_codecs)
+            .bind_fresh(realm_key, &target_ctx, &name, &contract, &consumer_codecs)
         {
             Ok(bound) => Ok(Ok(dual_codec_to_wit(bound.codec()))),
             Err(err) => Ok(Err(plugin_err_with_status(
@@ -2684,6 +2707,9 @@ impl wit_host::HostContext for WasmStoreState {
                 let tx = match self.resource_table.push(WasmStreamTx { handle: tx_handle }) {
                     Ok(r) => r,
                     Err(err) => {
+                        self.open_streams
+                            .lock()
+                            .retain(|&(tx_id, rx_id)| tx_id != tx_handle || rx_id != rx_handle);
                         let _ = reg.close(rx_handle);
                         let _ = reg.close(tx_handle);
                         return Ok(Err(plugin_err_with_status(
@@ -2697,6 +2723,9 @@ impl wit_host::HostContext for WasmStoreState {
                     Ok(r) => r,
                     Err(err) => {
                         let _ = self.resource_table.delete(tx);
+                        self.open_streams
+                            .lock()
+                            .retain(|&(tx_id, rx_id)| tx_id != tx_handle || rx_id != rx_handle);
                         let _ = reg.close(rx_handle);
                         let _ = reg.close(tx_handle);
                         return Ok(Err(plugin_err_with_status(
@@ -4277,6 +4306,15 @@ impl WasmtimeExecutor {
         &self,
         wasm_bytes: Arc<[u8]>,
     ) -> Result<Arc<Component>, WasmLoadError> {
+        self.get_or_compile_component_with_disk_cache(wasm_bytes, true)
+            .await
+    }
+
+    async fn get_or_compile_component_with_disk_cache(
+        &self,
+        wasm_bytes: Arc<[u8]>,
+        use_disk_cache: bool,
+    ) -> Result<Arc<Component>, WasmLoadError> {
         let hash = content_hash_bytes(&wasm_bytes);
         if let Some(existing) = self
             .component_cache
@@ -4289,7 +4327,7 @@ impl WasmtimeExecutor {
 
         let engine = Arc::clone(&self.engine);
         let bytes = Arc::clone(&wasm_bytes);
-        let cache_dir = self.cwasm_cache_dir.clone();
+        let cache_dir = use_disk_cache.then(|| self.cwasm_cache_dir.clone()).flatten();
         let stats = Arc::clone(&self.cwasm_stats);
         let compiled = tokio::task::spawn_blocking(move || {
             load_or_compile_artifact_sync(
@@ -4326,6 +4364,15 @@ impl WasmtimeExecutor {
         &self,
         wasm_bytes: Arc<[u8]>,
     ) -> Result<Arc<Module>, WasmLoadError> {
+        self.get_or_compile_module_with_disk_cache(wasm_bytes, true)
+            .await
+    }
+
+    async fn get_or_compile_module_with_disk_cache(
+        &self,
+        wasm_bytes: Arc<[u8]>,
+        use_disk_cache: bool,
+    ) -> Result<Arc<Module>, WasmLoadError> {
         let hash = content_hash_bytes(&wasm_bytes);
         if let Some(existing) = self.module_cache.lock().get(&hash).and_then(Weak::upgrade) {
             return Ok(existing);
@@ -4333,7 +4380,7 @@ impl WasmtimeExecutor {
 
         let engine = Arc::clone(&self.engine);
         let bytes = Arc::clone(&wasm_bytes);
-        let cache_dir = self.cwasm_cache_dir.clone();
+        let cache_dir = use_disk_cache.then(|| self.cwasm_cache_dir.clone()).flatten();
         let stats = Arc::clone(&self.cwasm_stats);
         let compiled = tokio::task::spawn_blocking(move || {
             load_or_compile_artifact_sync(
@@ -4385,6 +4432,14 @@ impl WasmtimeExecutor {
                 && live.last_active.elapsed() >= min_idle
                 && let Some(bp) = live.hibernation_blueprint.take()
             {
+                let streams: Vec<(u64, u64)> = {
+                    let mut open = bp.open_streams.lock();
+                    std::mem::take(&mut *open)
+                };
+                for (tx, rx) in streams {
+                    let _ = bp.stream_registry.close(tx);
+                    let _ = bp.stream_registry.close(rx);
+                }
                 bp.codec_cache.clear();
                 *state = WasmSlotState::Hibernated(bp);
                 evicted += 1;
@@ -4472,15 +4527,22 @@ impl PluginExecutor for WasmtimeExecutor {
     ) -> ExecutorFuture<'a, Result<Self::Instance, Self::Error>> {
         let executor = self.clone();
         Box::pin(async move {
+            let use_disk_cache = definition.cache_compiled_module.unwrap_or(true);
             let compiled = match definition.artifact_kind {
                 WasmArtifactKind::Component => CompiledWasmArtifact::Component(
                     executor
-                        .get_or_compile_component(Arc::clone(&definition.wasm_bytes))
+                        .get_or_compile_component_with_disk_cache(
+                            Arc::clone(&definition.wasm_bytes),
+                            use_disk_cache,
+                        )
                         .await?,
                 ),
                 WasmArtifactKind::CoreModule => CompiledWasmArtifact::CoreModule(
                     executor
-                        .get_or_compile_module(Arc::clone(&definition.wasm_bytes))
+                        .get_or_compile_module_with_disk_cache(
+                            Arc::clone(&definition.wasm_bytes),
+                            use_disk_cache,
+                        )
                         .await?,
                 ),
             };

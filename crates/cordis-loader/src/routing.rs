@@ -861,6 +861,7 @@ pub struct UnifiedArtifactResolver {
     artifact_checkers: RwLock<HashMap<String, Arc<PermissionChecker>>>,
     artifact_plugin_ids: RwLock<HashMap<String, String>>,
     artifact_target_abis: RwLock<HashMap<String, (String, String)>>,
+    artifact_wasm_extensions: RwLock<HashMap<String, WasmBundleExtension>>,
     native_abi_table: Arc<NativeAbiTable>,
     c_abi_executor: Arc<CAbiExecutor>,
     wasm_executor: Arc<WasmtimeExecutor>,
@@ -891,6 +892,7 @@ impl UnifiedArtifactResolver {
             artifact_checkers: RwLock::new(HashMap::new()),
             artifact_plugin_ids: RwLock::new(HashMap::new()),
             artifact_target_abis: RwLock::new(HashMap::new()),
+            artifact_wasm_extensions: RwLock::new(HashMap::new()),
             native_abi_table: Arc::new(NativeAbiTable::new()),
             c_abi_executor: Arc::new(CAbiExecutor::new()),
             wasm_executor: Arc::new(wasm_executor),
@@ -1057,6 +1059,21 @@ impl UnifiedArtifactResolver {
         self.artifact_target_abis.write().remove(key);
     }
 
+    /// Register or clear a parsed [`WasmBundleExtension`] for `key` (used by
+    /// hot-reload staging so staged Wasm copies preserve `hibernatable`,
+    /// `max_memory_bytes`, and `cache_compiled_module`).
+    pub fn register_wasm_extension(&self, key: &str, ext: Option<WasmBundleExtension>) {
+        let mut map = self.artifact_wasm_extensions.write();
+        match ext {
+            Some(ext) => {
+                map.insert(key.to_owned(), ext);
+            }
+            None => {
+                map.remove(key);
+            }
+        }
+    }
+
     /// Register a custom JS/TS artifact handler invoked whenever a
     /// `.js`/`.mjs`/`.cjs` file or `package.json` directory is resolved.
     pub fn register_js_handler<F, E>(&self, handler: F)
@@ -1169,7 +1186,7 @@ impl PluginResolver for UnifiedArtifactResolver {
         let selected_target_abi: Option<(String, String)>;
         let mut bundle_plugin_id: Option<String> = None;
         let mut selected_runtime_deps: Option<RuntimeDeps> = None;
-        let mut selected_wasm_ext: Option<WasmBundleExtension> = None;
+        let selected_wasm_ext: Option<WasmBundleExtension>;
 
         let bundle_policy = *self.bundle_policy.read();
         let (permission_store, container_root) = match self.host_env.permission_config() {
@@ -1201,6 +1218,7 @@ impl PluginResolver for UnifiedArtifactResolver {
             selected.resolved_path
         } else {
             selected_target_abi = self.artifact_target_abis.read().get(&key).cloned();
+            selected_wasm_ext = self.artifact_wasm_extensions.read().get(&key).cloned();
             raw_path
         };
 

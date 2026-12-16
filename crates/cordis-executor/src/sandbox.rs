@@ -37,6 +37,8 @@ pub struct WasmResourceLimits {
     pub max_tables: usize,
     /// Maximum Wasm memories per Store (default: 4).
     pub max_memories: usize,
+    /// Maximum host-side WASI/Cordis `ResourceTable` entries per Store (default: 1,024).
+    pub max_resource_table_entries: usize,
     /// Optional per-Store fuel budget (default: `None`; epoch interruption active).
     pub fuel_budget: Option<u64>,
     /// Optional async cooperative yield interval in fuel units (default: `None`).
@@ -55,6 +57,7 @@ impl Default for WasmResourceLimits {
             max_instances: 16,
             max_tables: 16,
             max_memories: 4,
+            max_resource_table_entries: 1024,
             fuel_budget: None,
             fuel_async_yield_interval: None,
             epoch_deadline_ticks: Some(50),

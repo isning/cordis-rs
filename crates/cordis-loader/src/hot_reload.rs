@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use cordis_core::{Context, FiberHandle, PreparedPlugin};
 use cordis_executor::{
     CAbiUnloadPolicy, ExecutorMetrics, RuntimeDeps, StabbyUnloadPolicy, StagedFileLease,
+    WasmBundleExtension,
 };
 use cordis_permissions::{PermissionChecker, PermissionGrant, PermissionLockEntry};
 use parking_lot::{Mutex as SyncMutex, RwLock};
@@ -536,6 +537,7 @@ struct LiveReloadSlot {
     bundle_plugin_id: Option<String>,
     bundle_lock_baseline: Option<PermissionLockEntry>,
     selected_target_abi: Option<(String, String)>,
+    wasm_extension: Option<WasmBundleExtension>,
     checker: Option<Arc<PermissionChecker>>,
     runtime_deps: Option<RuntimeDeps>,
     config: serde_json::Value,
@@ -551,6 +553,7 @@ struct LiveReloadSlot {
 struct ResolvedBundleInput {
     artifact_path: PathBuf,
     selected_target_abi: Option<(String, String)>,
+    wasm_extension: Option<WasmBundleExtension>,
     verified_bytes: Option<Vec<u8>>,
     bundle_plugin_id: Option<String>,
     bundle_lock_baseline: Option<PermissionLockEntry>,
@@ -594,6 +597,7 @@ fn unregister_resolver_slot(
     resolver.register_permission_checker(key, None);
     resolver.register_plugin_id(key, None);
     resolver.unregister_target_abi(key);
+    resolver.register_wasm_extension(key, None);
     resolver.unregister_artifact_path(key);
 }
 
@@ -627,6 +631,7 @@ enum ReloadCancelPhase {
         old_staged_lease: Arc<StagedFileLease>,
         old_plugin_id: Option<String>,
         old_target_abi: Option<(String, String)>,
+        old_wasm_extension: Option<WasmBundleExtension>,
         old_checker: Option<Arc<PermissionChecker>>,
     },
     AfterDispose {
@@ -660,6 +665,7 @@ impl Drop for ReloadCancelGuard {
                 old_staged_lease,
                 old_plugin_id,
                 old_target_abi,
+                old_wasm_extension,
                 old_checker,
             } => {
                 old_gate.reset_draining();
@@ -674,6 +680,8 @@ impl Drop for ReloadCancelGuard {
                             .register_target_abi(&self.key, target_abi.clone()),
                         None => self.resolver.unregister_target_abi(&self.key),
                     }
+                    self.resolver
+                        .register_wasm_extension(&self.key, old_wasm_extension.clone());
                     self.resolver
                         .register_permission_checker(&self.key, old_checker.clone());
                 }
@@ -983,6 +991,7 @@ impl HotReloadController {
                     bundle_plugin_id: resolved.bundle_plugin_id,
                     bundle_lock_baseline: resolved.bundle_lock_baseline,
                     selected_target_abi: resolved.selected_target_abi,
+                    wasm_extension: resolved.wasm_extension,
                     checker: resolved.checker,
                     runtime_deps: resolved.runtime_deps,
                     config,
@@ -1030,6 +1039,7 @@ impl HotReloadController {
             expected_plugin_id,
             old_lock_baseline,
             old_target_abi,
+            old_wasm_extension,
             old_staged_lease,
             old_sha256_hex,
             old_artifact_kind,
@@ -1053,6 +1063,7 @@ impl HotReloadController {
                 slot.bundle_plugin_id.clone(),
                 slot.bundle_lock_baseline.clone(),
                 slot.selected_target_abi.clone(),
+                slot.wasm_extension.clone(),
                 Arc::clone(&slot.staged_lease),
                 slot.sha256_hex.clone(),
                 slot.artifact_kind,
@@ -1078,6 +1089,7 @@ impl HotReloadController {
                 old_staged_lease: Arc::clone(&old_staged_lease),
                 old_plugin_id: expected_plugin_id.clone(),
                 old_target_abi: old_target_abi.clone(),
+                old_wasm_extension: old_wasm_extension.clone(),
                 old_checker: old_checker.clone(),
             },
             active: true,
@@ -1215,6 +1227,7 @@ impl HotReloadController {
                     let old_config_rb = old_config.clone();
                     let inject_rb = inject.clone();
                     let old_target_abi_rb = old_target_abi.clone();
+                    let old_wasm_extension_rb = old_wasm_extension.clone();
                     let old_checker_rb = old_checker.clone();
                     let old_runtime_deps_rb = old_runtime_deps.clone();
                     let old_prepared = tokio::task::spawn_blocking(move || {
@@ -1223,6 +1236,7 @@ impl HotReloadController {
                             &key_rb,
                             expected_id_rb.as_deref(),
                             old_target_abi_rb.as_ref(),
+                            old_wasm_extension_rb.as_ref(),
                             &old_lease_rb,
                             old_artifact_kind,
                             policy,
@@ -1250,6 +1264,7 @@ impl HotReloadController {
                                 bundle_plugin_id: expected_plugin_id,
                                 bundle_lock_baseline: old_lock_baseline,
                                 selected_target_abi: old_target_abi,
+                                wasm_extension: old_wasm_extension,
                                 checker: old_checker,
                                 runtime_deps: old_runtime_deps,
                                 config: old_config,
@@ -1300,6 +1315,7 @@ impl HotReloadController {
                     bundle_plugin_id: resolved.bundle_plugin_id,
                     bundle_lock_baseline: resolved.bundle_lock_baseline,
                     selected_target_abi: resolved.selected_target_abi,
+                    wasm_extension: resolved.wasm_extension,
                     checker: resolved.checker,
                     runtime_deps: resolved.runtime_deps,
                     config,
@@ -1554,6 +1570,7 @@ fn stage_and_validate_artifact_blocking(
         key,
         resolved.bundle_plugin_id.as_deref(),
         resolved.selected_target_abi.as_ref(),
+        resolved.wasm_extension.as_ref(),
         &staged.lease,
         artifact_kind,
         policy,
@@ -1588,6 +1605,7 @@ fn resolve_bundle_if_applicable_blocking(
         return Ok(ResolvedBundleInput {
             artifact_path: source_path.to_path_buf(),
             selected_target_abi: None,
+            wasm_extension: None,
             verified_bytes: None,
             bundle_plugin_id: None,
             bundle_lock_baseline: None,
@@ -1659,6 +1677,7 @@ fn resolve_bundle_if_applicable_blocking(
     Ok(ResolvedBundleInput {
         artifact_path: selected.resolved_path,
         selected_target_abi: Some((selected.artifact.target, selected.artifact.abi)),
+        wasm_extension: selected.wasm_extension,
         verified_bytes: Some(selected.bytes),
         bundle_plugin_id: Some(manifest.plugin_id),
         bundle_lock_baseline: Some(lock_baseline),
@@ -1673,6 +1692,7 @@ fn prepare_staged_with_resolver(
     key: &str,
     plugin_id: Option<&str>,
     target_abi: Option<&(String, String)>,
+    wasm_extension: Option<&WasmBundleExtension>,
     staged_lease: &Arc<StagedFileLease>,
     artifact_kind: ArtifactKind,
     policy: HotReloadPolicy,
@@ -1689,6 +1709,7 @@ fn prepare_staged_with_resolver(
         Some(pair) => resolver.register_target_abi(key, pair.clone()),
         None => resolver.unregister_target_abi(key),
     }
+    resolver.register_wasm_extension(key, wasm_extension.cloned());
     resolver.register_permission_checker(key, checker.clone());
 
     // Single-stage loading for `StabbyCdylib`: enforce native-load policy once here

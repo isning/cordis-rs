@@ -639,6 +639,7 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
         max_instances: 4,
         max_tables: 4,
         max_memories: 2,
+        max_resource_table_entries: 1024,
         fuel_budget: None,
         fuel_async_yield_interval: None,
         epoch_deadline_ticks: Some(200),

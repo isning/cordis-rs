@@ -155,6 +155,19 @@ pub fn check_wasi_socket_addr(
         };
         canonical_rule_ip == canonical_addr_ip && rule_port.is_none_or(|p| p == addr.port())
     };
+    let ip_rule_matches_host = |rule: &str| -> bool {
+        let Some((rule_host, _)) = cordis_permissions::parse_host_rule(rule) else {
+            return false;
+        };
+        let Ok(rule_ip) = rule_host.parse::<IpAddr>() else {
+            return false;
+        };
+        let canonical_rule_ip = match rule_ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            v4 => v4,
+        };
+        canonical_rule_ip == canonical_addr_ip
+    };
 
     let inbound_peer_allowed = || -> bool {
         if grant.denied_permissions().contains("net:listen") {
@@ -222,16 +235,54 @@ pub fn check_wasi_socket_addr(
                         .iter()
                         .any(|denied| cordis_permissions::host_rule_matches(denied, rule))
             });
-            return checker.check_permission("net.connect").is_ok()
+            if checker.check_permission("net.connect").is_ok()
                 && !grant.denied_permissions().contains("net:https")
-                && has_usable_ip_target;
-        }
-        SocketAddrUse::TcpBind | SocketAddrUse::TcpListen | SocketAddrUse::UdpBind => {
-            if grant.denied_hosts().iter().any(|denied| ip_rule_matches(denied)) {
+                && has_usable_ip_target
+            {
+                return true;
+            }
+            // Fall through to explicit `net.listen` check so listen-only plugins
+            // can bind an ephemeral port on `0.0.0.0:0` / `[::]:0` when permitted.
+            if grant
+                .denied_hosts()
+                .iter()
+                .any(|denied| ip_rule_matches_host(denied))
+            {
                 return false;
             }
             let host = canonical_addr_ip.to_string();
-            return checker.check_net_listen(NetListenTarget { host: &host, port: Some(addr.port()), resolved_ip: Some(addr.ip()) }).is_ok();
+            return checker
+                .check_net_listen(NetListenTarget {
+                    host: &host,
+                    port: None,
+                    resolved_ip: Some(addr.ip()),
+                })
+                .is_ok();
+        }
+        SocketAddrUse::TcpBind | SocketAddrUse::TcpListen | SocketAddrUse::UdpBind => {
+            let denied = if addr.port() == 0 {
+                grant
+                    .denied_hosts()
+                    .iter()
+                    .any(|denied| ip_rule_matches_host(denied))
+            } else {
+                grant
+                    .denied_hosts()
+                    .iter()
+                    .any(|denied| ip_rule_matches(denied))
+            };
+            if denied {
+                return false;
+            }
+            let host = canonical_addr_ip.to_string();
+            let port = (addr.port() != 0).then_some(addr.port());
+            return checker
+                .check_net_listen(NetListenTarget {
+                    host: &host,
+                    port,
+                    resolved_ip: Some(addr.ip()),
+                })
+                .is_ok();
         }
         _ => {}
     }

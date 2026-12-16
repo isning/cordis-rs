@@ -1493,6 +1493,41 @@ impl PortableCodecCache {
         Ok(bound)
     }
 
+    /// Perform an O(1) fresh codec negotiation against `context`, updating the
+    /// cache only on a cache miss or when the backing `ServicePublicationId`
+    /// changed (and invalidating any stale entry on lookup/negotiation error).
+    pub fn bind_fresh(
+        &self,
+        realm_key: u64,
+        context: &ForeignContext,
+        name: &ServiceName,
+        contract: &PortableContract,
+        consumer_codecs: &CodecSet,
+    ) -> Result<BoundCodecService, CodecServiceError> {
+        let bound = match bind_codec_service_sync(context, name, contract, consumer_codecs) {
+            Ok(bound) => bound,
+            Err(err) => {
+                self.invalidate(realm_key, name, None);
+                return Err(err);
+            }
+        };
+        let fresh_pub_id = bound.service_ref.publication_id();
+        let unchanged = self
+            .entries
+            .read()
+            .get(&realm_key)
+            .and_then(|realm| realm.get(name))
+            .is_some_and(|(cached_id, _)| *cached_id == fresh_pub_id);
+        if !unchanged {
+            self.entries
+                .write()
+                .entry(realm_key)
+                .or_default()
+                .insert(name.clone(), (fresh_pub_id, Arc::clone(&bound.service_ref)));
+        }
+        Ok(bound)
+    }
+
     /// Invalidate a cached entry when `stale_pub_id` matches (or unconditionally if `None`).
     pub fn invalidate(
         &self,
