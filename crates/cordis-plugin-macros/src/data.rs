@@ -17,6 +17,8 @@ fn has_repr_attr(attrs: &[syn::Attribute]) -> bool {
 }
 
 pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let (sdk, sdk_str) = crate::sdk_crate_path();
+    let serde_crate_attr = format!("{sdk_str}::__private::serde");
     if !attr.is_empty() {
         return syn::Error::new(
             proc_macro2::Span::call_site(),
@@ -54,7 +56,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             let serde_crate_attr = if has_serde_crate_attr(attrs) {
                 quote! {}
             } else {
-                quote! { #[serde(crate = "::cordis_plugin_sdk::__private::serde")] }
+                quote! { #[serde(crate = #serde_crate_attr)] }
             };
             let layout_tag = ident.to_string();
             quote! {
@@ -62,33 +64,33 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                 #[derive(
                     ::core::clone::Clone,
                     ::core::fmt::Debug,
-                    ::cordis_plugin_sdk::__private::serde::Serialize,
-                    ::cordis_plugin_sdk::__private::serde::Deserialize,
-                    ::cordis_plugin_sdk::__private::rkyv::Archive,
-                    ::cordis_plugin_sdk::__private::rkyv::Serialize,
-                    ::cordis_plugin_sdk::__private::rkyv::Deserialize,
+                    #sdk::__private::serde::Serialize,
+                    #sdk::__private::serde::Deserialize,
+                    #sdk::__private::rkyv::Archive,
+                    #sdk::__private::rkyv::Serialize,
+                    #sdk::__private::rkyv::Deserialize,
                 )]
-                #[rkyv(crate = ::cordis_plugin_sdk::__private::rkyv)]
+                #[rkyv(crate = #sdk::__private::rkyv)]
                 #serde_crate_attr
                 #parsed
 
-                impl ::cordis_plugin_sdk::CordisFfiTransfer for #ident {
-                    type Abi = ::cordis_plugin_sdk::__private::cordis_plugin_abi::bytes::AbiBytes;
+                impl #sdk::CordisFfiTransfer for #ident {
+                    type Abi = #sdk::__private::cordis_plugin_abi::bytes::AbiBytes;
                     const ABI_LAYOUT_TAG: &'static str = #layout_tag;
 
-                    fn into_abi(self) -> ::cordis_plugin_sdk::PluginResult<Self::Abi> {
-                        ::cordis_plugin_sdk::portable_codec::encode_portable(
-                            ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::WireCodec::Rkyv,
+                    fn into_abi(self) -> #sdk::PluginResult<Self::Abi> {
+                        #sdk::portable_codec::encode_portable(
+                            #sdk::__private::cordis_plugin_abi::v1::WireCodec::Rkyv,
                             &self,
                         )
                     }
 
                     fn from_abi(
                         abi: Self::Abi,
-                        _ctx: &::cordis_plugin_sdk::Context,
-                    ) -> ::cordis_plugin_sdk::PluginResult<Self> {
-                        ::cordis_plugin_sdk::portable_codec::decode_portable(
-                            ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::WireCodec::Rkyv,
+                        _ctx: &#sdk::Context,
+                    ) -> #sdk::PluginResult<Self> {
+                        #sdk::portable_codec::decode_portable(
+                            #sdk::__private::cordis_plugin_abi::v1::WireCodec::Rkyv,
                             &abi,
                         )
                     }
@@ -127,7 +129,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             let serde_crate_attr = if has_serde_crate_attr(attrs) {
                 quote! {}
             } else {
-                quote! { #[serde(crate = "::cordis_plugin_sdk::__private::serde")] }
+                quote! { #[serde(crate = #serde_crate_attr)] }
             };
             let layout_tag = ident.to_string();
             quote! {
@@ -135,33 +137,33 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                 #[derive(
                     ::core::clone::Clone,
                     ::core::fmt::Debug,
-                    ::cordis_plugin_sdk::__private::serde::Serialize,
-                    ::cordis_plugin_sdk::__private::serde::Deserialize,
-                    ::cordis_plugin_sdk::__private::rkyv::Archive,
-                    ::cordis_plugin_sdk::__private::rkyv::Serialize,
-                    ::cordis_plugin_sdk::__private::rkyv::Deserialize,
+                    #sdk::__private::serde::Serialize,
+                    #sdk::__private::serde::Deserialize,
+                    #sdk::__private::rkyv::Archive,
+                    #sdk::__private::rkyv::Serialize,
+                    #sdk::__private::rkyv::Deserialize,
                 )]
-                #[rkyv(crate = ::cordis_plugin_sdk::__private::rkyv)]
+                #[rkyv(crate = #sdk::__private::rkyv)]
                 #serde_crate_attr
                 #parsed
 
-                impl ::cordis_plugin_sdk::CordisFfiTransfer for #ident {
-                    type Abi = ::cordis_plugin_sdk::__private::cordis_plugin_abi::bytes::AbiBytes;
+                impl #sdk::CordisFfiTransfer for #ident {
+                    type Abi = #sdk::__private::cordis_plugin_abi::bytes::AbiBytes;
                     const ABI_LAYOUT_TAG: &'static str = #layout_tag;
 
-                    fn into_abi(self) -> ::cordis_plugin_sdk::PluginResult<Self::Abi> {
-                        ::cordis_plugin_sdk::portable_codec::encode_portable(
-                            ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::WireCodec::Rkyv,
+                    fn into_abi(self) -> #sdk::PluginResult<Self::Abi> {
+                        #sdk::portable_codec::encode_portable(
+                            #sdk::__private::cordis_plugin_abi::v1::WireCodec::Rkyv,
                             &self,
                         )
                     }
 
                     fn from_abi(
                         abi: Self::Abi,
-                        _ctx: &::cordis_plugin_sdk::Context,
-                    ) -> ::cordis_plugin_sdk::PluginResult<Self> {
-                        ::cordis_plugin_sdk::portable_codec::decode_portable(
-                            ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::WireCodec::Rkyv,
+                        _ctx: &#sdk::Context,
+                    ) -> #sdk::PluginResult<Self> {
+                        #sdk::portable_codec::decode_portable(
+                            #sdk::__private::cordis_plugin_abi::v1::WireCodec::Rkyv,
                             &abi,
                         )
                     }

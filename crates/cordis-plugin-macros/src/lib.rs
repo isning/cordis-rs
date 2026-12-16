@@ -71,3 +71,20 @@ pub fn derive_plugin_config(input: TokenStream) -> TokenStream {
 pub fn cordis_require_permission(attr: TokenStream, item: TokenStream) -> TokenStream {
     require_perm::expand(attr, item)
 }
+
+pub(crate) fn sdk_crate_path() -> (proc_macro2::TokenStream, String) {
+    match proc_macro_crate::crate_name("cordis-plugin-sdk") {
+        Ok(proc_macro_crate::FoundCrate::Itself) => {
+            if std::env::var("CARGO_CRATE_NAME").as_deref() == Ok("cordis_plugin_sdk") {
+                (quote::quote!(crate), "crate".to_owned())
+            } else {
+                (quote::quote!(::cordis_plugin_sdk), "::cordis_plugin_sdk".to_owned())
+            }
+        }
+        Ok(proc_macro_crate::FoundCrate::Name(name)) => {
+            let ident = proc_macro2::Ident::new(&name, proc_macro2::Span::call_site());
+            (quote::quote!(::#ident), format!("::{name}"))
+        }
+        Err(_) => (quote::quote!(::cordis_plugin_sdk), "::cordis_plugin_sdk".to_owned()),
+    }
+}

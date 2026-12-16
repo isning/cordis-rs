@@ -3,6 +3,7 @@ use quote::quote;
 use syn::{ItemFn, LitStr};
 
 pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let (sdk, _) = crate::sdk_crate_path();
     let perm_lit = match syn::parse::<LitStr>(attr) {
         Ok(lit) => lit,
         Err(_) => {
@@ -32,7 +33,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let orig_block = &func.block;
     let wrapped: syn::Block = syn::parse_quote!({
-        ::cordis_plugin_sdk::permissions::ensure_caller_has_permission(#perm_lit)?;
+        #sdk::permissions::ensure_caller_has_permission(#perm_lit)?;
         #orig_block
     });
     *func.block = wrapped;

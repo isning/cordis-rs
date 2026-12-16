@@ -204,7 +204,11 @@ impl<S: CordisService> ServicePublicationHandle<S> {
                     let _ = reg.unregister();
                 }
                 let next_id = publish_wasm_service(resource, runtime, service)?;
-                *cb_id.lock() = Some(next_id);
+                if let Some(displaced_id) = cb_id.lock().replace(next_id)
+                    && let Some(reg) = runtime.take_service_registration(displaced_id)
+                {
+                    let _ = reg.unregister();
+                }
                 Ok(())
             }
             PublicationBackend::_Phantom(_) => unreachable!(),
@@ -238,7 +242,11 @@ impl<S: CordisService> ServicePublicationHandle<S> {
                     let _ = reg.unregister();
                 }
                 let next_id = publish_wasm_service(resource, runtime, service)?;
-                *cb_id.lock() = Some(next_id);
+                if let Some(displaced_id) = cb_id.lock().replace(next_id)
+                    && let Some(reg) = runtime.take_service_registration(displaced_id)
+                {
+                    let _ = reg.unregister();
+                }
                 Ok(())
             }
             PublicationBackend::_Phantom(_) => unreachable!(),

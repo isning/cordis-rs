@@ -148,6 +148,7 @@ fn extract_doc_string(attrs: &[Attribute]) -> Option<String> {
 }
 
 pub fn expand(input: TokenStream) -> TokenStream {
+    let (sdk, _) = crate::sdk_crate_path();
     let derive = match syn::parse::<DeriveInput>(input) {
         Ok(d) => d,
         Err(e) => return e.to_compile_error().into(),
@@ -188,10 +189,10 @@ pub fn expand(input: TokenStream) -> TokenStream {
                     let has_default = serde_info.has_default;
                     let doc_stmt = match extract_doc_string(&field.attrs) {
                         Some(doc) => quote! {
-                            if let ::cordis_plugin_sdk::__private::serde_json::Value::Object(ref mut map) = prop {
+                            if let #sdk::__private::serde_json::Value::Object(ref mut map) = prop {
                                 map.insert(
                                     ::std::string::String::from("description"),
-                                    ::cordis_plugin_sdk::__private::serde_json::Value::String(
+                                    #sdk::__private::serde_json::Value::String(
                                         ::std::string::String::from(#doc),
                                     ),
                                 );
@@ -201,12 +202,12 @@ pub fn expand(input: TokenStream) -> TokenStream {
                     };
                     stmts.push(quote! {
                         {
-                            let mut prop = <#ty as ::cordis_plugin_sdk::JsonSchemaType>::schema();
+                            let mut prop = <#ty as #sdk::JsonSchemaType>::schema();
                             #doc_stmt
                             properties.insert(::std::string::String::from(#field_name), prop);
-                            if !#has_default && <#ty as ::cordis_plugin_sdk::JsonSchemaType>::IS_REQUIRED {
+                            if !#has_default && <#ty as #sdk::JsonSchemaType>::IS_REQUIRED {
                                 required.push(
-                                    ::cordis_plugin_sdk::__private::serde_json::Value::String(
+                                    #sdk::__private::serde_json::Value::String(
                                         ::std::string::String::from(#field_name),
                                     ),
                                 );
@@ -234,54 +235,54 @@ pub fn expand(input: TokenStream) -> TokenStream {
         quote! {
             root.insert(
                 ::std::string::String::from("additionalProperties"),
-                ::cordis_plugin_sdk::__private::serde_json::Value::Bool(false),
+                #sdk::__private::serde_json::Value::Bool(false),
             );
         }
     };
 
     quote! {
-        impl #impl_generics ::cordis_plugin_sdk::PluginConfig for #ident #ty_generics #where_clause {
-            fn json_schema() -> ::cordis_plugin_sdk::__private::serde_json::Value {
-                let mut properties = ::cordis_plugin_sdk::__private::serde_json::Map::new();
+        impl #impl_generics #sdk::PluginConfig for #ident #ty_generics #where_clause {
+            fn json_schema() -> #sdk::__private::serde_json::Value {
+                let mut properties = #sdk::__private::serde_json::Map::new();
                 let mut required = ::std::vec::Vec::new();
                 #field_entries
-                let mut root = ::cordis_plugin_sdk::__private::serde_json::Map::new();
+                let mut root = #sdk::__private::serde_json::Map::new();
                 root.insert(
                     ::std::string::String::from("$schema"),
-                    ::cordis_plugin_sdk::__private::serde_json::Value::String(
+                    #sdk::__private::serde_json::Value::String(
                         ::std::string::String::from("https://json-schema.org/draft/2020-12/schema"),
                     ),
                 );
                 root.insert(
                     ::std::string::String::from("title"),
-                    ::cordis_plugin_sdk::__private::serde_json::Value::String(
+                    #sdk::__private::serde_json::Value::String(
                         ::std::string::String::from(#title),
                     ),
                 );
                 root.insert(
                     ::std::string::String::from("type"),
-                    ::cordis_plugin_sdk::__private::serde_json::Value::String(
+                    #sdk::__private::serde_json::Value::String(
                         ::std::string::String::from("object"),
                     ),
                 );
                 root.insert(
                     ::std::string::String::from("properties"),
-                    ::cordis_plugin_sdk::__private::serde_json::Value::Object(properties),
+                    #sdk::__private::serde_json::Value::Object(properties),
                 );
                 if !required.is_empty() {
                     root.insert(
                         ::std::string::String::from("required"),
-                        ::cordis_plugin_sdk::__private::serde_json::Value::Array(required),
+                        #sdk::__private::serde_json::Value::Array(required),
                     );
                 }
                 #additional_props_stmt
-                ::cordis_plugin_sdk::__private::serde_json::Value::Object(root)
+                #sdk::__private::serde_json::Value::Object(root)
             }
         }
 
-        impl #impl_generics ::cordis_plugin_sdk::JsonSchemaType for #ident #ty_generics #where_clause {
-            fn schema() -> ::cordis_plugin_sdk::__private::serde_json::Value {
-                <Self as ::cordis_plugin_sdk::PluginConfig>::json_schema()
+        impl #impl_generics #sdk::JsonSchemaType for #ident #ty_generics #where_clause {
+            fn schema() -> #sdk::__private::serde_json::Value {
+                <Self as #sdk::PluginConfig>::json_schema()
             }
         }
     }

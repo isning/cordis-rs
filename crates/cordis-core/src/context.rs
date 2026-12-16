@@ -545,10 +545,13 @@ impl ForeignContextCapability {
             return Ok(Ok(existing));
         }
         let instance = init();
-        // Re-validate after arbitrary caller `init()` so a generation that
-        // closed during initialization cannot publish a root service.
-        self.validate()?;
-        Ok(match root_ctx.provide(instance) {
+        // Atomically gate root-service publication on both this capability's
+        // exact generation and `root_fiber` under their mutation gates so a
+        // concurrent generation close cannot publish from a stale generation.
+        let caller_fiber = self.0.fiber.upgrade().ok_or(StaleForeignGeneration)?;
+        let publish =
+            root_ctx.provide_with_caller_gate(&caller_fiber, &self.0.generation, instance)?;
+        Ok(match publish {
             Ok(_) => root_ctx.try_service::<S>(),
             Err(crate::service::ServicePublishError::DuplicatePublication { .. }) => {
                 root_ctx.try_service::<S>()

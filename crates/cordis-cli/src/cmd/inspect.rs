@@ -62,7 +62,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         for art in &bundle.artifacts {
             println!(
                 "  - {} target={} abi={} entry={} digest={}",
-                art.kind, art.triple, art.abi, art.entry, art.artifact_digest
+                art.kind,
+                art.triple,
+                art.abi,
+                cordis_permissions_contract::sanitize_localized_display(art.entry.as_str()),
+                art.artifact_digest
             );
             if let Some(ref deps) = art.runtime_deps {
                 println!(
@@ -70,7 +74,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     deps.abi_hash,
                     deps.bundle_sha256.as_hex(),
                     cordis_permissions_contract::sanitize_localized_display(&deps.soname),
-                    deps.filename
+                    cordis_permissions_contract::sanitize_localized_display(deps.filename.as_str())
                 );
             }
         }

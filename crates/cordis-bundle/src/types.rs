@@ -71,6 +71,23 @@ impl SafeRelPath {
                 reason: "must be non-empty without NUL bytes or backslashes".to_owned(),
             });
         }
+        if raw.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        }) {
+            return Err(TypeValidationError::InvalidPath {
+                value: raw.to_owned(),
+                reason: "control characters and Unicode bidirectional overrides are forbidden"
+                    .to_owned(),
+            });
+        }
         if raw.starts_with('/') || raw.ends_with('/') || raw.contains("//") {
             return Err(TypeValidationError::InvalidPath {
                 value: raw.to_owned(),

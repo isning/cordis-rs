@@ -165,11 +165,14 @@ impl BunChild {
         let mut order: Vec<usize> = (0..children.len()).collect();
         order.sort_by_key(|&idx| children[idx].id);
         for idx in order {
-            let mut state = children[idx].state.lock();
-            if !state.detached {
-                state.restarting = false;
-                state.status = prev_statuses[idx];
+            {
+                let mut state = children[idx].state.lock();
+                if !state.detached {
+                    state.restarting = false;
+                    state.status = prev_statuses[idx];
+                }
             }
+            children[idx].handle_changed.notify_waiters();
         }
     }
 

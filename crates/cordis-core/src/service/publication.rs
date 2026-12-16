@@ -652,6 +652,113 @@ impl Context {
         })
     }
 
+    /// Publish a service on `self`'s fiber while atomically gating on a
+    /// foreign caller's exact generation under both fibers' `service_mutation_gate`
+    /// locks (`publish_bilateral`).
+    #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+    pub(crate) fn provide_with_caller_gate<S: Service>(
+        &self,
+        caller_fiber: &Arc<crate::fiber::Fiber>,
+        caller_generation: &crate::fiber::GenerationId,
+        value: Arc<S>,
+    ) -> std::result::Result<
+        std::result::Result<ServicePublication<S>, ServicePublishError>,
+        crate::context::StaleForeignGeneration,
+    > {
+        let fiber = self.fiber().clone();
+        let Ok(slot_generation) = fiber.capture_generation() else {
+            return Ok(Err(ServicePublishError::InactiveContext));
+        };
+        let key = self.isolate_key(S::NAME);
+        let name = ServiceName::from(S::NAME);
+        let occurrence = ServiceOccurrenceId::fresh();
+        let cleanup_root = self.root.clone();
+        let cleanup_occurrence = occurrence.clone();
+        let cleanup_name = name.clone();
+        let mut step = ServiceSlotPublish {
+            root: &self.root,
+            owner: &fiber,
+            store: &self.root.services,
+            key,
+            name,
+            mode: BindingMode::SingleLane,
+            slot: Some(ServiceSlot {
+                owner: Arc::downgrade(&fiber),
+                generation: slot_generation.clone(),
+                occurrence_id: occurrence.clone(),
+                native: Some((std::any::TypeId::of::<S>(), value)),
+                executor_local: None,
+                portable: None,
+            }),
+            evicted: None,
+            drift: None,
+            refusal: None,
+        };
+        let cleanup_obligation = crate::effect::sync_cleanup(move || {
+            cleanup_root
+                .services
+                .withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
+        });
+        let committed = crate::gated::push_gated_bilateral_generation_classified(
+            caller_fiber,
+            caller_generation,
+            &fiber,
+            &slot_generation,
+            cleanup_obligation,
+            &mut step,
+        );
+        let cleanup = match committed {
+            Ok((cleanup, ())) => cleanup,
+            Err(crate::gated::BilateralGatedError::ConsumerInactive) => {
+                return Err(crate::context::StaleForeignGeneration);
+            }
+            Err(
+                crate::gated::BilateralGatedError::ProviderInactive
+                | crate::gated::BilateralGatedError::OwnerObligationLost,
+            ) => {
+                return Ok(Err(ServicePublishError::InactiveContext));
+            }
+            Err(crate::gated::BilateralGatedError::PublishRefused(_)) => {
+                return Ok(Err(match step.refusal.take() {
+                    Some(ServiceInstallRefusal::Duplicate) => {
+                        ServicePublishError::DuplicatePublication { service: S::NAME }
+                    }
+                    Some(ServiceInstallRefusal::ContractMismatch) => {
+                        ServicePublishError::ContractMismatch { service: S::NAME }
+                    }
+                    None => ServicePublishError::InactiveContext,
+                }));
+            }
+        };
+        let drift = step.drift.take();
+        let became_visible = drift.is_some();
+        drop(step);
+
+        if let Some(drift) = drift {
+            drift.kick(&self.root);
+        }
+        if became_visible {
+            self.root.observations.publish(
+                crate::observation::RuntimeObservation::ServiceVisibility {
+                    service: S::NAME.to_owned(),
+                    realm: ServiceRealm::new(self.root.realm_membership.clone(), key),
+                    previous: None,
+                    current: Some(crate::observation::ServicePublicationId(occurrence.clone())),
+                    portable: None,
+                },
+            );
+        }
+
+        Ok(Ok(ServicePublication {
+            root: self.root.clone(),
+            key,
+            occurrence,
+            owner: Arc::downgrade(&fiber),
+            cleanup,
+            _service: std::marker::PhantomData,
+        }))
+    }
+
     /// Resolve only the exact Service slot selected by this Context's isolate
     /// axis. InjectSpec membership is irrelevant and no fallback/provider
     /// predicate is consulted.

@@ -13,6 +13,7 @@ proc-macro = true
 
 [dependencies]
 cordis-permissions-contract.workspace = true
+proc-macro-crate = "3.5"
 proc-macro2.workspace = true
 quote.workspace = true
 syn.workspace = true

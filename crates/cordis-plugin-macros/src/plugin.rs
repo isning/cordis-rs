@@ -222,9 +222,10 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     // Ensure parameter patterns don't trigger unused warnings if renamed.
     let _ = Punctuated::<Pat, Token![,]>::new();
 
+    let (sdk, _) = crate::sdk_crate_path();
     let export_tokens = if args.export {
         quote! {
-            ::cordis_plugin_sdk::export_plugin!(#struct_ident);
+            #sdk::export_plugin!(#struct_ident);
         }
     } else {
         quote! {}
@@ -249,7 +250,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             pub const LOCALES_PATH: ::core::option::Option<&'static str> = #locales_expr;
         }
 
-        impl ::cordis_plugin_sdk::CordisPluginEntry for #struct_ident {
+        impl #sdk::CordisPluginEntry for #struct_ident {
             type Config = #cfg_ty;
 
             const NAME: &'static str = #name_lit;
@@ -261,15 +262,15 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
 
             fn prepare(
                 cfg: Self::Config,
-            ) -> ::core::result::Result<Self::Config, ::cordis_plugin_sdk::ConfigError> {
-                ::cordis_plugin_sdk::PluginConfig::validate(&cfg)?;
+            ) -> ::core::result::Result<Self::Config, #sdk::ConfigError> {
+                #sdk::PluginConfig::validate(&cfg)?;
                 ::core::result::Result::Ok(cfg)
             }
 
             fn apply(
-                ctx: ::cordis_plugin_sdk::Context,
+                ctx: #sdk::Context,
                 cfg: Self::Config,
-            ) -> ::cordis_plugin_sdk::BoxFuture<'static, ::cordis_plugin_sdk::PluginResult> {
+            ) -> #sdk::BoxFuture<'static, #sdk::PluginResult> {
                 ::std::boxed::Box::pin(async move {
                     let _ = &cfg;
                     #call_expr
@@ -277,49 +278,49 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             }
         }
 
-        ::cordis_plugin_sdk::__private::if_host_static! {
+        #sdk::__private::if_host_static! {
             impl #struct_ident {
-                /// Validates `config` and prepares a [`::cordis_plugin_sdk::__private::cordis_core::PreparedPlugin`] for `root.spawn(...)`.
+                /// Validates `config` and prepares a [`#sdk::__private::cordis_core::PreparedPlugin`] for `root.spawn(...)`.
                 pub fn prepare_plugin(
                     self,
                     config: #cfg_ty,
                 ) -> ::core::result::Result<
-                    ::cordis_plugin_sdk::__private::cordis_core::PreparedPlugin,
-                    ::cordis_plugin_sdk::ConfigError,
+                    #sdk::__private::cordis_core::PreparedPlugin,
+                    #sdk::ConfigError,
                 > {
-                    let input = <Self as ::cordis_plugin_sdk::__private::cordis_core::Plugin>::prepare(&self, config)?;
-                    ::core::result::Result::Ok(::cordis_plugin_sdk::__private::cordis_core::PreparedPlugin::from_input(self, input))
+                    let input = <Self as #sdk::__private::cordis_core::Plugin>::prepare(&self, config)?;
+                    ::core::result::Result::Ok(#sdk::__private::cordis_core::PreparedPlugin::from_input(self, input))
                 }
 
-                /// Validates `config` and prepares a [`::cordis_plugin_sdk::__private::cordis_core::PreparedChange`] for `handle.update(...)`.
+                /// Validates `config` and prepares a [`#sdk::__private::cordis_core::PreparedChange`] for `handle.update(...)`.
                 pub fn prepare_change(
                     &self,
                     config: #cfg_ty,
                 ) -> ::core::result::Result<
-                    ::cordis_plugin_sdk::__private::cordis_core::PreparedChange,
-                    ::cordis_plugin_sdk::ConfigError,
+                    #sdk::__private::cordis_core::PreparedChange,
+                    #sdk::ConfigError,
                 > {
-                    let input = <Self as ::cordis_plugin_sdk::__private::cordis_core::Plugin>::prepare(self, config)?;
-                    ::core::result::Result::Ok(::cordis_plugin_sdk::__private::cordis_core::PreparedChange::from_input::<Self>(input))
+                    let input = <Self as #sdk::__private::cordis_core::Plugin>::prepare(self, config)?;
+                    ::core::result::Result::Ok(#sdk::__private::cordis_core::PreparedChange::from_input::<Self>(input))
                 }
             }
 
-            impl ::cordis_plugin_sdk::__private::cordis_core::Plugin for #struct_ident {
+            impl #sdk::__private::cordis_core::Plugin for #struct_ident {
                 type Config = #cfg_ty;
                 type Input = #cfg_ty;
-                type PrepareError = ::cordis_plugin_sdk::ConfigError;
-                type ApplyError = ::cordis_plugin_sdk::PluginError;
+                type PrepareError = #sdk::ConfigError;
+                type ApplyError = #sdk::PluginError;
 
                 fn name(&self) -> ::std::borrow::Cow<'_, str> {
                     ::std::borrow::Cow::Borrowed(
-                        <Self as ::cordis_plugin_sdk::CordisPluginEntry>::NAME,
+                        <Self as #sdk::CordisPluginEntry>::NAME,
                     )
                 }
 
-                fn inject(&self) -> ::cordis_plugin_sdk::__private::cordis_core::InjectSpec {
-                    <Self as ::cordis_plugin_sdk::CordisPluginEntry>::INJECT
+                fn inject(&self) -> #sdk::__private::cordis_core::InjectSpec {
+                    <Self as #sdk::CordisPluginEntry>::INJECT
                         .iter()
-                        .fold(::cordis_plugin_sdk::__private::cordis_core::InjectSpec::none(), |spec, dep| {
+                        .fold(#sdk::__private::cordis_core::InjectSpec::none(), |spec, dep| {
                             spec.require(*dep)
                         })
                 }
@@ -328,20 +329,20 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                     &self,
                     config: Self::Config,
                 ) -> ::core::result::Result<Self::Input, Self::PrepareError> {
-                    <Self as ::cordis_plugin_sdk::CordisPluginEntry>::prepare(config)
+                    <Self as #sdk::CordisPluginEntry>::prepare(config)
                 }
 
                 fn apply(
                     &self,
-                    ctx: ::cordis_plugin_sdk::__private::cordis_core::Context,
+                    ctx: #sdk::__private::cordis_core::Context,
                     input: &Self::Input,
                 ) -> impl ::core::future::Future<
                     Output = ::core::result::Result<(), Self::ApplyError>,
                 > + ::core::marker::Send {
                     let prepared = ::core::clone::Clone::clone(input);
                     async move {
-                        let sdk_ctx = ::cordis_plugin_sdk::Context::from_core(ctx);
-                        <Self as ::cordis_plugin_sdk::CordisPluginEntry>::apply(sdk_ctx, prepared).await
+                        let sdk_ctx = #sdk::Context::from_core(ctx);
+                        <Self as #sdk::CordisPluginEntry>::apply(sdk_ctx, prepared).await
                     }
                 }
             }

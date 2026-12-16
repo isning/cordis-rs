@@ -1346,16 +1346,18 @@ impl WorkerProjections {
             let Ok(registration) = registration else {
                 return 0;
             };
-            let owner_uid = table.contexts.lock().get(&id).map(|owner| owner.uid);
-            let Some(owner_uid) = owner_uid else {
-                registration.disarm();
-                return 0;
-            };
-            table
-                .effects
-                .lock()
-                .insert(token, id, owner_uid, registration);
-            token
+            {
+                let contexts = table.contexts.lock();
+                if let Some(owner) = contexts.get(&id) {
+                    table
+                        .effects
+                        .lock()
+                        .insert(token, id, owner.uid, registration);
+                    return token;
+                }
+            }
+            registration.disarm();
+            0
             })
         })
     }

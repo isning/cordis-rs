@@ -1284,6 +1284,7 @@ name = "cordis-plugin-macros"
 version = "0.6.1"
 dependencies = [
  "cordis-permissions-contract",
+ "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
