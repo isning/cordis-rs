@@ -50,6 +50,7 @@ fn realms_are_opaque_runtime_local_placement_identities() {
     assert!(runtime_a.try_service::<Counter>().is_ok());
     assert!(runtime_b.try_service::<Counter>().is_err());
 
+    #[allow(clippy::mutable_key_type)]
     let mut set = HashSet::new();
     set.insert(realm.clone());
     assert!(set.contains(&realm));

@@ -52,7 +52,7 @@ async fn effect_group_close_drains_when_owning_root_context_was_dropped_first() 
             .experimental_effect_group(EffectGroupStrategy::SequentialLifo)
             .expect("create effect group");
         let cleaned_cb = Arc::clone(&cleaned);
-        let _reg = group
+        group
             .effect(move || {
                 let cleaned_cb = Arc::clone(&cleaned_cb);
                 async move {

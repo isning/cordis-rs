@@ -585,7 +585,22 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
             Arc::clone(&preloaded_rt),
         )
         .expect("load stabby provider")
-        .with_native_abi_table(Arc::clone(&shared_native_table)),
+        .with_native_abi_table(Arc::clone(&shared_native_table))
+        .with_authority({
+            let policy = cordis_permissions::PermissionPolicyConfig {
+                preset: cordis_permissions::PermissionPreset::Standard,
+                ..Default::default()
+            };
+            let grant = cordis_permissions::PermissionGrant::compile(
+                "gate.native.provider",
+                &cordis_permissions::PermissionEntitlements::default(),
+                None,
+                &policy,
+                cordis_permissions::ContainerDirs::new("", "", ""),
+            )
+            .expect("compile standard gate authority");
+            Arc::new(cordis_permissions::PluginAuthority::from_grant(grant))
+        }),
     );
     let native_lifecycle_exec = Arc::new(
         StabbyExecutor::load_with_runtime(
