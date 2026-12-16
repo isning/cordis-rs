@@ -156,7 +156,7 @@ pub mod __internal {
     /// Start executor-owned cleanup on the framework completion runtime.
     #[cfg(feature = "experimental-foreign")]
     pub fn detach_executor_cleanup(work: impl std::future::Future<Output = ()> + Send + 'static) {
-        crate::runtime::RuntimeBinding::new(None).detach_cleanup(work);
+        crate::runtime::RuntimeBinding::shared_unattached().detach_cleanup(work);
     }
     pub use crate::fiber::{RetainedSpawnOutcome, spawn_prepared_retaining_initial_failure};
     use crate::logger::Logger;
@@ -308,7 +308,7 @@ pub mod __internal {
     /// transfers pending work to Cordis's shared completion runtime; from a
     /// `current_thread` runtime or off-runtime it starts on the completion runtime.
     pub fn detach_completion(work: impl std::future::Future<Output = ()> + Send + 'static) {
-        crate::runtime::RuntimeBinding::new(None).detach(work);
+        crate::runtime::RuntimeBinding::shared_unattached().detach(work);
     }
 
     /// Drive committed sibling work independently of caller polling while
@@ -318,9 +318,13 @@ pub mod __internal {
     ) -> T {
         let output = std::sync::Arc::new(parking_lot::Mutex::new(None));
         let published = output.clone();
-        crate::effect::CallerDriven::new(crate::runtime::RuntimeBinding::new(None), None, async move {
-            *published.lock() = Some(work.await);
-        })
+        crate::effect::CallerDriven::new(
+            crate::runtime::RuntimeBinding::shared_unattached(),
+            None,
+            async move {
+                *published.lock() = Some(work.await);
+            },
+        )
         .await;
         output
             .lock()

@@ -596,10 +596,13 @@ impl WorkerProjections {
                 })
                 .collect::<Result<Vec<_>, _>>();
             let Ok(changes) = changes else { return 0 };
-            let Some(handles) = BunChild::reserve_replacements(&children) else {
+            let Some((handles, prev_statuses)) = BunChild::reserve_replacements(&children) else {
                 return 0;
             };
-            context.replace_registry_alias(source, identity);
+            if context.replace_registry_alias(source, identity).is_err() {
+                BunChild::cancel_replacements(&children, &prev_statuses);
+                return 0;
+            }
             let requirements: Vec<_> = names
                 .into_iter()
                 .map(|name| (ServiceName::new(name), service_contract()))
@@ -759,7 +762,9 @@ impl WorkerProjections {
             if source_root != root || target_root != root {
                 return 0;
             }
-            context.replace_registry_alias(source, target);
+            if context.replace_registry_alias(source, target).is_err() {
+                return 0;
+            }
             1
         })
     }

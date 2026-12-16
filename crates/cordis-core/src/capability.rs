@@ -999,7 +999,7 @@ impl Drop for PortableCapabilityTransfer {
             .owner
             .upgrade()
             .map(|fiber| fiber.runtime_binding())
-            .unwrap_or_else(|| crate::runtime::RuntimeBinding::new(None));
+            .unwrap_or_else(crate::runtime::RuntimeBinding::shared_unattached);
         binding.spawn_completion(async move {
             let _ = owner.release_detached().await;
         });
@@ -1369,7 +1369,7 @@ impl Drop for PortableOperationGuard {
             .provider
             .upgrade()
             .map(|fiber| fiber.runtime_binding())
-            .unwrap_or_else(|| crate::runtime::RuntimeBinding::new(None));
+            .unwrap_or_else(crate::runtime::RuntimeBinding::shared_unattached);
         binding.spawn_completion(async move {
             let _ = control
                 .cancel_occurrence(PortableTerminalClaim::CallerCancellation)

@@ -908,6 +908,16 @@ impl ServiceStore {
                 service: name.clone(),
             });
         }
+        if !self
+            .state
+            .read()
+            .get_slot(key, name.as_str())
+            .is_some_and(|slot| slot.occurrence_id == *occurrence)
+        {
+            return Err(MultiLaneSetError::StalePublication {
+                service: name.clone(),
+            });
+        }
         let Some(owner_fiber) = owner.upgrade() else {
             return Err(MultiLaneSetError::MutationClosed {
                 service: name.clone(),

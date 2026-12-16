@@ -1607,7 +1607,7 @@ impl Fiber {
         self.spawn_state
             .root()
             .map(|root| root.runtime.clone())
-            .unwrap_or_else(|| crate::runtime::RuntimeBinding::new(None))
+            .unwrap_or_else(crate::runtime::RuntimeBinding::shared_unattached)
     }
 
     pub(crate) fn install_runtime_domain_member(

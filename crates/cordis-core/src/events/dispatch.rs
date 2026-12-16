@@ -1283,14 +1283,24 @@ impl Context {
         selection: Option<&[ListenerRegistrationId]>,
     ) -> Option<Vec<usize>> {
         selection.map(|ids| {
-            ids.iter()
-                .filter_map(|id| {
-                    hooks.iter().position(|slot| {
-                        slot.as_ref()
-                            .is_some_and(|entry| &entry.id == id && entry.is_eligible(routing))
-                    })
-                })
-                .collect()
+            let mut out = Vec::with_capacity(ids.len());
+            let mut seen = (ids.len() > 16)
+                .then(|| std::collections::HashSet::with_capacity(ids.len()));
+            for id in ids {
+                if let Some(idx) = hooks.iter().position(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|entry| &entry.id == id && entry.is_eligible(routing))
+                }) {
+                    let is_new = match seen.as_mut() {
+                        Some(set) => set.insert(idx),
+                        None => !out.contains(&idx),
+                    };
+                    if is_new {
+                        out.push(idx);
+                    }
+                }
+            }
+            out
         })
     }
 

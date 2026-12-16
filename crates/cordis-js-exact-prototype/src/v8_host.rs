@@ -2342,8 +2342,8 @@ fn replace_registry_alias(
     state
         .foreign_contexts
         .values()
-        .find(|context| context.root_projection == root_projection)
-        .map(|context| context.context.replace_registry_alias(source, target))
+        .filter(|context| context.root_projection == root_projection)
+        .find_map(|context| context.context.replace_registry_alias(source, target).ok())
 }
 
 fn registry_identity_referenced(

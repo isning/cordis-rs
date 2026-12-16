@@ -496,7 +496,7 @@ impl RuntimeDomainState {
             .runtime
             .lock()
             .clone()
-            .unwrap_or_else(|| crate::runtime::RuntimeBinding::new(None));
+            .unwrap_or_else(crate::runtime::RuntimeBinding::shared_unattached);
         binding.spawn_completion(async move {
             let callback =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (state.shutdown)()));

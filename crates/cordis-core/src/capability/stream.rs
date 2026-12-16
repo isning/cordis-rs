@@ -382,7 +382,7 @@ impl StreamState {
             .provider
             .upgrade()
             .map(|fiber| fiber.runtime_binding())
-            .unwrap_or_else(|| crate::runtime::RuntimeBinding::new(None));
+            .unwrap_or_else(crate::runtime::RuntimeBinding::shared_unattached);
         let stream = self.clone();
         binding.detach_cleanup(async move {
             let _ = stream.cancel_occurrence().await;

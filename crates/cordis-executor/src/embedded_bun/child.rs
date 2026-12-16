@@ -116,7 +116,12 @@ impl BunChild {
 
     /// Reserves replacements across multiple children, acquiring all locks in
     /// strictly ascending `BunChild::id` order to eliminate AB-BA deadlocks (`AP-35`).
-    pub(super) fn reserve_replacements(children: &[Arc<Self>]) -> Option<Vec<FiberHandle>> {
+    /// Returns the reserved handles paired with each child's pre-reservation
+    /// `ActivationStatus` so a refused commit can roll back cleanly without
+    /// transitioning live children to `Failed` or firing waiters.
+    pub(super) fn reserve_replacements(
+        children: &[Arc<Self>],
+    ) -> Option<(Vec<FiberHandle>, Vec<ActivationStatus>)> {
         let mut order: Vec<usize> = (0..children.len()).collect();
         order.sort_by_key(|&idx| children[idx].id);
 
@@ -141,11 +146,31 @@ impl BunChild {
         }) {
             return None;
         }
-        for (_, state) in &mut states {
+        let mut prev_statuses = vec![ActivationStatus::PendingAdmission; children.len()];
+        for (idx, state) in &mut states {
+            prev_statuses[*idx] = state.status;
             state.begin_transition();
         }
         drop(states);
-        handles_by_orig.into_iter().collect()
+        let handles = handles_by_orig.into_iter().collect::<Option<Vec<_>>>()?;
+        Some((handles, prev_statuses))
+    }
+
+    /// Rolls back a `reserve_replacements` batch before any replacement task is
+    /// dispatched, restoring `restarting = false` and prior `ActivationStatus`.
+    pub(super) fn cancel_replacements(
+        children: &[Arc<Self>],
+        prev_statuses: &[ActivationStatus],
+    ) {
+        let mut order: Vec<usize> = (0..children.len()).collect();
+        order.sort_by_key(|&idx| children[idx].id);
+        for idx in order {
+            let mut state = children[idx].state.lock();
+            if !state.detached {
+                state.restarting = false;
+                state.status = prev_statuses[idx];
+            }
+        }
     }
 
     pub(super) fn publish_handle(&self, id: i32, handle: FiberHandle) {

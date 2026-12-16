@@ -1083,7 +1083,7 @@ impl<T: Clone + Send + Sync + 'static> CoalescedCallerDriven<T> {
     /// observe the already-committed owner's outcome.
     pub async fn start_or_observe(&self, work: impl Future<Output = T> + Send + 'static) -> T {
         self.start_or_observe_with_binding(
-            crate::runtime::RuntimeBinding::new(None),
+            crate::runtime::RuntimeBinding::shared_unattached(),
             None,
             work,
         )
@@ -1212,15 +1212,23 @@ impl<T> Drop for CoalescedObserver<T> {
         inner.observers -= 1;
         if self.delivered {
             inner.failure_delivered = true;
-            inner.orphan = None;
+            let orphan = inner.orphan.take();
+            drop(inner);
+            if let Some((payload, _report)) = orphan {
+                let _ = crate::contained::consume_panic_payload(
+                    payload,
+                    "non-string panic payload",
+                );
+            }
             return;
         }
         let orphan = (inner.observers == 0)
             .then(|| inner.orphan.take())
             .flatten();
         drop(inner);
-        // Never `resume_unwind` inside `Drop` (`AP-14`): report and drop
-        // cleanly so unwinding cancellation cannot double-panic/abort.
+        // Never `resume_unwind` inside `Drop` (`AP-14`): report and consume
+        // the payload under a bounded unwind boundary so a panicking payload
+        // destructor cannot abort an active unwind.
         if let Some((payload, report)) = orphan {
             match report {
                 Some(report) => report.report(&payload),
@@ -1232,7 +1240,7 @@ impl<T> Drop for CoalescedObserver<T> {
                     ),
                 ),
             }
-            drop(payload);
+            let _ = crate::contained::consume_panic_payload(payload, "non-string panic payload");
         }
     }
 }

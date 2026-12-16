@@ -507,22 +507,33 @@ impl ForeignContextCapability {
         self.0.root.registry.resolve_foreign_identity(identity)
     }
 
-    /// Commit one Runtime-local callback replacement alias.
+    /// Commit one Runtime-local callback replacement alias atomically within
+    /// this capability's exact Fiber generation gate.
     #[doc(hidden)]
     pub fn replace_registry_alias(
         &self,
         source: crate::plugin::ForeignRegistryIdentity,
         target: crate::plugin::ForeignRegistryIdentity,
-    ) -> crate::plugin::ForeignRegistryIdentity {
-        self.0.root.registry.replace_foreign_identity(source, target)
+    ) -> Result<crate::plugin::ForeignRegistryIdentity, StaleForeignGeneration> {
+        let fiber = self.0.fiber.upgrade().ok_or(StaleForeignGeneration)?;
+        fiber
+            .commit_generation_operation(&self.0.generation, || {
+                self.0.root.registry.replace_foreign_identity(source, target)
+            })
+            .map_err(|_| StaleForeignGeneration)
     }
 
-    /// Report whether this Runtime's alias graph retains an identity.
+    /// Resolve or lazily initialize one Runtime-scoped root service after
+    /// validating this capability's exact Fiber generation.
     #[doc(hidden)]
     pub fn get_or_init_root_service<S: crate::Service>(
         &self,
         init: impl FnOnce() -> Arc<S>,
-    ) -> std::result::Result<Arc<S>, crate::service::ServiceLookupError> {
+    ) -> Result<
+        std::result::Result<Arc<S>, crate::service::ServiceLookupError>,
+        StaleForeignGeneration,
+    > {
+        self.validate()?;
         let root_ctx = Context {
             root: self.0.root.clone(),
             fiber: self.0.root.root_fiber.clone(),
@@ -531,16 +542,19 @@ impl ForeignContextCapability {
             intercept: None,
         };
         if let Ok(existing) = root_ctx.try_service::<S>() {
-            return Ok(existing);
+            return Ok(Ok(existing));
         }
         let instance = init();
-        match root_ctx.provide(instance) {
+        // Re-validate after arbitrary caller `init()` so a generation that
+        // closed during initialization cannot publish a root service.
+        self.validate()?;
+        Ok(match root_ctx.provide(instance) {
             Ok(_) => root_ctx.try_service::<S>(),
             Err(crate::service::ServicePublishError::DuplicatePublication { .. }) => {
                 root_ctx.try_service::<S>()
             }
             Err(_) => root_ctx.try_service::<S>(),
-        }
+        })
     }
 
     #[doc(hidden)]

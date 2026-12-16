@@ -458,11 +458,17 @@ pub(crate) type TransferPublishResult<S> = Result<
 >;
 
 #[cfg(feature = "experimental-foreign")]
+pub(crate) struct BorrowObserver<'a> {
+    pub(crate) owner: ExactGeneration<'a>,
+    pub(crate) provider: ExactGeneration<'a>,
+}
+
+#[cfg(feature = "experimental-foreign")]
 pub(crate) fn push_gated_portable_call<S: PublishStep>(
     consumer: ExactGeneration<'_>,
     destination: ExactGeneration<'_>,
     sources: &[TransferSource<'_>],
-    observers: &[ExactGeneration<'_>],
+    observers: &[BorrowObserver<'_>],
     cleanup: Cleanup,
     step: &mut S,
 ) -> TransferPublishResult<S> {
@@ -471,7 +477,10 @@ pub(crate) fn push_gated_portable_call<S: PublishStep>(
         fibers.push(source.owner.fiber);
         fibers.push(source.provider.fiber);
     }
-    fibers.extend(observers.iter().map(|observer| observer.fiber));
+    for observer in observers {
+        fibers.push(observer.owner.fiber);
+        fibers.push(observer.provider.fiber);
+    }
     fibers.sort_by_key(|fiber| Arc::as_ptr(fiber));
     fibers.dedup_by(|left, right| Arc::ptr_eq(left, right));
     let _gates: Vec<_> = fibers
@@ -509,10 +518,18 @@ pub(crate) fn push_gated_portable_call<S: PublishStep>(
     }
     for observer in observers {
         if !observer
+            .owner
             .fiber
-            .admits_generation_while_gated(observer.generation)
+            .admits_generation_while_gated(observer.owner.generation)
         {
             return Err(TransferGatedError::SourceInactive);
+        }
+        if !observer
+            .provider
+            .fiber
+            .admits_generation_while_gated(observer.provider.generation)
+        {
+            return Err(TransferGatedError::ProviderInactive);
         }
     }
 

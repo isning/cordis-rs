@@ -94,7 +94,23 @@ where
     }
 }
 
+static SHARED_UNATTACHED: OnceLock<Arc<RuntimeBinding>> = OnceLock::new();
+
 impl RuntimeBinding {
+    /// Reuse one lazily initialized unattached binding (with `captured: None`
+    /// so it never poisons unrelated callers with an earlier caller's runtime)
+    /// across unattached completion helpers, giving zero threads when unused
+    /// and a fixed single-worker fallback runtime once needed (ADR 0029).
+    pub(crate) fn shared_unattached() -> Arc<Self> {
+        Arc::clone(SHARED_UNATTACHED.get_or_init(|| {
+            Arc::new(Self {
+                explicit: None,
+                captured: None,
+                fallback_rt: OnceLock::new(),
+            })
+        }))
+    }
+
     pub(crate) fn new(explicit: Option<tokio::runtime::Handle>) -> Arc<Self> {
         let captured = if explicit.is_none() {
             tokio::runtime::Handle::try_current()

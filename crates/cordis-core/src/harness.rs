@@ -77,7 +77,7 @@ impl HarnessShutdown {
             .first()
             .and_then(|member| member.fiber.fiber.runtime_root())
             .map(|root| root.runtime.clone())
-            .unwrap_or_else(|| crate::runtime::RuntimeBinding::new(None));
+            .unwrap_or_else(crate::runtime::RuntimeBinding::shared_unattached);
         let (sender, receiver) = tokio::sync::oneshot::channel();
         binding.spawn_completion(async move {
             let receipt = self.run_owned().await;

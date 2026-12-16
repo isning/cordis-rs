@@ -1408,7 +1408,7 @@ impl Context {
             mode: BindingMode::MultiLane,
             slot: Some(ServiceSlot {
                 owner: Arc::downgrade(&fiber),
-                generation: slot_generation,
+                generation: slot_generation.clone(),
                 occurrence_id: occurrence.clone(),
                 native: payload.native,
                 executor_local: payload.executor_local.map(Box::new),
@@ -1441,8 +1441,12 @@ impl Context {
                     .withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
             })
         };
-        let committed =
-            crate::gated::push_gated_for(&fiber, generation, cleanup_obligation, &mut step);
+        let committed = crate::gated::push_gated_for(
+            &fiber,
+            crate::gated::RegistrationGeneration::Exact(slot_generation),
+            cleanup_obligation,
+            &mut step,
+        );
         let cleanup = match committed {
             Ok((cleanup, ())) => cleanup,
             Err(_) => {

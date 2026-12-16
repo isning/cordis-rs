@@ -572,7 +572,7 @@ impl Context {
             slot: Some(ServiceSlot {
                 owner: Arc::downgrade(&fiber),
                 #[cfg(feature = "internal-api")]
-                generation: slot_generation,
+                generation: slot_generation.clone(),
                 occurrence_id: occurrence.clone(),
                 native: Some((std::any::TypeId::of::<S>(), value)),
                 #[cfg(feature = "internal-api")]
@@ -592,8 +592,12 @@ impl Context {
                 .services
                 .withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
         });
+        #[cfg(feature = "internal-api")]
+        let commit_generation = crate::gated::RegistrationGeneration::Exact(slot_generation);
+        #[cfg(not(feature = "internal-api"))]
+        let commit_generation = generation;
         let committed =
-            crate::gated::push_gated_for(&fiber, generation, cleanup_obligation, &mut step);
+            crate::gated::push_gated_for(&fiber, commit_generation, cleanup_obligation, &mut step);
         let cleanup = match committed {
             Ok((cleanup, ())) => cleanup,
             Err(_) => {

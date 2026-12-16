@@ -45,14 +45,17 @@ impl<F: Future> SyncDispatchSession<F> {
         if self.completed {
             return Err(SyncDispatchError::Completed);
         }
+        // Latch completed before polling so a caught unwind never leaves the
+        // session able to re-poll a panicked future.
+        self.completed = true;
         let waker = futures::task::noop_waker();
         let mut context = TaskContext::from_waker(&waker);
         match self.future.as_mut().poll(&mut context) {
-            Poll::Ready(output) => {
-                self.completed = true;
-                Ok(output)
+            Poll::Ready(output) => Ok(output),
+            Poll::Pending => {
+                self.completed = false;
+                Err(SyncDispatchError::Pending)
             }
-            Poll::Pending => Err(SyncDispatchError::Pending),
         }
     }
 }

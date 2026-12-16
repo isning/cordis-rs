@@ -70,7 +70,9 @@ impl ForeignContext {
         &self,
         init: impl FnOnce() -> Arc<S>,
     ) -> Result<Arc<S>, cordis_core::service::ServiceLookupError> {
-        self.capability.get_or_init_root_service(init)
+        self.capability
+            .get_or_init_root_service(init)
+            .map_err(|_| cordis_core::service::ServiceLookupError::Unavailable { service: S::NAME })?
     }
 
     /// Returns the scoped logger for this foreign plugin context.
@@ -723,7 +725,10 @@ impl ForeignContext {
         &self,
         source: cordis_core::__internal::ForeignRegistryIdentity,
         target: cordis_core::__internal::ForeignRegistryIdentity,
-    ) -> cordis_core::__internal::ForeignRegistryIdentity {
+    ) -> Result<
+        cordis_core::__internal::ForeignRegistryIdentity,
+        cordis_core::__internal::StaleForeignGeneration,
+    > {
         self.capability.replace_registry_alias(source, target)
     }
 
