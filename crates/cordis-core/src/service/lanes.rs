@@ -293,12 +293,36 @@ impl Future for InlineCallFuture {
                     }));
 
                     if let Ok(std::task::Poll::Pending) = poll_result {
+                        let cloned_waker = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            cx.waker().clone()
+                        }));
+                        let waker = match cloned_waker {
+                            Ok(waker) => waker,
+                            Err(payload) => {
+                                drop_guarded_frame_future(fut);
+                                let was_aborted = {
+                                    let mut slot = state.slot.lock();
+                                    matches!(
+                                        std::mem::replace(&mut *slot, CallSlot::Done),
+                                        CallSlot::Aborted
+                                    )
+                                };
+                                if was_aborted {
+                                    state.notify_poll_finished();
+                                }
+                                if let Some(cleanup) = provider.remove_disposable(*token) {
+                                    drop(cleanup);
+                                }
+                                *this = Self::Ready(None);
+                                std::panic::resume_unwind(payload);
+                            }
+                        };
                         let mut slot = state.slot.lock();
                         match *slot {
                             CallSlot::Polling => {
                                 *slot = CallSlot::Idle {
                                     fut,
-                                    waker: Some(cx.waker().clone()),
+                                    waker: Some(waker),
                                 };
                                 return std::task::Poll::Pending;
                             }
@@ -923,11 +947,23 @@ impl PortableServiceRef {
         {
             None
         } else {
-            match target.endpoint.reserve_call(&envelope) {
-                Ok(reservation) => Some(reservation),
-                Err(error) => {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                target.endpoint.reserve_call(&envelope)
+            })) {
+                Ok(Ok(reservation)) => Some(reservation),
+                Ok(Err(error)) => {
                     return Err(PortableCallFailure {
                         error: error.into(),
+                        recover: Some(envelope),
+                    });
+                }
+                Err(payload) => {
+                    let diagnostic = crate::contained::consume_panic_payload(
+                        payload,
+                        "non-string panic payload",
+                    );
+                    return Err(PortableCallFailure {
+                        error: PortableServiceError::ProviderPanicked { diagnostic },
                         recover: Some(envelope),
                     });
                 }
@@ -1423,12 +1459,7 @@ impl Context {
             crate::effect::normalized_async_cleanup(move || async move {
                 if let Some(owner) = cleanup_owner.upgrade() {
                     let edge = [(cleanup_name.as_str().to_owned(), key)];
-                    for dependent in cleanup_root.dependents_for_edges(&edge) {
-                        if Arc::ptr_eq(&owner, &dependent) {
-                            continue;
-                        }
-                        let _ = crate::fiber::FiberHandle::new(dependent).ready().await;
-                    }
+                    crate::service::await_dependents_acyclic(&cleanup_root, &owner, &edge).await;
                 }
                 cleanup_root
                     .services

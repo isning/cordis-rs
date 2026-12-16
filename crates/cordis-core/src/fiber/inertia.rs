@@ -170,6 +170,11 @@ impl InertiaSlot {
             .expect("an active convergence pass has a recorded SemanticTarget")
     }
 
+    pub(crate) fn settle_rechecks_terminal(&self) {
+        let committed = self.recheck_committed.load(Ordering::SeqCst);
+        self.recheck_settled.store(committed, Ordering::SeqCst);
+    }
+
     /// Holder records the semantic target it settled toward — the SETTLED
     /// target, never a freshly computed live semantic target: a service change
     /// that raced the apply must stay visible as drift to the release
@@ -183,6 +188,8 @@ impl InertiaSlot {
     /// re-applied.
     pub(crate) fn pin_inactive(&self) {
         *self.target.lock() = None;
+        let committed = self.recheck_committed.load(Ordering::SeqCst);
+        self.recheck_settled.store(committed, Ordering::SeqCst);
     }
 
     /// The spawn path's guarded Pending write: record the exact Missing target
@@ -577,21 +584,59 @@ impl InertiaSlot {
     /// lifecycle passes retain their own slot through their documented barrier.
     async fn convergence_pass(&self, fiber: &Arc<Fiber>, root: &Arc<Root>) {
         loop {
+            if !fiber.is_alive() {
+                self.abandon();
+                return;
+            }
             let revision = self.recheck_revision();
-            let target = self.current_target();
+            let maybe_target = self.target.lock().clone();
+            let target = match maybe_target {
+                Some(target) => target,
+                None if !fiber.is_alive() => {
+                    self.abandon();
+                    return;
+                }
+                None => self.current_target(),
+            };
             fiber.settle_once(&target, false).await;
+            if !fiber.is_alive() {
+                self.abandon();
+                return;
+            }
             let live = fiber.compute_target(root);
             if live != target {
                 self.record_target(live);
                 continue;
             }
-            // tentative exit: recheck from RELEASING, never through IDLE.
-            // The loop continues itself on drift; it already owns the
-            // convergence slot and may not release through IDLE first.
             if self.exit_recheck(fiber, root, &target, revision) {
-                continue; // still non-idle; loop re-settles toward the new target
+                continue;
             }
             return;
+        }
+    }
+
+    /// Drive any pending committed recheck inline when called from a non-Tokio
+    /// executor (where `kick()` cannot spawn a Tokio task).
+    pub(crate) async fn drive_pending_recheck_inline(
+        &self,
+        fiber: &Arc<Fiber>,
+        root: &Arc<Root>,
+    ) {
+        if !fiber.is_alive() || !self.has_committed_recheck() {
+            return;
+        }
+        if !self.try_claim() {
+            return;
+        }
+        let revision = self.recheck_revision();
+        let settled = self.target.lock().clone();
+        if let Some(settled) = settled {
+            if self.exit_recheck(fiber, root, &settled, revision) {
+                self.convergence_pass(fiber, root).await;
+            }
+        } else {
+            self.record_target(fiber.compute_target(root));
+            self.convergence_pass(fiber, root).await;
         }
     }
 

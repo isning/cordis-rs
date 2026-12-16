@@ -476,7 +476,7 @@ fn commit_prepared(
         let member = domain
             .acquire_member()
             .ok_or(SpawnError::RuntimeDomainRetired)?;
-        fiber.install_runtime_domain_member(domain, member);
+        fiber.install_runtime_domain_member(domain, member, root.runtime.clone());
     }
     // the spawn transaction's window: from allocation until handoff (or a
     // teardown), only the initial pass may run the first apply

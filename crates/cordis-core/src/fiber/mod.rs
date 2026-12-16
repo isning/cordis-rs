@@ -1533,7 +1533,8 @@ impl Fiber {
 
     fn declare_graph_terminal(self: &Arc<Self>) {
         self.runtime_flags.clear(FiberRuntimeFlags::CREATION_PENDING);
-        self.slot.pin_inactive();
+        self.terminal.mark_graph_terminal();
+        self.slot.settle_rechecks_terminal();
         // mark dead BEFORE draining: every registration path (provide,
         // listeners, effects, spawn) gates on is_alive(), so this closes
         // the dispose-window TOCTOU — work pushed while cleanups run
@@ -1547,7 +1548,6 @@ impl Fiber {
         // fiber and let kick's alive gate absorb it. The root handle is
         // copied out under the spawn-state lock and the unregister runs
         // after its release — no nested acquisition (ADR 0010 decision 4).
-        self.terminal.mark_graph_terminal();
         let root = self.spawn_state.root();
         if let Some(root) = root {
             root.deps.unregister(self);
@@ -1578,6 +1578,7 @@ impl Fiber {
         }
         self.transition(FiberState::Unloading).await;
         self.declare_graph_terminal();
+        self.slot.pin_inactive();
         self.terminal_cleanup_failures.lock().clear();
         {
             let _capturing = RuntimeFlagGuard::acquire(
@@ -1614,10 +1615,9 @@ impl Fiber {
         &self,
         domain: crate::plugin::RuntimeDomainShutdown,
         member: crate::plugin::RuntimeDomainMemberLease,
+        runtime: Arc<crate::runtime::RuntimeBinding>,
     ) {
-        if let Some(root) = self.spawn_state.root() {
-            domain.bind_runtime(root.runtime.clone());
-        }
+        domain.bind_runtime(runtime);
         let replaced_domain = self.runtime_domain_shutdown.lock().replace(domain);
         let replaced = self.runtime_domain_member.lock().replace(member);
         debug_assert!(replaced_domain.is_none());
@@ -2204,10 +2204,17 @@ impl FiberHandle {
             .map_err(ReadyError::Recursion)?;
         let fiber = &self.fiber;
         loop {
-            if fiber.slot.has_committed_recheck()
+            if fiber.is_alive()
+                && fiber.slot.has_committed_recheck()
                 && let Some(root) = fiber.spawn_state.root()
             {
                 fiber.slot.kick(fiber, &root);
+                if fiber.is_alive()
+                    && fiber.slot.is_idle()
+                    && fiber.slot.has_committed_recheck()
+                {
+                    fiber.slot.drive_pending_recheck_inline(fiber, &root).await;
+                }
             }
             fiber.slot.wait_idle().await;
             #[cfg(test)]
@@ -2215,7 +2222,7 @@ impl FiberHandle {
             let (observed, sequence) = fiber.state.observe();
             #[cfg(test)]
             probe_ready_transient(fiber.id(), ReadyTransientPhase::AfterObserve);
-            if !fiber.slot.is_idle() || fiber.slot.has_committed_recheck() {
+            if !fiber.slot.is_idle() || (fiber.is_alive() && fiber.slot.has_committed_recheck()) {
                 continue;
             }
             // A complete racing lifecycle pass can claim the slot, publish, and

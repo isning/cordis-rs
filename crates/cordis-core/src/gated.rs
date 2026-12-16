@@ -29,7 +29,7 @@ use crate::effect::Cleanup;
 use crate::fiber::Fiber;
 #[cfg(feature = "internal-api")]
 use crate::fiber::GenerationId;
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "internal-api")]
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -63,11 +63,12 @@ pub(crate) enum GatedPublishError<E = PublishRefused> {
     PublishRefused(E),
 }
 
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "internal-api")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BilateralGatedError<E = PublishRefused> {
     ConsumerInactive,
     ProviderInactive,
+    #[allow(dead_code)]
     OwnerObligationLost,
     PublishRefused(E),
 }
@@ -111,7 +112,7 @@ pub(crate) trait PublishStep {
     fn publish(&mut self) -> std::result::Result<Self::Output, Self::Error>;
 
     /// Record newly assigned owner tokens before releasing generation gates.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "internal-api")]
     fn commit_owner_tokens(&mut self, _tokens: &[crate::effect::DisposableToken]) {}
 }
 
@@ -217,7 +218,7 @@ pub(crate) fn push_gated_generation_pair<S: PublishStep>(
     Ok((owner, resource, output))
 }
 
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "internal-api")]
 pub(crate) fn push_gated_bilateral_generation_classified<S: PublishStep>(
     consumer: &Arc<Fiber>,
     consumer_generation: &GenerationId,
@@ -239,7 +240,7 @@ pub(crate) fn push_gated_bilateral_generation_classified<S: PublishStep>(
     .map(|(provider, [], output)| (provider, output))
 }
 
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "internal-api")]
 pub(crate) type BilateralPublishResult<const N: usize, S> = Result<
     (
         crate::effect::DisposableToken,
@@ -249,7 +250,7 @@ pub(crate) type BilateralPublishResult<const N: usize, S> = Result<
     BilateralGatedError<<S as PublishStep>::Error>,
 >;
 
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "internal-api")]
 pub(crate) fn publish_bilateral_cleanup<const N: usize, S: PublishStep>(
     consumer: &Arc<Fiber>,
     consumer_generation: &GenerationId,

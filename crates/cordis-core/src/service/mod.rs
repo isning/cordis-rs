@@ -308,3 +308,48 @@ mod semantic_commit_tests;
 #[cfg(all(test, feature = "internal-api", feature = "experimental-foreign"))]
 pub(crate) mod portable_admission_tests;
 
+
+#[cfg(feature = "internal-api")]
+pub(crate) async fn await_dependents_acyclic(
+    root: &std::sync::Arc<crate::context::Root>,
+    owner: &std::sync::Arc<crate::fiber::Fiber>,
+    edges: &[(String, crate::context::RealmKey)],
+) {
+    struct DrainWaitGuard<'a> {
+        root: &'a crate::context::Root,
+        owner_ptr: usize,
+    }
+    impl Drop for DrainWaitGuard<'_> {
+        fn drop(&mut self) {
+            self.root.service_drain_waits.lock().remove(&self.owner_ptr);
+        }
+    }
+    let owner_ptr = std::sync::Arc::as_ptr(owner) as usize;
+    for dependent in root.dependents_for_edges(edges) {
+        if std::sync::Arc::ptr_eq(owner, &dependent) {
+            continue;
+        }
+        let dep_ptr = std::sync::Arc::as_ptr(&dependent) as usize;
+        let would_cycle = {
+            let mut waits = root.service_drain_waits.lock();
+            let mut cursor = Some(dep_ptr);
+            let mut cycle = false;
+            while let Some(node) = cursor {
+                if node == owner_ptr {
+                    cycle = true;
+                    break;
+                }
+                cursor = waits.get(&node).copied();
+            }
+            if !cycle {
+                waits.insert(owner_ptr, dep_ptr);
+            }
+            cycle
+        };
+        if would_cycle {
+            continue;
+        }
+        let _guard = DrainWaitGuard { root, owner_ptr };
+        let _ = crate::fiber::FiberHandle::new(dependent).ready().await;
+    }
+}

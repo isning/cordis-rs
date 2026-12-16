@@ -2,14 +2,37 @@ use crate::context::RealmKey;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-/// Private, non-zero-sized token proving a realm's Runtime membership.
+/// Private, non-zero-sized token proving a realm's Runtime membership and
+/// interning canonical `Arc<RealmKey>` allocations so `WeakServiceRealm`
+/// handles derived from snapshots remain valid while any `Context` or caller
+/// retains that realm.
 pub(crate) struct RealmMembership {
-    _identity: u8,
+    default_key: Arc<RealmKey>,
+    keys: parking_lot::Mutex<std::collections::HashMap<RealmKey, std::sync::Weak<RealmKey>>>,
 }
 
 impl RealmMembership {
     pub(crate) fn new() -> Self {
-        Self { _identity: 0 }
+        Self {
+            default_key: Arc::new(RealmKey::DEFAULT),
+            keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn intern(&self, key: RealmKey) -> Arc<RealmKey> {
+        if key == RealmKey::DEFAULT {
+            return self.default_key.clone();
+        }
+        let mut keys = self.keys.lock();
+        if let Some(existing) = keys.get(&key).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let arc = Arc::new(key);
+        keys.insert(key, Arc::downgrade(&arc));
+        if keys.len() > 64 {
+            keys.retain(|_, weak| weak.strong_count() > 0);
+        }
+        arc
     }
 }
 
@@ -28,9 +51,10 @@ pub struct ServiceRealm {
 
 impl ServiceRealm {
     pub(crate) fn new(membership: Arc<RealmMembership>, key: RealmKey) -> Self {
+        let interned = membership.intern(key);
         Self {
             membership,
-            key: Arc::new(key),
+            key: interned,
         }
     }
 

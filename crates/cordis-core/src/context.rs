@@ -99,6 +99,8 @@ pub(crate) struct Root {
     pub(crate) logger: Arc<crate::logger::LoggerService>,
     /// Unforgeable membership identity shared by every realm from this Runtime.
     pub(crate) realm_membership: Arc<crate::service::RealmMembership>,
+    #[cfg(feature = "internal-api")]
+    pub(crate) service_drain_waits: parking_lot::Mutex<HashMap<usize, usize>>,
     /// Opaque Runtime membership carried by public Event Scope capabilities.
     pub(crate) scope_membership: Arc<ScopeMembership>,
     /// The runtime's id space.
@@ -1165,6 +1167,8 @@ impl Context {
             mixins: crate::mixin::MixinStore::new(),
             logger: Arc::new(crate::logger::LoggerService::new()),
             realm_membership: Arc::new(crate::service::RealmMembership::new()),
+            #[cfg(feature = "internal-api")]
+            service_drain_waits: parking_lot::Mutex::new(HashMap::new()),
             scope_membership: Arc::new(ScopeMembership),
             sn,
             root_fiber,

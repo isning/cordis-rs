@@ -777,8 +777,6 @@ impl EventStore {
         selection: Option<&[ListenerRegistrationId]>,
         incoming_codec_bit: Option<crate::codec::WireCodecId>,
     ) -> Result<PreflightSnapshot, DispatchError> {
-        let mut bucket_wire_codec_mask = bucket.map_or(crate::codec::WireCodecMask::ALL, |b| b.bucket_wire_codec_mask);
-
         // Single-pass scan over `prefix_hooks`: O(1) zero-allocation skip when
         // empty, when explicit `selection` is active, or when no prefix matches.
         let mut matched_prepend: Vec<&Arc<HookEntry>> = Vec::new();
@@ -786,9 +784,6 @@ impl EventStore {
         if selection.is_none() && !prefix_hooks.is_empty() {
             for (prefix, entry) in prefix_hooks {
                 if event_name.starts_with(prefix.as_str()) {
-                    if let Some(codec_mask) = entry.lane.wire_codec_mask() {
-                        bucket_wire_codec_mask = bucket_wire_codec_mask.intersection(codec_mask);
-                    }
                     if entry.prepend {
                         matched_prepend.push(entry);
                     } else {
@@ -799,22 +794,17 @@ impl EventStore {
         }
         let matching_prefix_count = matched_prepend.len() + matched_append.len();
 
-        if let Some(incoming_codec) = incoming_codec_bit
-            && !bucket_wire_codec_mask.contains(incoming_codec)
-        {
-            return Err(DispatchError::WireCodecUnsupported {
-                incoming_codec,
-                bucket_codec_mask: bucket_wire_codec_mask,
-            });
-        }
-
         let wire_origin = incoming_codec_bit.is_some();
-        let check_entry = |entry: &HookEntry| -> Result<(), DispatchError> {
+        let mut eligible_wire_codec_mask = crate::codec::WireCodecMask::ALL;
+        let mut check_entry = |entry: &HookEntry| -> Result<(), DispatchError> {
             if !entry.is_eligible(routing) {
                 return Ok(());
             }
             if wire_origin && entry.lane.wire_kind().is_none() {
                 return Ok(());
+            }
+            if let Some(codec_mask) = entry.lane.wire_codec_mask() {
+                eligible_wire_codec_mask = eligible_wire_codec_mask.intersection(codec_mask);
             }
             if !entry.lane.supports(operation) {
                 return Err(DispatchError::IncompatibleRole {
@@ -837,6 +827,14 @@ impl EventStore {
                     check_entry(entry)?;
                 }
             }
+            if let Some(incoming_codec) = incoming_codec_bit
+                && !eligible_wire_codec_mask.contains(incoming_codec)
+            {
+                return Err(DispatchError::WireCodecUnsupported {
+                    incoming_codec,
+                    bucket_codec_mask: eligible_wire_codec_mask,
+                });
+            }
             return Ok(PreflightSnapshot {
                 hooks: bucket.hooks.clone(),
                 wire_only_hook_count: bucket.wire_only_hook_count,
@@ -847,6 +845,19 @@ impl EventStore {
             for entry in bucket.hooks.iter().flatten() {
                 check_entry(entry)?;
             }
+        }
+
+        for entry in matched_prepend.iter().chain(matched_append.iter()) {
+            check_entry(entry)?;
+        }
+
+        if let Some(incoming_codec) = incoming_codec_bit
+            && !eligible_wire_codec_mask.contains(incoming_codec)
+        {
+            return Err(DispatchError::WireCodecUnsupported {
+                incoming_codec,
+                bucket_codec_mask: eligible_wire_codec_mask,
+            });
         }
 
         if matching_prefix_count == 0 {
@@ -860,10 +871,6 @@ impl EventStore {
                     wire_only_hook_count: 0,
                 }),
             };
-        }
-
-        for entry in matched_prepend.iter().chain(matched_append.iter()) {
-            check_entry(entry)?;
         }
 
         let exact_len = bucket.map_or(0, |b| b.hooks.len());

@@ -270,7 +270,10 @@ impl EffectGroup {
     pub async fn close(&self) -> EffectGroupReport {
         let registration = self.outer.lock().take();
         if let Some(registration) = registration {
-            let _ = registration.dispose().await;
+            let disposed = registration.dispose().await;
+            if !matches!(disposed, Ok(true)) {
+                let _ = self.inner.clone().drain().await;
+            }
         }
         self.inner.wait_report().await
     }

@@ -616,6 +616,9 @@ impl PortableCapabilityOwned {
             }
         };
         drop(owner_cleanup);
+        self.occurrence
+            .terminal
+            .request_finalizer(PortableTerminalClaim::CallerCancellation);
         let won = self
             .occurrence
             .terminal
@@ -696,6 +699,9 @@ impl PortableCapabilityOwned {
             }
         };
         drop(owner_cleanup);
+        self.occurrence
+            .terminal
+            .request_finalizer(PortableTerminalClaim::CallerCancellation);
         let won = self
             .occurrence
             .terminal

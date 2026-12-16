@@ -309,12 +309,7 @@ impl crate::context::ForeignContextCapability {
                 // and later provider-side cleanup.
                 if let Some(owner) = cleanup_owner.upgrade() {
                     let edge = [(cleanup_name.as_str().to_owned(), key)];
-                    for dependent in cleanup_root.dependents_for_edges(&edge) {
-                        if Arc::ptr_eq(&owner, &dependent) {
-                            continue;
-                        }
-                        let _ = crate::fiber::FiberHandle::new(dependent).ready().await;
-                    }
+                    crate::service::await_dependents_acyclic(&cleanup_root, &owner, &edge).await;
                 }
                 cleanup_root
                     .services
@@ -655,7 +650,7 @@ impl Context {
     /// Publish a service on `self`'s fiber while atomically gating on a
     /// foreign caller's exact generation under both fibers' `service_mutation_gate`
     /// locks (`publish_bilateral`).
-    #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+    #[cfg(feature = "internal-api")]
     pub(crate) fn provide_with_caller_gate<S: Service>(
         &self,
         caller_fiber: &Arc<crate::fiber::Fiber>,
@@ -688,6 +683,7 @@ impl Context {
                 occurrence_id: occurrence.clone(),
                 native: Some((std::any::TypeId::of::<S>(), value)),
                 executor_local: None,
+                #[cfg(feature = "experimental-foreign")]
                 portable: None,
             }),
             evicted: None,
@@ -744,6 +740,7 @@ impl Context {
                     realm: ServiceRealm::new(self.root.realm_membership.clone(), key),
                     previous: None,
                     current: Some(crate::observation::ServicePublicationId(occurrence.clone())),
+                    #[cfg(feature = "experimental-foreign")]
                     portable: None,
                 },
             );

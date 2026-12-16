@@ -260,6 +260,7 @@ enum CarrierLane {
 struct CarrierPayload {
     lane: CarrierLane,
     payload: ErasedPayload,
+    origin_tag: Option<u64>,
 }
 
 type CarrierFuture =
@@ -1359,9 +1360,17 @@ impl Context {
             let codec_mask = *codec_mask;
             if encoded_wire.is_none() {
                 let enc = encoder.take().expect("lazy wire encoder runs at most once");
-                let payload = enc(args).map_err(|err| {
-                    DispatchError::Invocation(InvocationFailure::returned(err.to_string()))
-                })?;
+                let payload = std::panic::catch_unwind(AssertUnwindSafe(|| enc(args)))
+                    .map_err(|panic| {
+                        DispatchError::Invocation(InvocationFailure::panic(panic_message(panic)))
+                    })?
+                    .map_err(|err| {
+                        let failure = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            InvocationFailure::returned(err.to_string())
+                        }))
+                        .unwrap_or_else(|panic| InvocationFailure::panic(panic_message(panic)));
+                        DispatchError::Invocation(failure)
+                    })?;
                 *encoded_wire = Some(payload);
             }
             let wire = encoded_wire.as_ref().expect("wire payload encoded");
@@ -1629,6 +1638,10 @@ impl Context {
             next = NextFn(Box::new(move |payload| {
                 Box::pin(async move {
                     let hook = hook.take();
+                    if !claim_entry::<E>(&root, &event, &hook) {
+                        drop_unclaimed_entries(&logger, std::iter::once(hook));
+                        return downstream.call(payload).await;
+                    }
                     #[cfg(feature = "experimental-foreign")]
                     let target = hook
                         .portable_generation
@@ -1636,7 +1649,7 @@ impl Context {
                         .and_then(crate::fiber::GenerationId::portable_domain)
                         .cloned();
                     #[cfg(feature = "experimental-foreign")]
-                    let _wait = if let (Some(target), Some(active)) = (&target, &active_around) {
+                    let wait_guard = if let (Some(target), Some(active)) = (&target, &active_around) {
                         let caller = active.lock().clone();
                         match caller
                             .as_ref()
@@ -1663,10 +1676,6 @@ impl Context {
                     } else {
                         None
                     };
-                    if !claim_entry::<E>(&root, &event, &hook) {
-                        drop_unclaimed_entries(&logger, std::iter::once(hook));
-                        return downstream.call(payload).await;
-                    }
                     let is_wire_prefix = matches!(
                         lane_select.kind(&hook.lane).unwrap(),
                         HookKind::WirePrefix { .. }
@@ -1687,14 +1696,16 @@ impl Context {
                             debug_assert_eq!(hook.lane.role(), super::ListenerRole::Mapper);
                             None
                         };
-                        match Context::invoke_entry_plain(
+                        let plain_result = Context::invoke_entry_plain(
                             hook,
                             lane_select,
                             event.as_str(),
                             payload,
                         )
-                        .await
-                        {
+                        .await;
+                        #[cfg(feature = "experimental-foreign")]
+                        drop(wait_guard);
+                        match plain_result {
                             Ok(CallbackValue::Mapper(mapped)) => downstream.call(mapped).await,
                             Ok(CallbackValue::Responder(Some(mapped))) if is_wire_prefix => {
                                 downstream.call(mapped).await
@@ -1823,6 +1834,53 @@ impl Context {
         let mut args = Some(args);
         let mut encoder = Some(encode_args);
         let mut encoded_wire: Option<OpaqueWirePayload> = None;
+
+        // Pre-validate all eligible live WireOnly hooks before running any earlier
+        // Native/Dual hook or claiming any `.once()` hook (#16b).
+        let mut required_wire_mask = crate::codec::WireCodecMask::ALL;
+        let mut has_eligible_wire_only = false;
+        for entry in hooks.iter().flatten() {
+            if !entry.is_eligible(routing)
+                || !entry.live.load(std::sync::atomic::Ordering::Acquire)
+            {
+                continue;
+            }
+            if let HookLane::WireOnly { codec_mask, .. } = &entry.lane {
+                has_eligible_wire_only = true;
+                required_wire_mask = required_wire_mask.intersection(*codec_mask);
+            }
+        }
+        if has_eligible_wire_only {
+            let enc = encoder.take().expect("lazy wire encoder runs at most once");
+            let payload = match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                enc(args.as_ref().expect("args available before preflight encode"))
+            })) {
+                Ok(Ok(payload)) => payload,
+                Ok(Err(err)) => {
+                    drop_hook_slice(&logger, hooks);
+                    let failure = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        InvocationFailure::returned(err.to_string())
+                    }))
+                    .unwrap_or_else(|panic| InvocationFailure::panic(panic_message(panic)));
+                    return Err(DispatchError::Invocation(failure));
+                }
+                Err(panic) => {
+                    drop_hook_slice(&logger, hooks);
+                    return Err(DispatchError::Invocation(InvocationFailure::panic(
+                        panic_message(panic),
+                    )));
+                }
+            };
+            if !required_wire_mask.contains(payload.codec) {
+                let incoming_codec = payload.codec;
+                drop_hook_slice(&logger, hooks);
+                return Err(DispatchError::WireCodecUnsupported {
+                    incoming_codec,
+                    bucket_codec_mask: required_wire_mask,
+                });
+            }
+            encoded_wire = Some(payload);
+        }
 
         for idx in 0..len {
             let entry = match self.prepare_mixed_entry::<E, Enc, EncErr>(
@@ -2321,10 +2379,22 @@ impl Context {
                                 .downcast::<OpaqueWirePayload>()
                                 .expect("WireEvent guarantees Responder output type");
                             drop_hook_slice(&logger, hooks);
-                            return match decode_output(wire_output) {
-                                Ok(decoded) => Ok(QueryOutcome::Answer(decoded)),
-                                Err(err) => Err(DispatchError::Invocation(
-                                    InvocationFailure::returned(err.to_string())
+                            return match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                decode_output(wire_output)
+                            })) {
+                                Ok(Ok(decoded)) => Ok(QueryOutcome::Answer(decoded)),
+                                Ok(Err(err)) => {
+                                    let failure = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                        InvocationFailure::returned(err.to_string())
+                                    }))
+                                    .unwrap_or_else(|panic| {
+                                        InvocationFailure::panic(panic_message(panic))
+                                    })
+                                    .correlate(registration);
+                                    Err(DispatchError::Invocation(failure))
+                                }
+                                Err(panic) => Err(DispatchError::Invocation(
+                                    InvocationFailure::panic(panic_message(panic))
                                         .correlate(registration),
                                 )),
                             };
@@ -2584,7 +2654,13 @@ impl Context {
                             .payload
                             .downcast::<OpaqueWirePayload>()
                             .expect("Wire carrier carries OpaqueWirePayload");
-                        (tail_transcoder.decode_args)(wire).map_err(DispatchError::Invocation)?
+                        std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            (tail_transcoder.decode_args)(wire)
+                        }))
+                        .map_err(|panic| {
+                            DispatchError::Invocation(InvocationFailure::panic(panic_message(panic)))
+                        })?
+                        .map_err(DispatchError::Invocation)?
                     }
                 };
                 let future = std::panic::catch_unwind(AssertUnwindSafe(|| tail(native_args)))
@@ -2597,6 +2673,7 @@ impl Context {
                     Ok(output) => Ok(CarrierPayload {
                         lane: CarrierLane::Native,
                         payload: Box::new(output) as ErasedPayload,
+                        origin_tag: carrier.origin_tag,
                     }),
                     Err(error) => std::panic::catch_unwind(AssertUnwindSafe(|| {
                         InvocationFailure::returned(error.to_string())
@@ -2608,6 +2685,8 @@ impl Context {
         });
 
         let mut eligible = Vec::new();
+        let mut required_wire_mask = crate::codec::WireCodecMask::ALL;
+        let mut has_eligible_wire_only = false;
         for idx in 0..hooks.len() {
             let Some(entry_ref) = hooks[idx].as_ref() else {
                 continue;
@@ -2615,9 +2694,17 @@ impl Context {
             if !entry_ref.is_eligible(routing) {
                 continue;
             }
+            if entry_ref.live.load(std::sync::atomic::Ordering::Acquire)
+                && let HookLane::WireOnly { codec_mask, .. } = &entry_ref.lane
+            {
+                has_eligible_wire_only = true;
+                required_wire_mask = required_wire_mask.intersection(*codec_mask);
+            }
             eligible.push(take_or_clone_entry(&mut hooks, idx));
         }
         drop_hook_slice(&self.logger(), hooks);
+
+        let _ = (has_eligible_wire_only, required_wire_mask);
 
         let uncalled = Arc::new(UncalledWaterfallDiagnostics::default());
         let mut next: CarrierNext = tail_next;
@@ -2636,6 +2723,16 @@ impl Context {
             next = Box::new(move |carrier| {
                 Box::pin(async move {
                     let hook = hook.take();
+                    let carrier_origin_tag = if carrier.lane == CarrierLane::Wire {
+                        carrier
+                            .payload
+                            .downcast_ref::<OpaqueWirePayload>()
+                            .map_or(carrier.origin_tag, |w| {
+                                w.origin_tag.or(carrier.origin_tag)
+                            })
+                    } else {
+                        carrier.origin_tag
+                    };
                     if !hook.live.load(std::sync::atomic::Ordering::Acquire) {
                         drop_unclaimed_entries(&logger, std::iter::once(hook));
                         return downstream(carrier).await;
@@ -2695,9 +2792,29 @@ impl Context {
                                         .payload
                                         .downcast_ref::<E::Args>()
                                         .expect("Native carrier carries E::Args");
-                                    match (step_transcoder.encode_args)(native) {
-                                        Ok(wire) => wire,
-                                        Err(f) => {
+                                    match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                        (step_transcoder.encode_args)(native)
+                                    })) {
+                                        Ok(Ok(mut wire)) => {
+                                            if wire.origin_tag.is_none() {
+                                                wire.origin_tag = carrier_origin_tag;
+                                            }
+                                            wire
+                                        }
+                                        Err(panic) => {
+                                            let mut failure = InvocationFailure::panic(
+                                                panic_message(panic),
+                                            )
+                                            .correlate(hook.id.clone());
+                                            drop_unclaimed_entries(&logger, std::iter::once(hook));
+                                            drop_uncalled_downstream(
+                                                &uncalled,
+                                                downstream,
+                                                Some(&mut failure),
+                                            );
+                                            return Err(DispatchError::Invocation(failure));
+                                        }
+                                        Ok(Err(f)) => {
                                             let mut failure = f.correlate(hook.id.clone());
                                             drop_unclaimed_entries(&logger, std::iter::once(hook));
                                             drop_uncalled_downstream(
@@ -2743,9 +2860,24 @@ impl Context {
                                         .downcast_ref::<OpaqueWirePayload>()
                                         .expect("Wire carrier carries OpaqueWirePayload")
                                         .clone();
-                                    match (step_transcoder.decode_args)(wire) {
-                                        Ok(native) => native,
-                                        Err(f) => {
+                                    match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                        (step_transcoder.decode_args)(wire)
+                                    })) {
+                                        Ok(Ok(native)) => native,
+                                        Err(panic) => {
+                                            let mut failure = InvocationFailure::panic(
+                                                panic_message(panic),
+                                            )
+                                            .correlate(hook.id.clone());
+                                            drop_unclaimed_entries(&logger, std::iter::once(hook));
+                                            drop_uncalled_downstream(
+                                                &uncalled,
+                                                downstream,
+                                                Some(&mut failure),
+                                            );
+                                            return Err(DispatchError::Invocation(failure));
+                                        }
+                                        Ok(Err(f)) => {
                                             let mut failure = f.correlate(hook.id.clone());
                                             drop_unclaimed_entries(&logger, std::iter::once(hook));
                                             drop_uncalled_downstream(
@@ -2799,6 +2931,7 @@ impl Context {
                                 downstream(CarrierPayload {
                                     lane: exec_lane,
                                     payload: mapped,
+                                    origin_tag: carrier_origin_tag,
                                 })
                                 .await
                             }
@@ -2806,6 +2939,7 @@ impl Context {
                                 downstream(CarrierPayload {
                                     lane: exec_lane,
                                     payload: mapped,
+                                    origin_tag: carrier_origin_tag,
                                 })
                                 .await
                             }
@@ -2815,6 +2949,7 @@ impl Context {
                                     payload: Box::new(
                                         fallback_payload.expect("WirePrefix fallback payload"),
                                     ),
+                                    origin_tag: carrier_origin_tag,
                                 })
                                 .await
                             }
@@ -2832,6 +2967,7 @@ impl Context {
                                 let down_out = downstream(CarrierPayload {
                                     lane: exec_lane,
                                     payload: next_args,
+                                    origin_tag: carrier_origin_tag,
                                 })
                                 .await
                                 .map_err(ChainError::from)?;
@@ -2846,10 +2982,18 @@ impl Context {
                                             .payload
                                             .downcast::<E::Output>()
                                             .expect("Native carrier carries E::Output");
-                                        let wire = (out_transcoder.encode_output)(&native)
-                                            .map_err(|f| {
-                                                ChainError::Invocation(f.correlate(registration))
-                                            })?;
+                                        let wire = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                            (out_transcoder.encode_output)(&native)
+                                        }))
+                                        .map_err(|panic| {
+                                            ChainError::Invocation(
+                                                InvocationFailure::panic(panic_message(panic))
+                                                    .correlate(registration.clone()),
+                                            )
+                                        })?
+                                        .map_err(|f| {
+                                            ChainError::Invocation(f.correlate(registration))
+                                        })?;
                                         Ok(Box::new(wire) as ErasedPayload)
                                     }
                                     (CarrierLane::Wire, CarrierLane::Native) => {
@@ -2857,10 +3001,18 @@ impl Context {
                                             .payload
                                             .downcast::<OpaqueWirePayload>()
                                             .expect("Wire carrier carries OpaqueWirePayload");
-                                        let native = (out_transcoder.decode_output)(wire)
-                                            .map_err(|f| {
-                                                ChainError::Invocation(f.correlate(registration))
-                                            })?;
+                                        let native = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                            (out_transcoder.decode_output)(wire)
+                                        }))
+                                        .map_err(|panic| {
+                                            ChainError::Invocation(
+                                                InvocationFailure::panic(panic_message(panic))
+                                                    .correlate(registration.clone()),
+                                            )
+                                        })?
+                                        .map_err(|f| {
+                                            ChainError::Invocation(f.correlate(registration))
+                                        })?;
                                         Ok(Box::new(native) as ErasedPayload)
                                     }
                                 }
@@ -2877,6 +3029,7 @@ impl Context {
                         Ok(CarrierPayload {
                             lane: exec_lane,
                             payload: out,
+                            origin_tag: carrier_origin_tag,
                         })
                     }
                 })
@@ -2886,6 +3039,7 @@ impl Context {
         let final_out = next(CarrierPayload {
             lane: CarrierLane::Native,
             payload: Box::new(args),
+            origin_tag: None,
         })
         .await?;
 
@@ -2899,7 +3053,11 @@ impl Context {
                     .payload
                     .downcast::<OpaqueWirePayload>()
                     .expect("Wire carrier guarantees OpaqueWirePayload output");
-                (transcoder.decode_output)(wire).map_err(DispatchError::Invocation)
+                std::panic::catch_unwind(AssertUnwindSafe(|| (transcoder.decode_output)(wire)))
+                    .map_err(|panic| {
+                        DispatchError::Invocation(InvocationFailure::panic(panic_message(panic)))
+                    })?
+                    .map_err(DispatchError::Invocation)
             }
         }
     }

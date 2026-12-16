@@ -355,7 +355,7 @@ pub mod lifecycle {
 }
 
 pub use codec::{InvalidWireCodecId, WireCodecId, WireCodecMask};
-pub use context::Context;
+pub use context::{Context, RootConfig};
 /// Optional application-selected erasure convenience; framework failures use operation-specific families.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// Typed Event contracts, routing, listener roles, and dispatch errors.

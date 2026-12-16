@@ -872,6 +872,9 @@ impl Drop for PortableStreamReceiver {
         if self.state.halves.lock().receiver.claim == self.claim
             && !self.state.closing.swap(true, Ordering::AcqRel)
         {
+            self.state
+                .terminal
+                .request_finalizer(PortableTerminalClaim::CallerCancellation);
             self.state.detach_cancel();
         }
     }
@@ -989,6 +992,9 @@ impl PortableStreamReceiver {
                 Ok(StreamReceiveOutcome::Item(item)) => return Ok(Some(item)),
                 Ok(StreamReceiveOutcome::Closed) => {
                     if !self.state.closing.swap(true, Ordering::AcqRel) {
+                        self.state
+                            .terminal
+                            .request_finalizer(PortableTerminalClaim::Completed);
                         self.state.detach_cancel();
                     }
                     return Ok(None);
@@ -1048,6 +1054,9 @@ impl PortableStreamReceiver {
         .map_err(classify_bilateral)?;
         self.state.credit_changed.notify_waiters();
         self.state.item_changed.notify_waiters();
+        self.state
+            .terminal
+            .request_finalizer(PortableTerminalClaim::CallerCancellation);
         self.state
             .cancel_occurrence()
             .await
