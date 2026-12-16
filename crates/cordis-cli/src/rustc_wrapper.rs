@@ -38,12 +38,17 @@ pub struct RustcWrapperConfig {
     /// Validated `sdk-meta/manifest.json` (mandatory in `SharedRuntime` mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest: Option<SdkMetaManifest>,
+    /// Target triple being built; when set, rustc invocations without a matching
+    /// `--target` (i.e. host build scripts, proc-macros, and their rlib dependencies)
+    /// are passed through untouched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_triple: Option<String>,
 }
 
 /// Rewrites `rustc` CLI arguments across the entire Cargo build graph for
 /// `--shared-runtime` / `--shared-std`.
 pub fn rewrite_rustc_args(args: &[String], config: &RustcWrapperConfig) -> Vec<String> {
-    if should_skip_rustc_invocation(args) {
+    if should_skip_rustc_invocation(args, config.target_triple.as_deref()) {
         return args.to_vec();
     }
 
@@ -186,12 +191,25 @@ pub fn rewrite_rustc_args(args: &[String], config: &RustcWrapperConfig) -> Vec<S
     out
 }
 
-fn should_skip_rustc_invocation(args: &[String]) -> bool {
+fn should_skip_rustc_invocation(args: &[String], expected_target: Option<&str>) -> bool {
+    let mut seen_target: Option<&str> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         if matches!(arg, "-vV" | "-V" | "--version" | "--print") || arg.starts_with("--print=") {
             return true;
+        }
+        if arg == "--target"
+            && let Some(t) = args.get(i + 1)
+        {
+            seen_target = Some(t.as_str());
+            i += 2;
+            continue;
+        }
+        if let Some(t) = arg.strip_prefix("--target=") {
+            seen_target = Some(t);
+            i += 1;
+            continue;
         }
         if arg == "--crate-name"
             && let Some(name) = args.get(i + 1)
@@ -220,6 +238,11 @@ fn should_skip_rustc_invocation(args: &[String]) -> bool {
             return true;
         }
         i += 1;
+    }
+    if let Some(expected) = expected_target
+        && seen_target != Some(expected)
+    {
+        return true;
     }
     false
 }
@@ -364,6 +387,7 @@ mod tests {
             store_dir: store_dir.clone(),
             sdk_meta_dir: sdk_meta_dir.clone(),
             manifest: Some(manifest.clone()),
+            target_triple: None,
         };
 
         let raw_args: Vec<String> = vec![
@@ -414,6 +438,7 @@ mod tests {
             store_dir: PathBuf::from("/store"),
             sdk_meta_dir: PathBuf::from("/store/sdk-meta"),
             manifest: Some(manifest),
+            target_triple: None,
         };
 
         let build_rs: Vec<String> = vec![

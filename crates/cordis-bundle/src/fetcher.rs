@@ -307,15 +307,35 @@ impl LocalMirrorFetcher {
                 scheme,
             }
         })?;
-        // Strip optional `localhost` authority (`file://localhost/path`).
-        let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+        // Strip optional `localhost` authority ONLY when followed by `/` (`file://localhost/path`),
+        // never corrupting relative filenames like `file://localhost_runtime.so`.
+        let path_part = if rest.starts_with("localhost/") {
+            &rest["localhost".len()..]
+        } else {
+            rest
+        };
         if path_part.is_empty() {
             return Err(FetchError::InvalidUrl {
                 url: url.to_owned(),
                 reason: "empty file:// path".to_owned(),
             });
         }
-        let candidate = Path::new(path_part);
+        // RFC 8089 Windows drive-letter normalization: `/C:/...` -> `C:/...`.
+        let normalized_part: &str = {
+            let bytes = path_part.as_bytes();
+            if cfg!(windows)
+                && bytes.len() >= 4
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+                && bytes[3] == b'/'
+            {
+                &path_part[1..]
+            } else {
+                path_part
+            }
+        };
+        let candidate = Path::new(normalized_part);
         let rel_str = if candidate.is_absolute() {
             let canonical_root = std::fs::canonicalize(&self.mirror_root).map_err(|source| {
                 FetchError::Io {
@@ -323,9 +343,21 @@ impl LocalMirrorFetcher {
                     source,
                 }
             })?;
-            let stripped = candidate
+            let strip_verbatim = |path: &Path| -> PathBuf {
+                #[cfg(windows)]
+                {
+                    if let Some(s) = path.to_str().and_then(|s| s.strip_prefix(r"\?")) {
+                        return PathBuf::from(s);
+                    }
+                }
+                path.to_path_buf()
+            };
+            let canonical_root_norm = strip_verbatim(&canonical_root);
+            let candidate_norm = strip_verbatim(candidate);
+            let stripped = candidate_norm
                 .strip_prefix(&self.mirror_root)
-                .or_else(|_| candidate.strip_prefix(&canonical_root))
+                .or_else(|_| candidate_norm.strip_prefix(&canonical_root))
+                .or_else(|_| candidate_norm.strip_prefix(&canonical_root_norm))
                 .map_err(|_| FetchError::Denied {
                     url: url.to_owned(),
                     reason: format!(
@@ -333,15 +365,13 @@ impl LocalMirrorFetcher {
                         self.mirror_root.display()
                     ),
                 })?;
-            stripped
-                .to_str()
-                .ok_or_else(|| FetchError::InvalidUrl {
-                    url: url.to_owned(),
-                    reason: "non-UTF-8 path".to_owned(),
-                })?
-                .to_owned()
+            let raw_rel = stripped.to_str().ok_or_else(|| FetchError::InvalidUrl {
+                url: url.to_owned(),
+                reason: "non-UTF-8 path".to_owned(),
+            })?;
+            raw_rel.replace('\\', "/")
         } else {
-            path_part.to_owned()
+            normalized_part.replace('\\', "/")
         };
         SafeRelPath::parse(&rel_str).map_err(|err| FetchError::Denied {
             url: url.to_owned(),
@@ -971,10 +1001,36 @@ fn read_stream_bounded<R: io::Read>(
 ) -> Result<Vec<u8>, FetchError> {
     use io::Read as _;
     const MAX_INITIAL_CAPACITY: usize = 64 * 1024;
-    let cap = content_length
-        .map(|l| usize::try_from(l.min(max_bytes)).unwrap_or(0).min(MAX_INITIAL_CAPACITY))
-        .unwrap_or(0);
-    let mut out = Vec::with_capacity(cap);
+    if let Some(expected) = content_length {
+        if expected > max_bytes {
+            return Err(FetchError::TooLarge {
+                url: url.to_owned(),
+                max_bytes,
+            });
+        }
+        let cap = usize::try_from(expected)
+            .unwrap_or(0)
+            .min(MAX_INITIAL_CAPACITY);
+        let mut out = Vec::with_capacity(cap);
+        io::Read::take(reader, expected)
+            .read_to_end(&mut out)
+            .map_err(|source| FetchError::Io {
+                url: url.to_owned(),
+                source,
+            })?;
+        if (out.len() as u64) != expected {
+            return Err(FetchError::Io {
+                url: url.to_owned(),
+                source: io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("expected {expected} bytes, received {}", out.len()),
+                ),
+            });
+        }
+        return Ok(out);
+    }
+
+    let mut out = Vec::new();
     let limit = max_bytes.saturating_add(1);
     io::Read::take(reader, limit)
         .read_to_end(&mut out)
@@ -986,17 +1042,6 @@ fn read_stream_bounded<R: io::Read>(
         return Err(FetchError::TooLarge {
             url: url.to_owned(),
             max_bytes,
-        });
-    }
-    if let Some(expected) = content_length
-        && (out.len() as u64) < expected
-    {
-        return Err(FetchError::Io {
-            url: url.to_owned(),
-            source: io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!("expected {expected} bytes, received {}", out.len()),
-            ),
         });
     }
     Ok(out)

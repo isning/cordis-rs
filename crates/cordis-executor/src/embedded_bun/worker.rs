@@ -28,6 +28,7 @@ pub enum WorkerError {
 }
 
 /// Package data accepted by the Bun Worker executor.
+#[derive(Clone)]
 pub struct WorkerConfig {
     /// Absolute path to the prepared module.
     pub module: PathBuf,

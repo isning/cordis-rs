@@ -827,6 +827,7 @@ impl HostRuntimeEnv {
     /// JS/TS plugins have been loaded).
     #[must_use]
     pub fn embedded_bun_domains_started(&self) -> usize {
+        #[allow(unused_mut)]
         let mut count = self.js_domains_started.load(Ordering::Acquire);
         #[cfg(all(feature = "embedded-bun", target_os = "linux"))]
         if let Some(domain) = self.embedded_bun_domain.read().as_ref()
@@ -1386,12 +1387,125 @@ impl PluginResolver for UnifiedArtifactResolver {
                         })?;
                     return Ok(Some(prepared));
                 }
+                #[cfg(all(feature = "embedded-bun", target_os = "linux"))]
+                if let Some(lazy_domain) = self.host_env.embedded_bun_domain() {
+                    let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    let exec = Arc::new(LazyEmbeddedBunExecutor {
+                        lazy_domain,
+                        projections: Arc::new(
+                            cordis_executor::embedded_bun::WorkerProjections::default(),
+                        ),
+                    });
+                    let plugin = cordis_executor::ForeignPlugin::new(request.resolve_key().to_owned(), exec);
+                    let worker_cfg = cordis_executor::embedded_bun::WorkerConfig {
+                        module: canonical,
+                        config: Some(request.config().clone()),
+                        config_source: None,
+                        loader_occurrence: None,
+                    };
+                    let input = plugin.prepare(worker_cfg).map_err(|err| {
+                        ArtifactRoutingError::JsLoad {
+                            path: path.clone(),
+                            message: err.to_string(),
+                        }
+                    })?;
+                    let mut prepared = PreparedPlugin::from_input(plugin, input);
+                    if !request.inject().is_empty() {
+                        prepared = prepared
+                            .with_inject_overlay(Self::try_build_inject_spec(request.inject())?);
+                    }
+                    return Ok(Some(prepared));
+                }
                 Err(ArtifactRoutingError::JsRuntimeUnavailable {
                     path,
                     reason: "no embedded_bun domain or JS handler configured; JS/TS plugins require the lazy embedded_bun runtime".to_owned(),
                 })
             }
         }
+    }
+}
+
+#[cfg(all(feature = "embedded-bun", target_os = "linux"))]
+struct LazyEmbeddedBunExecutor {
+    lazy_domain: Arc<cordis_executor::LazyRuntimeDomain<cordis_executor::embedded_bun::Domain>>,
+    projections: Arc<cordis_executor::embedded_bun::WorkerProjections>,
+}
+
+#[cfg(all(feature = "embedded-bun", target_os = "linux"))]
+struct LazyEmbeddedBunInstance {
+    lazy_domain: Arc<cordis_executor::LazyRuntimeDomain<cordis_executor::embedded_bun::Domain>>,
+    projections: Arc<cordis_executor::embedded_bun::WorkerProjections>,
+    config: cordis_executor::embedded_bun::WorkerConfig,
+    lease: Option<cordis_executor::DomainLease<cordis_executor::embedded_bun::Domain>>,
+    inner: Option<cordis_executor::embedded_bun::WorkerInstance>,
+}
+
+#[cfg(all(feature = "embedded-bun", target_os = "linux"))]
+impl cordis_executor::PluginExecutor for LazyEmbeddedBunExecutor {
+    type Config = cordis_executor::embedded_bun::WorkerConfig;
+    type Definition = cordis_executor::embedded_bun::WorkerConfig;
+    type Instance = LazyEmbeddedBunInstance;
+    type Error = cordis_executor::embedded_bun::WorkerError;
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Definition, Self::Error> {
+        if !config.module.is_absolute() || config.module.to_str().is_none() {
+            return Err(cordis_executor::embedded_bun::WorkerError::InvalidModule);
+        }
+        Ok(config)
+    }
+
+    fn instantiate<'a>(
+        &'a self,
+        definition: Self::Definition,
+    ) -> cordis_executor::ExecutorFuture<'a, Result<Self::Instance, Self::Error>> {
+        let lazy_domain = Arc::clone(&self.lazy_domain);
+        let projections = Arc::clone(&self.projections);
+        Box::pin(async move {
+            Ok(LazyEmbeddedBunInstance {
+                lazy_domain,
+                projections,
+                config: definition,
+                lease: None,
+                inner: None,
+            })
+        })
+    }
+}
+
+#[cfg(all(feature = "embedded-bun", target_os = "linux"))]
+impl cordis_executor::ForeignInstance for LazyEmbeddedBunInstance {
+    type Error = cordis_executor::embedded_bun::WorkerError;
+
+    fn activate<'a>(
+        &'a mut self,
+        context: cordis_executor::ForeignContext,
+    ) -> cordis_executor::ExecutorFuture<'a, Result<(), Self::Error>> {
+        Box::pin(async move {
+            let lease = self.lazy_domain.acquire().await?;
+            let worker = cordis_executor::embedded_bun::WorkerExecutor::new(
+                Arc::clone(lease.domain()),
+                Arc::clone(&self.projections),
+                c"cordis_activate",
+                c"cordis_retire",
+            );
+            use cordis_executor::PluginExecutor as _;
+            let def = worker.prepare(self.config.clone())?;
+            let mut inner = worker.instantiate(def).await?;
+            inner.activate(context).await?;
+            self.lease = Some(lease);
+            self.inner = Some(inner);
+            Ok(())
+        })
+    }
+
+    fn close(self) -> cordis_executor::ExecutorFuture<'static, Result<(), Self::Error>> {
+        Box::pin(async move {
+            let _lease = self.lease;
+            if let Some(inner) = self.inner {
+                inner.close().await?;
+            }
+            Ok(())
+        })
     }
 }
 

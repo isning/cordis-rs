@@ -175,7 +175,11 @@ fn format_label(format: BinaryFormat) -> &'static str {
 /// Audits an in-memory ELF, Mach-O, or PE binary for forbidden TLS destructor
 /// registration symbols across dynamic symbols, static symbol tables, and
 /// platform import tables.
-pub fn audit_binary_bytes(bytes: &[u8]) -> Result<TlsAuditReport, TlsAuditError> {
+fn audit_single_object_slice(
+    bytes: &[u8],
+    inspected_symbols: &mut usize,
+    violations: &mut BTreeSet<TlsAuditViolation>,
+) -> Result<&'static str, TlsAuditError> {
     let file = object::File::parse(bytes).map_err(|e| TlsAuditError::Parse(e.to_string()))?;
     let format = format_label(file.format());
 
@@ -188,12 +192,9 @@ pub fn audit_binary_bytes(bytes: &[u8]) -> Result<TlsAuditReport, TlsAuditError>
         )));
     }
 
-    let mut inspected_symbols = 0usize;
-    let mut violations = BTreeSet::new();
-
     for sym in file.dynamic_symbols() {
         if let Ok(name) = sym.name() {
-            inspected_symbols += 1;
+            *inspected_symbols += 1;
             if let Some(v) = check_symbol_name(name) {
                 violations.insert(v);
             }
@@ -202,7 +203,7 @@ pub fn audit_binary_bytes(bytes: &[u8]) -> Result<TlsAuditReport, TlsAuditError>
 
     for sym in file.symbols() {
         if let Ok(name) = sym.name() {
-            inspected_symbols += 1;
+            *inspected_symbols += 1;
             if let Some(v) = check_symbol_name(name) {
                 violations.insert(v);
             }
@@ -212,13 +213,54 @@ pub fn audit_binary_bytes(bytes: &[u8]) -> Result<TlsAuditReport, TlsAuditError>
     if let Ok(imports) = file.imports() {
         for import in imports {
             if let Ok(name) = std::str::from_utf8(import.name()) {
-                inspected_symbols += 1;
+                *inspected_symbols += 1;
                 if let Some(v) = check_symbol_name(name) {
                     violations.insert(v);
                 }
             }
         }
     }
+
+    Ok(format)
+}
+
+pub fn audit_binary_bytes(bytes: &[u8]) -> Result<TlsAuditReport, TlsAuditError> {
+    use object::read::macho::{FatArch as _, MachOFatFile32, MachOFatFile64};
+
+    let mut inspected_symbols = 0usize;
+    let mut violations = BTreeSet::new();
+
+    let format = match object::FileKind::parse(bytes) {
+        Ok(object::FileKind::MachOFat32) => {
+            let fat = MachOFatFile32::parse(bytes)
+                .map_err(|e| TlsAuditError::Parse(e.to_string()))?;
+            if fat.arches().is_empty() {
+                return Err(TlsAuditError::Parse("empty Mach-O fat archive".into()));
+            }
+            for arch in fat.arches() {
+                let slice = arch
+                    .data(bytes)
+                    .map_err(|e| TlsAuditError::Parse(e.to_string()))?;
+                audit_single_object_slice(slice, &mut inspected_symbols, &mut violations)?;
+            }
+            "mach-o"
+        }
+        Ok(object::FileKind::MachOFat64) => {
+            let fat = MachOFatFile64::parse(bytes)
+                .map_err(|e| TlsAuditError::Parse(e.to_string()))?;
+            if fat.arches().is_empty() {
+                return Err(TlsAuditError::Parse("empty Mach-O fat64 archive".into()));
+            }
+            for arch in fat.arches() {
+                let slice = arch
+                    .data(bytes)
+                    .map_err(|e| TlsAuditError::Parse(e.to_string()))?;
+                audit_single_object_slice(slice, &mut inspected_symbols, &mut violations)?;
+            }
+            "mach-o"
+        }
+        _ => audit_single_object_slice(bytes, &mut inspected_symbols, &mut violations)?,
+    };
 
     if !violations.is_empty() {
         return Err(TlsAuditError::ForbiddenTlsSymbols {

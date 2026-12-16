@@ -396,8 +396,11 @@ fn normalize_fs_target_rel(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     let mut out = PathBuf::new();
     for comp in Path::new(trimmed).components() {
-        if let std::path::Component::Normal(seg) = comp {
-            out.push(seg);
+        match comp {
+            std::path::Component::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
+            std::path::Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            std::path::Component::Normal(seg) => out.push(seg),
+            std::path::Component::CurDir | std::path::Component::ParentDir => {}
         }
     }
     out

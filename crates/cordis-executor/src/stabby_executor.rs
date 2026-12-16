@@ -529,7 +529,7 @@ impl StabbyExecutor {
 
         #[cfg(target_os = "macos")]
         if let Some(ref rt) = preloaded_runtime
-            && let Some(stage_dir) = staged.dir_to_remove()
+            && let Some(stage_dir) = staged.dir_to_remove().or_else(|| staged.path().parent())
         {
             rt.stage_macos_symlinks(stage_dir).map_err(|err| {
                 StabbyLoadError::LibraryLoad {

@@ -245,17 +245,19 @@ panic = "abort"
     let lib_rs = format!(
         r#"//! Cordis plugin `{plugin_id}`.
 
-use cordis_plugin_sdk::{{Context, CordisPlugin, PluginResult, export_plugin}};
+use cordis_plugin_sdk::{{Context, CordisPluginEntry, EmptyConfig, PluginResult, export_plugin}};
 
 #[derive(Default)]
 pub struct {struct_name};
 
-impl CordisPlugin for {struct_name} {{
-    fn name(&self) -> &'static str {{
+impl CordisPluginEntry for {struct_name} {{
+    type Config = EmptyConfig;
+
+    fn name() -> &'static str {{
         "{plugin_id}"
     }}
 
-    fn apply(&self, _ctx: &Context, _config_json: &[u8]) -> PluginResult<()> {{
+    async fn apply(_ctx: Context, _config: Self::Config) -> PluginResult<()> {{
         Ok(())
     }}
 }}

@@ -278,6 +278,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             manifest_root,
             &manifest,
             target,
+            &host_triple,
             &target_triple,
             release,
             &wasm_cfg,
@@ -309,7 +310,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("failed to create output directory '{}': {e}", out_dir.display()))?;
     let target_sub = target.as_str();
-    let target_rel_dir = SafeRelPath::parse(&format!("artifacts/{target_sub}"))
+    let target_rel_dir = SafeRelPath::parse(&format!("artifacts/{target_sub}/{}", target_triple.as_str()))
         .map_err(|e| format!("invalid artifact subdir: {e}"))?;
     let artifact_dir = safe_fs::mkdir_confined(&out_dir, &target_rel_dir).map_err(|e| {
         format!(
@@ -334,8 +335,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| format!("invalid artifact filename '{}'", artifact_src.display()))?;
     let single_name = SafeRelPath::parse_single_filename(artifact_filename)
         .map_err(|e| format!("unsafe artifact filename '{artifact_filename}': {e}"))?;
-    let artifact_rel = SafeRelPath::parse(&format!("artifacts/{target_sub}/{single_name}"))
-        .map_err(|e| format!("unsafe artifact relative path: {e}"))?;
+    let artifact_rel = SafeRelPath::parse(&format!(
+        "artifacts/{target_sub}/{}/{single_name}",
+        target_triple.as_str()
+    ))
+    .map_err(|e| format!("unsafe artifact relative path: {e}"))?;
 
     let artifact_dest = artifact_dir.join(single_name.as_path());
     let artifact_mode = match target {
@@ -664,6 +668,7 @@ fn resolve_shared_runtime(
         store_dir,
         sdk_meta_dir,
         manifest: loaded_meta,
+        target_triple: Some(target_triple.as_str().to_owned()),
     };
     Ok((wrapper_cfg, runtime_deps))
 }
@@ -702,10 +707,12 @@ fn compile_c_artifact(
     Ok(candidate)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_rust_artifact(
     project_dir: &Path,
     manifest: &PluginManifestFile,
     target: ArtifactKind,
+    host_triple: &TargetTriple,
     target_triple: &TargetTriple,
     release: bool,
     wasm_cfg: &WasmBuildConfig,
@@ -723,8 +730,18 @@ fn compile_rust_artifact(
             wasm_cfg.apply_to_cargo_command(&mut cmd, release);
         }
         ArtifactKind::Native => {
+            // Pass `--target` for cross-compilation (CLI1) AND whenever RUSTC_WRAPPER
+            // is active so Cargo tags target crates with `--target` while omitting it
+            // for host build scripts, proc-macros, and their rlib dependencies (CLI4).
+            if target_triple.as_str() != host_triple.as_str() || wrapper_cfg.is_some() {
+                cmd.args(["--target", target_triple.as_str()]);
+            }
             if let Some(wcfg) = wrapper_cfg {
-                cmd.args(["--features", "cordis-plugin-sdk/shared-std"]);
+                let sdk_feature = match wcfg.mode {
+                    SharedRuntimeMode::SharedRuntime => "cordis-plugin-sdk/shared-runtime",
+                    SharedRuntimeMode::SharedStd => "cordis-plugin-sdk/shared-std",
+                };
+                cmd.args(["--features", sdk_feature]);
                 let exe = std::env::current_exe()
                     .map_err(|e| format!("failed to locate current cordis executable: {e}"))?;
                 let mut tmp = tempfile::NamedTempFile::new()
@@ -777,12 +794,12 @@ fn locate_built_artifact(
             let (prefix, ext) = native_lib_affixes(target_triple.as_str());
             let mut p = project_dir
                 .join("target")
+                .join(target_triple.as_str())
                 .join(profile_dir)
                 .join(format!("{prefix}{stem}.{ext}"));
             if !p.is_file() {
                 p = project_dir
                     .join("target")
-                    .join(target_triple.as_str())
                     .join(profile_dir)
                     .join(format!("{prefix}{stem}.{ext}"));
             }

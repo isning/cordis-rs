@@ -13,7 +13,7 @@ readme = "README.md"
 [features]
 default = []
 internal-api = ["dep:futures", "dep:parking_lot", "dep:tokio"]
-package-catalog = ["dep:cordis-package", "dep:sha2"]
+package-catalog = ["internal-api", "dep:cordis-package", "dep:sha2"]
 embedded-bun = ["polyglot-routing", "cordis-executor/embedded-bun"]
 polyglot-routing = [
     "package-catalog",

@@ -456,18 +456,26 @@ fn cordis_new_c_real_compile_bundle_and_inspect() {
 
     let bundle_dir = plugin_dir.join("dist");
     let bundle_path = bundle_dir.join("cordis.bundle.json");
-    let so_path = bundle_dir.join(format!("artifacts/native/libplugin.{}", std::env::consts::DLL_EXTENSION));
     assert!(bundle_path.exists(), "cordis.bundle.json must exist");
-    assert!(so_path.exists(), "compiled libplugin.so must exist");
+
+    let bundle_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&bundle_path).unwrap()).unwrap();
+    let artifact_rel = bundle_val["artifacts"][0]["entry"]
+        .as_str()
+        .expect("bundle artifact path");
+    assert!(
+        artifact_rel.starts_with("artifacts/native/")
+            && artifact_rel.ends_with(&format!("/libplugin.{}", std::env::consts::DLL_EXTENSION)),
+        "expected target-qualified native artifact path, got {artifact_rel}"
+    );
+    let so_path = bundle_dir.join(artifact_rel);
+    assert!(so_path.exists(), "compiled libplugin.so must exist at {}", so_path.display());
 
     // Verify the compiled artifact is a real shared library binary (ELF on Linux / Mach-O on macOS)
     let so_bytes = std::fs::read(&so_path).unwrap();
     assert!(so_bytes.len() > 256, "compiled .so must be a non-empty binary");
     #[cfg(target_os = "linux")]
     assert_eq!(&so_bytes[..4], b"\x7fELF", "expected ELF magic bytes");
-
-    let bundle_val: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&bundle_path).unwrap()).unwrap();
     assert_eq!(bundle_val["plugin_id"], "demo.cplugin");
     let artifacts = bundle_val["artifacts"].as_array().unwrap();
     assert_eq!(artifacts.len(), 1);
@@ -1173,11 +1181,22 @@ fn cli_build_sets_explicit_unix_file_modes_on_persisted_outputs() {
     };
     assert_eq!(mode_of(&dist_dir.join("cordis.bundle.json")), 0o644);
     assert_eq!(mode_of(&dist_dir.join("locales/en.json")), 0o644);
-    assert_eq!(mode_of(&dist_dir.join("artifacts/wasm/plugin.wasm")), 0o644);
-    assert_eq!(
-        mode_of(&dist_dir.join("artifacts/native/libplugin.so")),
-        0o755
-    );
+    let bundle_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dist_dir.join("cordis.bundle.json")).unwrap())
+            .unwrap();
+    let artifacts = bundle_val["artifacts"].as_array().unwrap();
+    let wasm_rel = artifacts
+        .iter()
+        .find(|a| a["target"] == "wasm")
+        .and_then(|a| a["entry"].as_str())
+        .expect("wasm artifact path");
+    let native_rel = artifacts
+        .iter()
+        .find(|a| a["target"] == "native")
+        .and_then(|a| a["entry"].as_str())
+        .expect("native artifact path");
+    assert_eq!(mode_of(&dist_dir.join(wasm_rel)), 0o644);
+    assert_eq!(mode_of(&dist_dir.join(native_rel)), 0o755);
 }
 
 #[test]
@@ -1317,11 +1336,15 @@ fn cordis_new_c_compiles_with_exported_empty_ldflags_and_cppflags() {
         String::from_utf8_lossy(&build_out.stderr)
     );
 
-    let so_path = plugin_dir.join(format!(
-        "dist/artifacts/native/libplugin.{}",
-        std::env::consts::DLL_EXTENSION
-    ));
-    assert!(so_path.exists(), "compiled shared library must exist");
+    let bundle_val: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(plugin_dir.join("dist/cordis.bundle.json")).unwrap(),
+    )
+    .unwrap();
+    let artifact_rel = bundle_val["artifacts"][0]["entry"]
+        .as_str()
+        .expect("bundle artifact path");
+    let so_path = plugin_dir.join("dist").join(artifact_rel);
+    assert!(so_path.exists(), "compiled shared library must exist at {}", so_path.display());
     let so_bytes = std::fs::read(&so_path).unwrap();
     assert!(so_bytes.len() > 256, "compiled library must be non-empty");
     #[cfg(target_os = "linux")]

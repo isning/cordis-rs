@@ -683,10 +683,35 @@ impl RuntimeStore {
             }
             Err(err) => {
                 if self.is_installed_complete(deps)? {
-                    Ok(target_dir)
-                } else {
-                    Err(RuntimeStoreError::Io(err))
+                    return Ok(target_dir);
                 }
+                // Recover from an incomplete/corrupted pre-existing target directory
+                // (e.g. crashed prior install) by quarantining it out of the way and retrying once.
+                if target_dir.exists() {
+                    static STALE_SEQ: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(1);
+                    let stale_dir = target_dir.with_file_name(format!(
+                        ".stale-{}-{}",
+                        std::process::id(),
+                        STALE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    ));
+                    if fs::rename(&target_dir, &stale_dir).is_ok() {
+                        let _ = fs::remove_dir_all(&stale_dir);
+                    } else {
+                        let _ = fs::remove_dir_all(&target_dir);
+                    }
+                    match fs::rename(guard.path(), &target_dir) {
+                        Ok(()) => {
+                            guard.disarm();
+                            return Ok(target_dir);
+                        }
+                        Err(_) if self.is_installed_complete(deps)? => {
+                            return Ok(target_dir);
+                        }
+                        Err(retry_err) => return Err(RuntimeStoreError::Io(retry_err)),
+                    }
+                }
+                Err(RuntimeStoreError::Io(err))
             }
         }
     }

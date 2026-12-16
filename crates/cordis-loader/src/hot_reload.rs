@@ -1133,7 +1133,7 @@ impl HotReloadController {
         let config_for_blocking = config.clone();
         let inject_for_blocking = inject.clone();
 
-        let mut staged_reload = tokio::task::spawn_blocking(move || {
+        let staged_reload = tokio::task::spawn_blocking(move || {
             // Keep `op_guard` declared before `reload_guard` (and last in `StagedBlockingOutcome`)
             // so error/panic unwinds and cancelled-future drops always run
             // `ReloadCancelGuard::drop` and drop staged/prepared state before releasing permits.
@@ -1192,14 +1192,12 @@ impl HotReloadController {
         // `root.spawn(old_prepared)`) into a detached Tokio task holding the owned permits,
         // `old_staged_lease`, and `PendingDisposalGuard`, so cancelling `reload()` mid-dispose/spawn
         // never orphans a live/partially-disposed fiber or deletes an in-use staged artifact.
-        staged_reload.guard.phase = ReloadCancelPhase::AfterDispose {
-            _old_staged_lease: Arc::clone(&old_staged_lease),
-            effective_id: staged_reload
-                .resolved
-                .bundle_plugin_id
-                .clone()
-                .or_else(|| expected_plugin_id.clone()),
-        };
+        let effective_id_for_after_dispose = staged_reload
+            .resolved
+            .bundle_plugin_id
+            .clone()
+            .or_else(|| expected_plugin_id.clone());
+        let old_staged_lease_for_after_dispose = Arc::clone(&old_staged_lease);
 
         let key_owned = key.to_owned();
         let new_generation = staged_reload.staged.generation;
@@ -1231,6 +1229,14 @@ impl HotReloadController {
                     detail: err.to_string(),
                 });
             }
+
+            // Only transition to `AfterDispose` once `old_handle.dispose().await` has
+            // actually succeeded; if disposal failed, `ReloadCancelGuard::drop` restores
+            // the pre-reload slot & resolver metadata instead of deleting them.
+            reload_guard.phase = ReloadCancelPhase::AfterDispose {
+                _old_staged_lease: old_staged_lease_for_after_dispose,
+                effective_id: effective_id_for_after_dispose,
+            };
 
             // 4. Spawn the new generation while keeping `old_staged_lease`,
             //    `old_checker`, and `old_config` alive for rollback if spawn fails.

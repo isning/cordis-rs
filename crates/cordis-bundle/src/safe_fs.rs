@@ -633,10 +633,25 @@ mod fallback_impl {
                 detail: "resolved directory escapes root".to_owned(),
             });
         }
-        let file = fs::File::open(&resolved).map_err(|source| SafeFsError::Io {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // FILE_FLAG_BACKUP_SEMANTICS (0x0200_0000) is required to open directory handles on Windows.
+            opts.custom_flags(0x0200_0000);
+        }
+        let file = opts.open(&resolved).map_err(|source| SafeFsError::Io {
             path: resolved.clone(),
             source,
         })?;
+        let meta = file.metadata().map_err(|source| SafeFsError::Io {
+            path: resolved.clone(),
+            source,
+        })?;
+        if !meta.is_dir() {
+            return Err(SafeFsError::NotDirectory { path: resolved });
+        }
         Ok((resolved, file))
     }
 
@@ -676,14 +691,32 @@ mod fallback_impl {
         for seg in rel.segments() {
             walked.push(seg);
             match fs::symlink_metadata(&walked) {
-                Ok(_) => {
+                Ok(meta) => {
                     reject_if_symlink_or_reparse(&walked)?;
+                    if !meta.is_dir() {
+                        return Err(SafeFsError::NotDirectory { path: walked });
+                    }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    create_private_dir(&walked).map_err(|source| SafeFsError::Io {
-                        path: walked.clone(),
-                        source,
-                    })?;
+                    if let Err(create_err) = create_private_dir(&walked) {
+                        if create_err.kind() == std::io::ErrorKind::AlreadyExists {
+                            reject_if_symlink_or_reparse(&walked)?;
+                            let meta = fs::symlink_metadata(&walked).map_err(|source| {
+                                SafeFsError::Io {
+                                    path: walked.clone(),
+                                    source,
+                                }
+                            })?;
+                            if !meta.is_dir() {
+                                return Err(SafeFsError::NotDirectory { path: walked });
+                            }
+                        } else {
+                            return Err(SafeFsError::Io {
+                                path: walked.clone(),
+                                source: create_err,
+                            });
+                        }
+                    }
                 }
                 Err(source) => {
                     return Err(SafeFsError::Io {

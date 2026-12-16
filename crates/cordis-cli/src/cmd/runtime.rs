@@ -158,11 +158,20 @@ fn run_gc(args: &[String]) -> Result<(), String> {
 
 fn collect_bundle_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     if !dir.exists() {
-        return Ok(());
+        return Err(format!(
+            "manifests directory '{}' does not exist (refusing to GC with incomplete reference set)",
+            dir.display()
+        ));
     }
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("failed to read manifests dir '{}': {e}", dir.display()))?;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!(
+                "failed to read entry in manifests dir '{}': {e}",
+                dir.display()
+            )
+        })?;
         let path = entry.path();
         if path.is_dir() {
             let candidate = path.join("cordis.bundle.json");
