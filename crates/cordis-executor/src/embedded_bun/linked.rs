@@ -330,16 +330,36 @@ impl Domain {
 
     /// Close the control VM and join its owner thread after draining queued work.
     pub fn close(mut self) -> Result<(), Error> {
+        if thread::current().id() == self.bun_thread_id {
+            return Err(Error::Unavailable);
+        }
+        let Some(handle) = self.thread.take() else {
+            return Err(Error::Unavailable);
+        };
         self.disconnect();
-        let res = self
-            .thread
-            .take()
-            .expect("domain thread exists")
-            .join()
-            .map_err(|_| Error::Unavailable)?;
-        drop(self.wake.take());
+
+        struct CloseGuard {
+            wake: Option<Wake>,
+            active: bool,
+        }
+        impl Drop for CloseGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    *DOMAIN_SLOT.lock() = DomainSlot::Poisoned;
+                    std::mem::forget(self.wake.take());
+                }
+            }
+        }
+
+        let mut guard = CloseGuard {
+            wake: self.wake.take(),
+            active: true,
+        };
+        let join_res = handle.join();
+        guard.active = false;
+        drop(guard.wake.take());
         *DOMAIN_SLOT.lock() = DomainSlot::Idle;
-        res
+        join_res.map_err(|_| Error::Unavailable)?
     }
 
     /// Async close offloading thread join to `tokio::task::spawn_blocking`.

@@ -174,19 +174,24 @@ impl BunChild {
     }
 
     pub(super) fn publish_handle(&self, id: i32, handle: FiberHandle) {
-        let notify = {
+        let (notify, dropped_handle) = {
             let mut stored = self.handle.lock();
             let mut state = self.state.lock();
-            let mut to_notify = None;
-            if !state.projected && handle.state() == cordis_core::FiberState::Pending {
-                state.status = ActivationStatus::WaitingDependencies;
-                if let Some(waiter) = state.waiter.take() {
-                    to_notify = Some((waiter, state.status.to_wire_code()));
+            if state.detached {
+                (None, Some(handle))
+            } else {
+                let mut to_notify = None;
+                if !state.projected && handle.state() == cordis_core::FiberState::Pending {
+                    state.status = ActivationStatus::WaitingDependencies;
+                    if let Some(waiter) = state.waiter.take() {
+                        to_notify = Some((waiter, state.status.to_wire_code()));
+                    }
                 }
+                let prev = stored.replace(handle);
+                (to_notify, prev)
             }
-            *stored = Some(handle);
-            to_notify
         };
+        drop(dropped_handle);
         // Unlock before invoking external C callback (`AP-35`).
         if let Some((waiter, wire_code)) = notify {
             waiter(id, wire_code);
@@ -247,6 +252,7 @@ impl BunChild {
         if let Some((waiter, wire_code)) = notify {
             waiter(id, wire_code);
         }
+        self.handle_changed.notify_waiters();
     }
 
     pub(super) fn wait(&self, waiter: extern "C" fn(i32, i32)) -> i32 {
@@ -267,24 +273,36 @@ impl BunChild {
             let changed = self.handle_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if self.state.lock().restarting {
-                changed.await;
-                continue;
-            }
-            let handle = self.handle.lock().clone();
+            let handle = {
+                let stored = self.handle.lock();
+                let state = self.state.lock();
+                if state.detached
+                    || matches!(
+                        state.status,
+                        ActivationStatus::Failed | ActivationStatus::Cancelled
+                    )
+                {
+                    return 3;
+                }
+                if state.restarting {
+                    None
+                } else {
+                    stored.clone()
+                }
+            };
             if let Some(handle) = handle {
-                return match handle.ready().await {
-                    Ok(cordis_core::FiberState::Pending) => 0,
-                    Ok(cordis_core::FiberState::Active) => 2,
-                    Ok(cordis_core::FiberState::Disposed) => 4,
-                    _ => 3,
-                };
-            }
-            if matches!(
-                self.state.lock().status,
-                ActivationStatus::Failed | ActivationStatus::Cancelled
-            ) {
-                return 3;
+                tokio::select! {
+                    biased;
+                    _ = &mut changed => continue,
+                    res = handle.ready() => {
+                        return match res {
+                            Ok(cordis_core::FiberState::Pending) => 0,
+                            Ok(cordis_core::FiberState::Active) => 2,
+                            Ok(cordis_core::FiberState::Disposed) => 4,
+                            _ => 3,
+                        };
+                    }
+                }
             }
             changed.await;
         }
@@ -322,12 +340,22 @@ impl BunChild {
             let changed = self.handle_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let handle = self.handle.lock().clone();
+            let handle = {
+                let stored = self.handle.lock();
+                let state = self.state.lock();
+                if state.detached {
+                    return false;
+                }
+                if matches!(
+                    state.status,
+                    ActivationStatus::Failed | ActivationStatus::Cancelled
+                ) {
+                    return true;
+                }
+                stored.clone()
+            };
             if let Some(handle) = handle {
                 return handle.dispose().await.is_ok();
-            }
-            if self.state.lock().status == ActivationStatus::Failed {
-                return true;
             }
             changed.await;
         }
@@ -342,12 +370,18 @@ impl BunChild {
     }
 
     pub(super) fn detach_waiter(&self) {
-        let mut state = self.state.lock();
-        state.detached = true;
-        state.waiter = None;
-        state.apply = None;
-        state.ready_waiter = None;
-        state.dispose_waiter = None;
+        let (apply, handle) = {
+            let mut stored = self.handle.lock();
+            let mut state = self.state.lock();
+            state.detached = true;
+            state.restarting = false;
+            state.waiter = None;
+            state.ready_waiter = None;
+            state.dispose_waiter = None;
+            (state.apply.take(), stored.take())
+        };
+        drop((apply, handle));
+        self.handle_changed.notify_waiters();
     }
 }
 

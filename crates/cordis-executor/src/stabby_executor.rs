@@ -1203,9 +1203,34 @@ struct AroundNextToken {
     token: usize,
 }
 
-impl Drop for AroundNextToken {
+/// Host-side RAII guard ensuring an around continuation entry is always reclaimed
+/// when the callback finishes, errors, panics, or is cancelled — without evicting
+/// the slab entry prematurely when a guest simply drops `AbiAroundNext` and returns
+/// `Ok(None)` to let the host forward to the downstream chain.
+struct AroundNextGuard<'a> {
+    slab: &'a ShardedGenerationalSlab<AroundNextEntry>,
+    token: Option<usize>,
+}
+
+impl<'a> AroundNextGuard<'a> {
+    fn new(slab: &'a ShardedGenerationalSlab<AroundNextEntry>, token: usize) -> Self {
+        Self {
+            slab,
+            token: Some(token),
+        }
+    }
+
+    fn take(&mut self) -> Option<AroundNextEntry> {
+        let token = self.token.take()?;
+        self.slab.take(token)
+    }
+}
+
+impl Drop for AroundNextGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.slab.take(self.token);
+        if let Some(token) = self.token.take() {
+            let _ = self.slab.take(token);
+        }
     }
 }
 
@@ -1403,6 +1428,8 @@ fn register_wire_event_on_foreign(
                             ));
                         };
 
+                        let mut guard = AroundNextGuard::new(&slab, token);
+
                         let abi_next = AbiAroundNext::new(
                             AbiOwnedPtr::new(AroundNextToken {
                                 slab: Arc::clone(&slab),
@@ -1414,7 +1441,7 @@ fn register_wire_event_on_foreign(
                         match invoke_bridged_event_cb(&cb_state, &payload, abi_next).await? {
                             Some(updated) => Ok(updated),
                             None => {
-                                if let Some(mut entry) = slab.take(token)
+                                if let Some(mut entry) = guard.take()
                                     && let Some(next_fn) = entry.next.take()
                                 {
                                     return next_fn
