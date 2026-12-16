@@ -30,7 +30,8 @@ use crate::permissions::{
     current_caller_has_permission, current_caller_plugin_id, current_container_dirs,
 };
 use crate::portable_codec::{
-    PortableDispatch, PortableTransport, decode_portable, encode_portable,
+    PortableDispatch, PortableRkyvSerializer, PortableTransport, decode_portable,
+    encode_portable,
 };
 use crate::stream::{CordisStreamRx, CordisStreamTx};
 use crate::wasm_host::{
@@ -1418,13 +1419,7 @@ impl Context {
     ) -> Result<(), EventError>
     where
         T: Serialize
-            + for<'a> rkyv::Serialize<
-                rkyv::api::high::HighSerializer<
-                    rkyv::util::AlignedVec,
-                    rkyv::ser::allocator::ArenaHandle<'a>,
-                    rkyv::rancor::Error,
-                >,
-            >,
+            + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
     {
         #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
         let scoped = matches!(routing, Routing::Scoped(_));
@@ -1506,13 +1501,7 @@ impl Context {
     ) -> Result<QueryOutcome<Out>, EventError>
     where
         Args: Serialize
-            + for<'a> rkyv::Serialize<
-                rkyv::api::high::HighSerializer<
-                    rkyv::util::AlignedVec,
-                    rkyv::ser::allocator::ArenaHandle<'a>,
-                    rkyv::rancor::Error,
-                >,
-            >,
+            + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
         Out: for<'de> Deserialize<'de> + Archive,
         Out::Archived: for<'a> rkyv::bytecheck::CheckBytes<
                 rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,

@@ -45,8 +45,8 @@ pub use permissions::{
     validate_relative_locales_path, with_caller_context, with_container_dirs,
 };
 pub use portable_codec::{
-    PortableDispatch, PortableTransport, PortableTransportExt, WireResult, decode_portable,
-    encode_portable,
+    AbiBytesWriter, PortableDispatch, PortableRkyvSerializer, PortableTransport,
+    PortableTransportExt, WireResult, decode_archived, decode_portable, encode_portable,
 };
 pub use stream::{CordisStreamRx, CordisStreamTx, DisarmEffectOnDrop};
 pub use wasm_host::{

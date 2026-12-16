@@ -4,7 +4,17 @@
 
 use std::io::Read;
 
-pub use cordis_plugin_abi::bytes::{ABI_BYTES_ALIGN, AbiBytes, AbiStr, ArchivedView};
+pub use cordis_plugin_abi::bytes::{
+    ABI_BYTES_ALIGN, AbiBytes, AbiBytesWriter, AbiStr, ArchivedView,
+};
+
+/// `rkyv` high-level serializer writing directly into a 16-byte aligned
+/// [`AbiBytesWriter`] RC slab (zero intermediate `AlignedVec` allocation or copy).
+pub type PortableRkyvSerializer<'a> = rkyv::api::high::HighSerializer<
+    AbiBytesWriter,
+    rkyv::ser::allocator::ArenaHandle<'a>,
+    rkyv::rancor::Error,
+>;
 pub use cordis_plugin_abi::v1::{
     AbiStatusCode, BoundaryLimits, CodecMask, ContractFingerprint, WireCodec,
 };
@@ -52,37 +62,39 @@ fn validate_cbor_limits(bytes: &[u8], limits: BoundaryLimits) -> PluginResult<()
 }
 
 /// Encodes `value` into a 16-byte aligned [`AbiBytes`] buffer using `codec`.
+///
+/// For `Rkyv`, `Cbor`, and `Json`, bytes are written directly into an
+/// [`AbiBytesWriter`] RC slab without intermediate heap copies.
 pub fn encode_portable<T>(codec: WireCodec, value: &T) -> PluginResult<AbiBytes>
 where
-    T: Serialize
-        + for<'a> rkyv::Serialize<
-            rkyv::api::high::HighSerializer<
-                rkyv::util::AlignedVec,
-                rkyv::ser::allocator::ArenaHandle<'a>,
-                rkyv::rancor::Error,
-            >,
-        >,
+    T: Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
 {
     let limits = BoundaryLimits::DEFAULT;
     let bytes = match codec {
         WireCodec::Rkyv => {
-            let aligned = rkyv::to_bytes::<rkyv::rancor::Error>(value).map_err(|e| {
-                PluginError::with_status(AbiStatusCode::InvalidArg, format!("rkyv encode failed: {e}"))
-            })?;
-            AbiBytes::from_slice(aligned.as_slice())
+            let writer =
+                rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(value, AbiBytesWriter::with_capacity(256))
+                    .map_err(|e| {
+                        PluginError::with_status(
+                            AbiStatusCode::InvalidArg,
+                            format!("rkyv encode failed: {e}"),
+                        )
+                    })?;
+            writer.finish()
         }
         WireCodec::Cbor => {
-            let mut buf = Vec::new();
-            ciborium::ser::into_writer(value, &mut buf).map_err(|e| {
+            let mut writer = AbiBytesWriter::with_capacity(128);
+            ciborium::ser::into_writer(value, &mut writer).map_err(|e| {
                 PluginError::with_status(AbiStatusCode::InvalidArg, format!("CBOR encode failed: {e}"))
             })?;
-            AbiBytes::from_vec(buf)
+            writer.finish()
         }
         WireCodec::Json => {
-            let buf = serde_json::to_vec(value).map_err(|e| {
+            let mut writer = AbiBytesWriter::with_capacity(128);
+            serde_json::to_writer(&mut writer, value).map_err(|e| {
                 PluginError::with_status(AbiStatusCode::InvalidArg, format!("JSON encode failed: {e}"))
             })?;
-            AbiBytes::from_vec(buf)
+            writer.finish()
         }
         WireCodec::Postcard => {
             let buf = postcard::to_allocvec(value).map_err(|e| {
@@ -168,6 +180,42 @@ where
     }
 }
 
+
+/// Validates an `rkyv`-encoded [`AbiBytes`] payload in place and returns a
+/// zero-copy [`ArchivedView<T>`] without allocating or deserializing `T`.
+pub fn decode_archived<T>(codec: WireCodec, bytes: &AbiBytes) -> PluginResult<ArchivedView<T>>
+where
+    T: Archive,
+    T::Archived: rkyv::Portable
+        + for<'a> rkyv::bytecheck::CheckBytes<
+            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+        >,
+{
+    if codec != WireCodec::Rkyv {
+        return Err(PluginError::with_status(
+            AbiStatusCode::CodecUnsupported,
+            format!("decode_archived requires WireCodec::Rkyv, got {codec:?}"),
+        ));
+    }
+    let limits = BoundaryLimits::DEFAULT;
+    if bytes.len() > limits.max_payload_bytes {
+        return Err(PluginError::with_status(
+            AbiStatusCode::QuotaExceeded,
+            format!(
+                "payload size {} exceeds limit {}",
+                bytes.len(),
+                limits.max_payload_bytes
+            ),
+        ));
+    }
+    ArchivedView::<T>::access(bytes.clone()).map_err(|e| {
+        PluginError::with_status(
+            AbiStatusCode::InvalidArg,
+            format!("rkyv validation failed: {e}"),
+        )
+    })
+}
+
 /// Server-side dispatch interface implemented by `#[cordis_service(portable)]`
 /// service facades.
 pub trait PortableDispatch: Send + Sync + 'static {
@@ -212,13 +260,7 @@ pub trait PortableTransportExt {
     ) -> BoxFuture<'static, PluginResult<(WireCodec, AbiBytes)>>
     where
         Req: Serialize
-            + for<'a> rkyv::Serialize<
-                rkyv::api::high::HighSerializer<
-                    rkyv::util::AlignedVec,
-                    rkyv::ser::allocator::ArenaHandle<'a>,
-                    rkyv::rancor::Error,
-                >,
-            >;
+            + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>;
 }
 
 impl<T: PortableTransport + ?Sized> PortableTransportExt for T {
@@ -231,13 +273,7 @@ impl<T: PortableTransport + ?Sized> PortableTransportExt for T {
     ) -> BoxFuture<'static, PluginResult<(WireCodec, AbiBytes)>>
     where
         Req: Serialize
-            + for<'a> rkyv::Serialize<
-                rkyv::api::high::HighSerializer<
-                    rkyv::util::AlignedVec,
-                    rkyv::ser::allocator::ArenaHandle<'a>,
-                    rkyv::rancor::Error,
-                >,
-            >,
+            + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
     {
         let codec = match self.negotiate_codec(service, fingerprint) {
             Ok(c) => c,

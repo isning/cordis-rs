@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::Context;
 use crate::error::{PluginError, PluginResult};
 use crate::ffi_transfer::{AbiStreamRxHandle, CordisFfiTransfer};
-use crate::portable_codec::{decode_portable, encode_portable};
+use crate::portable_codec::{ArchivedView, PortableRkyvSerializer, decode_archived, decode_portable, encode_portable};
 use crate::wasm_host::{WasmStreamRxResource, WasmStreamTxResource};
 
 /// Disarmable handle ensuring a registered `effect_sync` closure becomes a
@@ -263,13 +263,7 @@ impl<T> CordisStreamTx<T> {
         T: Send
             + 'static
             + Serialize
-            + for<'a> rkyv::Serialize<
-                rkyv::api::high::HighSerializer<
-                    rkyv::util::AlignedVec,
-                    rkyv::ser::allocator::ArenaHandle<'a>,
-                    rkyv::rancor::Error,
-                >,
-            >,
+            + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
     {
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
@@ -453,6 +447,65 @@ impl<T> CordisStreamRx<T> {
                     let val: T = decode_portable(codec, &payload)?;
                     Ok(Some(val))
                 }
+                None => Ok(None),
+            },
+            StreamRxBackend::_Phantom(_) => unreachable!(),
+        }
+    }
+
+
+    /// Receives the next `rkyv`-encoded item as a zero-copy [`ArchivedView<T>`]
+    /// without allocating or deserializing `T` (`Ok(None)` = clean EOF).
+    ///
+    /// On Stabby and Wasm backends this validates the incoming 16-byte aligned
+    /// [`AbiBytes`] slab in place. On `host-static` native streams, the native
+    /// item is archived directly into an [`AbiBytesWriter`] slab.
+    pub async fn recv_archived(&self) -> PluginResult<Option<ArchivedView<T>>>
+    where
+        T: Send
+            + 'static
+            + Serialize
+            + Archive
+            + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
+        T::Archived: rkyv::Portable
+            + for<'a> rkyv::bytecheck::CheckBytes<
+                rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+            >,
+    {
+        match &self.backend {
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            StreamRxBackend::Native { queue } => match queue.recv().await? {
+                Some(val) => {
+                    let bytes = encode_portable(WireCodec::Rkyv, &val)?;
+                    Ok(Some(decode_archived::<T>(WireCodec::Rkyv, &bytes)?))
+                }
+                None => Ok(None),
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            StreamRxBackend::Stabby {
+                host, rx_handle, ..
+            } => {
+                if host.is_null() {
+                    return Err(PluginError::with_status(
+                        AbiStatusCode::Unavailable,
+                        "null AbiHostContext",
+                    ));
+                }
+                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable };
+                match (vt.stream_recv)(host.host_data, *rx_handle).await {
+                    AbiOutcome::Ok(opt) => match Option::<cordis_plugin_abi::stabby_v1::AbiEnvelope>::from(opt) {
+                        Some(env) => Ok(Some(decode_archived::<T>(env.codec, &env.payload)?)),
+                        None => Ok(None),
+                    },
+                    AbiOutcome::Err(e) => Err(PluginError::from(e)),
+                    AbiOutcome::Panicked(diag) => {
+                        Err(PluginError::new(format!("host stream_recv panicked: {}", diag.as_str())))
+                    }
+                }
+            }
+            StreamRxBackend::Wasm { resource } => match resource.recv()? {
+                Some((codec, payload)) => Ok(Some(decode_archived::<T>(codec, &payload)?)),
                 None => Ok(None),
             },
             StreamRxBackend::_Phantom(_) => unreachable!(),
