@@ -133,10 +133,16 @@ typedef struct cordis_thin_host_ctx {
 /* 4-symbol thin-waist plugin exports */
 CORDIS_EXPORT void* cordis_alloc(size_t len);
 CORDIS_EXPORT void  cordis_free(void* ptr, size_t len);
+#ifdef __wasm__
+CORDIS_EXPORT cordis_status_t cordis_plugin_entry(
+    const uint8_t* cfg_ptr,
+    size_t cfg_len);
+#else
 CORDIS_EXPORT cordis_status_t cordis_plugin_entry(
     void* host_ctx,
     const uint8_t* cfg_ptr,
     size_t cfg_len);
+#endif
 CORDIS_EXPORT cordis_status_t cordis_service_dispatch(
     const uint8_t* svc_ptr,
     size_t svc_len,
@@ -148,6 +154,9 @@ CORDIS_EXPORT cordis_status_t cordis_service_dispatch(
 
 #ifdef __wasm__
 /* Core Wasm host-import trampoline (matches cordis_plugin_abi::c_abi_v1::SYMBOL_HOST_CALL) */
+#if defined(__clang__)
+__attribute__((import_module("cordis"), import_name("cordis_host_call")))
+#endif
 cordis_status_t cordis_host_call(
     uint32_t op,
     const uint8_t* req_ptr,

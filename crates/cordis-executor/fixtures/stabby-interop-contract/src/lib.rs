@@ -275,7 +275,7 @@ pub async fn run_provider(ctx: Context, cfg: ProviderCfg) -> PluginResult {
     }))?;
 
     if let Some(host) = ctx.stabby_host_context() {
-        let vt = unsafe { &*host.vtable };
+        let vt = unsafe { &*host.vtable() };
         let flags = if cfg.global_events {
             LISTENER_FLAG_GLOBAL
         } else {
@@ -284,7 +284,7 @@ pub async fn run_provider(ctx: Context, cfg: ProviderCfg) -> PluginResult {
         let json_mask = CodecMask::from_codec(WireCodec::Json);
 
         let reg_obs = (vt.register_event_listener)(
-            host.host_data,
+            host.host_data(),
             AbiStr::from(InteropNotify::NAME),
             ROLE_OBSERVER,
             flags,
@@ -300,7 +300,7 @@ pub async fn run_provider(ctx: Context, cfg: ProviderCfg) -> PluginResult {
         }
 
         let reg_resp = (vt.register_event_listener)(
-            host.host_data,
+            host.host_data(),
             AbiStr::from(InteropQuery::NAME),
             ROLE_RESPONDER,
             flags,
@@ -315,7 +315,7 @@ pub async fn run_provider(ctx: Context, cfg: ProviderCfg) -> PluginResult {
         }
 
         let reg_map = (vt.register_event_listener)(
-            host.host_data,
+            host.host_data(),
             AbiStr::from(InteropPipeline::NAME),
             ROLE_MAPPER,
             flags,
@@ -330,7 +330,7 @@ pub async fn run_provider(ctx: Context, cfg: ProviderCfg) -> PluginResult {
         }
 
         let reg_around = (vt.register_event_listener)(
-            host.host_data,
+            host.host_data(),
             AbiStr::from(InteropPipeline::NAME),
             ROLE_AROUND,
             flags,
@@ -499,13 +499,13 @@ pub async fn run_consumer(ctx: Context, cfg: ConsumerCfg) -> PluginResult {
         .await?;
 
     let (query_answer, pipeline_output) = if let Some(host) = ctx.stabby_host_context() {
-        let vt = unsafe { &*host.vtable };
+        let vt = unsafe { &*host.vtable() };
         let notify_bytes = serde_json::to_vec(&InteropMsg {
             text: "hello".to_owned(),
         })
         .map_err(|e| PluginError::with_code("encode", e.to_string()))?;
         match (vt.emit_event)(
-            host.host_data,
+            host.host_data(),
             AbiStr::from(InteropNotify::NAME),
             cfg.scoped_events,
             WireCodec::Json,
@@ -526,7 +526,7 @@ pub async fn run_consumer(ctx: Context, cfg: ConsumerCfg) -> PluginResult {
         })
         .map_err(|e| PluginError::with_code("encode", e.to_string()))?;
         let query_answer = match (vt.query_event)(
-            host.host_data,
+            host.host_data(),
             AbiStr::from(InteropQuery::NAME),
             cfg.scoped_events,
             WireCodec::Json,
@@ -552,7 +552,7 @@ pub async fn run_consumer(ctx: Context, cfg: ConsumerCfg) -> PluginResult {
         let pipe_bytes = serde_json::to_vec(&"body".to_owned())
             .map_err(|e| PluginError::with_code("encode", e.to_string()))?;
         let pipeline_output = match (vt.waterfall_event)(
-            host.host_data,
+            host.host_data(),
             AbiStr::from(InteropPipeline::NAME),
             cfg.scoped_events,
             WireCodec::Json,

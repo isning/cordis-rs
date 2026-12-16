@@ -160,7 +160,23 @@ where
     }
 
     extern "C" fn desc_trampoline<P: CordisPluginEntry>() -> AbiPluginDescriptor {
-        stabby_plugin_descriptor::<P>()
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            stabby_plugin_descriptor::<P>,
+        )) {
+            Ok(desc) => desc,
+            Err(payload) => {
+                let msg = cordis_plugin_abi::future::normalize_and_drop_panic(payload);
+                let _ = msg;
+                AbiPluginDescriptor {
+                    name: AbiStr::from_str_slice("<panicked>"),
+                    version: AbiStr::from_str_slice("0.0.0"),
+                    inject: stabby::vec::Vec::new(),
+                    permissions: AbiStr::empty(),
+                    locales: AbiStr::empty(),
+                    flags: 0,
+                }
+            }
+        }
     }
 
     extern "C" fn apply_trampoline<P: CordisPluginEntry>(

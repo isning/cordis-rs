@@ -407,19 +407,19 @@ CORDIS_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg_ptr,
     uint8_t *out_ptr = NULL; size_t out_len = 0;
 
     const char *p = "{\"service\":\"c.echo\",\"codecs\":[\"cbor\",\"json\"]}";
-    int32_t st = ctx->host_call(raw_ctx, 1, (const uint8_t *)p, strlen(p), &out_ptr, &out_len);
+    int32_t st = ctx->host_call(ctx->user_data, 1, (const uint8_t *)p, strlen(p), &out_ptr, &out_len);
     if (out_ptr) cordis_free(out_ptr, out_len);
     if (st != 0) return st;
 
     const char *c = "{\"service\":\"rust.host.math\",\"method\":\"add\",\"payload\":{\"a\":10,\"b\":32}}";
     out_ptr = NULL; out_len = 0;
-    st = ctx->host_call(raw_ctx, 2, (const uint8_t *)c, strlen(c), &out_ptr, &out_len);
+    st = ctx->host_call(ctx->user_data, 2, (const uint8_t *)c, strlen(c), &out_ptr, &out_len);
     if (out_ptr) cordis_free(out_ptr, out_len);
     if (st != 0) return st;
 
     const char *e = "{\"event\":\"matrix.c.started\",\"payload\":{\"lane\":\"c-so\"}}";
     out_ptr = NULL; out_len = 0;
-    st = ctx->host_call(raw_ctx, 3, (const uint8_t *)e, strlen(e), &out_ptr, &out_len);
+    st = ctx->host_call(ctx->user_data, 3, (const uint8_t *)e, strlen(e), &out_ptr, &out_len);
     if (out_ptr) cordis_free(out_ptr, out_len);
     return st;
 }

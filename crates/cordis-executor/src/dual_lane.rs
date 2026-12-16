@@ -1172,24 +1172,76 @@ pub enum CodecServiceError {
     },
 }
 
-fn encode_request_packet(request: CodecRequest) -> ValuePacket {
-    ValuePacket {
-        root: 0,
-        nodes: vec![
-            PortableValueNode::Fields(vec![
-                ("codec".into(), 1),
-                ("method".into(), 2),
-                ("payload".into(), 3),
-            ]),
-            PortableValueNode::Text(request.codec.as_str().to_owned()),
-            PortableValueNode::Text(request.method),
-            PortableValueNode::Bytes(request.payload.into()),
-        ],
+fn encode_request_packet(request: CodecRequest, contract_fingerprint: u64) -> ValuePacket {
+    if contract_fingerprint == 0 {
+        ValuePacket {
+            root: 0,
+            nodes: vec![
+                PortableValueNode::Fields(vec![
+                    ("codec".into(), 1),
+                    ("method".into(), 2),
+                    ("payload".into(), 3),
+                ]),
+                PortableValueNode::Text(request.codec.as_str().to_owned()),
+                PortableValueNode::Text(request.method),
+                PortableValueNode::Bytes(request.payload.into()),
+            ],
+        }
+    } else {
+        ValuePacket {
+            root: 0,
+            nodes: vec![
+                PortableValueNode::Fields(vec![
+                    ("codec".into(), 1),
+                    ("method".into(), 2),
+                    ("payload".into(), 3),
+                    ("fingerprint".into(), 4),
+                ]),
+                PortableValueNode::Text(request.codec.as_str().to_owned()),
+                PortableValueNode::Text(request.method),
+                PortableValueNode::Bytes(request.payload.into()),
+                PortableValueNode::Unsigned(contract_fingerprint),
+            ],
+        }
     }
 }
 
-fn decode_request_packet(packet: ValuePacket) -> Result<CodecRequest, PortableServiceFailure> {
-    if packet.root == 0
+fn decode_request_packet(packet: ValuePacket) -> Result<(CodecRequest, u64), PortableServiceFailure> {
+    if packet.root == 0 && packet.nodes.len() == 5 {
+        if let Ok(
+            [
+                PortableValueNode::Fields(fields),
+                PortableValueNode::Text(codec_str),
+                PortableValueNode::Text(method),
+                PortableValueNode::Bytes(payload),
+                PortableValueNode::Unsigned(fingerprint),
+            ],
+        ) = <[PortableValueNode; 5]>::try_from(packet.nodes)
+            && fields.len() == 4
+            && fields[0].0 == "codec"
+            && fields[0].1 == 1
+            && fields[1].0 == "method"
+            && fields[1].1 == 2
+            && fields[2].0 == "payload"
+            && fields[2].1 == 3
+            && fields[3].0 == "fingerprint"
+            && fields[3].1 == 4
+        {
+            let codec = CodecId::parse(&codec_str).ok_or_else(|| PortableServiceFailure {
+                code: "cordis/codec-unsupported".into(),
+                message: format!("unknown codec '{codec_str}'"),
+                receipt: None,
+            })?;
+            return Ok((
+                CodecRequest {
+                    codec,
+                    method,
+                    payload: payload.to_vec(),
+                },
+                fingerprint,
+            ));
+        }
+    } else if packet.root == 0
         && let Ok(
             [
                 PortableValueNode::Fields(fields),
@@ -1211,11 +1263,14 @@ fn decode_request_packet(packet: ValuePacket) -> Result<CodecRequest, PortableSe
             message: format!("unknown codec '{codec_str}'"),
             receipt: None,
         })?;
-        return Ok(CodecRequest {
-            codec,
-            method,
-            payload: payload.to_vec(),
-        });
+        return Ok((
+            CodecRequest {
+                codec,
+                method,
+                payload: payload.to_vec(),
+            },
+            0,
+        ));
     }
     Err(PortableServiceFailure {
         code: "cordis/codec-envelope-invalid".into(),
@@ -1264,8 +1319,23 @@ fn decode_response_packet(packet: ValuePacket) -> Result<CodecResponse, CodecSer
 
 /// Build a multi-codec [`PortableServiceEndpoint`] that validates the incoming
 /// codec against `supported_codecs` and enforces response codec parity.
+#[allow(dead_code)]
 pub(crate) fn make_codec_portable_endpoint<F>(
     supported_codecs: CodecSet,
+    handler: F,
+) -> Arc<dyn PortableServiceEndpoint>
+where
+    F: Fn(CodecRequest) -> ExecutorFuture<'static, Result<CodecResponse, PortableServiceFailure>>
+        + Send
+        + Sync
+        + 'static,
+{
+    make_codec_portable_endpoint_with_fingerprint(supported_codecs, 0, handler)
+}
+
+pub(crate) fn make_codec_portable_endpoint_with_fingerprint<F>(
+    supported_codecs: CodecSet,
+    provider_fingerprint: u64,
     handler: F,
 ) -> Arc<dyn PortableServiceEndpoint>
 where
@@ -1280,7 +1350,19 @@ where
         let supported = Arc::clone(&supported);
         let handler = Arc::clone(&handler);
         async move {
-            let request = decode_request_packet(packet)?;
+            let (request, caller_fingerprint) = decode_request_packet(packet)?;
+            if provider_fingerprint != 0
+                && caller_fingerprint != 0
+                && provider_fingerprint != caller_fingerprint
+            {
+                return Err(PortableServiceFailure {
+                    code: "cordis/abi-mismatch".into(),
+                    message: format!(
+                        "service contract fingerprint mismatch: provider={provider_fingerprint:#018x}, caller={caller_fingerprint:#018x}"
+                    ),
+                    receipt: None,
+                });
+            }
             if !supported.contains(request.codec) {
                 return Err(PortableServiceFailure {
                     code: "cordis/codec-unsupported".into(),
@@ -1326,8 +1408,28 @@ where
         + Sync
         + 'static,
 {
+    provide_codec_service_with_fingerprint(context, name, contract, supported_codecs, 0, handler)
+}
+
+/// Publish a multi-codec `Portable` Service endpoint with an explicit
+/// `ContractFingerprint` enforced against typed callers.
+pub fn provide_codec_service_with_fingerprint<F>(
+    context: &ForeignContext,
+    name: ServiceName,
+    contract: PortableContract,
+    supported_codecs: CodecSet,
+    contract_fingerprint: u64,
+    handler: F,
+) -> Result<MultiLaneServicePublication, PortableServiceError>
+where
+    F: Fn(CodecRequest) -> ExecutorFuture<'static, Result<CodecResponse, PortableServiceFailure>>
+        + Send
+        + Sync
+        + 'static,
+{
     let codec_mask: cordis_core::WireCodecMask = supported_codecs.to_codec_mask().into();
-    let endpoint = make_codec_portable_endpoint(supported_codecs, handler);
+    let endpoint =
+        make_codec_portable_endpoint_with_fingerprint(supported_codecs, contract_fingerprint, handler);
     let payload = MultiLanePayload::new().with_portable(contract, codec_mask, endpoint);
     context.provide_multi_lane(name, payload).map_err(|err| match err {
         MultiLanePublishError::InactiveContext => PortableServiceError::StaleGeneration,
@@ -1381,11 +1483,42 @@ impl BoundCodecService {
         method: impl Into<String>,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, CodecServiceError> {
-        let packet = encode_request_packet(CodecRequest {
-            codec,
-            method: method.into(),
+        self.call_with_codec_and_fingerprint(codec, method, payload, 0)
+            .await
+    }
+
+    /// Invoke a method using the negotiated codec and an explicit `ContractFingerprint`.
+    pub async fn call_with_fingerprint(
+        &self,
+        method: impl Into<String>,
+        payload: Vec<u8>,
+        contract_fingerprint: u64,
+    ) -> Result<Vec<u8>, CodecServiceError> {
+        self.call_with_codec_and_fingerprint(
+            self.negotiated_codec,
+            method,
             payload,
-        });
+            contract_fingerprint,
+        )
+        .await
+    }
+
+    /// Invoke a method with an explicit codec and `ContractFingerprint`.
+    pub async fn call_with_codec_and_fingerprint(
+        &self,
+        codec: CodecId,
+        method: impl Into<String>,
+        payload: Vec<u8>,
+        contract_fingerprint: u64,
+    ) -> Result<Vec<u8>, CodecServiceError> {
+        let packet = encode_request_packet(
+            CodecRequest {
+                codec,
+                method: method.into(),
+                payload,
+            },
+            contract_fingerprint,
+        );
         let raw_response = self.service_ref.invoke(packet).await?;
         let response = decode_response_packet(raw_response)?;
         if response.codec != codec {
@@ -1624,16 +1757,40 @@ impl PortableCodecCache {
         method: &str,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, CodecServiceError> {
+        self.call_with_fixed_codec_invalidation_and_fingerprint(
+            realm_key, context, name, contract, codec, method, payload, 0,
+        )
+        .await
+    }
+
+    /// Invoke a cached portable service with fixed-codec invalidation and contract fingerprint verification.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_with_fixed_codec_invalidation_and_fingerprint(
+        &self,
+        realm_key: u64,
+        context: &ForeignContext,
+        name: &ServiceName,
+        contract: &PortableContract,
+        codec: CodecId,
+        method: &str,
+        payload: Vec<u8>,
+        contract_fingerprint: u64,
+    ) -> Result<Vec<u8>, CodecServiceError> {
         let single_codec = CodecSet::new([codec]);
         let bound = self.get_or_bind(realm_key, context, name, contract, &single_codec)?;
         let pub_id = bound.publication_id();
-        match bound.call_with_codec(codec, method, payload.clone()).await {
+        match bound
+            .call_with_codec_and_fingerprint(codec, method, payload.clone(), contract_fingerprint)
+            .await
+        {
             Ok(resp) => Ok(resp),
             Err(CodecServiceError::Service(PortableServiceError::StaleOccurrence { .. })) => {
                 self.invalidate(realm_key, name, Some(&pub_id));
                 let rebound =
                     self.get_or_bind(realm_key, context, name, contract, &single_codec)?;
-                rebound.call_with_codec(codec, method, payload).await
+                rebound
+                    .call_with_codec_and_fingerprint(codec, method, payload, contract_fingerprint)
+                    .await
             }
             Err(err) => Err(err),
         }

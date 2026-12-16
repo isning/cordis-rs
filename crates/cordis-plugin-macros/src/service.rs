@@ -224,10 +224,26 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     let service_ident = args.service_struct.unwrap_or_else(|| format_ident!("{trait_unraw}Service"));
     let erased_trait_ident = format_ident!("__CordisErased{trait_unraw}");
     let schema_str = {
+        let normalize_ty = |ty: &Type| -> String {
+            quote!(#ty)
+                .to_string()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect()
+        };
         let mut s = format!("cordis.service:{}:", name_lit.value());
         for m in &methods {
             s.push_str(&m.ident.to_string());
             s.push(if m.is_async { '@' } else { '!' });
+            s.push('(');
+            for (idx, ty) in m.arg_types.iter().enumerate() {
+                if idx > 0 {
+                    s.push(',');
+                }
+                s.push_str(&normalize_ty(ty));
+            }
+            s.push_str(")->");
+            s.push_str(&normalize_ty(&m.ret_type));
             s.push(';');
         }
         LitStr::new(&s, name_lit.span())

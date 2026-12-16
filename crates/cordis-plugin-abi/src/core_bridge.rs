@@ -173,6 +173,19 @@ pub trait NativeBridgeOps: Send + Sync + 'static {
         callback: EventCallbackFn,
     ) -> Result<u64, AbiError>;
 
+    /// Unregisters a previously registered bridged event listener.
+    fn unregister_event(
+        &self,
+        _ctx: &cordis_core::Context,
+        _registration_id: u64,
+    ) -> Result<(), AbiError> {
+        Err(AbiError::new(
+            crate::v1::AbiStatusCode::NotFound,
+            "cordis/event-unregister-unsupported",
+            "event unregistration bridge not implemented",
+        ))
+    }
+
     /// Reads `EventStore::wire_codec_mask` directly for `event_name`.
     fn event_codec_mask(&self, _ctx: &cordis_core::Context, _event_name: &str) -> CodecMask {
         CodecMask::ALL

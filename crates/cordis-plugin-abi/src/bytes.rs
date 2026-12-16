@@ -174,18 +174,21 @@ impl AbiBytes {
     /// own allocator vtable (safe across foreign `cdylib` `dlclose`).
     #[must_use]
     pub fn is_host_owned(&self) -> bool {
-        core::ptr::eq(self.vtable, &EMPTY_VTABLE) || core::ptr::eq(self.vtable, &HOST_RC_VTABLE)
+        self.len == 0 || core::ptr::eq(self.vtable, &HOST_RC_VTABLE)
     }
 
     /// Ensures the returned [`AbiBytes`] is backed by the current binary's
     /// allocator vtable so it cannot dangle if a foreign `cdylib` is unloaded
     /// via `dlclose`.
     ///
-    /// Performs an O(1) atomic refcount bump when already host-owned, or a
-    /// single memcpy into a host-owned 16-byte aligned RC slab otherwise.
+    /// Performs an O(1) atomic refcount bump when already host-owned, rebinds
+    /// empty buffers to the local empty vtable without allocating, or copies
+    /// into a host-owned 16-byte aligned RC slab otherwise.
     #[must_use]
     pub fn ensure_host_owned(&self) -> Self {
-        if self.is_host_owned() {
+        if self.len == 0 {
+            Self::empty()
+        } else if core::ptr::eq(self.vtable, &HOST_RC_VTABLE) {
             self.clone()
         } else {
             Self::from_slice(self.as_slice())
@@ -429,6 +432,9 @@ impl<E> rkyv::ser::Writer<E> for AbiBytesWriter {
 
 impl Clone for AbiBytes {
     fn clone(&self) -> Self {
+        if self.len == 0 {
+            return Self::empty();
+        }
         (self.vtable.clone_fn)(self.ptr);
         Self {
             ptr: self.ptr,
@@ -440,6 +446,9 @@ impl Clone for AbiBytes {
 
 impl Drop for AbiBytes {
     fn drop(&mut self) {
+        if self.len == 0 {
+            return;
+        }
         (self.vtable.drop_fn)(self.ptr);
     }
 }

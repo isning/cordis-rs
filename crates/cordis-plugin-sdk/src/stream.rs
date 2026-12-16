@@ -212,9 +212,9 @@ impl<T> Drop for CordisStreamTx<T> {
                 host, tx_handle, ..
             } => {
                 if !host.is_null() {
-                    // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                    let vt = unsafe { &*host.vtable };
-                    let _ = (vt.stream_close)(host.host_data, *tx_handle);
+                    // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                    let vt = unsafe { &*host.vtable() };
+                    let _ = (vt.stream_close)(host.host_data(), *tx_handle);
                 }
             }
             StreamTxBackend::Wasm { .. } | StreamTxBackend::_Phantom(_) => {}
@@ -281,9 +281,9 @@ impl<T> CordisStreamTx<T> {
                     ));
                 }
                 let payload = encode_portable(*codec, &item)?;
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
-                match (vt.stream_send)(host.host_data, *tx_handle, *codec, payload).await {
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.stream_send)(host.host_data(), *tx_handle, *codec, payload).await {
                     AbiOutcome::Ok(()) => Ok(()),
                     AbiOutcome::Err(e) => Err(PluginError::from(e)),
                     AbiOutcome::Panicked(diag) => {
@@ -318,9 +318,9 @@ impl<T> CordisStreamTx<T> {
                         "null AbiHostContext",
                     ));
                 }
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
-                match (vt.stream_close)(host.host_data, tx_handle) {
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.stream_close)(host.host_data(), tx_handle) {
                     AbiOutcome::Ok(()) => Ok(()),
                     AbiOutcome::Err(e) => Err(PluginError::from(e)),
                     AbiOutcome::Panicked(diag) => {
@@ -380,9 +380,9 @@ impl<T> Drop for CordisStreamRx<T> {
                 host, rx_handle, ..
             } => {
                 if !host.is_null() {
-                    // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                    let vt = unsafe { &*host.vtable };
-                    let _ = (vt.stream_close)(host.host_data, *rx_handle);
+                    // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                    let vt = unsafe { &*host.vtable() };
+                    let _ = (vt.stream_close)(host.host_data(), *rx_handle);
                 }
             }
             StreamRxBackend::Wasm { .. } | StreamRxBackend::_Phantom(_) => {}
@@ -475,9 +475,9 @@ impl<T> CordisStreamRx<T> {
                         "null AbiHostContext",
                     ));
                 }
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
-                match (vt.stream_recv)(host.host_data, *rx_handle).await {
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.stream_recv)(host.host_data(), *rx_handle).await {
                     AbiOutcome::Ok(opt) => match Option::<cordis_plugin_abi::stabby_v1::AbiEnvelope>::from(opt) {
                         Some(env) => {
                             let val: T = decode_portable(env.codec, &env.payload)?;
@@ -557,9 +557,9 @@ impl<T> CordisStreamRx<T> {
                         "null AbiHostContext",
                     ));
                 }
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
-                match (vt.stream_recv)(host.host_data, *rx_handle).await {
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.stream_recv)(host.host_data(), *rx_handle).await {
                     AbiOutcome::Ok(opt) => match Option::<cordis_plugin_abi::stabby_v1::AbiEnvelope>::from(opt) {
                         Some(env) => Ok(Some(decode_archived::<T>(env.codec, &env.payload)?)),
                         None => Ok(None),
@@ -603,9 +603,9 @@ impl<T> CordisStreamRx<T> {
                         "null AbiHostContext",
                     ));
                 }
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
-                match (vt.stream_grant)(host.host_data, *rx_handle, credit.get()) {
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.stream_grant)(host.host_data(), *rx_handle, credit.get()) {
                     AbiOutcome::Ok(()) => Ok(()),
                     AbiOutcome::Err(e) => Err(PluginError::from(e)),
                     AbiOutcome::Panicked(diag) => {
@@ -647,9 +647,9 @@ impl<T> CordisStreamRx<T> {
                         "null AbiHostContext",
                     ));
                 }
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
-                match (vt.stream_close)(host.host_data, rx_handle) {
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.stream_close)(host.host_data(), rx_handle) {
                     AbiOutcome::Ok(()) => Ok(()),
                     AbiOutcome::Err(e) => Err(PluginError::from(e)),
                     AbiOutcome::Panicked(diag) => {

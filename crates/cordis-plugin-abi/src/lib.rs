@@ -588,6 +588,56 @@ mod tests {
         }
 
         #[test]
+        fn ffi_waker_roundtrip_unwraps_without_nesting_local_vtable() {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::task::{Wake, Waker};
+            use crate::future::FfiWaker;
+
+            struct CountWake(AtomicUsize);
+            impl Wake for CountWake {
+                fn wake(self: Arc<Self>) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+                fn wake_by_ref(self: &Arc<Self>) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+
+            let counter = Arc::new(CountWake(AtomicUsize::new(0)));
+            let host_waker = Waker::from(Arc::clone(&counter));
+            let ffi1 = FfiWaker::from_std_waker(&host_waker);
+            let std_waker = ffi1.into_std_waker();
+            let ffi2 = FfiWaker::from_std_waker(&std_waker);
+            ffi2.wake_by_ref();
+            drop(ffi2);
+            drop(std_waker);
+            assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn abi_bytes_empty_with_foreign_vtable_never_invokes_vtable_on_clone_or_drop() {
+            use core::ptr::NonNull;
+            use crate::bytes::{AbiBytes, AbiBytesVtable};
+
+            extern "C" fn panic_vtable(_: NonNull<u8>) {
+                panic!("empty AbiBytes must never invoke vtable");
+            }
+            static TRAP_VTABLE: AbiBytesVtable = AbiBytesVtable {
+                clone_fn: panic_vtable,
+                drop_fn: panic_vtable,
+            };
+
+            let b = unsafe { AbiBytes::from_raw_parts(NonNull::new_unchecked(16 as *mut u8), 0, &TRAP_VTABLE) };
+            assert!(b.is_host_owned());
+            let c = b.clone();
+            let h = b.ensure_host_owned();
+            drop(b);
+            drop(c);
+            drop(h);
+        }
+
+        #[test]
         fn abi_owned_ptr_raii_drop_and_panic_containment() {
             struct DropFlag(Arc<AtomicBool>);
             impl Drop for DropFlag {

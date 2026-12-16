@@ -393,7 +393,7 @@ CORDIS_TEST_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg
     /* 1. Provide service `c.echo` with CBOR + JSON */
     const char *provide_req = "{\"service\":\"c.echo\",\"codecs\":[\"cbor\",\"json\"]}";
     int32_t st = ctx->host_call(
-        raw_ctx, 1, (const uint8_t *)provide_req, strlen(provide_req), &out_ptr, &out_len
+        ctx->user_data, 1, (const uint8_t *)provide_req, strlen(provide_req), &out_ptr, &out_len
     );
     if (out_ptr) cordis_free(out_ptr, out_len);
     if (st != 0) return st;
@@ -402,7 +402,7 @@ CORDIS_TEST_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg
     const char *call_req = "{\"service\":\"rust.host.math\",\"method\":\"add\",\"payload\":{\"a\":19,\"b\":23}}";
     out_ptr = NULL; out_len = 0;
     st = ctx->host_call(
-        raw_ctx, 2, (const uint8_t *)call_req, strlen(call_req), &out_ptr, &out_len
+        ctx->user_data, 2, (const uint8_t *)call_req, strlen(call_req), &out_ptr, &out_len
     );
     if (st != 0) return st;
     int ok = 0;
@@ -418,7 +418,7 @@ CORDIS_TEST_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg
     const char *emit_req = "{\"event\":\"c.started\",\"payload\":{\"from\":\"c-so\",\"sum\":42}}";
     out_ptr = NULL; out_len = 0;
     st = ctx->host_call(
-        raw_ctx, 3, (const uint8_t *)emit_req, strlen(emit_req), &out_ptr, &out_len
+        ctx->user_data, 3, (const uint8_t *)emit_req, strlen(emit_req), &out_ptr, &out_len
     );
     if (out_ptr) cordis_free(out_ptr, out_len);
     return st;

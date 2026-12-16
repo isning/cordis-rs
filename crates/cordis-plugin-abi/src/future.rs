@@ -115,8 +115,24 @@ static STD_WAKER_VTABLE: FfiWakerVtable = FfiWakerVtable {
 
 impl FfiWaker {
     /// Wraps a `&std::task::Waker` into an FFI-safe [`FfiWaker`].
+    ///
+    /// If `waker` was created by this compilation unit from a host-owned
+    /// [`FfiWaker`] (either owned or stack-borrowed during `poll_impl`), unwrap
+    /// and clone the underlying [`FfiWaker`] directly so no `cdylib`-local
+    /// vtable pointer can ever escape back into host wait queues across
+    /// `dlclose` (`UnloadOnDrop`).
     #[must_use]
     pub fn from_std_waker(waker: &Waker) -> Self {
+        if core::ptr::eq(waker.vtable(), &RAW_WAKER_VTABLE)
+            || core::ptr::eq(waker.vtable(), &BORROWED_RAW_WAKER_VTABLE)
+        {
+            // SAFETY: `waker.data()` points to a live `FfiWaker` owned either by
+            // `Box<FfiWaker>` (`RAW_WAKER_VTABLE`) or by `poll_impl`'s stack frame
+            // (`BORROWED_RAW_WAKER_VTABLE`). Cloning returns an independent
+            // `FfiWaker` whose vtable lives in the original host binary.
+            let inner = unsafe { &*(waker.data() as *const FfiWaker) };
+            return inner.clone();
+        }
         let boxed = Box::into_raw(Box::new(waker.clone())) as *const c_void;
         Self {
             data: boxed,
@@ -189,6 +205,37 @@ static RAW_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
     raw_waker_drop,
 );
 
+unsafe fn borrowed_raw_waker_clone(ptr: *const ()) -> RawWaker {
+    // SAFETY: `ptr` points to a live stack-resident `FfiWaker` for the duration of `poll_impl`.
+    // Cloning promotes it to an owned `Box<FfiWaker>` with `RAW_WAKER_VTABLE`.
+    let waker = unsafe { &*(ptr as *const FfiWaker) };
+    let cloned = Box::into_raw(Box::new(waker.clone())) as *const ();
+    RawWaker::new(cloned, &RAW_WAKER_VTABLE)
+}
+
+unsafe fn borrowed_raw_waker_wake(ptr: *const ()) {
+    // SAFETY: `ptr` points to a live stack-resident `FfiWaker`.
+    let waker = unsafe { &*(ptr as *const FfiWaker) };
+    waker.wake_by_ref();
+}
+
+unsafe fn borrowed_raw_waker_wake_by_ref(ptr: *const ()) {
+    // SAFETY: `ptr` points to a live stack-resident `FfiWaker`.
+    let waker = unsafe { &*(ptr as *const FfiWaker) };
+    waker.wake_by_ref();
+}
+
+unsafe fn borrowed_raw_waker_drop(_ptr: *const ()) {
+    // Stack-owned `FfiWaker` is dropped by `poll_impl` when it returns.
+}
+
+static BORROWED_RAW_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
+    borrowed_raw_waker_clone,
+    borrowed_raw_waker_wake,
+    borrowed_raw_waker_wake_by_ref,
+    borrowed_raw_waker_drop,
+);
+
 struct PinnedFutureSlot<F> {
     completed: bool,
     fut: core::mem::ManuallyDrop<F>,
@@ -221,50 +268,71 @@ impl<T: Send + stabby::IStable + 'static> AbiFuture<T> {
         where
             F: Future<Output = AbiOutcome<T>> + Send + 'static,
         {
-            if data.is_null() {
-                return AbiPoll::Ready(AbiOutcome::Err(AbiError::polled_after_completion()));
-            }
-            // SAFETY: `data` points to a heap-allocated `PinnedFutureSlot<F>` owned by
-            // `AbiFuture<T>`, pinned in place for its entire lifetime.
-            let state = unsafe { &mut *data.cast::<PinnedFutureSlot<F>>() };
-            if state.completed {
-                return AbiPoll::Ready(AbiOutcome::Err(AbiError::polled_after_completion()));
-            }
-
-            let waker = ffi_waker.into_std_waker();
-            let mut cx = TaskContext::from_waker(&waker);
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                // SAFETY: `state` lives in a `Box` and is never moved until dropped.
-                let pinned = unsafe { Pin::new_unchecked(&mut *state.fut) };
-                pinned.poll(&mut cx)
-            }));
-
-            match result {
-                Ok(Poll::Pending) => AbiPoll::Pending,
-                Ok(Poll::Ready(outcome)) => {
-                    // Mark completed BEFORE dropping `fut` so a panicking `F::drop`
-                    // can never leave the slot pollable or trigger a double-drop.
-                    state.completed = true;
-                    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                        // SAFETY: `state.completed` was false and is now true, so `fut`
-                        // is dropped at most once and never accessed again.
-                        unsafe { core::mem::ManuallyDrop::drop(&mut state.fut) };
-                    })) {
-                        drop_panic_payload(payload);
-                    }
-                    AbiPoll::Ready(outcome)
+            match catch_unwind(AssertUnwindSafe(move || {
+                if data.is_null() {
+                    return AbiPoll::Ready(AbiOutcome::Err(AbiError::polled_after_completion()));
                 }
-                Err(payload) => {
-                    let msg = normalize_and_drop_panic(payload);
-                    state.completed = true;
-                    if let Err(drop_err) = catch_unwind(AssertUnwindSafe(|| {
-                        // SAFETY: `state.completed` was false and is now true, so `fut`
-                        // is dropped at most once and never accessed again.
-                        unsafe { core::mem::ManuallyDrop::drop(&mut state.fut) };
-                    })) {
-                        drop_panic_payload(drop_err);
+                // SAFETY: `data` points to a heap-allocated `PinnedFutureSlot<F>` owned by
+                // `AbiFuture<T>`, pinned in place for its entire lifetime.
+                let state = unsafe { &mut *data.cast::<PinnedFutureSlot<F>>() };
+                if state.completed {
+                    return AbiPoll::Ready(AbiOutcome::Err(AbiError::polled_after_completion()));
+                }
+
+                // Zero-allocation stack-borrowed `Waker`: only allocates a `Box<FfiWaker>`
+                // if the future clones the waker (e.g. parks on `Poll::Pending`).
+                let raw_waker = RawWaker::new(
+                    (&ffi_waker as *const FfiWaker) as *const (),
+                    &BORROWED_RAW_WAKER_VTABLE,
+                );
+                // SAFETY: `ffi_waker` remains pinned on this stack frame until `waker` and
+                // `cx` are dropped before `poll_impl` returns, and `borrowed_raw_waker_clone`
+                // promotes any clone to an owned `Box<FfiWaker>`.
+                let waker = unsafe { Waker::from_raw(raw_waker) };
+                let mut cx = TaskContext::from_waker(&waker);
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    // SAFETY: `state` lives in a `Box` and is never moved until dropped.
+                    let pinned = unsafe { Pin::new_unchecked(&mut *state.fut) };
+                    pinned.poll(&mut cx)
+                }));
+                drop(waker);
+                drop(ffi_waker);
+
+                match result {
+                    Ok(Poll::Pending) => AbiPoll::Pending,
+                    Ok(Poll::Ready(outcome)) => {
+                        // Mark completed BEFORE dropping `fut` so a panicking `F::drop`
+                        // can never leave the slot pollable or trigger a double-drop.
+                        state.completed = true;
+                        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                            // SAFETY: `state.completed` was false and is now true, so `fut`
+                            // is dropped at most once and never accessed again.
+                            unsafe { core::mem::ManuallyDrop::drop(&mut state.fut) };
+                        })) {
+                            drop_panic_payload(payload);
+                        }
+                        AbiPoll::Ready(outcome)
                     }
-                    AbiPoll::Ready(AbiOutcome::Panicked(AbiStr::from_string(msg)))
+                    Err(payload) => {
+                        let msg = normalize_and_drop_panic(payload);
+                        state.completed = true;
+                        if let Err(drop_err) = catch_unwind(AssertUnwindSafe(|| {
+                            // SAFETY: `state.completed` was false and is now true, so `fut`
+                            // is dropped at most once and never accessed again.
+                            unsafe { core::mem::ManuallyDrop::drop(&mut state.fut) };
+                        })) {
+                            drop_panic_payload(drop_err);
+                        }
+                        AbiPoll::Ready(AbiOutcome::Panicked(AbiStr::from_string(msg)))
+                    }
+                }
+            })) {
+                Ok(poll) => poll,
+                Err(payload) => {
+                    drop_panic_payload(payload);
+                    AbiPoll::Ready(AbiOutcome::Panicked(AbiStr::from_str_slice(
+                        "panic inside AbiFuture::poll_impl trampoline",
+                    )))
                 }
             }
         }
@@ -273,17 +341,21 @@ impl<T: Send + stabby::IStable + 'static> AbiFuture<T> {
             if data.is_null() {
                 return;
             }
-            // SAFETY: `data` was allocated by `Box::into_raw(Box::new(PinnedFutureSlot { ... }))`.
-            let mut boxed = unsafe { Box::from_raw(data.cast::<PinnedFutureSlot<F>>()) };
-            if !boxed.completed {
-                boxed.completed = true;
-                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
-                    // SAFETY: `boxed.completed` was false and is now true, so `fut`
-                    // is dropped at most once; `boxed` itself deallocates cleanly after.
-                    unsafe { core::mem::ManuallyDrop::drop(&mut boxed.fut) };
-                })) {
-                    drop_panic_payload(payload);
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
+                // SAFETY: `data` was allocated by `Box::into_raw(Box::new(PinnedFutureSlot { ... }))`.
+                let mut boxed = unsafe { Box::from_raw(data.cast::<PinnedFutureSlot<F>>()) };
+                if !boxed.completed {
+                    boxed.completed = true;
+                    if let Err(drop_err) = catch_unwind(AssertUnwindSafe(|| {
+                        // SAFETY: `boxed.completed` was false and is now true, so `fut`
+                        // is dropped at most once; `boxed` itself deallocates cleanly after.
+                        unsafe { core::mem::ManuallyDrop::drop(&mut boxed.fut) };
+                    })) {
+                        drop_panic_payload(drop_err);
+                    }
                 }
+            })) {
+                drop_panic_payload(payload);
             }
         }
 

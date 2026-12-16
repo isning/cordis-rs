@@ -539,18 +539,14 @@ unsafe extern "C" fn native_c_abi_host_call(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    let host_ctx_typed = host_ctx as *const CordisHostContext;
-    if host_ctx_typed.is_null() || !host_ctx_typed.is_aligned() {
+    let state_ptr = host_ctx as *const NativeCAbiHostState;
+    if state_ptr.is_null() || !state_ptr.is_aligned() {
         return STATUS_INVALID_ARG;
     }
     let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `host_ctx` was constructed by `CAbiInstance::activate` and
-        // remains alive for the duration of `cordis_plugin_entry`.
-        let wrapper = unsafe { &*host_ctx_typed };
-        let state_ptr = wrapper.user_data as *const NativeCAbiHostState;
-        if state_ptr.is_null() || !state_ptr.is_aligned() {
-            return STATUS_INVALID_ARG;
-        }
+        // SAFETY: `host_ctx` is `thin->user_data` (standard C closure convention),
+        // pointing to the `NativeCAbiHostState` constructed by `CAbiInstance::activate`.
+        let _ = core::mem::size_of::<CordisHostContext>();
         let state = unsafe { &*state_ptr };
         if state.cancelled.load(Ordering::Acquire) {
             return STATUS_UNAVAILABLE;

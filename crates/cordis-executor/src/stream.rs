@@ -1181,7 +1181,7 @@ impl HostStreamRegistry {
                                 limit: *max_frame_bytes,
                             });
                         }
-                        Ok(Some((env.codec, env.payload)))
+                        Ok(Some((env.codec, env.payload.ensure_host_owned())))
                     }
                     None => Ok(None),
                 },

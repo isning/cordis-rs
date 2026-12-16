@@ -42,10 +42,10 @@ use crate::async_boundary::{
     BoundaryError, BoundaryPhase, HostAsyncScope, PanicSafeFuture, catch_boundary_panic,
 };
 use crate::dual_lane::{
-    AbiTypeReportCache, CodecId, CodecRequest, CodecResponse, CodecSet, ExecutorCleanupError,
+    AbiTypeReportCache, CodecId, CodecRequest, CodecResponse, CodecServiceError, CodecSet, ExecutorCleanupError,
     MAX_HOST_HANDLES_PER_PLUGIN, MAX_PORTABLE_PAYLOAD_BYTES, MultiLanePublicationGuard,
     NativeAbiContract, NativeAbiTable, PortableCodecCache, bind_codec_service_sync,
-    default_portable_contract, listener_options_from_flags, make_codec_portable_endpoint,
+    default_portable_contract, listener_options_from_flags, make_codec_portable_endpoint_with_fingerprint,
 };
 use crate::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, ForeignWireDispatchError,
@@ -827,6 +827,7 @@ impl ForeignInstance for StabbyInstance {
                 authority,
                 container_dirs,
                 publications: Arc::clone(&publications),
+                event_registrations: Arc::new(Mutex::new(HashMap::new())),
                 next_pub_id: Arc::new(AtomicU64::new(1)),
                 next_reg_id: Arc::new(AtomicU64::new(1)),
                 handles: Arc::new(GenerationHandleTable::new()),
@@ -840,9 +841,12 @@ impl ForeignInstance for StabbyInstance {
 
             self.scope = Some(scope);
 
-            let host_ctx = AbiHostContext {
-                host_data: Arc::into_raw(bridge) as *mut c_void,
-                vtable: &STABBY_HOST_VTABLE,
+            // SAFETY: `STABBY_HOST_VTABLE` is `'static` and `bridge` is released via `host_drop_host`.
+            let host_ctx = unsafe {
+                AbiHostContext::from_raw_parts(
+                    Arc::into_raw(bridge) as *mut c_void,
+                    &STABBY_HOST_VTABLE,
+                )
             };
 
             let config_bytes = AbiBytes::from_vec(config_json);
@@ -972,6 +976,7 @@ struct StabbyHostBridge {
     authority: Arc<PluginAuthority>,
     container_dirs: Option<ContainerDirs>,
     publications: Arc<Mutex<HashMap<u64, MultiLanePublicationGuard>>>,
+    event_registrations: Arc<Mutex<HashMap<u64, cordis_core::event::ListenerRegistration>>>,
     next_pub_id: Arc<AtomicU64>,
     next_reg_id: Arc<AtomicU64>,
     handles: Arc<GenerationHandleTable>,
@@ -1005,6 +1010,7 @@ impl StabbyHostBridge {
             authority: self.authority.clone(),
             container_dirs: self.container_dirs.clone(),
             publications: Arc::clone(&self.publications),
+            event_registrations: Arc::clone(&self.event_registrations),
             next_pub_id: Arc::clone(&self.next_pub_id),
             next_reg_id: Arc::clone(&self.next_reg_id),
             handles: Arc::clone(&self.handles),
@@ -1288,7 +1294,7 @@ fn register_wire_event_on_foreign(
     state: AbiOwnedPtr,
     callback: EventCallbackFn,
     library: Option<Arc<StabbyLoadedLibrary>>,
-) -> Result<(), AbiError> {
+) -> Result<cordis_core::event::ListenerRegistration, AbiError> {
     if codec_mask.is_empty() {
         return Err(AbiError::invalid_arg("event codec_mask must be non-empty"));
     }
@@ -1311,7 +1317,6 @@ fn register_wire_event_on_foreign(
                 }
             });
             ctx.on_wire_with(event_name, core_mask, listener, opts)
-                .map(|_| ())
                 .map_err(|e| AbiError::unavailable(e.to_string()))
         }
         ROLE_RESPONDER => {
@@ -1322,7 +1327,6 @@ fn register_wire_event_on_foreign(
                 }
             });
             ctx.on_wire_with(event_name, core_mask, listener, opts)
-                .map(|_| ())
                 .map_err(|e| AbiError::unavailable(e.to_string()))
         }
         ROLE_MAPPER => {
@@ -1338,7 +1342,6 @@ fn register_wire_event_on_foreign(
                 }
             });
             ctx.on_wire_with(event_name, core_mask, listener, opts)
-                .map(|_| ())
                 .map_err(|e| AbiError::unavailable(e.to_string()))
         }
         ROLE_AROUND => {
@@ -1456,7 +1459,6 @@ fn register_wire_event_on_foreign(
                 },
             );
             ctx.on_wire_with(event_name, core_mask, listener, opts)
-                .map(|_| ())
                 .map_err(|e| AbiError::unavailable(e.to_string()))
         }
         _ => Err(AbiError::invalid_arg(format!(
@@ -1503,6 +1505,7 @@ impl RuntimeNativeBridge {
 
 fn build_portable_endpoint_for_ffi(
     codec_mask: CodecMask,
+    contract_fingerprint: u64,
     state: AbiOwnedPtr,
     dispatch: PortableDispatchFn,
     library: Option<Arc<StabbyLoadedLibrary>>,
@@ -1513,7 +1516,7 @@ fn build_portable_endpoint_for_ffi(
         dispatch,
         _library: library,
     });
-    make_codec_portable_endpoint(codecs, move |req: CodecRequest| {
+    make_codec_portable_endpoint_with_fingerprint(codecs, contract_fingerprint, move |req: CodecRequest| {
         let portable_state = Arc::clone(&portable_state);
         Box::pin(async move {
             let wire_codec = WireCodec::from(req.codec);
@@ -1620,6 +1623,7 @@ impl NativeBridgeOps for RuntimeNativeBridge {
                 .map_err(|e| AbiError::invalid_arg(e.to_string()))?;
             let p_endpoint = build_portable_endpoint_for_ffi(
                 portable_spec.codec_mask,
+                request.contract_fingerprint.0,
                 portable_spec.state,
                 portable_spec.dispatch,
                 None,
@@ -1679,7 +1683,7 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         &self,
         ctx: &cordis_core::Context,
         name: &str,
-        _contract_fingerprint: ContractFingerprint,
+        contract_fingerprint: ContractFingerprint,
         codec: WireCodec,
         method: &str,
         payload: AbiBytes,
@@ -1715,10 +1719,17 @@ impl NativeBridgeOps for RuntimeNativeBridge {
                 }
             };
             let negotiated = bound.codec();
-            match bound.call(&method, payload_vec).await {
+            match bound.call_with_fingerprint(&method, payload_vec, contract_fingerprint.0).await {
                 Ok(resp_bytes) => AbiOutcome::Ok(AbiEnvelope::new(
                     WireCodec::from(negotiated),
                     AbiBytes::from_vec(resp_bytes),
+                )),
+                Err(CodecServiceError::Service(
+                    cordis_core::service::PortableServiceError::Provider(failure),
+                )) if failure.code == "cordis/abi-mismatch" => AbiOutcome::Err(AbiError::new(
+                    AbiStatusCode::AbiMismatch,
+                    failure.code,
+                    failure.message,
                 )),
                 Err(err) => AbiOutcome::Err(AbiError::new(
                     AbiStatusCode::Internal,
@@ -2161,7 +2172,7 @@ extern "C" fn host_spawn_task(host_data: *mut c_void, future: AbiFuture<()>) -> 
 extern "C" fn host_provide_service(
     host_data: *mut c_void,
     name: AbiStr,
-    _contract_fingerprint: ContractFingerprint,
+    contract_fingerprint: ContractFingerprint,
     native_type_report: StabbyOption<AbiTypeReport>,
     native_state: AbiOwnedPtr,
     portable_codec_mask: CodecMask,
@@ -2242,6 +2253,7 @@ extern "C" fn host_provide_service(
             };
             let p_endpoint = build_portable_endpoint_for_ffi(
                 portable_codec_mask,
+                contract_fingerprint.0,
                 portable_state,
                 dispatch,
                 Some(Arc::clone(&bridge._library)),
@@ -2352,7 +2364,7 @@ extern "C" fn host_portable_service_codec_mask(host_data: *mut c_void, name: Abi
 extern "C" fn host_call_portable_service(
     host_data: *mut c_void,
     name: AbiStr,
-    _contract_fingerprint: ContractFingerprint,
+    contract_fingerprint: ContractFingerprint,
     codec: WireCodec,
     method: AbiStr,
     payload: AbiBytes,
@@ -2390,7 +2402,7 @@ extern "C" fn host_call_portable_service(
             };
             let service_name = ServiceName::from(name_str);
             match cache
-                .call_with_fixed_codec_invalidation(
+                .call_with_fixed_codec_invalidation_and_fingerprint(
                     realm_id,
                     &context,
                     &service_name,
@@ -2398,12 +2410,20 @@ extern "C" fn host_call_portable_service(
                     CodecId::from(codec),
                     &method_str,
                     payload_vec,
+                    contract_fingerprint.0,
                 )
                 .await
             {
                 Ok(resp_bytes) => AbiOutcome::Ok(AbiEnvelope::new(
                     codec,
                     AbiBytes::from_vec(resp_bytes),
+                )),
+                Err(CodecServiceError::Service(
+                    cordis_core::service::PortableServiceError::Provider(failure),
+                )) if failure.code == "cordis/abi-mismatch" => AbiOutcome::Err(AbiError::new(
+                    AbiStatusCode::AbiMismatch,
+                    failure.code,
+                    failure.message,
                 )),
                 Err(err) => AbiOutcome::Err(AbiError::new(
                     AbiStatusCode::Internal,
@@ -2436,6 +2456,16 @@ extern "C" fn host_register_event_listener(
         if bridge.context.validate().is_err() {
             return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
         }
+        {
+            let regs = bridge.event_registrations.lock();
+            if regs.len() >= MAX_HOST_HANDLES_PER_PLUGIN {
+                return AbiOutcome::Err(AbiError::new(
+                    AbiStatusCode::QuotaExceeded,
+                    "cordis/resource-limit-exceeded",
+                    format!("event listener table reached limit of {MAX_HOST_HANDLES_PER_PLUGIN}"),
+                ));
+            }
+        }
         match register_wire_event_on_foreign(
             &bridge.context,
             event_name.as_str(),
@@ -2446,11 +2476,46 @@ extern "C" fn host_register_event_listener(
             callback,
             Some(Arc::clone(&bridge._library)),
         ) {
-            Ok(()) => AbiOutcome::Ok(bridge.next_reg_id.fetch_add(1, Ordering::Relaxed)),
+            Ok(registration) => {
+                let mut regs = bridge.event_registrations.lock();
+                if regs.len() >= MAX_HOST_HANDLES_PER_PLUGIN {
+                    drop(regs);
+                    registration.remove();
+                    return AbiOutcome::Err(AbiError::new(
+                        AbiStatusCode::QuotaExceeded,
+                        "cordis/resource-limit-exceeded",
+                        format!("event listener table reached limit of {MAX_HOST_HANDLES_PER_PLUGIN}"),
+                    ));
+                }
+                let reg_id = bridge.next_reg_id.fetch_add(1, Ordering::Relaxed);
+                regs.insert(reg_id, registration);
+                AbiOutcome::Ok(reg_id)
+            }
             Err(e) => AbiOutcome::Err(e),
         }
     }))
     .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_register_event_listener")))
+}
+
+extern "C" fn host_unregister_event(host_data: *mut c_void, registration_id: u64) -> AbiOutcome<()> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
+            return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
+        };
+        let removed = bridge.event_registrations.lock().remove(&registration_id);
+        match removed {
+            Some(registration) => {
+                registration.remove();
+                AbiOutcome::Ok(())
+            }
+            None => AbiOutcome::Err(AbiError::new(
+                AbiStatusCode::NotFound,
+                "cordis/event-registration-not-found",
+                format!("unknown event registration handle {registration_id}"),
+            )),
+        }
+    }))
+    .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_unregister_event")))
 }
 
 extern "C" fn host_event_codec_mask(host_data: *mut c_void, event_name: AbiStr) -> CodecMask {
@@ -2538,7 +2603,21 @@ extern "C" fn host_on_wire_prefix(
             opts,
         );
         match reg {
-            Ok(_registration) => AbiOutcome::Ok(bridge.next_reg_id.fetch_add(1, Ordering::Relaxed)),
+            Ok(registration) => {
+                let mut regs = bridge.event_registrations.lock();
+                if regs.len() >= MAX_HOST_HANDLES_PER_PLUGIN {
+                    drop(regs);
+                    registration.remove();
+                    return AbiOutcome::Err(AbiError::new(
+                        AbiStatusCode::QuotaExceeded,
+                        "cordis/resource-limit-exceeded",
+                        format!("event listener table reached limit of {MAX_HOST_HANDLES_PER_PLUGIN}"),
+                    ));
+                }
+                let reg_id = bridge.next_reg_id.fetch_add(1, Ordering::Relaxed);
+                regs.insert(reg_id, registration);
+                AbiOutcome::Ok(reg_id)
+            }
             Err(e) => AbiOutcome::Err(AbiError::internal(e.to_string())),
         }
     }))
@@ -3148,6 +3227,7 @@ static STABBY_HOST_VTABLE: AbiHostVtable = AbiHostVtable {
     portable_service_codec_mask: host_portable_service_codec_mask,
     call_portable_service: host_call_portable_service,
     register_event_listener: host_register_event_listener,
+    unregister_event: host_unregister_event,
     event_codec_mask: host_event_codec_mask,
     on_wire_prefix: host_on_wire_prefix,
     emit_event: host_emit_event,

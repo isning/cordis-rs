@@ -486,9 +486,9 @@ impl Drop for RealmBackend {
         if let Self::Stabby { host, handle_id } = self
             && !host.is_null()
         {
-            // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-            let vt = unsafe { &*host.vtable };
-            (vt.drop_handle)(host.host_data, HANDLE_KIND_SERVICE_REALM, *handle_id);
+            // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+            let vt = unsafe { &*host.vtable() };
+            (vt.drop_handle)(host.host_data(), HANDLE_KIND_SERVICE_REALM, *handle_id);
         }
     }
 }
@@ -529,9 +529,9 @@ impl Drop for ScopeBackend {
         if let Self::Stabby { host, handle_id } = self
             && !host.is_null()
         {
-            // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-            let vt = unsafe { &*host.vtable };
-            (vt.drop_handle)(host.host_data, HANDLE_KIND_SCOPE, *handle_id);
+            // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+            let vt = unsafe { &*host.vtable() };
+            (vt.drop_handle)(host.host_data(), HANDLE_KIND_SCOPE, *handle_id);
         }
     }
 }
@@ -684,10 +684,10 @@ impl PortableTransport for StabbyPortableTransport {
         }
         let service_name = AbiStr::from(service_name);
         let method = AbiStr::from(method);
-        // SAFETY: Non-null `self.host.vtable` points to a valid `'static` `AbiHostVtable`.
-        let vt = unsafe { &*self.host.vtable };
+        // SAFETY: Non-null `self.host.vtable()` points to a valid `'static` `AbiHostVtable`.
+        let vt = unsafe { &*self.host.vtable() };
         let fut = (vt.call_portable_service)(
-            self.host.host_data,
+            self.host.host_data(),
             service_name,
             contract_fingerprint,
             codec,
@@ -717,9 +717,9 @@ impl PortableTransport for StabbyPortableTransport {
                 "null AbiHostContext",
             ));
         }
-        // SAFETY: Non-null `self.host.vtable` points to a valid `'static` `AbiHostVtable`.
-        let vt = unsafe { &*self.host.vtable };
-        let remote = (vt.portable_service_codec_mask)(self.host.host_data, AbiStr::from(service_name));
+        // SAFETY: Non-null `self.host.vtable()` points to a valid `'static` `AbiHostVtable`.
+        let vt = unsafe { &*self.host.vtable() };
+        let remote = (vt.portable_service_codec_mask)(self.host.host_data(), AbiStr::from(service_name));
         select_event_codec(CodecMask::ALL, remote).ok_or_else(|| {
             PluginError::with_status(
                 AbiStatusCode::CodecUnsupported,
@@ -889,11 +889,11 @@ fn publish_stabby_service<S: CordisService>(
         )));
     }
 
-    // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-    let vt = unsafe { &*host.vtable };
+    // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+    let vt = unsafe { &*host.vtable() };
 
     match (vt.provide_service)(
-        host.host_data,
+        host.host_data(),
         AbiStr::from(S::SERVICE_NAME),
         S::CONTRACT_FINGERPRINT,
         cordis_plugin_abi::stabby_v1::stabby::option::Option::None(),
@@ -916,9 +916,9 @@ fn unpublish_stabby_service(host: &AbiHostContext, pub_id: u64) -> Result<(), Se
     if host.is_null() {
         return Err(ServiceError::new("null AbiHostContext"));
     }
-    // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-    let vt = unsafe { &*host.vtable };
-    match (vt.unpublish_service)(host.host_data, pub_id) {
+    // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+    let vt = unsafe { &*host.vtable() };
+    match (vt.unpublish_service)(host.host_data(), pub_id) {
         AbiOutcome::Ok(()) => Ok(()),
         AbiOutcome::Err(err) => Err(ServiceError::new(err.message.as_str())),
         AbiOutcome::Panicked(diag) => Err(ServiceError::new(format!(
@@ -1018,7 +1018,10 @@ enum EventSubscriptionBackend {
     #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
     Static(crate::sync_lock::FastMutex<Option<cordis_core::event::ListenerRegistration>>),
     #[cfg(not(target_arch = "wasm32"))]
-    Stabby { reg_id: u64 },
+    Stabby {
+        host: AbiHostContext,
+        reg_id: crate::sync_lock::FastMutex<Option<u64>>,
+    },
     Wasm {
         runtime: Arc<WasmPluginRuntime>,
         cb_id: crate::sync_lock::FastMutex<Option<u32>>,
@@ -1052,7 +1055,31 @@ impl EventSubscription {
                 Ok(())
             }
             #[cfg(not(target_arch = "wasm32"))]
-            EventSubscriptionBackend::Stabby { .. } => Ok(()),
+            EventSubscriptionBackend::Stabby { host, reg_id } => {
+                let id = reg_id.lock().take();
+                if let Some(id) = id {
+                    if host.is_null() {
+                        return Err(EventError::new("null Stabby host context"));
+                    }
+                    // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                    let vt = unsafe { &*host.vtable() };
+                    match (vt.unregister_event)(host.host_data(), id) {
+                        AbiOutcome::Ok(()) => {}
+                        AbiOutcome::Err(e) => {
+                            let e = e.ensure_host_owned();
+                            return Err(EventError::new(e.message.as_str()));
+                        }
+                        AbiOutcome::Panicked(diag) => {
+                            let diag = diag.ensure_host_owned();
+                            return Err(EventError::new(format!(
+                                "host unregister_event panicked: {}",
+                                diag.as_str()
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            }
             EventSubscriptionBackend::Wasm { runtime, cb_id } => {
                 let id = cb_id.lock().take();
                 if let Some(id) = id
@@ -1070,7 +1097,7 @@ impl EventSubscription {
     pub fn stabby_registration_id(&self) -> Option<u64> {
         match &self.backend {
             #[cfg(not(target_arch = "wasm32"))]
-            EventSubscriptionBackend::Stabby { reg_id } => Some(*reg_id),
+            EventSubscriptionBackend::Stabby { reg_id, .. } => *reg_id.lock(),
             _ => None,
         }
     }
@@ -1117,9 +1144,9 @@ impl DynamicServiceHandle {
                 if host.is_null() {
                     return Ok(());
                 }
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
-                match (vt.unpublish_service)(host.host_data, id) {
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.unpublish_service)(host.host_data(), id) {
                     AbiOutcome::Ok(()) => Ok(()),
                     AbiOutcome::Err(e) => Err(ServiceError::new(e.message.as_str())),
                     AbiOutcome::Panicked(diag) => Err(ServiceError::new(format!(
@@ -1422,9 +1449,9 @@ impl Context {
                         }
                     }
                 }
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
-                match (vt.register_async_effect)(host.host_data, run_async_cleanup, state) {
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.register_async_effect)(host.host_data(), run_async_cleanup, state) {
                     AbiOutcome::Ok(()) => Ok(()),
                     AbiOutcome::Err(e) => Err(PluginError::from(e)),
                     AbiOutcome::Panicked(diag) => Err(PluginError::new(format!(
@@ -1480,9 +1507,9 @@ impl Context {
                         cordis_plugin_abi::future::drop_panic_payload(payload);
                     }
                 }
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
-                match (vt.register_effect)(host.host_data, run_sync_cleanup, state) {
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.register_effect)(host.host_data(), run_sync_cleanup, state) {
                     AbiOutcome::Ok(()) => Ok(()),
                     AbiOutcome::Err(e) => Err(PluginError::from(e)),
                     AbiOutcome::Panicked(diag) => Err(PluginError::new(format!(
@@ -1580,9 +1607,9 @@ impl Context {
                     }
                     AbiOutcome::Ok(())
                 });
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
-                match (vt.spawn_task)(host.host_data, abi_fut) {
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.spawn_task)(host.host_data(), abi_fut) {
                     AbiOutcome::Ok(()) => Ok(TaskHandle {
                         rx,
                         cancel: TaskCancel::Stabby {
@@ -1779,10 +1806,10 @@ impl Context {
                 if host.is_null() {
                     return Err(EventError::new("null AbiHostContext"));
                 }
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
                 for attempt in 0..2u8 {
-                    let remote = (vt.event_codec_mask)(host.host_data, AbiStr::from(event_name));
+                    let remote = (vt.event_codec_mask)(host.host_data(), AbiStr::from(event_name));
                     let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
                         EventError::new(format!(
                             "no mutually supported wire codec for event `{event_name}`"
@@ -1791,7 +1818,7 @@ impl Context {
                     let payload = encode_portable(codec, args)
                         .map_err(|e| EventError::new(e.to_string()))?;
                     match (vt.emit_event)(
-                        host.host_data,
+                        host.host_data(),
                         AbiStr::from(event_name),
                         scoped,
                         codec,
@@ -1900,10 +1927,10 @@ impl Context {
                 if host.is_null() {
                     return Err(EventError::new("null AbiHostContext"));
                 }
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
                 for attempt in 0..2u8 {
-                    let remote = (vt.event_codec_mask)(host.host_data, AbiStr::from(event_name));
+                    let remote = (vt.event_codec_mask)(host.host_data(), AbiStr::from(event_name));
                     let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
                         EventError::new(format!(
                             "no mutually supported wire codec for event `{event_name}`"
@@ -1912,7 +1939,7 @@ impl Context {
                     let payload = encode_portable(codec, args)
                         .map_err(|e| EventError::new(e.to_string()))?;
                     match (vt.query_event)(
-                        host.host_data,
+                        host.host_data(),
                         AbiStr::from(event_name),
                         scoped,
                         codec,
@@ -2042,10 +2069,10 @@ impl Context {
                 if host.is_null() {
                     return Err(EventError::new("null AbiHostContext"));
                 }
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
                 for attempt in 0..2u8 {
-                    let remote = (vt.event_codec_mask)(host.host_data, AbiStr::from(event_name));
+                    let remote = (vt.event_codec_mask)(host.host_data(), AbiStr::from(event_name));
                     let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
                         EventError::new(format!(
                             "no mutually supported wire codec for event `{event_name}`"
@@ -2054,7 +2081,7 @@ impl Context {
                     let payload = encode_portable(codec, value)
                         .map_err(|e| EventError::new(e.to_string()))?;
                     match (vt.waterfall_event)(
-                        host.host_data,
+                        host.host_data(),
                         AbiStr::from(event_name),
                         scoped,
                         codec,
@@ -2244,10 +2271,10 @@ impl Context {
                 let state = AbiOwnedPtr::new(ObsState {
                     handler: Arc::new(handler),
                 });
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
                 match (vt.register_event_listener)(
-                    host.host_data,
+                    host.host_data(),
                     AbiStr::from(event_name),
                     cordis_plugin_abi::c_abi_v1::ROLE_OBSERVER,
                     0,
@@ -2256,7 +2283,7 @@ impl Context {
                     trampoline,
                 ) {
                     AbiOutcome::Ok(reg_id) => Ok(EventSubscription {
-                        backend: EventSubscriptionBackend::Stabby { reg_id },
+                        backend: EventSubscriptionBackend::Stabby { host: host.clone(), reg_id: crate::sync_lock::FastMutex::new(Some(reg_id)) },
                     }),
                     AbiOutcome::Err(e) => Err(EventError::new(e.message.as_str())),
                     AbiOutcome::Panicked(diag) => Err(EventError::new(format!(
@@ -2402,10 +2429,10 @@ impl Context {
                         Box::pin(handler(name, codec, payload, origin))
                     }),
                 });
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
                 match (vt.on_wire_prefix)(
-                    host.host_data,
+                    host.host_data(),
                     AbiStr::from(prefix),
                     0,
                     codecs,
@@ -2413,7 +2440,7 @@ impl Context {
                     trampoline,
                 ) {
                     AbiOutcome::Ok(reg_id) => Ok(EventSubscription {
-                        backend: EventSubscriptionBackend::Stabby { reg_id },
+                        backend: EventSubscriptionBackend::Stabby { host: host.clone(), reg_id: crate::sync_lock::FastMutex::new(Some(reg_id)) },
                     }),
                     AbiOutcome::Err(e) => Err(EventError::new(e.message.as_str())),
                     AbiOutcome::Panicked(diag) => Err(EventError::new(format!(
@@ -2525,10 +2552,10 @@ impl Context {
                         Box::pin(handler(method, codec, payload))
                     }),
                 });
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
                 match (vt.provide_service)(
-                    host.host_data,
+                    host.host_data(),
                     AbiStr::from(service_name),
                     ContractFingerprint(0),
                     cordis_plugin_abi::stabby_v1::stabby::option::Option::None(),
@@ -2653,9 +2680,9 @@ impl Context {
                         "null AbiHostContext",
                     ));
                 }
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
-                match (vt.new_service_realm)(host.host_data) {
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.new_service_realm)(host.host_data()) {
                     AbiOutcome::Ok(handle_id) => Ok(ServiceRealmHandle {
                         inner: Arc::new(RealmBackend::Stabby {
                             host: host.clone(),
@@ -2783,9 +2810,9 @@ impl Context {
                         "null AbiHostContext",
                     ));
                 }
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
-                match (vt.scope)(host.host_data) {
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.scope)(host.host_data()) {
                     AbiOutcome::Ok(handle_id) => Ok(ScopeHandle {
                         _inner: Arc::new(ScopeBackend::Stabby {
                             host: host.clone(),
@@ -2855,9 +2882,9 @@ impl Context {
                         "null AbiHostContext",
                     ));
                 }
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
-                match (vt.stream_open)(host.host_data, initial_credit.get()) {
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.stream_open)(host.host_data(), initial_credit.get()) {
                     AbiOutcome::Ok(pair) => {
                         let codec = WireCodec::Rkyv;
                         let tx = CordisStreamTx::from_stabby(host.clone(), pair.tx_handle, codec);
@@ -2898,9 +2925,9 @@ impl Context {
                 if host.is_null() {
                     return None;
                 }
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
-                match (vt.caller_plugin_id)(host.host_data) {
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.caller_plugin_id)(host.host_data()) {
                     AbiOutcome::Ok(opt) => Option::<AbiStr>::from(opt).map(|s| s.as_str().to_owned()),
                     _ => None,
                 }
@@ -2923,9 +2950,9 @@ impl Context {
                 if host.is_null() {
                     return false;
                 }
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
-                (vt.caller_has_permission)(host.host_data, AbiStr::from(permission_id))
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                (vt.caller_has_permission)(host.host_data(), AbiStr::from(permission_id))
             }
             ContextBackend::Wasm { resource, .. } => {
                 resource.ops().caller_has_permission(permission_id)
@@ -2956,9 +2983,9 @@ impl Context {
                         "null AbiHostContext",
                     ));
                 }
-                // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable };
-                match (vt.container_dir)(host.host_data, match kind { ContainerDirKind::Data => 0, ContainerDirKind::Cache => 1, ContainerDirKind::Tmp => 2 }) {
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.container_dir)(host.host_data(), match kind { ContainerDirKind::Data => 0, ContainerDirKind::Cache => 1, ContainerDirKind::Tmp => 2 }) {
                     AbiOutcome::Ok(path) => Ok(PathBuf::from(path.as_str())),
                     AbiOutcome::Err(e) => Err(PluginError::from(e)),
                     AbiOutcome::Panicked(diag) => Err(PluginError::new(format!(
@@ -2998,10 +3025,10 @@ impl Context {
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {
                 if !host.is_null() {
-                    // SAFETY: Non-null `host.vtable` points to a valid `'static` `AbiHostVtable`.
-                    let vt = unsafe { &*host.vtable };
+                    // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                    let vt = unsafe { &*host.vtable() };
                     (vt.log)(
-                        host.host_data,
+                        host.host_data(),
                         level as u8,
                         AbiStr::from(target),
                         AbiStr::from(message),

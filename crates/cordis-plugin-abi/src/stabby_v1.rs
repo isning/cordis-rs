@@ -410,6 +410,9 @@ pub struct AbiHostVtable {
         callback: EventCallbackFn,
     ) -> AbiOutcome<u64>,
 
+    /// Unregisters an event listener previously registered by this plugin.
+    pub unregister_event: extern "C" fn(host_data: *mut c_void, registration_id: u64) -> AbiOutcome<()>,
+
     /// Queries the event bucket's currently supported [`CodecMask`].
     pub event_codec_mask: extern "C" fn(host_data: *mut c_void, event_name: AbiStr) -> CodecMask,
 
@@ -523,9 +526,9 @@ pub struct AbiHostVtable {
 #[repr(C)]
 pub struct AbiHostContext {
     /// Opaque pointer to host-owned generation bridge state.
-    pub host_data: *mut c_void,
+    host_data: *mut c_void,
     /// Pointer to static host vtable.
-    pub vtable: *const AbiHostVtable,
+    vtable: *const AbiHostVtable,
 }
 
 // SAFETY: Host bridge state behind `host_data` is `Arc`-backed and thread-safe.
@@ -538,6 +541,44 @@ impl AbiHostContext {
         host_data: core::ptr::null_mut(),
         vtable: core::ptr::null(),
     };
+
+    /// Constructs a host context from verified raw bridge pointers.
+    ///
+    /// # Safety
+    /// - If non-null, `vtable` must point to a valid `'static` [`AbiHostVtable`].
+    /// - `host_data` must be a valid opaque pointer accepted by every function in `vtable`,
+    ///   with ownership transferred to this [`AbiHostContext`] (released via `vtable.drop_host`).
+    #[must_use]
+    pub const unsafe fn from_raw_parts(
+        host_data: *mut c_void,
+        vtable: *const AbiHostVtable,
+    ) -> Self {
+        Self { host_data, vtable }
+    }
+
+    /// Returns the opaque host bridge pointer (read-only).
+    #[must_use]
+    pub const fn host_data(&self) -> *mut c_void {
+        self.host_data
+    }
+
+    /// Returns the raw vtable pointer (read-only).
+    #[must_use]
+    pub const fn vtable(&self) -> *const AbiHostVtable {
+        self.vtable
+    }
+
+    /// Returns a reference to the host vtable if this context is non-null.
+    #[must_use]
+    pub fn vtable_ref(&self) -> Option<&'static AbiHostVtable> {
+        if self.is_null() {
+            None
+        } else {
+            // SAFETY: Non-null `AbiHostContext` can only be constructed via
+            // `unsafe fn from_raw_parts` with a valid `'static` `AbiHostVtable`.
+            Some(unsafe { &*self.vtable })
+        }
+    }
 
     /// Returns `true` if either `host_data` or `vtable` is null.
     #[must_use]

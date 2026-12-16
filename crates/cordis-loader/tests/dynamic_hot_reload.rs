@@ -221,7 +221,7 @@ CORDIS_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg_ptr,
     CordisHostContext *ctx = (CordisHostContext *)raw_ctx;
     uint8_t *out_ptr = NULL; size_t out_len = 0;
     const char *p = "{{\"service\":\"{service}\",\"codecs\":[\"json\",\"cbor\"]}}";
-    int32_t st = ctx->host_call(raw_ctx, 1, (const uint8_t *)p, strlen(p), &out_ptr, &out_len);
+    int32_t st = ctx->host_call(ctx->user_data, 1, (const uint8_t *)p, strlen(p), &out_ptr, &out_len);
     if (out_ptr) cordis_free(out_ptr, out_len);
     return st;
 }}

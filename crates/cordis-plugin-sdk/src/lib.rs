@@ -318,10 +318,7 @@ mod tests {
             _ => panic!("expected Ok entry"),
         };
         let fut = (entry.apply)(
-            cordis_plugin_abi::stabby_v1::AbiHostContext {
-                host_data: core::ptr::null_mut(),
-                vtable: core::ptr::null(),
-            },
+            cordis_plugin_abi::stabby_v1::AbiHostContext::NULL,
             AbiBytes::from_slice(b"null"),
         );
         let exec = WasmExecutor::new();
@@ -451,6 +448,9 @@ mod tests {
         ) -> AbiOutcome<u64> {
             AbiOutcome::Ok(1)
         }
+        extern "C" fn stub_unregister_event(_: *mut c_void, _: u64) -> AbiOutcome<()> {
+            AbiOutcome::Ok(())
+        }
         extern "C" fn stub_on_wire_prefix(
             _: *mut c_void,
             _: AbiStr,
@@ -553,6 +553,7 @@ mod tests {
             portable_service_codec_mask: stub_codec_mask,
             call_portable_service: stub_call_portable,
             register_event_listener: stub_register_event,
+            unregister_event: stub_unregister_event,
             event_codec_mask: stub_codec_mask,
             on_wire_prefix: stub_on_wire_prefix,
             emit_event: stub_emit,
@@ -598,9 +599,8 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let mut dummy: u8 = 0;
-            let host = AbiHostContext {
-                host_data: (&raw mut dummy).cast::<c_void>(),
-                vtable: &VTABLE,
+            let host = unsafe {
+                AbiHostContext::from_raw_parts((&raw mut dummy).cast::<c_void>(), &VTABLE)
             };
             let ctx = Context::from_stabby(host);
             let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -57,7 +57,7 @@ use crate::dual_lane::{
     CodecId, CodecRequest, CodecResponse, CodecSet, ExecutorCleanupError,
     MAX_HOST_HANDLES_PER_PLUGIN, MAX_PORTABLE_PAYLOAD_BYTES, PortableCodecCache,
     RetainedServicePublication, decode_cbor_bounded, default_portable_contract,
-    listener_options_from_flags, provide_codec_service,
+    listener_options_from_flags, provide_codec_service, provide_codec_service_with_fingerprint,
 };
 use crate::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, ForeignWireDispatchError,
@@ -1949,7 +1949,7 @@ impl wit_host::HostContext for WasmStoreState {
         &mut self,
         self_: Resource<WasmContextResource>,
         service_name: String,
-        _contract_fingerprint: u64,
+        contract_fingerprint: u64,
         codecs: Vec<WitCodec>,
         callback_id: u32,
     ) -> wasmtime::Result<Result<Resource<WasmRegistration>, WitPluginError>> {
@@ -1989,11 +1989,12 @@ impl wit_host::HostContext for WasmStoreState {
             )));
         }
         let invoker = WasmComponentInvoker::from_state(self);
-        let publication = provide_codec_service(
+        let publication = provide_codec_service_with_fingerprint(
             &target_ctx,
             ServiceName::new(service_name),
             contract,
             codec_set,
+            contract_fingerprint,
             move |request: CodecRequest| {
                 let invoker = invoker.clone();
                 Box::pin(async move { invoker.invoke_service(callback_id, request).await })
@@ -2074,7 +2075,7 @@ impl wit_host::HostContext for WasmStoreState {
         &mut self,
         self_: Resource<WasmContextResource>,
         service_name: String,
-        _contract_fingerprint: u64,
+        contract_fingerprint: u64,
         codec: WitCodec,
         method: String,
         payload: Vec<u8>,
@@ -2110,7 +2111,7 @@ impl wit_host::HostContext for WasmStoreState {
         let name = ServiceName::new(service_name);
         match self
             .codec_cache
-            .call_with_fixed_codec_invalidation(
+            .call_with_fixed_codec_invalidation_and_fingerprint(
                 realm_key,
                 &target_ctx,
                 &name,
@@ -2118,6 +2119,7 @@ impl wit_host::HostContext for WasmStoreState {
                 dual_codec,
                 &method,
                 payload,
+                contract_fingerprint,
             )
             .await
         {
@@ -2126,6 +2128,13 @@ impl wit_host::HostContext for WasmStoreState {
                 method,
                 payload: reply_bytes,
             })),
+            Err(crate::dual_lane::CodecServiceError::Service(
+                cordis_core::service::PortableServiceError::Provider(failure),
+            )) if failure.code == "cordis/abi-mismatch" => Ok(Err(plugin_err_with_status(
+                WitStatusCode::AbiMismatch,
+                failure.code,
+                failure.message,
+            ))),
             Err(err) => Ok(Err(plugin_err_with_status(
                 WitStatusCode::Unavailable,
                 "cordis/service-call-failed",
