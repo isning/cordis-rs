@@ -152,3 +152,35 @@ pub fn current_container_dirs() -> Option<ContainerDirs> {
             .map(|ptr| unsafe { ptr.as_ref().clone() })
     })
 }
+
+/// Wraps `future` with a [`CallerContext`] backed by `ctx` when `ctx` is `Some`
+/// and no `ACTIVE_CALLER` TLS override is already bound on the current thread.
+///
+/// This enables `#[cordis_require_permission("...")]` inside portable service
+/// methods across Static, Stabby (`cdylib`), and Wasm Component targets.
+pub fn with_optional_context_caller<'a, F: Future + Send + 'a>(
+    ctx: Option<&crate::context::Context>,
+    future: F,
+) -> crate::BoxFuture<'a, F::Output>
+{
+    struct ContextCallerBridge(crate::context::Context);
+
+    impl CallerPermissionCheck for ContextCallerBridge {
+        fn has_permission(&self, _caller_plugin_id: &str, permission_id: &str) -> bool {
+            self.0.caller_has_permission(permission_id)
+        }
+    }
+
+    let already_bound = ACTIVE_CALLER.with(|cell| cell.get().is_some());
+    if !already_bound
+        && let Some(ctx) = ctx
+        && let Some(plugin_id) = ctx.caller_plugin_id()
+    {
+        let caller = CallerContext {
+            plugin_id,
+            checker: Arc::new(ContextCallerBridge(ctx.clone())),
+        };
+        return Box::pin(with_caller_context(caller, future));
+    }
+    Box::pin(future)
+}

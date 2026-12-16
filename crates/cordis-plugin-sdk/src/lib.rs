@@ -101,14 +101,137 @@ macro_rules! __cordis_if_host_static {
 
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::portable_codec::{PortableReturnDecoder, PortableReturnDecoderFallback, PortableReturnEncoder, PortableReturnEncoderFallback};
+    pub use crate::permissions::with_optional_context_caller;
+    pub use crate::portable_codec::{
+        PortableReturnDecoder, PortableReturnDecoderFallback, PortableReturnEncoder,
+        PortableReturnEncoderFallback,
+    };
     pub use crate::__cordis_if_host_static as if_host_static;
     #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
     pub use cordis_core;
     pub use cordis_plugin_abi;
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    pub use parking_lot;
     pub use rkyv;
     pub use serde;
     pub use serde_json;
+
+    /// Const-generic serde adapter for fixed-size arrays `[T; N]` of any length
+    /// (including `N > 32` such as `[u8; 64]`).
+    pub mod serde_array {
+        use core::fmt;
+        use core::marker::PhantomData;
+
+        use serde::de::{self, SeqAccess, Visitor};
+        use serde::ser::SerializeTuple;
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+        pub fn serialize<S, T, const N: usize>(
+            arr: &[T; N],
+            serializer: S,
+        ) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+            T: Serialize,
+        {
+            let mut tup = serializer.serialize_tuple(N)?;
+            for elem in arr {
+                tup.serialize_element(elem)?;
+            }
+            tup.end()
+        }
+
+        pub fn deserialize<'de, D, T, const N: usize>(deserializer: D) -> Result<[T; N], D::Error>
+        where
+            D: Deserializer<'de>,
+            T: Deserialize<'de>,
+        {
+            struct ArrayVisitor<T, const N: usize>(PhantomData<T>);
+
+            impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for ArrayVisitor<T, N> {
+                type Value = [T; N];
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    write!(f, "an array of length {N}")
+                }
+
+                fn visit_seq<A: SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut vec = Vec::with_capacity(N);
+                    for idx in 0..N {
+                        let elem = seq
+                            .next_element()?
+                            .ok_or_else(|| de::Error::invalid_length(idx, &self))?;
+                        vec.push(elem);
+                    }
+                    vec.try_into()
+                        .map_err(|_| de::Error::custom(format!("expected array of length {N}")))
+                }
+            }
+
+            deserializer.deserialize_tuple(N, ArrayVisitor::<T, N>(PhantomData))
+        }
+    }
+
+    /// Autoref-specialized config acquisition helper for `#[cordis_plugin]`'s
+    /// `host-static` `cordis_core::Plugin` adapter: clones when `T: Clone`, or
+    /// takes once when `T: !Clone` without breaking Cargo feature unification.
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    pub struct StaticConfigCloner<T>(core::marker::PhantomData<T>);
+
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    impl<T> StaticConfigCloner<T> {
+        #[inline]
+        pub const fn new() -> Self {
+            Self(core::marker::PhantomData)
+        }
+    }
+
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    impl<T> Default for StaticConfigCloner<T> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    impl<T: Clone> StaticConfigCloner<T> {
+        #[inline]
+        pub fn acquire(
+            &self,
+            cell: &parking_lot::Mutex<Option<T>>,
+        ) -> crate::PluginResult<T> {
+            cell.lock().as_ref().cloned().ok_or_else(|| {
+                crate::PluginError::with_status(
+                    cordis_plugin_abi::v1::AbiStatusCode::Unavailable,
+                    "plugin config is no longer available",
+                )
+            })
+        }
+    }
+
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    pub trait StaticConfigFallback<T> {
+        fn acquire(&self, cell: &parking_lot::Mutex<Option<T>>) -> crate::PluginResult<T>;
+    }
+
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    impl<T> StaticConfigFallback<T> for StaticConfigCloner<T> {
+        #[inline]
+        fn acquire(
+            &self,
+            cell: &parking_lot::Mutex<Option<T>>,
+        ) -> crate::PluginResult<T> {
+            cell.lock().take().ok_or_else(|| {
+                crate::PluginError::with_status(
+                    cordis_plugin_abi::v1::AbiStatusCode::Unavailable,
+                    "non-Clone plugin config can only be applied once; derive `Clone` on your config type to support static Fiber restarts",
+                )
+            })
+        }
+    }
 }
 
 /// Convenient prelude for plugin authors.

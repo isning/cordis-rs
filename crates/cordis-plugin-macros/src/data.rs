@@ -56,9 +56,45 @@ fn has_repr_attr(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|a| a.path().is_ident("repr"))
 }
 
+
+fn field_has_serde_with(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        if !a.path().is_ident("serde") {
+            return false;
+        }
+        let mut found = false;
+        let _ = a.parse_nested_meta(|meta| {
+            if meta.path.is_ident("with")
+                || meta.path.is_ident("serialize_with")
+                || meta.path.is_ident("deserialize_with")
+            {
+                found = true;
+            }
+            if meta.input.peek(syn::Token![=]) {
+                let _ = meta.input.parse::<syn::Token![=]>();
+                while !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
+                    let _ = meta.input.parse::<proc_macro2::TokenTree>();
+                }
+            }
+            Ok(())
+        });
+        found
+    })
+}
+
+fn inject_array_serde_with(fields: &mut syn::Fields, serde_array_path: &str) {
+    for field in fields.iter_mut() {
+        if matches!(field.ty, syn::Type::Array(_)) && !field_has_serde_with(&field.attrs) {
+            let attr: syn::Attribute = syn::parse_quote!(#[serde(with = #serde_array_path)]);
+            field.attrs.push(attr);
+        }
+    }
+}
+
 pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     let (sdk, sdk_str) = crate::sdk_crate_path();
     let serde_crate_attr = format!("{sdk_str}::__private::serde");
+    let serde_array_path = format!("{sdk_str}::__private::serde_array");
     if !attr.is_empty() {
         return syn::Error::new(
             proc_macro2::Span::call_site(),
@@ -68,10 +104,22 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
         .into();
     }
 
-    let parsed = match syn::parse::<Item>(item) {
+    let mut parsed = match syn::parse::<Item>(item) {
         Ok(it) => it,
         Err(e) => return e.to_compile_error().into(),
     };
+
+    match &mut parsed {
+        Item::Struct(item_struct) => {
+            inject_array_serde_with(&mut item_struct.fields, &serde_array_path);
+        }
+        Item::Enum(item_enum) => {
+            for variant in &mut item_enum.variants {
+                inject_array_serde_with(&mut variant.fields, &serde_array_path);
+            }
+        }
+        _ => {}
+    }
 
     match parsed {
         Item::Struct(ItemStruct {

@@ -206,13 +206,33 @@ pub fn expand(input: TokenStream) -> TokenStream {
 
     let ident = &derive.ident;
     let title = ident.to_string();
-    let (impl_generics, ty_generics, where_clause) = derive.generics.split_for_impl();
+    let mut cfg_generics = derive.generics.clone();
+    let mut schema_generics = derive.generics.clone();
+    for param in &derive.generics.params {
+        if let syn::GenericParam::Type(tp) = param {
+            let tp_ident = &tp.ident;
+            cfg_generics
+                .make_where_clause()
+                .predicates
+                .push(syn::parse_quote!(
+                    #tp_ident: #sdk::JsonSchemaType + ::core::marker::Send + ::core::marker::Sync + 'static
+                ));
+            schema_generics
+                .make_where_clause()
+                .predicates
+                .push(syn::parse_quote!(
+                    #tp_ident: #sdk::JsonSchemaType + ::core::marker::Send + ::core::marker::Sync + 'static
+                ));
+        }
+    }
+    let (cfg_impl_generics, ty_generics, cfg_where_clause) = cfg_generics.split_for_impl();
+    let (schema_impl_generics, _, schema_where_clause) = schema_generics.split_for_impl();
     let container_serde = parse_container_serde_attrs(&derive.attrs);
     let rename_all = container_serde.rename_all;
     let container_has_default = container_serde.has_default;
     let mut has_flatten = false;
 
-    let field_entries = match &derive.data {
+    let schema_body = match &derive.data {
         Data::Struct(ds) => match &ds.fields {
             Fields::Named(named) => {
                 let mut stmts = Vec::new();
@@ -267,37 +287,54 @@ pub fn expand(input: TokenStream) -> TokenStream {
                         }
                     });
                 }
-                quote! { #(#stmts)* }
+                let additional_props_stmt = if has_flatten {
+                    quote! {}
+                } else {
+                    quote! {
+                        root.insert(
+                            ::std::string::String::from("additionalProperties"),
+                            #sdk::__private::serde_json::Value::Bool(false),
+                        );
+                    }
+                };
+                quote! {
+                    let mut properties = #sdk::__private::serde_json::Map::new();
+                    let mut required = ::std::vec::Vec::new();
+                    #(#stmts)*
+                    let mut root = #sdk::__private::serde_json::Map::new();
+                    root.insert(
+                        ::std::string::String::from("$schema"),
+                        #sdk::__private::serde_json::Value::String(
+                            ::std::string::String::from("https://json-schema.org/draft/2020-12/schema"),
+                        ),
+                    );
+                    root.insert(
+                        ::std::string::String::from("title"),
+                        #sdk::__private::serde_json::Value::String(
+                            ::std::string::String::from(#title),
+                        ),
+                    );
+                    root.insert(
+                        ::std::string::String::from("type"),
+                        #sdk::__private::serde_json::Value::String(
+                            ::std::string::String::from("object"),
+                        ),
+                    );
+                    root.insert(
+                        ::std::string::String::from("properties"),
+                        #sdk::__private::serde_json::Value::Object(properties),
+                    );
+                    if !required.is_empty() {
+                        root.insert(
+                            ::std::string::String::from("required"),
+                            #sdk::__private::serde_json::Value::Array(required),
+                        );
+                    }
+                    #additional_props_stmt
+                    #sdk::__private::serde_json::Value::Object(root)
+                }
             }
-            Fields::Unit | Fields::Unnamed(_) => quote! {},
-        },
-        _ => {
-            return syn::Error::new_spanned(
-                ident,
-                "#[derive(PluginConfig)] can only be derived for structs",
-            )
-            .to_compile_error()
-            .into();
-        }
-    };
-
-    let additional_props_stmt = if has_flatten {
-        quote! {}
-    } else {
-        quote! {
-            root.insert(
-                ::std::string::String::from("additionalProperties"),
-                #sdk::__private::serde_json::Value::Bool(false),
-            );
-        }
-    };
-
-    quote! {
-        impl #impl_generics #sdk::PluginConfig for #ident #ty_generics #where_clause {
-            fn json_schema() -> #sdk::__private::serde_json::Value {
-                let mut properties = #sdk::__private::serde_json::Map::new();
-                let mut required = ::std::vec::Vec::new();
-                #field_entries
+            Fields::Unit => quote! {
                 let mut root = #sdk::__private::serde_json::Map::new();
                 root.insert(
                     ::std::string::String::from("$schema"),
@@ -314,25 +351,105 @@ pub fn expand(input: TokenStream) -> TokenStream {
                 root.insert(
                     ::std::string::String::from("type"),
                     #sdk::__private::serde_json::Value::String(
-                        ::std::string::String::from("object"),
+                        ::std::string::String::from("null"),
                     ),
                 );
-                root.insert(
-                    ::std::string::String::from("properties"),
-                    #sdk::__private::serde_json::Value::Object(properties),
-                );
-                if !required.is_empty() {
-                    root.insert(
-                        ::std::string::String::from("required"),
-                        #sdk::__private::serde_json::Value::Array(required),
-                    );
-                }
-                #additional_props_stmt
                 #sdk::__private::serde_json::Value::Object(root)
+            },
+            Fields::Unnamed(unnamed) => {
+                let active_fields: Vec<&syn::Field> = unnamed
+                    .unnamed
+                    .iter()
+                    .filter(|f| !parse_serde_field_attrs(&f.attrs).skip)
+                    .collect();
+                if active_fields.len() == 1 {
+                    let inner_ty = &active_fields[0].ty;
+                    quote! {
+                        let mut schema = <#inner_ty as #sdk::JsonSchemaType>::schema();
+                        if let #sdk::__private::serde_json::Value::Object(ref mut map) = schema {
+                            map.insert(
+                                ::std::string::String::from("$schema"),
+                                #sdk::__private::serde_json::Value::String(
+                                    ::std::string::String::from("https://json-schema.org/draft/2020-12/schema"),
+                                ),
+                            );
+                            map.insert(
+                                ::std::string::String::from("title"),
+                                #sdk::__private::serde_json::Value::String(
+                                    ::std::string::String::from(#title),
+                                ),
+                            );
+                        }
+                        schema
+                    }
+                } else {
+                    let item_schemas: Vec<_> = active_fields
+                        .iter()
+                        .map(|f| {
+                            let ty = &f.ty;
+                            quote! { <#ty as #sdk::JsonSchemaType>::schema() }
+                        })
+                        .collect();
+                    let count = active_fields.len();
+                    quote! {
+                        let mut root = #sdk::__private::serde_json::Map::new();
+                        root.insert(
+                            ::std::string::String::from("$schema"),
+                            #sdk::__private::serde_json::Value::String(
+                                ::std::string::String::from("https://json-schema.org/draft/2020-12/schema"),
+                            ),
+                        );
+                        root.insert(
+                            ::std::string::String::from("title"),
+                            #sdk::__private::serde_json::Value::String(
+                                ::std::string::String::from(#title),
+                            ),
+                        );
+                        root.insert(
+                            ::std::string::String::from("type"),
+                            #sdk::__private::serde_json::Value::String(
+                                ::std::string::String::from("array"),
+                            ),
+                        );
+                        root.insert(
+                            ::std::string::String::from("prefixItems"),
+                            #sdk::__private::serde_json::Value::Array(::std::vec![#(#item_schemas),*]),
+                        );
+                        root.insert(
+                            ::std::string::String::from("minItems"),
+                            #sdk::__private::serde_json::Value::from(#count),
+                        );
+                        root.insert(
+                            ::std::string::String::from("maxItems"),
+                            #sdk::__private::serde_json::Value::from(#count),
+                        );
+                        root.insert(
+                            ::std::string::String::from("items"),
+                            #sdk::__private::serde_json::Value::Bool(false),
+                        );
+                        #sdk::__private::serde_json::Value::Object(root)
+                    }
+                }
+            }
+        },
+        _ => {
+            return syn::Error::new_spanned(
+                ident,
+                "#[derive(PluginConfig)] can only be derived for structs",
+            )
+            .to_compile_error()
+            .into();
+        }
+    };
+
+    quote! {
+        impl #cfg_impl_generics #sdk::PluginConfig for #ident #ty_generics #cfg_where_clause {
+            fn json_schema() -> #sdk::__private::serde_json::Value {
+                #schema_body
             }
         }
 
-        impl #impl_generics #sdk::JsonSchemaType for #ident #ty_generics #where_clause {
+        impl #schema_impl_generics #sdk::JsonSchemaType for #ident #ty_generics #schema_where_clause {
             fn schema() -> #sdk::__private::serde_json::Value {
                 <Self as #sdk::PluginConfig>::json_schema()
             }

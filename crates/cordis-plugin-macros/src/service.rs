@@ -92,15 +92,67 @@ struct ParsedMethod {
 
 fn bind_elided_lifetime(ty: &Type, lt: &syn::Lifetime) -> Type {
     let mut ty = ty.clone();
-    if let Type::Reference(ref mut r) = ty
-        && r.lifetime.is_none()
-    {
-        r.lifetime = Some(lt.clone());
+    match &mut ty {
+        Type::Reference(r) => {
+            if r.lifetime.is_none()
+                || r.lifetime.as_ref().is_some_and(|l| l.ident == "_")
+            {
+                r.lifetime = Some(lt.clone());
+            }
+            *r.elem = bind_elided_lifetime(&r.elem, lt);
+        }
+        Type::Tuple(t) => {
+            for elem in &mut t.elems {
+                *elem = bind_elided_lifetime(elem, lt);
+            }
+        }
+        Type::Slice(s) => {
+            *s.elem = bind_elided_lifetime(&s.elem, lt);
+        }
+        Type::Array(a) => {
+            *a.elem = bind_elided_lifetime(&a.elem, lt);
+        }
+        Type::Paren(p) => {
+            *p.elem = bind_elided_lifetime(&p.elem, lt);
+        }
+        Type::Group(g) => {
+            *g.elem = bind_elided_lifetime(&g.elem, lt);
+        }
+        Type::Path(tp) => {
+            for seg in &mut tp.path.segments {
+                if let syn::PathArguments::AngleBracketed(ref mut ab) = seg.arguments {
+                    for arg in &mut ab.args {
+                        match arg {
+                            syn::GenericArgument::Lifetime(l) if l.ident == "_" => {
+                                *l = lt.clone();
+                            }
+                            syn::GenericArgument::Type(inner) => {
+                                *inner = bind_elided_lifetime(inner, lt);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
     }
     ty
 }
 
 fn parse_method(method: &TraitItemFn) -> syn::Result<ParsedMethod> {
+    if !method.sig.generics.params.is_empty() || method.sig.generics.where_clause.is_some() {
+        return Err(syn::Error::new_spanned(
+            &method.sig.generics,
+            "#[cordis_service] methods cannot declare generic parameters or where clauses",
+        ));
+    }
+    if let Some(cfg_attr) = method.attrs.iter().find(|a| a.path().is_ident("cfg")) {
+        return Err(syn::Error::new_spanned(
+            cfg_attr,
+            "#[cordis_service] methods cannot use `#[cfg(...)]` attributes because they alter the service contract fingerprint",
+        ));
+    }
     let mut iter = method.sig.inputs.iter();
     match iter.next() {
         Some(FnArg::Receiver(r)) if r.reference.is_some() && r.mutability.is_none() => {}
@@ -426,7 +478,11 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                 #method_name_str => {
                     let (#(#pos_idents,)*): (#(#arg_types,)*) =
                         #sdk::portable_codec::decode_portable(codec, &payload)?;
-                    let __cordis_raw = inner.#ident(#(#pos_idents),*).await;
+                    let __cordis_raw = #sdk::__private::with_optional_context_caller(
+                        __cordis_ctx.as_ref(),
+                        inner.#ident(#(#pos_idents),*),
+                    )
+                    .await;
                     use #sdk::__private::PortableReturnEncoderFallback as _;
                     (&#sdk::__private::PortableReturnEncoder::<
                         <#ret_type as #sdk::ServiceReturn>::Ok,
@@ -468,6 +524,17 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                     'static,
                     #sdk::PluginResult<#sdk::__private::cordis_plugin_abi::bytes::AbiBytes>,
                 > {
+                    if !self.codec_mask().contains(codec) {
+                        return ::std::boxed::Box::pin(async move {
+                            ::core::result::Result::Err(#sdk::PluginError::with_status(
+                                #sdk::AbiStatusCode::CodecUnsupported,
+                                ::std::format!(
+                                    "service `{}` does not accept wire codec `{codec:?}`",
+                                    Self::SERVICE_NAME,
+                                ),
+                            ))
+                        });
+                    }
                     let __cordis_ctx = __cordis_ctx.cloned();
                     match &self.backend {
                         __Backend::Local(inner) => {
