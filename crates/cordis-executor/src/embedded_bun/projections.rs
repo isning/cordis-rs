@@ -735,7 +735,12 @@ impl WorkerProjections {
                 return 0;
             };
             if context.replace_registry_alias(source, identity).is_err() {
-                BunChild::cancel_replacements(&children, &prev_statuses);
+                let missed = BunChild::cancel_replacements(&children, &prev_statuses);
+                for (missed_id, missed_child) in missed {
+                    if !table.notify_child_reactivation(missed_id) {
+                        missed_child.finish(false);
+                    }
+                }
                 return 0;
             }
             let requirements: Vec<_> = names

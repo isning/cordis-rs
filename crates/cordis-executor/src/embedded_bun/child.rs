@@ -157,23 +157,37 @@ impl BunChild {
     }
 
     /// Rolls back a `reserve_replacements` batch before any replacement task is
-    /// dispatched, restoring `restarting = false` and prior `ActivationStatus`.
+    /// dispatched, restoring `restarting = false` and prior `ActivationStatus`
+    /// only when the child did not concurrently advance past `PendingAdmission`.
+    /// Returns any children that concurrently activated with an armed `apply`
+    /// while `PendingAdmission` suppressed `notify_child_reactivation`.
     pub(super) fn cancel_replacements(
         children: &[Arc<Self>],
         prev_statuses: &[ActivationStatus],
-    ) {
+    ) -> Vec<(i32, Arc<Self>)> {
         let mut order: Vec<usize> = (0..children.len()).collect();
         order.sort_by_key(|&idx| children[idx].id);
+        let mut missed_reactivations = Vec::new();
         for idx in order {
             {
                 let mut state = children[idx].state.lock();
                 if !state.detached {
                     state.restarting = false;
-                    state.status = prev_statuses[idx];
+                    if state.status == ActivationStatus::PendingAdmission {
+                        state.status = prev_statuses[idx];
+                    } else if state.apply.is_some()
+                        && matches!(
+                            state.status,
+                            ActivationStatus::InitialAdmitted | ActivationStatus::Reactivated(_)
+                        )
+                    {
+                        missed_reactivations.push((children[idx].id, Arc::clone(&children[idx])));
+                    }
                 }
             }
             children[idx].handle_changed.notify_waiters();
         }
+        missed_reactivations
     }
 
     pub(super) fn publish_handle(&self, id: i32, handle: FiberHandle) {

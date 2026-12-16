@@ -14,8 +14,18 @@ fn has_crate_attr(attrs: &[syn::Attribute], attr_name: &str) -> bool {
             }
             if meta.input.peek(syn::Token![=]) {
                 let _ = meta.input.parse::<syn::Token![=]>()?;
-                while !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
-                    let _ = meta.input.parse::<proc_macro2::TokenTree>()?;
+                let mut angle_depth: usize = 0;
+                while !meta.input.is_empty()
+                    && (angle_depth > 0 || !meta.input.peek(syn::Token![,]))
+                {
+                    let tt = meta.input.parse::<proc_macro2::TokenTree>()?;
+                    if let proc_macro2::TokenTree::Punct(p) = &tt {
+                        match p.as_char() {
+                            '<' => angle_depth = angle_depth.saturating_add(1),
+                            '>' => angle_depth = angle_depth.saturating_sub(1),
+                            _ => {}
+                        }
+                    }
                 }
             } else if meta.input.peek(syn::token::Paren) {
                 let _content;
