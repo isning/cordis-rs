@@ -125,8 +125,6 @@ fn provide_static_slot<S: CordisService + cordis_core::Service>(
 struct PublicationSlotState<T> {
     slot: Option<T>,
     removed: bool,
-    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
-    in_flight: bool,
 }
 
 impl<T> PublicationSlotState<T> {
@@ -134,63 +132,12 @@ impl<T> PublicationSlotState<T> {
         Self {
             slot: Some(slot),
             removed: false,
-            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
-            in_flight: false,
         }
-    }
-
-    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
-    fn begin_set(&mut self) -> Result<Option<T>, ServiceError> {
-        if self.removed {
-            return Err(ServiceError::new("service publication was removed"));
-        }
-        if self.in_flight {
-            return Err(ServiceError::new(
-                "concurrent service publication update already in flight",
-            ));
-        }
-        self.in_flight = true;
-        Ok(self.slot.take())
-    }
-
-    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
-    fn commit_set(&mut self, next: T) -> Result<(), T> {
-        self.in_flight = false;
-        if self.removed {
-            return Err(next);
-        }
-        self.slot = Some(next);
-        Ok(())
     }
 
     fn mark_removed(&mut self) -> Option<T> {
         self.removed = true;
         self.slot.take()
-    }
-}
-
-#[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
-struct StaticInFlightGuard<'a> {
-    lock: &'a parking_lot::Mutex<PublicationSlotState<StaticPublicationSlot>>,
-    armed: bool,
-}
-
-#[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
-impl<'a> StaticInFlightGuard<'a> {
-    fn new(lock: &'a parking_lot::Mutex<PublicationSlotState<StaticPublicationSlot>>) -> Self {
-        Self { lock, armed: true }
-    }
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-#[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
-impl Drop for StaticInFlightGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.lock.lock().in_flight = false;
-        }
     }
 }
 
@@ -265,9 +212,12 @@ impl<S: CordisService> ServicePublicationHandle<S> {
     {
         match &self.backend {
             PublicationBackend::Static { ctx, slot, .. } => {
-                let prev = slot.lock().begin_set()?;
-                let mut guard = StaticInFlightGuard::new(slot);
-                let (next, set_res) = match prev {
+                let mut state = slot.lock();
+                if state.removed {
+                    return Err(ServiceError::new("service publication was removed"));
+                }
+                let prev = state.slot.take();
+                match prev {
                     Some(StaticPublicationSlot::Direct(boxed)) => {
                         if let Ok(existing) =
                             boxed.downcast::<cordis_core::service::ServicePublication<S>>()
@@ -275,24 +225,26 @@ impl<S: CordisService> ServicePublicationHandle<S> {
                             let res = existing
                                 .set(Arc::new(service))
                                 .map_err(|e| ServiceError::new(e.to_string()));
-                            (StaticPublicationSlot::Direct(existing), res)
+                            state.slot = Some(StaticPublicationSlot::Direct(existing));
+                            res
                         } else {
-                            (provide_static_slot(ctx, service)?, Ok(()))
+                            let next = provide_static_slot(ctx, service)?;
+                            state.slot = Some(next);
+                            Ok(())
                         }
                     }
                     Some(StaticPublicationSlot::Bridged(old_unpub)) => {
-                        old_unpub().map_err(|e| ServiceError::new(e.message.as_str()))?;
-                        (provide_static_slot(ctx, service)?, Ok(()))
+                        old_unpub().map_err(|e| ServiceError::from_abi_error(S::SERVICE_NAME, e))?;
+                        let next = provide_static_slot(ctx, service)?;
+                        state.slot = Some(next);
+                        Ok(())
                     }
-                    None => (provide_static_slot(ctx, service)?, Ok(())),
-                };
-                let committed = slot.lock().commit_set(next);
-                guard.disarm();
-                if let Err(stale) = committed {
-                    let _ = Self::cleanup_static_slot(stale);
-                    return Err(ServiceError::new("service publication was removed"));
+                    None => {
+                        let next = provide_static_slot(ctx, service)?;
+                        state.slot = Some(next);
+                        Ok(())
+                    }
                 }
-                set_res
             }
             PublicationBackend::Stabby {
                 instance, pub_id, ..
@@ -367,8 +319,8 @@ impl<S: CordisService> ServicePublicationHandle<S> {
     {
         match &self.backend {
             PublicationBackend::Static { slot, .. } => {
-                let prev = slot.lock().mark_removed();
-                if let Some(prev) = prev {
+                let mut state = slot.lock();
+                if let Some(prev) = state.mark_removed() {
                     Self::cleanup_static_slot(prev)?;
                 }
                 Ok(())
@@ -1349,6 +1301,7 @@ enum DynamicServiceBackend {
 /// Handle returned by [`Context::provide_dynamic_portable`] allowing early
 /// withdrawal (`remove`) or automatic unpublication on `Drop`.
 pub struct DynamicServiceHandle {
+    service_name: String,
     backend: DynamicServiceBackend,
 }
 
@@ -1360,7 +1313,7 @@ impl DynamicServiceHandle {
             DynamicServiceBackend::Static(slot) => {
                 let unpub = slot.lock().take();
                 if let Some(unpub) = unpub {
-                    unpub().map_err(|e| ServiceError::new(e.message.as_str()))?;
+                    unpub().map_err(|e| ServiceError::from_abi_error(&self.service_name, e))?;
                 }
                 Ok(())
             }
@@ -1376,7 +1329,7 @@ impl DynamicServiceHandle {
                 let vt = unsafe { &*host.vtable() };
                 match (vt.unpublish_service)(host.host_data(), id) {
                     AbiOutcome::Ok(()) => Ok(()),
-                    AbiOutcome::Err(e) => Err(ServiceError::new(e.message.as_str())),
+                    AbiOutcome::Err(e) => Err(ServiceError::from_abi_error(&self.service_name, e)),
                     AbiOutcome::Panicked(diag) => Err(ServiceError::new(format!(
                         "host unpublish_service panicked: {}",
                         diag.as_str()
@@ -1390,7 +1343,8 @@ impl DynamicServiceHandle {
                 }
                 let r = reg.lock().take();
                 if let Some(r) = r {
-                    r.unregister().map_err(|e| ServiceError::new(e.to_string()))?;
+                    r.unregister()
+                        .map_err(|e| ServiceError::from_plugin_error(&self.service_name, e))?;
                 }
                 Ok(())
             }
@@ -3787,9 +3741,15 @@ impl Context {
                     );
                 }
                 let caller = st.ctx.capture_caller_context();
-                let fut = (st.handler)(method.as_str().to_owned(), codec, payload);
+                let handler = Arc::clone(&st.handler);
+                let method = method.as_str().to_owned();
                 cordis_plugin_abi::future::AbiFuture::new(async move {
-                    match crate::permissions::with_optional_caller_context(caller, fut).await {
+                    let res = crate::permissions::with_optional_caller_context(
+                        caller,
+                        async move { handler(method, codec, payload).await },
+                    )
+                    .await;
+                    match res {
                         Ok(bytes) => AbiOutcome::Ok(AbiEnvelope::new(codec, bytes)),
                         Err(e) => AbiOutcome::Err(e.to_abi_error()),
                     }
@@ -3829,8 +3789,9 @@ impl Context {
                 let unpub = bridge
                     .ops()
                     .provide_service(ctx, req)
-                    .map_err(|e| ServiceError::new(e.message.as_str()))?;
+                    .map_err(|e| ServiceError::from_abi_error(service_name, e))?;
                 Ok(DynamicServiceHandle {
+                    service_name: service_name.to_owned(),
                     backend: DynamicServiceBackend::Static(parking_lot::Mutex::new(Some(unpub))),
                 })
             }
@@ -3859,12 +3820,13 @@ impl Context {
                     Some(dyn_trampoline),
                 ) {
                     AbiOutcome::Ok(pub_id) => Ok(DynamicServiceHandle {
+                        service_name: service_name.to_owned(),
                         backend: DynamicServiceBackend::Stabby {
                             host: host.clone(),
                             pub_id: crate::sync_lock::FastMutex::new(Some(pub_id)),
                         },
                     }),
-                    AbiOutcome::Err(e) => Err(ServiceError::new(e.message.as_str())),
+                    AbiOutcome::Err(e) => Err(ServiceError::from_abi_error(service_name, e)),
                     AbiOutcome::Panicked(diag) => Err(ServiceError::new(format!(
                         "host provide_service panicked: {}",
                         diag.as_str()
@@ -3899,6 +3861,7 @@ impl Context {
                     cb_id,
                 ) {
                     Ok(reg) => Ok(DynamicServiceHandle {
+                        service_name: service_name.to_owned(),
                         backend: DynamicServiceBackend::Wasm {
                             runtime: Arc::clone(runtime),
                             cb_id: crate::sync_lock::FastMutex::new(Some(cb_id)),
@@ -3907,7 +3870,7 @@ impl Context {
                     }),
                     Err(e) => {
                         runtime.unregister_service(cb_id);
-                        Err(ServiceError::new(e.to_string()))
+                        Err(ServiceError::from_plugin_error(service_name, e))
                     }
                 }
             }
