@@ -36,29 +36,402 @@ pub enum WireResult<T, E = PluginError> {
     Err(E),
 }
 
-/// Validates a CBOR byte stream in a single pass against [`BoundaryLimits`]
-/// (max payload size and max nesting depth of 64) before deserializing.
-fn validate_cbor_limits(bytes: &[u8], limits: BoundaryLimits) -> PluginResult<()> {
-    if bytes.len() > limits.max_payload_bytes {
-        return Err(PluginError::with_status(
-            AbiStatusCode::QuotaExceeded,
-            format!(
-                "CBOR payload size {} exceeds limit {}",
-                bytes.len(),
-                limits.max_payload_bytes
-            ),
-        ));
+/// Validates JSON container nesting depth in a single linear, zero-allocation
+/// scan so JSON decoding enforces `limits.max_nesting_depth` (64) rather than
+/// `serde_json`'s default 128 limit.
+fn validate_json_nesting_depth(bytes: &[u8], max_depth: usize) -> PluginResult<()> {
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return Err(PluginError::with_status(
+                        AbiStatusCode::InvalidArg,
+                        format!("JSON nesting depth exceeds limit {max_depth}"),
+                    ));
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
     }
-    let mut cursor = std::io::Cursor::new(bytes);
-    let value: ciborium::Value = ciborium::de::from_reader_with_recursion_limit(
-        &mut cursor,
-        limits.max_nesting_depth,
-    )
-    .map_err(|e| {
-        PluginError::with_status(AbiStatusCode::InvalidArg, format!("CBOR limit check failed: {e}"))
-    })?;
-    drop(value);
     Ok(())
+}
+
+/// Depth-limiting `serde::Deserializer` wrapper used to enforce
+/// [`BoundaryLimits::max_nesting_depth`] on Postcard decoding.
+struct DepthLimitedDeserializer<D> {
+    inner: D,
+    remaining: usize,
+}
+
+impl<D> DepthLimitedDeserializer<D> {
+    fn new(inner: D, max_depth: usize) -> Self {
+        Self {
+            inner,
+            remaining: max_depth,
+        }
+    }
+}
+
+struct DepthLimitedVisitor<V> {
+    inner: V,
+    remaining: usize,
+}
+
+struct DepthLimitedSeq<A> {
+    inner: A,
+    remaining: usize,
+}
+
+struct DepthLimitedMap<A> {
+    inner: A,
+    remaining: usize,
+}
+
+struct DepthLimitedEnum<A> {
+    inner: A,
+    remaining: usize,
+}
+
+struct DepthLimitedVariant<A> {
+    inner: A,
+    remaining: usize,
+}
+
+impl<'de, A> serde::de::SeqAccess<'de> for DepthLimitedSeq<A>
+where
+    A: serde::de::SeqAccess<'de>,
+{
+    type Error = A::Error;
+
+    fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
+    where
+        T: serde::de::DeserializeSeed<'de>,
+    {
+        self.inner.next_element_seed(DepthLimitedSeed {
+            inner: seed,
+            remaining: self.remaining,
+        })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.inner.size_hint()
+    }
+}
+
+impl<'de, A> serde::de::MapAccess<'de> for DepthLimitedMap<A>
+where
+    A: serde::de::MapAccess<'de>,
+{
+    type Error = A::Error;
+
+    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+    where
+        K: serde::de::DeserializeSeed<'de>,
+    {
+        self.inner.next_key_seed(DepthLimitedSeed {
+            inner: seed,
+            remaining: self.remaining,
+        })
+    }
+
+    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::DeserializeSeed<'de>,
+    {
+        self.inner.next_value_seed(DepthLimitedSeed {
+            inner: seed,
+            remaining: self.remaining,
+        })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        self.inner.size_hint()
+    }
+}
+
+impl<'de, A> serde::de::EnumAccess<'de> for DepthLimitedEnum<A>
+where
+    A: serde::de::EnumAccess<'de>,
+{
+    type Error = A::Error;
+    type Variant = DepthLimitedVariant<A::Variant>;
+
+    fn variant_seed<V>(self, seed: V) -> Result<(V::Value, Self::Variant), Self::Error>
+    where
+        V: serde::de::DeserializeSeed<'de>,
+    {
+        let (val, var) = self.inner.variant_seed(DepthLimitedSeed {
+            inner: seed,
+            remaining: self.remaining,
+        })?;
+        Ok((
+            val,
+            DepthLimitedVariant {
+                inner: var,
+                remaining: self.remaining,
+            },
+        ))
+    }
+}
+
+impl<'de, A> serde::de::VariantAccess<'de> for DepthLimitedVariant<A>
+where
+    A: serde::de::VariantAccess<'de>,
+{
+    type Error = A::Error;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        self.inner.unit_variant()
+    }
+
+    fn newtype_variant_seed<T>(self, seed: T) -> Result<T::Value, Self::Error>
+    where
+        T: serde::de::DeserializeSeed<'de>,
+    {
+        self.inner.newtype_variant_seed(DepthLimitedSeed {
+            inner: seed,
+            remaining: self.remaining,
+        })
+    }
+
+    fn tuple_variant<V>(self, len: usize, visitor: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.tuple_variant(
+            len,
+            DepthLimitedVisitor {
+                inner: visitor,
+                remaining: self.remaining,
+            },
+        )
+    }
+
+    fn struct_variant<V>(
+        self,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        self.inner.struct_variant(
+            fields,
+            DepthLimitedVisitor {
+                inner: visitor,
+                remaining: self.remaining,
+            },
+        )
+    }
+}
+
+struct DepthLimitedSeed<T> {
+    inner: T,
+    remaining: usize,
+}
+
+impl<'de, T> serde::de::DeserializeSeed<'de> for DepthLimitedSeed<T>
+where
+    T: serde::de::DeserializeSeed<'de>,
+{
+    type Value = T::Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        self.inner.deserialize(DepthLimitedDeserializer {
+            inner: deserializer,
+            remaining: self.remaining,
+        })
+    }
+}
+
+impl<'de, V> serde::de::Visitor<'de> for DepthLimitedVisitor<V>
+where
+    V: serde::de::Visitor<'de>,
+{
+    type Value = V::Value;
+
+    fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.inner.expecting(formatter)
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> { self.inner.visit_bool(v) }
+    fn visit_i8<E: serde::de::Error>(self, v: i8) -> Result<Self::Value, E> { self.inner.visit_i8(v) }
+    fn visit_i16<E: serde::de::Error>(self, v: i16) -> Result<Self::Value, E> { self.inner.visit_i16(v) }
+    fn visit_i32<E: serde::de::Error>(self, v: i32) -> Result<Self::Value, E> { self.inner.visit_i32(v) }
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> { self.inner.visit_i64(v) }
+    fn visit_i128<E: serde::de::Error>(self, v: i128) -> Result<Self::Value, E> { self.inner.visit_i128(v) }
+    fn visit_u8<E: serde::de::Error>(self, v: u8) -> Result<Self::Value, E> { self.inner.visit_u8(v) }
+    fn visit_u16<E: serde::de::Error>(self, v: u16) -> Result<Self::Value, E> { self.inner.visit_u16(v) }
+    fn visit_u32<E: serde::de::Error>(self, v: u32) -> Result<Self::Value, E> { self.inner.visit_u32(v) }
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> { self.inner.visit_u64(v) }
+    fn visit_u128<E: serde::de::Error>(self, v: u128) -> Result<Self::Value, E> { self.inner.visit_u128(v) }
+    fn visit_f32<E: serde::de::Error>(self, v: f32) -> Result<Self::Value, E> { self.inner.visit_f32(v) }
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> { self.inner.visit_f64(v) }
+    fn visit_char<E: serde::de::Error>(self, v: char) -> Result<Self::Value, E> { self.inner.visit_char(v) }
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> { self.inner.visit_str(v) }
+    fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> { self.inner.visit_borrowed_str(v) }
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> { self.inner.visit_string(v) }
+    fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> { self.inner.visit_bytes(v) }
+    fn visit_borrowed_bytes<E: serde::de::Error>(self, v: &'de [u8]) -> Result<Self::Value, E> { self.inner.visit_borrowed_bytes(v) }
+    fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> { self.inner.visit_byte_buf(v) }
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { self.inner.visit_none() }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { self.inner.visit_unit() }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        self.inner.visit_some(DepthLimitedDeserializer {
+            inner: deserializer,
+            remaining: self.remaining,
+        })
+    }
+
+    fn visit_newtype_struct<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        self.inner.visit_newtype_struct(DepthLimitedDeserializer {
+            inner: deserializer,
+            remaining: self.remaining,
+        })
+    }
+
+    fn visit_seq<A>(self, seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        self.inner.visit_seq(DepthLimitedSeq {
+            inner: seq,
+            remaining: self.remaining,
+        })
+    }
+
+    fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        self.inner.visit_map(DepthLimitedMap {
+            inner: map,
+            remaining: self.remaining,
+        })
+    }
+
+    fn visit_enum<A>(self, data: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::EnumAccess<'de>,
+    {
+        self.inner.visit_enum(DepthLimitedEnum {
+            inner: data,
+            remaining: self.remaining,
+        })
+    }
+}
+
+impl<'de, D> serde::Deserializer<'de> for DepthLimitedDeserializer<D>
+where
+    D: serde::Deserializer<'de>,
+{
+    type Error = D::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let next = self.remaining.checked_sub(1).ok_or_else(|| {
+            serde::de::Error::custom("nesting depth limit exceeded")
+        })?;
+        self.inner.deserialize_any(DepthLimitedVisitor { inner: visitor, remaining: next })
+    }
+    fn deserialize_bool<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_bool(visitor) }
+    fn deserialize_i8<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_i8(visitor) }
+    fn deserialize_i16<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_i16(visitor) }
+    fn deserialize_i32<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_i32(visitor) }
+    fn deserialize_i64<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_i64(visitor) }
+    fn deserialize_i128<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_i128(visitor) }
+    fn deserialize_u8<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_u8(visitor) }
+    fn deserialize_u16<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_u16(visitor) }
+    fn deserialize_u32<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_u32(visitor) }
+    fn deserialize_u64<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_u64(visitor) }
+    fn deserialize_u128<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_u128(visitor) }
+    fn deserialize_f32<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_f32(visitor) }
+    fn deserialize_f64<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_f64(visitor) }
+    fn deserialize_char<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_char(visitor) }
+    fn deserialize_str<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_str(visitor) }
+    fn deserialize_string<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_string(visitor) }
+    fn deserialize_bytes<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_bytes(visitor) }
+    fn deserialize_byte_buf<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_byte_buf(visitor) }
+    fn deserialize_unit<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_unit(visitor) }
+    fn deserialize_unit_struct<V: serde::de::Visitor<'de>>(self, name: &'static str, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_unit_struct(name, visitor) }
+    fn deserialize_identifier<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_identifier(visitor) }
+    fn deserialize_ignored_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_ignored_any(visitor) }
+
+    fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let next = self.remaining.checked_sub(1).ok_or_else(|| {
+            serde::de::Error::custom("nesting depth limit exceeded")
+        })?;
+        self.inner.deserialize_option(DepthLimitedVisitor { inner: visitor, remaining: next })
+    }
+    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(self, name: &'static str, visitor: V) -> Result<V::Value, Self::Error> {
+        let next = self.remaining.checked_sub(1).ok_or_else(|| {
+            serde::de::Error::custom("nesting depth limit exceeded")
+        })?;
+        self.inner.deserialize_newtype_struct(name, DepthLimitedVisitor { inner: visitor, remaining: next })
+    }
+    fn deserialize_seq<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let next = self.remaining.checked_sub(1).ok_or_else(|| {
+            serde::de::Error::custom("nesting depth limit exceeded")
+        })?;
+        self.inner.deserialize_seq(DepthLimitedVisitor { inner: visitor, remaining: next })
+    }
+    fn deserialize_tuple<V: serde::de::Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, Self::Error> {
+        let next = self.remaining.checked_sub(1).ok_or_else(|| {
+            serde::de::Error::custom("nesting depth limit exceeded")
+        })?;
+        self.inner.deserialize_tuple(len, DepthLimitedVisitor { inner: visitor, remaining: next })
+    }
+    fn deserialize_tuple_struct<V: serde::de::Visitor<'de>>(self, name: &'static str, len: usize, visitor: V) -> Result<V::Value, Self::Error> {
+        let next = self.remaining.checked_sub(1).ok_or_else(|| {
+            serde::de::Error::custom("nesting depth limit exceeded")
+        })?;
+        self.inner.deserialize_tuple_struct(name, len, DepthLimitedVisitor { inner: visitor, remaining: next })
+    }
+    fn deserialize_map<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        let next = self.remaining.checked_sub(1).ok_or_else(|| {
+            serde::de::Error::custom("nesting depth limit exceeded")
+        })?;
+        self.inner.deserialize_map(DepthLimitedVisitor { inner: visitor, remaining: next })
+    }
+    fn deserialize_struct<V: serde::de::Visitor<'de>>(self, name: &'static str, fields: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
+        let next = self.remaining.checked_sub(1).ok_or_else(|| {
+            serde::de::Error::custom("nesting depth limit exceeded")
+        })?;
+        self.inner.deserialize_struct(name, fields, DepthLimitedVisitor { inner: visitor, remaining: next })
+    }
+    fn deserialize_enum<V: serde::de::Visitor<'de>>(self, name: &'static str, variants: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
+        let next = self.remaining.checked_sub(1).ok_or_else(|| {
+            serde::de::Error::custom("nesting depth limit exceeded")
+        })?;
+        self.inner.deserialize_enum(name, variants, DepthLimitedVisitor { inner: visitor, remaining: next })
+    }
 }
 
 /// Encodes `value` into a 16-byte aligned [`AbiBytes`] buffer using `codec`.
@@ -158,7 +531,6 @@ where
             })
         }
         WireCodec::Cbor => {
-            validate_cbor_limits(slice, limits)?;
             let mut limited = slice.take(limits.max_payload_bytes as u64);
             ciborium::de::from_reader_with_recursion_limit(
                 &mut limited,
@@ -168,15 +540,22 @@ where
                 PluginError::with_status(AbiStatusCode::InvalidArg, format!("CBOR decode failed: {e}"))
             })
         }
-        WireCodec::Json => serde_json::from_slice(slice).map_err(|e| {
-            PluginError::with_status(AbiStatusCode::InvalidArg, format!("JSON decode failed: {e}"))
-        }),
-        WireCodec::Postcard => postcard::from_bytes(slice).map_err(|e| {
-            PluginError::with_status(
-                AbiStatusCode::InvalidArg,
-                format!("postcard decode failed: {e}"),
-            )
-        }),
+        WireCodec::Json => {
+            validate_json_nesting_depth(slice, limits.max_nesting_depth)?;
+            serde_json::from_slice(slice).map_err(|e| {
+                PluginError::with_status(AbiStatusCode::InvalidArg, format!("JSON decode failed: {e}"))
+            })
+        }
+        WireCodec::Postcard => {
+            let mut de = postcard::Deserializer::from_bytes(slice);
+            T::deserialize(DepthLimitedDeserializer::new(&mut de, limits.max_nesting_depth))
+                .map_err(|e| {
+                    PluginError::with_status(
+                        AbiStatusCode::InvalidArg,
+                        format!("postcard decode failed: {e}"),
+                    )
+                })
+        }
     }
 }
 
@@ -250,6 +629,27 @@ pub trait PortableTransport: Send + Sync + 'static {
     fn negotiate_codec(&self, service: &str, fingerprint: ContractFingerprint)
         -> PluginResult<WireCodec>;
 
+    /// Returns the preferred wire codec negotiated with the target service,
+    /// intersecting against the client's `local_codecs` mask (`S4`).
+    fn negotiate_codec_with_mask(
+        &self,
+        service: &str,
+        fingerprint: ContractFingerprint,
+        local_codecs: CodecMask,
+    ) -> PluginResult<WireCodec> {
+        let codec = self.negotiate_codec(service, fingerprint)?;
+        if local_codecs.contains(codec) {
+            Ok(codec)
+        } else {
+            Err(PluginError::with_status(
+                AbiStatusCode::CodecUnsupported,
+                format!(
+                    "negotiated codec `{codec:?}` for service `{service}` is not in client codec mask"
+                ),
+            ))
+        }
+    }
+
     /// Invokes a remote portable service with raw codec-tagged [`AbiBytes`].
     fn invoke_raw_async(
         &self,
@@ -281,6 +681,20 @@ pub trait PortableTransportExt {
     where
         Req: Serialize
             + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>;
+
+    /// Encodes `request` using a codec intersected with `local_codecs` and
+    /// invokes `method` asynchronously.
+    fn invoke_async_with_codecs<Req>(
+        &self,
+        service: &str,
+        fingerprint: ContractFingerprint,
+        local_codecs: CodecMask,
+        method: &str,
+        request: &Req,
+    ) -> BoxFuture<'static, PluginResult<(WireCodec, AbiBytes)>>
+    where
+        Req: Serialize
+            + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>;
 }
 
 impl<T: PortableTransport + ?Sized> PortableTransportExt for T {
@@ -295,7 +709,22 @@ impl<T: PortableTransport + ?Sized> PortableTransportExt for T {
         Req: Serialize
             + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
     {
-        let codec = match self.negotiate_codec(service, fingerprint) {
+        self.invoke_async_with_codecs(service, fingerprint, CodecMask::ALL, method, request)
+    }
+
+    fn invoke_async_with_codecs<Req>(
+        &self,
+        service: &str,
+        fingerprint: ContractFingerprint,
+        local_codecs: CodecMask,
+        method: &str,
+        request: &Req,
+    ) -> BoxFuture<'static, PluginResult<(WireCodec, AbiBytes)>>
+    where
+        Req: Serialize
+            + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
+    {
+        let codec = match self.negotiate_codec_with_mask(service, fingerprint, local_codecs) {
             Ok(c) => c,
             Err(e) => return Box::pin(async move { Err(e) }),
         };

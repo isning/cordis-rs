@@ -393,10 +393,11 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                 quote! {
                     __Backend::Portable(__cordis_transport) => {
                         let __cordis_req_tuple = (#(#arg_idents,)*);
-                        let __cordis_resp_bytes = #sdk::portable_codec::PortableTransportExt::invoke_async(
+                        let __cordis_resp_bytes = #sdk::portable_codec::PortableTransportExt::invoke_async_with_codecs(
                             __cordis_transport.as_ref(),
                             Self::SERVICE_NAME,
                             Self::CONTRACT_FINGERPRINT,
+                            Self::PORTABLE_CODECS,
                             #method_name_str,
                             &__cordis_req_tuple,
                         )

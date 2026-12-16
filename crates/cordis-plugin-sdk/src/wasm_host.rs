@@ -199,6 +199,7 @@ pub trait WasmStreamTxOps: Send + Sync + 'static {
 /// Owned RAII wrapper around [`WasmStreamTxOps`].
 pub struct WasmStreamTxResource {
     inner: Arc<dyn WasmStreamTxOps>,
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl WasmStreamTxResource {
@@ -207,6 +208,7 @@ impl WasmStreamTxResource {
     pub fn new(inner: impl WasmStreamTxOps) -> Self {
         Self {
             inner: Arc::new(inner),
+            closed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -215,9 +217,20 @@ impl WasmStreamTxResource {
         self.inner.send(codec, payload)
     }
 
-    /// Closes this stream sender.
+    /// Closes this stream sender idempotently.
     pub fn close(&self) -> PluginResult<()> {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
         self.inner.close()
+    }
+}
+
+impl Drop for WasmStreamTxResource {
+    fn drop(&mut self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = self.inner.close();
+        }
     }
 }
 
@@ -229,11 +242,16 @@ pub trait WasmStreamRxOps: Send + Sync + 'static {
     fn grant(&self, credit: u32) -> PluginResult<()>;
     /// Closes this stream receiver.
     fn close(&self) -> PluginResult<()>;
+    /// Returns the underlying host stream handle if transferable across ABI boundaries.
+    fn raw_handle(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Owned RAII wrapper around [`WasmStreamRxOps`].
 pub struct WasmStreamRxResource {
     inner: Arc<dyn WasmStreamRxOps>,
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl WasmStreamRxResource {
@@ -242,6 +260,7 @@ impl WasmStreamRxResource {
     pub fn new(inner: impl WasmStreamRxOps) -> Self {
         Self {
             inner: Arc::new(inner),
+            closed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -255,9 +274,32 @@ impl WasmStreamRxResource {
         self.inner.grant(credit)
     }
 
-    /// Closes this stream receiver.
+    /// Returns the underlying host stream handle if transferable across ABI boundaries.
+    #[must_use]
+    pub fn raw_handle(&self) -> Option<u64> {
+        self.inner.raw_handle()
+    }
+
+    /// Closes this stream receiver idempotently.
     pub fn close(&self) -> PluginResult<()> {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
         self.inner.close()
+    }
+
+    /// Disarms auto-close on drop when ownership of the underlying host stream
+    /// handle has been transferred across an ABI boundary.
+    pub(crate) fn disarm_drop_close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for WasmStreamRxResource {
+    fn drop(&mut self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = self.inner.close();
+        }
     }
 }
 
@@ -371,6 +413,15 @@ pub trait WasmHostOps: Send + Sync + 'static {
         &self,
         initial_credit: u32,
     ) -> PluginResult<(WasmStreamTxResource, WasmStreamRxResource)>;
+
+    /// Attaches an incoming transferable stream receiver handle when supported
+    /// by the host runtime (`S5`).
+    fn attach_stream_rx(&self, _handle: u64) -> PluginResult<WasmStreamRxResource> {
+        Err(PluginError::with_status(
+            AbiStatusCode::Unavailable,
+            "host Wasm runtime does not support attaching external stream-rx handles",
+        ))
+    }
 }
 
 /// Owned RAII `context` resource handle (`wit: host.context`).
@@ -933,12 +984,14 @@ pub type WasmCleanupFn = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
 /// directly without redundant `Vec<u8>` copies.
 pub struct WasmPluginRuntime {
     next_callback_id: AtomicU32,
+    next_stream_id: std::sync::atomic::AtomicU64,
     services: crate::sync_lock::FastMutex<
         HashMap<u32, (WasmServiceHandler, Option<WasmRegistrationResource>)>,
     >,
     events: crate::sync_lock::FastMutex<
         HashMap<u32, (WasmEventHandler, Option<WasmRegistrationResource>)>,
     >,
+    stream_rxs: crate::sync_lock::FastMutex<HashMap<u64, WasmStreamRxResource>>,
     cleanups: crate::sync_lock::FastMutex<Vec<WasmCleanupFn>>,
 }
 
@@ -954,10 +1007,28 @@ impl WasmPluginRuntime {
     pub fn new() -> Self {
         Self {
             next_callback_id: AtomicU32::new(1),
+            next_stream_id: std::sync::atomic::AtomicU64::new(1),
             services: crate::sync_lock::FastMutex::new(HashMap::new()),
             events: crate::sync_lock::FastMutex::new(HashMap::new()),
+            stream_rxs: crate::sync_lock::FastMutex::new(HashMap::new()),
             cleanups: crate::sync_lock::FastMutex::new(Vec::new()),
         }
+    }
+
+    /// Registers a guest-owned [`WasmStreamRxResource`] for ABI handle transfer (`S5`).
+    pub fn register_stream_rx(&self, resource: WasmStreamRxResource) -> u64 {
+        loop {
+            let id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                self.stream_rxs.lock().insert(id, resource);
+                return id;
+            }
+        }
+    }
+
+    /// Claims a previously registered [`WasmStreamRxResource`] by handle (`S5`).
+    pub fn take_stream_rx(&self, handle: u64) -> Option<WasmStreamRxResource> {
+        self.stream_rxs.lock().remove(&handle)
     }
 
     fn alloc_id(&self) -> u32 {
@@ -1124,8 +1195,10 @@ impl WasmPluginRuntime {
         }
         let drained_services = core::mem::take(&mut *self.services.lock());
         let drained_events = core::mem::take(&mut *self.events.lock());
+        let drained_streams = core::mem::take(&mut *self.stream_rxs.lock());
         drop(drained_services);
         drop(drained_events);
+        drop(drained_streams);
         match first_err {
             Some(err) => Err(err),
             None => Ok(()),

@@ -27,10 +27,12 @@ use crate::ffi_transfer::{AbiStreamRxHandle, CordisFfiTransfer};
 use crate::portable_codec::{ArchivedView, PortableRkyvSerializer, decode_archived, decode_portable, encode_portable};
 use crate::wasm_host::{WasmStreamRxResource, WasmStreamTxResource};
 
-/// Disarmable handle ensuring a registered `effect_sync` closure becomes a
-/// no-op if the stream is already closed before Fiber disposal (`AP-71`).
+/// Disarmable handle ensuring a registered `effect_sync` closure is both
+/// neutralized and removed from the Fiber disposal journal (`S9`, `AP-71`).
 pub struct DisarmEffectOnDrop {
     armed: Arc<AtomicBool>,
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    registration: crate::sync_lock::FastMutex<Option<cordis_core::effect::EffectRegistration>>,
 }
 
 impl DisarmEffectOnDrop {
@@ -41,14 +43,39 @@ impl DisarmEffectOnDrop {
         (
             Self {
                 armed: Arc::clone(&armed),
+                #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+                registration: crate::sync_lock::FastMutex::new(None),
             },
             armed,
         )
     }
 
-    /// Explicitly disarms the effect.
+    /// Attaches a `cordis_core::effect::EffectRegistration` so [`Self::disarm`]
+    /// evicts the cleanup entry from the Fiber disposal journal immediately.
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    pub(crate) fn attach_registration(&self, reg: cordis_core::effect::EffectRegistration) {
+        if !self.armed.load(Ordering::Acquire) {
+            reg.disarm();
+            return;
+        }
+        let prev = self.registration.lock().replace(reg);
+        if let Some(prev) = prev {
+            prev.disarm();
+        }
+        if !self.armed.load(Ordering::Acquire)
+            && let Some(r) = self.registration.lock().take()
+        {
+            r.disarm();
+        }
+    }
+
+    /// Explicitly disarms the effect and removes any attached Fiber journal entry.
     pub fn disarm(&self) {
         self.armed.store(false, Ordering::Release);
+        #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+        if let Some(reg) = self.registration.lock().take() {
+            reg.disarm();
+        }
     }
 }
 
@@ -165,13 +192,26 @@ impl<T> NativeBoundedQueue<T> {
     {
         let (guard, armed) = DisarmEffectOnDrop::new();
         let weak: Weak<Self> = Arc::downgrade(queue);
-        ctx.effect_sync(move || {
-            if armed.load(Ordering::Acquire)
-                && let Some(q) = weak.upgrade()
-            {
-                q.close();
-            }
-        })?;
+        if let Some(core_ctx) = ctx.core_context() {
+            let reg = core_ctx
+                .effect_sync(move || {
+                    if armed.load(Ordering::Acquire)
+                        && let Some(q) = weak.upgrade()
+                    {
+                        q.close();
+                    }
+                })
+                .map_err(|e| PluginError::new(e.to_string()))?;
+            guard.attach_registration(reg);
+        } else {
+            ctx.effect_sync(move || {
+                if armed.load(Ordering::Acquire)
+                    && let Some(q) = weak.upgrade()
+                {
+                    q.close();
+                }
+            })?;
+        }
         Ok(guard)
     }
 }
@@ -217,7 +257,10 @@ impl<T> Drop for CordisStreamTx<T> {
                     let _ = (vt.stream_close)(host.host_data(), *tx_handle);
                 }
             }
-            StreamTxBackend::Wasm { .. } | StreamTxBackend::_Phantom(_) => {}
+            StreamTxBackend::Wasm { resource, .. } => {
+                let _ = resource.close();
+            }
+            StreamTxBackend::_Phantom(_) => {}
         }
     }
 }
@@ -385,7 +428,10 @@ impl<T> Drop for CordisStreamRx<T> {
                     let _ = (vt.stream_close)(host.host_data(), *rx_handle);
                 }
             }
-            StreamRxBackend::Wasm { .. } | StreamRxBackend::_Phantom(_) => {}
+            StreamRxBackend::Wasm { resource } => {
+                let _ = resource.close();
+            }
+            StreamRxBackend::_Phantom(_) => {}
         }
     }
 }
@@ -769,6 +815,21 @@ impl<T> CordisStreamRx<T> {
                 };
                 Ok(AbiStreamRxHandle::new(rx_handle, preferred_codec))
             }
+            StreamRxBackend::Wasm { resource } => {
+                if let Some(handle) = resource.raw_handle() {
+                    resource.disarm_drop_close();
+                    return Ok(AbiStreamRxHandle::new(handle, preferred_codec));
+                }
+                if let Some(runtime) = ctx.and_then(Context::wasm_runtime) {
+                    let local_handle = runtime.register_stream_rx(resource);
+                    return Ok(AbiStreamRxHandle::new(local_handle, preferred_codec));
+                }
+                self.backend = StreamRxBackend::Wasm { resource };
+                Err(PluginError::with_status(
+                    AbiStatusCode::Unavailable,
+                    "cannot bridge Wasm CordisStreamRx without an active Wasm Context or raw stream handle",
+                ))
+            }
             other => {
                 self.backend = other;
                 let _ = (ctx, preferred_codec);
@@ -821,10 +882,17 @@ impl<T: 'static> CordisFfiTransfer for CordisStreamRx<T> {
                 codec,
             ));
         }
+        if let Some((resource, runtime)) = ctx.wasm_parts() {
+            if let Some(rx_res) = runtime.take_stream_rx(abi.rx_handle) {
+                return Ok(Self::from_wasm(rx_res));
+            }
+            let rx_res = resource.ops().attach_stream_rx(abi.rx_handle)?;
+            return Ok(Self::from_wasm(rx_res));
+        }
         let _ = (ctx, codec);
         Err(PluginError::with_status(
             AbiStatusCode::Unavailable,
-            "cannot materialize AbiStreamRxHandle without an active Stabby or static host context",
+            "cannot materialize AbiStreamRxHandle without an active Stabby, static, or Wasm host context",
         ))
     }
 }

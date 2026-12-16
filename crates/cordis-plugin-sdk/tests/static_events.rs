@@ -244,7 +244,7 @@ async fn scoped_vs_unscoped_routing_preserves_ancestor_and_tenant_isolation() {
     // Scoped dispatch in tenant_a_child reaches global + tenant_a (ancestor), NOT tenant_b.
     tenant_a_child
         .emit::<MessageNotify>(
-            Routing::Scoped(tenant_a_child.scope().unwrap().as_core().unwrap().clone()),
+            Routing::Scoped(tenant_a_child.scope().unwrap()),
             MessagePayload {
                 text: "scoped-a".to_owned(),
             },

@@ -125,6 +125,7 @@ fn provide_static_slot<S: CordisService + cordis_core::Service>(
 struct PublicationSlotState<T> {
     slot: Option<T>,
     removed: bool,
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
     in_flight: bool,
 }
 
@@ -133,10 +134,12 @@ impl<T> PublicationSlotState<T> {
         Self {
             slot: Some(slot),
             removed: false,
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             in_flight: false,
         }
     }
 
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
     fn begin_set(&mut self) -> Result<Option<T>, ServiceError> {
         if self.removed {
             return Err(ServiceError::new("service publication was removed"));
@@ -150,6 +153,7 @@ impl<T> PublicationSlotState<T> {
         Ok(self.slot.take())
     }
 
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
     fn commit_set(&mut self, next: T) -> Result<(), T> {
         self.in_flight = false;
         if self.removed {
@@ -162,28 +166,6 @@ impl<T> PublicationSlotState<T> {
     fn mark_removed(&mut self) -> Option<T> {
         self.removed = true;
         self.slot.take()
-    }
-}
-
-struct FastInFlightGuard<'a, T> {
-    lock: &'a crate::sync_lock::FastMutex<PublicationSlotState<T>>,
-    armed: bool,
-}
-
-impl<'a, T> FastInFlightGuard<'a, T> {
-    fn new(lock: &'a crate::sync_lock::FastMutex<PublicationSlotState<T>>) -> Self {
-        Self { lock, armed: true }
-    }
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl<T> Drop for FastInFlightGuard<'_, T> {
-    fn drop(&mut self) {
-        if self.armed {
-            self.lock.lock().in_flight = false;
-        }
     }
 }
 
@@ -222,16 +204,27 @@ enum PublicationBackend<S: CordisService> {
     #[cfg(not(target_arch = "wasm32"))]
     Stabby {
         host: AbiHostContext,
+        instance: Arc<crate::sync_lock::FastMutex<Arc<S>>>,
         pub_id: crate::sync_lock::FastMutex<PublicationSlotState<u64>>,
-        _marker: PhantomData<S>,
     },
     Wasm {
-        resource: WasmContextResource,
         runtime: Arc<WasmPluginRuntime>,
+        instance: Arc<crate::sync_lock::FastMutex<Arc<S>>>,
         cb_id: crate::sync_lock::FastMutex<PublicationSlotState<u32>>,
-        _marker: PhantomData<S>,
     },
     _Phantom(PhantomData<S>),
+}
+
+fn codec_mask_to_priority_vec(mask: CodecMask) -> Vec<WireCodec> {
+    [
+        WireCodec::Rkyv,
+        WireCodec::Postcard,
+        WireCodec::Cbor,
+        WireCodec::Json,
+    ]
+    .into_iter()
+    .filter(|c| mask.contains(*c))
+    .collect()
 }
 
 /// Handle returned by [`Context::provide`] allowing atomic replacement (`set`)
@@ -301,43 +294,24 @@ impl<S: CordisService> ServicePublicationHandle<S> {
                 }
                 set_res
             }
-            PublicationBackend::Stabby { host, pub_id, .. } => {
-                let prev_id = pub_id.lock().begin_set()?;
-                let mut guard = FastInFlightGuard::new(pub_id);
-                if let Some(id) = prev_id {
-                    let _ = unpublish_stabby_service(host, id);
-                }
-                let new_id = publish_stabby_service(host, service)?;
-                let committed = pub_id.lock().commit_set(new_id);
-                guard.disarm();
-                if let Err(stale_id) = committed {
-                    let _ = unpublish_stabby_service(host, stale_id);
+            PublicationBackend::Stabby {
+                instance, pub_id, ..
+            } => {
+                let state = pub_id.lock();
+                if state.removed {
                     return Err(ServiceError::new("service publication was removed"));
                 }
+                *instance.lock() = Arc::new(service);
                 Ok(())
             }
             PublicationBackend::Wasm {
-                resource,
-                runtime,
-                cb_id,
-                ..
+                instance, cb_id, ..
             } => {
-                let prev_id = cb_id.lock().begin_set()?;
-                let mut guard = FastInFlightGuard::new(cb_id);
-                if let Some(old_id) = prev_id
-                    && let Some(reg) = runtime.take_service_registration(old_id)
-                {
-                    let _ = reg.unregister();
-                }
-                let next_id = publish_wasm_service(resource, runtime, service)?;
-                let committed = cb_id.lock().commit_set(next_id);
-                guard.disarm();
-                if let Err(stale_id) = committed {
-                    if let Some(reg) = runtime.take_service_registration(stale_id) {
-                        let _ = reg.unregister();
-                    }
+                let state = cb_id.lock();
+                if state.removed {
                     return Err(ServiceError::new("service publication was removed"));
                 }
+                *instance.lock() = Arc::new(service);
                 Ok(())
             }
             PublicationBackend::_Phantom(_) => unreachable!(),
@@ -349,43 +323,24 @@ impl<S: CordisService> ServicePublicationHandle<S> {
     pub fn set(&self, service: S) -> Result<(), ServiceError> {
         match &self.backend {
             #[cfg(not(target_arch = "wasm32"))]
-            PublicationBackend::Stabby { host, pub_id, .. } => {
-                let prev_id = pub_id.lock().begin_set()?;
-                let mut guard = FastInFlightGuard::new(pub_id);
-                if let Some(id) = prev_id {
-                    let _ = unpublish_stabby_service(host, id);
-                }
-                let new_id = publish_stabby_service(host, service)?;
-                let committed = pub_id.lock().commit_set(new_id);
-                guard.disarm();
-                if let Err(stale_id) = committed {
-                    let _ = unpublish_stabby_service(host, stale_id);
+            PublicationBackend::Stabby {
+                instance, pub_id, ..
+            } => {
+                let state = pub_id.lock();
+                if state.removed {
                     return Err(ServiceError::new("service publication was removed"));
                 }
+                *instance.lock() = Arc::new(service);
                 Ok(())
             }
             PublicationBackend::Wasm {
-                resource,
-                runtime,
-                cb_id,
-                ..
+                instance, cb_id, ..
             } => {
-                let prev_id = cb_id.lock().begin_set()?;
-                let mut guard = FastInFlightGuard::new(cb_id);
-                if let Some(old_id) = prev_id
-                    && let Some(reg) = runtime.take_service_registration(old_id)
-                {
-                    let _ = reg.unregister();
-                }
-                let next_id = publish_wasm_service(resource, runtime, service)?;
-                let committed = cb_id.lock().commit_set(next_id);
-                guard.disarm();
-                if let Err(stale_id) = committed {
-                    if let Some(reg) = runtime.take_service_registration(stale_id) {
-                        let _ = reg.unregister();
-                    }
+                let state = cb_id.lock();
+                if state.removed {
                     return Err(ServiceError::new("service publication was removed"));
                 }
+                *instance.lock() = Arc::new(service);
                 Ok(())
             }
             PublicationBackend::_Phantom(_) => unreachable!(),
@@ -511,7 +466,22 @@ pub struct ScopeHandle {
     _inner: Arc<ScopeBackend>,
 }
 
+impl core::fmt::Debug for ScopeHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ScopeHandle").finish_non_exhaustive()
+    }
+}
+
 impl ScopeHandle {
+    /// Wraps a `cordis_core::Scope` on `host-static` builds.
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn from_core(scope: cordis_core::Scope) -> Self {
+        Self {
+            _inner: Arc::new(ScopeBackend::Static(scope)),
+        }
+    }
+
     /// Returns the underlying `cordis_core::Scope` if this is a static host scope.
     #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
     #[must_use]
@@ -543,7 +513,12 @@ impl Drop for ScopeBackend {
 #[cfg(not(target_arch = "wasm32"))]
 enum TaskCancel {
     #[cfg(feature = "host-static")]
-    Tokio(tokio::task::AbortHandle),
+    Tokio {
+        abort: tokio::task::AbortHandle,
+        effect_reg: Arc<
+            crate::sync_lock::FastMutex<Option<cordis_core::effect::EffectRegistration>>,
+        >,
+    },
     Stabby {
         flag: Arc<AtomicBool>,
         notify: Arc<tokio::sync::Notify>,
@@ -573,7 +548,12 @@ impl<T> TaskHandle<T> {
     pub fn abort(&self) {
         match &self.cancel {
             #[cfg(feature = "host-static")]
-            TaskCancel::Tokio(handle) => handle.abort(),
+            TaskCancel::Tokio { abort, effect_reg } => {
+                abort.abort();
+                if let Some(reg) = effect_reg.lock().take() {
+                    reg.disarm();
+                }
+            }
             TaskCancel::Stabby { flag, notify } => {
                 flag.store(true, Ordering::Release);
                 notify.notify_waiters();
@@ -640,13 +620,28 @@ impl PortableTransport for StaticBridgePortableTransport {
     fn negotiate_codec(
         &self,
         service_name: &str,
+        contract_fingerprint: ContractFingerprint,
+    ) -> PluginResult<WireCodec> {
+        self.negotiate_codec_with_mask(service_name, contract_fingerprint, CodecMask::ALL)
+    }
+
+    fn negotiate_codec_with_mask(
+        &self,
+        service_name: &str,
         _contract_fingerprint: ContractFingerprint,
+        local_codecs: CodecMask,
     ) -> PluginResult<WireCodec> {
         let remote = self
             .bridge
             .ops()
             .portable_service_codec_mask(&self.ctx, service_name);
-        select_event_codec(CodecMask::ALL, remote).ok_or_else(|| {
+        if remote == CodecMask::EMPTY {
+            return Err(PluginError::with_status(
+                AbiStatusCode::NotFound,
+                format!("service `{service_name}` not found"),
+            ));
+        }
+        select_event_codec(local_codecs, remote).ok_or_else(|| {
             PluginError::with_status(
                 AbiStatusCode::CodecUnsupported,
                 format!("no mutually supported wire codec for service `{service_name}`"),
@@ -709,7 +704,16 @@ impl PortableTransport for StabbyPortableTransport {
     fn negotiate_codec(
         &self,
         service_name: &str,
+        contract_fingerprint: ContractFingerprint,
+    ) -> PluginResult<WireCodec> {
+        self.negotiate_codec_with_mask(service_name, contract_fingerprint, CodecMask::ALL)
+    }
+
+    fn negotiate_codec_with_mask(
+        &self,
+        service_name: &str,
         _contract_fingerprint: ContractFingerprint,
+        local_codecs: CodecMask,
     ) -> PluginResult<WireCodec> {
         if self.host.is_null() {
             return Err(PluginError::with_status(
@@ -720,7 +724,13 @@ impl PortableTransport for StabbyPortableTransport {
         // SAFETY: Non-null `self.host.vtable()` points to a valid `'static` `AbiHostVtable`.
         let vt = unsafe { &*self.host.vtable() };
         let remote = (vt.portable_service_codec_mask)(self.host.host_data(), AbiStr::from(service_name));
-        select_event_codec(CodecMask::ALL, remote).ok_or_else(|| {
+        if remote == CodecMask::EMPTY {
+            return Err(PluginError::with_status(
+                AbiStatusCode::NotFound,
+                format!("service `{service_name}` not found"),
+            ));
+        }
+        select_event_codec(local_codecs, remote).ok_or_else(|| {
             PluginError::with_status(
                 AbiStatusCode::CodecUnsupported,
                 format!("no mutually supported wire codec for service `{service_name}`"),
@@ -735,6 +745,7 @@ impl PortableTransport for StabbyPortableTransport {
 
 struct WasmPortableTransport {
     resource: WasmContextResource,
+    runtime: Arc<WasmPluginRuntime>,
 }
 
 impl PortableTransport for WasmPortableTransport {
@@ -761,16 +772,34 @@ impl PortableTransport for WasmPortableTransport {
         service_name: &str,
         contract_fingerprint: ContractFingerprint,
     ) -> PluginResult<WireCodec> {
+        self.negotiate_codec_with_mask(service_name, contract_fingerprint, CodecMask::ALL)
+    }
+
+    fn negotiate_codec_with_mask(
+        &self,
+        service_name: &str,
+        contract_fingerprint: ContractFingerprint,
+        local_codecs: CodecMask,
+    ) -> PluginResult<WireCodec> {
+        let preferred = codec_mask_to_priority_vec(local_codecs);
+        if preferred.is_empty() {
+            return Err(PluginError::with_status(
+                AbiStatusCode::CodecUnsupported,
+                format!("client declared empty codec mask for service `{service_name}`"),
+            ));
+        }
         self.resource.ops().negotiate_service_codec(
             service_name,
             contract_fingerprint,
-            &[
-                WireCodec::Rkyv,
-                WireCodec::Postcard,
-                WireCodec::Cbor,
-                WireCodec::Json,
-            ],
+            &preferred,
         )
+    }
+
+    fn host_context(&self) -> Option<Context> {
+        Some(Context::from_wasm(
+            self.resource.clone(),
+            Arc::clone(&self.runtime),
+        ))
     }
 }
 
@@ -778,7 +807,7 @@ impl PortableTransport for WasmPortableTransport {
 // Stabby & Wasm service publish helpers
 // ---------------------------------------------------------------------------
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
 fn build_portable_dispatch_parts<S: CordisService>(
     svc_arc: &Arc<S>,
     ctx: Context,
@@ -806,6 +835,17 @@ fn build_portable_dispatch_parts<S: CordisService>(
             }
             // SAFETY: `state` was allocated via `AbiOwnedPtr::new(PortableState { ... })`.
             let st = unsafe { &*(state as *const PortableState) };
+            if !st.dispatch.codec_mask().contains(codec) {
+                return cordis_plugin_abi::future::AbiFuture::err(
+                    cordis_plugin_abi::v1::AbiError::new(
+                        AbiStatusCode::CodecUnsupported,
+                        AbiStr::from_str_slice(AbiStatusCode::CodecUnsupported.default_code()),
+                        AbiStr::from(format!(
+                            "wire codec `{codec:?}` is not allowed by this service"
+                        )),
+                    ),
+                );
+            }
             let caller = st.ctx.capture_caller_context();
             let fut = st.dispatch.dispatch_portable_with_ctx(
                 Some(&st.ctx),
@@ -876,16 +916,126 @@ fn build_portable_dispatch_parts<S: CordisService>(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn build_swappable_portable_dispatch_parts<S: CordisService>(
+    instance: &Arc<crate::sync_lock::FastMutex<Arc<S>>>,
+    ctx: Context,
+) -> (
+    CodecMask,
+    AbiOwnedPtr,
+    Option<cordis_plugin_abi::stabby_v1::PortableDispatchFn>,
+) {
+    struct PortableState {
+        ctx: Context,
+        dispatch: Arc<dyn PortableDispatch>,
+    }
+
+    extern "C" fn dispatch_trampoline(
+        state: *mut core::ffi::c_void,
+        method: AbiStr,
+        codec: WireCodec,
+        payload: AbiBytes,
+    ) -> cordis_plugin_abi::future::AbiFuture<AbiEnvelope> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if state.is_null() {
+                return cordis_plugin_abi::future::AbiFuture::err(
+                    cordis_plugin_abi::v1::AbiError::invalid_arg("null portable service state"),
+                );
+            }
+            // SAFETY: `state` was allocated via `AbiOwnedPtr::new(PortableState { ... })`.
+            let st = unsafe { &*(state as *const PortableState) };
+            if !st.dispatch.codec_mask().contains(codec) {
+                return cordis_plugin_abi::future::AbiFuture::err(
+                    cordis_plugin_abi::v1::AbiError::new(
+                        AbiStatusCode::CodecUnsupported,
+                        AbiStr::from_str_slice(AbiStatusCode::CodecUnsupported.default_code()),
+                        AbiStr::from(format!(
+                            "wire codec `{codec:?}` is not allowed by this service"
+                        )),
+                    ),
+                );
+            }
+            let caller = st.ctx.capture_caller_context();
+            let fut = st.dispatch.dispatch_portable_with_ctx(
+                Some(&st.ctx),
+                method.as_str().to_owned(),
+                codec,
+                payload,
+            );
+            cordis_plugin_abi::future::AbiFuture::new(async move {
+                let outcome = match caller {
+                    Some(c) => crate::permissions::with_caller_context(c, fut).await,
+                    None => fut.await,
+                };
+                match outcome {
+                    Ok(bytes) => AbiOutcome::Ok(AbiEnvelope::new(codec, bytes)),
+                    Err(err) => AbiOutcome::Err(err.to_abi_error()),
+                }
+            })
+        })) {
+            Ok(fut) => fut,
+            Err(payload) => {
+                let msg = cordis_plugin_abi::future::normalize_and_drop_panic(payload);
+                cordis_plugin_abi::future::AbiFuture::panicked(msg)
+            }
+        }
+    }
+
+    let current = Arc::clone(&*instance.lock());
+    if let Some(disp) = current.as_portable_dispatch() {
+        let mask = disp.codec_mask();
+        struct SwappableArcDispatch<T: CordisService>(Arc<crate::sync_lock::FastMutex<Arc<T>>>);
+        impl<T: CordisService> PortableDispatch for SwappableArcDispatch<T> {
+            fn codec_mask(&self) -> CodecMask {
+                T::PORTABLE_CODECS
+            }
+            fn dispatch_portable(
+                &self,
+                method: String,
+                codec: WireCodec,
+                payload: AbiBytes,
+            ) -> BoxFuture<'static, PluginResult<AbiBytes>> {
+                self.dispatch_portable_with_ctx(None, method, codec, payload)
+            }
+            fn dispatch_portable_with_ctx(
+                &self,
+                ctx: Option<&Context>,
+                method: String,
+                codec: WireCodec,
+                payload: AbiBytes,
+            ) -> BoxFuture<'static, PluginResult<AbiBytes>> {
+                let svc = Arc::clone(&*self.0.lock());
+                match svc.as_portable_dispatch() {
+                    Some(d) => d.dispatch_portable_with_ctx(ctx, method, codec, payload),
+                    None => Box::pin(async {
+                        Err(PluginError::with_status(
+                            AbiStatusCode::Unavailable,
+                            "service does not support portable dispatch",
+                        ))
+                    }),
+                }
+            }
+        }
+        let st = PortableState {
+            ctx,
+            dispatch: Arc::new(SwappableArcDispatch(Arc::clone(instance))),
+        };
+        (mask, AbiOwnedPtr::new(st), Some(dispatch_trampoline as _))
+    } else {
+        (CodecMask::EMPTY, AbiOwnedPtr::null(), None)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn publish_stabby_service<S: CordisService>(
     host: &AbiHostContext,
-    service: S,
+    instance: &Arc<crate::sync_lock::FastMutex<Arc<S>>>,
 ) -> Result<u64, ServiceError> {
     if host.is_null() {
         return Err(ServiceError::new("null AbiHostContext"));
     }
 
-    let svc_arc = Arc::new(service);
-    let (portable_mask, portable_state, portable_fn) = build_portable_dispatch_parts(&svc_arc, Context::from_stabby(host.clone()));
+    let (portable_mask, portable_state, portable_fn) =
+        build_swappable_portable_dispatch_parts(instance, Context::from_stabby(host.clone()));
 
     if portable_fn.is_none() {
         return Err(ServiceError::new(format!(
@@ -908,7 +1058,7 @@ fn publish_stabby_service<S: CordisService>(
         portable_fn,
     ) {
         AbiOutcome::Ok(pub_id) => Ok(pub_id),
-        AbiOutcome::Err(err) => Err(ServiceError::new(err.message.as_str())),
+        AbiOutcome::Err(err) => Err(ServiceError::from_abi_error(S::SERVICE_NAME, err)),
         AbiOutcome::Panicked(diag) => Err(ServiceError::new(format!(
             "host provide_service panicked: {}",
             diag.as_str()
@@ -925,7 +1075,7 @@ fn unpublish_stabby_service(host: &AbiHostContext, pub_id: u64) -> Result<(), Se
     let vt = unsafe { &*host.vtable() };
     match (vt.unpublish_service)(host.host_data(), pub_id) {
         AbiOutcome::Ok(()) => Ok(()),
-        AbiOutcome::Err(err) => Err(ServiceError::new(err.message.as_str())),
+        AbiOutcome::Err(err) => Err(ServiceError::from_abi_error("", err)),
         AbiOutcome::Panicked(diag) => Err(ServiceError::new(format!(
             "host unpublish_service panicked: {}",
             diag.as_str()
@@ -936,19 +1086,29 @@ fn unpublish_stabby_service(host: &AbiHostContext, pub_id: u64) -> Result<(), Se
 fn publish_wasm_service<S: CordisService>(
     resource: &WasmContextResource,
     runtime: &Arc<WasmPluginRuntime>,
-    service: S,
+    instance: &Arc<crate::sync_lock::FastMutex<Arc<S>>>,
 ) -> Result<u32, ServiceError> {
-    let svc_arc = Arc::new(service);
-    if svc_arc.as_portable_dispatch().is_none() {
+    if instance.lock().as_portable_dispatch().is_none() {
         return Err(ServiceError::new(format!(
             "service `{}` must be marked `#[cordis_service(portable)]` for Wasm publication",
             S::SERVICE_NAME
         )));
     }
-    let handler_arc = Arc::clone(&svc_arc);
+    let handler_slot = Arc::clone(instance);
     let weak_runtime = Arc::downgrade(runtime);
     let ctx_resource = resource.clone();
     let cb_id = runtime.register_service(Arc::new(move |method, codec, payload| {
+        if !S::PORTABLE_CODECS.contains(codec) {
+            return Box::pin(async move {
+                Err(PluginError::with_status(
+                    AbiStatusCode::CodecUnsupported,
+                    format!(
+                        "wire codec `{codec:?}` is not allowed by service `{}`",
+                        S::SERVICE_NAME
+                    ),
+                ))
+            });
+        }
         let Some(rt) = weak_runtime.upgrade() else {
             return Box::pin(async {
                 Err(PluginError::with_status(
@@ -959,8 +1119,20 @@ fn publish_wasm_service<S: CordisService>(
         };
         let wasm_ctx = Context::from_wasm(ctx_resource.clone(), rt);
         let caller = wasm_ctx.capture_caller_context();
-        match handler_arc.as_portable_dispatch() {
+        let svc = Arc::clone(&*handler_slot.lock());
+        match svc.as_portable_dispatch() {
             Some(d) => {
+                if !d.codec_mask().contains(codec) {
+                    return Box::pin(async move {
+                        Err(PluginError::with_status(
+                            AbiStatusCode::CodecUnsupported,
+                            format!(
+                                "wire codec `{codec:?}` is not allowed by service `{}`",
+                                S::SERVICE_NAME
+                            ),
+                        ))
+                    });
+                }
                 let fut = d.dispatch_portable_with_ctx(Some(&wasm_ctx), method, codec, payload);
                 match caller {
                     Some(c) => Box::pin(crate::permissions::with_caller_context(c, fut)),
@@ -987,7 +1159,7 @@ fn publish_wasm_service<S: CordisService>(
         }
         Err(err) => {
             runtime.unregister_service(cb_id);
-            Err(ServiceError::new(err.to_string()))
+            Err(ServiceError::from_plugin_error(S::SERVICE_NAME, err))
         }
     }
 }
@@ -1052,10 +1224,7 @@ pub struct EventSubscription {
 }
 
 impl EventSubscription {
-    /// Unsubscribes this listener early when supported by the active backend.
-    ///
-    /// On Stabby `cdylib` contexts, listeners are bound to the plugin Fiber
-    /// generation and automatically released on Fiber disposal.
+    /// Unsubscribes this listener early across Static, Stabby `cdylib`, and Wasm contexts.
     pub fn unsubscribe(&self) -> Result<(), EventError> {
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
@@ -1079,7 +1248,7 @@ impl EventSubscription {
                         AbiOutcome::Ok(()) => {}
                         AbiOutcome::Err(e) => {
                             let e = e.ensure_host_owned();
-                            return Err(EventError::new(e.message.as_str()));
+                            return Err(EventError::from_abi_error("", e));
                         }
                         AbiOutcome::Panicked(diag) => {
                             let diag = diag.ensure_host_owned();
@@ -1292,6 +1461,22 @@ impl Context {
         }
     }
 
+    pub(crate) fn wasm_runtime(&self) -> Option<&Arc<WasmPluginRuntime>> {
+        match &self.backend {
+            ContextBackend::Wasm { runtime, .. } => Some(runtime),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
+    pub(crate) fn wasm_parts(&self) -> Option<(&WasmContextResource, &Arc<WasmPluginRuntime>)> {
+        match &self.backend {
+            ContextBackend::Wasm { resource, runtime } => Some((resource, runtime)),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Services
     // -----------------------------------------------------------------------
@@ -1314,23 +1499,24 @@ impl Context {
                 })
             }
             ContextBackend::Stabby(host) => {
-                let pub_id = publish_stabby_service(host, service)?;
+                let instance = Arc::new(crate::sync_lock::FastMutex::new(Arc::new(service)));
+                let pub_id = publish_stabby_service(host, &instance)?;
                 Ok(ServicePublicationHandle {
                     backend: PublicationBackend::Stabby {
                         host: host.clone(),
+                        instance,
                         pub_id: crate::sync_lock::FastMutex::new(PublicationSlotState::new(pub_id)),
-                        _marker: PhantomData,
                     },
                 })
             }
             ContextBackend::Wasm { resource, runtime } => {
-                let cb_id = publish_wasm_service(resource, runtime, service)?;
+                let instance = Arc::new(crate::sync_lock::FastMutex::new(Arc::new(service)));
+                let cb_id = publish_wasm_service(resource, runtime, &instance)?;
                 Ok(ServicePublicationHandle {
                     backend: PublicationBackend::Wasm {
-                        resource: resource.clone(),
                         runtime: Arc::clone(runtime),
+                        instance,
                         cb_id: crate::sync_lock::FastMutex::new(PublicationSlotState::new(cb_id)),
-                        _marker: PhantomData,
                     },
                 })
             }
@@ -1346,23 +1532,24 @@ impl Context {
         match &self.backend {
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {
-                let pub_id = publish_stabby_service(host, service)?;
+                let instance = Arc::new(crate::sync_lock::FastMutex::new(Arc::new(service)));
+                let pub_id = publish_stabby_service(host, &instance)?;
                 Ok(ServicePublicationHandle {
                     backend: PublicationBackend::Stabby {
                         host: host.clone(),
+                        instance,
                         pub_id: crate::sync_lock::FastMutex::new(PublicationSlotState::new(pub_id)),
-                        _marker: PhantomData,
                     },
                 })
             }
             ContextBackend::Wasm { resource, runtime } => {
-                let cb_id = publish_wasm_service(resource, runtime, service)?;
+                let instance = Arc::new(crate::sync_lock::FastMutex::new(Arc::new(service)));
+                let cb_id = publish_wasm_service(resource, runtime, &instance)?;
                 Ok(ServicePublicationHandle {
                     backend: PublicationBackend::Wasm {
-                        resource: resource.clone(),
                         runtime: Arc::clone(runtime),
+                        instance,
                         cb_id: crate::sync_lock::FastMutex::new(PublicationSlotState::new(cb_id)),
-                        _marker: PhantomData,
                     },
                 })
             }
@@ -1378,23 +1565,41 @@ impl Context {
                 Err(static_err) => {
                     if let Ok(bridge) =
                         ctx.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
-                        && bridge.ops().portable_service_codec_mask(ctx, S::SERVICE_NAME)
-                            != CodecMask::EMPTY
                     {
-                        let transport: Arc<dyn PortableTransport> =
-                            Arc::new(StaticBridgePortableTransport {
-                                ctx: ctx.clone(),
-                                bridge,
-                            });
-                        if let Some(facade) = S::from_portable(transport) {
-                            return Ok(facade);
+                        let remote = bridge
+                            .ops()
+                            .portable_service_codec_mask(ctx, S::SERVICE_NAME);
+                        if remote != CodecMask::EMPTY {
+                            if select_event_codec(S::PORTABLE_CODECS, remote).is_none() {
+                                return Err(ServiceError::CodecUnsupported {
+                                    service: S::SERVICE_NAME.to_owned(),
+                                    detail: "no mutually supported wire codec".to_owned(),
+                                });
+                            }
+                            let transport: Arc<dyn PortableTransport> =
+                                Arc::new(StaticBridgePortableTransport {
+                                    ctx: ctx.clone(),
+                                    bridge,
+                                });
+                            if let Some(facade) = S::from_portable(transport) {
+                                return Ok(facade);
+                            }
                         }
                     }
-                    Err(ServiceError::new(static_err.to_string()))
+                    match static_err {
+                        cordis_core::service::ServiceLookupError::Unavailable { .. } => {
+                            Err(ServiceError::NotFound {
+                                service: S::SERVICE_NAME.to_owned(),
+                            })
+                        }
+                        other => Err(ServiceError::new(other.to_string())),
+                    }
                 }
             },
             ContextBackend::Stabby(host) => self.resolve_stabby_service::<S>(host),
-            ContextBackend::Wasm { resource, .. } => self.resolve_wasm_service::<S>(resource),
+            ContextBackend::Wasm { resource, runtime } => {
+                self.resolve_wasm_service::<S>(resource, runtime)
+            }
         }
     }
 
@@ -1404,7 +1609,9 @@ impl Context {
         match &self.backend {
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => self.resolve_stabby_service::<S>(host),
-            ContextBackend::Wasm { resource, .. } => self.resolve_wasm_service::<S>(resource),
+            ContextBackend::Wasm { resource, runtime } => {
+                self.resolve_wasm_service::<S>(resource, runtime)
+            }
         }
     }
 
@@ -1415,6 +1622,23 @@ impl Context {
     ) -> Result<Arc<S>, ServiceError> {
         if host.is_null() {
             return Err(ServiceError::new("null AbiHostContext"));
+        }
+        // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+        let vt = unsafe { &*host.vtable() };
+        let remote = (vt.portable_service_codec_mask)(
+            host.host_data(),
+            AbiStr::from(S::SERVICE_NAME),
+        );
+        if remote == CodecMask::EMPTY {
+            return Err(ServiceError::NotFound {
+                service: S::SERVICE_NAME.to_owned(),
+            });
+        }
+        if select_event_codec(S::PORTABLE_CODECS, remote).is_none() {
+            return Err(ServiceError::CodecUnsupported {
+                service: S::SERVICE_NAME.to_owned(),
+                detail: "no mutually supported wire codec".to_owned(),
+            });
         }
         let transport: Arc<dyn PortableTransport> = Arc::new(StabbyPortableTransport {
             host: host.clone(),
@@ -1430,9 +1654,22 @@ impl Context {
     fn resolve_wasm_service<S: CordisService>(
         &self,
         resource: &WasmContextResource,
+        runtime: &Arc<WasmPluginRuntime>,
     ) -> Result<Arc<S>, ServiceError> {
+        let preferred = codec_mask_to_priority_vec(S::PORTABLE_CODECS);
+        if preferred.is_empty() {
+            return Err(ServiceError::CodecUnsupported {
+                service: S::SERVICE_NAME.to_owned(),
+                detail: "service declares no portable wire codecs".to_owned(),
+            });
+        }
+        resource
+            .ops()
+            .negotiate_service_codec(S::SERVICE_NAME, S::CONTRACT_FINGERPRINT, &preferred)
+            .map_err(|err| ServiceError::from_plugin_error(S::SERVICE_NAME, err))?;
         let transport: Arc<dyn PortableTransport> = Arc::new(WasmPortableTransport {
             resource: resource.clone(),
+            runtime: Arc::clone(runtime),
         });
         S::from_portable(transport).ok_or_else(|| {
             ServiceError::new(format!(
@@ -1605,8 +1842,25 @@ impl Context {
         match &self.backend {
             #[cfg(feature = "host-static")]
             ContextBackend::Static(ctx) => {
+                struct DisarmTaskEffectOnDrop(
+                    Arc<
+                        crate::sync_lock::FastMutex<
+                            Option<cordis_core::effect::EffectRegistration>,
+                        >,
+                    >,
+                );
+                impl Drop for DisarmTaskEffectOnDrop {
+                    fn drop(&mut self) {
+                        if let Some(reg) = self.0.lock().take() {
+                            reg.disarm();
+                        }
+                    }
+                }
+                let effect_reg = Arc::new(crate::sync_lock::FastMutex::new(None));
+                let effect_reg_in_task = Arc::clone(&effect_reg);
                 let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
                 let handle = tokio::spawn(async move {
+                    let _disarm = DisarmTaskEffectOnDrop(effect_reg_in_task);
                     if start_rx.await.is_err() {
                         return;
                     }
@@ -1614,18 +1868,22 @@ impl Context {
                     let _ = tx.send(Some(out));
                 });
                 let abort = handle.abort_handle();
-                if let Err(e) = ctx.effect(move || async move {
+                let reg = match ctx.effect(move || async move {
                     handle.abort();
                     let _ = handle.await;
                 }) {
-                    drop(start_tx);
-                    abort.abort();
-                    return Err(PluginError::new(e.to_string()));
-                }
+                    Ok(reg) => reg,
+                    Err(e) => {
+                        drop(start_tx);
+                        abort.abort();
+                        return Err(PluginError::new(e.to_string()));
+                    }
+                };
+                *effect_reg.lock() = Some(reg);
                 let _ = start_tx.send(());
                 Ok(TaskHandle {
                     rx,
-                    cancel: TaskCancel::Tokio(abort),
+                    cancel: TaskCancel::Tokio { abort, effect_reg },
                 })
             }
             ContextBackend::Stabby(host) => {
@@ -1742,10 +2000,12 @@ impl Context {
         E::Args: Clone,
     {
         match &self.backend {
-            ContextBackend::Static(ctx) => ctx
-                .emit::<E>(routing, args)
-                .await
-                .map_err(|e| EventError::new(e.to_string())),
+            ContextBackend::Static(ctx) => {
+                let core_routing = routing.to_core_routing()?;
+                ctx.emit::<E>(core_routing, args)
+                    .await
+                    .map_err(|e| EventError::new(e.to_string()))
+            }
             _ => Err(EventError::new(
                 "typed `Context::emit` requires a static host context; use `emit_portable` across FFI",
             )),
@@ -1764,10 +2024,12 @@ impl Context {
         E::Args: Clone,
     {
         match &self.backend {
-            ContextBackend::Static(ctx) => ctx
-                .query::<E>(routing, args)
-                .await
-                .map_err(|e| EventError::new(e.to_string())),
+            ContextBackend::Static(ctx) => {
+                let core_routing = routing.to_core_routing()?;
+                ctx.query::<E>(core_routing, args)
+                    .await
+                    .map_err(|e| EventError::new(e.to_string()))
+            }
             _ => Err(EventError::new(
                 "typed `Context::query` requires a static host context; use `query_portable` across FFI",
             )),
@@ -1789,10 +2051,12 @@ impl Context {
         Err: std::error::Error + Send + Sync + 'static,
     {
         match &self.backend {
-            ContextBackend::Static(ctx) => ctx
-                .waterfall::<E, F, Fut, Err>(routing, args, terminal)
-                .await
-                .map_err(|e| EventError::new(e.to_string())),
+            ContextBackend::Static(ctx) => {
+                let core_routing = routing.to_core_routing()?;
+                ctx.waterfall::<E, F, Fut, Err>(core_routing, args, terminal)
+                    .await
+                    .map_err(|e| EventError::new(e.to_string()))
+            }
             _ => Err(EventError::new(
                 "typed `Context::waterfall` requires a static host context; use `waterfall_portable` across FFI",
             )),
@@ -1812,10 +2076,7 @@ impl Context {
         T: Serialize
             + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
     {
-        #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
-        let scoped = matches!(routing, Routing::Scoped(_));
-        #[cfg(not(all(feature = "host-static", not(target_arch = "wasm32"))))]
-        let scoped = matches!(routing, Routing::Scoped);
+        let scoped = routing.is_scoped();
         let origin_tag = ORIGIN_TAG_SEQ.fetch_add(1, Ordering::Relaxed);
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
@@ -1826,9 +2087,10 @@ impl Context {
                     )
                     .unwrap_or(CodecMask::EMPTY);
                     let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
-                        EventError::new(format!(
-                            "no mutually supported wire codec for event `{event_name}`"
-                        ))
+                        EventError::CodecUnsupported {
+                            event: event_name.to_owned(),
+                            detail: "no mutually supported wire codec".to_owned(),
+                        }
                     })?;
                     let payload =
                         encode_portable(codec, args).map_err(|e| EventError::new(e.to_string()))?;
@@ -1837,7 +2099,8 @@ impl Context {
                         bytes: cordis_core::event::WireBytes::Shared(Arc::from(payload.as_slice())),
                         origin_tag: Some(origin_tag),
                     };
-                    match ctx.emit_wire(event_name, routing.clone(), wire).await {
+                    let core_routing = routing.to_core_routing()?;
+                    match ctx.emit_wire(event_name, core_routing, wire).await {
                         Ok(()) => return Ok(()),
                         Err(cordis_core::event::DispatchError::WireCodecUnsupported { .. })
                             if attempt == 0 =>
@@ -1847,7 +2110,7 @@ impl Context {
                         Err(e) => return Err(EventError::new(e.to_string())),
                     }
                 }
-                Err(EventError::new("event codec changed repeatedly"))
+                Err(EventError::CodecChanged { event: event_name.to_owned() })
             }
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {
@@ -1859,9 +2122,10 @@ impl Context {
                 for attempt in 0..2u8 {
                     let remote = (vt.event_codec_mask)(host.host_data(), AbiStr::from(event_name));
                     let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
-                        EventError::new(format!(
-                            "no mutually supported wire codec for event `{event_name}`"
-                        ))
+                        EventError::CodecUnsupported {
+                            event: event_name.to_owned(),
+                            detail: "no mutually supported wire codec".to_owned(),
+                        }
                     })?;
                     let payload = encode_portable(codec, args)
                         .map_err(|e| EventError::new(e.to_string()))?;
@@ -1881,7 +2145,7 @@ impl Context {
                         {
                             continue;
                         }
-                        AbiOutcome::Err(e) => return Err(EventError::new(e.message.as_str())),
+                        AbiOutcome::Err(e) => return Err(EventError::from_abi_error(event_name, e)),
                         AbiOutcome::Panicked(diag) => {
                             return Err(EventError::new(format!(
                                 "host emit_event panicked: {}",
@@ -1890,20 +2154,21 @@ impl Context {
                         }
                     }
                 }
-                Err(EventError::new("event codec changed repeatedly"))
+                Err(EventError::CodecChanged { event: event_name.to_owned() })
             }
             ContextBackend::Wasm { resource, .. } => {
                 let codec = select_event_codec(local_codecs, CodecMask::ALL).ok_or_else(|| {
-                    EventError::new(format!(
-                        "no mutually supported wire codec for event `{event_name}`"
-                    ))
+                    EventError::CodecUnsupported {
+                        event: event_name.to_owned(),
+                        detail: "no mutually supported wire codec".to_owned(),
+                    }
                 })?;
                 let payload =
                     encode_portable(codec, args).map_err(|e| EventError::new(e.to_string()))?;
                 resource
                     .ops()
                     .emit_event(event_name, scoped, codec, payload, Some(origin_tag))
-                    .map_err(|e| EventError::new(e.to_string()))
+                    .map_err(|e| EventError::from_plugin_error(event_name, e))
             }
         }
     }
@@ -1925,10 +2190,7 @@ impl Context {
                 rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
             > + rkyv::Deserialize<Out, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
     {
-        #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
-        let scoped = matches!(routing, Routing::Scoped(_));
-        #[cfg(not(all(feature = "host-static", not(target_arch = "wasm32"))))]
-        let scoped = matches!(routing, Routing::Scoped);
+        let scoped = routing.is_scoped();
         let origin_tag = ORIGIN_TAG_SEQ.fetch_add(1, Ordering::Relaxed);
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
@@ -1939,9 +2201,10 @@ impl Context {
                     )
                     .unwrap_or(CodecMask::EMPTY);
                     let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
-                        EventError::new(format!(
-                            "no mutually supported wire codec for event `{event_name}`"
-                        ))
+                        EventError::CodecUnsupported {
+                            event: event_name.to_owned(),
+                            detail: "no mutually supported wire codec".to_owned(),
+                        }
                     })?;
                     let payload =
                         encode_portable(codec, args).map_err(|e| EventError::new(e.to_string()))?;
@@ -1950,7 +2213,8 @@ impl Context {
                         bytes: cordis_core::event::WireBytes::Shared(Arc::from(payload.as_slice())),
                         origin_tag: Some(origin_tag),
                     };
-                    match ctx.query_wire(event_name, routing.clone(), wire).await {
+                    let core_routing = routing.to_core_routing()?;
+                    match ctx.query_wire(event_name, core_routing, wire).await {
                         Ok(QueryOutcome::Answer(resp)) => {
                             let resp_codec = WireCodec::try_from(resp.codec)
                                 .map_err(|_| EventError::new("invalid response wire codec"))?;
@@ -1968,7 +2232,7 @@ impl Context {
                         Err(e) => return Err(EventError::new(e.to_string())),
                     }
                 }
-                Err(EventError::new("event codec changed repeatedly"))
+                Err(EventError::CodecChanged { event: event_name.to_owned() })
             }
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {
@@ -1980,9 +2244,10 @@ impl Context {
                 for attempt in 0..2u8 {
                     let remote = (vt.event_codec_mask)(host.host_data(), AbiStr::from(event_name));
                     let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
-                        EventError::new(format!(
-                            "no mutually supported wire codec for event `{event_name}`"
-                        ))
+                        EventError::CodecUnsupported {
+                            event: event_name.to_owned(),
+                            detail: "no mutually supported wire codec".to_owned(),
+                        }
                     })?;
                     let payload = encode_portable(codec, args)
                         .map_err(|e| EventError::new(e.to_string()))?;
@@ -2009,7 +2274,7 @@ impl Context {
                         {
                             continue;
                         }
-                        AbiOutcome::Err(e) => return Err(EventError::new(e.message.as_str())),
+                        AbiOutcome::Err(e) => return Err(EventError::from_abi_error(event_name, e)),
                         AbiOutcome::Panicked(diag) => {
                             return Err(EventError::new(format!(
                                 "host query_event panicked: {}",
@@ -2018,20 +2283,21 @@ impl Context {
                         }
                     }
                 }
-                Err(EventError::new("event codec changed repeatedly"))
+                Err(EventError::CodecChanged { event: event_name.to_owned() })
             }
             ContextBackend::Wasm { resource, .. } => {
                 let codec = select_event_codec(local_codecs, CodecMask::ALL).ok_or_else(|| {
-                    EventError::new(format!(
-                        "no mutually supported wire codec for event `{event_name}`"
-                    ))
+                    EventError::CodecUnsupported {
+                        event: event_name.to_owned(),
+                        detail: "no mutually supported wire codec".to_owned(),
+                    }
                 })?;
                 let payload =
                     encode_portable(codec, args).map_err(|e| EventError::new(e.to_string()))?;
                 match resource
                     .ops()
                     .query_event(event_name, scoped, codec, payload, Some(origin_tag))
-                    .map_err(|e| EventError::new(e.to_string()))?
+                    .map_err(|e| EventError::from_plugin_error(event_name, e))?
                 {
                     Some((resp_codec, resp_bytes)) => {
                         let out: Out = decode_portable(resp_codec, &resp_bytes)
@@ -2064,10 +2330,7 @@ impl Context {
                 rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
             > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
     {
-        #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
-        let scoped = matches!(routing, Routing::Scoped(_));
-        #[cfg(not(all(feature = "host-static", not(target_arch = "wasm32"))))]
-        let scoped = matches!(routing, Routing::Scoped);
+        let scoped = routing.is_scoped();
         let origin_tag = ORIGIN_TAG_SEQ.fetch_add(1, Ordering::Relaxed);
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
@@ -2078,9 +2341,10 @@ impl Context {
                     )
                     .unwrap_or(CodecMask::EMPTY);
                     let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
-                        EventError::new(format!(
-                            "no mutually supported wire codec for event `{event_name}`"
-                        ))
+                        EventError::CodecUnsupported {
+                            event: event_name.to_owned(),
+                            detail: "no mutually supported wire codec".to_owned(),
+                        }
                     })?;
                     let payload =
                         encode_portable(codec, value).map_err(|e| EventError::new(e.to_string()))?;
@@ -2090,7 +2354,7 @@ impl Context {
                         origin_tag: Some(origin_tag),
                     };
                     match ctx
-                        .waterfall_wire(event_name, routing.clone(), wire, |w| async move {
+                        .waterfall_wire(event_name, routing.to_core_routing()?, wire, |w| async move {
                             Ok::<_, std::convert::Infallible>(w)
                         })
                         .await
@@ -2110,7 +2374,7 @@ impl Context {
                         Err(e) => return Err(EventError::new(e.to_string())),
                     }
                 }
-                Err(EventError::new("event codec changed repeatedly"))
+                Err(EventError::CodecChanged { event: event_name.to_owned() })
             }
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {
@@ -2122,9 +2386,10 @@ impl Context {
                 for attempt in 0..2u8 {
                     let remote = (vt.event_codec_mask)(host.host_data(), AbiStr::from(event_name));
                     let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
-                        EventError::new(format!(
-                            "no mutually supported wire codec for event `{event_name}`"
-                        ))
+                        EventError::CodecUnsupported {
+                            event: event_name.to_owned(),
+                            detail: "no mutually supported wire codec".to_owned(),
+                        }
                     })?;
                     let payload = encode_portable(codec, value)
                         .map_err(|e| EventError::new(e.to_string()))?;
@@ -2147,7 +2412,7 @@ impl Context {
                         {
                             continue;
                         }
-                        AbiOutcome::Err(e) => return Err(EventError::new(e.message.as_str())),
+                        AbiOutcome::Err(e) => return Err(EventError::from_abi_error(event_name, e)),
                         AbiOutcome::Panicked(diag) => {
                             return Err(EventError::new(format!(
                                 "host waterfall_event panicked: {}",
@@ -2156,20 +2421,21 @@ impl Context {
                         }
                     }
                 }
-                Err(EventError::new("event codec changed repeatedly"))
+                Err(EventError::CodecChanged { event: event_name.to_owned() })
             }
             ContextBackend::Wasm { resource, .. } => {
                 let codec = select_event_codec(local_codecs, CodecMask::ALL).ok_or_else(|| {
-                    EventError::new(format!(
-                        "no mutually supported wire codec for event `{event_name}`"
-                    ))
+                    EventError::CodecUnsupported {
+                        event: event_name.to_owned(),
+                        detail: "no mutually supported wire codec".to_owned(),
+                    }
                 })?;
                 let payload =
                     encode_portable(codec, value).map_err(|e| EventError::new(e.to_string()))?;
                 let (resp_codec, resp_bytes) = resource
                     .ops()
                     .waterfall_event(event_name, scoped, codec, payload, Some(origin_tag))
-                    .map_err(|e| EventError::new(e.to_string()))?;
+                    .map_err(|e| EventError::from_plugin_error(event_name, e))?;
                 decode_portable(resp_codec, &resp_bytes).map_err(|e| EventError::new(e.to_string()))
             }
         }
@@ -2797,7 +3063,13 @@ impl Context {
                         }
                     }
                 }
-                Ok(Self::from_core(ctx.with_service_realms(pairs).map_err(|e| PluginError::new(e.to_string()))?))
+                Ok(Self {
+                    backend: ContextBackend::Static(
+                        ctx.with_service_realms(pairs)
+                            .map_err(|e| PluginError::new(e.to_string()))?,
+                    ),
+                    container_dirs: self.container_dirs.clone(),
+                })
             }
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {
@@ -3098,8 +3370,19 @@ impl Context {
     pub fn log(&self, level: WasmLogLevel, target: &str, message: &str) {
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
-            ContextBackend::Static(_) => {
-                let _ = (level, target, message);
+            ContextBackend::Static(ctx) => {
+                let logger = ctx.logger();
+                let formatted = if target.is_empty() {
+                    message.to_owned()
+                } else {
+                    format!("[{target}] {message}")
+                };
+                match level {
+                    WasmLogLevel::Error => logger.error(&formatted),
+                    WasmLogLevel::Warn => logger.warn(&formatted),
+                    WasmLogLevel::Info => logger.info(&formatted),
+                    WasmLogLevel::Debug | WasmLogLevel::Trace => logger.debug(&formatted),
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {

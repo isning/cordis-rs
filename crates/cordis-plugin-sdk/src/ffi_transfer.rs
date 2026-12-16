@@ -310,7 +310,7 @@ impl<T> ServiceReturn for Result<T, ServiceError> {
 
     #[inline]
     fn into_result(self) -> PluginResult<<Self as ServiceReturn>::Ok> {
-        self.map_err(|e| PluginError::new(e.to_string()))
+        self.map_err(PluginError::from)
     }
 
     #[inline]
@@ -320,8 +320,6 @@ impl<T> ServiceReturn for Result<T, ServiceError> {
 
     #[inline]
     fn from_err(err: PluginError) -> Self {
-        Err(ServiceError::Internal {
-            detail: err.to_string(),
-        })
+        Err(ServiceError::from(err))
     }
 }

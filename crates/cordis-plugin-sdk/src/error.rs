@@ -256,7 +256,57 @@ impl From<PluginError> for ServiceError {
     }
 }
 
+impl From<AbiError> for ServiceError {
+    fn from(err: AbiError) -> Self {
+        Self::from(PluginError::from(err))
+    }
+}
+
+impl From<PluginError> for EventError {
+    fn from(err: PluginError) -> Self {
+        Self::from_plugin_error("", err)
+    }
+}
+
+impl From<AbiError> for EventError {
+    fn from(err: AbiError) -> Self {
+        Self::from_abi_error("", err)
+    }
+}
+
 impl ServiceError {
+    /// Constructs a structured [`ServiceError`] from a [`PluginError`],
+    /// preserving `NotFound`, `CodecUnsupported`, and `PermissionDenied`.
+    #[must_use]
+    pub fn from_plugin_error(service: &str, err: PluginError) -> Self {
+        match err.status_code() {
+            AbiStatusCode::NotFound => Self::NotFound {
+                service: if service.is_empty() {
+                    err.message
+                } else {
+                    service.to_owned()
+                },
+            },
+            AbiStatusCode::CodecUnsupported => Self::CodecUnsupported {
+                service: service.to_owned(),
+                detail: err.message,
+            },
+            AbiStatusCode::PermissionDenied => Self::PermissionDenied {
+                detail: err.message,
+            },
+            _ => Self::Internal {
+                detail: err.message,
+            },
+        }
+    }
+
+    /// Constructs a structured [`ServiceError`] from an [`AbiError`],
+    /// preserving `NotFound`, `CodecUnsupported`, and `PermissionDenied`.
+    #[must_use]
+    pub fn from_abi_error(service: &str, err: AbiError) -> Self {
+        Self::from_plugin_error(service, PluginError::from(err))
+    }
+
     /// Creates an internal [`ServiceError`].
     #[must_use]
     pub fn new(detail: impl Into<String>) -> Self {
@@ -267,6 +317,31 @@ impl ServiceError {
 }
 
 impl EventError {
+    /// Constructs a structured [`EventError`] from a [`PluginError`],
+    /// preserving `CodecUnsupported` and `CodecChanged`.
+    #[must_use]
+    pub fn from_plugin_error(event: &str, err: PluginError) -> Self {
+        match err.status_code() {
+            AbiStatusCode::CodecUnsupported => Self::CodecUnsupported {
+                event: event.to_owned(),
+                detail: err.message,
+            },
+            AbiStatusCode::CodecChanged => Self::CodecChanged {
+                event: event.to_owned(),
+            },
+            _ => Self::Dispatch {
+                detail: err.message,
+            },
+        }
+    }
+
+    /// Constructs a structured [`EventError`] from an [`AbiError`],
+    /// preserving `CodecUnsupported` and `CodecChanged`.
+    #[must_use]
+    pub fn from_abi_error(event: &str, err: AbiError) -> Self {
+        Self::from_plugin_error(event, PluginError::from(err))
+    }
+
     /// Creates a dispatch [`EventError`].
     #[must_use]
     pub fn new(detail: impl Into<String>) -> Self {
