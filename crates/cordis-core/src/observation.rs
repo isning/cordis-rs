@@ -13,7 +13,7 @@ use crate::service::{ServiceOccurrenceId, ServiceRealm};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Opaque Runtime-local correlation identity for one Service publication.
 #[derive(Clone)]
@@ -161,6 +161,11 @@ pub enum RuntimeObservation {
         previous: Option<ServicePublicationId>,
         /// Currently visible exact publication, if any.
         current: Option<ServicePublicationId>,
+        /// Published Portable contract and supported wire codec bitmask when
+        /// the currently visible occurrence exposes a Portable lane.
+        #[cfg(feature = "experimental-foreign")]
+        #[doc(hidden)]
+        portable: Option<(crate::service::PortableContract, crate::codec::WireCodecMask)>,
     },
     /// One exact Event listener occurrence registered or unregistered.
     #[non_exhaustive]
@@ -198,6 +203,21 @@ pub enum RuntimeObservation {
     },
 }
 
+impl RuntimeObservation {
+    /// Returns the published Portable contract and supported wire codec bitmask
+    /// when this is a [`RuntimeObservation::ServiceVisibility`] transition whose
+    /// currently visible occurrence exposes a Portable lane.
+    #[cfg(feature = "experimental-foreign")]
+    pub fn portable_descriptor(&self) -> Option<(&crate::service::PortableContract, crate::codec::WireCodecMask)> {
+        match self {
+            Self::ServiceVisibility { portable, .. } => {
+                portable.as_ref().map(|(contract, mask)| (contract, *mask))
+            }
+            _ => None,
+        }
+    }
+}
+
 pub(crate) type ObservationCallback = Arc<
     dyn Fn(
             crate::Context,
@@ -231,16 +251,20 @@ impl<T> RuntimeObserver for T where T: runtime_observer_sealed::Sealed {}
 pub(crate) struct ObservationHub {
     /// Private cleanup-key space only; never a delivery-order authority.
     next_id: AtomicU64,
+    observer_count: AtomicUsize,
     observers: parking_lot::Mutex<HashMap<u64, RegisteredObserver>>,
+    runtime: Arc<crate::runtime::RuntimeBinding>,
     #[cfg(test)]
     records: parking_lot::Mutex<Vec<RuntimeObservation>>,
 }
 
-impl Default for ObservationHub {
-    fn default() -> Self {
+impl ObservationHub {
+    pub(crate) fn new(runtime: Arc<crate::runtime::RuntimeBinding>) -> Self {
         Self {
             next_id: AtomicU64::new(0),
+            observer_count: AtomicUsize::new(0),
             observers: parking_lot::Mutex::new(HashMap::new()),
+            runtime,
             #[cfg(test)]
             records: parking_lot::Mutex::new(Vec::new()),
         }
@@ -253,11 +277,15 @@ struct ObserverPublish<'a> {
     callback: Option<RegisteredObserver>,
 }
 impl crate::gated::PublishStep for ObserverPublish<'_> {
+    type Output = ();
+    type Error = crate::gated::PublishRefused;
+
     fn publish(&mut self) -> std::result::Result<(), crate::gated::PublishRefused> {
         let mut observers = self.hub.observers.lock();
         match observers.entry(self.id) {
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert(self.callback.take().expect("observer publish runs once"));
+                self.hub.observer_count.fetch_add(1, Ordering::Release);
             }
             std::collections::hash_map::Entry::Occupied(_) => {
                 unreachable!("observer identities are fresh and never reused")
@@ -301,8 +329,33 @@ impl ObservationHub {
         Ok(())
     }
 
+    #[inline]
+    pub(crate) fn has_observers(&self) -> bool {
+        #[cfg(test)]
+        {
+            true
+        }
+        #[cfg(not(test))]
+        {
+            self.observer_count.load(Ordering::Relaxed) > 0
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn active_observer_count(&self) -> usize {
+        self.observer_count.load(Ordering::Acquire)
+    }
+
     fn remove(&self, id: u64) {
-        let removed = { self.observers.lock().remove(&id) };
+        let removed = {
+            let mut observers = self.observers.lock();
+            let removed = observers.remove(&id);
+            if removed.is_some() {
+                self.observer_count.fetch_sub(1, Ordering::Release);
+            }
+            removed
+        };
         // The callback may be the last Arc retaining arbitrary observer captures.
         // Destroy it only after observer bookkeeping synchronization is released.
         drop(removed);
@@ -312,18 +365,18 @@ impl ObservationHub {
         #[cfg(test)]
         self.records.lock().push(record.clone());
 
+        if self.observer_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let observers = self.observers.lock().values().cloned().collect::<Vec<_>>();
         if observers.is_empty() {
             return;
         }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
         for callback in observers {
             let record = record.clone();
             // The callback context was captured by the registration wrapper;
             // publication owns no source-operation completion dependency.
-            handle.spawn(async move {
+            self.runtime.spawn_observation(async move {
                 let outcome =
                     crate::contained::catch_contained(async move { callback(record).await }).await;
                 match outcome {
@@ -406,6 +459,11 @@ pub struct ServiceSnapshot {
     pub(crate) realm: ServiceRealm,
     pub(crate) provider: FiberId,
     pub(crate) visible: bool,
+    #[cfg(feature = "experimental-foreign")]
+    pub(crate) portable: Option<(crate::service::PortableContract, crate::codec::WireCodecMask)>,
+    #[cfg(not(feature = "experimental-foreign"))]
+    #[allow(dead_code)]
+    pub(crate) portable: (),
 }
 
 impl ServiceSnapshot {
@@ -428,6 +486,14 @@ impl ServiceSnapshot {
     /// Whether the occupied occurrence is currently lookup-visible.
     pub fn visible(&self) -> bool {
         self.visible
+    }
+    /// Returns the published Portable contract and supported wire codec bitmask
+    /// if this service occurrence exposes a Portable lane.
+    #[cfg(feature = "experimental-foreign")]
+    pub fn portable_descriptor(&self) -> Option<(&crate::service::PortableContract, crate::codec::WireCodecMask)> {
+        self.portable
+            .as_ref()
+            .map(|(contract, mask)| (contract, *mask))
     }
 }
 
@@ -917,5 +983,78 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    struct ObserverPlugin;
+    impl crate::Plugin for ObserverPlugin {
+        type Config = ();
+        type Input = ();
+        type PrepareError = std::convert::Infallible;
+        type ApplyError = std::convert::Infallible;
+        fn prepare(&self, (): ()) -> Result<(), Self::PrepareError> {
+            Ok(())
+        }
+        async fn apply(&self, ctx: Context, _: &()) -> Result<(), Self::ApplyError> {
+            ctx.observe_runtime(crate::event::observer_sync(|_, _| {
+                Ok::<_, std::convert::Infallible>(())
+            }))
+            .unwrap();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn observer_count_tracks_lifecycle_and_short_circuits_lock_when_zero() {
+        let ctx = Context::new();
+        assert_eq!(ctx.root.observations.active_observer_count(), 0);
+
+        // With zero observers, publish() must short-circuit without acquiring
+        // the `observers` Mutex (holding the lock proves no lock acquisition occurs).
+        {
+            let _held = ctx.root.observations.observers.lock();
+            ctx.root
+                .observations
+                .publish(RuntimeObservation::DispatchCompleted {
+                    operation: EventOperation::Emit,
+                    event: "zero-observer-fast-path",
+                    #[cfg(feature = "experimental-foreign")]
+                    runtime_event: "zero-observer-fast-path".to_owned(),
+                    routing: ObservationRouting::Unscoped,
+                    outcome: DispatchOutcomeKind::Completed,
+                });
+        }
+
+        let first = ctx
+            .spawn(crate::PreparedPlugin::from_input(ObserverPlugin, ()))
+            .await
+            .unwrap();
+        assert_eq!(ctx.root.observations.active_observer_count(), 1);
+
+        let second = ctx
+            .spawn(crate::PreparedPlugin::from_input(ObserverPlugin, ()))
+            .await
+            .unwrap();
+        assert_eq!(ctx.root.observations.active_observer_count(), 2);
+
+        first.dispose().await.unwrap();
+        assert_eq!(ctx.root.observations.active_observer_count(), 1);
+
+        second.dispose().await.unwrap();
+        assert_eq!(ctx.root.observations.active_observer_count(), 0);
+
+        // Short-circuit is restored once all observers are disposed.
+        {
+            let _held = ctx.root.observations.observers.lock();
+            ctx.root
+                .observations
+                .publish(RuntimeObservation::DispatchCompleted {
+                    operation: EventOperation::Emit,
+                    event: "zero-observer-restored",
+                    #[cfg(feature = "experimental-foreign")]
+                    runtime_event: "zero-observer-restored".to_owned(),
+                    routing: ObservationRouting::Unscoped,
+                    outcome: DispatchOutcomeKind::Completed,
+                });
+        }
     }
 }

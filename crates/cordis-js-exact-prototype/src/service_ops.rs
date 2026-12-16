@@ -13,6 +13,7 @@ pub(super) fn op_context_portable_resolve(
     #[bigint] instance: u64,
     #[serde] descriptor: PortableContractProjection,
 ) -> Result<PortableResolveProjection, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:call")?;
     let state = state.borrow_mut::<DomainState>();
     let context = state
         .foreign_contexts
@@ -63,13 +64,14 @@ pub(super) fn op_context_service_has(
     #[bigint] instance: u64,
     #[string] name: String,
     strict: bool,
-) -> i32 {
+) -> Result<i32, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:call")?;
     let state = state.borrow::<DomainState>();
     let Some(record) = state.foreign_contexts.get(&instance) else {
-        return -1;
+        return Ok(-1);
     };
     let name = ServiceName::new(name);
-    match record
+    Ok(match record
         .context
         .try_executor_local(&name, &service_contract())
         .and_then(|reference| reference.value())
@@ -87,7 +89,7 @@ pub(super) fn op_context_service_has(
         Ok(_) => -1,
         Err(ExecutorLocalLookupError::Unavailable { .. }) => 0,
         Err(_) => -1,
-    }
+    })
 }
 
 #[op2]
@@ -97,7 +99,8 @@ pub(super) fn op_context_service_get<'s>(
     #[bigint] instance: u64,
     #[string] name: String,
     strict: bool,
-) -> v8::Local<'s, v8::Value> {
+) -> Result<v8::Local<'s, v8::Value>, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:call")?;
     let state = state.borrow::<DomainState>();
     let value = state
         .foreign_contexts
@@ -114,10 +117,10 @@ pub(super) fn op_context_service_get<'s>(
             !strict
                 || service_value_provider_state(state, provider.owner) == Some(FiberState::Active)
         });
-    match value {
+    Ok(match value {
         Some(value) => v8::Local::new(scope, &value.value),
         None => v8::undefined(scope).into(),
-    }
+    })
 }
 
 #[op2]
@@ -126,11 +129,12 @@ pub(super) fn op_context_service_provide(
     #[bigint] instance: u64,
     #[string] name: String,
     #[scoped] value: v8::Global<v8::Value>,
-) -> i32 {
+) -> Result<i32, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:provide")?;
     let context = {
         let state = state.borrow::<DomainState>();
         let Some(record) = state.foreign_contexts.get(&instance) else {
-            return -1;
+            return Ok(-1);
         };
         record.context.clone()
     };
@@ -138,9 +142,9 @@ pub(super) fn op_context_service_provide(
     let contract = service_contract();
     let bound = match context.bind_executor_local_value(contract.clone()) {
         Ok(bound) => bound,
-        Err(_) => return -1,
+        Err(_) => return Ok(-1),
     };
-    match context.provide_executor_local(name, contract, bound.clone()) {
+    Ok(match context.provide_executor_local(name, contract, bound.clone()) {
         Ok(_publication) => {
             state.borrow_mut::<DomainState>().service_values.insert(
                 bound,
@@ -154,7 +158,7 @@ pub(super) fn op_context_service_provide(
         Err(ExecutorLocalPublishError::DuplicatePublication { .. }) => 1,
         Err(ExecutorLocalPublishError::ContractMismatch { .. }) => 2,
         Err(_) => -1,
-    }
+    })
 }
 
 #[op2]
@@ -163,11 +167,12 @@ pub(super) fn op_context_service_set(
     #[bigint] instance: u64,
     #[string] name: String,
     #[scoped] value: v8::Global<v8::Value>,
-) -> i32 {
+) -> Result<i32, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:provide")?;
     let context = {
         let state = state.borrow::<DomainState>();
         let Some(record) = state.foreign_contexts.get(&instance) else {
-            return -1;
+            return Ok(-1);
         };
         record.context.clone()
     };
@@ -175,9 +180,9 @@ pub(super) fn op_context_service_set(
     let contract = service_contract();
     let bound = match context.bind_executor_local_value(contract.clone()) {
         Ok(bound) => bound,
-        Err(_) => return -1,
+        Err(_) => return Ok(-1),
     };
-    match context.set_executor_local(name, contract, bound.clone()) {
+    Ok(match context.set_executor_local(name, contract, bound.clone()) {
         Ok(previous) => {
             let state = state.borrow_mut::<DomainState>();
             state.service_values.remove(&previous);
@@ -194,7 +199,7 @@ pub(super) fn op_context_service_set(
         Err(ExecutorLocalSetError::ForeignProvider { .. }) => 2,
         Err(ExecutorLocalSetError::ContractMismatch { .. }) => 3,
         Err(_) => -1,
-    }
+    })
 }
 
 #[op2]
@@ -203,7 +208,8 @@ pub(super) fn op_foreign_root_service_get<'s>(
     state: &mut OpState,
     root_projection: u32,
     #[string] name: String,
-) -> v8::Local<'s, v8::Value> {
+) -> Result<v8::Local<'s, v8::Value>, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:call")?;
     let state = state.borrow::<DomainState>();
     let name = ServiceName::new(name);
     let contract = service_contract();
@@ -219,10 +225,10 @@ pub(super) fn op_foreign_root_service_get<'s>(
                 .ok()
         })
         .and_then(|value| state.service_values.get(&value));
-    match value {
+    Ok(match value {
         Some(value) => v8::Local::new(scope, &value.value),
         None => v8::undefined(scope).into(),
-    }
+    })
 }
 
 #[op2(fast)]
@@ -231,16 +237,17 @@ pub(super) fn op_context_root_service_has(
     handle: u32,
     #[string] name: String,
     _strict: bool,
-) -> i32 {
+) -> Result<i32, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:call")?;
     let state = state.borrow::<DomainState>();
     let Some(record) = state.handles.get(&handle) else {
-        return -1;
+        return Ok(-1);
     };
     let Ok(context) = capture_foreign_context(&record.context) else {
-        return -1;
+        return Ok(-1);
     };
     let name = ServiceName::new(name);
-    match context
+    Ok(match context
         .try_executor_local(&name, &service_contract())
         .and_then(|reference| reference.value())
     {
@@ -248,7 +255,7 @@ pub(super) fn op_context_root_service_has(
         Ok(_) => -1,
         Err(ExecutorLocalLookupError::Unavailable { .. }) => 0,
         Err(_) => -1,
-    }
+    })
 }
 
 #[op2]
@@ -257,7 +264,8 @@ pub(super) fn op_context_root_service_get<'s>(
     state: &mut OpState,
     handle: u32,
     #[string] name: String,
-) -> v8::Local<'s, v8::Value> {
+) -> Result<v8::Local<'s, v8::Value>, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:call")?;
     let state = state.borrow::<DomainState>();
     let value = state
         .handles
@@ -270,10 +278,10 @@ pub(super) fn op_context_root_service_get<'s>(
                 .ok()
         })
         .and_then(|value| state.service_values.get(&value));
-    match value {
+    Ok(match value {
         Some(value) => v8::Local::new(scope, &value.value),
         None => v8::undefined(scope).into(),
-    }
+    })
 }
 
 #[op2]
@@ -282,25 +290,26 @@ pub(super) fn op_context_root_service_provide(
     handle: u32,
     #[string] name: String,
     #[scoped] value: v8::Global<v8::Value>,
-) -> u32 {
+) -> Result<u32, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:provide")?;
     let context = {
         let state = state.borrow::<DomainState>();
         let Some(record) = state.handles.get(&handle) else {
-            return 0;
+            return Ok(0);
         };
         let Ok(context) = capture_foreign_context(&record.context) else {
-            return 0;
+            return Ok(0);
         };
         context
     };
     let contract = service_contract();
     let Ok(bound) = context.bind_executor_local_value(contract.clone()) else {
-        return 0;
+        return Ok(0);
     };
     let Ok(publication) =
         context.provide_executor_local(ServiceName::new(name), contract, bound.clone())
     else {
-        return 0;
+        return Ok(0);
     };
     let state = state.borrow_mut::<DomainState>();
     state.next_root_service_publication = state
@@ -323,17 +332,21 @@ pub(super) fn op_context_root_service_provide(
             publication,
         },
     );
-    token
+    Ok(token)
 }
 
 #[op2(fast)]
-pub(super) fn op_context_root_service_remove(state: &mut OpState, token: u32) -> bool {
+pub(super) fn op_context_root_service_remove(
+    state: &mut OpState,
+    token: u32,
+) -> Result<bool, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:provide")?;
     let state = state.borrow_mut::<DomainState>();
     let Some(publication) = state.root_service_publications.remove(&token) else {
-        return false;
+        return Ok(false);
     };
     state.service_values.remove(&publication.value);
-    publication.publication.remove().is_ok()
+    Ok(publication.publication.remove().is_ok())
 }
 
 #[op2]
@@ -342,22 +355,23 @@ pub(super) fn op_context_root_service_set(
     handle: u32,
     #[string] name: String,
     #[scoped] value: v8::Global<v8::Value>,
-) -> i32 {
+) -> Result<i32, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:provide")?;
     let context = {
         let state = state.borrow::<DomainState>();
         let Some(record) = state.handles.get(&handle) else {
-            return -1;
+            return Ok(-1);
         };
         let Ok(context) = capture_foreign_context(&record.context) else {
-            return -1;
+            return Ok(-1);
         };
         context
     };
     let contract = service_contract();
     let Ok(bound) = context.bind_executor_local_value(contract.clone()) else {
-        return -1;
+        return Ok(-1);
     };
-    match context.set_executor_local(ServiceName::new(name), contract, bound.clone()) {
+    Ok(match context.set_executor_local(ServiceName::new(name), contract, bound.clone()) {
         Ok(previous) => {
             let state = state.borrow_mut::<DomainState>();
             state.service_values.remove(&previous);
@@ -381,5 +395,5 @@ pub(super) fn op_context_root_service_set(
         Err(ExecutorLocalSetError::ForeignProvider { .. }) => 2,
         Err(ExecutorLocalSetError::ContractMismatch { .. }) => 3,
         Err(_) => -1,
-    }
+    })
 }

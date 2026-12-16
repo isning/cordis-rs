@@ -4,8 +4,13 @@ error[E0599]: no associated function or constant named `default` found for struc
 4 |     let _ = Context::default();
   |                      ^^^^^^^ associated function or constant not found in `cordis_core::Context`
   |
-note: if you're trying to build a new `cordis_core::Context`, consider using `cordis_core::Context::new` which returns `cordis_core::Context`
+note: if you're trying to build a new `cordis_core::Context` consider using one of the following associated functions:
+      cordis_core::Context::new
+      cordis_core::Context::with_config
  --> src/context.rs
   |
   |     pub fn new() -> Self {
   |     ^^^^^^^^^^^^^^^^^^^^
+...
+  |     pub fn with_config(config: RootConfig) -> Self {
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

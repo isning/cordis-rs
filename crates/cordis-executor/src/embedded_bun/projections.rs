@@ -1,4 +1,4 @@
-use super::child::{self, BunChild, ChildExecutor};
+use super::child::{self, ActivationStatus, BunChild, ChildExecutor};
 use crate::{
     ForeignContext, ForeignHandleError, ForeignMixinError, ForeignMixinRegistration, ForeignPlugin,
 };
@@ -19,6 +19,8 @@ use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::ffi::{CStr, CString, c_char};
+use std::num::NonZeroU32;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -52,6 +54,103 @@ pub enum ProjectionError {
     Core(#[from] ForeignHandleError),
 }
 
+#[inline]
+fn ffi_guard<R>(fallback: R, f: impl FnOnce() -> R) -> R {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+#[inline]
+unsafe fn cstr_from_nullable<'a>(ptr: *const c_char) -> Option<&'a CStr> {
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: Caller guarantees non-null pointers reference valid NUL-terminated C strings.
+        Some(unsafe { CStr::from_ptr(ptr) })
+    }
+}
+
+struct FiberIdTable {
+    map: HashMap<FiberId, u32>,
+    next_id: Option<NonZeroU32>,
+}
+
+impl Default for FiberIdTable {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            next_id: Some(NonZeroU32::MIN),
+        }
+    }
+}
+
+impl FiberIdTable {
+    fn get(&self, fiber: &FiberId) -> Option<u32> {
+        self.map.get(fiber).copied()
+    }
+
+    fn remove(&mut self, fiber: &FiberId) -> Option<u32> {
+        self.map.remove(fiber)
+    }
+
+    /// Atomically resolves or assigns monotonically increasing non-zero IDs for
+    /// `(root, fiber)` without reusing previously reclaimed IDs or partially
+    /// mutating the table on exhaustion.
+    fn identify_pair(
+        &mut self,
+        root: &FiberId,
+        fiber: &FiberId,
+    ) -> Result<(u32, u32), ProjectionError> {
+        let existing_root = self.map.get(root).copied();
+        let existing_fiber = self.map.get(fiber).copied();
+        let same = root == fiber;
+        let needed = match (existing_root, existing_fiber) {
+            (Some(_), Some(_)) => 0,
+            (None, None) if same => 1,
+            (None, None) => 2,
+            (None, Some(_)) | (Some(_), None) => 1,
+        };
+        let (alloc1, alloc2, next_after) = match needed {
+            0 => (None, None, self.next_id),
+            1 => {
+                let id1 = self.next_id.ok_or(ProjectionError::Exhausted)?;
+                (Some(id1.get()), None, id1.checked_add(1))
+            }
+            2 => {
+                let id1 = self.next_id.ok_or(ProjectionError::Exhausted)?;
+                let id2 = id1.checked_add(1).ok_or(ProjectionError::Exhausted)?;
+                (Some(id1.get()), Some(id2.get()), id2.checked_add(1))
+            }
+            _ => unreachable!(),
+        };
+        self.next_id = next_after;
+        let root_id = match existing_root {
+            Some(id) => id,
+            None => {
+                let id = alloc1.expect("pre-allocated id1");
+                self.map.insert(root.clone(), id);
+                id
+            }
+        };
+        let fiber_id = if same {
+            root_id
+        } else {
+            match existing_fiber {
+                Some(id) => id,
+                None => {
+                    let id = if existing_root.is_none() {
+                        alloc2.expect("pre-allocated id2")
+                    } else {
+                        alloc1.expect("pre-allocated id1")
+                    };
+                    self.map.insert(fiber.clone(), id);
+                    id
+                }
+            }
+        };
+        Ok((root_id, fiber_id))
+    }
+}
+
 /// Core Context projections belonging to one Bun Worker.
 ///
 /// The host binds the table once during trusted Worker bootstrap. Rust owns
@@ -62,7 +161,7 @@ pub struct WorkerProjections {
     interrupted: AtomicBool,
     portable_domain: OnceLock<cordis_core::__internal::PortableExecutionDomain>,
     contexts: Mutex<HashMap<i32, ProjectedContext>>,
-    fiber_ids: Mutex<HashMap<FiberId, u32>>,
+    fiber_ids: Mutex<FiberIdTable>,
     services: Mutex<HashMap<ExecutorLocalValue, (i32, i32)>>,
     effect_dispatch: Mutex<EffectDispatch>,
     effects: Mutex<EffectIndex>,
@@ -72,6 +171,12 @@ pub struct WorkerProjections {
     registry: Mutex<HashMap<i32, (u32, ForeignRegistryIdentity)>>,
     mixins: Mutex<HashMap<i32, (i32, ForeignMixinRegistration)>>,
     listeners: Mutex<ListenerIndex>,
+}
+
+impl Drop for WorkerProjections {
+    fn drop(&mut self) {
+        self.interrupt();
+    }
 }
 
 #[derive(Default)]
@@ -141,6 +246,8 @@ impl EffectDispatch {
 
 struct ProjectedContext {
     context: ForeignContext,
+    root_fiber_id: FiberId,
+    fiber_id: FiberId,
     root: u32,
     uid: u32,
 }
@@ -186,20 +293,25 @@ impl WorkerProjections {
             context.validate()?;
         }
         let fiber = context.fiber_projection()?;
-        let mut ids = self.fiber_ids.lock();
-        let mut identify = |fiber: &FiberId| {
-            let next = u32::try_from(ids.len())
-                .ok()
-                .and_then(|count| count.checked_add(1))
-                .ok_or(ProjectionError::Exhausted)?;
-            Ok::<_, ProjectionError>(*ids.entry(fiber.clone()).or_insert(next))
-        };
-        let root = identify(fiber.root_fiber_id())?;
-        let uid = identify(fiber.fiber_id())?;
-        drop(ids);
-        self.contexts
+        let root_fiber_id = fiber.root_fiber_id().clone();
+        let fiber_id = fiber.fiber_id().clone();
+        // Lock hierarchy: always acquire `contexts` before `fiber_ids`.
+        let mut contexts = self.contexts.lock();
+        let (root, uid) = self
+            .fiber_ids
             .lock()
-            .insert(id, ProjectedContext { context, root, uid });
+            .identify_pair(&root_fiber_id, &fiber_id)?;
+        contexts.insert(
+            id,
+            ProjectedContext {
+                context,
+                root_fiber_id,
+                fiber_id,
+                root,
+                uid,
+            },
+        );
+        drop(contexts);
         Ok(Projection {
             id,
             owner: self.clone(),
@@ -259,17 +371,19 @@ impl WorkerProjections {
 
     /// Read the facade state code without allocating a metadata object.
     pub extern "C" fn read_fiber_state(id: i32) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
-                return 4;
-            };
-            if let Ok(context) = table.context(id)
-                && let Ok(fiber) = context.fiber_projection()
-            {
-                return Self::encode_fiber_state(fiber.state());
-            }
-            let child = table.children.lock().get(&id).cloned();
-            child.as_deref().map_or(4, Self::pending_child_state)
+        ffi_guard(4, || {
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return 4;
+                };
+                if let Ok(context) = table.context(id)
+                    && let Ok(fiber) = context.fiber_projection()
+                {
+                    return Self::encode_fiber_state(fiber.state());
+                }
+                let child = table.children.lock().get(&id).cloned();
+                child.as_deref().map_or(4, Self::pending_child_state)
+            })
         })
     }
 
@@ -280,49 +394,55 @@ impl WorkerProjections {
 
     /// Find a live generation that can admit an unscoped root notification.
     pub extern "C" fn root_event_anchor(root: u32) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
-                return 0;
-            };
-            let contexts = table.contexts.lock();
-            contexts
-                .iter()
-                .find_map(|(&id, entry)| {
-                    (entry.root == root && entry.context.validate().is_ok()).then_some(id)
-                })
-                .unwrap_or(0)
+        ffi_guard(0, || {
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return 0;
+                };
+                let contexts = table.contexts.lock();
+                contexts
+                    .iter()
+                    .find_map(|(&id, entry)| {
+                        (entry.root == root && entry.context.validate().is_ok()).then_some(id)
+                    })
+                    .unwrap_or(0)
+            })
         })
     }
 
     /// Check the exact live generation without materializing Fiber metadata.
     pub extern "C" fn validate_generation(id: i32) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
-                return 0;
-            };
-            i32::from(
-                table
-                    .contexts
-                    .lock()
-                    .get(&id)
-                    .is_some_and(|entry| entry.context.validate().is_ok()),
-            )
+        ffi_guard(0, || {
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return 0;
+                };
+                i32::from(
+                    table
+                        .contexts
+                        .lock()
+                        .get(&id)
+                        .is_some_and(|entry| entry.context.validate().is_ok()),
+                )
+            })
         })
     }
 
     /// FFI entrypoint for the owning Worker's Cordis facade. A null pointer
     /// means the generation is unavailable to this Worker.
     pub extern "C" fn read_fiber_metadata(id: i32) -> *mut c_char {
-        WORKER_TABLE.with(|slot| {
-            slot.borrow()
-                .upgrade()
-                .and_then(|table| table.fiber_metadata(id).ok().or_else(|| {
-                    let child = table.children.lock().get(&id).cloned()?;
-                    let state = Self::pending_child_state(&child);
-                    Some(serde_json::json!({ "name": child.name, "root": child.root, "state": state, "uid": 0 }))
-                }))
-                .and_then(|metadata| CString::new(metadata.to_string()).ok())
-                .map_or(std::ptr::null_mut(), CString::into_raw)
+        ffi_guard(std::ptr::null_mut(), || {
+            WORKER_TABLE.with(|slot| {
+                slot.borrow()
+                    .upgrade()
+                    .and_then(|table| table.fiber_metadata(id).ok().or_else(|| {
+                        let child = table.children.lock().get(&id).cloned()?;
+                        let state = Self::pending_child_state(&child);
+                        Some(serde_json::json!({ "name": child.name, "root": child.root, "state": state, "uid": 0 }))
+                    }))
+                    .and_then(|metadata| CString::new(metadata.to_string()).ok())
+                    .map_or(std::ptr::null_mut(), CString::into_raw)
+            })
         })
     }
 
@@ -333,8 +453,12 @@ impl WorkerProjections {
     /// The pointer must be a non-null result from that function or
     /// another metadata entrypoint on this table, released once.
     pub unsafe extern "C" fn release_fiber_metadata(metadata: *mut c_char) {
-        // SAFETY: Ownership of the allocation is transferred by the caller.
-        drop(unsafe { CString::from_raw(metadata) });
+        ffi_guard((), || {
+            if !metadata.is_null() {
+                // SAFETY: Ownership of the non-null allocation is transferred by the caller.
+                drop(unsafe { CString::from_raw(metadata) });
+            }
+        });
     }
 
     /// Start a foreign child using the owning Core Runtime's Registry.
@@ -343,176 +467,211 @@ impl WorkerProjections {
     ///
     /// `input` must point to a readable, NUL-terminated JSON string.
     pub unsafe extern "C" fn start_child(parent: i32, registry: i32, input: *const c_char) -> i32 {
-        // SAFETY: input is borrowed for the duration of this call.
-        let input = unsafe { CStr::from_ptr(input) };
-        let Ok((name, names, realm_keys)) =
-            serde_json::from_slice::<(String, Vec<String>, HashMap<String, String>)>(
-                input.to_bytes(),
-            )
-        else {
-            return 0;
-        };
-        let Some(table) = WORKER_TABLE.with(|slot| slot.borrow().upgrade()) else {
-            return 0;
-        };
-        let Ok(context) = table.context(parent) else {
-            return 0;
-        };
-        let Some(root) = table.contexts.lock().get(&parent).map(|entry| entry.root) else {
-            return 0;
-        };
-        let Some((_, identity)) = table
-            .registry
-            .lock()
-            .get(&registry)
-            .filter(|(owner, _)| *owner == root)
-            .copied()
-        else {
-            return 0;
-        };
-        let Ok(id) = NEXT_PROJECTION
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        else {
-            return 0;
-        };
-        let realms = {
-            let mut registered = table.realms.lock();
-            registered.retain(|_, realm| realm.upgrade().is_some());
-            realm_keys
-                .into_iter()
-                .map(|(name, token)| {
-                    let key = (root, token);
-                    let realm = registered
-                        .get(&key)
-                        .and_then(WeakServiceRealm::upgrade)
-                        .unwrap_or_else(|| {
-                            let realm = context.new_service_realm();
-                            registered.insert(key, downgrade_service_realm(&realm));
-                            realm
-                        });
-                    (name, realm)
-                })
-                .collect()
-        };
-        let child = Arc::new(BunChild::new(name, root));
-        let executor = Arc::new(ChildExecutor {
-            table: Arc::downgrade(&table),
-            child: child.clone(),
-            id,
-        });
-        {
-            let mut children = table.children.lock();
-            if table.interrupted.load(Ordering::Acquire) {
+        ffi_guard(0, || {
+            // SAFETY: non-null input is borrowed for the duration of this call.
+            let Some(input) = (unsafe { cstr_from_nullable(input) }) else {
                 return 0;
+            };
+            let Ok((name, names, realm_keys)) =
+                serde_json::from_slice::<(String, Vec<String>, HashMap<String, String>)>(
+                    input.to_bytes(),
+                )
+            else {
+                return 0;
+            };
+            let Some(table) = WORKER_TABLE.with(|slot| slot.borrow().upgrade()) else {
+                return 0;
+            };
+            let Ok(context) = table.context(parent) else {
+                return 0;
+            };
+            let Some(root) = table.contexts.lock().get(&parent).map(|entry| entry.root) else {
+                return 0;
+            };
+            let Some((_, identity)) = table
+                .registry
+                .lock()
+                .get(&registry)
+                .filter(|(owner, _)| *owner == root)
+                .copied()
+            else {
+                return 0;
+            };
+            let Ok(id) = NEXT_PROJECTION
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            else {
+                return 0;
+            };
+            let realms = {
+                let mut registered = table.realms.lock();
+                registered.retain(|_, realm| realm.upgrade().is_some());
+                realm_keys
+                    .into_iter()
+                    .map(|(name, token)| {
+                        let key = (root, token);
+                        let realm = registered
+                            .get(&key)
+                            .and_then(WeakServiceRealm::upgrade)
+                            .unwrap_or_else(|| {
+                                let realm = context.new_service_realm();
+                                registered.insert(key, downgrade_service_realm(&realm));
+                                realm
+                            });
+                        (name, realm)
+                    })
+                    .collect()
+            };
+            let child = Arc::new(BunChild::new(id, name, root));
+            let executor = Arc::new(ChildExecutor {
+                table: Arc::downgrade(&table),
+                child: child.clone(),
+                id,
+            });
+            {
+                let mut children = table.children.lock();
+                if table.interrupted.load(Ordering::Acquire) {
+                    return 0;
+                }
+                children.insert(id, child.clone());
             }
-            children.insert(id, child.clone());
-        }
-        cordis_core::__internal::detach_completion(async move {
-            match child::admit(context, executor, identity, names, realms).await {
-                Ok(handle) => child.publish_handle(id, handle),
-                Err(_) => child.settle_admission(id, 2, None),
-            }
-            child.handle_changed.notify_waiters();
-        });
-        id
+            cordis_core::__internal::detach_completion(async move {
+                match child::admit(context, executor, identity, names, realms).await {
+                    Ok(handle) => child.publish_handle(id, handle),
+                    Err(_) => child.settle_admission(id, ActivationStatus::Failed, None),
+                }
+                child.handle_changed.notify_waiters();
+            });
+            id
+        })
     }
 
     /// Wait for Core admission without polling or blocking the Bun Worker.
-    pub extern "C" fn wait_child(id: i32, waiter: extern "C" fn(i32, i32)) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
+    pub extern "C" fn wait_child(id: i32, waiter: Option<extern "C" fn(i32, i32)>) -> i32 {
+        ffi_guard(2, || {
+            let Some(waiter) = waiter else {
                 return 2;
             };
-            table
-                .children
-                .lock()
-                .get(&id)
-                .map_or(2, |child| child.wait(waiter))
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return 2;
+                };
+                table
+                    .children
+                    .lock()
+                    .get(&id)
+                    .map_or(2, |child| child.wait(waiter))
+            })
         })
     }
 
     /// Acknowledge the result of the guest's child apply.
     pub extern "C" fn finish_child(id: i32, succeeded: i32) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
-                return 0;
-            };
-            let child = table.children.lock().get(&id).cloned();
-            i32::from(child.is_some_and(|child| child.finish(succeeded != 0)))
+        ffi_guard(0, || {
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return 0;
+                };
+                let child = table.children.lock().get(&id).cloned();
+                i32::from(child.is_some_and(|child| child.finish(succeeded != 0)))
+            })
         })
     }
 
     /// Wait for the Core Fiber to publish its initial settlement.
-    pub extern "C" fn ready_child(id: i32, waiter: extern "C" fn(i32, i32)) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
+    pub extern "C" fn ready_child(id: i32, waiter: Option<extern "C" fn(i32, i32)>) -> i32 {
+        ffi_guard(0, || {
+            let Some(waiter) = waiter else {
                 return 0;
             };
-            let child = {
-                let children = table.children.lock();
-                let Some(child) = children.get(&id) else {
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
                     return 0;
                 };
-                child.set_ready_waiter(waiter);
-                child.clone()
-            };
-            cordis_core::__internal::detach_completion(async move {
-                child.settle_ready(id, child.ready().await);
-            });
-            1
+                let child = {
+                    let children = table.children.lock();
+                    let Some(child) = children.get(&id) else {
+                        return 0;
+                    };
+                    child.set_ready_waiter(waiter);
+                    child.clone()
+                };
+                let table = Arc::downgrade(&table);
+                cordis_core::__internal::detach_completion(async move {
+                    let status = child.ready().await;
+                    if let Some(table) = table.upgrade()
+                        && !table.interrupted.load(Ordering::Acquire)
+                    {
+                        child.settle_ready(id, status);
+                    }
+                });
+                1
+            })
         })
     }
 
     /// Start a Core restart of an admitted child occurrence.
     pub extern "C" fn restart_child(id: i32) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
-                return 0;
-            };
-            let Some(child) = table.children.lock().get(&id).cloned() else {
-                return 0;
-            };
-            let Some(handle) = child.begin_restart() else {
-                return 0;
-            };
-            cordis_core::__internal::detach_completion(async move {
-                let _ = handle.restart().await;
-                child.settle_restart(id, false);
-            });
-            1
+        ffi_guard(0, || {
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return 0;
+                };
+                let Some(child) = table.children.lock().get(&id).cloned() else {
+                    return 0;
+                };
+                let Some(handle) = child.begin_restart() else {
+                    return 0;
+                };
+                let table = Arc::downgrade(&table);
+                cordis_core::__internal::detach_completion(async move {
+                    let ok = handle.restart().await.is_ok();
+                    if let Some(table) = table.upgrade()
+                        && !table.interrupted.load(Ordering::Acquire)
+                    {
+                        child.settle_restart(id, ok);
+                    }
+                });
+                1
+            })
         })
     }
 
     /// Schedule disposal of a child occurrence through Core.
-    pub extern "C" fn dispose_child(id: i32, waiter: extern "C" fn(i32, i32)) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
+    pub extern "C" fn dispose_child(id: i32, waiter: Option<extern "C" fn(i32, i32)>) -> i32 {
+        ffi_guard(0, || {
+            let Some(waiter) = waiter else {
                 return 0;
             };
-            let child = {
-                let children = table.children.lock();
-                let Some(child) = children.get(&id) else {
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
                     return 0;
                 };
-                if !child.claim_dispose(waiter) {
-                    return 0;
-                }
-                child.clone()
-            };
-            let table = Arc::downgrade(&table);
-            cordis_core::__internal::detach_completion(async move {
-                let disposed = child.dispose().await;
-                if disposed && let Some(table) = table.upgrade() {
-                    let mut children = table.children.lock();
-                    // Notify while the record is still registered so a
-                    // concurrent Worker interrupt can fence the callback.
-                    child.settle_disposal(id, true);
-                    children.remove(&id);
-                } else {
-                    child.settle_disposal(id, disposed);
-                }
-            });
-            1
+                let child = {
+                    let children = table.children.lock();
+                    let Some(child) = children.get(&id) else {
+                        return 0;
+                    };
+                    if !child.claim_dispose(waiter) {
+                        return 0;
+                    }
+                    child.clone()
+                };
+                let table = Arc::downgrade(&table);
+                cordis_core::__internal::detach_completion(async move {
+                    let disposed = child.dispose().await;
+                    if let Some(table) = table.upgrade() {
+                        if disposed {
+                            let was_present = table.children.lock().remove(&id).is_some();
+                            if was_present && !table.interrupted.load(Ordering::Acquire) {
+                                child.settle_disposal(id, true);
+                            }
+                        } else if !table.interrupted.load(Ordering::Acquire) {
+                            child.settle_disposal(id, false);
+                        }
+                    }
+                });
+                1
+            })
         })
     }
 
@@ -527,12 +686,17 @@ impl WorkerProjections {
         target: i32,
         payload: *const c_char,
     ) -> i32 {
-        let Ok((ids, names)) = serde_json::from_slice::<(Vec<i32>, Vec<String>)>(
-            unsafe { CStr::from_ptr(payload) }.to_bytes(),
-        ) else {
-            return 0;
-        };
-        WORKER_TABLE.with(|slot| {
+        ffi_guard(0, || {
+            // SAFETY: non-null payload is borrowed for the duration of this call.
+            let Some(payload) = (unsafe { cstr_from_nullable(payload) }) else {
+                return 0;
+            };
+            let Ok((ids, names)) =
+                serde_json::from_slice::<(Vec<i32>, Vec<String>)>(payload.to_bytes())
+            else {
+                return 0;
+            };
+            WORKER_TABLE.with(|slot| {
             let Some(table) = slot.borrow().upgrade() else {
                 return 0;
             };
@@ -584,10 +748,18 @@ impl WorkerProjections {
                 })
                 .collect::<Result<Vec<_>, _>>();
             let Ok(changes) = changes else { return 0 };
-            let Some(handles) = BunChild::reserve_replacements(&children) else {
+            let Some((handles, prev_statuses)) = BunChild::reserve_replacements(&children) else {
                 return 0;
             };
-            context.replace_registry_alias(source, identity);
+            if context.replace_registry_alias(source, identity).is_err() {
+                let missed = BunChild::cancel_replacements(&children, &prev_statuses);
+                for (missed_id, missed_child) in missed {
+                    if !table.notify_child_reactivation(missed_id) {
+                        missed_child.finish(false);
+                    }
+                }
+                return 0;
+            }
             let requirements: Vec<_> = names
                 .into_iter()
                 .map(|name| (ServiceName::new(name), service_contract()))
@@ -609,27 +781,33 @@ impl WorkerProjections {
                 });
             }
             1
+            })
         })
     }
 
     /// Register the Worker callback for Core-driven child activation.
-    pub extern "C" fn configure_child_reactivation(wake: extern "C" fn(i32)) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
+    pub extern "C" fn configure_child_reactivation(wake: Option<extern "C" fn(i32)>) -> i32 {
+        ffi_guard(0, || {
+            let Some(wake) = wake else {
                 return 0;
             };
-            let mut callback = table.child_reactivation.lock();
-            if callback.is_some() || table.interrupted.load(Ordering::Acquire) {
-                return 0;
-            }
-            *callback = Some(wake);
-            1
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return 0;
+                };
+                let mut callback = table.child_reactivation.lock();
+                if callback.is_some() || table.interrupted.load(Ordering::Acquire) {
+                    return 0;
+                }
+                *callback = Some(wake);
+                1
+            })
         })
     }
 
     pub(super) fn notify_child_reactivation(&self, id: i32) -> bool {
-        let callback = self.child_reactivation.lock();
-        if let Some(wake) = *callback {
+        let wake = *self.child_reactivation.lock();
+        if let Some(wake) = wake {
             wake(id);
             true
         } else {
@@ -638,18 +816,21 @@ impl WorkerProjections {
     }
 
     pub(super) fn notify_child_retirement(&self, projection: i32) {
-        if let Some(wake) = *self.child_reactivation.lock() {
+        let wake = *self.child_reactivation.lock();
+        if let Some(wake) = wake {
             wake(-projection);
         }
     }
 
     /// Detach guest wake callbacks before destroying the Worker.
     pub extern "C" fn stop_child_notifications() {
-        WORKER_TABLE.with(|slot| {
-            if let Some(table) = slot.borrow().upgrade() {
-                table.detach_children();
-            }
-        })
+        ffi_guard((), || {
+            WORKER_TABLE.with(|slot| {
+                if let Some(table) = slot.borrow().upgrade() {
+                    table.detach_children();
+                }
+            });
+        });
     }
 
     fn detach_children(&self) {
@@ -657,7 +838,6 @@ impl WorkerProjections {
         let children = std::mem::take(&mut *self.children.lock());
         for child in children.values() {
             child.detach_waiter();
-            child.handle.lock().take();
         }
     }
 
@@ -670,84 +850,94 @@ impl WorkerProjections {
 
     /// Allocate an opaque Core Registry identity scoped to one projected Runtime.
     pub extern "C" fn new_registry_identity(root: u32) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
-                return 0;
-            };
-            if Self::root_event_anchor(root) == 0 {
-                return 0;
-            }
-            let Ok(token) =
-                NEXT_REGISTRY.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                    value.checked_add(1)
-                })
-            else {
-                return 0;
-            };
-            table
-                .registry
-                .lock()
-                .insert(token, (root, fresh_foreign_registry_identity()));
-            token
+        ffi_guard(0, || {
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return 0;
+                };
+                if Self::root_event_anchor(root) == 0 {
+                    return 0;
+                }
+                let Ok(token) =
+                    NEXT_REGISTRY.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                        value.checked_add(1)
+                    })
+                else {
+                    return 0;
+                };
+                table
+                    .registry
+                    .lock()
+                    .insert(token, (root, fresh_foreign_registry_identity()));
+                token
+            })
         })
     }
 
     /// Check whether the Worker has an identity projection for this token.
     pub extern "C" fn has_registry_identity(token: i32) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
-                return 0;
-            };
-            i32::from(table.registry.lock().contains_key(&token))
+        ffi_guard(0, || {
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return 0;
+                };
+                i32::from(table.registry.lock().contains_key(&token))
+            })
         })
     }
 
     /// Resolve alias forwarding through Core inside the requesting Runtime.
     pub extern "C" fn resolve_registry_identity(root: u32, token: i32) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
-                return 0;
-            };
-            let Ok(context) = table.context(Self::root_event_anchor(root)) else {
-                return 0;
-            };
-            let registry = table.registry.lock();
-            let Some(&(owner, identity)) = registry.get(&token) else {
-                return 0;
-            };
-            if owner != root {
-                return 0;
-            }
-            let resolved = context.resolve_registry_identity(identity);
-            registry
-                .iter()
-                .find_map(|(&candidate, &(owner, identity))| {
-                    (owner == root && identity == resolved).then_some(candidate)
-                })
-                .unwrap_or(0)
+        ffi_guard(0, || {
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return 0;
+                };
+                let Ok(context) = table.context(Self::root_event_anchor(root)) else {
+                    return 0;
+                };
+                let registry = table.registry.lock();
+                let Some(&(owner, identity)) = registry.get(&token) else {
+                    return 0;
+                };
+                if owner != root {
+                    return 0;
+                }
+                let resolved = context.resolve_registry_identity(identity);
+                registry
+                    .iter()
+                    .find_map(|(&candidate, &(owner, identity))| {
+                        (owner == root && identity == resolved).then_some(candidate)
+                    })
+                    .unwrap_or(0)
+            })
         })
     }
 
     /// Install Runtime-local forwarding for future admissions of the source.
     pub extern "C" fn replace_registry_identity(root: u32, source: i32, target: i32) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
-                return 0;
-            };
-            let Ok(context) = table.context(Self::root_event_anchor(root)) else {
-                return 0;
-            };
-            let registry = table.registry.lock();
-            let (Some(&(source_root, source)), Some(&(target_root, target))) =
-                (registry.get(&source), registry.get(&target))
-            else {
-                return 0;
-            };
-            if source_root != root || target_root != root {
-                return 0;
-            }
-            context.replace_registry_alias(source, target);
-            1
+        ffi_guard(0, || {
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return 0;
+                };
+                let Ok(context) = table.context(Self::root_event_anchor(root)) else {
+                    return 0;
+                };
+                let registry = table.registry.lock();
+                let (Some(&(source_root, source)), Some(&(target_root, target))) =
+                    (registry.get(&source), registry.get(&target))
+                else {
+                    return 0;
+                };
+                if source_root != root || target_root != root {
+                    return 0;
+                }
+                if context.replace_registry_alias(source, target).is_err() {
+                    return 0;
+                }
+                1
+            })
         })
     }
 
@@ -773,57 +963,63 @@ impl WorkerProjections {
 
     /// Encode the current Core Registry members for the Worker.
     pub extern "C" fn registry_fibers(token: i32) -> *mut c_char {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
-                return std::ptr::null_mut();
-            };
-            let Some((root, identity)) = table.registry.lock().get(&token).copied() else {
-                return std::ptr::null_mut();
-            };
-            CString::new(serde_json::json!(table.registry_members(root, identity)).to_string())
-                .map_or(std::ptr::null_mut(), CString::into_raw)
+        ffi_guard(std::ptr::null_mut(), || {
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return std::ptr::null_mut();
+                };
+                let Some((root, identity)) = table.registry.lock().get(&token).copied() else {
+                    return std::ptr::null_mut();
+                };
+                CString::new(serde_json::json!(table.registry_members(root, identity)).to_string())
+                    .map_or(std::ptr::null_mut(), CString::into_raw)
+            })
         })
     }
 
     /// Count Registry allocations backed by a Core Fiber in this Runtime.
     pub extern "C" fn registry_size(root: u32) -> u32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
-                return 0;
-            };
-            let identities: Vec<_> = table
-                .registry
-                .lock()
-                .values()
-                .filter_map(|(owner, identity)| (*owner == root).then_some(*identity))
-                .collect();
-            identities
-                .into_iter()
-                .filter(|identity| !table.registry_members(root, *identity).is_empty())
-                .count()
-                .try_into()
-                .unwrap_or(u32::MAX)
+        ffi_guard(0, || {
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return 0;
+                };
+                let identities: Vec<_> = table
+                    .registry
+                    .lock()
+                    .values()
+                    .filter_map(|(owner, identity)| (*owner == root).then_some(*identity))
+                    .collect();
+                identities
+                    .into_iter()
+                    .filter(|identity| !table.registry_members(root, *identity).is_empty())
+                    .count()
+                    .try_into()
+                    .unwrap_or(u32::MAX)
+            })
         })
     }
 
     /// Release a token once Core retains neither an alias nor an occurrence.
     pub extern "C" fn release_registry_identity(token: i32) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
-                return 0;
-            };
-            let Some((root, identity)) = table.registry.lock().get(&token).copied() else {
-                return 0;
-            };
-            let Ok(context) = table.context(Self::root_event_anchor(root)) else {
-                return 0;
-            };
-            if context.registry_identity_referenced(identity)
-                || !table.registry_members(root, identity).is_empty()
-            {
-                return 0;
-            }
-            i32::from(table.registry.lock().remove(&token).is_some())
+        ffi_guard(0, || {
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return 0;
+                };
+                let Some((root, identity)) = table.registry.lock().get(&token).copied() else {
+                    return 0;
+                };
+                if !table.registry_members(root, identity).is_empty() {
+                    return 0;
+                }
+                if let Ok(context) = table.context(Self::root_event_anchor(root))
+                    && context.registry_identity_referenced(identity)
+                {
+                    return 0;
+                }
+                i32::from(table.registry.lock().remove(&token).is_some())
+            })
         })
     }
 
@@ -833,21 +1029,24 @@ impl WorkerProjections {
     ///
     /// `name` must point to a readable, NUL-terminated UTF-8 string.
     pub unsafe extern "C" fn root_service(root: u32, name: *const c_char) -> i32 {
-        // SAFETY: the Worker owns the input until this call returns.
-        let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
-            return 0;
-        };
-        WORKER_TABLE
-            .with(|slot| {
-                let table = slot.borrow().upgrade()?;
-                let context = table.context(Self::root_event_anchor(root)).ok()?;
-                let bound = context
-                    .capability()
-                    .try_root_executor_local(&ServiceName::new(name), &service_contract())
-                    .ok()?;
-                table.services.lock().get(&bound).map(|(_, token)| *token)
-            })
-            .unwrap_or(0)
+        ffi_guard(0, || {
+            // SAFETY: the Worker owns the non-null input until this call returns.
+            let Some(name) = (unsafe { cstr_from_nullable(name) }).and_then(|s| s.to_str().ok())
+            else {
+                return 0;
+            };
+            WORKER_TABLE
+                .with(|slot| {
+                    let table = slot.borrow().upgrade()?;
+                    let context = table.context(Self::root_event_anchor(root)).ok()?;
+                    let bound = context
+                        .capability()
+                        .try_root_executor_local(&ServiceName::new(name), &service_contract())
+                        .ok()?;
+                    table.services.lock().get(&bound).map(|(_, token)| *token)
+                })
+                .unwrap_or(0)
+        })
     }
 
     /// Resolve one projected property in the Core Runtime's mixin store.
@@ -856,18 +1055,22 @@ impl WorkerProjections {
     ///
     /// `target` must point to a readable, NUL-terminated UTF-8 string.
     pub unsafe extern "C" fn resolve_mixin(id: i32, target: *const c_char) -> *mut c_char {
-        // SAFETY: the Worker owns the input until this call returns.
-        let Ok(target) = (unsafe { CStr::from_ptr(target) }).to_str() else {
-            return std::ptr::null_mut();
-        };
-        let result = WORKER_TABLE.with(|slot| {
-            let table = slot.borrow().upgrade()?;
-            let context = table.context(id).ok()?;
-            let mixin = context.resolve_mixin(target).ok()??;
-            let value = serde_json::json!({ "source": mixin.source(), "key": mixin.key() });
-            CString::new(value.to_string()).ok()
-        });
-        result.map_or(std::ptr::null_mut(), CString::into_raw)
+        ffi_guard(std::ptr::null_mut(), || {
+            // SAFETY: the Worker owns the non-null input until this call returns.
+            let Some(target) =
+                (unsafe { cstr_from_nullable(target) }).and_then(|s| s.to_str().ok())
+            else {
+                return std::ptr::null_mut();
+            };
+            let result = WORKER_TABLE.with(|slot| {
+                let table = slot.borrow().upgrade()?;
+                let context = table.context(id).ok()?;
+                let mixin = context.resolve_mixin(target).ok()??;
+                let value = serde_json::json!({ "source": mixin.source(), "key": mixin.key() });
+                CString::new(value.to_string()).ok()
+            });
+            result.map_or(std::ptr::null_mut(), CString::into_raw)
+        })
     }
 
     /// Register Core-owned mixins from a JSON `[source, entries]` payload.
@@ -876,45 +1079,63 @@ impl WorkerProjections {
     ///
     /// `input` must point to a readable, NUL-terminated JSON string.
     pub unsafe extern "C" fn register_mixin(id: i32, input: *const c_char) -> *mut c_char {
-        // SAFETY: the Worker owns the input until this call returns.
-        let input = unsafe { CStr::from_ptr(input) };
-        let value = WORKER_TABLE.with(|slot| {
-            let (source, entries): (String, Vec<(String, String)>) =
-                serde_json::from_slice(input.to_bytes()).ok()?;
-            let table = slot.borrow().upgrade()?;
-            let context = table.context(id).ok()?;
-            let token = NEXT_MIXIN
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .ok()?;
-            let result = match context.register_mixin(source, entries) {
-                Ok(registration) => {
-                    table.mixins.lock().insert(token, (id, registration));
-                    serde_json::json!({ "token": token, "conflict": null })
-                }
-                Err(ForeignMixinError::TargetOccupied { target }) => {
-                    serde_json::json!({ "token": 0, "conflict": target })
-                }
-                Err(_) => return None,
+        ffi_guard(std::ptr::null_mut(), || {
+            // SAFETY: the Worker owns the non-null input until this call returns.
+            let Some(input) = (unsafe { cstr_from_nullable(input) }) else {
+                return std::ptr::null_mut();
             };
-            CString::new(result.to_string()).ok()
-        });
-        value.map_or(std::ptr::null_mut(), CString::into_raw)
+            let value = WORKER_TABLE.with(|slot| {
+                let (source, entries): (String, Vec<(String, String)>) =
+                    serde_json::from_slice(input.to_bytes()).ok()?;
+                let table = slot.borrow().upgrade()?;
+                let context = table.context(id).ok()?;
+                let token = NEXT_MIXIN
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                    .ok()?;
+                let result = match context.register_mixin(source, entries) {
+                    Ok(registration) => {
+                        let inserted = {
+                            let contexts = table.contexts.lock();
+                            if contexts.contains_key(&id) {
+                                table.mixins.lock().insert(token, (id, registration));
+                                None
+                            } else {
+                                Some(registration)
+                            }
+                        };
+                        if let Some(registration) = inserted {
+                            let _ = registration.dispose();
+                            return None;
+                        }
+                        serde_json::json!({ "token": token, "conflict": null })
+                    }
+                    Err(ForeignMixinError::TargetOccupied { target }) => {
+                        serde_json::json!({ "token": 0, "conflict": target })
+                    }
+                    Err(_) => return None,
+                };
+                CString::new(result.to_string()).ok()
+            });
+            value.map_or(std::ptr::null_mut(), CString::into_raw)
+        })
     }
 
     /// Withdraw a mixin registration owned by this exact generation.
     pub extern "C" fn remove_mixin(id: i32, token: i32) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
-                return 0;
-            };
-            let registration = {
-                let mut mixins = table.mixins.lock();
-                if !mixins.get(&token).is_some_and(|(owner, _)| *owner == id) {
+        ffi_guard(0, || {
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
                     return 0;
-                }
-                mixins.remove(&token)
-            };
-            i32::from(registration.is_some_and(|(_, registration)| registration.dispose()))
+                };
+                let registration = {
+                    let mut mixins = table.mixins.lock();
+                    if !mixins.get(&token).is_some_and(|(owner, _)| *owner == id) {
+                        return 0;
+                    }
+                    mixins.remove(&token)
+                };
+                i32::from(registration.is_some_and(|(_, registration)| registration.dispose()))
+            })
         })
     }
 
@@ -929,15 +1150,18 @@ impl WorkerProjections {
         operation: i32,
         token: i32,
     ) -> i32 {
-        // SAFETY: the Worker owns the string buffer until this call returns.
-        let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
-            return -1;
-        };
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
+        ffi_guard(-1, || {
+            // SAFETY: the Worker owns the non-null string buffer until this call returns.
+            let Some(name) = (unsafe { cstr_from_nullable(name) }).and_then(|s| s.to_str().ok())
+            else {
                 return -1;
             };
-            table.service(id, ServiceName::new(name), operation, token)
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return -1;
+                };
+                table.service(id, ServiceName::new(name), operation, token)
+            })
         })
     }
 
@@ -990,9 +1214,13 @@ impl WorkerProjections {
             },
             _ => return -1,
         };
+        let contexts = self.contexts.lock();
         let mut services = self.services.lock();
         if let Some(previous) = previous {
             services.remove(&previous);
+        }
+        if !contexts.contains_key(&id) {
+            return -1;
         }
         services.insert(value, (id, token));
         0
@@ -1007,7 +1235,7 @@ impl WorkerProjections {
 
     /// Drain one Fiber's guest Effects while leaving its Core publications live.
     pub async fn drain_fiber_effects(&self, fiber: &FiberId) -> Vec<String> {
-        let uid = self.fiber_ids.lock().get(fiber).copied();
+        let uid = self.fiber_ids.lock().get(fiber);
         match uid {
             Some(uid) => self.drain_effects_matching(Some(uid), &[]).await,
             None => Vec::new(),
@@ -1020,7 +1248,7 @@ impl WorkerProjections {
             deferred
                 .iter()
                 .enumerate()
-                .filter_map(|(rank, fiber)| ids.get(fiber).map(|&uid| (uid, rank + 1)))
+                .filter_map(|(rank, fiber)| ids.get(fiber).map(|uid| (uid, rank + 1)))
                 .collect::<HashMap<_, _>>()
         };
         let mut failures = Vec::new();
@@ -1061,30 +1289,37 @@ impl WorkerProjections {
     }
 
     /// Install the owning Worker's thread-safe Effect dispatcher.
-    pub extern "C" fn configure_effect_wake(wake: extern "C" fn(i32)) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
+    pub extern "C" fn configure_effect_wake(wake: Option<extern "C" fn(i32)>) -> i32 {
+        ffi_guard(0, || {
+            let Some(wake) = wake else {
                 return 0;
             };
-            let mut dispatch = table.effect_dispatch.lock();
-            if dispatch.wake.is_some() || table.interrupted.load(Ordering::Acquire) {
-                return 0;
-            }
-            dispatch.wake = Some(wake);
-            1
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return 0;
+                };
+                let mut dispatch = table.effect_dispatch.lock();
+                if dispatch.wake.is_some() || table.interrupted.load(Ordering::Acquire) {
+                    return 0;
+                }
+                dispatch.wake = Some(wake);
+                1
+            })
         })
     }
 
     /// Complete a dispatched Effect without entering the controller queue.
     pub extern "C" fn settle_effect(token: i32, success: i32) {
-        WORKER_TABLE.with(|slot| {
-            if let Some(table) = slot.borrow().upgrade() {
-                let mut dispatch = table.effect_dispatch.lock();
-                if let Some(reply) = dispatch.pending.remove(&token) {
-                    dispatch.failures += usize::from(success == 0);
-                    let _ = reply.send(success != 0);
+        ffi_guard((), || {
+            WORKER_TABLE.with(|slot| {
+                if let Some(table) = slot.borrow().upgrade() {
+                    let mut dispatch = table.effect_dispatch.lock();
+                    if let Some(reply) = dispatch.pending.remove(&token) {
+                        dispatch.failures += usize::from(success == 0);
+                        let _ = reply.send(success != 0);
+                    }
                 }
-            }
+            });
         });
     }
 
@@ -1095,17 +1330,20 @@ impl WorkerProjections {
 
     /// Cancel any outstanding dispatch and detach the callback before Worker exit.
     pub extern "C" fn stop_effect_dispatch() {
-        WORKER_TABLE.with(|slot| {
-            if let Some(table) = slot.borrow().upgrade() {
-                table.effect_dispatch.lock().detach();
-            }
+        ffi_guard((), || {
+            WORKER_TABLE.with(|slot| {
+                if let Some(table) = slot.borrow().upgrade() {
+                    table.effect_dispatch.lock().detach();
+                }
+            });
         });
     }
 
     /// Open a Core-owned effect and return its Worker-local callback token.
     /// Zero indicates that the generation cannot register this cleanup.
     pub extern "C" fn open_effect(id: i32) -> i32 {
-        WORKER_TABLE.with(|slot| {
+        ffi_guard(0, || {
+            WORKER_TABLE.with(|slot| {
             let Some(table) = slot.borrow().upgrade() else {
                 return 0;
             };
@@ -1128,14 +1366,15 @@ impl WorkerProjections {
                     .upgrade()
                     .ok_or_else(|| std::io::Error::other("Bun cleanup domain stopped"))?;
                 let (reply, result) = oneshot::channel();
-                {
+                let wake = {
                     let mut dispatch = table.effect_dispatch.lock();
                     let wake = dispatch
                         .wake
                         .ok_or_else(|| std::io::Error::other("Bun cleanup dispatcher stopped"))?;
                     dispatch.pending.insert(token, reply);
-                    wake(token);
-                }
+                    wake
+                };
+                wake(token);
                 if result.await == Ok(true) {
                     Ok(())
                 } else {
@@ -1145,31 +1384,36 @@ impl WorkerProjections {
             let Ok(registration) = registration else {
                 return 0;
             };
-            let contexts = table.contexts.lock();
-            let Some(owner) = contexts.get(&id) else {
-                registration.disarm();
-                return 0;
-            };
-            table
-                .effects
-                .lock()
-                .insert(token, id, owner.uid, registration);
-            token
+            {
+                let contexts = table.contexts.lock();
+                if let Some(owner) = contexts.get(&id) {
+                    table
+                        .effects
+                        .lock()
+                        .insert(token, id, owner.uid, registration);
+                    return token;
+                }
+            }
+            registration.disarm();
+            0
+            })
         })
     }
 
     /// Claim the cleanup manually, or release its completed Worker token.
     pub extern "C" fn close_effect(token: i32, disarm: i32) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
-                return 0;
-            };
-            let registration = table.effects.lock().remove(token);
-            match registration {
-                Some(registration) if disarm != 0 => i32::from(registration.disarm()),
-                Some(_) => 1,
-                None => 0,
-            }
+        ffi_guard(0, || {
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return 0;
+                };
+                let registration = table.effects.lock().remove(token);
+                match registration {
+                    Some(registration) if disarm != 0 => i32::from(registration.disarm()),
+                    Some(_) => 1,
+                    None => 0,
+                }
+            })
         })
     }
 
@@ -1179,11 +1423,13 @@ impl WorkerProjections {
     ///
     /// `name` must point to a readable, NUL-terminated UTF-8 string.
     pub unsafe extern "C" fn register_listener(id: i32, name: *const c_char, flags: i32) -> i32 {
-        // SAFETY: the Worker owns this input until the call returns.
-        let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
-            return 0;
-        };
-        WORKER_TABLE.with(|slot| {
+        ffi_guard(0, || {
+            // SAFETY: the Worker owns this non-null input until the call returns.
+            let Some(name) = (unsafe { cstr_from_nullable(name) }).and_then(|s| s.to_str().ok())
+            else {
+                return 0;
+            };
+            WORKER_TABLE.with(|slot| {
             let Some(table) = slot.borrow().upgrade() else {
                 return 0;
             };
@@ -1226,12 +1472,25 @@ impl WorkerProjections {
             let Ok(registration) = registration else {
                 return 0;
             };
-            let mut listeners = table.listeners.lock();
-            listeners
-                .by_registration
-                .insert(registration.correlation_id(), token);
-            listeners.by_token.insert(token, (id, registration));
+            let retired = {
+                let contexts = table.contexts.lock();
+                if contexts.contains_key(&id) {
+                    let mut listeners = table.listeners.lock();
+                    listeners
+                        .by_registration
+                        .insert(registration.correlation_id(), token);
+                    listeners.by_token.insert(token, (id, registration));
+                    None
+                } else {
+                    Some(registration)
+                }
+            };
+            if let Some(registration) = retired {
+                let _ = registration.remove();
+                return 0;
+            }
             token
+            })
         })
     }
 
@@ -1246,25 +1505,28 @@ impl WorkerProjections {
         epoch: u32,
         index: u32,
     ) -> *mut c_char {
-        // SAFETY: the Worker owns this input until the call returns.
-        let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
-            return std::ptr::null_mut();
-        };
-        WORKER_TABLE.with(|slot| {
-            let candidate = (|| {
-                let table = slot.borrow().upgrade()?;
-                let context = table.context(id).ok()?;
-                let (epoch, length, listener) = context
-                    .named_emit_candidate::<BunNamedEvent>(
-                        name.to_owned(),
-                        (epoch != 0).then_some(epoch),
-                        index as usize,
-                    )
-                    .ok()??;
-                let token = *table.listeners.lock().by_registration.get(&listener)?;
-                CString::new(format!("[{epoch},{length},{token}]")).ok()
-            })();
-            candidate.map_or(std::ptr::null_mut(), CString::into_raw)
+        ffi_guard(std::ptr::null_mut(), || {
+            // SAFETY: the Worker owns this non-null input until the call returns.
+            let Some(name) = (unsafe { cstr_from_nullable(name) }).and_then(|s| s.to_str().ok())
+            else {
+                return std::ptr::null_mut();
+            };
+            WORKER_TABLE.with(|slot| {
+                let candidate = (|| {
+                    let table = slot.borrow().upgrade()?;
+                    let context = table.context(id).ok()?;
+                    let (epoch, length, listener) = context
+                        .named_emit_candidate::<BunNamedEvent>(
+                            name.to_owned(),
+                            (epoch != 0).then_some(epoch),
+                            index as usize,
+                        )
+                        .ok()??;
+                    let token = *table.listeners.lock().by_registration.get(&listener)?;
+                    CString::new(format!("[{epoch},{length},{token}]")).ok()
+                })();
+                candidate.map_or(std::ptr::null_mut(), CString::into_raw)
+            })
         })
     }
 
@@ -1278,27 +1540,30 @@ impl WorkerProjections {
         name: *const c_char,
         token: i32,
     ) -> i32 {
-        // SAFETY: the Worker owns the input until this call returns.
-        let Ok(name) = (unsafe { CStr::from_ptr(name) }).to_str() else {
-            return 0;
-        };
-        WORKER_TABLE.with(|slot| {
-            let registered = (|| {
-                let table = slot.borrow().upgrade()?;
-                let context = table.context(id).ok()?;
-                let listener = {
-                    let listeners = table.listeners.lock();
-                    let (owner, registration) = listeners.by_token.get(&token)?;
-                    if *owner != id {
-                        return None;
-                    }
-                    registration.correlation_id()
-                };
-                context
-                    .named_listener_is_registered::<BunNamedEvent>(name.to_owned(), &listener)
-                    .ok()
-            })();
-            i32::from(registered == Some(true))
+        ffi_guard(0, || {
+            // SAFETY: the Worker owns the non-null input until this call returns.
+            let Some(name) = (unsafe { cstr_from_nullable(name) }).and_then(|s| s.to_str().ok())
+            else {
+                return 0;
+            };
+            WORKER_TABLE.with(|slot| {
+                let registered = (|| {
+                    let table = slot.borrow().upgrade()?;
+                    let context = table.context(id).ok()?;
+                    let listener = {
+                        let listeners = table.listeners.lock();
+                        let (owner, registration) = listeners.by_token.get(&token)?;
+                        if *owner != id {
+                            return None;
+                        }
+                        registration.correlation_id()
+                    };
+                    context
+                        .named_listener_is_registered::<BunNamedEvent>(name.to_owned(), &listener)
+                        .ok()
+                })();
+                i32::from(registered == Some(true))
+            })
         })
     }
 
@@ -1312,56 +1577,68 @@ impl WorkerProjections {
         id: i32,
         name: *const c_char,
         selection: *const c_char,
-        invoke: extern "C" fn(i32) -> i32,
+        invoke: Option<extern "C" fn(i32) -> i32>,
     ) -> i32 {
-        // SAFETY: the Worker owns both input buffers until this call returns.
-        let (name, selection) = unsafe { (CStr::from_ptr(name), CStr::from_ptr(selection)) };
-        let Ok(name) = name.to_str() else { return -1 };
-        let Ok(selection) = serde_json::from_slice::<Option<Vec<i32>>>(selection.to_bytes()) else {
-            return -1;
-        };
-        let Some(table) = WORKER_TABLE.with(|slot| slot.borrow().upgrade()) else {
-            return -1;
-        };
-        let Ok(context) = table.context(id) else {
-            return -1;
-        };
-        let selected = selection.map(|tokens| {
-            let listeners = table.listeners.lock();
-            tokens
-                .into_iter()
-                .filter_map(|token| listeners.by_token.get(&token))
-                .map(|(_, entry)| entry.correlation_id())
-                .collect::<Vec<_>>()
-        });
-        let dispatch = context.emit_named_filtered::<BunNamedEvent>(
-            name.to_owned(),
-            invoke,
-            selected.as_deref(),
-        );
-        let mut session = SyncDispatchSession::new(tokio::task::unconstrained(dispatch));
-        match session.drive() {
-            Ok(Ok(())) => 0,
-            Ok(Err(_)) => 1,
-            Err(_) => -1,
-        }
+        ffi_guard(-1, || {
+            let Some(invoke) = invoke else {
+                return -1;
+            };
+            // SAFETY: the Worker owns both non-null input buffers until this call returns.
+            let (Some(name), Some(selection)) = (unsafe {
+                (cstr_from_nullable(name), cstr_from_nullable(selection))
+            }) else {
+                return -1;
+            };
+            let Ok(name) = name.to_str() else { return -1 };
+            let Ok(selection) = serde_json::from_slice::<Option<Vec<i32>>>(selection.to_bytes())
+            else {
+                return -1;
+            };
+            let Some(table) = WORKER_TABLE.with(|slot| slot.borrow().upgrade()) else {
+                return -1;
+            };
+            let Ok(context) = table.context(id) else {
+                return -1;
+            };
+            let selected = selection.map(|tokens| {
+                let listeners = table.listeners.lock();
+                tokens
+                    .into_iter()
+                    .filter_map(|token| listeners.by_token.get(&token))
+                    .map(|(_, entry)| entry.correlation_id())
+                    .collect::<Vec<_>>()
+            });
+            let dispatch = context.emit_named_filtered::<BunNamedEvent>(
+                name.to_owned(),
+                invoke,
+                selected.as_deref(),
+            );
+            let mut session = SyncDispatchSession::new(tokio::task::unconstrained(dispatch));
+            match session.drive() {
+                Ok(Ok(())) => 0,
+                Ok(Err(_)) => 1,
+                Err(_) => -1,
+            }
+        })
     }
 
     /// Withdraw a listener by claiming its exact Core registration.
     pub extern "C" fn remove_listener(token: i32) -> i32 {
-        WORKER_TABLE.with(|slot| {
-            let Some(table) = slot.borrow().upgrade() else {
-                return 0;
-            };
-            let registration = {
-                let mut listeners = table.listeners.lock();
-                let registration = listeners.by_token.remove(&token);
-                if let Some((_, entry)) = &registration {
-                    listeners.by_registration.remove(&entry.correlation_id());
-                }
-                registration
-            };
-            i32::from(registration.is_some_and(|(_, entry)| entry.remove()))
+        ffi_guard(0, || {
+            WORKER_TABLE.with(|slot| {
+                let Some(table) = slot.borrow().upgrade() else {
+                    return 0;
+                };
+                let registration = {
+                    let mut listeners = table.listeners.lock();
+                    let registration = listeners.by_token.remove(&token);
+                    if let Some((_, entry)) = &registration {
+                        listeners.by_registration.remove(&entry.correlation_id());
+                    }
+                    registration
+                };
+                i32::from(registration.is_some_and(|(_, entry)| entry.remove()))
+            })
         })
     }
 
@@ -1417,7 +1694,58 @@ impl Projection {
 
 impl Drop for Projection {
     fn drop(&mut self) {
-        let retired = self.owner.contexts.lock().remove(&self.id);
+        // Lock hierarchy: hold `contexts` while scanning and updating `fiber_ids`
+        // so a concurrent `project_at` cannot interleave and lose its ID entry.
+        let retired = {
+            let mut contexts = self.owner.contexts.lock();
+            let retired = contexts.remove(&self.id);
+            if let Some(ref retired) = retired {
+                let has_root_context = contexts.values().any(|c| {
+                    c.fiber_id == retired.root_fiber_id || c.root_fiber_id == retired.root_fiber_id
+                });
+                let has_root_children = self
+                    .owner
+                    .children
+                    .lock()
+                    .values()
+                    .any(|child| child.root == retired.root);
+                if !has_root_context && !has_root_children {
+                    self.owner
+                        .registry
+                        .lock()
+                        .retain(|_, (r, _)| *r != retired.root);
+                    self.owner
+                        .realms
+                        .lock()
+                        .retain(|(r, _), _| *r != retired.root);
+                }
+                let root_still_pinned = has_root_context
+                    || has_root_children
+                    || self
+                        .owner
+                        .registry
+                        .lock()
+                        .values()
+                        .any(|(r, _)| *r == retired.root)
+                    || self
+                        .owner
+                        .realms
+                        .lock()
+                        .keys()
+                        .any(|(r, _)| *r == retired.root);
+                let keep_fiber = contexts.values().any(|c| {
+                    c.fiber_id == retired.fiber_id || c.root_fiber_id == retired.fiber_id
+                }) || (retired.fiber_id == retired.root_fiber_id && root_still_pinned);
+                let mut ids = self.owner.fiber_ids.lock();
+                if !keep_fiber {
+                    ids.remove(&retired.fiber_id);
+                }
+                if !root_still_pinned && retired.root_fiber_id != retired.fiber_id {
+                    ids.remove(&retired.root_fiber_id);
+                }
+            }
+            retired
+        };
         self.owner
             .mixins
             .lock()
@@ -1442,6 +1770,7 @@ impl Drop for Projection {
                 .effects
                 .lock()
                 .retire_projection(self.id, retired.uid);
+            drop(retired);
         }
         self.owner
             .services

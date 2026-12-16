@@ -554,7 +554,10 @@ impl Clone for ReentrantArgs {
 async fn event_argument_clone_can_reenter_event_registration() {
     let ctx = Context::new();
     let clones = Arc::new(AtomicUsize::new(0));
-    let _listener = ctx
+    let _listener_a = ctx
+        .on::<CloneReentry, _>(observer_sync(|_, _| Ok::<_, Infallible>(())))
+        .unwrap();
+    let _listener_b = ctx
         .on::<CloneReentry, _>(observer_sync(|_, _| Ok::<_, Infallible>(())))
         .unwrap();
     let task_ctx = ctx.clone();

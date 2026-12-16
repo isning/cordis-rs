@@ -1,7 +1,9 @@
 //! Semantic Event listener adapters and invocation-local state composition.
 
 use super::store::HookKind;
-use super::types::{ErasedPayload, Event, InvocationFailure, ListenerRegistrationId, ListenerRole};
+use super::types::{
+    DispatchError, ErasedPayload, Event, InvocationFailure, ListenerRegistrationId, ListenerRole,
+};
 use crate::context::Context;
 use crate::fiber::Fiber;
 use std::error::Error;
@@ -23,19 +25,42 @@ pub type CallbackFuture =
 #[doc(hidden)]
 pub type ErasedListener = Arc<dyn Fn(ErasedPayload) -> CallbackFuture + Send + Sync>;
 #[doc(hidden)]
-pub type ErasedAroundListener = Arc<
-    dyn Fn(
-            ErasedPayload,
-            NextFn,
-        )
-            -> Pin<Box<dyn Future<Output = Result<ErasedPayload, InvocationFailure>> + Send>>
-        + Send
-        + Sync,
->;
+#[derive(Debug)]
+pub enum ChainError {
+    Invocation(InvocationFailure),
+    Dispatch(DispatchError),
+}
+
+impl From<InvocationFailure> for ChainError {
+    fn from(failure: InvocationFailure) -> Self {
+        Self::Invocation(failure)
+    }
+}
+
+impl From<DispatchError> for ChainError {
+    fn from(error: DispatchError) -> Self {
+        match error {
+            DispatchError::Invocation(failure) => Self::Invocation(failure),
+            other => Self::Dispatch(other),
+        }
+    }
+}
+
+impl From<ChainError> for DispatchError {
+    fn from(error: ChainError) -> Self {
+        match error {
+            ChainError::Invocation(failure) => Self::Invocation(failure),
+            ChainError::Dispatch(other) => other,
+        }
+    }
+}
 
 #[doc(hidden)]
 pub type AroundFuture =
-    Pin<Box<dyn Future<Output = Result<ErasedPayload, InvocationFailure>> + Send>>;
+    Pin<Box<dyn Future<Output = Result<ErasedPayload, ChainError>> + Send>>;
+#[doc(hidden)]
+pub type ErasedAroundListener =
+    Arc<dyn Fn(ErasedPayload, NextFn) -> AroundFuture + Send + Sync>;
 #[doc(hidden)]
 pub type NextCallback = Box<dyn FnOnce(ErasedPayload) -> AroundFuture + Send>;
 
@@ -46,7 +71,7 @@ impl NextFn {
     pub(crate) async fn call(
         self,
         payload: ErasedPayload,
-    ) -> Result<ErasedPayload, InvocationFailure> {
+    ) -> Result<ErasedPayload, ChainError> {
         (self.0)(payload).await
     }
 }
@@ -66,8 +91,12 @@ impl<E: Event> Next<E> {
     }
 
     /// Invoke the remaining waterfall chain exactly once.
-    pub async fn call(self, args: E::Args) -> Result<E::Output, InvocationFailure> {
-        let output = self.inner.call(Box::new(args)).await?;
+    pub async fn call(self, args: E::Args) -> Result<E::Output, DispatchError> {
+        let output = self
+            .inner
+            .call(Box::new(args))
+            .await
+            .map_err(DispatchError::from)?;
         Ok(*output
             .downcast::<E::Output>()
             .expect("Event contract preflight guarantees Around output type"))
@@ -191,6 +220,21 @@ where
     match erased.downcast::<InvocationFailure>() {
         Ok(failure) => *failure,
         Err(_) => InvocationFailure::returned(diagnostic),
+    }
+}
+
+fn normalize_around_returned<Err>(error: Err) -> ChainError
+where
+    Err: Error + 'static,
+{
+    let diagnostic = error.to_string();
+    let erased: Box<dyn Error> = Box::new(error);
+    match erased.downcast::<DispatchError>() {
+        Ok(dispatch) => ChainError::from(*dispatch),
+        Err(erased) => match erased.downcast::<InvocationFailure>() {
+            Ok(failure) => ChainError::Invocation(*failure),
+            Err(_) => ChainError::Invocation(InvocationFailure::returned(diagnostic)),
+        },
     }
 }
 
@@ -494,7 +538,7 @@ where
             Box::pin(async move {
                 fut.await
                     .map(|value| Box::new(value) as ErasedPayload)
-                    .map_err(normalize_returned)
+                    .map_err(normalize_around_returned)
             })
         })
     }
@@ -524,7 +568,7 @@ where
             Box::pin(async move {
                 fut.await
                     .map(|value| Box::new(value) as ErasedPayload)
-                    .map_err(normalize_returned)
+                    .map_err(normalize_around_returned)
             })
         })
     }

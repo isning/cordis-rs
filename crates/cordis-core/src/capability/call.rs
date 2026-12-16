@@ -403,16 +403,18 @@ impl PreparedPortableCall {
         })
     }
 
-    pub(crate) fn observers(&self) -> Vec<crate::gated::ExactGeneration<'_>> {
-        let mut observers = Vec::with_capacity(self.envelope.borrows.len() * 2);
+    pub(crate) fn observers(&self) -> Vec<crate::gated::BorrowObserver<'_>> {
+        let mut observers = Vec::with_capacity(self.envelope.borrows.len());
         for (index, borrow) in self.envelope.borrows.iter().enumerate() {
-            observers.push(crate::gated::ExactGeneration {
-                fiber: &self.borrows[index].owner,
-                generation: &borrow.owner_generation,
-            });
-            observers.push(crate::gated::ExactGeneration {
-                fiber: &self.borrows[index].provider,
-                generation: &borrow.occurrence.provider_generation,
+            observers.push(crate::gated::BorrowObserver {
+                owner: crate::gated::ExactGeneration {
+                    fiber: &self.borrows[index].owner,
+                    generation: &borrow.owner_generation,
+                },
+                provider: crate::gated::ExactGeneration {
+                    fiber: &self.borrows[index].provider,
+                    generation: &borrow.occurrence.provider_generation,
+                },
             });
         }
         observers

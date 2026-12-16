@@ -21,6 +21,7 @@ pub(crate) fn op_context_portable_capability_issue(
     #[serde] descriptor: PortableContractProjection,
     #[scoped] callback: v8::Global<v8::Function>,
 ) -> Result<PortableCapabilityHandleProjection, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:provide")?;
     let state = state.borrow_mut::<DomainState>();
     let stored_descriptor = descriptor.clone();
     let context = state
@@ -93,6 +94,7 @@ pub(crate) fn op_context_portable_capability_move(
     #[serde] descriptor: PortableContractProjection,
     #[serde] packet: PortablePacketProjection,
 ) -> Result<PortableCapabilityHandleProjection, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:call")?;
     let state = state.borrow_mut::<DomainState>();
     let record = state
         .portable_capability_owned
@@ -183,6 +185,7 @@ pub(crate) fn op_context_portable_capability_borrow(
     #[bigint] instance: u64,
     handle: u32,
 ) -> Result<PortableCapabilityHandleProjection, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:call")?;
     let state = state.borrow_mut::<DomainState>();
     let context = state
         .foreign_contexts
@@ -228,6 +231,7 @@ pub(crate) async fn op_context_portable_capability_invoke(
     let reference_handle = reference;
     let (reference, invocation) = {
         let mut state = state.borrow_mut();
+        crate::permissions::check_sandbox_permission(&state, "service:call")?;
         let domain = state.borrow_mut::<DomainState>();
         domain.next_portable_capability_invocation = domain
             .next_portable_capability_invocation
@@ -270,9 +274,12 @@ pub(crate) async fn op_context_portable_capability_invoke(
 pub(crate) async fn op_context_portable_capability_callback_checkpoint(
     state: Rc<RefCell<OpState>>,
 ) -> Result<bool, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_any_permission(
+        &state.borrow(),
+        &["service:call", "service:provide"],
+    )?;
     #[cfg(not(feature = "test-support"))]
     {
-        let _ = state;
         Ok(false)
     }
     #[cfg(feature = "test-support")]
@@ -297,6 +304,10 @@ pub(crate) async fn op_context_portable_capability_release(
     state: Rc<RefCell<OpState>>,
     handle: u32,
 ) -> Result<PortableCapabilityHandleProjection, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_any_permission(
+        &state.borrow(),
+        &["service:call", "service:provide"],
+    )?;
     let record = state
         .borrow_mut()
         .borrow_mut::<DomainState>()
@@ -324,6 +335,7 @@ pub(crate) fn op_context_portable_capability_open_stream(
     reference: u32,
     initial_credit: u32,
 ) -> Result<PortableCapabilityStreamProjection, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:call")?;
     let state = state.borrow_mut::<DomainState>();
     let (instance, reference) = state
         .portable_capability_refs
@@ -375,6 +387,7 @@ pub(crate) fn op_context_portable_capability_drop_ref(
     state: &mut OpState,
     reference: u32,
 ) -> Result<(), deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_any_permission(state, &["service:call", "service:provide"])?;
     state
         .borrow_mut::<DomainState>()
         .portable_capability_refs
@@ -389,6 +402,7 @@ pub(crate) fn op_context_portable_capability_snapshot(
     state: &mut OpState,
     #[bigint] instance: u64,
 ) -> Result<PortableCapabilitySnapshotProjection, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_any_permission(state, &["service:call", "service:provide"])?;
     let state = state.borrow::<DomainState>();
     let context = state
         .foreign_contexts
@@ -413,6 +427,10 @@ pub(crate) async fn op_context_portable_capability_wait_checkpoint(
     waiting_senders: u32,
     waiting_receivers: u32,
 ) -> Result<(), deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_any_permission(
+        &state.borrow(),
+        &["service:call", "service:provide"],
+    )?;
     let context = state
         .borrow()
         .borrow::<DomainState>()
@@ -436,6 +454,7 @@ pub(crate) async fn op_context_portable_capability_send(
 ) -> Result<PortableCapabilityHandleProjection, deno_error::JsErrorBox> {
     let sender = {
         let state = state.borrow();
+        crate::permissions::check_sandbox_permission(&state, "service:call")?;
         let domain = state.borrow::<DomainState>();
         let record = domain
             .portable_capability_senders
@@ -458,6 +477,7 @@ pub(crate) fn op_context_portable_capability_grant(
     receiver: u32,
     amount: u32,
 ) -> Result<PortableCapabilityHandleProjection, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "service:call")?;
     let state = state.borrow::<DomainState>();
     let receiver = state
         .portable_capability_receivers
@@ -479,6 +499,7 @@ pub(crate) async fn op_context_portable_capability_recv(
 ) -> Result<PortableCapabilityReceiveProjection, deno_error::JsErrorBox> {
     let receiver = {
         let state = state.borrow();
+        crate::permissions::check_sandbox_permission(&state, "service:call")?;
         state
             .borrow::<DomainState>()
             .portable_capability_receivers
@@ -567,6 +588,10 @@ pub(crate) async fn op_context_portable_capability_close_stream(
 ) -> Result<PortableCapabilityHandleProjection, deno_error::JsErrorBox> {
     let receiver = {
         let mut state = state.borrow_mut();
+        crate::permissions::check_sandbox_any_permission(
+            &state,
+            &["service:call", "service:provide"],
+        )?;
         let state = state.borrow_mut::<DomainState>();
         validate_portable_stream_pair(state, sender, receiver)?;
         state.portable_capability_senders.remove(&sender);
@@ -592,6 +617,10 @@ pub(crate) async fn op_context_portable_capability_close_receiver(
     state: Rc<RefCell<OpState>>,
     receiver: u32,
 ) -> Result<PortableCapabilityHandleProjection, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_any_permission(
+        &state.borrow(),
+        &["service:call", "service:provide"],
+    )?;
     let receiver = state
         .borrow_mut()
         .borrow_mut::<DomainState>()

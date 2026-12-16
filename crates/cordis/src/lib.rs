@@ -7,7 +7,7 @@
 
 pub use cordis_core::{
     BoxError, ConfigurableService, Context, Event, FiberHandle, FiberId, FiberState, InjectSpec,
-    Level, Logger, Plugin, PreparedChange, PreparedPlugin, QueryOutcome, Routing, Scope, Service,
+    Level, Logger, Plugin, PreparedChange, PreparedPlugin, QueryOutcome, RootConfig, Routing, Scope, Service,
     ServiceRealm, UpdateOutcome, effect, lifecycle, logger, observation, plugin,
 };
 

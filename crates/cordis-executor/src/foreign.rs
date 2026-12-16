@@ -54,13 +54,30 @@ pub type ExecutorFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Clone)]
 pub struct ForeignContext {
     capability: ForeignContextCapability,
-    context: Context,
+    fiber_handle: FiberHandle,
 }
 
 impl ForeignContext {
     #[doc(hidden)]
     pub fn capability(&self) -> &ForeignContextCapability {
         &self.capability
+    }
+
+    /// Return a `Logger` bound to this foreign Fiber's runtime.
+    /// Lazily resolves or initializes a Runtime-scoped root `Service` attached
+    /// to this foreign context's Root `Context`.
+    pub(crate) fn root_service_or_init<S: cordis_core::Service>(
+        &self,
+        init: impl FnOnce() -> Arc<S>,
+    ) -> Result<Arc<S>, cordis_core::service::ServiceLookupError> {
+        self.capability
+            .get_or_init_root_service(init)
+            .map_err(|_| cordis_core::service::ServiceLookupError::Unavailable { service: S::NAME })?
+    }
+
+    /// Returns the scoped logger for this foreign plugin context.
+    pub fn logger(&self) -> cordis_core::Logger {
+        self.capability.logger()
     }
 
     /// Issue one raw generated portable capability through Core.
@@ -211,10 +228,8 @@ impl ForeignContext {
     pub fn portable_event_registration_attempt(
         &self,
     ) -> Result<ForeignPortableEventRegistrationAttempt, ForeignEventRegistrationError> {
-        self.capability
-            .portable_event_registration_attempt()
-            .map(|inner| ForeignPortableEventRegistrationAttempt { inner })
-            .map_err(|_| ForeignEventRegistrationError::StaleGeneration)
+        let gen_ctx = self.capability.enter().map_err(|_| ForeignEventRegistrationError::StaleGeneration)?;
+        Ok(ForeignPortableEventRegistrationAttempt { inner: gen_ctx.portable_event_registration_attempt() })
     }
 
     /// Register one generated portable Around listener through Core.
@@ -238,6 +253,8 @@ impl ForeignContext {
         args: cordis_core::service::ValuePacket,
     ) -> Result<QueryOutcome<cordis_core::service::ValuePacket>, PortableEventDispatchError> {
         self.capability
+            .enter()
+            .map_err(|_| PortableEventDispatchError::StaleGeneration)?
             .query_portable(contract, routing, args)
             .await
             .map_err(|_| PortableEventDispatchError::StaleGeneration)?
@@ -264,6 +281,8 @@ impl ForeignContext {
             + 'static,
     {
         self.capability
+            .enter()
+            .map_err(|_| PortableEventDispatchError::StaleGeneration)?
             .waterfall_portable(contract, routing, args, tail)
             .await
             .map_err(|_| PortableEventDispatchError::StaleGeneration)?
@@ -297,6 +316,8 @@ impl ForeignContext {
         let started = owner.start(async move {
             let result = async {
                 capability
+                    .enter()
+                    .map_err(|_| PortableWaterfallSuspensionError::StaleGeneration)?
                     .waterfall_portable(contract, routing, args, move |args| async move {
                         let cancelled = || cordis_core::event::PortableEventFailure {
                             code: "cordis/executor-suspension-cancelled".into(),
@@ -342,14 +363,20 @@ impl ForeignContext {
         })
     }
 
-    #[cfg(test)]
-    fn new(context: Context) -> Self {
-        let capability = capture_foreign_context(&context)
-            .expect("ForeignPlugin captures Context while its apply generation is open");
-        Self {
+    pub(crate) fn try_new(context: Context) -> Result<Self, ForeignHandleError> {
+        let fiber_handle = foreign_context_fiber_handle(&context);
+        let capability =
+            capture_foreign_context(&context).map_err(|_| ForeignHandleError::StaleGeneration)?;
+        Ok(Self {
             capability,
-            context,
-        }
+            fiber_handle,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(context: Context) -> Self {
+        Self::try_new(context)
+            .expect("ForeignPlugin captures Context while its apply generation is open")
     }
 
     /// Validate that this Context still belongs to its exact open generation.
@@ -403,8 +430,9 @@ impl ForeignContext {
         L: Listener<E>,
     {
         self.capability
-            .on::<E, L>(listener)
+            .enter()
             .map_err(|_| ForeignHandleError::StaleGeneration)?
+            .on::<E, L>(listener)
             .map_err(|error| ForeignHandleError::Core(error.to_string()))
     }
 
@@ -419,7 +447,38 @@ impl ForeignContext {
         E::Args: Clone,
     {
         self.capability
+            .enter()
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
             .query::<E>(Routing::Unscoped, args)
+            .await
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
+            .map_err(|error| ForeignHandleError::Core(error.to_string()))
+    }
+
+    /// Project this exact generation's Event scope for routed dispatch.
+    #[cfg(feature = "experimental-foreign")]
+    pub(crate) fn event_scope(&self) -> Result<cordis_core::event::Scope, ForeignHandleError> {
+        self.capability
+            .enter()
+            .map(|g| g.event_scope())
+            .map_err(|_| ForeignHandleError::StaleGeneration)
+    }
+    /// Run an identity-tailed waterfall through this exact generation with
+    /// explicit routing.
+    pub(crate) async fn waterfall_identity_routed<E>(
+        &self,
+        routing: Routing,
+        args: E::Args,
+    ) -> Result<E::Output, ForeignHandleError>
+    where
+        E: Event,
+        E::Args: Send + 'static,
+        E::Output: From<E::Args>,
+    {
+        self.capability
+            .enter()
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
+            .waterfall_identity::<E>(routing, args)
             .await
             .map_err(|_| ForeignHandleError::StaleGeneration)?
             .map_err(|error| ForeignHandleError::Core(error.to_string()))
@@ -436,11 +495,8 @@ impl ForeignContext {
         E::Args: Send + 'static,
         E::Output: From<E::Args>,
     {
-        self.capability
-            .waterfall_identity::<E>(Routing::Unscoped, args)
+        self.waterfall_identity_routed::<E>(Routing::Unscoped, args)
             .await
-            .map_err(|_| ForeignHandleError::StaleGeneration)?
-            .map_err(|error| ForeignHandleError::Core(error.to_string()))
     }
 
     /// Register one runtime-named operation-polymorphic Event listener.
@@ -464,8 +520,9 @@ impl ForeignContext {
         AErr: Error + 'static,
     {
         self.capability
-            .on_dynamic_named::<E, _, _, _, _, _, _>(event, plain, around, options)
+            .enter()
             .map_err(|_| ForeignHandleError::StaleGeneration)?
+            .on_dynamic_named::<E, _, _, _, _, _, _>(event, plain, around, options)
             .map_err(|error| ForeignHandleError::Core(error.to_string()))
     }
 
@@ -480,6 +537,8 @@ impl ForeignContext {
     ) -> Result<Option<(u32, usize, cordis_core::event::ListenerRegistrationId)>, ForeignHandleError>
     {
         self.capability
+            .enter()
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
             .named_emit_candidate::<E>(event, epoch, index)
             .map_err(|_| ForeignHandleError::StaleGeneration)
     }
@@ -493,6 +552,8 @@ impl ForeignContext {
         listener: &cordis_core::event::ListenerRegistrationId,
     ) -> Result<bool, ForeignHandleError> {
         self.capability
+            .enter()
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
             .named_listener_is_registered::<E>(event, listener)
             .map_err(|_| ForeignHandleError::StaleGeneration)
     }
@@ -526,6 +587,8 @@ impl ForeignContext {
         E::Args: Clone,
     {
         self.capability
+            .enter()
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
             .emit_named_filtered::<E>(event, args, selected)
             .await
             .map_err(|_| ForeignHandleError::StaleGeneration)?
@@ -546,6 +609,8 @@ impl ForeignContext {
         E::Args: Clone,
     {
         self.capability
+            .enter()
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
             .query_named::<E>(event, routing, args)
             .await
             .map_err(|_| ForeignHandleError::StaleGeneration)?
@@ -569,6 +634,8 @@ impl ForeignContext {
         Err: Error + 'static,
     {
         self.capability
+            .enter()
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
             .waterfall_named::<E, F, Fut, Err>(event, routing, args, tail)
             .await
             .map_err(|_| ForeignHandleError::StaleGeneration)?
@@ -623,7 +690,8 @@ impl ForeignContext {
     /// Snapshot read-only metadata from the exact core-owned Fiber generation.
     pub fn fiber_projection(&self) -> Result<ForeignFiberProjection, ForeignHandleError> {
         self.capability
-            .fiber_projection()
+            .enter()
+            .map(|g| g.fiber_projection())
             .map(|projection| ForeignFiberProjection {
                 name: projection.name().to_owned(),
                 state: projection.state(),
@@ -639,7 +707,7 @@ impl ForeignContext {
         &self,
         identity: cordis_core::__internal::ForeignRegistryIdentity,
     ) -> Vec<FiberId> {
-        cordis_core::__internal::foreign_registry_fiber_ids::<P>(&self.context, identity)
+        self.capability.registry_fiber_ids::<P>(identity)
     }
 
     /// Resolve one callback identity through the owning Runtime's Registry.
@@ -648,7 +716,7 @@ impl ForeignContext {
         &self,
         identity: cordis_core::__internal::ForeignRegistryIdentity,
     ) -> cordis_core::__internal::ForeignRegistryIdentity {
-        cordis_core::__internal::resolve_foreign_registry_identity(&self.context, identity)
+        self.capability.resolve_registry_identity(identity)
     }
 
     /// Commit one Runtime-local callback replacement alias.
@@ -657,8 +725,11 @@ impl ForeignContext {
         &self,
         source: cordis_core::__internal::ForeignRegistryIdentity,
         target: cordis_core::__internal::ForeignRegistryIdentity,
-    ) -> cordis_core::__internal::ForeignRegistryIdentity {
-        cordis_core::__internal::replace_foreign_registry_alias(&self.context, source, target)
+    ) -> Result<
+        cordis_core::__internal::ForeignRegistryIdentity,
+        cordis_core::__internal::StaleForeignGeneration,
+    > {
+        self.capability.replace_registry_alias(source, target)
     }
 
     /// Report whether this Runtime's alias graph retains an identity.
@@ -667,35 +738,33 @@ impl ForeignContext {
         &self,
         identity: cordis_core::__internal::ForeignRegistryIdentity,
     ) -> bool {
-        cordis_core::__internal::foreign_registry_identity_referenced(&self.context, identity)
+        self.capability.registry_identity_referenced(identity)
     }
 
     /// Ask core to synchronously claim this Context's Fiber for terminal
     /// disposal. The foreign executor receives only the claim outcome.
     #[doc(hidden)]
     pub fn request_dispose(&self) -> bool {
-        request_foreign_dispose(&foreign_context_fiber_handle(&self.context))
+        request_foreign_dispose(&self.fiber_handle)
     }
 
     /// Observe the core-owned terminal claim without gaining a second claim
     /// authority.
     #[doc(hidden)]
     pub fn dispose_claimed(&self) -> bool {
-        foreign_dispose_claimed(&foreign_context_fiber_handle(&self.context))
+        foreign_dispose_claimed(&self.fiber_handle)
     }
 
     /// Report completion of this Fiber's terminal cleanup and Registry barrier.
     #[doc(hidden)]
     pub fn dispose_complete(&self) -> bool {
-        cordis_core::__internal::foreign_dispose_complete(&foreign_context_fiber_handle(
-            &self.context,
-        ))
+        cordis_core::__internal::foreign_dispose_complete(&self.fiber_handle)
     }
 
     /// Await the exact Core terminal-claim commit without polling.
     #[doc(hidden)]
     pub async fn wait_dispose_claimed(&self) {
-        wait_foreign_dispose_claimed(&foreign_context_fiber_handle(&self.context)).await;
+        wait_foreign_dispose_claimed(&self.fiber_handle).await;
     }
 
     /// Await either exact-generation replacement or terminal disposal commit.
@@ -707,19 +776,19 @@ impl ForeignContext {
     /// Await core's complete terminal barrier for this Context's Fiber.
     #[doc(hidden)]
     pub async fn wait_dispose(&self) {
-        wait_foreign_dispose(&foreign_context_fiber_handle(&self.context)).await;
+        wait_foreign_dispose(&self.fiber_handle).await;
     }
 
     /// Read the current state of the real Fiber selected by this Context.
     #[doc(hidden)]
     pub fn lifecycle_state(&self) -> FiberState {
-        foreign_context_fiber_handle(&self.context).state()
+        self.fiber_handle.state()
     }
 
     /// Copy the real Fiber's opaque correlation identity.
     #[doc(hidden)]
     pub fn lifecycle_id(&self) -> FiberId {
-        foreign_context_fiber_handle(&self.context).id()
+        self.fiber_handle.id()
     }
 
     /// Bind one fresh compatibility-domain value identity to this exact
@@ -804,7 +873,194 @@ impl ForeignContext {
     /// Allocate an opaque realm in this foreign Context's Core runtime.
     #[doc(hidden)]
     pub fn new_service_realm(&self) -> cordis_core::ServiceRealm {
-        self.context.new_service_realm()
+        self.capability.enter().expect("active foreign generation").new_service_realm()
+    }
+
+    /// Admit a child and attach it to this generation before returning to the
+    /// guest. Initial settlement belongs to Core and can suspend on guest work.
+    #[doc(hidden)]
+    /// Atomically publish multiple lanes (`Native`, `ExecutorLocal`, `Portable`)
+    /// under one `ServiceSlot` and `ServiceOccurrenceId`.
+    pub(crate) fn provide_multi_lane(
+        &self,
+        name: ServiceName,
+        payload: cordis_core::service::MultiLanePayload,
+    ) -> Result<
+        cordis_core::service::MultiLaneServicePublication,
+        cordis_core::service::MultiLanePublishError,
+    > {
+        self.capability.provide_multi_lane(name, payload)
+    }
+    /// Read `EventStore::wire_codec_mask` directly for `event` (single source of truth).
+    pub fn event_wire_codec_mask(&self, event: &str) -> cordis_core::WireCodecMask {
+        self.capability.event_wire_codec_mask(event)
+    }
+
+    /// Register a wire-only listener directly into Core's per-`EventName` mixed bucket.
+    pub fn on_wire_with<L>(
+        &self,
+        event: impl Into<String>,
+        codec_mask: cordis_core::WireCodecMask,
+        listener: L,
+        options: ListenerOptions,
+    ) -> Result<ListenerRegistration, ForeignHandleError>
+    where
+        L: Listener<cordis_core::event::WireEvent>,
+    {
+        let event = event.into();
+        self.capability
+            .enter()
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
+            .on_wire_with(&event, codec_mask, listener, options)
+            .map_err(|error| ForeignHandleError::Core(error.to_string()))
+    }
+
+    /// Register a prefix-matched wire listener directly into Core's prefix bucket.
+    pub fn on_wire_prefix_with<F, Fut, Err>(
+        &self,
+        prefix: impl Into<String>,
+        codec_mask: cordis_core::WireCodecMask,
+        listener: F,
+        options: ListenerOptions,
+    ) -> Result<ListenerRegistration, ForeignHandleError>
+    where
+        F: Fn(cordis_core::Context, &str, cordis_core::event::OpaqueWirePayload) -> Fut
+            + Send
+            + Sync
+            + 'static,
+        Fut: std::future::Future<
+                Output = Result<Option<cordis_core::event::OpaqueWirePayload>, Err>,
+            > + Send
+            + 'static,
+        Err: std::error::Error + 'static,
+    {
+        let prefix = prefix.into();
+        self.capability
+            .enter()
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
+            .on_wire_prefix_with(&prefix, codec_mask, listener, options)
+            .map_err(|error| ForeignHandleError::Core(error.to_string()))
+    }
+
+    /// Dispatch a wire-encoded notification event directly into Core's per-`EventName` mixed bucket.
+    pub async fn emit_wire(
+        &self,
+        event: impl Into<String>,
+        routing: Routing,
+        payload: cordis_core::event::OpaqueWirePayload,
+    ) -> Result<(), ForeignWireDispatchError> {
+        let event = event.into();
+        self.capability
+            .enter()
+            .map_err(|_| ForeignWireDispatchError::StaleGeneration)?
+            .emit_wire(&event, routing, payload)
+            .await
+            .map_err(|_| ForeignWireDispatchError::StaleGeneration)?
+            .map_err(ForeignWireDispatchError::Dispatch)
+    }
+
+    /// Dispatch a wire-encoded query event directly into Core's per-`EventName` mixed bucket.
+    pub async fn query_wire(
+        &self,
+        event: impl Into<String>,
+        routing: Routing,
+        payload: cordis_core::event::OpaqueWirePayload,
+    ) -> Result<QueryOutcome<cordis_core::event::OpaqueWirePayload>, ForeignWireDispatchError> {
+        let event = event.into();
+        self.capability
+            .enter()
+            .map_err(|_| ForeignWireDispatchError::StaleGeneration)?
+            .query_wire(&event, routing, payload)
+            .await
+            .map_err(|_| ForeignWireDispatchError::StaleGeneration)?
+            .map_err(ForeignWireDispatchError::Dispatch)
+    }
+
+    /// Dispatch a wire-encoded waterfall event directly into Core's per-`EventName` mixed bucket.
+    pub async fn waterfall_wire<F, Fut, Err>(
+        &self,
+        event: impl Into<String>,
+        routing: Routing,
+        payload: cordis_core::event::OpaqueWirePayload,
+        tail: F,
+    ) -> Result<cordis_core::event::OpaqueWirePayload, ForeignWireDispatchError>
+    where
+        F: FnOnce(cordis_core::event::OpaqueWirePayload) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<cordis_core::event::OpaqueWirePayload, Err>> + Send + 'static,
+        Err: Error + 'static,
+    {
+        let event = event.into();
+        self.capability
+            .enter()
+            .map_err(|_| ForeignWireDispatchError::StaleGeneration)?
+            .waterfall_wire(&event, routing, payload, tail)
+            .await
+            .map_err(|_| ForeignWireDispatchError::StaleGeneration)?
+            .map_err(ForeignWireDispatchError::Dispatch)
+    }
+
+    /// Generation-checked `ServiceRealm` allocation via C4's `ForeignContextCapability`.
+    pub fn new_service_realm_checked(
+        &self,
+    ) -> Result<cordis_core::ServiceRealm, ForeignHandleError> {
+        Ok(self
+            .capability
+            .enter()
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
+            .new_service_realm())
+    }
+
+    /// Generation-checked child context derivation with an isolated `ServiceRealm` for `name`.
+    pub fn with_isolated_service(&self, name: ServiceName) -> Result<Self, ForeignHandleError> {
+        let capability = self
+            .capability
+            .enter()
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
+            .with_isolated_service(name);
+        Ok(Self {
+            capability,
+            fiber_handle: self.fiber_handle.clone(),
+        })
+    }
+
+    /// Generation-checked child context derivation mapping explicit `(ServiceName, ServiceRealm)` pairs.
+    pub fn with_service_realms(
+        &self,
+        realms: Vec<(ServiceName, cordis_core::ServiceRealm)>,
+    ) -> Result<Result<Self, cordis_core::service::RealmMappingError>, ForeignHandleError> {
+        let gen_ctx = self
+            .capability
+            .enter()
+            .map_err(|_| ForeignHandleError::StaleGeneration)?;
+        match gen_ctx.with_service_realms(realms) {
+            Ok(capability) => Ok(Ok(Self {
+                capability,
+                fiber_handle: self.fiber_handle.clone(),
+            })),
+            Err(err) => Ok(Err(err)),
+        }
+    }
+
+    /// Generation-checked `Scope` projection via C4's `ForeignContextCapability`.
+    pub fn scope(&self) -> Result<cordis_core::event::Scope, ForeignHandleError> {
+        Ok(self
+            .capability
+            .enter()
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
+            .scope())
+    }
+
+    /// Generation-checked child context derivation with a fresh descendant `Scope`.
+    pub fn with_child_scope(&self) -> Result<Self, ForeignHandleError> {
+        let capability = self
+            .capability
+            .enter()
+            .map_err(|_| ForeignHandleError::StaleGeneration)?
+            .with_child_scope();
+        Ok(Self {
+            capability,
+            fiber_handle: self.fiber_handle.clone(),
+        })
     }
 
     /// Admit a child and attach it to this generation before returning to the
@@ -1568,6 +1824,34 @@ pub enum ForeignHandleError {
     Core(String),
 }
 
+/// Structured error returned by wire-event dispatch on a [`ForeignContext`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ForeignWireDispatchError {
+    /// The issuing executor generation is no longer active.
+    StaleGeneration,
+    /// Core rejected or failed event dispatch (e.g. `DispatchError::WireCodecUnsupported`).
+    Dispatch(cordis_core::event::DispatchError),
+}
+
+impl std::fmt::Display for ForeignWireDispatchError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StaleGeneration => formatter.write_str("foreign handle generation is stale"),
+            Self::Dispatch(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl Error for ForeignWireDispatchError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::StaleGeneration => None,
+            Self::Dispatch(error) => Some(error),
+        }
+    }
+}
+
 /// Structured refusal to register one portable Event listener.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -1841,16 +2125,27 @@ impl<E: PluginExecutor> Plugin for ForeignPlugin<E> {
             let capability = capture_foreign_context(&context).map_err(|_| {
                 ForeignPluginError::CloseRegistration(EffectRegistrationError::InactiveContext)
             })?;
+            let fiber_handle = foreign_context_fiber_handle(&context);
             let instance = executor
                 .instantiate(definition)
                 .await
                 .map_err(ForeignPluginError::Instantiate)?;
-            let instance = Arc::new(Mutex::new(Some(instance)));
-            let close_owner = instance.clone();
+            // Held across `.await` during foreign instance activation and cleanup.
+            #[allow(clippy::disallowed_types)]
+            let slot = Arc::new(tokio::sync::Mutex::new(Some(instance)));
+            // Acquire the exclusive activation guard BEFORE registering the
+            // Core cleanup effect so cancellation or panic during `activate`
+            // releases `guard` automatically and leaves `Some(instance)` intact
+            // for Core's cleanup barrier to await and propagate `close_for_generation`.
+            let mut guard = slot.clone().lock_owned().await;
+            let close_owner = slot.clone();
 
             let registration = capability
                 .effect(move || async move {
-                    let instance = take_instance(&close_owner);
+                    let instance = {
+                        let mut state = close_owner.lock().await;
+                        state.take()
+                    };
                     match instance {
                         Some(instance) => instance.close_for_generation().await,
                         None => Ok(()),
@@ -1858,8 +2153,8 @@ impl<E: PluginExecutor> Plugin for ForeignPlugin<E> {
                 })
                 .unwrap_or(Err(EffectRegistrationError::InactiveContext));
             if let Err(error) = registration {
-                let unadmitted =
-                    take_instance(&instance).expect("no effect claimed the allocation");
+                let unadmitted = guard.take().expect("no effect claimed the allocation");
+                drop(guard);
                 unadmitted
                     .close_for_generation()
                     .await
@@ -1867,67 +2162,144 @@ impl<E: PluginExecutor> Plugin for ForeignPlugin<E> {
                 return Err(ForeignPluginError::CloseRegistration(error));
             }
 
-            let mut lease = InstanceLease::take(instance);
-            lease
+            let result = guard
+                .as_mut()
+                .expect("foreign instance remains populated while activation guard is held")
                 .activate(ForeignContext {
-                    context,
                     capability,
+                    fiber_handle,
                 })
                 .await
-                .map_err(ForeignPluginError::Activate)
+                .map_err(ForeignPluginError::Activate);
+            drop(guard);
+            result
         }
     }
 }
 
-fn take_instance<I>(cell: &Mutex<Option<I>>) -> Option<I> {
-    cell.lock().take()
+/// Trait for lazily started foreign runtime domains (such as Embedded Bun).
+pub trait RuntimeDomain: Send + Sync + 'static {
+    /// Error returned if starting the runtime domain fails.
+    type Error: Error + Send + Sync + 'static;
+
+    /// Start the runtime domain asynchronously without blocking Tokio worker threads.
+    fn start_async() -> ExecutorFuture<'static, Result<Self, Self::Error>>
+    where
+        Self: Sized;
+
+    /// Optional Core shutdown hook for graceful teardown ordering.
+    fn shutdown_hook(&self) -> Option<cordis_core::RuntimeDomainShutdown> {
+        None
+    }
 }
 
-struct InstanceLease<I> {
-    cell: Arc<Mutex<Option<I>>>,
-    instance: Option<I>,
+struct LazyDomainState<D> {
+    domain: Option<Arc<D>>,
 }
 
-impl<I> InstanceLease<I> {
-    fn take(cell: Arc<Mutex<Option<I>>>) -> Self {
-        let instance = take_instance(&cell)
-            .expect("the lifecycle arbiter leases one foreign instance at a time");
+/// Lazily initialized singleton runtime domain container (`AP-36`).
+///
+/// Zero runtime domains are started until the first [`DomainLease`] is acquired.
+pub struct LazyRuntimeDomain<D: RuntimeDomain> {
+    // Held across `.await` while starting the lazy runtime domain once.
+    #[allow(clippy::disallowed_types)]
+    state: Arc<tokio::sync::Mutex<LazyDomainState<D>>>,
+    started: Arc<std::sync::atomic::AtomicBool>,
+    leases: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<D: RuntimeDomain> Default for LazyRuntimeDomain<D> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<D: RuntimeDomain> LazyRuntimeDomain<D> {
+    /// Create an unstarted lazy runtime domain container.
+    #[must_use]
+    #[allow(clippy::disallowed_types)]
+    pub fn new() -> Self {
         Self {
-            cell,
-            instance: Some(instance),
+            state: Arc::new(tokio::sync::Mutex::new(LazyDomainState { domain: None })),
+            started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            leases: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    /// Return whether an underlying runtime domain instance is currently active.
+    #[must_use]
+    pub fn is_started(&self) -> bool {
+        self.started.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Return the number of live [`DomainLease`] guards pinning this domain.
+    #[must_use]
+    pub fn active_leases(&self) -> usize {
+        self.leases.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Acquire an RAII [`DomainLease`], starting the runtime domain asynchronously
+    /// on first use.
+    pub async fn acquire(&self) -> Result<DomainLease<D>, D::Error> {
+        let mut guard = self.state.lock().await;
+        let domain = if let Some(existing) = &guard.domain {
+            Arc::clone(existing)
+        } else {
+            let started = Arc::new(D::start_async().await?);
+            guard.domain = Some(Arc::clone(&started));
+            self.started
+                .store(true, std::sync::atomic::Ordering::Release);
+            started
+        };
+        self.leases
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(DomainLease {
+            domain,
+            leases: Arc::clone(&self.leases),
+        })
+    }
+
+    /// Detach and return the underlying domain if zero leases are active.
+    pub async fn take_if_idle(&self) -> Option<Arc<D>> {
+        let mut guard = self.state.lock().await;
+        if self.leases.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            let taken = guard.domain.take();
+            if taken.is_some() {
+                self.started
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+            taken
+        } else {
+            None
         }
     }
 }
 
-impl<I> std::ops::Deref for InstanceLease<I> {
-    type Target = I;
+/// RAII lease keeping a lazily initialized [`RuntimeDomain`] pinned while active.
+pub struct DomainLease<D: RuntimeDomain> {
+    domain: Arc<D>,
+    leases: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<D: RuntimeDomain> DomainLease<D> {
+    /// Access the underlying shared `Arc<D>`.
+    #[must_use]
+    pub fn domain(&self) -> &Arc<D> {
+        &self.domain
+    }
+}
+
+impl<D: RuntimeDomain> std::ops::Deref for DomainLease<D> {
+    type Target = D;
 
     fn deref(&self) -> &Self::Target {
-        self.instance
-            .as_ref()
-            .expect("the foreign instance lease remains populated")
+        &self.domain
     }
 }
 
-impl<I> std::ops::DerefMut for InstanceLease<I> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.instance
-            .as_mut()
-            .expect("the foreign instance lease remains populated")
-    }
-}
-
-impl<I> Drop for InstanceLease<I> {
+impl<D: RuntimeDomain> Drop for DomainLease<D> {
     fn drop(&mut self) {
-        let instance = self
-            .instance
-            .take()
-            .expect("the foreign instance lease returns one value");
-        let replaced = self.cell.lock().replace(instance);
-        debug_assert!(
-            replaced.is_none(),
-            "the foreign instance lease is exclusive"
-        );
-        drop(replaced);
+        self.leases
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }

@@ -18,6 +18,16 @@ help: a similar name exists in the module
 help: a similar name exists in the module
   |
 1 - use cordis_core::{BoxFuture, Registry, Runtime, RuntimeId, DynPlugin, List};
+1 + use cordis_core::{BoxFuture, Registry, runtime, RuntimeId, DynPlugin, List};
+  |
+help: a similar name exists in the module
+  |
+1 - use cordis_core::{BoxFuture, Registry, Runtime, RuntimeId, DynPlugin, List};
+1 + use cordis_core::{BoxFuture, Registry, Runtime, runtime, DynPlugin, List};
+  |
+help: a similar name exists in the module
+  |
+1 - use cordis_core::{BoxFuture, Registry, Runtime, RuntimeId, DynPlugin, List};
 1 + use cordis_core::{BoxFuture, Registry, Runtime, RuntimeId, Plugin, List};
   |
 

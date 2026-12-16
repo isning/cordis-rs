@@ -1,11 +1,12 @@
-error[E0451]: fields `id`, `service`, `realm`, `provider` and `visible` of struct `ServiceSnapshot` are private
+error[E0451]: fields `id`, `service`, `realm`, `provider`, `visible` and `portable` of struct `ServiceSnapshot` are private
  --> tests/ui-observation/fail/constructors_are_private.rs:6:9
   |
 5 |     let _ = ServiceSnapshot {
   |             --------------- in this type
-6 |         id, service: String::new(), realm, provider, visible: false,
-  |         ^^  ^^^^^^^                 ^^^^^  ^^^^^^^^  ^^^^^^^ private field
-  |         |   |                       |      |
+6 |         id, service: String::new(), realm, provider, visible: false, portable: Default::default(),
+  |         ^^  ^^^^^^^                 ^^^^^  ^^^^^^^^  ^^^^^^^         ^^^^^^^^ private field
+  |         |   |                       |      |         |
+  |         |   |                       |      |         private field
   |         |   |                       |      private field
   |         |   private field           private field
   |         private field

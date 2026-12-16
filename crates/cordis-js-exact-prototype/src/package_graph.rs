@@ -235,9 +235,7 @@ impl PreparedPackageGraph {
             .into_iter()
             .map(|((referrer, request), target)| {
                 let referrer = namespaced_url(&referrer, &namespace);
-                let target = if target.starts_with("cordis-package:")
-                    || target.starts_with("cordis:external/")
-                {
+                let target = if target != "cordis:host" {
                     namespaced_url(&target, &namespace)
                 } else {
                     target
@@ -266,6 +264,82 @@ impl PreparedPackageGraph {
 
     pub(crate) fn entry_package(&self) -> &str {
         &self.entry_package
+    }
+
+    pub(crate) fn verify_confined(
+        &self,
+        checker: &cordis_permissions::PermissionChecker,
+        package_root: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        let check_file_url = |raw: &str, label: &str| -> anyhow::Result<()> {
+            let url = ModuleSpecifier::parse(raw).map_err(|err| {
+                anyhow::anyhow!(
+                    "prepared package graph contains invalid {label} specifier '{raw}': {err}"
+                )
+            })?;
+            if url.scheme() != "file" {
+                anyhow::bail!(
+                    "prepared package graph {label} specifier '{raw}' must use file:// scheme in confined mode"
+                );
+            }
+            if let Some(host) = url.host_str()
+                && !host.is_empty()
+                && !host.eq_ignore_ascii_case("localhost")
+            {
+                anyhow::bail!(
+                    "prepared package graph {label} specifier '{raw}' must not specify remote host"
+                );
+            }
+            let path = url.to_file_path().map_err(|()| {
+                anyhow::anyhow!(
+                    "prepared package graph {label} specifier '{raw}' is not a valid local file path"
+                )
+            })?;
+            checker
+                .check_module_path(&path, package_root)
+                .map_err(|err| {
+                    anyhow::anyhow!(
+                        "permission denied for prepared package graph {label} specifier '{raw}': {err}"
+                    )
+                })
+        };
+
+        check_file_url(self.entry_specifier().as_str(), "entry")?;
+        for node in self.packages.values() {
+            check_file_url(node.root_url.as_str(), "package root")?;
+        }
+        for url in self.modules.keys() {
+            check_file_url(url, "module")?;
+        }
+        for ((referrer, request), target) in self.redirects.iter() {
+            check_file_url(referrer, "redirect referrer")?;
+            if target == "cordis:host"
+                && (request == "cordis" || request == "@deepseek-ai/cordis")
+            {
+                continue;
+            }
+            if let Some(name) = external_name(target)
+                && let Some(HostExternal::Module(specifier)) = self.externals.get(name)
+            {
+                check_file_url(specifier.as_str(), "external module")?;
+                continue;
+            }
+            check_file_url(target, "redirect target")?;
+        }
+        for (name, external) in self.externals.iter() {
+            match external {
+                HostExternal::Cordis if name == "cordis" || name == "@deepseek-ai/cordis" => {}
+                HostExternal::Module(specifier) => {
+                    check_file_url(specifier.as_str(), "external module")?;
+                }
+                _ => {
+                    anyhow::bail!(
+                        "prepared package graph external '{name}' is not allowed in confined mode"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn resolve(

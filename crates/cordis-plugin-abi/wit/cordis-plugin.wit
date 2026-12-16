@@ -1,0 +1,293 @@
+package cordis:plugin@0.3.0;
+
+/// Core value, codec, status, and envelope types shared by every Wasm
+/// Component plugin targeting the fixed Cordis framework world.
+interface types {
+    /// Wire codec negotiated over the Portable service/event lane.
+    enum codec {
+        /// Universal self-describing text format (`JSON`).
+        json,
+        /// Universal compact binary format (`CBOR`).
+        cbor,
+        /// Zero-copy-deserialization Rust-to-Rust format (`rkyv`).
+        rkyv,
+        /// Compact universal binary wire format (`postcard`).
+        postcard,
+    }
+
+    /// Unified ABI v1 status codes (1-to-1 with `cordis_plugin_abi::v1::AbiStatusCode`).
+    enum status-code {
+        ok,
+        invalid-arg,
+        not-found,
+        permission-denied,
+        timeout,
+        cancelled,
+        backpressure-full,
+        quota-exceeded,
+        draining,
+        internal,
+        abi-mismatch,
+        unavailable,
+        codec-unsupported,
+        polled-after-completion,
+        codec-changed,
+    }
+
+    /// Cordis Event listener role.
+    enum event-role {
+        observer,
+        responder,
+        mapper,
+        around,
+    }
+
+    /// Structured listener flags replacing raw `u8` bitmasks.
+    flags listener-flags {
+        global,
+        prepend,
+        once,
+    }
+
+    /// Structured log severity levels.
+    enum log-level {
+        error,
+        warn,
+        info,
+        debug,
+        trace,
+    }
+
+    /// Dedicated sandbox container directory kinds.
+    enum container-dir-kind {
+        data,
+        cache,
+        tmp,
+    }
+
+    /// Reason why a Fiber generation is closing.
+    enum close-reason {
+        dispose,
+        rollback,
+        cancel,
+        trap,
+    }
+
+    /// Multi-codec service invocation envelope.
+    record service-envelope {
+        codec: codec,
+        method: string,
+        payload: list<u8>,
+    }
+
+    /// Multi-codec event payload envelope.
+    record event-envelope {
+        codec: codec,
+        event-name: string,
+        payload: list<u8>,
+    }
+
+    /// Single codec-tagged frame returned by `stream-rx.recv`.
+    record stream-frame {
+        codec: codec,
+        payload: list<u8>,
+    }
+
+    /// Structured plugin/host error aligned with `AbiError`.
+    record plugin-error {
+        status: status-code,
+        code: string,
+        message: string,
+    }
+
+    /// Static descriptor returned by a plugin before activation.
+    record plugin-descriptor {
+        id: string,
+        name: string,
+        version: string,
+        codecs: list<codec>,
+        inject: list<string>,
+        permissions-json: string,
+        locales: string,
+    }
+}
+
+/// Host capabilities imported by a Cordis Wasm Component plugin.
+///
+/// Uses native Component Model `resource` handles so the Canonical ABI
+/// manages deterministic teardown automatically without raw `u64` handles,
+/// `0` root sentinels, or manual `drop-handle` calls.
+interface host {
+    use types.{
+        codec, container-dir-kind, event-envelope, event-role, listener-flags, log-level,
+        plugin-error, service-envelope, stream-frame,
+    };
+
+    /// RAII registration handle for a published service or event subscription.
+    /// Dropping the resource automatically unpublishes/unsubscribes on the host.
+    resource registration {
+        /// Explicitly withdraw the service publication or event subscription early.
+        unregister: func() -> result<_, plugin-error>;
+    }
+
+    /// Host-managed isolated `ServiceRealm` resource.
+    resource service-realm;
+
+    /// Host-managed `Scope` resource.
+    resource scope;
+
+    /// Single `(service-name, realm)` override for `context.with-service-realms`.
+    record realm-mapping {
+        service-name: string,
+        realm: borrow<service-realm>,
+    }
+
+    /// Credit-flow-controlled stream sender resource.
+    resource stream-tx {
+        /// Send a codec-tagged frame on this stream.
+        send: func(codec: codec, payload: list<u8>) -> result<_, plugin-error>;
+        /// Close this stream sender.
+        close: func() -> result<_, plugin-error>;
+    }
+
+    /// Credit-flow-controlled stream receiver resource.
+    resource stream-rx {
+        /// Receive the next codec-tagged frame (`none` = EOF).
+        recv: func() -> result<option<stream-frame>, plugin-error>;
+        /// Grant additional producer credit.
+        grant: func(credit: u32) -> result<_, plugin-error>;
+        /// Close this stream receiver.
+        close: func() -> result<_, plugin-error>;
+    }
+
+    /// Pair of owned stream resources returned by `context.stream-open`.
+    record stream-pair {
+        tx: stream-tx,
+        rx: stream-rx,
+    }
+
+    /// Scoped host execution context passed to `guest.activate` and derivable
+    /// into child contexts with isolated realms or child scopes.
+    resource context {
+        /// Return the current Fiber generation identifier.
+        generation: func() -> u64;
+
+        /// Publish a multi-codec Portable Service handled by `callback-id`.
+        provide-service: func(
+            service-name: string,
+            contract-fingerprint: u64,
+            codecs: list<codec>,
+            callback-id: u32,
+        ) -> result<registration, plugin-error>;
+
+        /// Negotiate the highest-priority mutually supported codec with a published
+        /// Portable Service.
+        negotiate-service-codec: func(
+            service-name: string,
+            contract-fingerprint: u64,
+            preferred-codecs: list<codec>,
+        ) -> result<codec, plugin-error>;
+
+        /// Invoke a published Portable Service using an already-negotiated codec.
+        call-service: func(
+            service-name: string,
+            contract-fingerprint: u64,
+            codec: codec,
+            method: string,
+            payload: list<u8>,
+        ) -> result<service-envelope, plugin-error>;
+
+        /// Subscribe to a typed Event using `callback-id`.
+        subscribe-event: func(
+            event-name: string,
+            role: event-role,
+            codecs: list<codec>,
+            callback-id: u32,
+            %flags: listener-flags,
+        ) -> result<registration, plugin-error>;
+
+        /// Emit a fire-and-forget Event to all matching observers.
+        emit-event: func(
+            event-name: string,
+            scoped: bool,
+            codec: codec,
+            payload: list<u8>,
+            origin-tag: option<u64>,
+        ) -> result<_, plugin-error>;
+
+        /// Query responders for a typed Event.
+        query-event: func(
+            event-name: string,
+            scoped: bool,
+            codec: codec,
+            payload: list<u8>,
+            origin-tag: option<u64>,
+        ) -> result<option<event-envelope>, plugin-error>;
+
+        /// Run a waterfall pipeline (`mapper` + `around` listeners) for a typed Event.
+        waterfall-event: func(
+            event-name: string,
+            scoped: bool,
+            codec: codec,
+            payload: list<u8>,
+            origin-tag: option<u64>,
+        ) -> result<event-envelope, plugin-error>;
+
+        /// Derive a child context with an isolated `ServiceRealm` for `service-name`.
+        with-isolated-service: func(service-name: string) -> result<context, plugin-error>;
+
+        /// Derive a child context bound to explicit `(service-name, realm)` overrides.
+        with-service-realms: func(mappings: list<realm-mapping>) -> result<context, plugin-error>;
+
+        /// Return a resource representing this context's current `Scope`.
+        scope: func() -> result<scope, plugin-error>;
+
+        /// Derive a child context with a fresh descendant `Scope`.
+        with-child-scope: func() -> result<context, plugin-error>;
+
+        /// Emit a structured log record through the host runtime.
+        log: func(level: log-level, target: string, message: string);
+
+        /// Return the host-stamped direct caller plugin ID if inside an inbound call.
+        caller-plugin-id: func() -> option<string>;
+
+        /// Query whether the host-stamped direct caller holds `permission-id` (fail-closed).
+        caller-has-permission: func(permission-id: string) -> bool;
+
+        /// Return this plugin's scoped sandbox container directory path.
+        container-dir: func(kind: container-dir-kind) -> result<string, plugin-error>;
+
+        /// Open a generation-bound, credit-flow-controlled stream pair.
+        stream-open: func(initial-credit: u32) -> result<stream-pair, plugin-error>;
+    }
+
+    /// Allocate a new isolated `ServiceRealm` resource on the host runtime.
+    new-service-realm: func() -> result<service-realm, plugin-error>;
+}
+
+/// Guest entrypoints exported by every Cordis Wasm Component plugin.
+interface guest {
+    use host.{context};
+    use types.{close-reason, codec, event-envelope, plugin-descriptor, plugin-error, service-envelope};
+
+    /// Return the plugin's static descriptor.
+    descriptor: func() -> plugin-descriptor;
+
+    /// Activate this Fiber generation with the root host `context` resource and config bytes.
+    activate: func(ctx: context, config-codec: codec, config: list<u8>) -> result<_, plugin-error>;
+
+    /// Handle an incoming Portable Service invocation dispatched to `callback-id`.
+    invoke-service: func(callback-id: u32, request: service-envelope) -> result<service-envelope, plugin-error>;
+
+    /// Handle an incoming Event callback dispatched to `callback-id`.
+    invoke-event: func(callback-id: u32, event: event-envelope) -> result<option<event-envelope>, plugin-error>;
+
+    /// Cleanly dispose generation-owned state before the Store is dropped.
+    dispose: func(reason: close-reason) -> result<_, plugin-error>;
+}
+
+/// The single fixed framework world for all Cordis Wasm Component plugins.
+world plugin {
+    import host;
+    export guest;
+}

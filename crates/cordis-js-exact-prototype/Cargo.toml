@@ -45,6 +45,9 @@ url = "2"
 cordis-core = { workspace = true, features = ["experimental-foreign"] }
 cordis-executor = { path = "../cordis-executor", features = ["experimental-foreign"] }
 cordis-loader = { workspace = true, features = ["internal-api"] }
+cordis-permissions = { path = "../cordis-permissions" }
+cordis-plugin-abi = { workspace = true }
+cordis-plugin-sdk = { path = "../cordis-plugin-sdk" }
 deno_core = { version = "0.413.0", optional = true }
 deno_error = { version = "0.7.1", optional = true }
 futures = { workspace = true }
@@ -300,4 +303,8 @@ required-features = ["v8"]
 
 [[test]]
 name = "websocket_t061"
+required-features = ["v8"]
+
+[[test]]
+name = "js_permissions_sandbox"
 required-features = ["v8"]

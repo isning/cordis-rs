@@ -1,0 +1,47 @@
+[package]
+name = "cordis-plugin-sdk"
+description = "Idiomatic, domain-agnostic Rust plugin SDK for Cordis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = []
+host-static = [
+    "dep:cordis-core",
+    "dep:parking_lot",
+    "cordis-plugin-abi/core-bridge",
+]
+shared-std = []
+shared-runtime = ["shared-std"]
+
+[dependencies]
+ciborium.workspace = true
+cordis-permissions-contract = { workspace = true, features = ["serde"] }
+cordis-plugin-abi.workspace = true
+cordis-plugin-macros.workspace = true
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+rkyv = { version = "0.8", default-features = false, features = ["alloc", "bytecheck"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cordis-core = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
+stabby.workspace = true
+tokio = { version = "1", default-features = false, features = ["sync", "macros"] }
+
+[dev-dependencies]
+trybuild.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+cordis-core.workspace = true
+parking_lot.workspace = true
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+
+[lints]
+workspace = true

@@ -123,7 +123,7 @@ async fn core_selects_exact_portable_occurrence_before_invoking_callback() {
             cordis_core::__internal::portable_endpoint(move |mut packet: ValuePacket| {
                 invoked.fetch_add(1, Ordering::SeqCst);
                 async move {
-                    packet.nodes.push(PortableValueNode::Bytes(vec![1, 2, 3]));
+                    packet.nodes.push(PortableValueNode::Bytes(vec![1, 2, 3].into()));
                     packet.root = 1;
                     Ok(packet)
                 }
@@ -154,7 +154,7 @@ async fn core_selects_exact_portable_occurrence_before_invoking_callback() {
         .unwrap();
     assert_eq!(
         response.nodes[response.root as usize],
-        PortableValueNode::Bytes(vec![1, 2, 3])
+        PortableValueNode::Bytes(vec![1, 2, 3].into())
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 

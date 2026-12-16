@@ -1,0 +1,16 @@
+[package]
+name = "stabby-lifecycle-fixture"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+cordis-plugin-abi = { path = "../../../cordis-plugin-abi" }
+cordis-plugin-sdk = { path = "../../../cordis-plugin-sdk" }
+serde = { version = "1", features = ["derive"] }
+stabby = "72"

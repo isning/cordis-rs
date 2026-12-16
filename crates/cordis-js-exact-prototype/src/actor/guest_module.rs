@@ -46,20 +46,19 @@ pub(super) async fn evaluate_service_json(
 ) -> anyhow::Result<Value> {
     let specifier = ModuleSpecifier::parse(&format!("file:///cordis-v8-service-call-{turn}.mjs"))?;
     let source = format!(
-        r#"const ctx = globalThis.__cordisOps.op_host_context_factory()(BigInt({instance}));
+        r#"import {{ ops }} from 'cordis:internal-bridge';
+const ctx = ops.op_host_context_factory()(BigInt({instance}));
 const target = ctx.get({}, false);
 const callback = target?.[{}];
 if (typeof callback !== 'function') throw new TypeError('Service method is not callable');
 const result = await callback.apply(target, {});
-globalThis.__cordisOps.op_record_correlated_trace(BigInt({instance}), result ?? null);
+ops.op_record_correlated_trace(BigInt({instance}), result ?? null);
 "#,
         serde_json::to_string(service)?,
         serde_json::to_string(method)?,
         serde_json::to_string(args)?,
     );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
-        .await?;
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source).await?;
     let result = evaluate_loaded_module(isolate, module, "service-call").await;
     let trace = take_correlated_trace(isolate, instance);
     result?;
@@ -72,8 +71,7 @@ pub(super) async fn evaluate_function_plugin_operation(
     source: String,
     phase: &str,
 ) -> anyhow::Result<FixtureEvaluation> {
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .with_context(|| format!("load function Plugin {phase} module"))?;
     let evaluated = isolate.mod_evaluate(module);
@@ -95,8 +93,7 @@ pub(super) async fn evaluate_package_operation_until_settled(
     source: String,
     phase: &str,
 ) -> anyhow::Result<FixtureEvaluation> {
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .with_context(|| format!("load {phase} module"))?;
     let result = evaluate_loaded_module(isolate, module, phase).await;

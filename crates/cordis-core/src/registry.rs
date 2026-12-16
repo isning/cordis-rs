@@ -1,6 +1,6 @@
 //! Private Registry residency and exact allocation claims.
 
-use crate::fiber::{Fiber, LifecycleRecursion};
+use crate::fiber::{Fiber, FiberId, LifecycleRecursion};
 use parking_lot::Mutex;
 use std::any::TypeId;
 use std::collections::HashMap;
@@ -52,7 +52,7 @@ struct RegistryState {
     >,
     /// Flat strong residency authority. Current-allocation detach does not
     /// remove a Fiber; only its exact terminal residency release does.
-    residents: Mutex<Vec<Arc<Fiber>>>,
+    residents: Mutex<HashMap<FiberId, Arc<Fiber>>>,
     #[cfg(test)]
     admissions: AtomicUsize,
 }
@@ -68,7 +68,7 @@ impl Registry {
                 allocations: Mutex::new(HashMap::new()),
                 #[cfg(feature = "internal-api")]
                 foreign_aliases: Mutex::new(HashMap::new()),
-                residents: Mutex::new(Vec::new()),
+                residents: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 admissions: AtomicUsize::new(0),
             }),
@@ -77,7 +77,7 @@ impl Registry {
     pub(crate) fn snapshot_fibers(&self) -> Vec<Arc<Fiber>> {
         // Serialize flat observation with membership publication.
         let _guard = self.state.allocations.lock();
-        self.state.residents.lock().clone()
+        self.state.residents.lock().values().cloned().collect()
     }
     #[cfg(feature = "internal-api")]
     pub(crate) fn snapshot_group(&self, key: PluginKey) -> Vec<Arc<Fiber>> {
@@ -159,7 +159,11 @@ impl Registry {
             "a Fiber may have only one residency occurrence"
         );
         allocation.fibers.lock().push(fiber.clone());
-        self.state.residents.lock().push(fiber);
+        let previous_resident = self.state.residents.lock().insert(fiber.id().clone(), fiber);
+        debug_assert!(
+            previous_resident.is_none(),
+            "a Fiber may have only one flat residency entry"
+        );
         #[cfg(test)]
         self.state.admissions.fetch_add(1, Ordering::SeqCst);
     }
@@ -292,7 +296,7 @@ impl crate::Context {
             context: format!("plugin={}", std::any::type_name::<P>()),
         };
         let root = self.root.clone();
-        crate::effect::CallerDriven::new(Some(report), async move {
+        crate::effect::CallerDriven::new(root.runtime.clone(), Some(report), async move {
             detached.dispose_all(&root).await;
         })
         .await;
@@ -329,13 +333,7 @@ impl ResidencyClaim {
             } else {
                 None
             };
-            let removed_resident = {
-                let mut residents = registry.residents.lock();
-                residents
-                    .iter()
-                    .position(|candidate| Arc::ptr_eq(candidate, &fiber))
-                    .map(|index| residents.remove(index))
-            };
+            let removed_resident = registry.residents.lock().remove(fiber.id());
             (removed_group_fiber, removed_resident, removed_allocation)
         };
         // A resident Fiber can own plugin/config values with arbitrary Drop.
@@ -661,7 +659,7 @@ mod caller_driven_owner_tests {
             .unwrap()
             .expect("the typed allocation is current");
         let root = ctx.root.clone();
-        let mut owner = Box::pin(crate::effect::CallerDriven::new(None, async move {
+        let mut owner = Box::pin(crate::effect::CallerDriven::new(crate::runtime::RuntimeBinding::new(None), None, async move {
             detached.dispose_all(&root).await;
             std::panic::panic_any("removal owner probe");
         }));

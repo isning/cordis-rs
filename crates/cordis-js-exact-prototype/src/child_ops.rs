@@ -472,6 +472,7 @@ fn start_child(
                 handle: admitted_handle,
                 effect_close_started: false,
                 direct_effect_bridge,
+                pending_effect_terminal: None,
             },
         );
         state.created_child_fibers += 1;
@@ -659,6 +660,7 @@ pub(super) async fn op_context_child_wait_activation(
             handle: Some(pending.handle),
             effect_close_started: false,
             direct_effect_bridge,
+            pending_effect_terminal: None,
         },
     );
     ChildActivationAdmission::Activated
@@ -705,6 +707,7 @@ pub(super) fn op_context_child_fail_begin(
         return false;
     };
     record.direct_effect_bridge.store(true, Ordering::Release);
+    record.pending_effect_terminal = None;
     record.last_error = Some(diagnostic.clone());
     let _ = outcome.send(Err(ChildApplyError(diagnostic)));
     true
@@ -764,6 +767,7 @@ pub(super) fn op_context_child_effect_close_begin(
     let group = generation.group.clone();
     let events = record.executor.activation.clone();
     record.effect_close_started = true;
+    record.pending_effect_terminal = None;
     detach_completion(async move {
         let report = group.close().await;
         let failures = report
@@ -794,6 +798,43 @@ pub(super) async fn op_context_child_effect_step(
     state: Rc<RefCell<OpState>>,
     #[bigint] child: u64,
 ) -> ChildEffectStep {
+    let buffered_terminal = {
+        let mut op_state = state.borrow_mut();
+        op_state
+            .borrow_mut::<DomainState>()
+            .child_records
+            .get_mut(&child)
+            .and_then(|record| record.pending_effect_terminal.take())
+    };
+    if let Some(event) = buffered_terminal {
+        return match event {
+            ChildStart::EffectsClosed { failures } => ChildEffectStep {
+                done: true,
+                tokens: Vec::new(),
+                failures,
+                error: None,
+            },
+            ChildStart::Failed(error) => ChildEffectStep {
+                done: true,
+                tokens: Vec::new(),
+                failures: Vec::new(),
+                error: Some(error),
+            },
+            ChildStart::Activated { .. } => ChildEffectStep {
+                done: true,
+                tokens: Vec::new(),
+                failures: Vec::new(),
+                error: Some("unexpected child activation while draining Effects".into()),
+            },
+            ChildStart::EffectClaim { .. } => ChildEffectStep {
+                done: true,
+                tokens: Vec::new(),
+                failures: Vec::new(),
+                error: Some("unexpected buffered Effect claim".into()),
+            },
+        };
+    }
+
     let receiver = {
         let state = state.borrow();
         state
@@ -810,35 +851,56 @@ pub(super) async fn op_context_child_effect_step(
             error: Some("child Effect bridge is absent".into()),
         };
     };
-    let event = receiver.lock().recv().ok();
-    match event {
-        Some(ChildStart::EffectClaim {
-            token,
-            dispatch_batch,
-            outcome,
-        }) => {
-            let expected = dispatch_batch.wait_all_dispatched();
-            let mut claims = vec![(token, outcome)];
-            while claims.len() < expected {
-                let next = {
-                    let state = state.borrow();
-                    state
-                        .borrow::<DomainState>()
-                        .child_records
-                        .get(&child)
-                        .map(|record| Arc::clone(&record.activation))
-                };
-                let Some(next) = next else { break };
-                match next.lock().recv() {
-                    Ok(ChildStart::EffectClaim { token, outcome, .. }) => {
-                        claims.push((token, outcome));
+
+    enum BlockingEffectStep {
+        Claims {
+            claims: Vec<(u32, tokio::sync::oneshot::Sender<ChildApplyOutcome>)>,
+            trailing: Option<ChildStart>,
+        },
+        Terminal(Option<ChildStart>),
+    }
+
+    let step = tokio::task::spawn_blocking(move || {
+        let event = receiver.lock().recv().ok();
+        match event {
+            Some(ChildStart::EffectClaim {
+                token,
+                dispatch_batch,
+                outcome,
+            }) => {
+                let expected = dispatch_batch.wait_all_dispatched();
+                let mut claims = vec![(token, outcome)];
+                let mut trailing = None;
+                while claims.len() < expected {
+                    match receiver.lock().recv() {
+                        Ok(ChildStart::EffectClaim { token, outcome, .. }) => {
+                            claims.push((token, outcome));
+                        }
+                        Ok(other) => {
+                            trailing = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
                     }
-                    _ => break,
                 }
+                BlockingEffectStep::Claims { claims, trailing }
             }
+            other => BlockingEffectStep::Terminal(other),
+        }
+    })
+    .await
+    .unwrap_or(BlockingEffectStep::Terminal(None));
+
+    match step {
+        BlockingEffectStep::Claims { claims, trailing } => {
             let tokens = claims.iter().map(|(token, _)| *token).collect();
             let mut state = state.borrow_mut();
             let domain = state.borrow_mut::<DomainState>();
+            if let Some(trailing_event) = trailing
+                && let Some(record) = domain.child_records.get_mut(&child)
+            {
+                record.pending_effect_terminal = Some(trailing_event);
+            }
             domain.child_effect_replies.extend(
                 claims
                     .into_iter()
@@ -851,25 +913,28 @@ pub(super) async fn op_context_child_effect_step(
                 error: None,
             }
         }
-        Some(ChildStart::EffectsClosed { failures }) => ChildEffectStep {
-            done: true,
-            tokens: Vec::new(),
-            failures,
-            error: None,
-        },
-        Some(ChildStart::Failed(error)) => ChildEffectStep {
+        BlockingEffectStep::Terminal(Some(ChildStart::EffectsClosed { failures })) => {
+            ChildEffectStep {
+                done: true,
+                tokens: Vec::new(),
+                failures,
+                error: None,
+            }
+        }
+        BlockingEffectStep::Terminal(Some(ChildStart::Failed(error))) => ChildEffectStep {
             done: true,
             tokens: Vec::new(),
             failures: Vec::new(),
             error: Some(error),
         },
-        Some(ChildStart::Activated { .. }) => ChildEffectStep {
+        BlockingEffectStep::Terminal(Some(ChildStart::Activated { .. })) => ChildEffectStep {
             done: true,
             tokens: Vec::new(),
             failures: Vec::new(),
             error: Some("unexpected child activation while draining Effects".into()),
         },
-        None => ChildEffectStep {
+        BlockingEffectStep::Terminal(Some(ChildStart::EffectClaim { .. }))
+        | BlockingEffectStep::Terminal(None) => ChildEffectStep {
             done: true,
             tokens: Vec::new(),
             failures: Vec::new(),
@@ -1141,10 +1206,7 @@ pub(super) fn op_context_child_operation_start(
         .get(&child)
         .expect("a lifecycle operation keeps the child projection")
         .root_projection;
-    state
-        .service_values
-        .retain(|_, value| value.owner != GuestResourceOwner::Foreign(child));
-    state.retire_foreign_event_context(child);
+    state.retire_foreign_instance_resources(child);
     state.insert_foreign_context(child, context.clone(), fiber, root_projection);
     let direct_effect_bridge = Arc::new(AtomicBool::new(false));
     let (external_events, _) = state.child_external_effect_bridge();
@@ -1170,6 +1232,7 @@ pub(super) fn op_context_child_operation_start(
     record.outcome = Some(outcome);
     record.result = Some(result_rx);
     record.effect_close_started = false;
+    record.pending_effect_terminal = None;
     record.direct_effect_bridge = direct_effect_bridge;
     if operation == 2 {
         record.registry_identity = registry_identity;
@@ -1281,6 +1344,7 @@ pub(super) fn op_context_child_dispose_claimed(state: &mut OpState) -> Option<Ch
     let expected = claims[0].dispatch_batch.wait_all_dispatched();
     let batch = Arc::clone(&claims[0].dispatch_batch);
     let owner = claims[0].child;
+    let batch_deadline = Instant::now() + std::time::Duration::from_millis(100);
     while claims.len() < expected {
         let position = domain
             .child_external_effect_pending
@@ -1290,13 +1354,38 @@ pub(super) fn op_context_child_dispose_claimed(state: &mut OpState) -> Option<Ch
             claims.push(domain.child_external_effect_pending.remove(position));
             continue;
         }
-        let receiver = domain.child_external_effect_rx.as_ref()?;
-        let mut receiver = receiver.try_lock()?;
-        match receiver.try_recv() {
-            Ok(claim) if Arc::ptr_eq(&claim.dispatch_batch, &batch) => claims.push(claim),
-            Ok(claim) => domain.child_external_effect_pending.push(claim),
-            Err(_) => std::thread::yield_now(),
+        let Some(receiver) = domain.child_external_effect_rx.as_ref() else {
+            for claim in claims.into_iter().rev() {
+                domain.child_external_effect_pending.insert(0, claim);
+            }
+            return None;
+        };
+        if let Some(mut receiver) = receiver.try_lock() {
+            match receiver.try_recv() {
+                Ok(claim) if Arc::ptr_eq(&claim.dispatch_batch, &batch) => {
+                    claims.push(claim);
+                    continue;
+                }
+                Ok(claim) => {
+                    domain.child_external_effect_pending.push(claim);
+                    continue;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    for claim in claims.into_iter().rev() {
+                        domain.child_external_effect_pending.insert(0, claim);
+                    }
+                    return None;
+                }
+            }
         }
+        if Instant::now() >= batch_deadline {
+            for claim in claims.into_iter().rev() {
+                domain.child_external_effect_pending.insert(0, claim);
+            }
+            return None;
+        }
+        std::thread::yield_now();
     }
     let tokens = claims.iter().map(|claim| claim.token).collect();
     domain.child_effect_replies.extend(
@@ -1495,9 +1584,7 @@ pub(super) fn retire_child_projections(state: &mut DomainState, child: u64) -> C
         }
         state.remove_child_effect_resources(*released);
         state.child_records.remove(released);
-        state.retire_foreign_event_context(*released);
-        state.remove_portable_references(*released);
-        state.remove_portable_providers(*released);
+        state.retire_foreign_instance_resources(*released);
     }
 
     let mut released_registry_identities = Vec::new();

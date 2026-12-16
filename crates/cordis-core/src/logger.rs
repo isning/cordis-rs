@@ -255,6 +255,8 @@ struct ExporterOccurrence {
 pub struct ExporterRegistration {
     service: Arc<LoggerService>,
     key: ExporterKey,
+    fiber: std::sync::Weak<crate::fiber::Fiber>,
+    token: crate::effect::DisposableToken,
 }
 
 impl fmt::Debug for ExporterRegistration {
@@ -265,9 +267,13 @@ impl fmt::Debug for ExporterRegistration {
 }
 
 impl ExporterRegistration {
-    /// Remove this exact occurrence if it is still current.
+    /// Remove this exact occurrence if it is still current and reclaim its
+    /// generation disposable slot (`AP-57`).
     #[must_use]
     pub fn remove(self) -> bool {
+        if let Some(fiber) = self.fiber.upgrade() {
+            drop(fiber.remove_disposable(self.token));
+        }
         self.service.remove_exporter(self.key)
     }
 }
@@ -338,11 +344,14 @@ impl LoggerService {
     fn dispatch(&self, record: LogRecord) {
         let identity = self as *const Self as usize;
         if EXPORTER_CALLBACK_STACK.with(|stack| stack.borrow().contains(&identity)) {
-            eprintln!(
-                "cordis: reentrant log suppressed [{}] {}: {}",
-                record.level.as_str(),
-                record.channel,
-                record.text
+            crate::contained::report_text(
+                None,
+                format!(
+                    "cordis: reentrant log suppressed [{}] {}: {}",
+                    record.level.as_str(),
+                    record.channel,
+                    record.text
+                ),
             );
             return;
         }
@@ -400,17 +409,20 @@ impl Context {
             exporter: Some(exporter),
         };
         let cleanup_service = service.clone();
-        crate::gated::push_gated(
+        let (token, ()) = crate::gated::push_gated(
             self.fiber(),
-            crate::effect::fut_cleanup(move || {
-                Box::pin(async move {
-                    cleanup_service.remove_exporter(key);
-                })
+            crate::effect::sync_cleanup(move || {
+                cleanup_service.remove_exporter(key);
             }),
             &mut step,
         )
         .map_err(|_| crate::effect::EffectRegistrationError::InactiveContext)?;
-        Ok(ExporterRegistration { service, key })
+        Ok(ExporterRegistration {
+            service,
+            key,
+            fiber: Arc::downgrade(self.fiber()),
+            token,
+        })
     }
 }
 
@@ -421,6 +433,9 @@ pub(crate) struct ExporterPublish<'a> {
 }
 
 impl crate::gated::PublishStep for ExporterPublish<'_> {
+    type Output = ();
+    type Error = crate::gated::PublishRefused;
+
     fn publish(&mut self) -> std::result::Result<(), crate::gated::PublishRefused> {
         self.service
             .insert_reserved(self.key, self.exporter.take().expect("publish runs once"));

@@ -1,0 +1,24 @@
+[package]
+name = "cordis-plugin-abi"
+description = "Stable FFI ABI contracts shared between cordis-executor and cordis-plugin-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = []
+core-bridge = ["dep:cordis-core"]
+
+[dependencies]
+cordis-permissions-contract.workspace = true
+rkyv.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cordis-core = { workspace = true, optional = true }
+stabby.workspace = true
+
+[lints]
+workspace = true

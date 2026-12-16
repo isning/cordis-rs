@@ -319,7 +319,7 @@ async fn effect_cleanup_settles_with_unrelated_referenced_timer() {
     }
     let cleanup = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        evaluate_effect_cleanup(runtime, 1, &[], "promise-effects.mjs"),
+        evaluate_effect_cleanup(runtime, 1, &[], Some("promise-effects.mjs")),
     )
     .await;
     runtime
@@ -367,7 +367,7 @@ async fn stale_effect_token_does_not_skip_later_callbacks() {
             },
         );
 
-    evaluate_effect_cleanup(&mut runtime, 1, &[1, 2], "promise-effects.mjs")
+    evaluate_effect_cleanup(&mut runtime, 1, &[1, 2], Some("promise-effects.mjs"))
         .await
         .unwrap();
     let outcomes = take_effect_outcomes(&mut runtime).unwrap();

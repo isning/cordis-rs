@@ -13,6 +13,6 @@ fn main() {
     let _ = ctx.on::<Flow, _>(around(|_, value: String, next: Next<Flow>| async move {
         let first = next.call(value.clone()).await?;
         let second = next.call(value).await?;
-        Ok::<_, cordis_core::event::InvocationFailure>(format!("{first}{second}"))
+        Ok::<_, cordis_core::event::DispatchError>(format!("{first}{second}"))
     }));
 }

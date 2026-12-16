@@ -7,7 +7,7 @@
 use crate::context::{ForeignContextCapability, StaleForeignGeneration};
 use crate::effect::DisposableToken;
 use crate::fiber::{Fiber, GenerationId};
-use crate::gated::{GatedPublishError, PublishRefused, PublishStep};
+use crate::gated::{GatedPublishError, PublishStep};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
@@ -92,19 +92,20 @@ struct MixinPublish<'a> {
     generation: &'a GenerationId,
     source: &'a str,
     entries: &'a [(String, String)],
-    occupied: Option<String>,
 }
 
 impl PublishStep for MixinPublish<'_> {
-    fn publish(&mut self) -> Result<(), PublishRefused> {
+    type Output = ();
+    type Error = String;
+
+    fn publish(&mut self) -> Result<(), String> {
         let mut state = self.store.state.lock();
         if let Some((target, _)) = self
             .entries
             .iter()
             .find(|(target, _)| state.contains_key(target))
         {
-            self.occupied = Some(target.clone());
-            return Err(PublishRefused);
+            return Err(target.clone());
         }
         for (target, key) in self.entries {
             state.insert(
@@ -218,9 +219,8 @@ impl ForeignContextCapability {
             generation: &generation,
             source: &source,
             entries: &entries,
-            occupied: None,
         };
-        let cleanup = crate::gated::push_gated_generation(
+        let (cleanup, ()) = crate::gated::push_gated_generation(
             &owner,
             &generation,
             crate::effect::sync_cleanup(move || {
@@ -230,12 +230,9 @@ impl ForeignContextCapability {
         )
         .map_err(|error| match error {
             GatedPublishError::InactiveContext => ForeignMixinError::StaleGeneration,
-            GatedPublishError::PublishRefused => ForeignMixinError::TargetOccupied {
-                target: step
-                    .occupied
-                    .take()
-                    .expect("mixin refusal records the conflicting target"),
-            },
+            GatedPublishError::PublishRefused(target) => {
+                ForeignMixinError::TargetOccupied { target }
+            }
         })?;
         Ok(ForeignMixinRegistration {
             store: root.mixins.clone(),
