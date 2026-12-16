@@ -122,23 +122,113 @@ fn provide_static_slot<S: CordisService + cordis_core::Service>(
     Ok(StaticPublicationSlot::Direct(Box::new(pub_handle)))
 }
 
+struct PublicationSlotState<T> {
+    slot: Option<T>,
+    removed: bool,
+    in_flight: bool,
+}
+
+impl<T> PublicationSlotState<T> {
+    fn new(slot: T) -> Self {
+        Self {
+            slot: Some(slot),
+            removed: false,
+            in_flight: false,
+        }
+    }
+
+    fn begin_set(&mut self) -> Result<Option<T>, ServiceError> {
+        if self.removed {
+            return Err(ServiceError::new("service publication was removed"));
+        }
+        if self.in_flight {
+            return Err(ServiceError::new(
+                "concurrent service publication update already in flight",
+            ));
+        }
+        self.in_flight = true;
+        Ok(self.slot.take())
+    }
+
+    fn commit_set(&mut self, next: T) -> Result<(), T> {
+        self.in_flight = false;
+        if self.removed {
+            return Err(next);
+        }
+        self.slot = Some(next);
+        Ok(())
+    }
+
+    fn mark_removed(&mut self) -> Option<T> {
+        self.removed = true;
+        self.slot.take()
+    }
+}
+
+struct FastInFlightGuard<'a, T> {
+    lock: &'a crate::sync_lock::FastMutex<PublicationSlotState<T>>,
+    armed: bool,
+}
+
+impl<'a, T> FastInFlightGuard<'a, T> {
+    fn new(lock: &'a crate::sync_lock::FastMutex<PublicationSlotState<T>>) -> Self {
+        Self { lock, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<T> Drop for FastInFlightGuard<'_, T> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.lock.lock().in_flight = false;
+        }
+    }
+}
+
+#[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+struct StaticInFlightGuard<'a> {
+    lock: &'a parking_lot::Mutex<PublicationSlotState<StaticPublicationSlot>>,
+    armed: bool,
+}
+
+#[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+impl<'a> StaticInFlightGuard<'a> {
+    fn new(lock: &'a parking_lot::Mutex<PublicationSlotState<StaticPublicationSlot>>) -> Self {
+        Self { lock, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+impl Drop for StaticInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.lock.lock().in_flight = false;
+        }
+    }
+}
+
 enum PublicationBackend<S: CordisService> {
     #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
     Static {
         ctx: cordis_core::Context,
-        slot: parking_lot::Mutex<Option<StaticPublicationSlot>>,
+        slot: parking_lot::Mutex<PublicationSlotState<StaticPublicationSlot>>,
         _marker: PhantomData<S>,
     },
     #[cfg(not(target_arch = "wasm32"))]
     Stabby {
         host: AbiHostContext,
-        pub_id: crate::sync_lock::FastMutex<Option<u64>>,
+        pub_id: crate::sync_lock::FastMutex<PublicationSlotState<u64>>,
         _marker: PhantomData<S>,
     },
     Wasm {
         resource: WasmContextResource,
         runtime: Arc<WasmPluginRuntime>,
-        cb_id: crate::sync_lock::FastMutex<Option<u32>>,
+        cb_id: crate::sync_lock::FastMutex<PublicationSlotState<u32>>,
         _marker: PhantomData<S>,
     },
     _Phantom(PhantomData<S>),
@@ -182,55 +272,47 @@ impl<S: CordisService> ServicePublicationHandle<S> {
     {
         match &self.backend {
             PublicationBackend::Static { ctx, slot, .. } => {
-                let prev = slot.lock().take();
-                match prev {
+                let prev = slot.lock().begin_set()?;
+                let mut guard = StaticInFlightGuard::new(slot);
+                let (next, set_res) = match prev {
                     Some(StaticPublicationSlot::Direct(boxed)) => {
                         if let Ok(existing) =
                             boxed.downcast::<cordis_core::service::ServicePublication<S>>()
                         {
-                            let res = existing.set(Arc::new(service));
-                            let displaced =
-                                slot.lock().replace(StaticPublicationSlot::Direct(existing));
-                            if let Some(old) = displaced {
-                                let _ = Self::cleanup_static_slot(old);
-                            }
-                            return res.map_err(|e| ServiceError::new(e.to_string()));
+                            let res = existing
+                                .set(Arc::new(service))
+                                .map_err(|e| ServiceError::new(e.to_string()));
+                            (StaticPublicationSlot::Direct(existing), res)
+                        } else {
+                            (provide_static_slot(ctx, service)?, Ok(()))
                         }
-                        let next = provide_static_slot(ctx, service)?;
-                        let displaced = slot.lock().replace(next);
-                        if let Some(old) = displaced {
-                            let _ = Self::cleanup_static_slot(old);
-                        }
-                        Ok(())
                     }
                     Some(StaticPublicationSlot::Bridged(old_unpub)) => {
                         old_unpub().map_err(|e| ServiceError::new(e.message.as_str()))?;
-                        let next = provide_static_slot(ctx, service)?;
-                        let displaced = slot.lock().replace(next);
-                        if let Some(old) = displaced {
-                            let _ = Self::cleanup_static_slot(old);
-                        }
-                        Ok(())
+                        (provide_static_slot(ctx, service)?, Ok(()))
                     }
-                    None => {
-                        let next = provide_static_slot(ctx, service)?;
-                        let displaced = slot.lock().replace(next);
-                        if let Some(old) = displaced {
-                            let _ = Self::cleanup_static_slot(old);
-                        }
-                        Ok(())
-                    }
+                    None => (provide_static_slot(ctx, service)?, Ok(())),
+                };
+                let committed = slot.lock().commit_set(next);
+                guard.disarm();
+                if let Err(stale) = committed {
+                    let _ = Self::cleanup_static_slot(stale);
+                    return Err(ServiceError::new("service publication was removed"));
                 }
+                set_res
             }
             PublicationBackend::Stabby { host, pub_id, .. } => {
-                let prev_id = pub_id.lock().take();
+                let prev_id = pub_id.lock().begin_set()?;
+                let mut guard = FastInFlightGuard::new(pub_id);
                 if let Some(id) = prev_id {
                     let _ = unpublish_stabby_service(host, id);
                 }
                 let new_id = publish_stabby_service(host, service)?;
-                let displaced = pub_id.lock().replace(new_id);
-                if let Some(id) = displaced {
-                    let _ = unpublish_stabby_service(host, id);
+                let committed = pub_id.lock().commit_set(new_id);
+                guard.disarm();
+                if let Err(stale_id) = committed {
+                    let _ = unpublish_stabby_service(host, stale_id);
+                    return Err(ServiceError::new("service publication was removed"));
                 }
                 Ok(())
             }
@@ -240,18 +322,21 @@ impl<S: CordisService> ServicePublicationHandle<S> {
                 cb_id,
                 ..
             } => {
-                let prev_id = cb_id.lock().take();
+                let prev_id = cb_id.lock().begin_set()?;
+                let mut guard = FastInFlightGuard::new(cb_id);
                 if let Some(old_id) = prev_id
                     && let Some(reg) = runtime.take_service_registration(old_id)
                 {
                     let _ = reg.unregister();
                 }
                 let next_id = publish_wasm_service(resource, runtime, service)?;
-                let displaced_id = cb_id.lock().replace(next_id);
-                if let Some(displaced_id) = displaced_id
-                    && let Some(reg) = runtime.take_service_registration(displaced_id)
-                {
-                    let _ = reg.unregister();
+                let committed = cb_id.lock().commit_set(next_id);
+                guard.disarm();
+                if let Err(stale_id) = committed {
+                    if let Some(reg) = runtime.take_service_registration(stale_id) {
+                        let _ = reg.unregister();
+                    }
+                    return Err(ServiceError::new("service publication was removed"));
                 }
                 Ok(())
             }
@@ -265,14 +350,17 @@ impl<S: CordisService> ServicePublicationHandle<S> {
         match &self.backend {
             #[cfg(not(target_arch = "wasm32"))]
             PublicationBackend::Stabby { host, pub_id, .. } => {
-                let prev_id = pub_id.lock().take();
+                let prev_id = pub_id.lock().begin_set()?;
+                let mut guard = FastInFlightGuard::new(pub_id);
                 if let Some(id) = prev_id {
                     let _ = unpublish_stabby_service(host, id);
                 }
                 let new_id = publish_stabby_service(host, service)?;
-                let displaced = pub_id.lock().replace(new_id);
-                if let Some(id) = displaced {
-                    let _ = unpublish_stabby_service(host, id);
+                let committed = pub_id.lock().commit_set(new_id);
+                guard.disarm();
+                if let Err(stale_id) = committed {
+                    let _ = unpublish_stabby_service(host, stale_id);
+                    return Err(ServiceError::new("service publication was removed"));
                 }
                 Ok(())
             }
@@ -282,18 +370,21 @@ impl<S: CordisService> ServicePublicationHandle<S> {
                 cb_id,
                 ..
             } => {
-                let prev_id = cb_id.lock().take();
+                let prev_id = cb_id.lock().begin_set()?;
+                let mut guard = FastInFlightGuard::new(cb_id);
                 if let Some(old_id) = prev_id
                     && let Some(reg) = runtime.take_service_registration(old_id)
                 {
                     let _ = reg.unregister();
                 }
                 let next_id = publish_wasm_service(resource, runtime, service)?;
-                let displaced_id = cb_id.lock().replace(next_id);
-                if let Some(displaced_id) = displaced_id
-                    && let Some(reg) = runtime.take_service_registration(displaced_id)
-                {
-                    let _ = reg.unregister();
+                let committed = cb_id.lock().commit_set(next_id);
+                guard.disarm();
+                if let Err(stale_id) = committed {
+                    if let Some(reg) = runtime.take_service_registration(stale_id) {
+                        let _ = reg.unregister();
+                    }
+                    return Err(ServiceError::new("service publication was removed"));
                 }
                 Ok(())
             }
@@ -309,21 +400,21 @@ impl<S: CordisService> ServicePublicationHandle<S> {
     {
         match &self.backend {
             PublicationBackend::Static { slot, .. } => {
-                let prev = slot.lock().take();
+                let prev = slot.lock().mark_removed();
                 if let Some(prev) = prev {
                     Self::cleanup_static_slot(prev)?;
                 }
                 Ok(())
             }
             PublicationBackend::Stabby { host, pub_id, .. } => {
-                let prev_id = pub_id.lock().take();
+                let prev_id = pub_id.lock().mark_removed();
                 if let Some(id) = prev_id {
                     unpublish_stabby_service(host, id)?;
                 }
                 Ok(())
             }
             PublicationBackend::Wasm { runtime, cb_id, .. } => {
-                let old_id = cb_id.lock().take();
+                let old_id = cb_id.lock().mark_removed();
                 if let Some(old_id) = old_id
                     && let Some(reg) = runtime.take_service_registration(old_id)
                 {
@@ -342,14 +433,14 @@ impl<S: CordisService> ServicePublicationHandle<S> {
         match &self.backend {
             #[cfg(not(target_arch = "wasm32"))]
             PublicationBackend::Stabby { host, pub_id, .. } => {
-                let prev_id = pub_id.lock().take();
+                let prev_id = pub_id.lock().mark_removed();
                 if let Some(id) = prev_id {
                     unpublish_stabby_service(host, id)?;
                 }
                 Ok(())
             }
             PublicationBackend::Wasm { runtime, cb_id, .. } => {
-                let old_id = cb_id.lock().take();
+                let old_id = cb_id.lock().mark_removed();
                 if let Some(old_id) = old_id
                     && let Some(reg) = runtime.take_service_registration(old_id)
                 {
@@ -1142,7 +1233,7 @@ impl Context {
                 Ok(ServicePublicationHandle {
                     backend: PublicationBackend::Static {
                         ctx: ctx.clone(),
-                        slot: parking_lot::Mutex::new(Some(slot)),
+                        slot: parking_lot::Mutex::new(PublicationSlotState::new(slot)),
                         _marker: PhantomData,
                     },
                 })
@@ -1152,7 +1243,7 @@ impl Context {
                 Ok(ServicePublicationHandle {
                     backend: PublicationBackend::Stabby {
                         host: host.clone(),
-                        pub_id: crate::sync_lock::FastMutex::new(Some(pub_id)),
+                        pub_id: crate::sync_lock::FastMutex::new(PublicationSlotState::new(pub_id)),
                         _marker: PhantomData,
                     },
                 })
@@ -1163,7 +1254,7 @@ impl Context {
                     backend: PublicationBackend::Wasm {
                         resource: resource.clone(),
                         runtime: Arc::clone(runtime),
-                        cb_id: crate::sync_lock::FastMutex::new(Some(cb_id)),
+                        cb_id: crate::sync_lock::FastMutex::new(PublicationSlotState::new(cb_id)),
                         _marker: PhantomData,
                     },
                 })
@@ -1184,7 +1275,7 @@ impl Context {
                 Ok(ServicePublicationHandle {
                     backend: PublicationBackend::Stabby {
                         host: host.clone(),
-                        pub_id: crate::sync_lock::FastMutex::new(Some(pub_id)),
+                        pub_id: crate::sync_lock::FastMutex::new(PublicationSlotState::new(pub_id)),
                         _marker: PhantomData,
                     },
                 })
@@ -1195,7 +1286,7 @@ impl Context {
                     backend: PublicationBackend::Wasm {
                         resource: resource.clone(),
                         runtime: Arc::clone(runtime),
-                        cb_id: crate::sync_lock::FastMutex::new(Some(cb_id)),
+                        cb_id: crate::sync_lock::FastMutex::new(PublicationSlotState::new(cb_id)),
                         _marker: PhantomData,
                     },
                 })
@@ -1439,7 +1530,11 @@ impl Context {
         match &self.backend {
             #[cfg(feature = "host-static")]
             ContextBackend::Static(ctx) => {
+                let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
                 let handle = tokio::spawn(async move {
+                    if start_rx.await.is_err() {
+                        return;
+                    }
                     let out = fut.await;
                     let _ = tx.send(Some(out));
                 });
@@ -1448,9 +1543,11 @@ impl Context {
                     handle.abort();
                     let _ = handle.await;
                 }) {
+                    drop(start_tx);
                     abort.abort();
                     return Err(PluginError::new(e.to_string()));
                 }
+                let _ = start_tx.send(());
                 Ok(TaskHandle {
                     rx,
                     cancel: TaskCancel::Tokio(abort),
@@ -1682,7 +1779,7 @@ impl Context {
                     }
                     return Err(EventError::new("event codec changed repeatedly"));
                 }
-                let remote = CodecMask::from_bits(ctx.event_wire_codec_mask(event_name).bits()).unwrap_or(CodecMask::EMPTY);
+                let remote = CodecMask::from_bits(ctx.event_wire_codec_mask(event_name).bits() & CodecMask::ALL.bits()).unwrap_or(CodecMask::EMPTY);
                 let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
                     EventError::new(format!(
                         "no mutually supported wire codec for event `{event_name}`"
@@ -1824,7 +1921,7 @@ impl Context {
                     }
                     return Err(EventError::new("event codec changed repeatedly"));
                 }
-                let remote = CodecMask::from_bits(ctx.event_wire_codec_mask(event_name).bits()).unwrap_or(CodecMask::EMPTY);
+                let remote = CodecMask::from_bits(ctx.event_wire_codec_mask(event_name).bits() & CodecMask::ALL.bits()).unwrap_or(CodecMask::EMPTY);
                 let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
                     EventError::new(format!(
                         "no mutually supported wire codec for event `{event_name}`"
@@ -1992,7 +2089,7 @@ impl Context {
                     }
                     return Err(EventError::new("event codec changed repeatedly"));
                 }
-                let remote = CodecMask::from_bits(ctx.event_wire_codec_mask(event_name).bits()).unwrap_or(CodecMask::EMPTY);
+                let remote = CodecMask::from_bits(ctx.event_wire_codec_mask(event_name).bits() & CodecMask::ALL.bits()).unwrap_or(CodecMask::EMPTY);
                 let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
                     EventError::new(format!(
                         "no mutually supported wire codec for event `{event_name}`"

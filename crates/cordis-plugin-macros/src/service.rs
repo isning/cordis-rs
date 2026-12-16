@@ -471,7 +471,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                         __Backend::Portable(transport) => {
                             let transport = ::std::sync::Arc::clone(transport);
                             ::std::boxed::Box::pin(async move {
-                                let (_, bytes) = transport
+                                let (resp_codec, bytes) = transport
                                     .invoke_raw_async(
                                         Self::SERVICE_NAME,
                                         Self::CONTRACT_FINGERPRINT,
@@ -480,6 +480,16 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                                         payload,
                                     )
                                     .await?;
+                                if resp_codec != codec {
+                                    return ::core::result::Result::Err(
+                                        #sdk::PluginError::with_status(
+                                            #sdk::AbiStatusCode::CodecUnsupported,
+                                            ::std::format!(
+                                                "portable forwarding response codec mismatch: expected {codec:?}, got {resp_codec:?}"
+                                            ),
+                                        ),
+                                    );
+                                }
                                 ::core::result::Result::Ok(bytes)
                             })
                         }

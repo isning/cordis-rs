@@ -1,5 +1,6 @@
 use proc_macro::TokenStream;
 use quote::quote;
+use syn::ext::IdentExt;
 use syn::{Attribute, Data, DeriveInput, Fields, Lit, LitStr, Meta};
 
 #[derive(Default)]
@@ -47,8 +48,14 @@ fn skip_meta_rhs(input: syn::parse::ParseStream<'_>) -> syn::Result<()> {
     Ok(())
 }
 
-fn parse_container_rename_all(attrs: &[Attribute]) -> Option<String> {
-    let mut out = None;
+#[derive(Default)]
+struct SerdeContainerInfo {
+    rename_all: Option<String>,
+    has_default: bool,
+}
+
+fn parse_container_serde_attrs(attrs: &[Attribute]) -> SerdeContainerInfo {
+    let mut out = SerdeContainerInfo::default();
     for attr in attrs {
         if !attr.path().is_ident("serde") {
             continue;
@@ -58,21 +65,23 @@ fn parse_container_rename_all(attrs: &[Attribute]) -> Option<String> {
                 if meta.input.peek(syn::Token![=]) {
                     let val = meta.value()?;
                     let lit: LitStr = val.parse()?;
-                    out = Some(lit.value());
+                    out.rename_all = Some(lit.value());
                 } else {
                     // e.g. `rename_all(serialize = "...", deserialize = "...")`
                     meta.parse_nested_meta(|nested| {
                         if nested.path.is_ident("deserialize") {
                             let val = nested.value()?;
                             let lit: LitStr = val.parse()?;
-                            out = Some(lit.value());
-                        } else if nested.input.peek(syn::Token![=]) {
-                            let val = nested.value()?;
-                            let _: Lit = val.parse()?;
+                            out.rename_all = Some(lit.value());
+                        } else {
+                            skip_meta_rhs(nested.input)?;
                         }
                         Ok(())
                     })?;
                 }
+            } else if meta.path.is_ident("default") {
+                out.has_default = true;
+                skip_meta_rhs(meta.input)?;
             } else {
                 skip_meta_rhs(meta.input)?;
             }
@@ -198,7 +207,9 @@ pub fn expand(input: TokenStream) -> TokenStream {
     let ident = &derive.ident;
     let title = ident.to_string();
     let (impl_generics, ty_generics, where_clause) = derive.generics.split_for_impl();
-    let rename_all = parse_container_rename_all(&derive.attrs);
+    let container_serde = parse_container_serde_attrs(&derive.attrs);
+    let rename_all = container_serde.rename_all;
+    let container_has_default = container_serde.has_default;
     let mut has_flatten = false;
 
     let field_entries = match &derive.data {
@@ -217,7 +228,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
                     let raw_name = field
                         .ident
                         .as_ref()
-                        .map(|i| i.to_string())
+                        .map(|i| i.unraw().to_string())
                         .unwrap_or_default();
                     let field_name = if let Some(explicit) = serde_info.rename {
                         explicit
@@ -227,7 +238,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
                         raw_name
                     };
                     let ty = &field.ty;
-                    let has_default = serde_info.has_default;
+                    let has_default = container_has_default || serde_info.has_default;
                     let doc_stmt = match extract_doc_string(&field.attrs) {
                         Some(doc) => quote! {
                             if let #sdk::__private::serde_json::Value::Object(ref mut map) = prop {
