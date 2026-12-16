@@ -1671,7 +1671,7 @@ impl NativeBridgeOps for RuntimeNativeBridge {
             return CodecMask::EMPTY;
         };
         fctx.try_portable(&ServiceName::from(name.to_owned()), &contract)
-            .ok().and_then(|r| CodecMask::from_bits(r.codec_mask().bits()))
+            .ok().and_then(|r| CodecMask::from_bits(r.codec_mask().bits() & CodecMask::ALL.bits()))
             .unwrap_or(CodecMask::EMPTY)
     }
 
@@ -1750,7 +1750,7 @@ impl NativeBridgeOps for RuntimeNativeBridge {
     }
 
     fn event_codec_mask(&self, ctx: &cordis_core::Context, event_name: &str) -> CodecMask {
-        CodecMask::try_from(ctx.event_wire_codec_mask(event_name)).unwrap_or(CodecMask::ALL)
+        CodecMask::from_bits(ctx.event_wire_codec_mask(event_name).bits() & CodecMask::ALL.bits()).unwrap_or(CodecMask::EMPTY)
     }
 
     fn emit_event(
@@ -2343,7 +2343,7 @@ extern "C" fn host_portable_service_codec_mask(host_data: *mut c_void, name: Abi
         bridge
             .context
             .try_portable(&ServiceName::from(name_str.to_owned()), &contract)
-            .ok().and_then(|r| CodecMask::from_bits(r.codec_mask().bits()))
+            .ok().and_then(|r| CodecMask::from_bits(r.codec_mask().bits() & CodecMask::ALL.bits()))
             .unwrap_or(CodecMask::EMPTY)
     }))
     .unwrap_or(CodecMask::EMPTY)
@@ -2458,8 +2458,10 @@ extern "C" fn host_event_codec_mask(host_data: *mut c_void, event_name: AbiStr) 
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
             return CodecMask::ALL;
         };
-        CodecMask::try_from(bridge.context.event_wire_codec_mask(event_name.as_str()))
-            .unwrap_or(CodecMask::ALL)
+        CodecMask::from_bits(
+            bridge.context.event_wire_codec_mask(event_name.as_str()).bits() & CodecMask::ALL.bits(),
+        )
+        .unwrap_or(CodecMask::EMPTY)
     }))
     .unwrap_or(CodecMask::ALL)
 }

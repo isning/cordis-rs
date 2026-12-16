@@ -27,7 +27,7 @@ use crate::BoxFuture;
 use crate::error::{EventError, PluginError, PluginResult, ServiceError};
 use crate::event::{QueryOutcome, Routing, select_event_codec};
 use crate::permissions::{
-    current_caller_has_permission, current_caller_plugin_id, current_container_dirs,
+    try_current_caller_has_permission, current_caller_plugin_id, current_container_dirs,
 };
 use crate::portable_codec::{
     ArchivedView, PortableDispatch, PortableRkyvSerializer, PortableTransport, decode_archived,
@@ -2988,8 +2988,8 @@ impl Context {
     /// Returns `true` if the active caller holds `permission_id` (fail-closed).
     #[must_use]
     pub fn caller_has_permission(&self, permission_id: &str) -> bool {
-        if current_caller_has_permission(permission_id) {
-            return true;
+        if let Some(allowed) = try_current_caller_has_permission(permission_id) {
+            return allowed;
         }
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]

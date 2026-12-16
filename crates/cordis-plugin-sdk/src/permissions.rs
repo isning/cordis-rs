@@ -112,16 +112,23 @@ pub fn current_caller_plugin_id() -> Option<String> {
     })
 }
 
-/// Returns `true` if the active host-stamped caller holds `permission_id` (fail-closed).
+/// Returns `Some(allowed)` when an active TLS caller context is bound, or `None`
+/// when no TLS caller override is active.
 #[must_use]
-pub fn current_caller_has_permission(permission_id: &str) -> bool {
+pub(crate) fn try_current_caller_has_permission(permission_id: &str) -> Option<bool> {
     ACTIVE_CALLER.with(|cell| {
-        cell.get().is_some_and(|ptr| {
+        cell.get().map(|ptr| {
             // SAFETY: Pointer is valid for the duration of the enclosing poll/call.
             let ctx = unsafe { ptr.as_ref() };
             ctx.checker.has_permission(&ctx.plugin_id, permission_id)
         })
     })
+}
+
+/// Returns `true` if the active host-stamped caller holds `permission_id` (fail-closed).
+#[must_use]
+pub fn current_caller_has_permission(permission_id: &str) -> bool {
+    try_current_caller_has_permission(permission_id).unwrap_or(false)
 }
 
 /// Fail-closed guard used by `#[cordis_require_permission("...")]`.
