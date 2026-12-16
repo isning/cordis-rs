@@ -589,7 +589,10 @@ impl RuntimeStore {
     pub fn is_installed_complete(&self, deps: &RuntimeDeps) -> Result<bool, RuntimeStoreError> {
         deps.validate()?;
         let target_dir = self.runtime_dir(&deps.abi_hash, &deps.bundle_sha256);
-        if !target_dir.is_dir() {
+        let Ok(meta) = fs::symlink_metadata(&target_dir) else {
+            return Ok(false);
+        };
+        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
             return Ok(false);
         }
         verify_installed_dir(&target_dir, deps, self.max_fetch_bytes)
@@ -710,7 +713,7 @@ impl RuntimeStore {
                 // Recover from an incomplete/corrupted pre-existing target directory
                 // (or dangling symlink) under the per-bundle lock and retry once.
                 if let Ok(meta) = fs::symlink_metadata(&target_dir) {
-                    if meta.file_type().is_symlink() {
+                    if is_symlink_or_reparse(&meta) {
                         if fs::remove_file(&target_dir).is_err() {
                             let _ = fs::remove_dir(&target_dir);
                         }
@@ -751,7 +754,7 @@ impl RuntimeStore {
     pub fn ensure_runtime(&self, deps: &RuntimeDeps) -> Result<PathBuf, RuntimeStoreError> {
         deps.validate()?;
         let target_dir = self.runtime_dir(&deps.abi_hash, &deps.bundle_sha256);
-        if self.is_installed_complete(deps)? {
+        if matches!(self.is_installed_complete(deps), Ok(true)) {
             return Ok(target_dir);
         }
 
@@ -830,6 +833,21 @@ impl RuntimeStore {
 
         Ok(report)
     }
+}
+
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 fn verify_installed_dir(

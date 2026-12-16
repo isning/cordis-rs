@@ -3180,7 +3180,6 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                                                 "missing cordis_service_dispatch export",
                                             ));
                                         };
-                                        live.store.data_mut().active_exec_permit = Some(exec_permit);
                                         if let Err(err) = refill_store_quotas(
                                             &mut live.store,
                                             &limits_for_svc,
@@ -3211,6 +3210,7 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                                         let svc_alloc_len = svc_len.max(1);
                                         let req_alloc_len = req_len.max(1);
                                         let tag = request.codec.to_abi_byte() as i32;
+                                        live.store.data_mut().active_exec_permit = Some(exec_permit);
 
                                         let dispatch_res: Result<(i32, Vec<u8>), (PortableServiceFailure, bool)> =
                                             with_active_wasm_slot(slot_id, async {
@@ -3674,9 +3674,12 @@ async fn activate_core_wasm_module(
     // finish instead of observing `None` (false `cordis/wasm-disposed`), while
     // reentrant self-calls fail deterministically via `with_active_wasm_slot`.
     let mut core_slot_guard = core_live_slot.lock().await;
-    let status = with_active_wasm_slot(
-        core_slot_id,
-        entry.call_async(&mut store, (cfg_ptr, cfg_len)),
+    let status = with_host_caller_authority(
+        None,
+        with_active_wasm_slot(
+            core_slot_id,
+            entry.call_async(&mut store, (cfg_ptr, cfg_len)),
+        ),
     )
     .await
     .map_err(|e| {
@@ -4040,13 +4043,16 @@ impl ForeignInstance for WasmComponentInstance {
             let mut live_slot_guard = live_slot.lock().await;
             let slot_id = Arc::as_ptr(&live_slot) as usize;
             store.data_mut().active_exec_permit = Some(exec_permit);
-            let activate_res = with_active_wasm_slot(
-                slot_id,
-                bindings.cordis_plugin_guest().call_activate(
-                    &mut store,
-                    root_ctx_res,
-                    dual_codec_to_wit(config_codec),
-                    &config_bytes,
+            let activate_res = with_host_caller_authority(
+                None,
+                with_active_wasm_slot(
+                    slot_id,
+                    bindings.cordis_plugin_guest().call_activate(
+                        &mut store,
+                        root_ctx_res,
+                        dual_codec_to_wit(config_codec),
+                        &config_bytes,
+                    ),
                 ),
             )
             .await;
@@ -4181,11 +4187,13 @@ impl ForeignInstance for WasmComponentInstance {
                     live.store.data_mut().active_exec_permit = None;
                     cleanup_err.push("wasm.dispose.quota", err.to_string());
                 } else {
-                    match live
-                        .bindings
-                        .cordis_plugin_guest()
-                        .call_dispose(&mut live.store, WitCloseReason::Dispose)
-                        .await
+                    match with_host_caller_authority(
+                        None,
+                        live.bindings
+                            .cordis_plugin_guest()
+                            .call_dispose(&mut live.store, WitCloseReason::Dispose),
+                    )
+                    .await
                     {
                         Ok(Ok(())) => {}
                         Ok(Err(err)) => {

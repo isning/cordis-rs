@@ -637,6 +637,7 @@ impl InertiaSlot {
             fn drop(&mut self) {
                 if self.armed {
                     if self.fiber.is_alive() {
+                        *self.slot.target.lock() = None;
                         self.slot.commit_recheck();
                     }
                     if !self.slot.is_idle() {
