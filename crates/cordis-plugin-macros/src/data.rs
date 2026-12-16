@@ -7,33 +7,48 @@ fn has_crate_attr(attrs: &[syn::Attribute], attr_name: &str) -> bool {
         if !a.path().is_ident(attr_name) {
             return false;
         }
-        let mut found = false;
-        let _ = a.parse_nested_meta(|meta| {
-            if meta.path.is_ident("crate") {
-                found = true;
-            }
-            if meta.input.peek(syn::Token![=]) {
-                let _ = meta.input.parse::<syn::Token![=]>()?;
-                let mut angle_depth: usize = 0;
-                while !meta.input.is_empty()
-                    && (angle_depth > 0 || !meta.input.peek(syn::Token![,]))
+        let Ok(list) = a.meta.require_list() else {
+            return false;
+        };
+        let mut iter = list.tokens.clone().into_iter().peekable();
+        let mut at_segment_start = true;
+        let mut angle_depth: usize = 0;
+        let mut prev_dash = false;
+        while let Some(tt) = iter.next() {
+            if at_segment_start {
+                if let proc_macro2::TokenTree::Ident(id) = &tt
+                    && id == "crate"
+                    && matches!(
+                        iter.peek(),
+                        Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '='
+                    )
                 {
-                    let tt = meta.input.parse::<proc_macro2::TokenTree>()?;
-                    if let proc_macro2::TokenTree::Punct(p) = &tt {
-                        match p.as_char() {
-                            '<' => angle_depth = angle_depth.saturating_add(1),
-                            '>' => angle_depth = angle_depth.saturating_sub(1),
-                            _ => {}
-                        }
-                    }
+                    return true;
                 }
-            } else if meta.input.peek(syn::token::Paren) {
-                let _content;
-                syn::parenthesized!(_content in meta.input);
+                at_segment_start = false;
             }
-            Ok(())
-        });
-        found
+            if let proc_macro2::TokenTree::Punct(p) = &tt {
+                match p.as_char() {
+                    ',' if angle_depth == 0 => {
+                        at_segment_start = true;
+                        prev_dash = false;
+                    }
+                    '<' => {
+                        angle_depth = angle_depth.saturating_add(1);
+                        prev_dash = false;
+                    }
+                    '>' if !prev_dash => {
+                        angle_depth = angle_depth.saturating_sub(1);
+                        prev_dash = false;
+                    }
+                    '-' => prev_dash = p.spacing() == proc_macro2::Spacing::Joint,
+                    _ => prev_dash = false,
+                }
+            } else {
+                prev_dash = false;
+            }
+        }
+        false
     })
 }
 

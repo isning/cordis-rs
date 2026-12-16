@@ -10,6 +10,43 @@ struct SerdeFieldInfo {
     flatten: bool,
 }
 
+fn skip_meta_rhs(input: syn::parse::ParseStream<'_>) -> syn::Result<()> {
+    if input.peek(syn::Token![=]) {
+        let _ = input.parse::<syn::Token![=]>()?;
+        let mut angle_depth: usize = 0;
+        let mut prev_dash = false;
+        while !input.is_empty() && (angle_depth > 0 || !input.peek(syn::Token![,])) {
+            let tt = input.parse::<proc_macro2::TokenTree>()?;
+            if let proc_macro2::TokenTree::Punct(p) = &tt {
+                match p.as_char() {
+                    '<' => {
+                        angle_depth = angle_depth.saturating_add(1);
+                        prev_dash = false;
+                    }
+                    '>' if !prev_dash => {
+                        angle_depth = angle_depth.saturating_sub(1);
+                        prev_dash = false;
+                    }
+                    '-' => prev_dash = p.spacing() == proc_macro2::Spacing::Joint,
+                    _ => prev_dash = false,
+                }
+            } else {
+                prev_dash = false;
+            }
+        }
+    } else if input.peek(syn::token::Paren) {
+        let _content;
+        syn::parenthesized!(_content in input);
+    } else if input.peek(syn::token::Bracket) {
+        let _content;
+        syn::bracketed!(_content in input);
+    } else if input.peek(syn::token::Brace) {
+        let _content;
+        syn::braced!(_content in input);
+    }
+    Ok(())
+}
+
 fn parse_container_rename_all(attrs: &[Attribute]) -> Option<String> {
     let mut out = None;
     for attr in attrs {
@@ -36,6 +73,8 @@ fn parse_container_rename_all(attrs: &[Attribute]) -> Option<String> {
                         Ok(())
                     })?;
                 }
+            } else {
+                skip_meta_rhs(meta.input)?;
             }
             Ok(())
         });
@@ -120,6 +159,8 @@ fn parse_serde_field_attrs(attrs: &[Attribute]) -> SerdeFieldInfo {
                 info.skip = true;
             } else if meta.path.is_ident("flatten") {
                 info.flatten = true;
+            } else {
+                skip_meta_rhs(meta.input)?;
             }
             Ok(())
         });
