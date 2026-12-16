@@ -19,9 +19,9 @@ use crate::error::{PluginError, PluginResult, ServiceError};
 #[derive(Clone, Copy, Debug)]
 pub struct AbiSlice<'a, T> {
     /// Non-null pointer when `len > 0`.
-    pub ptr: *const T,
+    ptr: *const T,
     /// Number of elements.
-    pub len: usize,
+    len: usize,
     _marker: PhantomData<&'a [T]>,
 }
 
@@ -36,6 +36,28 @@ impl<'a, T> AbiSlice<'a, T> {
         }
     }
 
+    /// Constructs an [`AbiSlice`] from a raw pointer and element count.
+    ///
+    /// # Safety
+    /// When `len > 0`, `ptr` must be valid for reads of `len` initialized `T`
+    /// elements for the entire lifetime `'a`, aligned to `align_of::<T>()`,
+    /// within a single allocated object of at most `isize::MAX` bytes, and not
+    /// mutated for the duration of `'a`.
+    #[must_use]
+    pub const unsafe fn from_raw_parts(ptr: *const T, len: usize) -> Self {
+        Self {
+            ptr,
+            len,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Returns the underlying raw pointer.
+    #[must_use]
+    pub const fn as_ptr(&self) -> *const T {
+        self.ptr
+    }
+
     /// Returns the number of elements in this slice.
     #[must_use]
     pub const fn len(&self) -> usize {
@@ -48,7 +70,8 @@ impl<'a, T> AbiSlice<'a, T> {
         self.len == 0
     }
 
-    /// Reconstructs a borrowed Rust slice after validating non-nullness and alignment.
+    /// Reconstructs a borrowed Rust slice after validating non-nullness,
+    /// alignment, `isize::MAX` byte bound, and address-space non-wraparound.
     pub fn as_slice(&self) -> PluginResult<&'a [T]> {
         if self.len == 0 {
             return Ok(&[]);
@@ -65,7 +88,22 @@ impl<'a, T> AbiSlice<'a, T> {
                 "AbiSlice pointer is misaligned",
             ));
         }
-        // SAFETY: Validated non-null and aligned for `T`; caller guarantees `'a`.
+        let Some(byte_len) = self.len.checked_mul(core::mem::size_of::<T>()) else {
+            return Err(PluginError::with_status(
+                AbiStatusCode::InvalidArg,
+                "AbiSlice byte length overflows usize",
+            ));
+        };
+        if byte_len > isize::MAX as usize
+            || (self.ptr as usize).checked_add(byte_len).is_none()
+        {
+            return Err(PluginError::with_status(
+                AbiStatusCode::InvalidArg,
+                "AbiSlice byte range exceeds isize::MAX or wraps address space",
+            ));
+        }
+        // SAFETY: Constructor upheld validity/lifetime `'a`; non-null, alignment,
+        // `isize::MAX`, and non-wraparound are verified above.
         Ok(unsafe { core::slice::from_raw_parts(self.ptr, self.len) })
     }
 }

@@ -112,22 +112,36 @@ fn parse_method(method: &TraitItemFn) -> syn::Result<ParsedMethod> {
         }
     }
 
-    let mut arg_idents = Vec::new();
-    let mut arg_types = Vec::new();
-    for (idx, arg) in iter.enumerate() {
-        match arg {
-            FnArg::Typed(pat_ty) => {
-                let ident = match pat_ty.pat.as_ref() {
-                    Pat::Ident(pi) => pi.ident.clone(),
-                    _ => format_ident!("arg_{idx}"),
-                };
-                arg_idents.push(ident);
-                arg_types.push((*pat_ty.ty).clone());
+    let typed_args: Vec<&syn::PatType> = iter
+        .map(|arg| match arg {
+            FnArg::Typed(pat_ty) => Ok(pat_ty),
+            FnArg::Receiver(r) => Err(syn::Error::new_spanned(r, "unexpected receiver")),
+        })
+        .collect::<syn::Result<Vec<_>>>()?;
+
+    let mut used_names: std::collections::HashSet<String> = typed_args
+        .iter()
+        .filter_map(|pat_ty| match pat_ty.pat.as_ref() {
+            Pat::Ident(pi) => Some(pi.ident.to_string()),
+            _ => None,
+        })
+        .collect();
+
+    let mut arg_idents = Vec::with_capacity(typed_args.len());
+    let mut arg_types = Vec::with_capacity(typed_args.len());
+    for (idx, pat_ty) in typed_args.into_iter().enumerate() {
+        let ident = match pat_ty.pat.as_ref() {
+            Pat::Ident(pi) => pi.ident.clone(),
+            _ => {
+                let mut cand = format!("__cordis_arg_{idx}");
+                while !used_names.insert(cand.clone()) {
+                    cand.push('_');
+                }
+                format_ident!("{cand}")
             }
-            FnArg::Receiver(r) => {
-                return Err(syn::Error::new_spanned(r, "unexpected receiver"));
-            }
-        }
+        };
+        arg_idents.push(ident);
+        arg_types.push((*pat_ty.ty).clone());
     }
 
     let ret_type = match &method.sig.output {
@@ -220,15 +234,15 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     };
 
     let codec_mask_expr = if args.codecs.is_empty() {
-        quote! { ::cordis_plugin_abi::v1::CodecMask::ALL }
+        quote! { ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::CodecMask::ALL }
     } else {
-        let mut expr = quote! { ::cordis_plugin_abi::v1::CodecMask::EMPTY };
+        let mut expr = quote! { ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::CodecMask::EMPTY };
         for c in &args.codecs {
             let variant = match c.value().as_str() {
-                "json" => quote! { ::cordis_plugin_abi::v1::WireCodec::Json },
-                "cbor" => quote! { ::cordis_plugin_abi::v1::WireCodec::Cbor },
-                "rkyv" => quote! { ::cordis_plugin_abi::v1::WireCodec::Rkyv },
-                "postcard" => quote! { ::cordis_plugin_abi::v1::WireCodec::Postcard },
+                "json" => quote! { ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::WireCodec::Json },
+                "cbor" => quote! { ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::WireCodec::Cbor },
+                "rkyv" => quote! { ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::WireCodec::Rkyv },
+                "postcard" => quote! { ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::WireCodec::Postcard },
                 other => {
                     return syn::Error::new_spanned(
                         c,
@@ -238,7 +252,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                     .into();
                 }
             };
-            expr = quote! { (#expr).union(::cordis_plugin_abi::v1::CodecMask::from_codec(#variant)) };
+            expr = quote! { (#expr).union(::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::CodecMask::from_codec(#variant)) };
         }
         expr
     };
@@ -308,37 +322,37 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
         if m.is_async {
             let portable_arm = if args.portable {
                 quote! {
-                    __Backend::Portable(transport) => {
-                        let req_tuple = (#(#arg_idents,)*);
-                        let resp_bytes = ::cordis_plugin_sdk::portable_codec::PortableTransportExt::invoke_async(
-                            transport.as_ref(),
+                    __Backend::Portable(__cordis_transport) => {
+                        let __cordis_req_tuple = (#(#arg_idents,)*);
+                        let __cordis_resp_bytes = ::cordis_plugin_sdk::portable_codec::PortableTransportExt::invoke_async(
+                            __cordis_transport.as_ref(),
                             Self::SERVICE_NAME,
                             Self::CONTRACT_FINGERPRINT,
                             #method_name_str,
-                            &req_tuple,
+                            &__cordis_req_tuple,
                         )
                         .await;
-                        match resp_bytes {
-                            ::core::result::Result::Ok((codec, bytes)) => {
+                        match __cordis_resp_bytes {
+                            ::core::result::Result::Ok((__cordis_codec, __cordis_bytes)) => {
                                 match ::cordis_plugin_sdk::portable_codec::decode_portable::<
                                     ::cordis_plugin_sdk::portable_codec::WireResult<
                                         <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::Ok,
                                         ::cordis_plugin_sdk::PluginError,
                                     >,
-                                >(codec, &bytes) {
+                                >(__cordis_codec, &__cordis_bytes) {
                                     ::core::result::Result::Ok(
-                                        ::cordis_plugin_sdk::portable_codec::WireResult::Ok(val),
-                                    ) => <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::from_ok(val),
+                                        ::cordis_plugin_sdk::portable_codec::WireResult::Ok(__cordis_val),
+                                    ) => <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::from_ok(__cordis_val),
                                     ::core::result::Result::Ok(
-                                        ::cordis_plugin_sdk::portable_codec::WireResult::Err(err),
-                                    ) => <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::from_err(err),
-                                    ::core::result::Result::Err(err) => {
-                                        <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::from_err(err)
+                                        ::cordis_plugin_sdk::portable_codec::WireResult::Err(__cordis_err),
+                                    ) => <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::from_err(__cordis_err),
+                                    ::core::result::Result::Err(__cordis_err) => {
+                                        <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::from_err(__cordis_err)
                                     }
                                 }
                             }
-                            ::core::result::Result::Err(err) => {
-                                <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::from_err(err)
+                            ::core::result::Result::Err(__cordis_err) => {
+                                <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::from_err(__cordis_err)
                             }
                         }
                     }
@@ -350,7 +364,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             quote! {
                 pub async fn #ident(&self, #(#arg_idents: #arg_types),*) -> #ret_type {
                     match &self.backend {
-                        __Backend::Local(inner) => inner.#ident(#(#arg_idents),*).await,
+                        __Backend::Local(__cordis_inner) => __cordis_inner.#ident(#(#arg_idents),*).await,
                         #portable_arm
                     }
                 }
@@ -359,7 +373,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             quote! {
                 pub fn #ident(&self, #(#arg_idents: #arg_types),*) -> #ret_type {
                     match &self.backend {
-                        __Backend::Local(inner) => inner.#ident(#(#arg_idents),*),
+                        __Backend::Local(__cordis_inner) => __cordis_inner.#ident(#(#arg_idents),*),
                     }
                 }
             }
@@ -385,18 +399,20 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
         let dispatch_arms = methods.iter().map(|m| {
             let ident = &m.ident;
             let method_name_str = ident.to_string();
-            let arg_idents = &m.arg_idents;
             let arg_types = &m.arg_types;
             let ret_type = &m.ret_type;
+            let pos_idents: Vec<syn::Ident> = (0..arg_types.len())
+                .map(|i| format_ident!("__cordis_p{i}"))
+                .collect();
             quote! {
                 #method_name_str => {
-                    let (#(#arg_idents,)*): (#(#arg_types,)*) =
+                    let (#(#pos_idents,)*): (#(#arg_types,)*) =
                         ::cordis_plugin_sdk::portable_codec::decode_portable(codec, &payload)?;
-                    let raw = inner.#ident(#(#arg_idents),*).await;
-                    let wire: ::cordis_plugin_sdk::portable_codec::WireResult<
+                    let __cordis_raw = inner.#ident(#(#pos_idents),*).await;
+                    let __cordis_wire: ::cordis_plugin_sdk::portable_codec::WireResult<
                         <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::Ok,
                         ::cordis_plugin_sdk::PluginError,
-                    > = match <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::into_result(raw) {
+                    > = match <#ret_type as ::cordis_plugin_sdk::ServiceReturn>::into_result(__cordis_raw) {
                         ::core::result::Result::Ok(v) => {
                             ::cordis_plugin_sdk::portable_codec::WireResult::Ok(v)
                         }
@@ -404,25 +420,25 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                             ::cordis_plugin_sdk::portable_codec::WireResult::Err(e)
                         }
                     };
-                    ::cordis_plugin_sdk::portable_codec::encode_portable(codec, &wire)
+                    ::cordis_plugin_sdk::portable_codec::encode_portable(codec, &__cordis_wire)
                 }
             }
         });
 
         quote! {
             impl ::cordis_plugin_sdk::portable_codec::PortableDispatch for #service_ident {
-                fn codec_mask(&self) -> ::cordis_plugin_abi::v1::CodecMask {
+                fn codec_mask(&self) -> ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::CodecMask {
                     #codec_mask_expr
                 }
 
                 fn dispatch_portable(
                     &self,
                     method: ::std::string::String,
-                    codec: ::cordis_plugin_abi::v1::WireCodec,
-                    payload: ::cordis_plugin_abi::bytes::AbiBytes,
+                    codec: ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::WireCodec,
+                    payload: ::cordis_plugin_sdk::__private::cordis_plugin_abi::bytes::AbiBytes,
                 ) -> ::cordis_plugin_sdk::BoxFuture<
                     'static,
-                    ::cordis_plugin_sdk::PluginResult<::cordis_plugin_abi::bytes::AbiBytes>,
+                    ::cordis_plugin_sdk::PluginResult<::cordis_plugin_sdk::__private::cordis_plugin_abi::bytes::AbiBytes>,
                 > {
                     match &self.backend {
                         __Backend::Local(inner) => {
@@ -546,8 +562,8 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                 pub const SERVICE_NAME: &'static str = #name_lit;
 
                 /// Deterministic structural schema fingerprint.
-                pub const CONTRACT_FINGERPRINT: ::cordis_plugin_abi::v1::ContractFingerprint =
-                    ::cordis_plugin_abi::v1::ContractFingerprint::from_schema(#schema_str);
+                pub const CONTRACT_FINGERPRINT: ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::ContractFingerprint =
+                    ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::ContractFingerprint::from_schema(#schema_str);
 
                 /// Wraps a concrete implementation of [`#trait_ident`] into this service facade.
                 pub fn new<__T: #trait_ident + ::core::marker::Send + ::core::marker::Sync + 'static>(
@@ -565,9 +581,9 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
 
             impl ::cordis_plugin_sdk::CordisService for #service_ident {
                 const SERVICE_NAME: &'static str = Self::SERVICE_NAME;
-                const CONTRACT_FINGERPRINT: ::cordis_plugin_abi::v1::ContractFingerprint =
+                const CONTRACT_FINGERPRINT: ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::ContractFingerprint =
                     Self::CONTRACT_FINGERPRINT;
-                const PORTABLE_CODECS: ::cordis_plugin_abi::v1::CodecMask = #codec_mask_expr;
+                const PORTABLE_CODECS: ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::CodecMask = #codec_mask_expr;
 
                 fn from_portable(
                     transport: ::std::sync::Arc<
@@ -587,7 +603,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             }
 
             ::cordis_plugin_sdk::__private::if_host_static! {
-                impl ::cordis_core::Service for #service_ident {
+                impl ::cordis_plugin_sdk::__private::cordis_core::Service for #service_ident {
                     const NAME: &'static str = #name_lit;
                 }
             }

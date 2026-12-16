@@ -305,23 +305,23 @@ macro_rules! export_plugin {
     ($plugin:ty $(,)?) => {
         #[cfg(not(target_arch = "wasm32"))]
         const _: () = {
-            use ::cordis_plugin_abi::stabby_v1::stabby;
+            use $crate::__private::cordis_plugin_abi::stabby_v1::stabby;
 
             #[stabby::export]
             pub extern "C" fn cordis_stabby_plugin_entry_v1(
                 abi_version: u32,
-            ) -> ::cordis_plugin_abi::v1::AbiOutcome<
-                ::cordis_plugin_sdk::entry::StabbyPluginEntry,
+            ) -> $crate::__private::cordis_plugin_abi::v1::AbiOutcome<
+                $crate::entry::StabbyPluginEntry,
             > {
-                ::cordis_plugin_sdk::entry::make_stabby_entry::<$plugin>(abi_version)
+                $crate::entry::make_stabby_entry::<$plugin>(abi_version)
             }
         };
 
         #[cfg(target_arch = "wasm32")]
         #[doc(hidden)]
         pub fn __cordis_wasm_guest_plugin()
-        -> ::cordis_plugin_sdk::entry::WasmGuestPlugin<$plugin> {
-            ::cordis_plugin_sdk::entry::WasmGuestPlugin::<$plugin>::new()
+        -> $crate::entry::WasmGuestPlugin<$plugin> {
+            $crate::entry::WasmGuestPlugin::<$plugin>::new()
         }
     };
 }

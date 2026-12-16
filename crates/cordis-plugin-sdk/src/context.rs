@@ -137,7 +137,7 @@ enum PublicationBackend<S: CordisService> {
     Wasm {
         resource: WasmContextResource,
         runtime: Arc<WasmPluginRuntime>,
-        state: crate::sync_lock::FastMutex<Option<(WasmRegistrationResource, u32)>>,
+        cb_id: crate::sync_lock::FastMutex<Option<u32>>,
         _marker: PhantomData<S>,
     },
     _Phantom(PhantomData<S>),
@@ -194,16 +194,17 @@ impl<S: CordisService> ServicePublicationHandle<S> {
             PublicationBackend::Wasm {
                 resource,
                 runtime,
-                state,
+                cb_id,
                 ..
             } => {
-                let mut guard = state.lock();
-                if let Some((reg, cb_id)) = guard.take() {
+                let prev_id = cb_id.lock().take();
+                if let Some(old_id) = prev_id
+                    && let Some(reg) = runtime.take_service_registration(old_id)
+                {
                     let _ = reg.unregister();
-                    runtime.unregister_service(cb_id);
                 }
-                let next = publish_wasm_service(resource, runtime, service)?;
-                *guard = Some(next);
+                let next_id = publish_wasm_service(resource, runtime, service)?;
+                *cb_id.lock() = Some(next_id);
                 Ok(())
             }
             PublicationBackend::_Phantom(_) => unreachable!(),
@@ -227,16 +228,17 @@ impl<S: CordisService> ServicePublicationHandle<S> {
             PublicationBackend::Wasm {
                 resource,
                 runtime,
-                state,
+                cb_id,
                 ..
             } => {
-                let mut guard = state.lock();
-                if let Some((reg, cb_id)) = guard.take() {
+                let prev_id = cb_id.lock().take();
+                if let Some(old_id) = prev_id
+                    && let Some(reg) = runtime.take_service_registration(old_id)
+                {
                     let _ = reg.unregister();
-                    runtime.unregister_service(cb_id);
                 }
-                let next = publish_wasm_service(resource, runtime, service)?;
-                *guard = Some(next);
+                let next_id = publish_wasm_service(resource, runtime, service)?;
+                *cb_id.lock() = Some(next_id);
                 Ok(())
             }
             PublicationBackend::_Phantom(_) => unreachable!(),
@@ -276,11 +278,12 @@ impl<S: CordisService> ServicePublicationHandle<S> {
                 }
                 Ok(())
             }
-            PublicationBackend::Wasm { runtime, state, .. } => {
-                if let Some((reg, cb_id)) = state.lock().take() {
+            PublicationBackend::Wasm { runtime, cb_id, .. } => {
+                if let Some(old_id) = cb_id.lock().take()
+                    && let Some(reg) = runtime.take_service_registration(old_id)
+                {
                     reg.unregister()
                         .map_err(|e| ServiceError::new(e.to_string()))?;
-                    runtime.unregister_service(cb_id);
                 }
                 Ok(())
             }
@@ -300,11 +303,12 @@ impl<S: CordisService> ServicePublicationHandle<S> {
                 }
                 Ok(())
             }
-            PublicationBackend::Wasm { runtime, state, .. } => {
-                if let Some((reg, cb_id)) = state.lock().take() {
+            PublicationBackend::Wasm { runtime, cb_id, .. } => {
+                if let Some(old_id) = cb_id.lock().take()
+                    && let Some(reg) = runtime.take_service_registration(old_id)
+                {
                     reg.unregister()
                         .map_err(|e| ServiceError::new(e.to_string()))?;
-                    runtime.unregister_service(cb_id);
                 }
                 Ok(())
             }
@@ -768,7 +772,7 @@ fn publish_wasm_service<S: CordisService>(
     resource: &WasmContextResource,
     runtime: &Arc<WasmPluginRuntime>,
     service: S,
-) -> Result<(WasmRegistrationResource, u32), ServiceError> {
+) -> Result<u32, ServiceError> {
     let svc_arc = Arc::new(service);
     if svc_arc.as_portable_dispatch().is_none() {
         return Err(ServiceError::new(format!(
@@ -794,7 +798,10 @@ fn publish_wasm_service<S: CordisService>(
         S::PORTABLE_CODECS,
         cb_id,
     ) {
-        Ok(reg) => Ok((reg, cb_id)),
+        Ok(reg) => {
+            runtime.attach_service_registration(cb_id, reg);
+            Ok(cb_id)
+        }
         Err(err) => {
             runtime.unregister_service(cb_id);
             Err(ServiceError::new(err.to_string()))
@@ -924,12 +931,12 @@ impl Context {
                 })
             }
             ContextBackend::Wasm { resource, runtime } => {
-                let (reg, cb_id) = publish_wasm_service(resource, runtime, service)?;
+                let cb_id = publish_wasm_service(resource, runtime, service)?;
                 Ok(ServicePublicationHandle {
                     backend: PublicationBackend::Wasm {
                         resource: resource.clone(),
                         runtime: Arc::clone(runtime),
-                        state: crate::sync_lock::FastMutex::new(Some((reg, cb_id))),
+                        cb_id: crate::sync_lock::FastMutex::new(Some(cb_id)),
                         _marker: PhantomData,
                     },
                 })
@@ -956,12 +963,12 @@ impl Context {
                 })
             }
             ContextBackend::Wasm { resource, runtime } => {
-                let (reg, cb_id) = publish_wasm_service(resource, runtime, service)?;
+                let cb_id = publish_wasm_service(resource, runtime, service)?;
                 Ok(ServicePublicationHandle {
                     backend: PublicationBackend::Wasm {
                         resource: resource.clone(),
                         runtime: Arc::clone(runtime),
-                        state: crate::sync_lock::FastMutex::new(Some((reg, cb_id))),
+                        cb_id: crate::sync_lock::FastMutex::new(Some(cb_id)),
                         _marker: PhantomData,
                     },
                 })
@@ -1604,12 +1611,32 @@ impl Context {
     {
         match &self.backend {
             ContextBackend::Wasm { resource, runtime } => {
+                struct EventRegistrationGuard {
+                    runtime: Arc<WasmPluginRuntime>,
+                    cb_id: u32,
+                    inner: WasmRegistrationResource,
+                }
+                impl crate::wasm_host::WasmRegistrationOps for EventRegistrationGuard {
+                    fn unregister(&self) -> PluginResult<()> {
+                        self.runtime.unregister_event(self.cb_id);
+                        self.inner.unregister()
+                    }
+                }
+                impl Drop for EventRegistrationGuard {
+                    fn drop(&mut self) {
+                        self.runtime.unregister_event(self.cb_id);
+                    }
+                }
                 let cb_id = runtime.register_event(Arc::new(handler));
                 match resource
                     .ops()
                     .subscribe_event(event_name, role, codecs, cb_id, flags)
                 {
-                    Ok(reg) => Ok(reg),
+                    Ok(reg) => Ok(WasmRegistrationResource::new(EventRegistrationGuard {
+                        runtime: Arc::clone(runtime),
+                        cb_id,
+                        inner: reg,
+                    })),
                     Err(e) => {
                         runtime.unregister_event(cb_id);
                         Err(e)

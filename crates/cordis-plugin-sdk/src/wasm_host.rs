@@ -405,8 +405,16 @@ impl WasmContextResource {
 mod exec_impl {
     use super::*;
 
+    struct TaskState {
+        future: Option<BoxFuture<'static, ()>>,
+        queued: bool,
+        polling: bool,
+        woken_while_polling: bool,
+        completed: bool,
+    }
+
     pub(super) struct WasmTask {
-        pub(super) future: RefCell<Option<BoxFuture<'static, ()>>>,
+        state: RefCell<TaskState>,
     }
 
     pub(super) struct ReadyQueue {
@@ -429,6 +437,42 @@ mod exec_impl {
         }
     }
 
+    fn wake_task(queue: &ReadyQueue, task: Rc<WasmTask>) {
+        let should_push = {
+            let mut st = task.state.borrow_mut();
+            if st.completed {
+                false
+            } else if st.polling {
+                st.woken_while_polling = true;
+                false
+            } else if st.queued {
+                false
+            } else {
+                st.queued = true;
+                true
+            }
+        };
+        if should_push {
+            queue.push(task);
+        }
+    }
+
+    struct PollGuard<'a> {
+        task: &'a WasmTask,
+        armed: bool,
+    }
+
+    impl Drop for PollGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let mut st = self.task.state.borrow_mut();
+                st.polling = false;
+                st.completed = true;
+                st.woken_while_polling = false;
+            }
+        }
+    }
+
     struct TaskWakeData {
         queue: Rc<ReadyQueue>,
         task: Rc<WasmTask>,
@@ -445,11 +489,11 @@ mod exec_impl {
         }
         unsafe fn wake_fn(ptr: *const ()) {
             let data = unsafe { Box::from_raw(ptr as *mut TaskWakeData) };
-            data.queue.push(data.task);
+            wake_task(&data.queue, data.task);
         }
         unsafe fn wake_by_ref_fn(ptr: *const ()) {
             let data = unsafe { &*(ptr as *const TaskWakeData) };
-            data.queue.push(Rc::clone(&data.task));
+            wake_task(&data.queue, Rc::clone(&data.task));
         }
         unsafe fn drop_fn(ptr: *const ()) {
             unsafe { drop(Box::from_raw(ptr as *mut TaskWakeData)) };
@@ -473,7 +517,13 @@ mod exec_impl {
 
     pub(super) fn spawn_task(ready: &SharedQueue, future: BoxFuture<'static, ()>) {
         let task = Rc::new(WasmTask {
-            future: RefCell::new(Some(future)),
+            state: RefCell::new(TaskState {
+                future: Some(future),
+                queued: true,
+                polling: false,
+                woken_while_polling: false,
+                completed: false,
+            }),
         });
         ready.push(task);
     }
@@ -519,13 +569,56 @@ mod exec_impl {
             }
 
             if let Some(task) = ready.pop() {
-                let mut slot = task.future.borrow_mut();
-                if let Some(mut fut) = slot.take() {
-                    drop(slot);
+                let fut_opt = {
+                    let mut st = task.state.borrow_mut();
+                    st.queued = false;
+                    if st.completed || st.polling {
+                        None
+                    } else if let Some(fut) = st.future.take() {
+                        st.polling = true;
+                        st.woken_while_polling = false;
+                        Some(fut)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(mut fut) = fut_opt {
+                    let mut guard = PollGuard {
+                        task: &task,
+                        armed: true,
+                    };
                     let waker = task_waker(ready, &task);
                     let mut cx = TaskContext::from_waker(&waker);
-                    if fut.as_mut().poll(&mut cx).is_pending() {
-                        *task.future.borrow_mut() = Some(fut);
+                    let poll_res = fut.as_mut().poll(&mut cx);
+                    guard.armed = false;
+                    drop(guard);
+                    match poll_res {
+                        Poll::Ready(()) => {
+                            {
+                                let mut st = task.state.borrow_mut();
+                                st.polling = false;
+                                st.completed = true;
+                                st.woken_while_polling = false;
+                            }
+                            drop(fut);
+                        }
+                        Poll::Pending => {
+                            let requeue = {
+                                let mut st = task.state.borrow_mut();
+                                st.future = Some(fut);
+                                st.polling = false;
+                                let woken = core::mem::replace(&mut st.woken_while_polling, false);
+                                if woken && !st.queued {
+                                    st.queued = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if requeue {
+                                ready.push(task);
+                            }
+                        }
                     }
                 }
                 continue;
@@ -546,8 +639,16 @@ mod exec_impl {
     use super::*;
     use crate::sync_lock::FastMutex;
 
+    struct TaskState {
+        future: Option<BoxFuture<'static, ()>>,
+        queued: bool,
+        polling: bool,
+        woken_while_polling: bool,
+        completed: bool,
+    }
+
     pub(super) struct WasmTask {
-        pub(super) future: FastMutex<Option<BoxFuture<'static, ()>>>,
+        state: FastMutex<TaskState>,
     }
 
     pub(super) struct ReadyQueue {
@@ -570,6 +671,42 @@ mod exec_impl {
         }
     }
 
+    fn wake_task(queue: &ReadyQueue, task: Arc<WasmTask>) {
+        let should_push = {
+            let mut st = task.state.lock();
+            if st.completed {
+                false
+            } else if st.polling {
+                st.woken_while_polling = true;
+                false
+            } else if st.queued {
+                false
+            } else {
+                st.queued = true;
+                true
+            }
+        };
+        if should_push {
+            queue.push(task);
+        }
+    }
+
+    struct PollGuard<'a> {
+        task: &'a WasmTask,
+        armed: bool,
+    }
+
+    impl Drop for PollGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let mut st = self.task.state.lock();
+                st.polling = false;
+                st.completed = true;
+                st.woken_while_polling = false;
+            }
+        }
+    }
+
     struct TaskWakeData {
         queue: Arc<ReadyQueue>,
         task: Arc<WasmTask>,
@@ -586,11 +723,11 @@ mod exec_impl {
         }
         unsafe fn wake_fn(ptr: *const ()) {
             let data = unsafe { Box::from_raw(ptr as *mut TaskWakeData) };
-            data.queue.push(data.task);
+            wake_task(&data.queue, data.task);
         }
         unsafe fn wake_by_ref_fn(ptr: *const ()) {
             let data = unsafe { &*(ptr as *const TaskWakeData) };
-            data.queue.push(Arc::clone(&data.task));
+            wake_task(&data.queue, Arc::clone(&data.task));
         }
         unsafe fn drop_fn(ptr: *const ()) {
             unsafe { drop(Box::from_raw(ptr as *mut TaskWakeData)) };
@@ -614,7 +751,13 @@ mod exec_impl {
 
     pub(super) fn spawn_task(ready: &SharedQueue, future: BoxFuture<'static, ()>) {
         let task = Arc::new(WasmTask {
-            future: FastMutex::new(Some(future)),
+            state: FastMutex::new(TaskState {
+                future: Some(future),
+                queued: true,
+                polling: false,
+                woken_while_polling: false,
+                completed: false,
+            }),
         });
         ready.push(task);
     }
@@ -660,12 +803,56 @@ mod exec_impl {
             }
 
             if let Some(task) = ready.pop() {
-                let fut_opt = task.future.lock().take();
+                let fut_opt = {
+                    let mut st = task.state.lock();
+                    st.queued = false;
+                    if st.completed || st.polling {
+                        None
+                    } else if let Some(fut) = st.future.take() {
+                        st.polling = true;
+                        st.woken_while_polling = false;
+                        Some(fut)
+                    } else {
+                        None
+                    }
+                };
                 if let Some(mut fut) = fut_opt {
+                    let mut guard = PollGuard {
+                        task: &task,
+                        armed: true,
+                    };
                     let waker = task_waker(ready, &task);
                     let mut cx = TaskContext::from_waker(&waker);
-                    if fut.as_mut().poll(&mut cx).is_pending() {
-                        *task.future.lock() = Some(fut);
+                    let poll_res = fut.as_mut().poll(&mut cx);
+                    guard.armed = false;
+                    drop(guard);
+                    match poll_res {
+                        Poll::Ready(()) => {
+                            {
+                                let mut st = task.state.lock();
+                                st.polling = false;
+                                st.completed = true;
+                                st.woken_while_polling = false;
+                            }
+                            drop(fut);
+                        }
+                        Poll::Pending => {
+                            let requeue = {
+                                let mut st = task.state.lock();
+                                st.future = Some(fut);
+                                st.polling = false;
+                                let woken = core::mem::replace(&mut st.woken_while_polling, false);
+                                if woken && !st.queued {
+                                    st.queued = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if requeue {
+                                ready.push(task);
+                            }
+                        }
                     }
                 }
                 continue;
@@ -746,7 +933,9 @@ pub type WasmCleanupFn = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
 /// directly without redundant `Vec<u8>` copies.
 pub struct WasmPluginRuntime {
     next_callback_id: AtomicU32,
-    services: crate::sync_lock::FastMutex<HashMap<u32, WasmServiceHandler>>,
+    services: crate::sync_lock::FastMutex<
+        HashMap<u32, (WasmServiceHandler, Option<WasmRegistrationResource>)>,
+    >,
     events: crate::sync_lock::FastMutex<HashMap<u32, WasmEventHandler>>,
     cleanups: crate::sync_lock::FastMutex<Vec<WasmCleanupFn>>,
 }
@@ -781,18 +970,43 @@ impl WasmPluginRuntime {
     /// Registers a portable service callback and returns its `callback_id`.
     pub fn register_service(&self, handler: WasmServiceHandler) -> u32 {
         let id = self.alloc_id();
-        self.services
-            .lock()
-            .insert(id, handler);
+        self.services.lock().insert(id, (handler, None));
         id
     }
 
-    /// Unregisters a portable service callback.
+    /// Attaches a host [`WasmRegistrationResource`] to an already-registered
+    /// service `callback_id` so its publication lives for the plugin generation
+    /// rather than dropping with `ServicePublicationHandle`.
+    pub fn attach_service_registration(&self, callback_id: u32, reg: WasmRegistrationResource) {
+        let dropped_reg = {
+            let mut guard = self.services.lock();
+            if let Some(entry) = guard.get_mut(&callback_id) {
+                entry.1.replace(reg)
+            } else {
+                Some(reg)
+            }
+        };
+        drop(dropped_reg);
+    }
+
+    /// Removes both the service callback and its retained host registration,
+    /// dropping the callback outside the lock and returning the registration so
+    /// the caller can `unregister()` it lock-free.
+    pub fn take_service_registration(&self, callback_id: u32) -> Option<WasmRegistrationResource> {
+        let removed = self.services.lock().remove(&callback_id);
+        match removed {
+            Some((handler, reg)) => {
+                drop(handler);
+                reg
+            }
+            None => None,
+        }
+    }
+
+    /// Unregisters a portable service callback and drops any retained registration
+    /// outside the lock.
     pub fn unregister_service(&self, callback_id: u32) {
-        let removed = self
-            .services
-            .lock()
-            .remove(&callback_id);
+        let removed = self.services.lock().remove(&callback_id);
         drop(removed);
     }
 
@@ -808,7 +1022,7 @@ impl WasmPluginRuntime {
             .services
             .lock()
             .get(&callback_id)
-            .cloned()
+            .map(|(h, _)| Arc::clone(h))
             .ok_or_else(|| {
                 PluginError::with_status(
                     AbiStatusCode::NotFound,
@@ -822,18 +1036,13 @@ impl WasmPluginRuntime {
     /// Registers an event callback and returns its `callback_id`.
     pub fn register_event(&self, handler: WasmEventHandler) -> u32 {
         let id = self.alloc_id();
-        self.events
-            .lock()
-            .insert(id, handler);
+        self.events.lock().insert(id, handler);
         id
     }
 
     /// Unregisters an event callback.
     pub fn unregister_event(&self, callback_id: u32) {
-        let removed = self
-            .events
-            .lock()
-            .remove(&callback_id);
+        let removed = self.events.lock().remove(&callback_id);
         drop(removed);
     }
 
@@ -862,27 +1071,32 @@ impl WasmPluginRuntime {
 
     /// Registers an async cleanup hook drained in LIFO order during `dispose`.
     pub fn register_cleanup(&self, cleanup: WasmCleanupFn) {
-        self.cleanups
-            .lock()
-            .push(cleanup);
+        self.cleanups.lock().push(cleanup);
     }
 
-    /// Drains all registered cleanups in LIFO order and clears callback tables.
+    /// Drains all registered cleanups in LIFO order and releases all retained
+    /// callback tables and host registrations lock-free.
     pub fn dispose(&self, _reason: WasmCloseReason) -> PluginResult<()> {
         let mut cleanups = {
             let mut guard = self.cleanups.lock();
             core::mem::take(&mut *guard)
         };
         let exec = WasmExecutor::new();
+        let mut first_err: Option<PluginError> = None;
         while let Some(cleanup) = cleanups.pop() {
-            exec.block_on(cleanup())?;
+            if let Err(err) = exec.block_on(cleanup())
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
-        self.services
-            .lock()
-            .clear();
-        self.events
-            .lock()
-            .clear();
-        Ok(())
+        let drained_services = core::mem::take(&mut *self.services.lock());
+        let drained_events = core::mem::take(&mut *self.events.lock());
+        drop(drained_services);
+        drop(drained_events);
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }

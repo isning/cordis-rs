@@ -73,12 +73,12 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                 #parsed
 
                 impl ::cordis_plugin_sdk::CordisFfiTransfer for #ident {
-                    type Abi = ::cordis_plugin_abi::bytes::AbiBytes;
+                    type Abi = ::cordis_plugin_sdk::__private::cordis_plugin_abi::bytes::AbiBytes;
                     const ABI_LAYOUT_TAG: &'static str = #layout_tag;
 
                     fn into_abi(self) -> ::cordis_plugin_sdk::PluginResult<Self::Abi> {
                         ::cordis_plugin_sdk::portable_codec::encode_portable(
-                            ::cordis_plugin_abi::v1::WireCodec::Rkyv,
+                            ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::WireCodec::Rkyv,
                             &self,
                         )
                     }
@@ -88,7 +88,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                         _ctx: &::cordis_plugin_sdk::Context,
                     ) -> ::cordis_plugin_sdk::PluginResult<Self> {
                         ::cordis_plugin_sdk::portable_codec::decode_portable(
-                            ::cordis_plugin_abi::v1::WireCodec::Rkyv,
+                            ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::WireCodec::Rkyv,
                             &abi,
                         )
                     }
@@ -146,12 +146,12 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                 #parsed
 
                 impl ::cordis_plugin_sdk::CordisFfiTransfer for #ident {
-                    type Abi = ::cordis_plugin_abi::bytes::AbiBytes;
+                    type Abi = ::cordis_plugin_sdk::__private::cordis_plugin_abi::bytes::AbiBytes;
                     const ABI_LAYOUT_TAG: &'static str = #layout_tag;
 
                     fn into_abi(self) -> ::cordis_plugin_sdk::PluginResult<Self::Abi> {
                         ::cordis_plugin_sdk::portable_codec::encode_portable(
-                            ::cordis_plugin_abi::v1::WireCodec::Rkyv,
+                            ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::WireCodec::Rkyv,
                             &self,
                         )
                     }
@@ -161,7 +161,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                         _ctx: &::cordis_plugin_sdk::Context,
                     ) -> ::cordis_plugin_sdk::PluginResult<Self> {
                         ::cordis_plugin_sdk::portable_codec::decode_portable(
-                            ::cordis_plugin_abi::v1::WireCodec::Rkyv,
+                            ::cordis_plugin_sdk::__private::cordis_plugin_abi::v1::WireCodec::Rkyv,
                             &abi,
                         )
                     }
