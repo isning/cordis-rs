@@ -26,7 +26,7 @@ use cordis_core::service::{
     MultiLaneServicePublication, PortableContract, PortableServiceFailure, ServiceName,
 };
 use cordis_core::{InjectSpec, Plugin, PreparedChange, PreparedPlugin};
-use cordis_permissions::{ContainerDirKind, ContainerDirs, PluginAuthority};
+use cordis_permissions::{ContainerDirs, PluginAuthority};
 use parking_lot::{Condvar, Mutex as SyncMutex};
 use thiserror::Error;
 // Wasmtime `Store` async invocations require holding exclusive store access across `.await`.
@@ -51,7 +51,10 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use crate::c_abi_executor::dispatch_c_abi_host_op_async;
 use crate::sandbox::{ExecutionGuard, ExecutorMetrics, WasmAllocationMode, WasmResourceLimits};
 use crate::stream::{CordisStreamLimits, HostStreamRegistry};
-use crate::wasi_permissions::{check_authority_capability, default_restricted_authority};
+use crate::wasi_permissions::{
+    check_authority_capability, current_host_caller_authority, default_restricted_authority,
+    with_host_caller_authority,
+};
 
 use crate::dual_lane::{
     CodecId, CodecRequest, CodecResponse, CodecSet, ExecutorCleanupError,
@@ -219,7 +222,6 @@ pub struct WasmComponentDefinition {
     config_bytes: Vec<u8>,
     inject: Vec<InjectSpec>,
     authority: Arc<PluginAuthority>,
-    container_dirs: Option<ContainerDirs>,
     host_env: BTreeMap<String, String>,
     hibernatable: bool,
     max_memory_bytes: Option<usize>,
@@ -252,7 +254,6 @@ impl WasmComponentDefinition {
             config_bytes: b"{}".to_vec(),
             inject: Vec::new(),
             authority,
-            container_dirs: None,
             host_env: BTreeMap::new(),
             hibernatable: false,
             max_memory_bytes: None,
@@ -344,14 +345,13 @@ impl WasmComponentDefinition {
     /// `caller_has_permission`, `container_dir`, Cordis hostcalls, and WASI
     /// confinement (`AP-70`).
     pub fn with_authority(mut self, authority: Arc<PluginAuthority>) -> Self {
-        self.container_dirs = Some(authority.container_dirs().clone());
         self.authority = authority;
         self
     }
 
-    /// Attach scoped [`ContainerDirs`] for `container_dir` hostcalls.
+    /// Attach scoped [`ContainerDirs`] for WASI preopens and `container_dir` hostcalls.
     pub fn with_container_dirs(mut self, container_dirs: ContainerDirs) -> Self {
-        self.container_dirs = Some(container_dirs);
+        self.authority = Arc::new(self.authority.with_container_dirs(container_dirs));
         self
     }
 
@@ -730,7 +730,6 @@ struct WasmHibernationBlueprint {
     limits: WasmResourceLimits,
     metrics: Arc<ExecutorMetrics>,
     authority: Arc<PluginAuthority>,
-    container_dirs: Option<ContainerDirs>,
     host_env: BTreeMap<String, String>,
     mirrored_epoch: Arc<AtomicU64>,
     soft_yield_ticks: u64,
@@ -821,7 +820,6 @@ struct ComponentStoreParams<'a> {
     limits: WasmResourceLimits,
     metrics: Arc<ExecutorMetrics>,
     authority: Arc<PluginAuthority>,
-    container_dirs: Option<ContainerDirs>,
     host_env: &'a BTreeMap<String, String>,
     mirrored_epoch: Arc<AtomicU64>,
     soft_yield_ticks: u64,
@@ -858,7 +856,7 @@ fn build_component_store(
         limits: limits.clone(),
         metrics: params.metrics,
         authority: params.authority,
-        container_dirs: params.container_dirs,
+        active_caller: None,
         wasi_ctx,
         resource_table: {
             let mut table = ResourceTable::new();
@@ -1045,7 +1043,6 @@ async fn ensure_live_component_store(
             limits: bp.limits.clone(),
             metrics: Arc::clone(&bp.metrics),
             authority: Arc::clone(&bp.authority),
-            container_dirs: bp.container_dirs.clone(),
             host_env: &bp.host_env,
             mirrored_epoch: Arc::clone(&bp.mirrored_epoch),
             soft_yield_ticks: bp.soft_yield_ticks,
@@ -1145,7 +1142,7 @@ struct WasmStoreState {
     limits: WasmResourceLimits,
     metrics: Arc<ExecutorMetrics>,
     authority: Arc<PluginAuthority>,
-    container_dirs: Option<ContainerDirs>,
+    active_caller: Option<Arc<PluginAuthority>>,
     store_limits: StoreLimits,
     wasi_ctx: WasiCtx,
     resource_table: ResourceTable,
@@ -1210,6 +1207,7 @@ impl WasmComponentInvoker {
         &self,
         callback_id: u32,
         request: CodecRequest,
+        caller: Option<Arc<PluginAuthority>>,
     ) -> Result<CodecResponse, PortableServiceFailure> {
         let _call_guard = ExecutionGuard::metrics_only(Arc::clone(&self.metrics));
         let Some(slot) = self.live_slot.upgrade() else {
@@ -1287,14 +1285,16 @@ impl WasmComponentInvoker {
             method: request.method,
             payload: request.payload,
         };
-        match with_active_wasm_slot(
+        let prev_caller = std::mem::replace(&mut live.store.data_mut().active_caller, caller);
+        let invoke_result = with_active_wasm_slot(
             slot_id,
             live.bindings
                 .cordis_plugin_guest()
                 .call_invoke_service(&mut live.store, callback_id, &envelope),
         )
-        .await
-        {
+        .await;
+        live.store.data_mut().active_caller = prev_caller;
+        match invoke_result {
             Ok(Ok(reply)) => {
                 slot_guard.disarm();
                 if reply.payload.len() > MAX_PORTABLE_PAYLOAD_BYTES {
@@ -1997,7 +1997,8 @@ impl wit_host::HostContext for WasmStoreState {
             contract_fingerprint,
             move |request: CodecRequest| {
                 let invoker = invoker.clone();
-                Box::pin(async move { invoker.invoke_service(callback_id, request).await })
+                let caller = current_host_caller_authority();
+                Box::pin(async move { invoker.invoke_service(callback_id, request, caller).await })
             },
         );
         match publication {
@@ -2109,19 +2110,22 @@ impl wit_host::HostContext for WasmStoreState {
             Err(err) => return Ok(Err(err)),
         };
         let name = ServiceName::new(service_name);
-        match self
-            .codec_cache
-            .call_with_fixed_codec_invalidation_and_fingerprint(
-                realm_key,
-                &target_ctx,
-                &name,
-                &contract,
-                dual_codec,
-                &method,
-                payload,
-                contract_fingerprint,
-            )
-            .await
+        let caller_authority = Arc::clone(&self.authority);
+        match with_host_caller_authority(
+            Some(caller_authority),
+            self.codec_cache
+                .call_with_fixed_codec_invalidation_and_fingerprint(
+                    realm_key,
+                    &target_ctx,
+                    &name,
+                    &contract,
+                    dual_codec,
+                    &method,
+                    payload,
+                    contract_fingerprint,
+                ),
+        )
+        .await
         {
             Ok(reply_bytes) => Ok(Ok(WitServiceEnvelope {
                 codec: dual_codec_to_wit(dual_codec),
@@ -2616,7 +2620,10 @@ impl wit_host::HostContext for WasmStoreState {
         &mut self,
         _self_: Resource<WasmContextResource>,
     ) -> wasmtime::Result<Option<String>> {
-        Ok(Some(self.authority.plugin_id().to_owned()))
+        Ok(self
+            .active_caller
+            .as_ref()
+            .map(|caller| caller.plugin_id().to_owned()))
     }
 
     async fn caller_has_permission(
@@ -2627,7 +2634,10 @@ impl wit_host::HostContext for WasmStoreState {
         if permission_id.is_empty() {
             return Ok(false);
         }
-        Ok(self.authority.checker().check_permission(&permission_id).is_ok())
+        Ok(self
+            .active_caller
+            .as_ref()
+            .is_some_and(|caller| caller.checker().check_permission(&permission_id).is_ok()))
     }
 
     async fn container_dir(
@@ -2635,19 +2645,14 @@ impl wit_host::HostContext for WasmStoreState {
         _self_: Resource<WasmContextResource>,
         kind: WitContainerDirKind,
     ) -> wasmtime::Result<Result<String, WitPluginError>> {
-        let dir_kind = match kind {
-            WitContainerDirKind::Data => ContainerDirKind::Data,
-            WitContainerDirKind::Cache => ContainerDirKind::Cache,
-            WitContainerDirKind::Tmp => ContainerDirKind::Tmp,
-        };
-        let dirs = self
-            .container_dirs
-            .as_ref()
-            .unwrap_or_else(|| self.authority.container_dirs());
-        let path = match dir_kind {
-            cordis_permissions::ContainerDirKind::Data => &dirs.data_dir,
-            cordis_permissions::ContainerDirKind::Cache => &dirs.cache_dir,
-            cordis_permissions::ContainerDirKind::Tmp => &dirs.tmp_dir,
+        if let Err(err) = self.require_capability("fs:read", "") {
+            return Ok(Err(err));
+        }
+        let dirs = self.authority.container_dirs();
+        let (path, virtual_path) = match kind {
+            WitContainerDirKind::Data => (&dirs.data_dir, "/data"),
+            WitContainerDirKind::Cache => (&dirs.cache_dir, "/cache"),
+            WitContainerDirKind::Tmp => (&dirs.tmp_dir, "/tmp"),
         };
         if path.as_os_str().is_empty() {
             Ok(Err(plugin_err_with_status(
@@ -2656,7 +2661,7 @@ impl wit_host::HostContext for WasmStoreState {
                 "container_dirs not configured for this plugin instance",
             )))
         } else {
-            Ok(Ok(path.to_string_lossy().into_owned()))
+            Ok(Ok(virtual_path.to_owned()))
         }
     }
 
@@ -3591,7 +3596,6 @@ impl ForeignInstance for WasmComponentInstance {
         let config_codec = self.definition.config_codec;
         let config_bytes = self.definition.config_bytes.clone();
         let authority = Arc::clone(&self.definition.authority);
-        let container_dirs = self.definition.container_dirs.clone();
         let host_env = self.definition.host_env.clone();
         let hibernatable = self.definition.hibernatable;
         let live_slot = Arc::clone(&self.live_slot);
@@ -3689,7 +3693,6 @@ impl ForeignInstance for WasmComponentInstance {
                 limits: limits.clone(),
                 metrics: Arc::clone(&metrics),
                 authority: Arc::clone(&authority),
-                container_dirs: container_dirs.clone(),
                 host_env: &host_env,
                 mirrored_epoch: Arc::clone(&mirrored_epoch),
                 soft_yield_ticks,
@@ -3832,7 +3835,6 @@ impl ForeignInstance for WasmComponentInstance {
                     limits,
                     metrics,
                     authority,
-                    container_dirs,
                     host_env,
                     mirrored_epoch,
                     soft_yield_ticks,

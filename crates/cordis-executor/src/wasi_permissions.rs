@@ -9,10 +9,15 @@
 //!    unlisted hosts and private/loopback/cloud-metadata IPs are blocked fail-closed unless
 //!    explicitly permitted.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::ptr::NonNull;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 
 use cordis_permissions::{
     ContainerDirs, FsAccessMode, NetConnectTarget, NetListenTarget, PermissionChecker,
@@ -63,6 +68,61 @@ pub(crate) fn check_authority_capability(
         }
     }
     checker.check_permission(canon).is_ok()
+}
+
+thread_local! {
+    static ACTIVE_HOST_CALLER: Cell<Option<NonNull<Arc<PluginAuthority>>>> = const { Cell::new(None) };
+}
+
+pub(crate) struct HostCallerGuard {
+    prev: Option<NonNull<Arc<PluginAuthority>>>,
+}
+
+impl Drop for HostCallerGuard {
+    #[inline]
+    fn drop(&mut self) {
+        ACTIVE_HOST_CALLER.with(|cell| cell.set(self.prev));
+    }
+}
+
+#[inline]
+pub(crate) fn enter_host_caller_authority(authority: &Arc<PluginAuthority>) -> HostCallerGuard {
+    let prev = ACTIVE_HOST_CALLER.with(|cell| cell.replace(Some(NonNull::from(authority))));
+    HostCallerGuard { prev }
+}
+
+#[inline]
+pub(crate) fn current_host_caller_authority() -> Option<Arc<PluginAuthority>> {
+    ACTIVE_HOST_CALLER.with(|cell| {
+        cell.get()
+            // SAFETY: pointer is valid for the duration of the active HostCallerGuard/poll.
+            .map(|ptr| Arc::clone(unsafe { ptr.as_ref() }))
+    })
+}
+
+pub(crate) struct ScopedHostCallerFuture<F> {
+    authority: Option<Arc<PluginAuthority>>,
+    inner: F,
+}
+
+impl<F: Future> Future for ScopedHostCallerFuture<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        // SAFETY: `self` is pinned for the duration of `poll`, so `&this.authority`
+        // remains valid for the entire `_guard` lifetime, and `inner` is structurally pinned.
+        let this = unsafe { self.get_unchecked_mut() };
+        let _guard = this.authority.as_ref().map(enter_host_caller_authority);
+        let inner = unsafe { Pin::new_unchecked(&mut this.inner) };
+        inner.poll(cx)
+    }
+}
+
+pub(crate) fn with_host_caller_authority<F: Future>(
+    authority: Option<Arc<PluginAuthority>>,
+    inner: F,
+) -> ScopedHostCallerFuture<F> {
+    ScopedHostCallerFuture { authority, inner }
 }
 use wasmtime::{Caller, Linker};
 #[cfg(test)]

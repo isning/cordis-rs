@@ -463,7 +463,19 @@ impl HostPermissionStore {
             });
         }
         let policy = self.policy.effective_policy_for(plugin_id);
-        let narrowed_lock = has_lock_entry.then(|| requested.clone());
+        let narrowed_lock = existing_lock.map(|existing| {
+            let mut lock = requested.clone();
+            if existing.allow_private_listen
+                && !lock.allow_private_listen
+                && lock
+                    .approved_permissions
+                    .iter()
+                    .any(|p| p == "net:listen" || p.starts_with("net:listen:"))
+            {
+                lock.allow_private_listen = true;
+            }
+            lock
+        });
         let grant = PermissionGrant::compile(
             plugin_id,
             entitlements,

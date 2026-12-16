@@ -66,6 +66,26 @@ fn build_fixture(dir_name: &str, crate_stem: &str) -> PathBuf {
     path
 }
 
+fn standard_test_authority(plugin_id: &str) -> std::sync::Arc<cordis_permissions::PluginAuthority> {
+    let policy = cordis_permissions::PermissionPolicyConfig {
+        preset: cordis_permissions::PermissionPreset::Standard,
+        ..Default::default()
+    };
+    let grant = cordis_permissions::PermissionGrant::compile(
+        plugin_id,
+        &cordis_permissions::PermissionEntitlements::default(),
+        None,
+        &policy,
+        cordis_permissions::ContainerDirs {
+            data_dir: std::path::PathBuf::new(),
+            cache_dir: std::path::PathBuf::new(),
+            tmp_dir: std::path::PathBuf::new(),
+        },
+    )
+    .expect("compile standard test authority");
+    std::sync::Arc::new(cordis_permissions::PluginAuthority::from_grant(grant))
+}
+
 fn provider_so_path() -> PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| build_fixture("stabby-provider-fixture", "stabby_provider_fixture"))
@@ -94,9 +114,9 @@ fn read_lines(path: &Path) -> Vec<String> {
 #[tokio::test]
 async fn static_and_stabby_cdylib_bidirectional_interop_services_and_events() {
     let provider_exec =
-        Arc::new(StabbyExecutor::load(provider_so_path()).expect("load provider cdylib"));
+        Arc::new(StabbyExecutor::load(provider_so_path()).expect("load provider cdylib").with_authority(standard_test_authority("stabby.provider")));
     let consumer_exec =
-        Arc::new(StabbyExecutor::load(consumer_so_path()).expect("load consumer cdylib"));
+        Arc::new(StabbyExecutor::load(consumer_so_path()).expect("load consumer cdylib").with_authority(standard_test_authority("stabby.consumer")));
 
     // --- Direction A: .so provider -> static consumer ---
     {
@@ -211,9 +231,9 @@ async fn static_and_stabby_cdylib_bidirectional_interop_services_and_events() {
 #[tokio::test]
 async fn stabby_cdylib_to_cdylib_interop_with_service_realm_and_scope_isolation() {
     let provider_exec =
-        Arc::new(StabbyExecutor::load(provider_so_path()).expect("load provider cdylib"));
+        Arc::new(StabbyExecutor::load(provider_so_path()).expect("load provider cdylib").with_authority(standard_test_authority("stabby.provider")));
     let consumer_exec =
-        Arc::new(StabbyExecutor::load(consumer_so_path()).expect("load consumer cdylib"));
+        Arc::new(StabbyExecutor::load(consumer_so_path()).expect("load consumer cdylib").with_authority(standard_test_authority("stabby.consumer")));
 
     let root = CoreContext::new();
     let _bridge = install_native_bridge(&root).expect("install native bridge");

@@ -806,6 +806,7 @@ fn build_portable_dispatch_parts<S: CordisService>(
             }
             // SAFETY: `state` was allocated via `AbiOwnedPtr::new(PortableState { ... })`.
             let st = unsafe { &*(state as *const PortableState) };
+            let caller = st.ctx.capture_caller_context();
             let fut = st.dispatch.dispatch_portable_with_ctx(
                 Some(&st.ctx),
                 method.as_str().to_owned(),
@@ -813,7 +814,11 @@ fn build_portable_dispatch_parts<S: CordisService>(
                 payload,
             );
             cordis_plugin_abi::future::AbiFuture::new(async move {
-                match fut.await {
+                let outcome = match caller {
+                    Some(c) => crate::permissions::with_caller_context(c, fut).await,
+                    None => fut.await,
+                };
+                match outcome {
                     Ok(bytes) => AbiOutcome::Ok(AbiEnvelope::new(codec, bytes)),
                     Err(err) => AbiOutcome::Err(err.to_abi_error()),
                 }
@@ -953,8 +958,15 @@ fn publish_wasm_service<S: CordisService>(
             });
         };
         let wasm_ctx = Context::from_wasm(ctx_resource.clone(), rt);
+        let caller = wasm_ctx.capture_caller_context();
         match handler_arc.as_portable_dispatch() {
-            Some(d) => d.dispatch_portable_with_ctx(Some(&wasm_ctx), method, codec, payload),
+            Some(d) => {
+                let fut = d.dispatch_portable_with_ctx(Some(&wasm_ctx), method, codec, payload);
+                match caller {
+                    Some(c) => Box::pin(crate::permissions::with_caller_context(c, fut)),
+                    None => fut,
+                }
+            }
             None => Box::pin(async {
                 Err(PluginError::with_status(
                     AbiStatusCode::Unavailable,
@@ -1182,9 +1194,19 @@ impl Drop for DynamicServiceHandle {
 /// service realms, event scopes, credit-flow-controlled streams, permissions,
 /// container directories, and structured logging across Static, Stabby `cdylib`,
 /// and Wasm Component targets.
+/// Unified Cordis plugin execution context across Static, Stabby, and Wasm runtimes.
 #[derive(Clone)]
 pub struct Context {
     backend: ContextBackend,
+    container_dirs: Option<Arc<crate::permissions::ContainerDirs>>,
+}
+
+struct ContextCallerPermissionCheck(Context);
+
+impl crate::permissions::CallerPermissionCheck for ContextCallerPermissionCheck {
+    fn has_permission(&self, _caller_plugin_id: &str, permission_id: &str) -> bool {
+        self.0.caller_has_permission_backend_only(permission_id)
+    }
 }
 
 static ORIGIN_TAG_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1196,6 +1218,30 @@ impl Context {
     pub fn from_core(ctx: cordis_core::Context) -> Self {
         Self {
             backend: ContextBackend::Static(ctx),
+            container_dirs: current_container_dirs().map(Arc::new),
+        }
+    }
+
+    /// Wraps a `cordis_core::Context` with explicit scoped [`ContainerDirs`] that persist
+    /// across clones, `spawn_task`, and callbacks.
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn from_core_with_container_dirs(
+        ctx: cordis_core::Context,
+        dirs: crate::permissions::ContainerDirs,
+    ) -> Self {
+        Self {
+            backend: ContextBackend::Static(ctx),
+            container_dirs: Some(Arc::new(dirs)),
+        }
+    }
+
+    /// Returns a cloned [`Context`] with explicit scoped [`ContainerDirs`] bound on the handle.
+    #[must_use]
+    pub fn with_bound_container_dirs(&self, dirs: crate::permissions::ContainerDirs) -> Self {
+        Self {
+            backend: self.backend.clone(),
+            container_dirs: Some(Arc::new(dirs)),
         }
     }
 
@@ -1223,6 +1269,7 @@ impl Context {
     pub fn from_stabby(host: AbiHostContext) -> Self {
         Self {
             backend: ContextBackend::Stabby(host),
+            container_dirs: None,
         }
     }
 
@@ -1241,6 +1288,7 @@ impl Context {
     pub fn from_wasm(resource: WasmContextResource, runtime: Arc<WasmPluginRuntime>) -> Self {
         Self {
             backend: ContextBackend::Wasm { resource, runtime },
+            container_dirs: None,
         }
     }
 
@@ -2709,7 +2757,10 @@ impl Context {
     pub fn with_isolated_service(&self, service_name: &str) -> PluginResult<Self> {
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
-            ContextBackend::Static(ctx) => Ok(Self::from_core(ctx.with_isolated_service(service_name))),
+            ContextBackend::Static(ctx) => Ok(Self {
+                backend: ContextBackend::Static(ctx.with_isolated_service(service_name)),
+                container_dirs: self.container_dirs.clone(),
+            }),
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => match host.with_isolated_service(AbiStr::from(service_name)) {
                 AbiOutcome::Ok(child) => Ok(Self::from_stabby(child)),
@@ -2839,7 +2890,10 @@ impl Context {
     pub fn with_child_scope(&self) -> PluginResult<Self> {
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
-            ContextBackend::Static(ctx) => Ok(Self::from_core(ctx.with_child_scope())),
+            ContextBackend::Static(ctx) => Ok(Self {
+                backend: ContextBackend::Static(ctx.with_child_scope()),
+                container_dirs: self.container_dirs.clone(),
+            }),
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => match host.with_child_scope() {
                 AbiOutcome::Ok(child) => Ok(Self::from_stabby(child)),
@@ -2936,12 +2990,7 @@ impl Context {
         }
     }
 
-    /// Returns `true` if the active caller holds `permission_id` (fail-closed).
-    #[must_use]
-    pub fn caller_has_permission(&self, permission_id: &str) -> bool {
-        if let Some(allowed) = try_current_caller_has_permission(permission_id) {
-            return allowed;
-        }
+    fn caller_has_permission_backend_only(&self, permission_id: &str) -> bool {
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             ContextBackend::Static(_) => false,
@@ -2960,6 +3009,29 @@ impl Context {
         }
     }
 
+    pub(crate) fn capture_caller_context(&self) -> Option<crate::permissions::CallerContext> {
+        if let Some(id) = current_caller_plugin_id() {
+            return Some(crate::permissions::CallerContext {
+                plugin_id: id,
+                checker: Arc::new(ContextCallerPermissionCheck(self.clone())),
+            });
+        }
+        let id = self.caller_plugin_id()?;
+        Some(crate::permissions::CallerContext {
+            plugin_id: id,
+            checker: Arc::new(ContextCallerPermissionCheck(self.clone())),
+        })
+    }
+
+    /// Returns `true` if the active caller holds `permission_id` (fail-closed).
+    #[must_use]
+    pub fn caller_has_permission(&self, permission_id: &str) -> bool {
+        if let Some(allowed) = try_current_caller_has_permission(permission_id) {
+            return allowed;
+        }
+        self.caller_has_permission_backend_only(permission_id)
+    }
+
     /// Returns the plugin's scoped container directory for `kind`.
     pub fn container_dir(&self, kind: ContainerDirKind) -> PluginResult<PathBuf> {
         if let Some(dirs) = current_container_dirs() {
@@ -2967,6 +3039,13 @@ impl Context {
                 ContainerDirKind::Data => dirs.data_dir,
                 ContainerDirKind::Cache => dirs.cache_dir,
                 ContainerDirKind::Tmp => dirs.tmp_dir,
+            });
+        }
+        if let Some(dirs) = &self.container_dirs {
+            return Ok(match kind {
+                ContainerDirKind::Data => dirs.data_dir.clone(),
+                ContainerDirKind::Cache => dirs.cache_dir.clone(),
+                ContainerDirKind::Tmp => dirs.tmp_dir.clone(),
             });
         }
         match &self.backend {

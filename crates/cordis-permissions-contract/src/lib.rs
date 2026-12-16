@@ -25,8 +25,8 @@ pub const MAX_LOCALIZED_TEXT_CHARS: usize = 256;
 ///
 /// Custom plugin permissions (`<namespace>:<action>`) are rejected if their
 /// namespace matches any of these prefixes exactly or starts with `<prefix>.`.
-pub const RESERVED_PERMISSION_NAMESPACES: [&str; 6] = [
-    "cordis", "fs", "net", "env", "sys", "wasi",
+pub const RESERVED_PERMISSION_NAMESPACES: [&str; 9] = [
+    "cordis", "fs", "net", "env", "sys", "wasi", "service", "event", "js",
 ];
 
 #[cfg(feature = "serde")]
@@ -64,9 +64,9 @@ pub fn validate_plugin_id(id: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Returns `true` if `namespace` is one of the 6 reserved Cordis/WASI
-/// permission namespaces (`cordis`, `fs`, `net`, `env`, `sys`, `wasi`) or a
-/// sub-namespace (`<reserved>.*`).
+/// Returns `true` if `namespace` is one of the 9 reserved Cordis/WASI
+/// permission namespaces (`cordis`, `fs`, `net`, `env`, `sys`, `wasi`,
+/// `service`, `event`, `js`) or a sub-namespace (`<reserved>.*`).
 pub fn is_reserved_permission_namespace(namespace: &str) -> bool {
     RESERVED_PERMISSION_NAMESPACES.iter().any(|&reserved| {
         namespace == reserved
@@ -81,8 +81,9 @@ pub fn is_reserved_permission_namespace(namespace: &str) -> bool {
 /// Rules:
 /// - Exactly one `:` separating `<namespace>` and `<action>`.
 /// - Both `<namespace>` and `<action>` satisfy [`validate_plugin_id`].
-/// - `<namespace>` must not collide with any of the 6 reserved namespaces
-///   (`cordis`, `fs`, `net`, `env`, `sys`, `wasi`) or `<reserved>.*`.
+/// - `<namespace>` must not collide with any of the 9 reserved namespaces
+///   (`cordis`, `fs`, `net`, `env`, `sys`, `wasi`, `service`, `event`, `js`)
+///   or `<reserved>.*`.
 pub fn validate_custom_permission_id(id: &str) -> Result<(), &'static str> {
     let Some((namespace, action)) = id.split_once(':') else {
         return Err("custom permission id must have the form `<namespace>:<action>`");
@@ -94,7 +95,7 @@ pub fn validate_custom_permission_id(id: &str) -> Result<(), &'static str> {
     validate_plugin_id(action).map_err(|_| "invalid custom permission action")?;
     if is_reserved_permission_namespace(namespace) {
         return Err(
-            "custom permission namespace is reserved (cordis, fs, net, env, sys, wasi)",
+            "custom permission namespace is reserved (cordis, fs, net, env, sys, wasi, service, event, js)",
         );
     }
     Ok(())

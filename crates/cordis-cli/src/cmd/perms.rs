@@ -1,4 +1,4 @@
-//! `cordis perms` — diff, check, and approve plugin permissions in `cordis.permissions.lock`.
+//! `cordis perms` — diff, check, and approve plugin permissions in `cordis.permissions.lock.json`.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ USAGE:
     cordis perms approve <manifest-or-bundle.json> [OPTIONS]
 
 OPTIONS:
-        --lockfile <path>    Path to permissions lockfile (default: ./cordis.permissions.lock)
+        --lockfile <path>    Path to permissions lockfile (default: ./cordis.permissions.lock.json)
     -l, --locale <tag>       Locale for localized permission text (default: en)
     -y, --yes                Approve without interactive prompt (for approve)
     -h, --help               Print this help message"
@@ -62,6 +62,7 @@ struct PermsArgs {
     manifest_path: PathBuf,
     lockfile_path: PathBuf,
     locale: String,
+    yes: bool,
 }
 
 fn parse_diff_args(args: &[String]) -> Result<Option<PermsArgs>, String> {
@@ -104,13 +105,15 @@ fn parse_diff_args(args: &[String]) -> Result<Option<PermsArgs>, String> {
         lockfile_path: positionals.remove(0),
         manifest_path: positionals.remove(0),
         locale,
+        yes: false,
     }))
 }
 
 fn parse_single_perms_args(args: &[String], sub: &str) -> Result<Option<PermsArgs>, String> {
     let mut manifest_path: Option<PathBuf> = None;
-    let mut lockfile_path = PathBuf::from("cordis.permissions.lock");
+    let mut lockfile_path = PathBuf::from("cordis.permissions.lock.json");
     let mut locale = "en".to_owned();
+    let mut yes = false;
     let mut end_of_opts = false;
 
     let mut i = 0;
@@ -137,7 +140,9 @@ fn parse_single_perms_args(args: &[String], sub: &str) -> Result<Option<PermsArg
             "-l" | "--locale" => {
                 locale = take_opt_value(args, &mut i, inline, "--locale")?;
             }
-            "-y" | "--yes" if inline.is_none() => {}
+            "-y" | "--yes" if inline.is_none() => {
+                yes = true;
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option '{}'", args[i]));
             }
@@ -157,6 +162,7 @@ fn parse_single_perms_args(args: &[String], sub: &str) -> Result<Option<PermsArg
         manifest_path,
         lockfile_path,
         locale,
+        yes,
     }))
 }
 
@@ -314,6 +320,66 @@ fn run_approve(args: &[String]) -> Result<(), String> {
         artifact_digest_for_lock(&loaded),
         &loaded.manifest.permissions,
     );
+    if !opts.yes {
+        let existing = lockfile.plugins.get(&loaded.manifest.plugin_id);
+        let diff = diff_lock_entries(existing, &entry);
+        println!(
+            "Permissions requested by plugin '{}':",
+            loaded.manifest.plugin_id
+        );
+        for perm in &diff.added_permissions {
+            println!(
+                "  + permission: {}",
+                cordis_permissions_contract::sanitize_localized_display(perm)
+            );
+        }
+        for host in &diff.added_hosts {
+            println!(
+                "  + host: {}",
+                cordis_permissions_contract::sanitize_localized_display(host)
+            );
+        }
+        for env in &diff.added_env {
+            println!(
+                "  + env: {}",
+                cordis_permissions_contract::sanitize_localized_display(env)
+            );
+        }
+        for rule in &diff.added_paths {
+            println!(
+                "  + path: {}:{}",
+                rule.mode.permission_id(),
+                cordis_permissions_contract::sanitize_localized_display(
+                    &rule.path.to_string_lossy()
+                )
+            );
+        }
+        if diff.escalated_private_ips {
+            println!("  + allow_private_ips: true");
+        }
+        if diff.escalated_private_listen {
+            println!("  + allow_private_listen: true");
+        }
+        print!(
+            "Approve permissions for '{}' and write '{}'? [y/N]: ",
+            loaded.manifest.plugin_id,
+            opts.lockfile_path.display()
+        );
+        std::io::stdout()
+            .flush()
+            .map_err(|e| format!("failed to flush stdout: {e}"))?;
+        let mut answer = String::new();
+        let bytes = std::io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| format!("failed to read confirmation from stdin: {e}"))?;
+        let accepted = bytes > 0 && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+        if !accepted {
+            return Err(
+                "permission approval cancelled (pass -y/--yes for non-interactive approval)"
+                    .to_owned(),
+            );
+        }
+    }
     lockfile
         .plugins
         .insert(loaded.manifest.plugin_id.clone(), entry);

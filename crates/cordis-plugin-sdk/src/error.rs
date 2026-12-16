@@ -236,6 +236,26 @@ pub fn internal_err(err: impl fmt::Display) -> PluginError {
     PluginError::new(err.to_string())
 }
 
+impl From<PluginError> for ServiceError {
+    fn from(err: PluginError) -> Self {
+        match err.status_code() {
+            AbiStatusCode::PermissionDenied => Self::PermissionDenied {
+                detail: err.message,
+            },
+            AbiStatusCode::NotFound => Self::NotFound {
+                service: err.message,
+            },
+            AbiStatusCode::CodecUnsupported => Self::CodecUnsupported {
+                service: String::new(),
+                detail: err.message,
+            },
+            _ => Self::Internal {
+                detail: err.message,
+            },
+        }
+    }
+}
+
 impl ServiceError {
     /// Creates an internal [`ServiceError`].
     #[must_use]

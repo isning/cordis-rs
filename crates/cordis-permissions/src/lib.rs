@@ -132,7 +132,7 @@ impl PermissionUpgradeDiff {
 }
 
 /// Collection of approved [`PermissionLockEntry`] records keyed by plugin ID.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionLockfile {
     /// Lockfile schema version.
     #[serde(default = "default_lockfile_version")]
@@ -144,6 +144,12 @@ pub struct PermissionLockfile {
 
 const fn default_lockfile_version() -> u32 {
     PERMISSIONS_SCHEMA_VERSION
+}
+
+impl Default for PermissionLockfile {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PermissionLockfile {
@@ -272,6 +278,14 @@ pub fn lock_entry_from_entitlements(
                 entry.approved_permissions.insert("net:listen".to_owned());
                 for target in targets {
                     let norm = normalize_host(target);
+                    if let Some((bare_host, _)) = parse_host_rule(&norm)
+                        && (is_private_hostname(&bare_host)
+                            || bare_host
+                                .parse::<IpAddr>()
+                                .is_ok_and(is_private_or_metadata_ip))
+                    {
+                        entry.allow_private_listen = true;
+                    }
                     entry
                         .approved_permissions
                         .insert(format!("net:listen:{norm}"));
@@ -989,32 +1003,56 @@ fn compile_rules(
             granted_permissions.insert("service:provide".to_owned());
             granted_permissions.insert("event:emit".to_owned());
             granted_permissions.insert("event:subscribe".to_owned());
+            granted_permissions.insert("event:query".to_owned());
+            granted_permissions.insert("event:waterfall".to_owned());
         }
         PermissionPreset::Trusted => {
             granted_permissions.insert("service:call".to_owned());
             granted_permissions.insert("service:provide".to_owned());
             granted_permissions.insert("event:emit".to_owned());
             granted_permissions.insert("event:subscribe".to_owned());
+            granted_permissions.insert("event:query".to_owned());
+            granted_permissions.insert("event:waterfall".to_owned());
             granted_permissions.insert("net:https".to_owned());
             granted_permissions.insert("net:connect".to_owned());
             for req in &entitlements.required {
                 match req {
-                    PermissionRequirement::FsRead { .. } => {
+                    PermissionRequirement::FsRead { targets, .. } => {
                         granted_permissions.insert("fs:read".to_owned());
+                        for target in targets {
+                            let norm = normalize_lexical_path(Path::new(target));
+                            if !norm.as_os_str().is_empty() {
+                                granted_paths.insert(norm);
+                            }
+                        }
                     }
-                    PermissionRequirement::FsWrite { .. } => {
+                    PermissionRequirement::FsWrite { targets, .. } => {
+                        granted_permissions.insert("fs:read".to_owned());
                         granted_permissions.insert("fs:write".to_owned());
+                        for target in targets {
+                            let norm = normalize_lexical_path(Path::new(target));
+                            if !norm.as_os_str().is_empty() {
+                                granted_paths.insert(norm.clone());
+                                granted_write_paths.insert(norm);
+                            }
+                        }
                     }
-                    PermissionRequirement::NetConnect { .. } => {
+                    PermissionRequirement::NetConnect { targets, .. } => {
                         granted_permissions.insert("net:connect".to_owned());
+                        for target in targets {
+                            granted_hosts.insert(normalize_host(target));
+                        }
                     }
                     PermissionRequirement::NetListen { .. } => {
                         // Concrete listen targets (`net:listen:<target>`) require
                         // explicit lockfile or `policy.allow` approval.
                         granted_permissions.insert("net:listen".to_owned());
                     }
-                    PermissionRequirement::EnvRead { .. } => {
+                    PermissionRequirement::EnvRead { targets, .. } => {
                         granted_permissions.insert("env:read".to_owned());
+                        for target in targets {
+                            granted_env.insert(target.clone());
+                        }
                     }
                     PermissionRequirement::SysExec { .. } => {
                         // Concrete executable targets (`sys:exec:<target>`) and
@@ -1047,6 +1085,9 @@ fn compile_rules(
                 .iter()
                 .map(|p| normalize_permission_id(p)),
         );
+        if !lock.approved_hosts.is_empty() {
+            granted_permissions.insert("net:connect".to_owned());
+        }
         granted_hosts.extend(lock.approved_hosts.iter().map(|h| normalize_host(h)));
         granted_env.extend(lock.approved_env.iter().cloned());
         for rule in &lock.approved_paths {
@@ -1056,9 +1097,12 @@ fn compile_rules(
             }
             match rule.mode {
                 FsAccessMode::Read => {
+                    granted_permissions.insert("fs:read".to_owned());
                     granted_paths.insert(norm);
                 }
                 FsAccessMode::Write => {
+                    granted_permissions.insert("fs:read".to_owned());
+                    granted_permissions.insert("fs:write".to_owned());
                     granted_paths.insert(norm.clone());
                     granted_write_paths.insert(norm);
                 }
@@ -1074,6 +1118,9 @@ fn compile_rules(
 
     // 3. Explicit operator `allow` overrides (overrides lock & preset).
     granted_permissions.extend(policy.allow.iter().map(|p| normalize_permission_id(p)));
+    if !policy.allow_hosts.is_empty() {
+        granted_permissions.insert("net:connect".to_owned());
+    }
     granted_hosts.extend(policy.allow_hosts.iter().map(|h| normalize_host(h)));
     granted_env.extend(policy.allow_env.iter().cloned());
     for rule in &policy.allow_paths {
@@ -1584,6 +1631,17 @@ impl PluginAuthority {
     /// Returns the scoped container directories owned by this plugin.
     pub fn container_dirs(&self) -> &ContainerDirs {
         self.0.container_dirs()
+    }
+
+    /// Returns a copy of this authority sharing the same interned permission rules
+    /// but bound to `container_dirs`.
+    pub fn with_container_dirs(&self, container_dirs: ContainerDirs) -> Self {
+        let grant = PermissionGrant {
+            plugin_id: self.0.grant.plugin_id.clone(),
+            container_dirs,
+            slot: Arc::clone(&self.0.grant.slot),
+        };
+        Self::from_grant(grant)
     }
 
     /// Returns a reference to the underlying [`PermissionChecker`].

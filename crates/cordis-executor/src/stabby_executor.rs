@@ -57,7 +57,10 @@ use crate::library_staging::{
 };
 use crate::runtime_store::PreloadedRuntime;
 use crate::stream::{CordisStreamLimits, CoreStreamAnchor, HostStreamRegistry};
-use crate::wasi_permissions::default_restricted_authority;
+use crate::wasi_permissions::{
+    check_authority_capability, current_host_caller_authority, default_restricted_authority,
+    enter_host_caller_authority, with_host_caller_authority,
+};
 
 pub use cordis_plugin_abi::stabby_v1::StabbyPluginEntry;
 
@@ -650,6 +653,7 @@ impl StabbyExecutor {
     /// Attaches scoped [`ContainerDirs`] for `container_dir` hostcalls (`AP-70`).
     #[must_use]
     pub fn with_container_dirs(mut self, container_dirs: ContainerDirs) -> Self {
+        self.authority = Arc::new(self.authority.with_container_dirs(container_dirs.clone()));
         self.container_dirs = Some(container_dirs);
         self
     }
@@ -1518,11 +1522,13 @@ fn build_portable_endpoint_for_ffi(
     });
     make_codec_portable_endpoint_with_fingerprint(codecs, contract_fingerprint, move |req: CodecRequest| {
         let portable_state = Arc::clone(&portable_state);
+        let caller = current_host_caller_authority();
         Box::pin(async move {
             let wire_codec = WireCodec::from(req.codec);
             let method = AbiStr::from(req.method.as_str());
             let payload = AbiBytes::from_vec(req.payload);
             let abi_fut = catch_boundary_panic(BoundaryPhase::ServiceCall, || {
+                let _caller_guard = caller.as_ref().map(enter_host_caller_authority);
                 (portable_state.dispatch)(
                     portable_state.state.as_ptr(),
                     method,
@@ -1536,7 +1542,11 @@ fn build_portable_endpoint_for_ffi(
                 receipt: None,
             })?;
 
-            match PanicSafeFuture::new(BoundaryPhase::ServiceCall, abi_fut).await {
+            match with_host_caller_authority(
+                caller,
+                PanicSafeFuture::new(BoundaryPhase::ServiceCall, abi_fut),
+            )
+            .await {
                 Ok(AbiOutcome::Ok(env)) => {
                     let env = env.ensure_host_owned();
                     Ok(CodecResponse {
@@ -2168,6 +2178,22 @@ extern "C" fn host_spawn_task(host_data: *mut c_void, future: AbiFuture<()>) -> 
     .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_spawn_task")))
 }
 
+fn require_stabby_capability(
+    bridge: &StabbyHostBridge,
+    name: &str,
+    scope: &str,
+) -> Result<(), AbiError> {
+    if check_authority_capability(&bridge.authority, name, scope) {
+        Ok(())
+    } else {
+        Err(AbiError::new(
+            AbiStatusCode::PermissionDenied,
+            "cordis/capability-denied",
+            format!("capability `{name}` for scope `{scope}` was not granted"),
+        ))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 extern "C" fn host_provide_service(
     host_data: *mut c_void,
@@ -2189,6 +2215,9 @@ extern "C" fn host_provide_service(
         let name_str = name.as_str().to_owned();
         if name_str.is_empty() {
             return AbiOutcome::Err(AbiError::invalid_arg("service name must be non-empty"));
+        }
+        if let Err(err) = require_stabby_capability(bridge, "service:provide", &name_str) {
+            return AbiOutcome::Err(err);
         }
 
         let native_report: Option<AbiTypeReport> = native_type_report.into();
@@ -2321,6 +2350,9 @@ extern "C" fn host_lookup_native_service(
             return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
         }
         let name_str = name.as_str();
+        if let Err(err) = require_stabby_capability(bridge, "service:call", name_str) {
+            return AbiOutcome::Err(err);
+        }
         let contract = match NativeAbiContract::try_new("stabby", "3", name_str, &abi_report) {
             Ok(c) => c,
             Err(e) => return AbiOutcome::Err(AbiError::invalid_arg(e.to_string())),
@@ -2349,6 +2381,9 @@ extern "C" fn host_portable_service_codec_mask(host_data: *mut c_void, name: Abi
             return CodecMask::EMPTY;
         }
         let name_str = name.as_str();
+        if !check_authority_capability(&bridge.authority, "service:call", name_str) {
+            return CodecMask::EMPTY;
+        }
         let Ok(contract) = default_portable_contract(name_str) else {
             return CodecMask::EMPTY;
         };
@@ -2377,6 +2412,9 @@ extern "C" fn host_call_portable_service(
             return AbiFuture::err(AbiError::unavailable("plugin generation is closed"));
         }
         let name_str = name.as_str().to_owned();
+        if let Err(err) = require_stabby_capability(bridge, "service:call", &name_str) {
+            return AbiFuture::err(err);
+        }
         let method_str = method.as_str().to_owned();
         if payload.len() > MAX_PORTABLE_PAYLOAD_BYTES {
             return AbiFuture::err(AbiError::new(
@@ -2392,6 +2430,7 @@ extern "C" fn host_call_portable_service(
         let context = bridge.context.clone();
         let cache = Arc::clone(&bridge.codec_cache);
         let realm_id = bridge.realm_id;
+        let caller_authority = Arc::clone(&bridge.authority);
 
         AbiFuture::new(async move {
             if context.validate().is_err() {
@@ -2401,8 +2440,9 @@ extern "C" fn host_call_portable_service(
                 return AbiOutcome::Err(AbiError::invalid_arg("invalid portable contract"));
             };
             let service_name = ServiceName::from(name_str);
-            match cache
-                .call_with_fixed_codec_invalidation_and_fingerprint(
+            match with_host_caller_authority(
+                Some(caller_authority),
+                cache.call_with_fixed_codec_invalidation_and_fingerprint(
                     realm_id,
                     &context,
                     &service_name,
@@ -2411,8 +2451,9 @@ extern "C" fn host_call_portable_service(
                     &method_str,
                     payload_vec,
                     contract_fingerprint.0,
-                )
-                .await
+                ),
+            )
+            .await
             {
                 Ok(resp_bytes) => AbiOutcome::Ok(AbiEnvelope::new(
                     codec,
@@ -2455,6 +2496,9 @@ extern "C" fn host_register_event_listener(
         };
         if bridge.context.validate().is_err() {
             return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
+        }
+        if let Err(err) = require_stabby_capability(bridge, "event:subscribe", event_name.as_str()) {
+            return AbiOutcome::Err(err);
         }
         {
             let regs = bridge.event_registrations.lock();
@@ -2523,8 +2567,16 @@ extern "C" fn host_event_codec_mask(host_data: *mut c_void, event_name: AbiStr) 
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
             return CodecMask::ALL;
         };
+        let ev = event_name.as_str();
+        let allowed = check_authority_capability(&bridge.authority, "event:emit", ev)
+            || check_authority_capability(&bridge.authority, "event:query", ev)
+            || check_authority_capability(&bridge.authority, "event:waterfall", ev)
+            || check_authority_capability(&bridge.authority, "event:subscribe", ev);
+        if !allowed {
+            return CodecMask::EMPTY;
+        }
         CodecMask::from_bits(
-            bridge.context.event_wire_codec_mask(event_name.as_str()).bits() & CodecMask::ALL.bits(),
+            bridge.context.event_wire_codec_mask(ev).bits() & CodecMask::ALL.bits(),
         )
         .unwrap_or(CodecMask::EMPTY)
     }))
@@ -2553,6 +2605,9 @@ extern "C" fn host_on_wire_prefix(
         };
         if bridge.context.validate().is_err() {
             return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
+        }
+        if let Err(err) = require_stabby_capability(bridge, "event:subscribe", prefix.as_str()) {
+            return AbiOutcome::Err(err);
         }
         if codec_mask.is_empty() {
             return AbiOutcome::Err(AbiError::invalid_arg("prefix codec_mask must be non-empty"));
@@ -2633,6 +2688,7 @@ struct ParsedFfiWireEventArgs {
 
 fn parse_ffi_wire_event_args(
     host_data: *mut c_void,
+    capability: &str,
     event_name: AbiStr,
     scoped: bool,
     codec: WireCodec,
@@ -2645,6 +2701,7 @@ fn parse_ffi_wire_event_args(
     if bridge.context.validate().is_err() {
         return Err(AbiError::unavailable("plugin generation is closed"));
     }
+    require_stabby_capability(bridge, capability, event_name.as_str())?;
     if payload.len() > MAX_PORTABLE_PAYLOAD_BYTES {
         return Err(AbiError::new(
             AbiStatusCode::QuotaExceeded,
@@ -2687,7 +2744,7 @@ extern "C" fn host_emit_event(
 ) -> AbiFuture<()> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let parsed = match parse_ffi_wire_event_args(
-            host_data, event_name, scoped, codec, payload, origin_tag,
+            host_data, "event:emit", event_name, scoped, codec, payload, origin_tag,
         ) {
             Ok(args) => args,
             Err(err) => return AbiFuture::err(err),
@@ -2723,7 +2780,7 @@ extern "C" fn host_query_event(
 ) -> AbiFuture<StabbyOption<AbiEnvelope>> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let parsed = match parse_ffi_wire_event_args(
-            host_data, event_name, scoped, codec, payload, origin_tag,
+            host_data, "event:query", event_name, scoped, codec, payload, origin_tag,
         ) {
             Ok(args) => args,
             Err(err) => return AbiFuture::err(err),
@@ -2765,7 +2822,7 @@ extern "C" fn host_waterfall_event(
 ) -> AbiFuture<AbiEnvelope> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let parsed = match parse_ffi_wire_event_args(
-            host_data, event_name, scoped, codec, payload, origin_tag,
+            host_data, "event:waterfall", event_name, scoped, codec, payload, origin_tag,
         ) {
             Ok(args) => args,
             Err(err) => return AbiFuture::err(err),
@@ -2985,26 +3042,28 @@ extern "C" fn host_drop_host(host_data: *mut c_void) {
 
 extern "C" fn host_caller_plugin_id(host_data: *mut c_void) -> AbiOutcome<StabbyOption<AbiStr>> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
+        let Some(_bridge) = (unsafe { bridge_ref(host_data) }) else {
             return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
-        AbiOutcome::Ok(StabbyOption::Some(AbiStr::from(
-            bridge.authority.plugin_id(),
-        )))
+        match current_host_caller_authority() {
+            Some(caller) => AbiOutcome::Ok(StabbyOption::Some(AbiStr::from(caller.plugin_id()))),
+            None => AbiOutcome::Ok(StabbyOption::None()),
+        }
     }))
     .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_caller_plugin_id")))
 }
 
 extern "C" fn host_caller_has_permission(host_data: *mut c_void, permission_id: AbiStr) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
+        let Some(_bridge) = (unsafe { bridge_ref(host_data) }) else {
             return false;
         };
         let perm = permission_id.as_str();
         if perm.is_empty() {
             return false;
         }
-        bridge.authority.checker().check_permission(perm).is_ok()
+        current_host_caller_authority()
+            .is_some_and(|caller| caller.checker().check_permission(perm).is_ok())
     }))
     .unwrap_or(false)
 }
@@ -3255,6 +3314,26 @@ static STABBY_HOST_VTABLE: AbiHostVtable = AbiHostVtable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn standard_test_authority(plugin_id: &str) -> Arc<PluginAuthority> {
+        let policy = cordis_permissions::PermissionPolicyConfig {
+            preset: cordis_permissions::PermissionPreset::Standard,
+            ..Default::default()
+        };
+        let grant = cordis_permissions::PermissionGrant::compile(
+            plugin_id,
+            &cordis_permissions::PermissionEntitlements::default(),
+            None,
+            &policy,
+            ContainerDirs {
+                data_dir: PathBuf::new(),
+                cache_dir: PathBuf::new(),
+                tmp_dir: PathBuf::new(),
+            },
+        )
+        .expect("compile standard test authority");
+        Arc::new(PluginAuthority::from_grant(grant))
+    }
     use cordis_core::Context as CoreContext;
     use std::convert::Infallible;
 
@@ -3339,6 +3418,7 @@ mod tests {
             authority: default_restricted_authority("test.stabby.bridge"),
             container_dirs: None,
             publications: Arc::new(Mutex::new(HashMap::new())),
+            event_registrations: Arc::new(Mutex::new(HashMap::new())),
             next_pub_id: Arc::new(AtomicU64::new(1)),
             next_reg_id: Arc::new(AtomicU64::new(1)),
             handles: Arc::new(GenerationHandleTable::new()),
@@ -3371,9 +3451,9 @@ mod tests {
         let payload = br#"{"msg":"hello"}"#;
         let json_mask = CodecMask::from_codec(WireCodec::Json);
 
-        let vtable = unsafe { &*host.vtable };
+        let vtable = unsafe { &*host.vtable() };
         let pub_res = (vtable.provide_service)(
-            host.host_data,
+            host.host_data(),
             AbiStr::from(svc_name),
             ContractFingerprint::from_schema("test"),
             StabbyOption::None(),
@@ -3391,7 +3471,7 @@ mod tests {
             }
         };
         let queried_mask =
-            (vtable.portable_service_codec_mask)(host.host_data, AbiStr::from(svc_name));
+            (vtable.portable_service_codec_mask)(host.host_data(), AbiStr::from(svc_name));
         if queried_mask != json_mask {
             return AbiFuture::err(AbiError::internal(format!(
                 "expected mask {json_mask:?}, got {queried_mask:?}"
@@ -3399,7 +3479,7 @@ mod tests {
         }
 
         let call_fut = (vtable.call_portable_service)(
-            host.host_data,
+            host.host_data(),
             AbiStr::from(svc_name),
             ContractFingerprint::from_schema("test"),
             WireCodec::Json,
@@ -3411,8 +3491,8 @@ mod tests {
             let host = host;
             match call_fut.await {
                 AbiOutcome::Ok(env) => {
-                    let host_data = host.host_data;
-                    let vtable = unsafe { &*host.vtable };
+                    let host_data = host.host_data();
+                    let vtable = unsafe { &*host.vtable() };
                     if env.codec != WireCodec::Json {
                         return AbiOutcome::Err(AbiError::internal(format!(
                             "expected JSON codec, got {:?}",
@@ -3478,7 +3558,7 @@ mod tests {
                 path: PathBuf::new(),
             }),
             native_abi_table: Arc::new(NativeAbiTable::new()),
-            authority: default_restricted_authority("test.stabby.portable"),
+            authority: standard_test_authority("test.stabby.portable"),
             container_dirs: None,
         });
 
@@ -3589,10 +3669,10 @@ mod tests {
             host: AbiHostContext,
             _cfg: AbiBytes,
         ) -> AbiFuture<()> {
-            let vtable = unsafe { &*host.vtable };
+            let vtable = unsafe { &*host.vtable() };
             let event = "inv.stabby.toctou";
 
-            let mask = (vtable.event_codec_mask)(host.host_data, AbiStr::from(event));
+            let mask = (vtable.event_codec_mask)(host.host_data(), AbiStr::from(event));
             let expected_mask = CodecMask::from_codec(WireCodec::Cbor).union(CodecMask::from_codec(WireCodec::Json));
             if mask != expected_mask {
                 return AbiFuture::err(AbiError::internal(format!(
@@ -3600,7 +3680,7 @@ mod tests {
                 )));
             }
 
-            let realm_handle = match (vtable.new_service_realm)(host.host_data) {
+            let realm_handle = match (vtable.new_service_realm)(host.host_data()) {
                 AbiOutcome::Ok(id) if id != 0 => id,
                 other => {
                     return AbiFuture::err(AbiError::internal(format!(
@@ -3631,7 +3711,7 @@ mod tests {
             };
             drop(multi_realm_ctx);
 
-            let scope_handle = match (vtable.scope)(host.host_data) {
+            let scope_handle = match (vtable.scope)(host.host_data()) {
                 AbiOutcome::Ok(id) if id != 0 => id,
                 other => {
                     return AbiFuture::err(AbiError::internal(format!("scope failed: {other:?}")));
@@ -3643,7 +3723,7 @@ mod tests {
                     return AbiFuture::err(AbiError::internal("with_child_scope failed"));
                 }
             };
-            let child_scope_handle = match (vtable.scope)(child_ctx.host_data) {
+            let child_scope_handle = match (vtable.scope)(child_ctx.host_data()) {
                 AbiOutcome::Ok(id) if id != 0 && id != scope_handle => id,
                 other => {
                     return AbiFuture::err(AbiError::internal(format!(
@@ -3652,15 +3732,15 @@ mod tests {
                 }
             };
             (vtable.drop_handle)(
-                child_ctx.host_data,
+                child_ctx.host_data(),
                 c_abi_v1::HANDLE_KIND_SCOPE,
                 child_scope_handle,
             );
             drop(child_ctx);
 
-            (vtable.drop_handle)(host.host_data, c_abi_v1::HANDLE_KIND_SCOPE, scope_handle);
+            (vtable.drop_handle)(host.host_data(), c_abi_v1::HANDLE_KIND_SCOPE, scope_handle);
             (vtable.drop_handle)(
-                host.host_data,
+                host.host_data(),
                 c_abi_v1::HANDLE_KIND_SERVICE_REALM,
                 realm_handle,
             );
@@ -3676,7 +3756,7 @@ mod tests {
             }
 
             let rkyv_fut = (vtable.emit_event)(
-                host.host_data,
+                host.host_data(),
                 AbiStr::from(event),
                 false,
                 WireCodec::Rkyv,
@@ -3685,7 +3765,7 @@ mod tests {
             );
             let json_payload = br#"{"retried":true}"#;
             let json_fut = (vtable.emit_event)(
-                host.host_data,
+                host.host_data(),
                 AbiStr::from(event),
                 false,
                 WireCodec::Json,
@@ -3755,7 +3835,7 @@ mod tests {
                 path: PathBuf::new(),
             }),
             native_abi_table: Arc::new(NativeAbiTable::new()),
-            authority: default_restricted_authority("inv.stabby.scope_realm"),
+            authority: standard_test_authority("inv.stabby.scope_realm"),
             container_dirs: None,
         });
         let prepared = executor
