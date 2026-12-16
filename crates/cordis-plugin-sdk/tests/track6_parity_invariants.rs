@@ -883,3 +883,102 @@ fn stream_return_encoder_closes_wasm_rx_on_encode_failure_even_without_ctx() {
         "stream receiver must be closed exactly once on encode failure even when ctx is None"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn nested_unattributed_wasm_call_clears_outer_tls_and_dynamic_service_enforces_codecs_and_caller() {
+    use cordis_plugin_sdk::PortableDispatch;
+
+    struct StaticAllowAll;
+    impl cordis_plugin_sdk::permissions::CallerPermissionCheck for StaticAllowAll {
+        fn has_permission(&self, _caller: &str, _perm: &str) -> bool {
+            true
+        }
+    }
+
+    struct UnattributedWasmHost;
+    impl WasmHostOps for UnattributedWasmHost {
+        fn generation(&self) -> u64 { 1 }
+        fn provide_service(&self, _: &str, _: ContractFingerprint, _: CodecMask, _: u32) -> PluginResult<WasmRegistrationResource> { Ok(WasmRegistrationResource::new(NoopReg)) }
+        fn negotiate_service_codec(&self, _: &str, _: ContractFingerprint, _: &[WireCodec]) -> PluginResult<WireCodec> { Ok(WireCodec::Json) }
+        fn call_service(&self, _: &str, _: ContractFingerprint, c: WireCodec, _: &str, p: AbiBytes) -> PluginResult<(WireCodec, AbiBytes)> { Ok((c, p)) }
+        fn subscribe_event(&self, _: &str, _: WasmEventRole, _: CodecMask, _: u32, _: WasmListenerFlags) -> PluginResult<WasmRegistrationResource> { Ok(WasmRegistrationResource::new(NoopReg)) }
+        fn emit_event(&self, _: &str, _: bool, _: WireCodec, _: AbiBytes, _: Option<u64>) -> PluginResult<()> { Ok(()) }
+        fn query_event(&self, _: &str, _: bool, _: WireCodec, _: AbiBytes, _: Option<u64>) -> PluginResult<Option<(WireCodec, AbiBytes)>> { Ok(None) }
+        fn waterfall_event(&self, _: &str, _: bool, c: WireCodec, p: AbiBytes, _: Option<u64>) -> PluginResult<(WireCodec, AbiBytes)> { Ok((c, p)) }
+        fn new_service_realm(&self) -> PluginResult<WasmServiceRealmResource> { Err(PluginError::new("unused")) }
+        fn with_isolated_service(&self, _: &str) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
+        fn with_service_realms(&self, _: &[(&str, &WasmServiceRealmResource)]) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
+        fn scope(&self) -> PluginResult<WasmScopeResource> { Err(PluginError::new("unused")) }
+        fn with_child_scope(&self) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
+        fn log(&self, _: WasmLogLevel, _: &str, _: &str) {}
+        fn caller_plugin_id(&self) -> Option<String> { None }
+        fn caller_has_permission(&self, _: &str) -> bool { false }
+        fn container_dir(&self, _: ContainerDirKind) -> PluginResult<String> { Err(PluginError::new("unused")) }
+        fn stream_open(&self, _: u32) -> PluginResult<(WasmStreamTxResource, WasmStreamRxResource)> { Err(PluginError::new("unused")) }
+    }
+
+    let svc = GuardedSvcService::new(GuardedSvcImpl);
+    let req = encode_portable(WireCodec::Json, &()).expect("encode");
+    let anon_wasm_ctx = Context::from_wasm(
+        WasmContextResource::new(Arc::new(UnattributedWasmHost)),
+        Arc::new(cordis_plugin_sdk::WasmPluginRuntime::new()),
+    );
+
+    // Even when an outer privileged Static caller is active in TLS, an
+    // unattributed Wasm service call must fail closed (PermissionDenied).
+    let outer_caller = cordis_plugin_sdk::permissions::CallerContext {
+        plugin_id: "outer.privileged".to_owned(),
+        checker: Arc::new(StaticAllowAll),
+    };
+    let resp = cordis_plugin_sdk::permissions::with_caller_context(
+        outer_caller,
+        svc.dispatch_portable_with_ctx(
+            Some(&anon_wasm_ctx),
+            "secret".to_owned(),
+            WireCodec::Json,
+            req.clone(),
+        ),
+    )
+    .await
+    .expect("dispatch returns WireResult::Err");
+    match decode_portable::<cordis_plugin_sdk::WireResult<u32>>(WireCodec::Json, &resp)
+        .expect("decode")
+    {
+        cordis_plugin_sdk::WireResult::Err(err) => {
+            assert_eq!(err.status_code(), AbiStatusCode::PermissionDenied);
+        }
+        cordis_plugin_sdk::WireResult::Ok(v) => {
+            panic!("unattributed nested Wasm call leaked outer TLS and returned {v}");
+        }
+    }
+
+    // Dynamic portable service on Wasm enforces codec_mask and binds caller TLS.
+    let rt = Arc::new(cordis_plugin_sdk::WasmPluginRuntime::new());
+    let dyn_ctx = Context::from_wasm(
+        WasmContextResource::new(Arc::new(CallerHost { allow: true })),
+        Arc::clone(&rt),
+    );
+    let _dyn_handle = dyn_ctx
+        .provide_dynamic_portable(
+            "dyn.guarded",
+            CodecMask::from_codec(WireCodec::Json),
+            |_m, c, _p| async move {
+                cordis_plugin_sdk::permissions::ensure_caller_has_permission("track6:secret")?;
+                encode_portable(c, &7u32)
+            },
+        )
+        .expect("provide_dynamic_portable");
+
+    // Disallowed codec must be rejected with CodecUnsupported.
+    let bad_codec_err = rt
+        .invoke_service(1, "ping".to_owned(), WireCodec::Cbor, AbiBytes::empty())
+        .expect_err("CBOR must be rejected when only JSON is allowed");
+    assert_eq!(bad_codec_err.status_code(), AbiStatusCode::CodecUnsupported);
+
+    // Allowed codec with permitted caller must succeed.
+    let ok_dyn = rt
+        .invoke_service(1, "ping".to_owned(), WireCodec::Json, req)
+        .expect("JSON dynamic call with permitted caller must succeed");
+    let v: u32 = decode_portable(WireCodec::Json, &ok_dyn).expect("decode");
+    assert_eq!(v, 7);
+}

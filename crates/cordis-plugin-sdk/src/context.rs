@@ -866,10 +866,7 @@ fn build_portable_dispatch_parts<S: CordisService>(
                 payload,
             );
             cordis_plugin_abi::future::AbiFuture::new(async move {
-                let outcome = match caller {
-                    Some(c) => crate::permissions::with_caller_context(c, fut).await,
-                    None => fut.await,
-                };
+                let outcome = crate::permissions::with_optional_caller_context(caller, fut).await;
                 match outcome {
                     Ok(bytes) => AbiOutcome::Ok(AbiEnvelope::new(codec, bytes)),
                     Err(err) => AbiOutcome::Err(err.to_abi_error()),
@@ -974,10 +971,7 @@ fn build_swappable_portable_dispatch_parts<S: CordisService>(
                 payload,
             );
             cordis_plugin_abi::future::AbiFuture::new(async move {
-                let outcome = match caller {
-                    Some(c) => crate::permissions::with_caller_context(c, fut).await,
-                    None => fut.await,
-                };
+                let outcome = crate::permissions::with_optional_caller_context(caller, fut).await;
                 match outcome {
                     Ok(bytes) => AbiOutcome::Ok(AbiEnvelope::new(codec, bytes)),
                     Err(err) => AbiOutcome::Err(err.to_abi_error()),
@@ -1146,10 +1140,7 @@ fn publish_wasm_service<S: CordisService>(
                     });
                 }
                 let fut = d.dispatch_portable_with_ctx(Some(&wasm_ctx), method, codec, payload);
-                match caller {
-                    Some(c) => Box::pin(crate::permissions::with_caller_context(c, fut)),
-                    None => fut,
-                }
+                Box::pin(crate::permissions::with_optional_caller_context(caller, fut))
             }
             None => Box::pin(async {
                 Err(PluginError::with_status(
@@ -2893,9 +2884,7 @@ impl Context {
                                                     ),
                                                     origin_tag,
                                                 };
-                                                let out = next.call(wire).await.map_err(|e| {
-                                                    PluginError::new(e.to_string())
-                                                })?;
+                                                let out = next.call(wire).await.map_err(PluginError::from)?;
                                                 let out_codec = WireCodec::try_from(out.codec)
                                                     .map_err(|_| {
                                                         PluginError::with_status(
@@ -3767,6 +3756,8 @@ impl Context {
         >;
         #[cfg(not(target_arch = "wasm32"))]
         struct DynPortableState {
+            ctx: Context,
+            codec_mask: CodecMask,
             handler: DynPortableFn,
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -3784,9 +3775,21 @@ impl Context {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // SAFETY: Non-null `state` was constructed via `AbiOwnedPtr::new(DynPortableState { .. })`.
                 let st = unsafe { &*(state as *const DynPortableState) };
+                if !st.codec_mask.contains(codec) {
+                    return cordis_plugin_abi::future::AbiFuture::err(
+                        cordis_plugin_abi::v1::AbiError::new(
+                            AbiStatusCode::CodecUnsupported,
+                            AbiStr::from_str_slice(AbiStatusCode::CodecUnsupported.default_code()),
+                            AbiStr::from(format!(
+                                "wire codec `{codec:?}` is not allowed by this dynamic service"
+                            )),
+                        ),
+                    );
+                }
+                let caller = st.ctx.capture_caller_context();
                 let fut = (st.handler)(method.as_str().to_owned(), codec, payload);
                 cordis_plugin_abi::future::AbiFuture::new(async move {
-                    match fut.await {
+                    match crate::permissions::with_optional_caller_context(caller, fut).await {
                         Ok(bytes) => AbiOutcome::Ok(AbiEnvelope::new(codec, bytes)),
                         Err(e) => AbiOutcome::Err(e.to_abi_error()),
                     }
@@ -3806,6 +3809,8 @@ impl Context {
                     .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
                     .map_err(|e| ServiceError::new(e.to_string()))?;
                 let state = AbiOwnedPtr::new(DynPortableState {
+                    ctx: self.clone(),
+                    codec_mask,
                     handler: Arc::new(move |method, codec, payload| {
                         Box::pin(handler(method, codec, payload))
                     }),
@@ -3835,6 +3840,8 @@ impl Context {
                     return Err(ServiceError::new("null AbiHostContext"));
                 }
                 let state = AbiOwnedPtr::new(DynPortableState {
+                    ctx: self.clone(),
+                    codec_mask,
                     handler: Arc::new(move |method, codec, payload| {
                         Box::pin(handler(method, codec, payload))
                     }),
@@ -3866,9 +3873,24 @@ impl Context {
             }
             ContextBackend::Wasm { resource, runtime } => {
                 let handler = Arc::new(handler);
+                let wasm_ctx = self.clone();
                 let cb_id = runtime.register_service(Arc::new(move |method, codec, payload| {
+                    if !codec_mask.contains(codec) {
+                        return Box::pin(async move {
+                            Err(PluginError::with_status(
+                                AbiStatusCode::CodecUnsupported,
+                                format!(
+                                    "wire codec `{codec:?}` is not allowed by this dynamic service"
+                                ),
+                            ))
+                        });
+                    }
+                    let caller = wasm_ctx.capture_caller_context();
                     let handler = Arc::clone(&handler);
-                    Box::pin(async move { handler(method, codec, payload).await })
+                    Box::pin(crate::permissions::with_optional_caller_context(
+                        caller,
+                        async move { handler(method, codec, payload).await },
+                    ))
                 }));
                 match resource.ops().provide_service(
                     service_name,
@@ -4002,7 +4024,10 @@ impl Context {
             }),
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => match host.with_isolated_service(AbiStr::from(service_name)) {
-                AbiOutcome::Ok(child) => Ok(Self::from_stabby(child)),
+                AbiOutcome::Ok(child) => Ok(Self {
+                    backend: ContextBackend::Stabby(child),
+                    container_dirs: self.container_dirs.clone(),
+                }),
                 AbiOutcome::Err(e) => Err(PluginError::from(e)),
                 AbiOutcome::Panicked(diag) => Err(PluginError::new(format!(
                     "host with_isolated_service panicked: {}",
@@ -4011,7 +4036,13 @@ impl Context {
             },
             ContextBackend::Wasm { resource, runtime } => {
                 let child = resource.ops().with_isolated_service(service_name)?;
-                Ok(Self::from_wasm(child, Arc::clone(runtime)))
+                Ok(Self {
+                    backend: ContextBackend::Wasm {
+                        resource: child,
+                        runtime: Arc::clone(runtime),
+                    },
+                    container_dirs: self.container_dirs.clone(),
+                })
             }
         }
     }
@@ -4064,7 +4095,10 @@ impl Context {
                     }
                 }
                 match host.with_service_realms(vec) {
-                    AbiOutcome::Ok(child) => Ok(Self::from_stabby(child)),
+                    AbiOutcome::Ok(child) => Ok(Self {
+                        backend: ContextBackend::Stabby(child),
+                        container_dirs: self.container_dirs.clone(),
+                    }),
                     AbiOutcome::Err(e) => Err(PluginError::from(e)),
                     AbiOutcome::Panicked(diag) => Err(PluginError::new(format!(
                         "host with_service_realms panicked: {}",
@@ -4086,7 +4120,13 @@ impl Context {
                     }
                 }
                 let child = resource.ops().with_service_realms(&pairs)?;
-                Ok(Self::from_wasm(child, Arc::clone(runtime)))
+                Ok(Self {
+                    backend: ContextBackend::Wasm {
+                        resource: child,
+                        runtime: Arc::clone(runtime),
+                    },
+                    container_dirs: self.container_dirs.clone(),
+                })
             }
         }
     }
@@ -4141,7 +4181,10 @@ impl Context {
             }),
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => match host.with_child_scope() {
-                AbiOutcome::Ok(child) => Ok(Self::from_stabby(child)),
+                AbiOutcome::Ok(child) => Ok(Self {
+                    backend: ContextBackend::Stabby(child),
+                    container_dirs: self.container_dirs.clone(),
+                }),
                 AbiOutcome::Err(e) => Err(PluginError::from(e)),
                 AbiOutcome::Panicked(diag) => Err(PluginError::new(format!(
                     "host with_child_scope panicked: {}",
@@ -4150,7 +4193,13 @@ impl Context {
             },
             ContextBackend::Wasm { resource, runtime } => {
                 let child = resource.ops().with_child_scope()?;
-                Ok(Self::from_wasm(child, Arc::clone(runtime)))
+                Ok(Self {
+                    backend: ContextBackend::Wasm {
+                        resource: child,
+                        runtime: Arc::clone(runtime),
+                    },
+                    container_dirs: self.container_dirs.clone(),
+                })
             }
         }
     }
@@ -4259,13 +4308,23 @@ impl Context {
     }
 
     pub(crate) fn capture_caller_context(&self) -> Option<crate::permissions::CallerContext> {
-        if let Some(id) = self.caller_plugin_id_backend_only() {
-            return Some(crate::permissions::CallerContext {
-                plugin_id: id,
-                checker: Arc::new(ContextCallerPermissionCheck(self.clone())),
-            });
+        match &self.backend {
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            ContextBackend::Static(_) => crate::permissions::current_caller_context(),
+            #[cfg(not(target_arch = "wasm32"))]
+            ContextBackend::Stabby(_) => self.caller_plugin_id_backend_only().map(|id| {
+                crate::permissions::CallerContext {
+                    plugin_id: id,
+                    checker: Arc::new(ContextCallerPermissionCheck(self.clone())),
+                }
+            }),
+            ContextBackend::Wasm { .. } => self.caller_plugin_id_backend_only().map(|id| {
+                crate::permissions::CallerContext {
+                    plugin_id: id,
+                    checker: Arc::new(ContextCallerPermissionCheck(self.clone())),
+                }
+            }),
         }
-        crate::permissions::current_caller_context()
     }
 
     /// Returns `true` if the active caller holds `permission_id` (fail-closed).

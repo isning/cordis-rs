@@ -84,11 +84,50 @@ impl<T: 'static, F: Future> Future for ScopedTlsFuture<T, F> {
     }
 }
 
+/// Future wrapper that binds either `Some(&value)` or `None` (explicitly
+/// clearing any outer TLS value) inside a non-`Drop` TLS cell for each `poll()`.
+struct ScopedOptionalTlsFuture<T: 'static, F> {
+    key: &'static LocalKey<Cell<Option<NonNull<T>>>>,
+    value: Option<Box<T>>,
+    inner: F,
+}
+
+// SAFETY: `value` is an `Option<Box<T>>` where `T: Send + Sync` and is never aliased mutably.
+unsafe impl<T: Send + Sync + 'static, F: Send> Send for ScopedOptionalTlsFuture<T, F> {}
+
+impl<T: 'static, F: Future> Future for ScopedOptionalTlsFuture<T, F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        // SAFETY: `value` is heap-allocated inside `Box<T>` (stable address) and
+        // `inner` is structurally pinned.
+        let this = unsafe { self.get_unchecked_mut() };
+        let ptr = this.value.as_deref().map(NonNull::from);
+        let _guard = TlsRestoreGuard::enter(this.key, ptr);
+        let inner = unsafe { Pin::new_unchecked(&mut this.inner) };
+        inner.poll(cx)
+    }
+}
+
 /// Executes `future` with `caller` bound as the active caller context.
 pub fn with_caller_context<F: Future>(caller: CallerContext, future: F) -> impl Future<Output = F::Output> {
     ScopedTlsFuture {
         key: &ACTIVE_CALLER,
         value: Box::new(caller),
+        inner: future,
+    }
+}
+
+/// Executes `future` with `caller` bound on every poll, explicitly clearing
+/// `ACTIVE_CALLER` to `None` during polling when `caller` is `None` (fail-closed
+/// against nested unattributed calls inheriting an enclosing caller's TLS).
+pub fn with_optional_caller_context<F: Future>(
+    caller: Option<CallerContext>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    ScopedOptionalTlsFuture {
+        key: &ACTIVE_CALLER,
+        value: caller.map(Box::new),
         inner: future,
     }
 }
@@ -174,11 +213,9 @@ pub fn with_optional_context_caller<'a, F: Future + Send + 'a>(
     ctx: Option<&crate::context::Context>,
     future: F,
 ) -> crate::BoxFuture<'a, F::Output> {
-    let caller = ctx
-        .and_then(crate::context::Context::capture_caller_context)
-        .or_else(current_caller_context);
-    match caller {
-        Some(caller) => Box::pin(with_caller_context(caller, future)),
-        None => Box::pin(future),
-    }
+    let caller = match ctx {
+        Some(ctx) => ctx.capture_caller_context(),
+        None => current_caller_context(),
+    };
+    Box::pin(with_optional_caller_context(caller, future))
 }

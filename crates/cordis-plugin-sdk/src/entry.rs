@@ -384,13 +384,6 @@ macro_rules! export_plugin {
         };
 
         #[cfg(target_arch = "wasm32")]
-        #[doc(hidden)]
-        pub fn __cordis_wasm_guest_plugin()
-        -> $crate::entry::WasmGuestPlugin<$plugin> {
-            $crate::entry::WasmGuestPlugin::<$plugin>::new()
-        }
-
-        #[cfg(target_arch = "wasm32")]
         $crate::export_wasm_component_guest!($plugin);
     };
 }
