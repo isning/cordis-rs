@@ -281,13 +281,19 @@ pub fn load_locale_catalog(
             continue;
         };
         if let Ok(map) = serde_json::from_slice::<BTreeMap<String, String>>(&bytes) {
-            merged.extend(map);
+            merged.extend(map.into_iter().map(|(k, v)| {
+                (
+                    k,
+                    cordis_permissions_contract::sanitize_localized_display(&v),
+                )
+            }));
         }
     }
     merged
 }
 
-/// Resolves a [`LocalizedText`] value against an external `$key` locale catalog.
+/// Resolves a [`LocalizedText`] value against an external `$key` locale catalog,
+/// applying terminal display sanitization on catalog hits as defense-in-depth.
 pub fn resolve_with_catalog(
     text: &LocalizedText,
     locale: &str,
@@ -297,9 +303,112 @@ pub fn resolve_with_catalog(
     if let Some(key) = resolved.strip_prefix('$')
         && let Some(val) = catalog.get(key)
     {
-        return val.clone();
+        return cordis_permissions_contract::sanitize_localized_display(val);
     }
     resolved
+}
+
+fn is_rust_keyword_2024(name: &str) -> bool {
+    matches!(
+        name,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "gen"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "macro"
+            | "override"
+            | "priv"
+            | "try"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+    )
+}
+
+fn is_windows_reserved_pkg_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+/// Derives a valid Cargo `[package].name` and `[lib].name` pair from any valid
+/// canonical `plugin_id` (shared by `cordis new` and `cordis build`).
+pub fn derive_rust_pkg_and_crate_name(plugin_id: &str) -> (String, String) {
+    let base = plugin_id.replace('.', "-");
+    let crate_cand = base.replace('-', "_");
+    let starts_with_digit = base.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    if base.is_empty()
+        || starts_with_digit
+        || is_rust_keyword_2024(&crate_cand)
+        || is_windows_reserved_pkg_name(&base)
+    {
+        (format!("cordis-{base}"), format!("cordis_{crate_cand}"))
+    } else {
+        (base, crate_cand)
+    }
 }
 
 /// Sets explicit Unix permission bits on a staged `NamedTempFile` before atomic persist.

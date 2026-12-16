@@ -69,7 +69,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     "    runtime_deps: abi_hash={} bundle_sha256={} soname={} filename={}",
                     deps.abi_hash,
                     deps.bundle_sha256.as_hex(),
-                    deps.soname,
+                    cordis_permissions_contract::sanitize_localized_display(&deps.soname),
                     deps.filename
                 );
             }

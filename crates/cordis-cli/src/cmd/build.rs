@@ -311,7 +311,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let target_sub = target.as_str();
     let target_rel_dir = SafeRelPath::parse(&format!("artifacts/{target_sub}"))
         .map_err(|e| format!("invalid artifact subdir: {e}"))?;
-    safe_fs::mkdir_confined(&out_dir, &target_rel_dir).map_err(|e| {
+    let artifact_dir = safe_fs::mkdir_confined(&out_dir, &target_rel_dir).map_err(|e| {
         format!(
             "failed to create confined artifact directory under '{}': {e}",
             out_dir.display()
@@ -337,7 +337,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let artifact_rel = SafeRelPath::parse(&format!("artifacts/{target_sub}/{single_name}"))
         .map_err(|e| format!("unsafe artifact relative path: {e}"))?;
 
-    let artifact_dest = out_dir.join(artifact_rel.as_path());
+    let artifact_dest = artifact_dir.join(single_name.as_path());
     let artifact_mode = match target {
         ArtifactKind::Native => 0o755,
         ArtifactKind::Wasm => 0o644,
@@ -410,15 +410,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     };
 
-    if let Some(slot) = bundle
-        .artifacts
-        .iter_mut()
-        .find(|a| a.kind == new_entry.kind && a.triple == new_entry.triple)
-    {
-        *slot = new_entry;
-    } else {
-        bundle.artifacts.push(new_entry);
-    }
+    bundle.upsert_artifact(new_entry);
 
     if target == ArtifactKind::Wasm {
         let wasm_val = serde_json::to_value(wasm_cfg.to_bundle_extension())
@@ -451,22 +443,27 @@ fn copy_locales_into_bundle(
     let raw_locales = manifest_root.join(locales_rel.as_path());
     let (src_dir, _fd) = match safe_fs::open_confined_dir(manifest_root, locales_rel) {
         Ok(pair) => pair,
-        Err(err) => {
-            if fs::symlink_metadata(&raw_locales).is_ok() {
-                return Err(format!(
-                    "unsafe locales directory '{}': {err}",
-                    raw_locales.display()
-                ));
-            }
+        Err(safe_fs::SafeFsError::Io { ref source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
             return Ok(());
         }
+        Err(err) => {
+            return Err(format!(
+                "unsafe locales directory '{}': {err}",
+                raw_locales.display()
+            ));
+        }
     };
-    let dst_dir = out_dir.join(locales_rel.as_path());
-    fs::create_dir_all(&dst_dir)
-        .map_err(|e| format!("failed to create '{}': {e}", dst_dir.display()))?;
-    let Ok(entries) = fs::read_dir(&src_dir) else {
-        return Ok(());
-    };
+    let dst_dir = safe_fs::mkdir_confined(out_dir, locales_rel).map_err(|e| {
+        format!(
+            "failed to create confined locales directory '{}' under '{}': {e}",
+            locales_rel,
+            out_dir.display()
+        )
+    })?;
+    let entries = fs::read_dir(&src_dir)
+        .map_err(|e| format!("failed to read locales directory '{}': {e}", src_dir.display()))?;
     for entry in entries.flatten() {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
@@ -477,11 +474,15 @@ fn copy_locales_into_bundle(
         let Ok(rel_file) = SafeRelPath::parse_single_filename(&name) else {
             continue;
         };
-        if let Ok(bytes) =
+        let bytes =
             safe_fs::read_confined_file_bounded(&src_dir, &rel_file, MAX_BUNDLE_MANIFEST_BYTES)
-        {
-            write_atomic(&dst_dir.join(rel_file.as_path()), &bytes, 0o644)?;
-        }
+                .map_err(|e| {
+                    format!(
+                        "failed to read confined locale file '{}': {e}",
+                        src_dir.join(rel_file.as_path()).display()
+                    )
+                })?;
+        write_atomic(&dst_dir.join(rel_file.as_path()), &bytes, 0o644)?;
     }
     Ok(())
 }
@@ -765,7 +766,7 @@ fn locate_built_artifact(
     release: bool,
 ) -> Result<PathBuf, String> {
     let profile_dir = if release { "release" } else { "debug" };
-    let stem = manifest.plugin_id.replace(['-', '.'], "_");
+    let (_, stem) = crate::cmd::derive_rust_pkg_and_crate_name(&manifest.plugin_id);
     let candidate = match target {
         ArtifactKind::Wasm => project_dir
             .join("target")

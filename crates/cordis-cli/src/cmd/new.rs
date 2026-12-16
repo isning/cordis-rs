@@ -213,24 +213,8 @@ fn write_manifest_and_locales(
     Ok(())
 }
 
-fn is_rust_keyword(name: &str) -> bool {
-    matches!(
-        name,
-        "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn"
-            | "else" | "enum" | "extern" | "false" | "fn" | "for" | "if" | "impl"
-            | "in" | "let" | "loop" | "match" | "mod" | "move" | "mut" | "pub"
-            | "ref" | "return" | "self" | "Self" | "static" | "struct" | "super"
-            | "trait" | "true" | "type" | "unsafe" | "use" | "where" | "while"
-    )
-}
-
 fn write_rust_template(target_dir: &Path, plugin_id: &str) -> Result<(), String> {
-    let pkg_name = if is_rust_keyword(plugin_id) {
-        format!("cordis-{plugin_id}")
-    } else {
-        plugin_id.to_owned()
-    };
-    let crate_name = pkg_name.replace(['-', '.'], "_");
+    let (pkg_name, crate_name) = crate::cmd::derive_rust_pkg_and_crate_name(plugin_id);
     let struct_name = to_pascal_case(plugin_id);
 
     let cargo_toml = format!(
@@ -414,8 +398,13 @@ fn to_pascal_case(input: &str) -> String {
     }
     if out.is_empty() {
         out.push_str("CordisPlugin");
-    } else if !out.ends_with("Plugin") {
-        out.push_str("Plugin");
+    } else {
+        if out.as_bytes()[0].is_ascii_digit() {
+            out.insert_str(0, "Cordis");
+        }
+        if !out.ends_with("Plugin") {
+            out.push_str("Plugin");
+        }
     }
     out
 }

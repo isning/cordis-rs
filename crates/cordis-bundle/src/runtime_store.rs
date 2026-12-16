@@ -621,6 +621,25 @@ impl RuntimeStore {
         let abi_parent = self.root.join("runtimes").join(&deps.abi_hash);
         safe_fs::create_private_dir_all(&abi_parent)?;
 
+        struct TempDirGuard {
+            path: Option<PathBuf>,
+        }
+        impl TempDirGuard {
+            fn path(&self) -> &Path {
+                self.path.as_deref().expect("TempDirGuard still armed")
+            }
+            fn disarm(&mut self) {
+                self.path = None;
+            }
+        }
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                if let Some(path) = self.path.take() {
+                    let _ = fs::remove_dir_all(path);
+                }
+            }
+        }
+
         let nonce = TEMP_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
         let tmp_dir = abi_parent.join(format!(
             ".tmp-{}-{}-{nonce:08x}",
@@ -628,49 +647,46 @@ impl RuntimeStore {
             std::process::id()
         ));
         safe_fs::create_private_dir(&tmp_dir)?;
+        let mut guard = TempDirGuard {
+            path: Some(tmp_dir),
+        };
 
-        let unpack_result: Result<(), RuntimeStoreError> = (|| {
-            if bytes.len() >= RUNTIME_ARCHIVE_MAGIC.len()
-                && &bytes[..RUNTIME_ARCHIVE_MAGIC.len()] == RUNTIME_ARCHIVE_MAGIC
-            {
-                let archive = RuntimeArchive::decode(bytes)?;
-                if archive.abi_hash() != deps.abi_hash {
-                    return Err(RuntimeStoreError::InvalidArchive(format!(
-                        "archive abi_hash `{}` does not match expected `{}`",
-                        archive.abi_hash(),
-                        deps.abi_hash
-                    )));
-                }
-                for (rel_name, content) in archive.files() {
-                    if let Some(parent_str) = rel_name.as_str().rsplit_once('/').map(|(p, _)| p) {
-                        let parent_rel = SafeRelPath::parse(parent_str).map_err(|e| {
-                            RuntimeStoreError::InvalidArchive(e.to_string())
-                        })?;
-                        safe_fs::mkdir_confined(&tmp_dir, &parent_rel)?;
-                    }
-                    fs::write(tmp_dir.join(rel_name.as_path()), content)?;
-                }
-            } else {
-                fs::write(tmp_dir.join(deps.filename.as_path()), bytes)?;
+        if bytes.len() >= RUNTIME_ARCHIVE_MAGIC.len()
+            && &bytes[..RUNTIME_ARCHIVE_MAGIC.len()] == RUNTIME_ARCHIVE_MAGIC
+        {
+            let archive = RuntimeArchive::decode(bytes)?;
+            if archive.abi_hash() != deps.abi_hash {
+                return Err(RuntimeStoreError::InvalidArchive(format!(
+                    "archive abi_hash `{}` does not match expected `{}`",
+                    archive.abi_hash(),
+                    deps.abi_hash
+                )));
             }
-
-            verify_staged_dir(&tmp_dir, deps, self.max_fetch_bytes)
-        })();
-
-        if let Err(err) = unpack_result {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return Err(err);
+            for (rel_name, content) in archive.files() {
+                if let Some(parent_str) = rel_name.as_str().rsplit_once('/').map(|(p, _)| p) {
+                    let parent_rel = SafeRelPath::parse(parent_str)
+                        .map_err(|e| RuntimeStoreError::InvalidArchive(e.to_string()))?;
+                    safe_fs::mkdir_confined(guard.path(), &parent_rel)?;
+                }
+                fs::write(guard.path().join(rel_name.as_path()), content)?;
+            }
+        } else {
+            fs::write(guard.path().join(deps.filename.as_path()), bytes)?;
         }
 
-        match fs::rename(&tmp_dir, &target_dir) {
-            Ok(()) => Ok(target_dir),
-            Err(_) if self.is_installed_complete(deps)? => {
-                let _ = fs::remove_dir_all(&tmp_dir);
+        verify_staged_dir(guard.path(), deps, self.max_fetch_bytes)?;
+
+        match fs::rename(guard.path(), &target_dir) {
+            Ok(()) => {
+                guard.disarm();
                 Ok(target_dir)
             }
             Err(err) => {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                Err(RuntimeStoreError::Io(err))
+                if self.is_installed_complete(deps)? {
+                    Ok(target_dir)
+                } else {
+                    Err(RuntimeStoreError::Io(err))
+                }
             }
         }
     }

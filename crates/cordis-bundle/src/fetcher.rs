@@ -585,23 +585,130 @@ impl ParsedHttpUrl {
 
     fn resolve_redirect(&self, location: &str) -> Result<String, FetchError> {
         let loc = location.trim();
-        if loc.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-            || loc.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        if loc.is_empty()
+            || loc
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
         {
-            return Ok(loc.to_owned());
+            return Err(FetchError::InvalidUrl {
+                url: location.to_owned(),
+                reason: "empty or control-character redirect Location".to_owned(),
+            });
+        }
+        // RFC 3986 §3.1 scheme detection: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"
+        if let Some(colon_idx) = loc.find(':') {
+            let prefix = &loc[..colon_idx];
+            let has_delim_before = prefix.contains(['/', '?', '#']);
+            let valid_scheme = !has_delim_before
+                && !prefix.is_empty()
+                && prefix.as_bytes()[0].is_ascii_alphabetic()
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+            if valid_scheme {
+                if prefix.eq_ignore_ascii_case("http") || prefix.eq_ignore_ascii_case("https") {
+                    if loc.get(colon_idx + 1..colon_idx + 3) != Some("//") {
+                        return Err(FetchError::InvalidUrl {
+                            url: loc.to_owned(),
+                            reason: "redirect URL missing authority `//`".to_owned(),
+                        });
+                    }
+                    return Ok(loc.to_owned());
+                }
+                return Err(FetchError::UnsupportedScheme {
+                    url: loc.to_owned(),
+                    scheme: prefix.to_ascii_lowercase(),
+                });
+            }
         }
         if loc.starts_with("//") {
             return Ok(format!("{}:{loc}", self.scheme));
         }
-        let origin = format!("{}://{}", self.scheme, self.host_header());
-        if loc.starts_with('/') {
-            return Ok(format!("{origin}{loc}"));
-        }
-        let base_dir = match self.path_and_query.rsplit_once('/') {
-            Some((dir, _)) => dir,
-            None => "",
+        // Strip `#fragment` first per RFC 3986 §5.2 so `/` or `?` inside a fragment
+        // never corrupts path/query resolution.
+        let without_frag = loc.split('#').next().unwrap_or("");
+        let (loc_path, loc_query) = match without_frag.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (without_frag, None),
         };
-        Ok(format!("{origin}{base_dir}/{loc}"))
+        let (base_path, base_query) = match self.path_and_query.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (self.path_and_query.as_str(), None),
+        };
+        let origin = format!("{}://{}", self.scheme, self.host_header());
+        let (resolved_path, resolved_query) = if loc_path.is_empty() {
+            (
+                remove_dot_segments(base_path),
+                loc_query.or(base_query),
+            )
+        } else if loc_path.starts_with('/') {
+            (remove_dot_segments(loc_path), loc_query)
+        } else {
+            let base_dir = match base_path.rsplit_once('/') {
+                Some((dir, _)) => dir,
+                None => "",
+            };
+            let merged = format!("{base_dir}/{loc_path}");
+            (remove_dot_segments(&merged), loc_query)
+        };
+        match resolved_query {
+            Some(q) => Ok(format!("{origin}{resolved_path}?{q}")),
+            None => Ok(format!("{origin}{resolved_path}")),
+        }
+    }
+}
+
+/// RFC 3986 §5.2.4 dot-segment normalization on a URI path (never applied to `?query`).
+#[cfg(feature = "http-fetch")]
+fn remove_dot_segments(path: &str) -> String {
+    let mut input = path;
+    let mut out: Vec<&str> = Vec::new();
+    let mut trailing_slash = false;
+    while !input.is_empty() {
+        if let Some(rest) = input.strip_prefix("../") {
+            input = rest;
+        } else if let Some(rest) = input.strip_prefix("./") {
+            input = rest;
+        } else if let Some(rest) = input.strip_prefix("/./") {
+            input = &input[2..];
+            let _ = rest;
+        } else if input == "/." {
+            trailing_slash = true;
+            break;
+        } else if input.starts_with("/../") {
+            out.pop();
+            input = &input[3..];
+        } else if input == "/.." {
+            out.pop();
+            trailing_slash = true;
+            break;
+        } else if input == "." || input == ".." {
+            break;
+        } else {
+            let rest = input.strip_prefix('/').unwrap_or(input);
+            match rest.find('/') {
+                Some(idx) => {
+                    out.push(&rest[..idx]);
+                    input = &rest[idx..];
+                }
+                None => {
+                    if !rest.is_empty() {
+                        out.push(rest);
+                        trailing_slash = false;
+                    } else {
+                        trailing_slash = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        "/".to_owned()
+    } else if trailing_slash {
+        format!("/{}/", out.join("/"))
+    } else {
+        format!("/{}", out.join("/"))
     }
 }
 

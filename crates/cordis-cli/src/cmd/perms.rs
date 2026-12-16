@@ -204,8 +204,7 @@ fn artifact_digest_for_lock(loaded: &LoadedInput) -> String {
     loaded
         .bundle
         .as_ref()
-        .and_then(|b| b.artifacts.first())
-        .map(|a| a.artifact_digest.to_string())
+        .map(cordis_bundle::BundleManifest::primary_digest)
         .unwrap_or_else(|| loaded.manifest.version.clone())
 }
 
@@ -232,25 +231,32 @@ fn run_diff_core(opts: &PermsArgs) -> Result<ExitCode, String> {
             opts.lockfile_path.display()
         );
         for perm in &diff.added_permissions {
-            println!("  + permission: {perm}");
+            let safe_perm = cordis_permissions_contract::sanitize_localized_display(perm);
+            println!("  + permission: {safe_perm}");
         }
         for host in &diff.added_hosts {
+            let safe_host = cordis_permissions_contract::sanitize_localized_display(host);
             if let Some(reason) = find_host_reason(&loaded.manifest.permissions, host, &opts.locale, &catalog) {
-                println!("  + host: {host}: {reason}");
+                println!("  + host: {safe_host}: {reason}");
             } else {
-                println!("  + host: {host}");
+                println!("  + host: {safe_host}");
             }
         }
         for env in &diff.added_env {
+            let safe_env = cordis_permissions_contract::sanitize_localized_display(env);
             if let Some(reason) = find_env_reason(&loaded.manifest.permissions, env, &opts.locale, &catalog) {
-                println!("  + env: {env}: {reason}");
+                println!("  + env: {safe_env}: {reason}");
             } else {
-                println!("  + env: {env}");
+                println!("  + env: {safe_env}");
             }
         }
         for rule in &diff.added_paths {
             let norm_path = normalize_fs_target_rel(&rule.path.to_string_lossy());
-            let scope_id = format!("{}:{}", rule.mode.permission_id(), norm_path.display());
+            let scope_id = cordis_permissions_contract::sanitize_localized_display(&format!(
+                "{}:{}",
+                rule.mode.permission_id(),
+                norm_path.display()
+            ));
             if let Some(reason) = find_path_reason(&loaded.manifest.permissions, rule, &opts.locale, &catalog) {
                 println!("  + path: {scope_id}: {reason}");
             } else {
