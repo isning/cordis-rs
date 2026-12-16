@@ -3576,6 +3576,12 @@ async fn activate_core_wasm_module(
     execution_semaphore: Arc<Semaphore>,
     context: ForeignContext,
 ) -> Result<(), WasmLoadError> {
+    // Enforce global lock order `slot -> execution_semaphore` across the entire
+    // Core Wasm activation lifecycle (including `start` and `cordis_alloc`) so
+    // any service published before `cordis_plugin_entry` cannot AB-BA deadlock
+    // with `provide_codec_service` (`slot -> execution_semaphore`).
+    let core_slot_id = Arc::as_ptr(&core_live_slot) as usize;
+    let mut core_slot_guard = core_live_slot.lock().await;
     let exec_permit = Arc::clone(&execution_semaphore)
         .acquire_owned()
         .await
@@ -3620,16 +3626,18 @@ async fn activate_core_wasm_module(
     install_dual_threshold_epoch_callback(&mut store, Arc::clone(&mirrored_epoch));
     apply_store_quotas(&mut store, &limits, &mirrored_epoch, soft_yield_ticks)?;
 
-    let instance = core_linker
-        .instantiate_async(&mut store, &module)
-        .await
-        .map_err(|e| {
-            metrics.record_trap();
-            WasmLoadError::Trap {
-                phase: "instantiate",
-                detail: format!("{e:#}"),
-            }
-        })?;
+    let instance = with_host_caller_authority(
+        None,
+        with_active_wasm_slot(core_slot_id, core_linker.instantiate_async(&mut store, &module)),
+    )
+    .await
+    .map_err(|e| {
+        metrics.record_trap();
+        WasmLoadError::Trap {
+            phase: "instantiate",
+            detail: format!("{e:#}"),
+        }
+    })?;
 
     let memory = instance
         .get_memory(&mut store, "memory")
@@ -3656,14 +3664,16 @@ async fn activate_core_wasm_module(
         )
         .ok();
 
-    let core_slot_id = Arc::as_ptr(&core_live_slot) as usize;
     let cfg_len = i32::try_from(config_bytes.len()).map_err(|_| {
         WasmLoadError::InvalidBinary("Core Wasm config payload exceeds i32 length".into())
     })?;
     let cfg_ptr = if cfg_len > 0 {
-        let ptr = with_active_wasm_slot(core_slot_id, alloc.call_async(&mut store, cfg_len))
-            .await
-            .map_err(|e| {
+        let ptr = with_host_caller_authority(
+            None,
+            with_active_wasm_slot(core_slot_id, alloc.call_async(&mut store, cfg_len)),
+        )
+        .await
+        .map_err(|e| {
                 metrics.record_trap();
                 WasmLoadError::Trap {
                     phase: "cordis_alloc",
@@ -3683,11 +3693,6 @@ async fn activate_core_wasm_module(
         0
     };
 
-    // Hold `core_live_slot` across activation so concurrent callers of
-    // services published during `cordis_plugin_entry` wait for activation to
-    // finish instead of observing `None` (false `cordis/wasm-disposed`), while
-    // reentrant self-calls fail deterministically via `with_active_wasm_slot`.
-    let mut core_slot_guard = core_live_slot.lock().await;
     let status = with_host_caller_authority(
         None,
         with_active_wasm_slot(
@@ -3705,8 +3710,11 @@ async fn activate_core_wasm_module(
         })?;
 
     if cfg_len > 0 {
-        with_active_wasm_slot(core_slot_id, free.call_async(&mut store, (cfg_ptr, cfg_len)))
-            .await
+        with_host_caller_authority(
+            None,
+            with_active_wasm_slot(core_slot_id, free.call_async(&mut store, (cfg_ptr, cfg_len))),
+        )
+        .await
             .map_err(|e| {
                 metrics.record_trap();
                 WasmLoadError::Trap {
@@ -3844,6 +3852,10 @@ impl ForeignInstance for WasmComponentInstance {
                 CompiledWasmArtifact::Component(component) => component,
             };
 
+            // Enforce global lock order `slot -> execution_semaphore` across the
+            // entire Component activation lifecycle.
+            let slot_id = Arc::as_ptr(&live_slot) as usize;
+            let mut live_slot_guard = live_slot.lock().await;
             let exec_permit = Arc::clone(&execution_semaphore)
                 .acquire_owned()
                 .await
@@ -3905,10 +3917,12 @@ impl ForeignInstance for WasmComponentInstance {
                 execution_semaphore: Arc::clone(&execution_semaphore),
             })?;
 
-            let instance = component_linker
-                .instantiate_async(&mut store, &component)
-                .await
-                .map_err(|e| {
+            let instance = with_host_caller_authority(
+                None,
+                with_active_wasm_slot(slot_id, component_linker.instantiate_async(&mut store, &component)),
+            )
+            .await
+            .map_err(|e| {
                     metrics.record_trap();
                     WasmLoadError::Trap {
                         phase: "instantiate",
@@ -3927,10 +3941,14 @@ impl ForeignInstance for WasmComponentInstance {
             })?;
 
             // 1. Probe static descriptor and enforce declared capabilities before activation.
-            let descriptor = bindings
-                .cordis_plugin_guest()
-                .call_descriptor(&mut store)
-                .await
+            let descriptor = with_host_caller_authority(
+                None,
+                with_active_wasm_slot(
+                    slot_id,
+                    bindings.cordis_plugin_guest().call_descriptor(&mut store),
+                ),
+            )
+            .await
                 .map_err(|e| {
                     metrics.record_trap();
                     WasmLoadError::Trap {
@@ -4050,12 +4068,6 @@ impl ForeignInstance for WasmComponentInstance {
                     WasmLoadError::Engine(format!("failed to allocate root context resource: {e}"))
                 })?;
 
-            // Hold `live_slot` across activation so concurrent callers of
-            // services/events registered during `activate()` wait cleanly
-            // instead of observing `WasmSlotState::Closed`. Reentrant self-calls
-            // are rejected before locking via `with_active_wasm_slot`.
-            let mut live_slot_guard = live_slot.lock().await;
-            let slot_id = Arc::as_ptr(&live_slot) as usize;
             store.data_mut().active_exec_permit = Some(exec_permit);
             let activate_res = with_host_caller_authority(
                 None,
