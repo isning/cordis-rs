@@ -2,13 +2,28 @@ use proc_macro::TokenStream;
 use quote::quote;
 use syn::{Item, ItemEnum, ItemStruct};
 
-fn has_serde_crate_attr(attrs: &[syn::Attribute]) -> bool {
+fn has_crate_attr(attrs: &[syn::Attribute], attr_name: &str) -> bool {
     attrs.iter().any(|a| {
-        a.path().is_ident("serde")
-            && a.meta
-                .require_list()
-                .ok()
-                .is_some_and(|l| l.tokens.to_string().contains("crate"))
+        if !a.path().is_ident(attr_name) {
+            return false;
+        }
+        let mut found = false;
+        let _ = a.parse_nested_meta(|meta| {
+            if meta.path.is_ident("crate") {
+                found = true;
+            }
+            if meta.input.peek(syn::Token![=]) {
+                let _ = meta.input.parse::<syn::Token![=]>()?;
+                while !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
+                    let _ = meta.input.parse::<proc_macro2::TokenTree>()?;
+                }
+            } else if meta.input.peek(syn::token::Paren) {
+                let _content;
+                syn::parenthesized!(_content in meta.input);
+            }
+            Ok(())
+        });
+        found
     })
 }
 
@@ -53,10 +68,15 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             } else {
                 quote! { #[repr(C)] }
             };
-            let serde_crate_attr = if has_serde_crate_attr(attrs) {
+            let serde_crate_attr = if has_crate_attr(attrs, "serde") {
                 quote! {}
             } else {
                 quote! { #[serde(crate = #serde_crate_attr)] }
+            };
+            let rkyv_crate_attr = if has_crate_attr(attrs, "rkyv") {
+                quote! {}
+            } else {
+                quote! { #[rkyv(crate = #sdk::__private::rkyv)] }
             };
             let layout_tag = ident.to_string();
             quote! {
@@ -70,7 +90,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                     #sdk::__private::rkyv::Serialize,
                     #sdk::__private::rkyv::Deserialize,
                 )]
-                #[rkyv(crate = #sdk::__private::rkyv)]
+                #rkyv_crate_attr
                 #serde_crate_attr
                 #parsed
 
@@ -126,10 +146,15 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             } else {
                 quote! { #[repr(C, u8)] }
             };
-            let serde_crate_attr = if has_serde_crate_attr(attrs) {
+            let serde_crate_attr = if has_crate_attr(attrs, "serde") {
                 quote! {}
             } else {
                 quote! { #[serde(crate = #serde_crate_attr)] }
+            };
+            let rkyv_crate_attr = if has_crate_attr(attrs, "rkyv") {
+                quote! {}
+            } else {
+                quote! { #[rkyv(crate = #sdk::__private::rkyv)] }
             };
             let layout_tag = ident.to_string();
             quote! {
@@ -143,7 +168,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                     #sdk::__private::rkyv::Serialize,
                     #sdk::__private::rkyv::Deserialize,
                 )]
-                #[rkyv(crate = #sdk::__private::rkyv)]
+                #rkyv_crate_attr
                 #serde_crate_attr
                 #parsed
 

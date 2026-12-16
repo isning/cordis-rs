@@ -1512,12 +1512,18 @@ impl PortableCodecCache {
             }
         };
         let fresh_pub_id = bound.service_ref.publication_id();
+        let fresh_mask = bound.service_ref.codec_mask();
+        let fresh_contract = bound.service_ref.contract();
         let unchanged = self
             .entries
             .read()
             .get(&realm_key)
             .and_then(|realm| realm.get(name))
-            .is_some_and(|(cached_id, _)| *cached_id == fresh_pub_id);
+            .is_some_and(|(cached_id, cached_ref)| {
+                *cached_id == fresh_pub_id
+                    && cached_ref.codec_mask() == fresh_mask
+                    && cached_ref.contract() == fresh_contract
+            });
         if !unchanged {
             self.entries
                 .write()

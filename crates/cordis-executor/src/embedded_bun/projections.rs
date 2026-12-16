@@ -1072,7 +1072,19 @@ impl WorkerProjections {
                     .ok()?;
                 let result = match context.register_mixin(source, entries) {
                     Ok(registration) => {
-                        table.mixins.lock().insert(token, (id, registration));
+                        let inserted = {
+                            let contexts = table.contexts.lock();
+                            if contexts.contains_key(&id) {
+                                table.mixins.lock().insert(token, (id, registration));
+                                None
+                            } else {
+                                Some(registration)
+                            }
+                        };
+                        if let Some(registration) = inserted {
+                            let _ = registration.dispose();
+                            return None;
+                        }
                         serde_json::json!({ "token": token, "conflict": null })
                     }
                     Err(ForeignMixinError::TargetOccupied { target }) => {
@@ -1180,9 +1192,13 @@ impl WorkerProjections {
             },
             _ => return -1,
         };
+        let contexts = self.contexts.lock();
         let mut services = self.services.lock();
         if let Some(previous) = previous {
             services.remove(&previous);
+        }
+        if !contexts.contains_key(&id) {
+            return -1;
         }
         services.insert(value, (id, token));
         0
@@ -1434,11 +1450,23 @@ impl WorkerProjections {
             let Ok(registration) = registration else {
                 return 0;
             };
-            let mut listeners = table.listeners.lock();
-            listeners
-                .by_registration
-                .insert(registration.correlation_id(), token);
-            listeners.by_token.insert(token, (id, registration));
+            let retired = {
+                let contexts = table.contexts.lock();
+                if contexts.contains_key(&id) {
+                    let mut listeners = table.listeners.lock();
+                    listeners
+                        .by_registration
+                        .insert(registration.correlation_id(), token);
+                    listeners.by_token.insert(token, (id, registration));
+                    None
+                } else {
+                    Some(registration)
+                }
+            };
+            if let Some(registration) = retired {
+                let _ = registration.remove();
+                return 0;
+            }
             token
             })
         })
