@@ -213,7 +213,7 @@ where
 pub struct WasmGuestPlugin<P: CordisPluginEntry> {
     runtime: Arc<WasmPluginRuntime>,
     last_config: crate::sync_lock::FastMutex<Option<(WireCodec, Vec<u8>)>>,
-    _marker: PhantomData<P>,
+    _marker: PhantomData<fn() -> P>,
 }
 
 impl<P: CordisPluginEntry> Default for WasmGuestPlugin<P> {
@@ -257,17 +257,13 @@ impl<P: CordisPluginEntry> WasmGuestPlugin<P> {
         }
     }
 
-    /// Initializes the guest plugin with `host_ctx`, wire `config_codec`, and `config_bytes`.
-    pub fn init_with_codec(
-        &self,
-        host_ctx: WasmContextResource,
+    fn decode_and_prepare(
         config_codec: WireCodec,
         config_bytes: &[u8],
-    ) -> PluginResult<()>
+    ) -> PluginResult<P::Config>
     where
         P::Config: DeserializeOwned,
     {
-        *self.last_config.lock() = Some((config_codec, config_bytes.to_vec()));
         let cfg: P::Config = if config_bytes.is_empty() {
             serde_json::from_str("null")
                 .or_else(|_| serde_json::from_str("{}"))
@@ -280,8 +276,22 @@ impl<P: CordisPluginEntry> WasmGuestPlugin<P> {
         } else {
             crate::portable_codec::decode_serde_config(config_codec, config_bytes)?
         };
-        let prepared = P::prepare(cfg)
-            .map_err(|e| PluginError::with_status(AbiStatusCode::InvalidArg, e.to_string()))?;
+        P::prepare(cfg)
+            .map_err(|e| PluginError::with_status(AbiStatusCode::InvalidArg, e.to_string()))
+    }
+
+    /// Initializes the guest plugin with `host_ctx`, wire `config_codec`, and `config_bytes`.
+    pub fn init_with_codec(
+        &self,
+        host_ctx: WasmContextResource,
+        config_codec: WireCodec,
+        config_bytes: &[u8],
+    ) -> PluginResult<()>
+    where
+        P::Config: DeserializeOwned,
+    {
+        let prepared = Self::decode_and_prepare(config_codec, config_bytes)?;
+        *self.last_config.lock() = Some((config_codec, config_bytes.to_vec()));
         let ctx = Context::from_wasm(host_ctx, Arc::clone(&self.runtime));
         let exec = WasmExecutor::new();
         exec.block_on(P::apply(ctx, prepared))?
@@ -297,6 +307,9 @@ impl<P: CordisPluginEntry> WasmGuestPlugin<P> {
 
     /// Rebuilds the guest's [`WasmPluginRuntime`] callback tables after
     /// hibernation Store re-instantiation (`#11`) with explicit `config_codec`.
+    ///
+    /// Decodes and validates the incoming configuration *before* resetting live
+    /// runtime tables or overwriting `last_config` so invalid configs fail cleanly.
     pub fn rehydrate_with_codec(
         &self,
         host_ctx: WasmContextResource,
@@ -307,18 +320,19 @@ impl<P: CordisPluginEntry> WasmGuestPlugin<P> {
         P::Config: DeserializeOwned,
     {
         let (codec, stored) = match config_bytes {
-            Some(bytes) => {
-                *self.last_config.lock() = Some((config_codec, bytes.to_vec()));
-                (config_codec, bytes.to_vec())
-            }
+            Some(bytes) => (config_codec, bytes.to_vec()),
             None => self
                 .last_config
                 .lock()
                 .clone()
                 .unwrap_or_else(|| (config_codec, Vec::new())),
         };
+        let prepared = Self::decode_and_prepare(codec, &stored)?;
+        *self.last_config.lock() = Some((codec, stored));
         self.runtime.reset_for_rehydrate();
-        self.init_with_codec(host_ctx, codec, &stored)
+        let ctx = Context::from_wasm(host_ctx, Arc::clone(&self.runtime));
+        let exec = WasmExecutor::new();
+        exec.block_on(P::apply(ctx, prepared))?
     }
 
     /// Rebuilds the guest's [`WasmPluginRuntime`] callback tables after
