@@ -244,6 +244,41 @@ mod tests {
         assert!(AbiStr::from_utf8(AbiBytes::from_slice(&[0xFF, 0xFE])).is_err());
     }
 
+
+    #[test]
+    fn abi_bytes_writer_direct_slab_align_growth_and_zero_copy_finish() {
+        let empty = crate::bytes::AbiBytesWriter::with_capacity(64).finish();
+        assert!(empty.is_empty());
+        assert_eq!(empty.as_ptr() as usize % crate::bytes::ABI_BYTES_ALIGN, 0);
+
+        // Abandoned writer with allocation must drop cleanly without leaks.
+        {
+            let mut abandoned = crate::bytes::AbiBytesWriter::with_capacity(128);
+            abandoned.write_bytes(&[0xAB; 200]);
+            assert_eq!(abandoned.len(), 200);
+        }
+
+        // Direct rkyv write into AbiBytesWriter with multiple reallocations.
+        let payload: Vec<u64> = (0..512).collect();
+        let writer = rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(
+            &payload,
+            crate::bytes::AbiBytesWriter::with_capacity(32),
+        )
+        .expect("rkyv direct write into AbiBytesWriter");
+        let abi = writer.finish();
+        assert_eq!(abi.as_ptr() as usize % crate::bytes::ABI_BYTES_ALIGN, 0);
+        assert!(abi.is_host_owned());
+        assert_eq!(abi.debug_refcount(), Some(1));
+        let cloned = abi.clone();
+        assert_eq!(abi.debug_refcount(), Some(2));
+        let view = crate::bytes::ArchivedView::<Vec<u64>>::access(cloned)
+            .expect("ArchivedView validates direct AbiBytesWriter slab");
+        assert_eq!(view.len(), 512);
+        assert_eq!(view[511].to_native(), 511);
+        drop(view);
+        assert_eq!(abi.debug_refcount(), Some(1));
+    }
+
     #[test]
     fn archived_view_validates_once_and_is_send_sync() {
         #[derive(rkyv::Archive, rkyv::Serialize, Debug, PartialEq, Eq)]
