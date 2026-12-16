@@ -653,11 +653,7 @@ pub async fn run_consumer(ctx: Context, cfg: ConsumerCfg) -> PluginResult {
                 (query_answer, pipeline_output)
             } else {
             let routing = if cfg.scoped_events {
-                let scope = ctx.scope()?;
-                let core_scope = scope
-                    .as_core()
-                    .ok_or_else(|| PluginError::with_code("scope", "missing core scope"))?;
-                Routing::Scoped(core_scope.clone())
+                Routing::Scoped(ctx.scope()?)
             } else {
                 Routing::Unscoped
             };

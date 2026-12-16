@@ -212,6 +212,7 @@ where
 /// guest lifecycle controller backed by [`WasmPluginRuntime`] and [`WasmExecutor`].
 pub struct WasmGuestPlugin<P: CordisPluginEntry> {
     runtime: Arc<WasmPluginRuntime>,
+    last_config: crate::sync_lock::FastMutex<Option<Vec<u8>>>,
     _marker: PhantomData<P>,
 }
 
@@ -227,6 +228,7 @@ impl<P: CordisPluginEntry> WasmGuestPlugin<P> {
     pub fn new() -> Self {
         Self {
             runtime: Arc::new(WasmPluginRuntime::new()),
+            last_config: crate::sync_lock::FastMutex::new(None),
             _marker: PhantomData,
         }
     }
@@ -260,6 +262,7 @@ impl<P: CordisPluginEntry> WasmGuestPlugin<P> {
     where
         P::Config: DeserializeOwned,
     {
+        *self.last_config.lock() = Some(config_json.to_vec());
         let cfg: P::Config = if config_json.is_empty() {
             serde_json::from_str("null")
                 .or_else(|_| serde_json::from_str("{}"))
@@ -282,6 +285,27 @@ impl<P: CordisPluginEntry> WasmGuestPlugin<P> {
         let ctx = Context::from_wasm(host_ctx, Arc::clone(&self.runtime));
         let exec = WasmExecutor::new();
         exec.block_on(P::apply(ctx, prepared))?
+    }
+
+    /// Rebuilds the guest's [`WasmPluginRuntime`] callback tables after
+    /// hibernation Store re-instantiation (`#11`).
+    pub fn rehydrate(
+        &self,
+        host_ctx: WasmContextResource,
+        config_json: Option<&[u8]>,
+    ) -> PluginResult<()>
+    where
+        P::Config: DeserializeOwned,
+    {
+        let stored = match config_json {
+            Some(bytes) => {
+                *self.last_config.lock() = Some(bytes.to_vec());
+                bytes.to_vec()
+            }
+            None => self.last_config.lock().clone().unwrap_or_default(),
+        };
+        self.runtime.reset_for_rehydrate();
+        self.init(host_ctx, &stored)
     }
 
     /// Dispatches an inbound `guest.invoke-service` call.
@@ -339,5 +363,10 @@ macro_rules! export_plugin {
         -> $crate::entry::WasmGuestPlugin<$plugin> {
             $crate::entry::WasmGuestPlugin::<$plugin>::new()
         }
+
+        #[cfg(target_arch = "wasm32")]
+        const _: () = {
+            $crate::export_wasm_component_guest!($plugin);
+        };
     };
 }

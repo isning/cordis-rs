@@ -232,6 +232,9 @@ cordis-plugin-sdk = "0.6"
 serde = {{ version = "1", features = ["derive"] }}
 serde_json = "1"
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wit-bindgen = "0.57"
+
 [profile.release]
 lto = true
 codegen-units = 1

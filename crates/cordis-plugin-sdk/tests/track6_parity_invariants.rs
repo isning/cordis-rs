@@ -1,0 +1,505 @@
+//! Forward invariant tests for Track 6 (ABI / WIT / SDK & Macros parity).
+#![allow(missing_docs, dead_code)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use cordis_permissions_contract::ContainerDirKind;
+use cordis_plugin_sdk::prelude::*;
+use cordis_plugin_sdk::wasm_host::{
+    WasmCloseReason, WasmContextResource, WasmEventRole, WasmHostOps, WasmListenerFlags,
+    WasmLogLevel, WasmRegistrationOps, WasmRegistrationResource, WasmScopeResource,
+    WasmServiceRealmResource, WasmStreamRxOps, WasmStreamRxResource, WasmStreamTxOps,
+    WasmStreamTxResource,
+};
+use cordis_plugin_sdk::{
+    AbiBytes, AbiStatusCode, AlignedBytes, BoxFuture, CodecMask, ContractFingerprint,
+    CordisPluginEntry, PluginConfig, PluginError, PluginResult, QueryOutcome, ServiceError,
+    ServiceReturn, WasmGuestPlugin, WireCodec, decode_portable, encode_portable,
+};
+
+// ---------------------------------------------------------------------------
+// #19: #[cordis_data] big array [u8; 64] + AlignedBytes 16B alignment
+// ---------------------------------------------------------------------------
+
+#[cordis_data]
+#[derive(PartialEq, Eq)]
+struct BigArrayFrame {
+    digest: [u8; 64],
+    raw: AlignedBytes,
+}
+
+#[test]
+fn cordis_data_big_array_and_aligned_bytes_roundtrip_all_codecs() {
+    let mut digest = [0u8; 64];
+    for (i, b) in digest.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(3).wrapping_add(1);
+    }
+    let frame = BigArrayFrame {
+        digest,
+        raw: AlignedBytes::from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x42]),
+    };
+
+    for codec in [
+        WireCodec::Json,
+        WireCodec::Cbor,
+        WireCodec::Postcard,
+        WireCodec::Rkyv,
+    ] {
+        let encoded = encode_portable(codec, &frame).expect("encode");
+        assert_eq!(
+            encoded.as_slice().as_ptr() as usize % cordis_plugin_sdk::ABI_BYTES_ALIGN,
+            0
+        );
+        let decoded: BigArrayFrame = decode_portable(codec, &encoded).expect("decode");
+        assert_eq!(decoded, frame);
+        let raw_bytes: &[u8] = &decoded.raw;
+        assert_eq!(
+            raw_bytes.as_ptr() as usize % cordis_plugin_sdk::ABI_BYTES_ALIGN,
+            0
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M3: #[derive(PluginConfig)] on unit, tuple, and generic structs
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Deserialize, PluginConfig)]
+struct UnitCfg;
+
+#[derive(serde::Deserialize, PluginConfig)]
+struct TupleCfg(u32, String);
+
+#[derive(serde::Deserialize, PluginConfig)]
+struct GenericCfg<T> {
+    value: T,
+}
+
+#[test]
+fn derive_plugin_config_supports_unit_tuple_and_generic_structs() {
+    let u = UnitCfg::json_schema();
+    assert_eq!(u["type"], "null");
+
+    let t = TupleCfg::json_schema();
+    assert_eq!(t["type"], "array");
+    assert_eq!(t["prefixItems"].as_array().map(Vec::len), Some(2));
+
+    let g = GenericCfg::<i64>::json_schema();
+    assert_eq!(g["type"], "object");
+    assert!(g["properties"]["value"].is_object());
+}
+
+// ---------------------------------------------------------------------------
+// M4: #[cordis_plugin] with non-Clone config under host-static
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Deserialize, PluginConfig)]
+struct NonCloneCfg {
+    label: String,
+}
+
+#[cordis_plugin(name = "test.non-clone-cfg")]
+async fn non_clone_plugin(_ctx: Context, cfg: NonCloneCfg) -> PluginResult {
+    assert!(!cfg.label.is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "host-static")]
+#[tokio::test]
+async fn cordis_plugin_supports_non_clone_config_under_host_static() {
+    let root = cordis_core::Context::new();
+    let cfg = NonCloneCfg {
+        label: "once".to_owned(),
+    };
+    let prepared = non_clone_plugin.prepare_plugin(cfg).expect("prepare");
+    let handle = root.spawn(prepared).await.expect("spawn");
+    handle.ready().await.expect("ready");
+    handle.dispose().await.expect("dispose");
+}
+
+// ---------------------------------------------------------------------------
+// S1 / S2: ServiceReturn & ServiceError status preservation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn service_return_preserves_service_error_variants_and_status() {
+    let err = ServiceError::PermissionDenied {
+        detail: "missing vault.read".to_owned(),
+    };
+    let plugin_err = <Result<u32, ServiceError> as ServiceReturn>::into_result(Err(err))
+        .expect_err("must be err");
+    assert_eq!(plugin_err.status_code(), AbiStatusCode::PermissionDenied);
+
+    let roundtrip =
+        <Result<u32, ServiceError> as ServiceReturn>::from_err(plugin_err)
+            .expect_err("must roundtrip err");
+    assert!(matches!(roundtrip, ServiceError::PermissionDenied { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// S6: decode_portable depth caps on JSON & Postcard
+// ---------------------------------------------------------------------------
+
+#[cordis_data]
+struct SimplePayload {
+    x: i64,
+}
+
+#[test]
+fn decode_portable_rejects_excessive_json_nesting_depth() {
+    let mut deep = String::new();
+    for _ in 0..80 {
+        deep.push('[');
+    }
+    deep.push('1');
+    for _ in 0..80 {
+        deep.push(']');
+    }
+    let bytes = AbiBytes::from_slice(deep.as_bytes());
+    let err = decode_portable::<SimplePayload>(WireCodec::Json, &bytes)
+        .expect_err("must reject deep JSON");
+    assert_eq!(err.status_code(), AbiStatusCode::InvalidArg);
+}
+
+// ---------------------------------------------------------------------------
+// #19: on_portable_responder / mapper / around / on_wire_prefix_query / raw
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "host-static")]
+#[tokio::test]
+async fn portable_responder_mapper_around_prefix_query_and_raw_wire_work() {
+    let root = cordis_core::Context::new();
+    let ctx = Context::from_core(root.clone());
+
+    let _sub_resp = ctx
+        .on_portable_responder::<i64, i64, _, _>(
+            "track6/query",
+            CodecMask::ALL,
+            ListenerOptions::default().global(),
+            |x| async move { Ok(Some(x * 10)) },
+        )
+        .expect("responder");
+
+    let mask = ctx.event_wire_codec_mask("track6/query");
+    assert!(mask.contains(WireCodec::Json));
+
+    let ans: QueryOutcome<i64> = ctx
+        .query_portable("track6/query", Routing::Unscoped, &7i64, CodecMask::ALL)
+        .await
+        .expect("query_portable");
+    assert_eq!(ans, QueryOutcome::Answer(70));
+
+    let raw_in = encode_portable(WireCodec::Json, &9i64).expect("encode");
+    let raw_out = ctx
+        .query_wire_raw("track6/query", Routing::Unscoped, WireCodec::Json, raw_in, Some(42))
+        .await
+        .expect("query_wire_raw");
+    match raw_out {
+        QueryOutcome::Answer((c, bytes)) => {
+            let val: i64 = decode_portable(c, &bytes).expect("decode");
+            assert_eq!(val, 90);
+        }
+        QueryOutcome::Miss => panic!("expected answer"),
+    }
+
+    let _sub_map = ctx
+        .on_portable_mapper::<i64, _, _>(
+            "track6/wf",
+            CodecMask::ALL,
+            ListenerOptions::default().global(),
+            |x| async move { Ok(x + 5) },
+        )
+        .expect("mapper");
+    let _sub_around = ctx
+        .on_portable_around::<i64, _, _>(
+            "track6/wf",
+            CodecMask::ALL,
+            ListenerOptions::default().global().prepend(),
+            |x, next| async move {
+                let inner = next.call(x * 2).await?;
+                Ok(inner + 1)
+            },
+        )
+        .expect("around");
+
+    let wf_out: i64 = ctx
+        .waterfall_portable("track6/wf", Routing::Unscoped, &10i64, CodecMask::ALL)
+        .await
+        .expect("waterfall");
+    // around prepends: (10 * 2) -> mapper (+5 = 25) -> around (+1 = 26)
+    assert_eq!(wf_out, 26);
+
+    let seen_origin = Arc::new(AtomicUsize::new(0));
+    let seen_origin_c = Arc::clone(&seen_origin);
+    let _sub_prefix = ctx
+        .on_wire_prefix_query(
+            "track6/pfx/",
+            CodecMask::ALL,
+            ListenerOptions::default().global(),
+            move |name, codec, payload, origin| {
+                let seen_origin_c = Arc::clone(&seen_origin_c);
+                async move {
+                    if let Some(tag) = origin {
+                        seen_origin_c.store(tag as usize, Ordering::Release);
+                    }
+                    let v: i64 = decode_portable(codec, &payload)?;
+                    assert_eq!(name, "track6/pfx/item");
+                    let out = encode_portable(codec, &(v + 100))?;
+                    Ok(Some((codec, out)))
+                }
+            },
+        )
+        .expect("prefix query");
+
+    let pfx_in = encode_portable(WireCodec::Json, &23i64).expect("encode");
+    let pfx_out = ctx
+        .query_wire_raw(
+            "track6/pfx/item",
+            Routing::Unscoped,
+            WireCodec::Json,
+            pfx_in,
+            Some(777),
+        )
+        .await
+        .expect("prefix query_wire_raw");
+    assert_eq!(seen_origin.load(Ordering::Acquire), 777);
+    match pfx_out {
+        QueryOutcome::Answer((c, bytes)) => {
+            let v: i64 = decode_portable(c, &bytes).expect("decode");
+            assert_eq!(v, 123);
+        }
+        QueryOutcome::Miss => panic!("expected prefix query answer"),
+    }
+
+    drop(root);
+}
+
+// ---------------------------------------------------------------------------
+// #10, #11, S10: WIT bundle, WasmGuestPlugin::rehydrate, Wasm stream Drop
+// ---------------------------------------------------------------------------
+
+struct NoopReg;
+impl WasmRegistrationOps for NoopReg {
+    fn unregister(&self) -> PluginResult<()> {
+        Ok(())
+    }
+}
+
+struct MockTx(Arc<AtomicUsize>);
+impl WasmStreamTxOps for MockTx {
+    fn send(&self, _codec: WireCodec, _payload: AbiBytes) -> PluginResult<()> {
+        Ok(())
+    }
+    fn close(&self) -> PluginResult<()> {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+struct MockRx(Arc<AtomicUsize>);
+impl WasmStreamRxOps for MockRx {
+    fn recv(&self) -> PluginResult<Option<(WireCodec, AbiBytes)>> {
+        Ok(None)
+    }
+    fn grant(&self, _credit: u32) -> PluginResult<()> {
+        Ok(())
+    }
+    fn close(&self) -> PluginResult<()> {
+        self.0.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
+struct RehydrateHost {
+    provided_cb_ids: Arc<parking_lot::Mutex<Vec<u32>>>,
+    tx_closes: Arc<AtomicUsize>,
+    rx_closes: Arc<AtomicUsize>,
+}
+
+impl WasmHostOps for RehydrateHost {
+    fn generation(&self) -> u64 {
+        1
+    }
+    fn provide_service(
+        &self,
+        _service_name: &str,
+        _contract_fingerprint: ContractFingerprint,
+        _codecs: CodecMask,
+        callback_id: u32,
+    ) -> PluginResult<WasmRegistrationResource> {
+        self.provided_cb_ids.lock().push(callback_id);
+        Ok(WasmRegistrationResource::new(NoopReg))
+    }
+    fn negotiate_service_codec(
+        &self,
+        _service_name: &str,
+        _contract_fingerprint: ContractFingerprint,
+        _preferred_codecs: &[WireCodec],
+    ) -> PluginResult<WireCodec> {
+        Ok(WireCodec::Json)
+    }
+    fn call_service(
+        &self,
+        _service_name: &str,
+        _contract_fingerprint: ContractFingerprint,
+        codec: WireCodec,
+        _method: &str,
+        payload: AbiBytes,
+    ) -> PluginResult<(WireCodec, AbiBytes)> {
+        Ok((codec, payload))
+    }
+    fn subscribe_event(
+        &self,
+        _event_name: &str,
+        _role: WasmEventRole,
+        _codecs: CodecMask,
+        _callback_id: u32,
+        _flags: WasmListenerFlags,
+    ) -> PluginResult<WasmRegistrationResource> {
+        Ok(WasmRegistrationResource::new(NoopReg))
+    }
+    fn emit_event(
+        &self,
+        _event_name: &str,
+        _scoped: bool,
+        _codec: WireCodec,
+        _payload: AbiBytes,
+        _origin_tag: Option<u64>,
+    ) -> PluginResult<()> {
+        Ok(())
+    }
+    fn query_event(
+        &self,
+        _event_name: &str,
+        _scoped: bool,
+        _codec: WireCodec,
+        _payload: AbiBytes,
+        _origin_tag: Option<u64>,
+    ) -> PluginResult<Option<(WireCodec, AbiBytes)>> {
+        Ok(None)
+    }
+    fn waterfall_event(
+        &self,
+        _event_name: &str,
+        _scoped: bool,
+        codec: WireCodec,
+        payload: AbiBytes,
+        _origin_tag: Option<u64>,
+    ) -> PluginResult<(WireCodec, AbiBytes)> {
+        Ok((codec, payload))
+    }
+    fn new_service_realm(&self) -> PluginResult<WasmServiceRealmResource> {
+        Err(PluginError::new("unused"))
+    }
+    fn with_isolated_service(&self, _service_name: &str) -> PluginResult<WasmContextResource> {
+        Err(PluginError::new("unused"))
+    }
+    fn with_service_realms(
+        &self,
+        _mappings: &[(&str, &WasmServiceRealmResource)],
+    ) -> PluginResult<WasmContextResource> {
+        Err(PluginError::new("unused"))
+    }
+    fn scope(&self) -> PluginResult<WasmScopeResource> {
+        Err(PluginError::new("unused"))
+    }
+    fn with_child_scope(&self) -> PluginResult<WasmContextResource> {
+        Err(PluginError::new("unused"))
+    }
+    fn log(&self, _level: WasmLogLevel, _target: &str, _message: &str) {}
+    fn caller_plugin_id(&self) -> Option<String> {
+        None
+    }
+    fn caller_has_permission(&self, _permission_id: &str) -> bool {
+        false
+    }
+    fn container_dir(&self, _kind: ContainerDirKind) -> PluginResult<String> {
+        Err(PluginError::new("unused"))
+    }
+    fn stream_open(
+        &self,
+        _initial_credit: u32,
+    ) -> PluginResult<(WasmStreamTxResource, WasmStreamRxResource)> {
+        Ok((
+            WasmStreamTxResource::new(MockTx(Arc::clone(&self.tx_closes))),
+            WasmStreamRxResource::new(MockRx(Arc::clone(&self.rx_closes))),
+        ))
+    }
+}
+
+struct RehydratePlugin;
+impl CordisPluginEntry for RehydratePlugin {
+    type Config = ();
+    const NAME: &'static str = "test.rehydrate";
+    const VERSION: &'static str = "0.1.0";
+
+    fn apply(ctx: Context, _config: ()) -> BoxFuture<'static, PluginResult> {
+        Box::pin(async move {
+            let _h = ctx.provide_dynamic_portable(
+                "rehydrate.svc",
+                CodecMask::ALL,
+                |m, c, p| async move {
+                    assert_eq!(m, "ping");
+                    let v: i64 = decode_portable(c, &p)?;
+                    encode_portable(c, &(v + 1))
+                },
+            )?;
+            std::mem::forget(_h);
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn wasm_guest_rehydrate_rebuilds_callback_tables_and_streams_auto_close() {
+    assert!(cordis_plugin_sdk::wit_guest::CORDIS_PLUGIN_WIT.contains("package cordis:plugin@0.3.0;"));
+    assert!(cordis_plugin_sdk::wit_guest::CORDIS_PLUGIN_WIT.contains("world plugin"));
+
+    let provided_cb_ids = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let tx_closes = Arc::new(AtomicUsize::new(0));
+    let rx_closes = Arc::new(AtomicUsize::new(0));
+    let host = Arc::new(RehydrateHost {
+        provided_cb_ids: Arc::clone(&provided_cb_ids),
+        tx_closes: Arc::clone(&tx_closes),
+        rx_closes: Arc::clone(&rx_closes),
+    });
+
+    // S10: idempotent close + Drop auto-close
+    {
+        let (tx, rx) = host.stream_open(8).expect("open");
+        tx.close().expect("close tx 1");
+        tx.close().expect("close tx 2");
+        drop(rx);
+    }
+    assert_eq!(tx_closes.load(Ordering::Acquire), 1);
+    assert_eq!(rx_closes.load(Ordering::Acquire), 1);
+
+    // #11: WasmGuestPlugin init -> rehydrate rebuilds callback table deterministically
+    let guest = WasmGuestPlugin::<RehydratePlugin>::new();
+    let res1 = WasmContextResource::new(Arc::clone(&host) as Arc<dyn WasmHostOps>);
+    guest.init(res1, b"").expect("init");
+    let cb1 = *provided_cb_ids.lock().last().expect("cb1");
+
+    let req = encode_portable(WireCodec::Json, &41i64).expect("encode");
+    let resp = guest
+        .invoke_service(cb1, "ping".to_owned(), WireCodec::Json, req.clone())
+        .expect("invoke 1");
+    let out1: i64 = decode_portable(WireCodec::Json, &resp).expect("decode 1");
+    assert_eq!(out1, 42);
+
+    let res2 = WasmContextResource::new(Arc::clone(&host) as Arc<dyn WasmHostOps>);
+    guest.rehydrate(res2, None).expect("rehydrate");
+    let cb2 = *provided_cb_ids.lock().last().expect("cb2");
+    assert_eq!(cb2, cb1, "rehydrate must assign deterministic callback IDs");
+
+    let resp2 = guest
+        .invoke_service(cb2, "ping".to_owned(), WireCodec::Json, req)
+        .expect("invoke 2");
+    let out2: i64 = decode_portable(WireCodec::Json, &resp2).expect("decode 2");
+    assert_eq!(out2, 42);
+
+    let disposed = Arc::new(AtomicBool::new(false));
+    assert!(!disposed.load(Ordering::Relaxed));
+    guest.dispose(WasmCloseReason::Dispose).expect("dispose");
+}

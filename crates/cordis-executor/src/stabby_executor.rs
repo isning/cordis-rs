@@ -2772,6 +2772,7 @@ extern "C" fn host_on_wire_prefix(
                             AbiStr::from(event_name_str.as_str()),
                             wire_codec,
                             bytes,
+                            payload.origin_tag.into(),
                         )
                     })
                     .map_err(|e| WireEventCallbackError(e.to_string()))?;
@@ -2780,8 +2781,18 @@ extern "C" fn host_on_wire_prefix(
                         PanicSafeFuture::new(BoundaryPhase::EventCallback, abi_fut),
                     )
                     .await {
-                        Ok(AbiOutcome::Ok(_)) => {
-                            Ok::<Option<OpaqueWirePayload>, WireEventCallbackError>(None)
+                        Ok(AbiOutcome::Ok(opt_env)) => {
+                            let resp = Option::<AbiEnvelope>::from(opt_env).map(|env| {
+                                let bytes = env.payload.ensure_host_owned();
+                                OpaqueWirePayload {
+                                    codec: cordis_core::WireCodecId::from(env.codec),
+                                    bytes: cordis_core::event::WireBytes::Shared(Arc::from(
+                                        bytes.as_slice(),
+                                    )),
+                                    origin_tag: payload.origin_tag,
+                                }
+                            });
+                            Ok::<Option<OpaqueWirePayload>, WireEventCallbackError>(resp)
                         }
                         Ok(AbiOutcome::Err(err)) => {
                             let err = err.ensure_host_owned();

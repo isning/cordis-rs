@@ -1219,6 +1219,44 @@ enum EventSubscriptionBackend {
 /// Like [`ServicePublicationHandle`] and `cordis_core::event::ListenerRegistration`,
 /// dropping this handle is inert so subscriptions remain active for the plugin
 /// generation until disposal. Call [`Self::unsubscribe`] to remove early.
+/// Continuation handle passed to [`Context::on_portable_around`] middleware.
+pub struct PortableNext<T> {
+    invoke: Box<dyn FnOnce(T) -> BoxFuture<'static, PluginResult<T>> + Send>,
+}
+
+impl<T> PortableNext<T> {
+    /// Invokes the next middleware or terminal handler in the portable waterfall.
+    pub async fn call(self, value: T) -> PluginResult<T> {
+        (self.invoke)(value).await
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn listener_options_to_abi_flags(opts: crate::event::ListenerOptions) -> u8 {
+    let mut flags = 0u8;
+    if opts.is_global() {
+        flags |= cordis_plugin_abi::c_abi_v1::LISTENER_FLAG_GLOBAL;
+    }
+    if opts.is_prepend() {
+        flags |= cordis_plugin_abi::c_abi_v1::LISTENER_FLAG_PREPEND;
+    }
+    if opts.is_once() {
+        flags |= cordis_plugin_abi::c_abi_v1::LISTENER_FLAG_ONCE;
+    }
+    flags
+}
+
+#[inline]
+fn listener_options_to_wasm_flags(opts: crate::event::ListenerOptions) -> WasmListenerFlags {
+    WasmListenerFlags {
+        global: opts.is_global(),
+        prepend: opts.is_prepend(),
+        once: opts.is_once(),
+    }
+}
+
+/// Handle representing an active event listener subscription.
 pub struct EventSubscription {
     backend: EventSubscriptionBackend,
 }
@@ -2457,11 +2495,36 @@ impl Context {
         F: Fn(T) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = PluginResult<()>> + Send + 'static,
     {
+        self.on_portable_with(
+            event_name,
+            local_codecs,
+            crate::event::ListenerOptions::default(),
+            handler,
+        )
+    }
+
+    /// Subscribes an `Observer` listener for a portable event with explicit
+    /// [`crate::event::ListenerOptions`] (`global`, `prepend`, `once`).
+    pub fn on_portable_with<T, F, Fut>(
+        &self,
+        event_name: &str,
+        local_codecs: CodecMask,
+        opts: crate::event::ListenerOptions,
+        handler: F,
+    ) -> Result<EventSubscription, EventError>
+    where
+        T: Send + 'static + for<'de> Deserialize<'de> + Archive,
+        T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+                rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+            > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+        F: Fn(T) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = PluginResult<()>> + Send + 'static,
+    {
         if local_codecs.is_empty() {
             return Err(EventError::new("on_portable requires a non-empty CodecMask"));
         }
         let handler = Arc::new(handler);
-        self.register_raw_observer(event_name, local_codecs, move |codec, payload| {
+        self.register_raw_observer(event_name, local_codecs, opts, move |codec, payload| {
             let handler = Arc::clone(&handler);
             Box::pin(async move {
                 let val: T = decode_portable(codec, &payload)?;
@@ -2488,20 +2551,601 @@ impl Context {
         F: Fn(ArchivedView<T>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = PluginResult<()>> + Send + 'static,
     {
+        self.on_archived_with(
+            event_name,
+            crate::event::ListenerOptions::default(),
+            handler,
+        )
+    }
+
+    /// Subscribes a zero-copy `rkyv` `Observer` listener with explicit
+    /// [`crate::event::ListenerOptions`] (`global`, `prepend`, `once`).
+    pub fn on_archived_with<T, F, Fut>(
+        &self,
+        event_name: &str,
+        opts: crate::event::ListenerOptions,
+        handler: F,
+    ) -> Result<EventSubscription, EventError>
+    where
+        T: Archive + 'static,
+        T::Archived: rkyv::Portable
+            + Sync
+            + for<'a> rkyv::bytecheck::CheckBytes<
+                rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+            >,
+        F: Fn(ArchivedView<T>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = PluginResult<()>> + Send + 'static,
+    {
         let handler = Arc::new(handler);
-        self.register_raw_observer(event_name, CodecMask::from_codec(WireCodec::Rkyv), move |codec, payload| {
+        self.register_raw_observer(
+            event_name,
+            CodecMask::from_codec(WireCodec::Rkyv),
+            opts,
+            move |codec, payload| {
+                let handler = Arc::clone(&handler);
+                Box::pin(async move {
+                    let view = decode_archived::<T>(codec, &payload)?;
+                    handler(view).await
+                })
+            },
+        )
+    }
+
+    /// Subscribes a portable `Responder` listener across Static, Stabby, and
+    /// Wasm contexts. Returning `Ok(Some(out))` answers the query; returning
+    /// `Ok(None)` delegates to the next responder.
+    pub fn on_portable_responder<Args, Out, F, Fut>(
+        &self,
+        event_name: &str,
+        local_codecs: CodecMask,
+        opts: crate::event::ListenerOptions,
+        handler: F,
+    ) -> Result<EventSubscription, EventError>
+    where
+        Args: Send + 'static + for<'de> Deserialize<'de> + Archive,
+        Args::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+                rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+            > + rkyv::Deserialize<Args, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+        Out: Send + 'static + Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
+        F: Fn(Args) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = PluginResult<Option<Out>>> + Send + 'static,
+    {
+        if local_codecs.is_empty() {
+            return Err(EventError::new(
+                "on_portable_responder requires a non-empty CodecMask",
+            ));
+        }
+        let handler = Arc::new(handler);
+        let raw = Arc::new(move |codec: WireCodec, payload: AbiBytes| {
             let handler = Arc::clone(&handler);
             Box::pin(async move {
-                let view = decode_archived::<T>(codec, &payload)?;
-                handler(view).await
-            })
-        })
+                let args: Args = decode_portable(codec, &payload)?;
+                match handler(args).await? {
+                    Some(out) => {
+                        let bytes = encode_portable(codec, &out)?;
+                        Ok(Some((codec, bytes)))
+                    }
+                    None => Ok(None),
+                }
+            }) as BoxFuture<'static, PluginResult<Option<(WireCodec, AbiBytes)>>>
+        });
+        match &self.backend {
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            ContextBackend::Static(ctx) => {
+                let reg = ctx
+                    .on_wire_with(
+                        event_name,
+                        cordis_core::WireCodecMask::from(local_codecs),
+                        cordis_core::event::responder(
+                            move |_ctx, payload: cordis_core::event::OpaqueWirePayload| {
+                                let raw = Arc::clone(&raw);
+                                async move {
+                                    let codec = WireCodec::try_from(payload.codec).map_err(|_| {
+                                        PluginError::with_status(
+                                            AbiStatusCode::CodecUnsupported,
+                                            "invalid incoming wire codec",
+                                        )
+                                    })?;
+                                    let bytes = AbiBytes::from_slice(payload.bytes.as_slice());
+                                    match raw(codec, bytes).await? {
+                                        Some((out_codec, out_bytes)) => {
+                                            Ok::<Option<cordis_core::event::OpaqueWirePayload>, PluginError>(
+                                                Some(cordis_core::event::OpaqueWirePayload {
+                                                    codec: cordis_core::WireCodecId::from(out_codec),
+                                                    bytes: cordis_core::event::WireBytes::Shared(
+                                                        Arc::from(out_bytes.as_slice()),
+                                                    ),
+                                                    origin_tag: payload.origin_tag,
+                                                }),
+                                            )
+                                        }
+                                        None => Ok(None),
+                                    }
+                                }
+                            },
+                        ),
+                        opts.into(),
+                    )
+                    .map_err(|e| EventError::new(e.to_string()))?;
+                Ok(EventSubscription {
+                    backend: EventSubscriptionBackend::Static(crate::sync_lock::FastMutex::new(
+                        Some(reg),
+                    )),
+                })
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ContextBackend::Stabby(host) => self.register_stabby_reply_listener(
+                host,
+                event_name,
+                cordis_plugin_abi::c_abi_v1::ROLE_RESPONDER,
+                local_codecs,
+                opts,
+                raw,
+            ),
+            ContextBackend::Wasm { resource, runtime } => self.register_wasm_reply_listener(
+                resource,
+                runtime,
+                event_name,
+                WasmEventRole::Responder,
+                local_codecs,
+                opts,
+                raw,
+            ),
+        }
+    }
+
+    /// Subscribes a portable `Mapper` listener across Static, Stabby, and Wasm
+    /// contexts, transforming waterfall values in-flight.
+    pub fn on_portable_mapper<T, F, Fut>(
+        &self,
+        event_name: &str,
+        local_codecs: CodecMask,
+        opts: crate::event::ListenerOptions,
+        handler: F,
+    ) -> Result<EventSubscription, EventError>
+    where
+        T: Send
+            + 'static
+            + Serialize
+            + for<'de> Deserialize<'de>
+            + Archive
+            + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
+        T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+                rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+            > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+        F: Fn(T) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = PluginResult<T>> + Send + 'static,
+    {
+        if local_codecs.is_empty() {
+            return Err(EventError::new(
+                "on_portable_mapper requires a non-empty CodecMask",
+            ));
+        }
+        let handler = Arc::new(handler);
+        let raw = Arc::new(move |codec: WireCodec, payload: AbiBytes| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move {
+                let val: T = decode_portable(codec, &payload)?;
+                let updated = handler(val).await?;
+                let bytes = encode_portable(codec, &updated)?;
+                Ok(Some((codec, bytes)))
+            }) as BoxFuture<'static, PluginResult<Option<(WireCodec, AbiBytes)>>>
+        });
+        match &self.backend {
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            ContextBackend::Static(ctx) => {
+                let reg = ctx
+                    .on_wire_with(
+                        event_name,
+                        cordis_core::WireCodecMask::from(local_codecs),
+                        cordis_core::event::mapper(
+                            move |_ctx, payload: cordis_core::event::OpaqueWirePayload| {
+                                let raw = Arc::clone(&raw);
+                                async move {
+                                    let codec = WireCodec::try_from(payload.codec).map_err(|_| {
+                                        PluginError::with_status(
+                                            AbiStatusCode::CodecUnsupported,
+                                            "invalid incoming wire codec",
+                                        )
+                                    })?;
+                                    let bytes = AbiBytes::from_slice(payload.bytes.as_slice());
+                                    match raw(codec, bytes).await? {
+                                        Some((out_codec, out_bytes)) => {
+                                            Ok::<cordis_core::event::OpaqueWirePayload, PluginError>(
+                                                cordis_core::event::OpaqueWirePayload {
+                                                    codec: cordis_core::WireCodecId::from(out_codec),
+                                                    bytes: cordis_core::event::WireBytes::Shared(
+                                                        Arc::from(out_bytes.as_slice()),
+                                                    ),
+                                                    origin_tag: payload.origin_tag,
+                                                },
+                                            )
+                                        }
+                                        None => Ok(payload),
+                                    }
+                                }
+                            },
+                        ),
+                        opts.into(),
+                    )
+                    .map_err(|e| EventError::new(e.to_string()))?;
+                Ok(EventSubscription {
+                    backend: EventSubscriptionBackend::Static(crate::sync_lock::FastMutex::new(
+                        Some(reg),
+                    )),
+                })
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ContextBackend::Stabby(host) => self.register_stabby_reply_listener(
+                host,
+                event_name,
+                cordis_plugin_abi::c_abi_v1::ROLE_MAPPER,
+                local_codecs,
+                opts,
+                raw,
+            ),
+            ContextBackend::Wasm { resource, runtime } => self.register_wasm_reply_listener(
+                resource,
+                runtime,
+                event_name,
+                WasmEventRole::Mapper,
+                local_codecs,
+                opts,
+                raw,
+            ),
+        }
+    }
+
+    /// Subscribes a portable `Around` middleware listener across Static and
+    /// Stabby contexts, receiving the decoded value and a [`PortableNext<T>`]
+    /// continuation.
+    pub fn on_portable_around<T, F, Fut>(
+        &self,
+        event_name: &str,
+        local_codecs: CodecMask,
+        opts: crate::event::ListenerOptions,
+        handler: F,
+    ) -> Result<EventSubscription, EventError>
+    where
+        T: Send
+            + 'static
+            + Serialize
+            + for<'de> Deserialize<'de>
+            + Archive
+            + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
+        T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+                rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+            > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+        F: Fn(T, PortableNext<T>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = PluginResult<T>> + Send + 'static,
+    {
+        if local_codecs.is_empty() {
+            return Err(EventError::new(
+                "on_portable_around requires a non-empty CodecMask",
+            ));
+        }
+        let handler = Arc::new(handler);
+        match &self.backend {
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            ContextBackend::Static(ctx) => {
+                let reg = ctx
+                    .on_wire_with(
+                        event_name,
+                        cordis_core::WireCodecMask::from(local_codecs),
+                        cordis_core::event::around(
+                            move |_ctx,
+                                  payload: cordis_core::event::OpaqueWirePayload,
+                                  next: cordis_core::event::Next<cordis_core::event::WireEvent>| {
+                                let handler = Arc::clone(&handler);
+                                async move {
+                                    let codec = WireCodec::try_from(payload.codec).map_err(|_| {
+                                        PluginError::with_status(
+                                            AbiStatusCode::CodecUnsupported,
+                                            "invalid incoming wire codec",
+                                        )
+                                    })?;
+                                    let origin_tag = payload.origin_tag;
+                                    let val: T = decode_portable(
+                                        codec,
+                                        &AbiBytes::from_slice(payload.bytes.as_slice()),
+                                    )?;
+                                    let pnext = PortableNext {
+                                        invoke: Box::new(move |next_val: T| {
+                                            Box::pin(async move {
+                                                let encoded = encode_portable(codec, &next_val)?;
+                                                let wire = cordis_core::event::OpaqueWirePayload {
+                                                    codec: cordis_core::WireCodecId::from(codec),
+                                                    bytes: cordis_core::event::WireBytes::Shared(
+                                                        Arc::from(encoded.as_slice()),
+                                                    ),
+                                                    origin_tag,
+                                                };
+                                                let out = next.call(wire).await.map_err(|e| {
+                                                    PluginError::new(e.to_string())
+                                                })?;
+                                                let out_codec = WireCodec::try_from(out.codec)
+                                                    .map_err(|_| {
+                                                        PluginError::with_status(
+                                                            AbiStatusCode::CodecUnsupported,
+                                                            "invalid around continuation wire codec",
+                                                        )
+                                                    })?;
+                                                decode_portable(
+                                                    out_codec,
+                                                    &AbiBytes::from_slice(out.bytes.as_slice()),
+                                                )
+                                            })
+                                        }),
+                                    };
+                                    let final_val = handler(val, pnext).await?;
+                                    let final_bytes = encode_portable(codec, &final_val)?;
+                                    Ok::<cordis_core::event::OpaqueWirePayload, PluginError>(
+                                        cordis_core::event::OpaqueWirePayload {
+                                            codec: cordis_core::WireCodecId::from(codec),
+                                            bytes: cordis_core::event::WireBytes::Shared(Arc::from(
+                                                final_bytes.as_slice(),
+                                            )),
+                                            origin_tag,
+                                        },
+                                    )
+                                }
+                            },
+                        ),
+                        opts.into(),
+                    )
+                    .map_err(|e| EventError::new(e.to_string()))?;
+                Ok(EventSubscription {
+                    backend: EventSubscriptionBackend::Static(crate::sync_lock::FastMutex::new(
+                        Some(reg),
+                    )),
+                })
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ContextBackend::Stabby(host) => {
+                if host.is_null() {
+                    return Err(EventError::new("null AbiHostContext"));
+                }
+                type AroundFn = Arc<
+                    dyn Fn(
+                            WireCodec,
+                            AbiBytes,
+                            cordis_plugin_abi::stabby_v1::AbiAroundNext,
+                        ) -> BoxFuture<'static, PluginResult<AbiEnvelope>>
+                        + Send
+                        + Sync,
+                >;
+                struct AroundState {
+                    handler: AroundFn,
+                }
+                extern "C" fn trampoline(
+                    state: *mut core::ffi::c_void,
+                    codec: WireCodec,
+                    payload: AbiBytes,
+                    next: cordis_plugin_abi::stabby_v1::AbiAroundNext,
+                ) -> cordis_plugin_abi::future::AbiFuture<
+                    cordis_plugin_abi::stabby_v1::stabby::option::Option<AbiEnvelope>,
+                > {
+                    if state.is_null() {
+                        return cordis_plugin_abi::future::AbiFuture::err(
+                            cordis_plugin_abi::v1::AbiError::invalid_arg(
+                                "null event around state",
+                            ),
+                        );
+                    }
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // SAFETY: Non-null `state` was constructed via `AbiOwnedPtr::new(AroundState { .. })`.
+                        let st = unsafe { &*(state as *const AroundState) };
+                        let fut = (st.handler)(codec, payload, next);
+                        cordis_plugin_abi::future::AbiFuture::new(async move {
+                            match fut.await {
+                                Ok(env) => AbiOutcome::Ok(
+                                    cordis_plugin_abi::stabby_v1::stabby::option::Option::Some(env),
+                                ),
+                                Err(e) => AbiOutcome::Err(e.to_abi_error()),
+                            }
+                        })
+                    })) {
+                        Ok(fut) => fut,
+                        Err(payload) => cordis_plugin_abi::future::AbiFuture::panicked(
+                            cordis_plugin_abi::future::normalize_and_drop_panic(payload),
+                        ),
+                    }
+                }
+                let state = AbiOwnedPtr::new(AroundState {
+                    handler: Arc::new(move |codec, payload, next| {
+                        let handler = Arc::clone(&handler);
+                        Box::pin(async move {
+                            let val: T = decode_portable(codec, &payload)?;
+                            let pnext = PortableNext {
+                                invoke: Box::new(move |next_val: T| {
+                                    Box::pin(async move {
+                                        let encoded = encode_portable(codec, &next_val)?;
+                                        match next.call(codec, encoded).await {
+                                            AbiOutcome::Ok(env) => {
+                                                decode_portable(env.codec, &env.payload)
+                                            }
+                                            AbiOutcome::Err(e) => Err(PluginError::from(e)),
+                                            AbiOutcome::Panicked(diag) => Err(PluginError::new(
+                                                format!(
+                                                    "around continuation panicked: {}",
+                                                    diag.as_str()
+                                                ),
+                                            )),
+                                        }
+                                    })
+                                }),
+                            };
+                            let out = handler(val, pnext).await?;
+                            let out_bytes = encode_portable(codec, &out)?;
+                            Ok(AbiEnvelope::new(codec, out_bytes))
+                        })
+                    }),
+                });
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.register_event_listener)(
+                    host.host_data(),
+                    AbiStr::from(event_name),
+                    cordis_plugin_abi::c_abi_v1::ROLE_AROUND,
+                    listener_options_to_abi_flags(opts),
+                    local_codecs,
+                    state,
+                    trampoline,
+                ) {
+                    AbiOutcome::Ok(reg_id) => Ok(EventSubscription {
+                        backend: EventSubscriptionBackend::Stabby {
+                            host: host.clone(),
+                            reg_id: crate::sync_lock::FastMutex::new(Some(reg_id)),
+                        },
+                    }),
+                    AbiOutcome::Err(e) => Err(EventError::from_abi_error(event_name, e)),
+                    AbiOutcome::Panicked(diag) => Err(EventError::new(format!(
+                        "host register_event_listener panicked: {}",
+                        diag.as_str()
+                    ))),
+                }
+            }
+            ContextBackend::Wasm { .. } => Err(EventError::new(
+                "on_portable_around is not supported on Wasm contexts",
+            )),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn register_stabby_reply_listener(
+        &self,
+        host: &AbiHostContext,
+        event_name: &str,
+        role: u8,
+        codecs: CodecMask,
+        opts: crate::event::ListenerOptions,
+        handler: Arc<
+            dyn Fn(WireCodec, AbiBytes) -> BoxFuture<'static, PluginResult<Option<(WireCodec, AbiBytes)>>>
+                + Send
+                + Sync,
+        >,
+    ) -> Result<EventSubscription, EventError> {
+        if host.is_null() {
+            return Err(EventError::new("null AbiHostContext"));
+        }
+        struct ReplyState {
+            handler: Arc<
+                dyn Fn(
+                        WireCodec,
+                        AbiBytes,
+                    ) -> BoxFuture<'static, PluginResult<Option<(WireCodec, AbiBytes)>>>
+                    + Send
+                    + Sync,
+            >,
+        }
+        extern "C" fn trampoline(
+            state: *mut core::ffi::c_void,
+            codec: WireCodec,
+            payload: AbiBytes,
+            _next: cordis_plugin_abi::stabby_v1::AbiAroundNext,
+        ) -> cordis_plugin_abi::future::AbiFuture<
+            cordis_plugin_abi::stabby_v1::stabby::option::Option<AbiEnvelope>,
+        > {
+            if state.is_null() {
+                return cordis_plugin_abi::future::AbiFuture::err(
+                    cordis_plugin_abi::v1::AbiError::invalid_arg("null event listener state"),
+                );
+            }
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: Non-null `state` was constructed via `AbiOwnedPtr::new(ReplyState { .. })`.
+                let st = unsafe { &*(state as *const ReplyState) };
+                let fut = (st.handler)(codec, payload);
+                cordis_plugin_abi::future::AbiFuture::new(async move {
+                    match fut.await {
+                        Ok(Some((c, b))) => AbiOutcome::Ok(
+                            cordis_plugin_abi::stabby_v1::stabby::option::Option::Some(
+                                AbiEnvelope::new(c, b),
+                            ),
+                        ),
+                        Ok(None) => AbiOutcome::Ok(
+                            cordis_plugin_abi::stabby_v1::stabby::option::Option::None(),
+                        ),
+                        Err(e) => AbiOutcome::Err(e.to_abi_error()),
+                    }
+                })
+            })) {
+                Ok(fut) => fut,
+                Err(payload) => cordis_plugin_abi::future::AbiFuture::panicked(
+                    cordis_plugin_abi::future::normalize_and_drop_panic(payload),
+                ),
+            }
+        }
+        let state = AbiOwnedPtr::new(ReplyState { handler });
+        // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+        let vt = unsafe { &*host.vtable() };
+        match (vt.register_event_listener)(
+            host.host_data(),
+            AbiStr::from(event_name),
+            role,
+            listener_options_to_abi_flags(opts),
+            codecs,
+            state,
+            trampoline,
+        ) {
+            AbiOutcome::Ok(reg_id) => Ok(EventSubscription {
+                backend: EventSubscriptionBackend::Stabby {
+                    host: host.clone(),
+                    reg_id: crate::sync_lock::FastMutex::new(Some(reg_id)),
+                },
+            }),
+            AbiOutcome::Err(e) => Err(EventError::from_abi_error(event_name, e)),
+            AbiOutcome::Panicked(diag) => Err(EventError::new(format!(
+                "host register_event_listener panicked: {}",
+                diag.as_str()
+            ))),
+        }
+    }
+
+    fn register_wasm_reply_listener(
+        &self,
+        resource: &WasmContextResource,
+        runtime: &Arc<WasmPluginRuntime>,
+        event_name: &str,
+        role: WasmEventRole,
+        codecs: CodecMask,
+        opts: crate::event::ListenerOptions,
+        handler: Arc<
+            dyn Fn(WireCodec, AbiBytes) -> BoxFuture<'static, PluginResult<Option<(WireCodec, AbiBytes)>>>
+                + Send
+                + Sync,
+        >,
+    ) -> Result<EventSubscription, EventError> {
+        let cb_id = runtime.register_event(Arc::new(move |_name, codec, payload| {
+            handler(codec, payload)
+        }));
+        match resource.ops().subscribe_event(
+            event_name,
+            role,
+            codecs,
+            cb_id,
+            listener_options_to_wasm_flags(opts),
+        ) {
+            Ok(reg) => {
+                runtime.attach_event_registration(cb_id, reg);
+                Ok(EventSubscription {
+                    backend: EventSubscriptionBackend::Wasm {
+                        runtime: Arc::clone(runtime),
+                        cb_id: crate::sync_lock::FastMutex::new(Some(cb_id)),
+                    },
+                })
+            }
+            Err(e) => {
+                runtime.unregister_event(cb_id);
+                Err(EventError::from_plugin_error(event_name, e))
+            }
+        }
     }
 
     fn register_raw_observer<F>(
         &self,
         event_name: &str,
         codecs: CodecMask,
+        opts: crate::event::ListenerOptions,
         handler: F,
     ) -> Result<EventSubscription, EventError>
     where
@@ -2530,7 +3174,7 @@ impl Context {
                                 }
                             },
                         ),
-                        crate::ListenerOptions::default(),
+                        opts.into(),
                     )
                     .map_err(|e| EventError::new(e.to_string()))?;
                 Ok(EventSubscription {
@@ -2541,106 +3185,44 @@ impl Context {
             }
             #[cfg(not(target_arch = "wasm32"))]
             ContextBackend::Stabby(host) => {
-                if host.is_null() {
-                    return Err(EventError::new("null AbiHostContext"));
-                }
-                struct ObsState {
-                    handler: Arc<
-                        dyn Fn(WireCodec, AbiBytes) -> BoxFuture<'static, PluginResult<()>>
-                            + Send
-                            + Sync,
-                    >,
-                }
-                extern "C" fn trampoline(
-                    state: *mut core::ffi::c_void,
-                    codec: WireCodec,
-                    payload: AbiBytes,
-                    _next: cordis_plugin_abi::stabby_v1::AbiAroundNext,
-                ) -> cordis_plugin_abi::future::AbiFuture<cordis_plugin_abi::stabby_v1::stabby::option::Option<AbiEnvelope>>
-                {
-                    if state.is_null() {
-                        return cordis_plugin_abi::future::AbiFuture::err(cordis_plugin_abi::v1::AbiError::invalid_arg(
-                            "null event observer state",
-                        ));
-                    }
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        // SAFETY: Non-null `state` was constructed via `AbiOwnedPtr::new(ObsState { .. })`.
-                        let st = unsafe { &*(state as *const ObsState) };
-                        let fut = (st.handler)(codec, payload);
-                        cordis_plugin_abi::future::AbiFuture::new(async move {
-                            match fut.await {
-                                Ok(()) => AbiOutcome::Ok(
-                                    cordis_plugin_abi::stabby_v1::stabby::option::Option::None(),
-                                ),
-                                Err(e) => AbiOutcome::Err(e.to_abi_error()),
-                            }
-                        })
-                    })) {
-                        Ok(fut) => fut,
-                        Err(payload) => cordis_plugin_abi::future::AbiFuture::panicked(
-                            cordis_plugin_abi::future::normalize_and_drop_panic(payload),
-                        ),
-                    }
-                }
-                let state = AbiOwnedPtr::new(ObsState {
-                    handler: Arc::new(handler),
-                });
-                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
-                let vt = unsafe { &*host.vtable() };
-                match (vt.register_event_listener)(
-                    host.host_data(),
-                    AbiStr::from(event_name),
+                let handler = Arc::new(handler);
+                self.register_stabby_reply_listener(
+                    host,
+                    event_name,
                     cordis_plugin_abi::c_abi_v1::ROLE_OBSERVER,
-                    0,
                     codecs,
-                    state,
-                    trampoline,
-                ) {
-                    AbiOutcome::Ok(reg_id) => Ok(EventSubscription {
-                        backend: EventSubscriptionBackend::Stabby { host: host.clone(), reg_id: crate::sync_lock::FastMutex::new(Some(reg_id)) },
+                    opts,
+                    Arc::new(move |codec, payload| {
+                        let handler = Arc::clone(&handler);
+                        Box::pin(async move {
+                            handler(codec, payload).await?;
+                            Ok(None)
+                        })
                     }),
-                    AbiOutcome::Err(e) => Err(EventError::new(e.message.as_str())),
-                    AbiOutcome::Panicked(diag) => Err(EventError::new(format!(
-                        "host register_event_listener panicked: {}",
-                        diag.as_str()
-                    ))),
-                }
+                )
             }
             ContextBackend::Wasm { resource, runtime } => {
                 let handler = Arc::new(handler);
-                let cb_id = runtime.register_event(Arc::new(move |_name, codec, payload| {
-                    let handler = Arc::clone(&handler);
-                    Box::pin(async move {
-                        handler(codec, payload).await?;
-                        Ok(None)
-                    })
-                }));
-                match resource.ops().subscribe_event(
+                self.register_wasm_reply_listener(
+                    resource,
+                    runtime,
                     event_name,
                     WasmEventRole::Observer,
                     codecs,
-                    cb_id,
-                    WasmListenerFlags::default(),
-                ) {
-                    Ok(reg) => {
-                        runtime.attach_event_registration(cb_id, reg);
-                        Ok(EventSubscription {
-                            backend: EventSubscriptionBackend::Wasm {
-                                runtime: Arc::clone(runtime),
-                                cb_id: crate::sync_lock::FastMutex::new(Some(cb_id)),
-                            },
+                    opts,
+                    Arc::new(move |codec, payload| {
+                        let handler = Arc::clone(&handler);
+                        Box::pin(async move {
+                            handler(codec, payload).await?;
+                            Ok(None)
                         })
-                    }
-                    Err(e) => {
-                        runtime.unregister_event(cb_id);
-                        Err(EventError::new(e.to_string()))
-                    }
-                }
+                    }),
+                )
             }
         }
     }
 
-    /// Registers a prefix-matched raw wire event listener (`prefix`, e.g. `"ns/"`)
+    /// Registers a prefix-matched raw wire event observer (`prefix`, e.g. `"ns/"`)
     /// across Static and Stabby contexts.
     ///
     /// Receives `(matched_event_name, codec, payload, origin_tag)`.
@@ -2654,9 +3236,37 @@ impl Context {
         F: Fn(String, WireCodec, AbiBytes, Option<u64>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = PluginResult<()>> + Send + 'static,
     {
+        let handler = Arc::new(handler);
+        self.on_wire_prefix_query(
+            prefix,
+            codecs,
+            crate::event::ListenerOptions::default(),
+            move |name, codec, payload, origin| {
+                let handler = Arc::clone(&handler);
+                async move {
+                    handler(name, codec, payload, origin).await?;
+                    Ok(None)
+                }
+            },
+        )
+    }
+
+    /// Registers a prefix-matched raw wire event listener supporting query/waterfall
+    /// responses (`Ok(Some((codec, bytes)))`) and explicit [`crate::event::ListenerOptions`].
+    pub fn on_wire_prefix_query<F, Fut>(
+        &self,
+        prefix: &str,
+        codecs: CodecMask,
+        opts: crate::event::ListenerOptions,
+        handler: F,
+    ) -> Result<EventSubscription, EventError>
+    where
+        F: Fn(String, WireCodec, AbiBytes, Option<u64>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = PluginResult<Option<(WireCodec, AbiBytes)>>> + Send + 'static,
+    {
         if codecs.is_empty() {
             return Err(EventError::new(
-                "on_wire_prefix requires a non-empty CodecMask",
+                "on_wire_prefix_query requires a non-empty CodecMask",
             ));
         }
         match &self.backend {
@@ -2679,13 +3289,23 @@ impl Context {
                                     )
                                 })?;
                                 let bytes = AbiBytes::from_slice(payload.bytes.as_slice());
-                                handler(name, codec, bytes, origin).await?;
-                                Ok::<Option<cordis_core::event::OpaqueWirePayload>, PluginError>(
-                                    None,
-                                )
+                                match handler(name, codec, bytes, origin).await? {
+                                    Some((out_codec, out_bytes)) => {
+                                        Ok::<Option<cordis_core::event::OpaqueWirePayload>, PluginError>(
+                                            Some(cordis_core::event::OpaqueWirePayload {
+                                                codec: cordis_core::WireCodecId::from(out_codec),
+                                                bytes: cordis_core::event::WireBytes::Shared(
+                                                    Arc::from(out_bytes.as_slice()),
+                                                ),
+                                                origin_tag: origin,
+                                            }),
+                                        )
+                                    }
+                                    None => Ok(None),
+                                }
                             }
                         },
-                        crate::ListenerOptions::default(),
+                        opts.into(),
                     )
                     .map_err(|e| EventError::new(e.to_string()))?;
                 Ok(EventSubscription {
@@ -2700,7 +3320,12 @@ impl Context {
                     return Err(EventError::new("null AbiHostContext"));
                 }
                 type PrefixFn = Arc<
-                    dyn Fn(String, WireCodec, AbiBytes, Option<u64>) -> BoxFuture<'static, PluginResult<()>>
+                    dyn Fn(
+                            String,
+                            WireCodec,
+                            AbiBytes,
+                            Option<u64>,
+                        ) -> BoxFuture<'static, PluginResult<Option<(WireCodec, AbiBytes)>>>
                         + Send
                         + Sync,
                 >;
@@ -2712,20 +3337,30 @@ impl Context {
                     event_name: AbiStr,
                     codec: WireCodec,
                     payload: AbiBytes,
-                ) -> cordis_plugin_abi::future::AbiFuture<cordis_plugin_abi::stabby_v1::stabby::option::Option<AbiEnvelope>>
-                {
+                    origin_tag: cordis_plugin_abi::stabby_v1::stabby::option::Option<u64>,
+                ) -> cordis_plugin_abi::future::AbiFuture<
+                    cordis_plugin_abi::stabby_v1::stabby::option::Option<AbiEnvelope>,
+                > {
                     if state.is_null() {
-                        return cordis_plugin_abi::future::AbiFuture::err(cordis_plugin_abi::v1::AbiError::invalid_arg(
-                            "null prefix listener state",
-                        ));
+                        return cordis_plugin_abi::future::AbiFuture::err(
+                            cordis_plugin_abi::v1::AbiError::invalid_arg(
+                                "null prefix listener state",
+                            ),
+                        );
                     }
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         // SAFETY: Non-null `state` was constructed via `AbiOwnedPtr::new(PrefixState { .. })`.
                         let st = unsafe { &*(state as *const PrefixState) };
-                        let fut = (st.handler)(event_name.as_str().to_owned(), codec, payload, None);
+                        let origin: Option<u64> = origin_tag.into();
+                        let fut = (st.handler)(event_name.as_str().to_owned(), codec, payload, origin);
                         cordis_plugin_abi::future::AbiFuture::new(async move {
                             match fut.await {
-                                Ok(()) => AbiOutcome::Ok(
+                                Ok(Some((out_codec, out_bytes))) => AbiOutcome::Ok(
+                                    cordis_plugin_abi::stabby_v1::stabby::option::Option::Some(
+                                        AbiEnvelope::new(out_codec, out_bytes),
+                                    ),
+                                ),
+                                Ok(None) => AbiOutcome::Ok(
                                     cordis_plugin_abi::stabby_v1::stabby::option::Option::None(),
                                 ),
                                 Err(e) => AbiOutcome::Err(e.to_abi_error()),
@@ -2748,15 +3383,18 @@ impl Context {
                 match (vt.on_wire_prefix)(
                     host.host_data(),
                     AbiStr::from(prefix),
-                    0,
+                    listener_options_to_abi_flags(opts),
                     codecs,
                     state,
                     trampoline,
                 ) {
                     AbiOutcome::Ok(reg_id) => Ok(EventSubscription {
-                        backend: EventSubscriptionBackend::Stabby { host: host.clone(), reg_id: crate::sync_lock::FastMutex::new(Some(reg_id)) },
+                        backend: EventSubscriptionBackend::Stabby {
+                            host: host.clone(),
+                            reg_id: crate::sync_lock::FastMutex::new(Some(reg_id)),
+                        },
                     }),
-                    AbiOutcome::Err(e) => Err(EventError::new(e.message.as_str())),
+                    AbiOutcome::Err(e) => Err(EventError::from_abi_error(prefix, e)),
                     AbiOutcome::Panicked(diag) => Err(EventError::new(format!(
                         "host on_wire_prefix panicked: {}",
                         diag.as_str()
@@ -2766,6 +3404,325 @@ impl Context {
             ContextBackend::Wasm { .. } => Err(EventError::new(
                 "on_wire_prefix is not supported on Wasm contexts",
             )),
+        }
+    }
+
+    /// Injects a pre-encoded raw wire event frame directly across Static,
+    /// Stabby, and Wasm contexts without re-encoding (for remoting bridges).
+    pub async fn emit_wire_raw(
+        &self,
+        event_name: &str,
+        routing: Routing,
+        codec: WireCodec,
+        payload: AbiBytes,
+        origin_tag: Option<u64>,
+    ) -> Result<(), EventError> {
+        let scoped = routing.is_scoped();
+        match &self.backend {
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            ContextBackend::Static(ctx) => {
+                let wire = cordis_core::event::OpaqueWirePayload {
+                    codec: cordis_core::WireCodecId::from(codec),
+                    bytes: cordis_core::event::WireBytes::Shared(Arc::from(payload.as_slice())),
+                    origin_tag,
+                };
+                ctx.emit_wire(event_name, routing.to_core_routing()?, wire)
+                    .await
+                    .map_err(|e| EventError::new(e.to_string()))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ContextBackend::Stabby(host) => {
+                if host.is_null() {
+                    return Err(EventError::new("null AbiHostContext"));
+                }
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.emit_event)(
+                    host.host_data(),
+                    AbiStr::from(event_name),
+                    scoped,
+                    codec,
+                    payload,
+                    origin_tag.into(),
+                )
+                .await
+                {
+                    AbiOutcome::Ok(()) => Ok(()),
+                    AbiOutcome::Err(e) => Err(EventError::from_abi_error(event_name, e)),
+                    AbiOutcome::Panicked(diag) => Err(EventError::new(format!(
+                        "host emit_event panicked: {}",
+                        diag.as_str()
+                    ))),
+                }
+            }
+            ContextBackend::Wasm { resource, .. } => resource
+                .ops()
+                .emit_event(event_name, scoped, codec, payload, origin_tag)
+                .map_err(|e| EventError::from_plugin_error(event_name, e)),
+        }
+    }
+
+    /// Queries responders with a pre-encoded raw wire event frame directly
+    /// across Static, Stabby, and Wasm contexts.
+    pub async fn query_wire_raw(
+        &self,
+        event_name: &str,
+        routing: Routing,
+        codec: WireCodec,
+        payload: AbiBytes,
+        origin_tag: Option<u64>,
+    ) -> Result<QueryOutcome<(WireCodec, AbiBytes)>, EventError> {
+        let scoped = routing.is_scoped();
+        match &self.backend {
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            ContextBackend::Static(ctx) => {
+                let wire = cordis_core::event::OpaqueWirePayload {
+                    codec: cordis_core::WireCodecId::from(codec),
+                    bytes: cordis_core::event::WireBytes::Shared(Arc::from(payload.as_slice())),
+                    origin_tag,
+                };
+                match ctx
+                    .query_wire(event_name, routing.to_core_routing()?, wire)
+                    .await
+                    .map_err(|e| EventError::new(e.to_string()))?
+                {
+                    QueryOutcome::Answer(resp) => {
+                        let out_codec = WireCodec::try_from(resp.codec)
+                            .map_err(|_| EventError::new("invalid response wire codec"))?;
+                        Ok(QueryOutcome::Answer((
+                            out_codec,
+                            AbiBytes::from_slice(resp.bytes.as_slice()),
+                        )))
+                    }
+                    QueryOutcome::Miss => Ok(QueryOutcome::Miss),
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ContextBackend::Stabby(host) => {
+                if host.is_null() {
+                    return Err(EventError::new("null AbiHostContext"));
+                }
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.query_event)(
+                    host.host_data(),
+                    AbiStr::from(event_name),
+                    scoped,
+                    codec,
+                    payload,
+                    origin_tag.into(),
+                )
+                .await
+                {
+                    AbiOutcome::Ok(opt) => match Option::<AbiEnvelope>::from(opt) {
+                        Some(env) => Ok(QueryOutcome::Answer((env.codec, env.payload))),
+                        None => Ok(QueryOutcome::Miss),
+                    },
+                    AbiOutcome::Err(e) => Err(EventError::from_abi_error(event_name, e)),
+                    AbiOutcome::Panicked(diag) => Err(EventError::new(format!(
+                        "host query_event panicked: {}",
+                        diag.as_str()
+                    ))),
+                }
+            }
+            ContextBackend::Wasm { resource, .. } => match resource
+                .ops()
+                .query_event(event_name, scoped, codec, payload, origin_tag)
+                .map_err(|e| EventError::from_plugin_error(event_name, e))?
+            {
+                Some(pair) => Ok(QueryOutcome::Answer(pair)),
+                None => Ok(QueryOutcome::Miss),
+            },
+        }
+    }
+
+    /// Runs a waterfall pipeline with a pre-encoded raw wire event frame
+    /// directly across Static, Stabby, and Wasm contexts.
+    pub async fn waterfall_wire_raw(
+        &self,
+        event_name: &str,
+        routing: Routing,
+        codec: WireCodec,
+        payload: AbiBytes,
+        origin_tag: Option<u64>,
+    ) -> Result<(WireCodec, AbiBytes), EventError> {
+        let scoped = routing.is_scoped();
+        match &self.backend {
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            ContextBackend::Static(ctx) => {
+                let wire = cordis_core::event::OpaqueWirePayload {
+                    codec: cordis_core::WireCodecId::from(codec),
+                    bytes: cordis_core::event::WireBytes::Shared(Arc::from(payload.as_slice())),
+                    origin_tag,
+                };
+                let out = ctx
+                    .waterfall_wire(event_name, routing.to_core_routing()?, wire, |w| async move {
+                        Ok::<_, std::convert::Infallible>(w)
+                    })
+                    .await
+                    .map_err(|e| EventError::new(e.to_string()))?;
+                let out_codec = WireCodec::try_from(out.codec)
+                    .map_err(|_| EventError::new("invalid waterfall wire codec"))?;
+                Ok((out_codec, AbiBytes::from_slice(out.bytes.as_slice())))
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ContextBackend::Stabby(host) => {
+                if host.is_null() {
+                    return Err(EventError::new("null AbiHostContext"));
+                }
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.waterfall_event)(
+                    host.host_data(),
+                    AbiStr::from(event_name),
+                    scoped,
+                    codec,
+                    payload,
+                    origin_tag.into(),
+                )
+                .await
+                {
+                    AbiOutcome::Ok(env) => Ok((env.codec, env.payload)),
+                    AbiOutcome::Err(e) => Err(EventError::from_abi_error(event_name, e)),
+                    AbiOutcome::Panicked(diag) => Err(EventError::new(format!(
+                        "host waterfall_event panicked: {}",
+                        diag.as_str()
+                    ))),
+                }
+            }
+            ContextBackend::Wasm { resource, .. } => resource
+                .ops()
+                .waterfall_event(event_name, scoped, codec, payload, origin_tag)
+                .map_err(|e| EventError::from_plugin_error(event_name, e)),
+        }
+    }
+
+    /// Invokes a dynamically named portable service directly with a raw
+    /// `(codec, payload)` frame across Static, Stabby, and Wasm contexts.
+    pub async fn call_dynamic_portable(
+        &self,
+        service_name: &str,
+        method: &str,
+        codec: WireCodec,
+        payload: AbiBytes,
+    ) -> Result<(WireCodec, AbiBytes), ServiceError> {
+        match &self.backend {
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            ContextBackend::Static(ctx) => {
+                let bridge = ctx
+                    .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                    .map_err(|e| ServiceError::new(e.to_string()))?;
+                match bridge
+                    .ops()
+                    .call_portable(
+                        ctx,
+                        service_name,
+                        ContractFingerprint(0),
+                        codec,
+                        method,
+                        payload,
+                    )
+                    .await
+                {
+                    AbiOutcome::Ok(env) => Ok((env.codec, env.payload)),
+                    AbiOutcome::Err(e) => Err(ServiceError::from_abi_error(service_name, e)),
+                    AbiOutcome::Panicked(diag) => Err(ServiceError::new(format!(
+                        "portable service panicked: {}",
+                        diag.as_str()
+                    ))),
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            ContextBackend::Stabby(host) => {
+                if host.is_null() {
+                    return Err(ServiceError::new("null AbiHostContext"));
+                }
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                match (vt.call_portable_service)(
+                    host.host_data(),
+                    AbiStr::from(service_name),
+                    ContractFingerprint(0),
+                    codec,
+                    AbiStr::from(method),
+                    payload,
+                )
+                .await
+                {
+                    AbiOutcome::Ok(env) => Ok((env.codec, env.payload)),
+                    AbiOutcome::Err(e) => Err(ServiceError::from_abi_error(service_name, e)),
+                    AbiOutcome::Panicked(diag) => Err(ServiceError::new(format!(
+                        "host call_portable_service panicked: {}",
+                        diag.as_str()
+                    ))),
+                }
+            }
+            ContextBackend::Wasm { resource, .. } => resource
+                .ops()
+                .call_service(service_name, ContractFingerprint(0), codec, method, payload)
+                .map_err(|e| ServiceError::from_plugin_error(service_name, e)),
+        }
+    }
+
+    /// Queries the advertised [`CodecMask`] of a published portable service.
+    #[must_use]
+    pub fn portable_service_codec_mask(&self, service_name: &str) -> CodecMask {
+        match &self.backend {
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            ContextBackend::Static(ctx) => ctx
+                .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                .map(|bridge| bridge.ops().portable_service_codec_mask(ctx, service_name))
+                .unwrap_or(CodecMask::EMPTY),
+            #[cfg(not(target_arch = "wasm32"))]
+            ContextBackend::Stabby(host) => {
+                if host.is_null() {
+                    return CodecMask::EMPTY;
+                }
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                (vt.portable_service_codec_mask)(host.host_data(), AbiStr::from(service_name))
+            }
+            ContextBackend::Wasm { resource, .. } => {
+                let mut bits = 0u8;
+                for c in [
+                    WireCodec::Json,
+                    WireCodec::Cbor,
+                    WireCodec::Rkyv,
+                    WireCodec::Postcard,
+                ] {
+                    if resource
+                        .ops()
+                        .negotiate_service_codec(service_name, ContractFingerprint(0), &[c])
+                        .is_ok()
+                    {
+                        bits |= CodecMask::from_codec(c).bits();
+                    }
+                }
+                CodecMask::from_bits(bits).unwrap_or(CodecMask::EMPTY)
+            }
+        }
+    }
+
+    /// Queries the intersection [`CodecMask`] supported by wire listeners
+    /// subscribed to `event_name`.
+    #[must_use]
+    pub fn event_wire_codec_mask(&self, event_name: &str) -> CodecMask {
+        match &self.backend {
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            ContextBackend::Static(ctx) => CodecMask::from_bits(
+                ctx.event_wire_codec_mask(event_name).bits() & CodecMask::ALL.bits(),
+            )
+            .unwrap_or(CodecMask::EMPTY),
+            #[cfg(not(target_arch = "wasm32"))]
+            ContextBackend::Stabby(host) => {
+                if host.is_null() {
+                    return CodecMask::EMPTY;
+                }
+                // SAFETY: Non-null `host.vtable()` points to a valid `'static` `AbiHostVtable`.
+                let vt = unsafe { &*host.vtable() };
+                (vt.event_codec_mask)(host.host_data(), AbiStr::from(event_name))
+            }
+            ContextBackend::Wasm { .. } => CodecMask::ALL,
         }
     }
 

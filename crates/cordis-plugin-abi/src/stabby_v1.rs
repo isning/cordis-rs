@@ -337,6 +337,7 @@ pub type WirePrefixCallbackFn = extern "C" fn(
     event_name: AbiStr,
     codec: WireCodec,
     payload: AbiBytes,
+    origin_tag: StabbyOption<u64>,
 ) -> AbiFuture<StabbyOption<AbiEnvelope>>;
 
 /// Host-provided vtable passed to a `stabby` `cdylib` plugin via [`AbiHostContext`].

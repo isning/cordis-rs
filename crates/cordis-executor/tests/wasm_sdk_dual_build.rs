@@ -176,10 +176,11 @@ async fn unmodified_plugin_exposes_static_stabby_and_wasm_component_backends() {
     // 3. Static `cordis_core::Plugin` works identically
     let root = CoreContext::new();
     let handle = root
-        .spawn(PreparedPlugin::from_input(
-            dual_provider,
-            ProviderCfg { factor: 2 },
-        ))
+        .spawn(
+            dual_provider
+                .prepare_plugin(ProviderCfg { factor: 2 })
+                .expect("prepare dual_provider"),
+        )
         .await
         .expect("static spawn");
     assert_eq!(handle.state(), FiberState::Active);

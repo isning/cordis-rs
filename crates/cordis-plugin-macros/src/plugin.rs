@@ -307,7 +307,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
 
             impl #sdk::__private::cordis_core::Plugin for #struct_ident {
                 type Config = #cfg_ty;
-                type Input = #cfg_ty;
+                type Input = #sdk::__private::parking_lot::Mutex<::core::option::Option<#cfg_ty>>;
                 type PrepareError = #sdk::ConfigError;
                 type ApplyError = #sdk::PluginError;
 
@@ -329,7 +329,10 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                     &self,
                     config: Self::Config,
                 ) -> ::core::result::Result<Self::Input, Self::PrepareError> {
-                    <Self as #sdk::CordisPluginEntry>::prepare(config)
+                    let prepared = <Self as #sdk::CordisPluginEntry>::prepare(config)?;
+                    ::core::result::Result::Ok(
+                        #sdk::__private::parking_lot::Mutex::new(::core::option::Option::Some(prepared)),
+                    )
                 }
 
                 fn apply(
@@ -339,8 +342,10 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                 ) -> impl ::core::future::Future<
                     Output = ::core::result::Result<(), Self::ApplyError>,
                 > + ::core::marker::Send {
-                    let prepared = ::core::clone::Clone::clone(input);
+                    use #sdk::__private::StaticConfigFallback as _;
+                    let prepared = (#sdk::__private::StaticConfigCloner::<#cfg_ty>::new()).acquire(input);
                     async move {
+                        let prepared = prepared?;
                         let sdk_ctx = #sdk::Context::from_core(ctx);
                         <Self as #sdk::CordisPluginEntry>::apply(sdk_ctx, prepared).await
                     }

@@ -21,6 +21,7 @@ pub mod permissions;
 pub mod portable_codec;
 pub mod stream;
 pub mod wasm_host;
+pub mod wit_guest;
 
 /// Heap-allocated `Send` future type alias used across SDK traits and macros.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -31,7 +32,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub use config::{JsonSchemaType, PluginConfig};
 pub use context::{
-    Context, CordisService, DynamicServiceHandle, EventSubscription, ScopeHandle,
+    Context, CordisService, DynamicServiceHandle, EventSubscription, PortableNext, ScopeHandle,
     ServicePublicationHandle, ServiceRealmHandle, TaskHandle,
 };
 pub use entry::{CordisPluginEntry, WasmGuestPlugin};
@@ -46,7 +47,7 @@ pub use permissions::{
     validate_relative_locales_path, with_caller_context, with_container_dirs,
 };
 pub use portable_codec::{
-    AbiBytesWriter, PortableDispatch, PortableRkyvSerializer, PortableTransport,
+    AbiBytesWriter, AlignedBytes, PortableDispatch, PortableRkyvSerializer, PortableTransport,
     PortableTransportExt, WireResult, decode_archived, decode_portable, encode_portable,
 };
 pub use stream::{CordisStreamRx, CordisStreamTx, DisarmEffectOnDrop};
@@ -237,10 +238,11 @@ pub mod __private {
 /// Convenient prelude for plugin authors.
 pub mod prelude {
     pub use crate::{
-        AbiBytes, AbiSlice, AbiStr, ArchivedView, BoxFuture, CodecMask, ConfigError, Context,
-        ContractFingerprint, CordisFfiTransfer, CordisPluginEntry, CordisService, CordisStreamRx,
-        CordisStreamTx, Event, EventError, JsonSchemaType, ListenerOptions, PluginConfig,
-        PluginError, PluginResult, QueryOutcome, Routing, ScopeHandle, ServiceError,
+        AbiBytes, AbiSlice, AbiStr, AlignedBytes, ArchivedView, BoxFuture, CodecMask, ConfigError,
+        Context, ContractFingerprint, CordisFfiTransfer, CordisPluginEntry, CordisService,
+        CordisStreamRx, CordisStreamTx, Event, EventError, JsonSchemaType, ListenerOptions,
+        PluginConfig, PluginError, PluginResult, PortableNext, QueryOutcome, Routing, ScopeHandle,
+        ServiceError,
         ServicePublicationHandle, ServiceRealmHandle, ServiceReturn, TaskHandle, WireCodec,
         cordis_data, cordis_plugin, cordis_require_permission, cordis_service, export_plugin,
     };

@@ -874,3 +874,248 @@ where
         decode_portable::<WireResult<T, PluginError>>(codec, bytes)
     }
 }
+
+/// 16-byte aligned binary payload DTO wrapper backed by [`AbiBytes`] (`#19`).
+///
+/// Implements `serde::{Serialize, Deserialize}` and `rkyv::{Archive, Serialize, Deserialize}`
+/// so `#[cordis_data]` structs can embed zero-copy-aligned binary payloads cleanly.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct AlignedBytes(AbiBytes);
+
+impl AlignedBytes {
+    /// Empty 16-byte aligned buffer.
+    pub const EMPTY: Self = Self(AbiBytes::EMPTY);
+
+    /// Wraps an existing [`AbiBytes`].
+    #[must_use]
+    pub const fn new(bytes: AbiBytes) -> Self {
+        Self(bytes)
+    }
+
+    /// Copies a byte slice into a 16-byte aligned [`AbiBytes`] buffer.
+    #[must_use]
+    pub fn from_slice(bytes: &[u8]) -> Self {
+        Self(AbiBytes::from_slice(bytes))
+    }
+
+    /// Returns a reference to the inner [`AbiBytes`].
+    #[must_use]
+    pub const fn as_abi_bytes(&self) -> &AbiBytes {
+        &self.0
+    }
+
+    /// Unwraps the inner [`AbiBytes`].
+    #[must_use]
+    pub fn into_abi_bytes(self) -> AbiBytes {
+        self.0
+    }
+}
+
+impl core::ops::Deref for AlignedBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for AlignedBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl From<AbiBytes> for AlignedBytes {
+    #[inline]
+    fn from(bytes: AbiBytes) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<Vec<u8>> for AlignedBytes {
+    #[inline]
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(AbiBytes::from_vec(bytes))
+    }
+}
+
+impl From<AlignedBytes> for AbiBytes {
+    #[inline]
+    fn from(bytes: AlignedBytes) -> Self {
+        bytes.0
+    }
+}
+
+impl Serialize for AlignedBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.0.as_slice())
+    }
+}
+
+impl<'de> Deserialize<'de> for AlignedBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct AlignedBytesVisitor;
+        impl<'de> serde::de::Visitor<'de> for AlignedBytesVisitor {
+            type Value = AlignedBytes;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a byte buffer")
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(AlignedBytes::from_slice(v))
+            }
+
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(AlignedBytes::from(v))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(AlignedBytes::from(out))
+            }
+        }
+        deserializer.deserialize_byte_buf(AlignedBytesVisitor)
+    }
+}
+
+impl Archive for AlignedBytes {
+    type Archived = rkyv::vec::ArchivedVec<u8>;
+    type Resolver = rkyv::vec::VecResolver;
+
+    fn resolve(&self, resolver: Self::Resolver, out: rkyv::Place<Self::Archived>) {
+        rkyv::vec::ArchivedVec::resolve_from_slice(self.0.as_slice(), resolver, out);
+    }
+}
+
+impl<S> RkyvSerialize<S> for AlignedBytes
+where
+    S: rkyv::rancor::Fallible + rkyv::ser::Allocator + rkyv::ser::Writer + ?Sized,
+{
+    fn serialize(&self, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+        rkyv::vec::ArchivedVec::serialize_from_slice(self.0.as_slice(), serializer)
+    }
+}
+
+impl<D> RkyvDeserialize<AlignedBytes, D> for rkyv::vec::ArchivedVec<u8>
+where
+    D: rkyv::rancor::Fallible + ?Sized,
+{
+    fn deserialize(&self, _deserializer: &mut D) -> Result<AlignedBytes, D::Error> {
+        Ok(AlignedBytes::from_slice(self.as_slice()))
+    }
+}
+
+impl<A, T> PortableReturnEncoder<(A, crate::CordisStreamRx<T>)>
+where
+    A: Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
+    T: Send + 'static + Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
+{
+    pub fn encode_return(
+        &self,
+        ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        result: PluginResult<(A, crate::CordisStreamRx<T>)>,
+    ) -> PluginResult<AbiBytes> {
+        let wire: WireResult<(A, crate::AbiStreamRxHandle), PluginError> = match result {
+            Ok((meta, rx)) => WireResult::Ok((meta, rx.into_abi_with_ctx(ctx, codec)?)),
+            Err(err) => WireResult::Err(err),
+        };
+        encode_portable(codec, &wire)
+    }
+}
+
+impl<T, B> PortableReturnEncoder<(crate::CordisStreamRx<T>, B)>
+where
+    T: Send + 'static + Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
+    B: Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
+{
+    pub fn encode_return(
+        &self,
+        ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        result: PluginResult<(crate::CordisStreamRx<T>, B)>,
+    ) -> PluginResult<AbiBytes> {
+        let wire: WireResult<(crate::AbiStreamRxHandle, B), PluginError> = match result {
+            Ok((rx, meta)) => WireResult::Ok((rx.into_abi_with_ctx(ctx, codec)?, meta)),
+            Err(err) => WireResult::Err(err),
+        };
+        encode_portable(codec, &wire)
+    }
+}
+
+impl<A, T> PortableReturnDecoder<(A, crate::CordisStreamRx<T>)>
+where
+    A: for<'de> Deserialize<'de> + Archive,
+    A::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+        > + rkyv::Deserialize<A, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+    T: 'static,
+{
+    pub fn decode_return(
+        &self,
+        ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        bytes: &AbiBytes,
+    ) -> PluginResult<WireResult<(A, crate::CordisStreamRx<T>), PluginError>> {
+        match decode_portable::<WireResult<(A, crate::AbiStreamRxHandle), PluginError>>(
+            codec, bytes,
+        )? {
+            WireResult::Ok((meta, handle)) => {
+                let ctx = ctx.ok_or_else(|| {
+                    PluginError::with_status(
+                        AbiStatusCode::Unavailable,
+                        "cannot materialize CordisStreamRx without an active Context on PortableTransport",
+                    )
+                })?;
+                let rx = <crate::CordisStreamRx<T> as crate::CordisFfiTransfer>::from_abi(
+                    handle, ctx,
+                )?;
+                Ok(WireResult::Ok((meta, rx)))
+            }
+            WireResult::Err(err) => Ok(WireResult::Err(err)),
+        }
+    }
+}
+
+impl<T, B> PortableReturnDecoder<(crate::CordisStreamRx<T>, B)>
+where
+    T: 'static,
+    B: for<'de> Deserialize<'de> + Archive,
+    B::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+        > + rkyv::Deserialize<B, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+{
+    pub fn decode_return(
+        &self,
+        ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        bytes: &AbiBytes,
+    ) -> PluginResult<WireResult<(crate::CordisStreamRx<T>, B), PluginError>> {
+        match decode_portable::<WireResult<(crate::AbiStreamRxHandle, B), PluginError>>(
+            codec, bytes,
+        )? {
+            WireResult::Ok((handle, meta)) => {
+                let ctx = ctx.ok_or_else(|| {
+                    PluginError::with_status(
+                        AbiStatusCode::Unavailable,
+                        "cannot materialize CordisStreamRx without an active Context on PortableTransport",
+                    )
+                })?;
+                let rx = <crate::CordisStreamRx<T> as crate::CordisFfiTransfer>::from_abi(
+                    handle, ctx,
+                )?;
+                Ok(WireResult::Ok((rx, meta)))
+            }
+            WireResult::Err(err) => Ok(WireResult::Err(err)),
+        }
+    }
+}
