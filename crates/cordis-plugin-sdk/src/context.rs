@@ -102,7 +102,7 @@ fn provide_static_slot<S: CordisService + cordis_core::Service>(
             }),
             native_abi: None,
             portable: {
-                let (mask, state, dispatch) = build_portable_dispatch_parts(&svc_arc);
+                let (mask, state, dispatch) = build_portable_dispatch_parts(&svc_arc, Context::from_core(ctx.clone()));
                 dispatch.map(|dispatch| cordis_plugin_abi::core_bridge::PortableLaneSpec {
                     codec_mask: mask,
                     state,
@@ -525,6 +525,10 @@ impl PortableTransport for StaticBridgePortableTransport {
             )
         })
     }
+
+    fn host_context(&self) -> Option<Context> {
+        Some(Context::from_core(self.ctx.clone()))
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -595,6 +599,10 @@ impl PortableTransport for StabbyPortableTransport {
             )
         })
     }
+
+    fn host_context(&self) -> Option<Context> {
+        Some(Context::from_stabby(self.host.clone()))
+    }
 }
 
 struct WasmPortableTransport {
@@ -645,12 +653,14 @@ impl PortableTransport for WasmPortableTransport {
 #[cfg(not(target_arch = "wasm32"))]
 fn build_portable_dispatch_parts<S: CordisService>(
     svc_arc: &Arc<S>,
+    ctx: Context,
 ) -> (
     CodecMask,
     AbiOwnedPtr,
     Option<cordis_plugin_abi::stabby_v1::PortableDispatchFn>,
 ) {
     struct PortableState {
+        ctx: Context,
         dispatch: Arc<dyn PortableDispatch>,
     }
 
@@ -668,9 +678,12 @@ fn build_portable_dispatch_parts<S: CordisService>(
             }
             // SAFETY: `state` was allocated via `AbiOwnedPtr::new(PortableState { ... })`.
             let st = unsafe { &*(state as *const PortableState) };
-            let fut = st
-                .dispatch
-                .dispatch_portable(method.as_str().to_owned(), codec, payload);
+            let fut = st.dispatch.dispatch_portable_with_ctx(
+                Some(&st.ctx),
+                method.as_str().to_owned(),
+                codec,
+                payload,
+            );
             cordis_plugin_abi::future::AbiFuture::new(async move {
                 match fut.await {
                     Ok(bytes) => AbiOutcome::Ok(AbiEnvelope::new(codec, bytes)),
@@ -699,8 +712,17 @@ fn build_portable_dispatch_parts<S: CordisService>(
                 codec: WireCodec,
                 payload: AbiBytes,
             ) -> BoxFuture<'static, PluginResult<AbiBytes>> {
+                self.dispatch_portable_with_ctx(None, method, codec, payload)
+            }
+            fn dispatch_portable_with_ctx(
+                &self,
+                ctx: Option<&Context>,
+                method: String,
+                codec: WireCodec,
+                payload: AbiBytes,
+            ) -> BoxFuture<'static, PluginResult<AbiBytes>> {
                 match self.0.as_portable_dispatch() {
-                    Some(d) => d.dispatch_portable(method, codec, payload),
+                    Some(d) => d.dispatch_portable_with_ctx(ctx, method, codec, payload),
                     None => Box::pin(async {
                         Err(PluginError::with_status(
                             AbiStatusCode::Unavailable,
@@ -711,6 +733,7 @@ fn build_portable_dispatch_parts<S: CordisService>(
             }
         }
         let st = PortableState {
+            ctx,
             dispatch: Arc::new(ArcDispatch(Arc::clone(svc_arc))),
         };
         (mask, AbiOwnedPtr::new(st), Some(dispatch_trampoline as _))
@@ -729,7 +752,7 @@ fn publish_stabby_service<S: CordisService>(
     }
 
     let svc_arc = Arc::new(service);
-    let (portable_mask, portable_state, portable_fn) = build_portable_dispatch_parts(&svc_arc);
+    let (portable_mask, portable_state, portable_fn) = build_portable_dispatch_parts(&svc_arc, Context::from_stabby(host.clone()));
 
     if portable_fn.is_none() {
         return Err(ServiceError::new(format!(
@@ -790,9 +813,10 @@ fn publish_wasm_service<S: CordisService>(
         )));
     }
     let handler_arc = Arc::clone(&svc_arc);
+    let wasm_ctx = Context::from_wasm(resource.clone(), Arc::clone(runtime));
     let cb_id = runtime.register_service(Arc::new(move |method, codec, payload| {
         match handler_arc.as_portable_dispatch() {
-            Some(d) => d.dispatch_portable(method, codec, payload),
+            Some(d) => d.dispatch_portable_with_ctx(Some(&wasm_ctx), method, codec, payload),
             None => Box::pin(async {
                 Err(PluginError::with_status(
                     AbiStatusCode::Unavailable,
@@ -993,6 +1017,14 @@ impl Context {
     pub fn from_core(ctx: cordis_core::Context) -> Self {
         Self {
             backend: ContextBackend::Static(ctx),
+        }
+    }
+
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    pub(crate) fn core_context(&self) -> Option<&cordis_core::Context> {
+        match &self.backend {
+            ContextBackend::Static(ctx) => Some(ctx),
+            _ => None,
         }
     }
 

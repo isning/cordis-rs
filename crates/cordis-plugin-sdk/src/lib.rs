@@ -101,6 +101,7 @@ macro_rules! __cordis_if_host_static {
 
 #[doc(hidden)]
 pub mod __private {
+    pub use crate::portable_codec::{PortableReturnDecoder, PortableReturnDecoderFallback, PortableReturnEncoder, PortableReturnEncoderFallback};
     pub use crate::__cordis_if_host_static as if_host_static;
     #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
     pub use cordis_core;

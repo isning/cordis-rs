@@ -335,12 +335,13 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                         .await;
                         match __cordis_resp_bytes {
                             ::core::result::Result::Ok((__cordis_codec, __cordis_bytes)) => {
-                                match #sdk::portable_codec::decode_portable::<
-                                    #sdk::portable_codec::WireResult<
-                                        <#ret_type as #sdk::ServiceReturn>::Ok,
-                                        #sdk::PluginError,
-                                    >,
-                                >(__cordis_codec, &__cordis_bytes) {
+                                use #sdk::__private::PortableReturnDecoderFallback as _;
+                                let __cordis_ctx = __cordis_transport.host_context();
+                                match (&#sdk::__private::PortableReturnDecoder::<
+                                    <#ret_type as #sdk::ServiceReturn>::Ok,
+                                >::new())
+                                .decode_return(__cordis_ctx.as_ref(), __cordis_codec, &__cordis_bytes)
+                                {
                                     ::core::result::Result::Ok(
                                         #sdk::portable_codec::WireResult::Ok(__cordis_val),
                                     ) => <#ret_type as #sdk::ServiceReturn>::from_ok(__cordis_val),
@@ -410,18 +411,15 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                     let (#(#pos_idents,)*): (#(#arg_types,)*) =
                         #sdk::portable_codec::decode_portable(codec, &payload)?;
                     let __cordis_raw = inner.#ident(#(#pos_idents),*).await;
-                    let __cordis_wire: #sdk::portable_codec::WireResult<
+                    use #sdk::__private::PortableReturnEncoderFallback as _;
+                    (&#sdk::__private::PortableReturnEncoder::<
                         <#ret_type as #sdk::ServiceReturn>::Ok,
-                        #sdk::PluginError,
-                    > = match <#ret_type as #sdk::ServiceReturn>::into_result(__cordis_raw) {
-                        ::core::result::Result::Ok(v) => {
-                            #sdk::portable_codec::WireResult::Ok(v)
-                        }
-                        ::core::result::Result::Err(e) => {
-                            #sdk::portable_codec::WireResult::Err(e)
-                        }
-                    };
-                    #sdk::portable_codec::encode_portable(codec, &__cordis_wire)
+                    >::new())
+                    .encode_return(
+                        __cordis_ctx.as_ref(),
+                        codec,
+                        <#ret_type as #sdk::ServiceReturn>::into_result(__cordis_raw),
+                    )
                 }
             }
         });
@@ -441,6 +439,20 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                     'static,
                     #sdk::PluginResult<#sdk::__private::cordis_plugin_abi::bytes::AbiBytes>,
                 > {
+                    self.dispatch_portable_with_ctx(::core::option::Option::None, method, codec, payload)
+                }
+
+                fn dispatch_portable_with_ctx(
+                    &self,
+                    __cordis_ctx: ::core::option::Option<&#sdk::Context>,
+                    method: ::std::string::String,
+                    codec: #sdk::__private::cordis_plugin_abi::v1::WireCodec,
+                    payload: #sdk::__private::cordis_plugin_abi::bytes::AbiBytes,
+                ) -> #sdk::BoxFuture<
+                    'static,
+                    #sdk::PluginResult<#sdk::__private::cordis_plugin_abi::bytes::AbiBytes>,
+                > {
+                    let __cordis_ctx = __cordis_ctx.cloned();
                     match &self.backend {
                         __Backend::Local(inner) => {
                             let inner = ::std::sync::Arc::clone(inner);

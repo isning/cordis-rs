@@ -337,6 +337,12 @@ impl<T> CordisStreamTx<T> {
 enum StreamRxBackend<T> {
     #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
     Native { queue: Arc<NativeBoundedQueue<T>> },
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    StaticBridged {
+        ctx: cordis_core::Context,
+        rx_handle: u64,
+        codec: WireCodec,
+    },
     #[cfg(not(target_arch = "wasm32"))]
     Stabby {
         host: cordis_plugin_abi::stabby_v1::AbiHostContext,
@@ -360,6 +366,14 @@ impl<T> Drop for CordisStreamRx<T> {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             StreamRxBackend::Native { queue } => {
                 queue.close();
+            }
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            StreamRxBackend::StaticBridged { ctx, rx_handle, .. } => {
+                if let Ok(bridge) =
+                    ctx.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                {
+                    let _ = bridge.ops().stream_close(ctx, *rx_handle);
+                }
             }
             #[cfg(not(target_arch = "wasm32"))]
             StreamRxBackend::Stabby {
@@ -399,6 +413,21 @@ impl<T> CordisStreamRx<T> {
         }
     }
 
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    pub(crate) fn from_static_bridged(
+        ctx: cordis_core::Context,
+        rx_handle: u64,
+        codec: WireCodec,
+    ) -> Self {
+        Self {
+            backend: StreamRxBackend::StaticBridged {
+                ctx,
+                rx_handle,
+                codec,
+            },
+        }
+    }
+
     pub(crate) fn from_wasm(resource: WasmStreamRxResource) -> Self {
         Self {
             backend: StreamRxBackend::Wasm { resource },
@@ -416,6 +445,26 @@ impl<T> CordisStreamRx<T> {
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             StreamRxBackend::Native { queue } => queue.recv().await,
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            StreamRxBackend::StaticBridged { ctx, rx_handle, .. } => {
+                let bridge = ctx
+                    .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                    .map_err(|e| PluginError::with_status(AbiStatusCode::Unavailable, e.to_string()))?;
+                match bridge.ops().stream_recv(ctx, *rx_handle).await {
+                    AbiOutcome::Ok(opt) => match Option::<cordis_plugin_abi::stabby_v1::AbiEnvelope>::from(opt) {
+                        Some(env) => {
+                            let val: T = decode_portable(env.codec, &env.payload)?;
+                            Ok(Some(val))
+                        }
+                        None => Ok(None),
+                    },
+                    AbiOutcome::Err(e) => Err(PluginError::from(e)),
+                    AbiOutcome::Panicked(diag) => Err(PluginError::new(format!(
+                        "host stream_recv panicked: {}",
+                        diag.as_str()
+                    ))),
+                }
+            }
             #[cfg(not(target_arch = "wasm32"))]
             StreamRxBackend::Stabby {
                 host, rx_handle, ..
@@ -481,6 +530,23 @@ impl<T> CordisStreamRx<T> {
                 }
                 None => Ok(None),
             },
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            StreamRxBackend::StaticBridged { ctx, rx_handle, .. } => {
+                let bridge = ctx
+                    .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                    .map_err(|e| PluginError::with_status(AbiStatusCode::Unavailable, e.to_string()))?;
+                match bridge.ops().stream_recv(ctx, *rx_handle).await {
+                    AbiOutcome::Ok(opt) => match Option::<cordis_plugin_abi::stabby_v1::AbiEnvelope>::from(opt) {
+                        Some(env) => Ok(Some(decode_archived::<T>(env.codec, &env.payload)?)),
+                        None => Ok(None),
+                    },
+                    AbiOutcome::Err(e) => Err(PluginError::from(e)),
+                    AbiOutcome::Panicked(diag) => Err(PluginError::new(format!(
+                        "host stream_recv panicked: {}",
+                        diag.as_str()
+                    ))),
+                }
+            }
             #[cfg(not(target_arch = "wasm32"))]
             StreamRxBackend::Stabby {
                 host, rx_handle, ..
@@ -517,6 +583,16 @@ impl<T> CordisStreamRx<T> {
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             StreamRxBackend::Native { queue } => queue.grant(credit),
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            StreamRxBackend::StaticBridged { ctx, rx_handle, .. } => {
+                let bridge = ctx
+                    .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                    .map_err(|e| PluginError::with_status(AbiStatusCode::Unavailable, e.to_string()))?;
+                bridge
+                    .ops()
+                    .stream_grant(ctx, *rx_handle, credit.get())
+                    .map_err(PluginError::from)
+            }
             #[cfg(not(target_arch = "wasm32"))]
             StreamRxBackend::Stabby {
                 host, rx_handle, ..
@@ -551,6 +627,16 @@ impl<T> CordisStreamRx<T> {
                 queue.close();
                 Ok(())
             }
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            StreamRxBackend::StaticBridged { ctx, rx_handle, .. } => {
+                let bridge = ctx
+                    .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                    .map_err(|e| PluginError::with_status(AbiStatusCode::Unavailable, e.to_string()))?;
+                bridge
+                    .ops()
+                    .stream_close(&ctx, rx_handle)
+                    .map_err(PluginError::from)
+            }
             #[cfg(not(target_arch = "wasm32"))]
             StreamRxBackend::Stabby {
                 host, rx_handle, ..
@@ -573,6 +659,124 @@ impl<T> CordisStreamRx<T> {
             }
             StreamRxBackend::Wasm { resource } => resource.close(),
             StreamRxBackend::_Phantom(_) => unreachable!(),
+        }
+    }
+    /// Converts this stream receiver into a transferable [`AbiStreamRxHandle`],
+    /// automatically registering a `host-static` native queue with
+    /// `NativeBridgeService` when `ctx` is a static host [`Context`].
+    pub fn into_abi_with_ctx(
+        mut self,
+        ctx: Option<&Context>,
+        preferred_codec: WireCodec,
+    ) -> PluginResult<AbiStreamRxHandle>
+    where
+        T: Send + 'static + Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
+    {
+        let backend = core::mem::replace(&mut self.backend, StreamRxBackend::_Phantom(PhantomData));
+        match backend {
+            #[cfg(not(target_arch = "wasm32"))]
+            StreamRxBackend::Stabby {
+                rx_handle, codec, ..
+            } => Ok(AbiStreamRxHandle::new(rx_handle, codec)),
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            StreamRxBackend::StaticBridged {
+                rx_handle, codec, ..
+            } => Ok(AbiStreamRxHandle::new(rx_handle, codec)),
+            #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+            StreamRxBackend::Native { queue } => {
+                let Some(core_ctx) = ctx.and_then(Context::core_context) else {
+                    self.backend = StreamRxBackend::Native { queue };
+                    return Err(PluginError::with_status(
+                        AbiStatusCode::Unavailable,
+                        "cannot bridge native CordisStreamRx without an active static Context",
+                    ));
+                };
+                let bridge = match core_ctx
+                    .try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.backend = StreamRxBackend::Native { queue };
+                        return Err(PluginError::with_status(
+                            AbiStatusCode::Unavailable,
+                            e.to_string(),
+                        ));
+                    }
+                };
+                struct NativeQueueWireRx<Item> {
+                    queue: Arc<NativeBoundedQueue<Item>>,
+                }
+                impl<Item> cordis_plugin_abi::core_bridge::WireStreamRxOps for NativeQueueWireRx<Item>
+                where
+                    Item: Send
+                        + 'static
+                        + Serialize
+                        + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
+                {
+                    fn recv_wire(
+                        &self,
+                        codec: WireCodec,
+                    ) -> cordis_plugin_abi::future::AbiFuture<
+                        cordis_plugin_abi::stabby_v1::stabby::option::Option<
+                            cordis_plugin_abi::stabby_v1::AbiEnvelope,
+                        >,
+                    > {
+                        let queue = Arc::clone(&self.queue);
+                        cordis_plugin_abi::future::AbiFuture::new(async move {
+                            match queue.recv().await {
+                                Ok(Some(val)) => match encode_portable(codec, &val) {
+                                    Ok(bytes) => AbiOutcome::Ok(
+                                        cordis_plugin_abi::stabby_v1::stabby::option::Option::Some(
+                                            cordis_plugin_abi::stabby_v1::AbiEnvelope::new(
+                                                codec, bytes,
+                                            ),
+                                        ),
+                                    ),
+                                    Err(e) => AbiOutcome::Err(e.to_abi_error()),
+                                },
+                                Ok(None) => AbiOutcome::Ok(
+                                    cordis_plugin_abi::stabby_v1::stabby::option::Option::None(),
+                                ),
+                                Err(e) => AbiOutcome::Err(e.to_abi_error()),
+                            }
+                        })
+                    }
+
+                    fn grant(&self, credit: u32) -> Result<(), cordis_plugin_abi::v1::AbiError> {
+                        let nz = NonZeroU32::new(credit).ok_or_else(|| {
+                            cordis_plugin_abi::v1::AbiError::invalid_arg("credit must be > 0")
+                        })?;
+                        self.queue.grant(nz).map_err(|e| e.to_abi_error())
+                    }
+
+                    fn close(&self) -> Result<(), cordis_plugin_abi::v1::AbiError> {
+                        self.queue.close();
+                        Ok(())
+                    }
+                }
+                let rx_handle = match bridge.ops().register_native_stream_rx(
+                    core_ctx,
+                    Arc::new(NativeQueueWireRx {
+                        queue: Arc::clone(&queue),
+                    }),
+                    preferred_codec,
+                ) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        self.backend = StreamRxBackend::Native { queue };
+                        return Err(PluginError::from(e));
+                    }
+                };
+                Ok(AbiStreamRxHandle::new(rx_handle, preferred_codec))
+            }
+            other => {
+                self.backend = other;
+                let _ = (ctx, preferred_codec);
+                Err(PluginError::with_status(
+                    AbiStatusCode::InvalidArg,
+                    "cannot convert this CordisStreamRx backend to AbiStreamRxHandle",
+                ))
+            }
         }
     }
 }
@@ -605,10 +809,18 @@ impl<T: 'static> CordisFfiTransfer for CordisStreamRx<T> {
         if let Some(host) = ctx.stabby_host_context() {
             return Ok(Self::from_stabby(host.clone(), abi.rx_handle, codec));
         }
+        #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+        if let Some(core_ctx) = ctx.core_context() {
+            return Ok(Self::from_static_bridged(
+                core_ctx.clone(),
+                abi.rx_handle,
+                codec,
+            ));
+        }
         let _ = (ctx, codec);
         Err(PluginError::with_status(
             AbiStatusCode::Unavailable,
-            "cannot materialize AbiStreamRxHandle without an active Stabby host context",
+            "cannot materialize AbiStreamRxHandle without an active Stabby or static host context",
         ))
     }
 }

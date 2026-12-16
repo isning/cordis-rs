@@ -229,6 +229,19 @@ pub trait PortableDispatch: Send + Sync + 'static {
         codec: WireCodec,
         payload: AbiBytes,
     ) -> BoxFuture<'static, PluginResult<AbiBytes>>;
+
+    /// Dispatches a portable method invocation with an optional host [`crate::Context`]
+    /// so `CordisFfiTransfer` return values (such as [`crate::CordisStreamRx<T>`])
+    /// can be bridged to host stream handles automatically.
+    fn dispatch_portable_with_ctx(
+        &self,
+        _ctx: Option<&crate::Context>,
+        method: String,
+        codec: WireCodec,
+        payload: AbiBytes,
+    ) -> BoxFuture<'static, PluginResult<AbiBytes>> {
+        self.dispatch_portable(method, codec, payload)
+    }
 }
 
 /// Client-side async-only portable service transport (`invoke_sync` removed per AP-65).
@@ -246,6 +259,13 @@ pub trait PortableTransport: Send + Sync + 'static {
         method: &str,
         payload: AbiBytes,
     ) -> BoxFuture<'static, PluginResult<(WireCodec, AbiBytes)>>;
+
+    /// Returns the caller [`crate::Context`] bound to this transport when available,
+    /// enabling automatic materialization of `CordisFfiTransfer` return values
+    /// (such as [`crate::CordisStreamRx<T>`]).
+    fn host_context(&self) -> Option<crate::Context> {
+        None
+    }
 }
 
 /// Extension methods on `dyn PortableTransport` for typed async invocation.
@@ -284,5 +304,144 @@ impl<T: PortableTransport + ?Sized> PortableTransportExt for T {
             Err(e) => return Box::pin(async move { Err(e) }),
         };
         self.invoke_raw_async(service, fingerprint, codec, method, payload)
+    }
+}
+
+
+/// Autoref-specialized return-value encoder used by `#[cordis_service(portable)]`
+/// so both standard serializable types and [`crate::CordisStreamRx<T>`] work
+/// seamlessly without manual `AbiStreamRxHandle` boilerplate.
+#[doc(hidden)]
+pub struct PortableReturnEncoder<T>(core::marker::PhantomData<fn() -> T>);
+
+impl<T> PortableReturnEncoder<T> {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(core::marker::PhantomData)
+    }
+}
+
+impl<T> Default for PortableReturnEncoder<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> PortableReturnEncoder<crate::CordisStreamRx<T>>
+where
+    T: Send + 'static + Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
+{
+    pub fn encode_return(
+        &self,
+        ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        result: PluginResult<crate::CordisStreamRx<T>>,
+    ) -> PluginResult<AbiBytes> {
+        let wire: WireResult<crate::AbiStreamRxHandle, PluginError> = match result {
+            Ok(rx) => WireResult::Ok(rx.into_abi_with_ctx(ctx, codec)?),
+            Err(err) => WireResult::Err(err),
+        };
+        encode_portable(codec, &wire)
+    }
+}
+
+/// Fallback trait for [`PortableReturnEncoder`] covering all ordinary portable types.
+#[doc(hidden)]
+pub trait PortableReturnEncoderFallback<T> {
+    fn encode_return(
+        &self,
+        ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        result: PluginResult<T>,
+    ) -> PluginResult<AbiBytes>;
+}
+
+impl<T> PortableReturnEncoderFallback<T> for &PortableReturnEncoder<T>
+where
+    T: Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
+{
+    fn encode_return(
+        &self,
+        _ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        result: PluginResult<T>,
+    ) -> PluginResult<AbiBytes> {
+        let wire: WireResult<T, PluginError> = match result {
+            Ok(v) => WireResult::Ok(v),
+            Err(e) => WireResult::Err(e),
+        };
+        encode_portable(codec, &wire)
+    }
+}
+
+/// Autoref-specialized return-value decoder used by `#[cordis_service(portable)]`
+/// client proxies to materialize [`crate::CordisStreamRx<T>`] via
+/// [`crate::CordisFfiTransfer::from_abi`] or decode standard portable values.
+#[doc(hidden)]
+pub struct PortableReturnDecoder<T>(core::marker::PhantomData<fn() -> T>);
+
+impl<T> PortableReturnDecoder<T> {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(core::marker::PhantomData)
+    }
+}
+
+impl<T> Default for PortableReturnDecoder<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: 'static> PortableReturnDecoder<crate::CordisStreamRx<T>> {
+    pub fn decode_return(
+        &self,
+        ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        bytes: &AbiBytes,
+    ) -> PluginResult<WireResult<crate::CordisStreamRx<T>, PluginError>> {
+        match decode_portable::<WireResult<crate::AbiStreamRxHandle, PluginError>>(codec, bytes)? {
+            WireResult::Ok(handle) => {
+                let ctx = ctx.ok_or_else(|| {
+                    PluginError::with_status(
+                        AbiStatusCode::Unavailable,
+                        "cannot materialize CordisStreamRx without an active Context on PortableTransport",
+                    )
+                })?;
+                let rx = <crate::CordisStreamRx<T> as crate::CordisFfiTransfer>::from_abi(handle, ctx)?;
+                Ok(WireResult::Ok(rx))
+            }
+            WireResult::Err(err) => Ok(WireResult::Err(err)),
+        }
+    }
+}
+
+/// Fallback trait for [`PortableReturnDecoder`] covering all ordinary portable types.
+#[doc(hidden)]
+pub trait PortableReturnDecoderFallback<T> {
+    fn decode_return(
+        &self,
+        ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        bytes: &AbiBytes,
+    ) -> PluginResult<WireResult<T, PluginError>>;
+}
+
+impl<T> PortableReturnDecoderFallback<T> for &PortableReturnDecoder<T>
+where
+    T: for<'de> Deserialize<'de> + Archive,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
+            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
+        > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+{
+    fn decode_return(
+        &self,
+        _ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        bytes: &AbiBytes,
+    ) -> PluginResult<WireResult<T, PluginError>> {
+        decode_portable::<WireResult<T, PluginError>>(codec, bytes)
     }
 }
