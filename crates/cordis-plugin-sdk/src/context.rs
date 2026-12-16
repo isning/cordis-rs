@@ -153,43 +153,85 @@ pub struct ServicePublicationHandle<S: CordisService> {
 impl<S: CordisService> ServicePublicationHandle<S> {
     /// Replaces the published service instance with `service`.
     #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
+    fn cleanup_static_slot(slot: StaticPublicationSlot) -> Result<(), ServiceError>
+    where
+        S: cordis_core::Service,
+    {
+        match slot {
+            StaticPublicationSlot::Direct(boxed) => {
+                if let Ok(pub_handle) =
+                    boxed.downcast::<cordis_core::service::ServicePublication<S>>()
+                {
+                    pub_handle
+                        .remove()
+                        .map_err(|e| ServiceError::new(e.to_string()))?;
+                }
+                Ok(())
+            }
+            StaticPublicationSlot::Bridged(unpub) => {
+                unpub().map_err(|e| ServiceError::new(e.message.as_str()))
+            }
+        }
+    }
+
+    /// Replaces the published service instance with `service`.
+    #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
     pub fn set(&self, service: S) -> Result<(), ServiceError>
     where
         S: cordis_core::Service,
     {
         match &self.backend {
             PublicationBackend::Static { ctx, slot, .. } => {
-                let mut guard = slot.lock();
-                match guard.take() {
+                let prev = slot.lock().take();
+                match prev {
                     Some(StaticPublicationSlot::Direct(boxed)) => {
                         if let Ok(existing) =
                             boxed.downcast::<cordis_core::service::ServicePublication<S>>()
                         {
                             let res = existing.set(Arc::new(service));
-                            *guard = Some(StaticPublicationSlot::Direct(existing));
+                            let displaced =
+                                slot.lock().replace(StaticPublicationSlot::Direct(existing));
+                            if let Some(old) = displaced {
+                                let _ = Self::cleanup_static_slot(old);
+                            }
                             return res.map_err(|e| ServiceError::new(e.to_string()));
                         }
-                        *guard = Some(provide_static_slot(ctx, service)?);
+                        let next = provide_static_slot(ctx, service)?;
+                        let displaced = slot.lock().replace(next);
+                        if let Some(old) = displaced {
+                            let _ = Self::cleanup_static_slot(old);
+                        }
                         Ok(())
                     }
                     Some(StaticPublicationSlot::Bridged(old_unpub)) => {
                         old_unpub().map_err(|e| ServiceError::new(e.message.as_str()))?;
-                        *guard = Some(provide_static_slot(ctx, service)?);
+                        let next = provide_static_slot(ctx, service)?;
+                        let displaced = slot.lock().replace(next);
+                        if let Some(old) = displaced {
+                            let _ = Self::cleanup_static_slot(old);
+                        }
                         Ok(())
                     }
                     None => {
-                        *guard = Some(provide_static_slot(ctx, service)?);
+                        let next = provide_static_slot(ctx, service)?;
+                        let displaced = slot.lock().replace(next);
+                        if let Some(old) = displaced {
+                            let _ = Self::cleanup_static_slot(old);
+                        }
                         Ok(())
                     }
                 }
             }
             PublicationBackend::Stabby { host, pub_id, .. } => {
-                let mut guard = pub_id.lock();
-                if let Some(id) = guard.take() {
+                let prev_id = pub_id.lock().take();
+                if let Some(id) = prev_id {
                     let _ = unpublish_stabby_service(host, id);
                 }
                 let new_id = publish_stabby_service(host, service)?;
-                *guard = Some(new_id);
+                let displaced = pub_id.lock().replace(new_id);
+                if let Some(id) = displaced {
+                    let _ = unpublish_stabby_service(host, id);
+                }
                 Ok(())
             }
             PublicationBackend::Wasm {
@@ -205,7 +247,8 @@ impl<S: CordisService> ServicePublicationHandle<S> {
                     let _ = reg.unregister();
                 }
                 let next_id = publish_wasm_service(resource, runtime, service)?;
-                if let Some(displaced_id) = cb_id.lock().replace(next_id)
+                let displaced_id = cb_id.lock().replace(next_id);
+                if let Some(displaced_id) = displaced_id
                     && let Some(reg) = runtime.take_service_registration(displaced_id)
                 {
                     let _ = reg.unregister();
@@ -222,12 +265,15 @@ impl<S: CordisService> ServicePublicationHandle<S> {
         match &self.backend {
             #[cfg(not(target_arch = "wasm32"))]
             PublicationBackend::Stabby { host, pub_id, .. } => {
-                let mut guard = pub_id.lock();
-                if let Some(id) = guard.take() {
+                let prev_id = pub_id.lock().take();
+                if let Some(id) = prev_id {
                     let _ = unpublish_stabby_service(host, id);
                 }
                 let new_id = publish_stabby_service(host, service)?;
-                *guard = Some(new_id);
+                let displaced = pub_id.lock().replace(new_id);
+                if let Some(id) = displaced {
+                    let _ = unpublish_stabby_service(host, id);
+                }
                 Ok(())
             }
             PublicationBackend::Wasm {
@@ -243,7 +289,8 @@ impl<S: CordisService> ServicePublicationHandle<S> {
                     let _ = reg.unregister();
                 }
                 let next_id = publish_wasm_service(resource, runtime, service)?;
-                if let Some(displaced_id) = cb_id.lock().replace(next_id)
+                let displaced_id = cb_id.lock().replace(next_id);
+                if let Some(displaced_id) = displaced_id
                     && let Some(reg) = runtime.take_service_registration(displaced_id)
                 {
                     let _ = reg.unregister();
@@ -262,33 +309,22 @@ impl<S: CordisService> ServicePublicationHandle<S> {
     {
         match &self.backend {
             PublicationBackend::Static { slot, .. } => {
-                let mut guard = slot.lock();
-                match guard.take() {
-                    Some(StaticPublicationSlot::Direct(boxed)) => {
-                        if let Ok(pub_handle) =
-                            boxed.downcast::<cordis_core::service::ServicePublication<S>>()
-                        {
-                            pub_handle
-                                .remove()
-                                .map_err(|e| ServiceError::new(e.to_string()))?;
-                        }
-                    }
-                    Some(StaticPublicationSlot::Bridged(unpub)) => {
-                        unpub().map_err(|e| ServiceError::new(e.message.as_str()))?;
-                    }
-                    None => {}
+                let prev = slot.lock().take();
+                if let Some(prev) = prev {
+                    Self::cleanup_static_slot(prev)?;
                 }
                 Ok(())
             }
             PublicationBackend::Stabby { host, pub_id, .. } => {
-                let mut guard = pub_id.lock();
-                if let Some(id) = guard.take() {
+                let prev_id = pub_id.lock().take();
+                if let Some(id) = prev_id {
                     unpublish_stabby_service(host, id)?;
                 }
                 Ok(())
             }
             PublicationBackend::Wasm { runtime, cb_id, .. } => {
-                if let Some(old_id) = cb_id.lock().take()
+                let old_id = cb_id.lock().take();
+                if let Some(old_id) = old_id
                     && let Some(reg) = runtime.take_service_registration(old_id)
                 {
                     reg.unregister()
@@ -306,14 +342,15 @@ impl<S: CordisService> ServicePublicationHandle<S> {
         match &self.backend {
             #[cfg(not(target_arch = "wasm32"))]
             PublicationBackend::Stabby { host, pub_id, .. } => {
-                let mut guard = pub_id.lock();
-                if let Some(id) = guard.take() {
+                let prev_id = pub_id.lock().take();
+                if let Some(id) = prev_id {
                     unpublish_stabby_service(host, id)?;
                 }
                 Ok(())
             }
             PublicationBackend::Wasm { runtime, cb_id, .. } => {
-                if let Some(old_id) = cb_id.lock().take()
+                let old_id = cb_id.lock().take();
+                if let Some(old_id) = old_id
                     && let Some(reg) = runtime.take_service_registration(old_id)
                 {
                     reg.unregister()
@@ -917,7 +954,8 @@ impl EventSubscription {
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             EventSubscriptionBackend::Static(slot) => {
-                if let Some(reg) = slot.lock().take() {
+                let reg = slot.lock().take();
+                if let Some(reg) = reg {
                     reg.remove();
                 }
                 Ok(())
@@ -925,7 +963,8 @@ impl EventSubscription {
             #[cfg(not(target_arch = "wasm32"))]
             EventSubscriptionBackend::Stabby { .. } => Ok(()),
             EventSubscriptionBackend::Wasm { runtime, cb_id } => {
-                if let Some(id) = cb_id.lock().take()
+                let id = cb_id.lock().take();
+                if let Some(id) = id
                     && let Some(reg) = runtime.take_event_registration(id)
                 {
                     reg.unregister().map_err(|e| EventError::new(e.to_string()))?;
@@ -973,7 +1012,8 @@ impl DynamicServiceHandle {
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             DynamicServiceBackend::Static(slot) => {
-                if let Some(unpub) = slot.lock().take() {
+                let unpub = slot.lock().take();
+                if let Some(unpub) = unpub {
                     unpub().map_err(|e| ServiceError::new(e.message.as_str()))?;
                 }
                 Ok(())
@@ -998,10 +1038,12 @@ impl DynamicServiceHandle {
                 }
             }
             DynamicServiceBackend::Wasm { runtime, cb_id, reg } => {
-                if let Some(id) = cb_id.lock().take() {
+                let id = cb_id.lock().take();
+                if let Some(id) = id {
                     runtime.unregister_service(id);
                 }
-                if let Some(r) = reg.lock().take() {
+                let r = reg.lock().take();
+                if let Some(r) = r {
                     r.unregister().map_err(|e| ServiceError::new(e.to_string()))?;
                 }
                 Ok(())
@@ -1339,7 +1381,8 @@ impl Context {
                         let slot = unsafe {
                             &*(ptr as *const crate::sync_lock::FastMutex<Option<BoxedSync>>)
                         };
-                        if let Some(cb) = slot.lock().take() {
+                        let cb = slot.lock().take();
+                        if let Some(cb) = cb {
                             cb();
                         }
                     })) {
@@ -2809,7 +2852,7 @@ impl Context {
             }
             ContextBackend::Wasm { resource, .. } => {
                 let (tx_res, rx_res) = resource.ops().stream_open(initial_credit.get())?;
-                let tx = CordisStreamTx::from_wasm(tx_res, WireCodec::Postcard);
+                let tx = CordisStreamTx::from_wasm(tx_res, WireCodec::Rkyv);
                 let rx = CordisStreamRx::from_wasm(rx_res);
                 Ok((tx, rx))
             }
