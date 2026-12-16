@@ -737,9 +737,9 @@ fn compile_rust_artifact(
             wasm_cfg.apply_to_cargo_command(&mut cmd, release);
         }
         ArtifactKind::Native => {
-            // Pass `--target` for cross-compilation (CLI1) AND whenever RUSTC_WRAPPER
+            // Pass `--target` for cross-compilation AND whenever RUSTC_WRAPPER
             // is active so Cargo tags target crates with `--target` while omitting it
-            // for host build scripts, proc-macros, and their rlib dependencies (CLI4).
+            // for host build scripts, proc-macros, and their rlib dependencies.
             let used_target_flag =
                 target_triple.as_str() != host_triple.as_str() || wrapper_cfg.is_some();
             if used_target_flag {

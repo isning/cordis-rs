@@ -831,3 +831,83 @@ async fn caller_early_drop_detaches_admitted_future_without_inline_drop() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn mixed_emit_prevalidates_eligible_wire_codecs_and_contains_encoder_panics() {
+    use std::convert::Infallible;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use cordis_core::codec::{WireCodecId, WireCodecMask};
+    use cordis_core::event::{
+        DispatchError, Event, ListenerOptions, OpaqueWirePayload, Routing, observer,
+    };
+
+    struct MixedEvt;
+    impl Event for MixedEvt {
+        const NAME: &'static str = "wire.mixed";
+        type Args = u32;
+        type Output = ();
+    }
+
+    let root = Context::new();
+    let native_hits = Arc::new(AtomicUsize::new(0));
+    let native_hits_cb = Arc::clone(&native_hits);
+    let _native_reg = root
+        .on_with::<MixedEvt, _>(
+            observer(move |_ctx, _arg: u32| {
+                let native_hits_cb = Arc::clone(&native_hits_cb);
+                async move {
+                    native_hits_cb.fetch_add(1, Ordering::SeqCst);
+                    Ok::<(), Infallible>(())
+                }
+            }),
+            ListenerOptions::default(),
+        )
+        .expect("register native listener");
+
+    // Register a WireOnly listener accepting only codec bit 0b0001.
+    let _wire_reg = root
+        .on_wire_with(
+            MixedEvt::NAME,
+            WireCodecMask::from_bits(0b0001),
+            observer(|_ctx, _payload: OpaqueWirePayload| async move { Ok::<(), Infallible>(()) }),
+            ListenerOptions::default(),
+        )
+        .expect("register wire listener");
+
+    // Emit with mismatched codec bit 0b0010 -> must fail BEFORE native listener runs.
+    let bad_codec = WireCodecId::from_bit(0b0010).unwrap();
+    let err = root
+        .emit_with_wire_codec::<MixedEvt, _, Infallible>(Routing::Unscoped, 42, move |v: &u32| {
+            Ok(OpaqueWirePayload {
+                codec: bad_codec,
+                bytes: WireBytes::Shared(Arc::from(v.to_le_bytes().as_slice())),
+                origin_tag: None,
+            })
+        })
+        .await
+        .expect_err("mismatched wire codec must fail preflight");
+    assert!(matches!(err, DispatchError::WireCodecUnsupported { .. }));
+    assert_eq!(
+        native_hits.load(Ordering::SeqCst),
+        0,
+        "native hook must not run before WireOnly codec preflight"
+    );
+
+    // Panicking encoder must be contained rather than unwinding caller.
+    let err = root
+        .emit_with_wire_codec::<MixedEvt, _, Infallible>(
+            Routing::Unscoped,
+            42,
+            |_v: &u32| -> Result<OpaqueWirePayload, Infallible> {
+                panic!("encoder boom");
+            },
+        )
+        .await
+        .expect_err("panicking encoder must be contained");
+    assert!(
+        matches!(err, DispatchError::Invocation(_)),
+        "expected WireCodecError, got {err:?}"
+    );
+}

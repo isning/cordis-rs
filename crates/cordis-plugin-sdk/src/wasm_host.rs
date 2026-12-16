@@ -415,7 +415,7 @@ pub trait WasmHostOps: Send + Sync + 'static {
     ) -> PluginResult<(WasmStreamTxResource, WasmStreamRxResource)>;
 
     /// Attaches an incoming transferable stream receiver handle when supported
-    /// by the host runtime (`S5`).
+    /// by the host runtime.
     fn attach_stream_rx(&self, _handle: u64) -> PluginResult<WasmStreamRxResource> {
         Err(PluginError::with_status(
             AbiStatusCode::Unavailable,
@@ -1015,7 +1015,7 @@ impl WasmPluginRuntime {
         }
     }
 
-    /// Registers a guest-owned [`WasmStreamRxResource`] for ABI handle transfer (`S5`).
+    /// Registers a guest-owned [`WasmStreamRxResource`] for ABI handle transfer.
     pub fn register_stream_rx(&self, resource: WasmStreamRxResource) -> u64 {
         loop {
             let id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
@@ -1026,7 +1026,7 @@ impl WasmPluginRuntime {
         }
     }
 
-    /// Claims a previously registered [`WasmStreamRxResource`] by handle (`S5`).
+    /// Claims a previously registered [`WasmStreamRxResource`] by handle.
     pub fn take_stream_rx(&self, handle: u64) -> Option<WasmStreamRxResource> {
         self.stream_rxs.lock().remove(&handle)
     }

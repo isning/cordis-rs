@@ -688,7 +688,7 @@ pub trait PortableTransport: Send + Sync + 'static {
         -> PluginResult<WireCodec>;
 
     /// Returns the preferred wire codec negotiated with the target service,
-    /// intersecting against the client's `local_codecs` mask (`S4`).
+    /// intersecting against the client's `local_codecs` mask.
     fn negotiate_codec_with_mask(
         &self,
         service: &str,

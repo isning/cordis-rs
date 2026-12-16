@@ -1050,3 +1050,43 @@ async fn dropping_context_handles_never_runs_root_cleanup_and_surviving_runtime_
     assert!(late_ran.load(Ordering::SeqCst));
     drop(survivor);
 }
+
+#[tokio::test]
+async fn disposed_fiber_ready_terminates_without_livelock() {
+    struct NoopDisposePlugin;
+
+    impl Plugin for NoopDisposePlugin {
+        type Config = ();
+        type Input = ();
+        type PrepareError = Infallible;
+        type ApplyError = Infallible;
+
+        fn prepare(&self, _config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+            Ok(())
+        }
+
+        async fn apply(
+            &self,
+            _ctx: Context,
+            _input: &Self::Input,
+        ) -> Result<(), Self::ApplyError> {
+            Ok(())
+        }
+    }
+
+    let root = Context::new();
+    let fiber = root
+        .spawn(PreparedPlugin::from_input(NoopDisposePlugin, ()))
+        .await
+        .expect("spawn fiber");
+    fiber.dispose().await.expect("dispose fiber");
+
+    let res = tokio::time::timeout(std::time::Duration::from_secs(2), fiber.ready())
+        .await
+        .expect("ready() on disposed fiber must not livelock");
+    assert!(
+        res.is_ok(),
+        "ready() resolves cleanly on disposed fiber: {res:?}"
+    );
+    assert_eq!(fiber.state(), FiberState::Disposed);
+}

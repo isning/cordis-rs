@@ -271,3 +271,115 @@ async fn scoped_vs_unscoped_routing_preserves_ancestor_and_tenant_isolation() {
     assert_eq!(unscoped_entries.len(), 3);
     assert!(unscoped_entries.contains(&"obs:tenant-b:all".to_owned()));
 }
+
+#[tokio::test]
+async fn portable_responder_mapper_around_prefix_query_and_raw_wire_work() {
+    use cordis_plugin_sdk::{
+        CodecMask, QueryOutcome, WireCodec, decode_portable, encode_portable,
+    };
+
+    let root = CoreContext::new();
+    let ctx = Context::from_core(root.clone());
+
+    let _sub_resp = ctx
+        .on_portable_responder::<i64, i64, _, _>(
+            "demo/query",
+            CodecMask::ALL,
+            ListenerOptions::default().global(),
+            |x| async move { Ok(Some(x * 10)) },
+        )
+        .expect("responder");
+
+    let mask = ctx.event_wire_codec_mask("demo/query");
+    assert!(mask.contains(WireCodec::Json));
+
+    let ans: QueryOutcome<i64> = ctx
+        .query_portable("demo/query", Routing::Unscoped, &7i64, CodecMask::ALL)
+        .await
+        .expect("query_portable");
+    assert_eq!(ans, QueryOutcome::Answer(70));
+
+    let raw_in = encode_portable(WireCodec::Json, &9i64).expect("encode");
+    let raw_out = ctx
+        .query_wire_raw("demo/query", Routing::Unscoped, WireCodec::Json, raw_in, Some(42))
+        .await
+        .expect("query_wire_raw");
+    match raw_out {
+        QueryOutcome::Answer((c, bytes)) => {
+            let val: i64 = decode_portable(c, &bytes).expect("decode");
+            assert_eq!(val, 90);
+        }
+        QueryOutcome::Miss => panic!("expected answer"),
+    }
+
+    let _sub_map = ctx
+        .on_portable_mapper::<i64, _, _>(
+            "demo/wf",
+            CodecMask::ALL,
+            ListenerOptions::default().global(),
+            |x| async move { Ok(x + 5) },
+        )
+        .expect("mapper");
+    let _sub_around = ctx
+        .on_portable_around::<i64, _, _>(
+            "demo/wf",
+            CodecMask::ALL,
+            ListenerOptions::default().global().prepend(),
+            |x, next| async move {
+                let inner = next.call(x * 2).await?;
+                Ok(inner + 1)
+            },
+        )
+        .expect("around");
+
+    let wf_out: i64 = ctx
+        .waterfall_portable("demo/wf", Routing::Unscoped, &10i64, CodecMask::ALL)
+        .await
+        .expect("waterfall");
+    // around prepends: (10 * 2) -> mapper (+5 = 25) -> around (+1 = 26)
+    assert_eq!(wf_out, 26);
+
+    let seen_origin = Arc::new(AtomicUsize::new(0));
+    let seen_origin_c = Arc::clone(&seen_origin);
+    let _sub_prefix = ctx
+        .on_wire_prefix_query(
+            "demo/pfx/",
+            CodecMask::ALL,
+            ListenerOptions::default().global(),
+            move |name, codec, payload, origin| {
+                let seen_origin_c = Arc::clone(&seen_origin_c);
+                async move {
+                    if let Some(tag) = origin {
+                        seen_origin_c.store(tag as usize, Ordering::Release);
+                    }
+                    let v: i64 = decode_portable(codec, &payload)?;
+                    assert_eq!(name, "demo/pfx/item");
+                    let out = encode_portable(codec, &(v + 100))?;
+                    Ok(Some((codec, out)))
+                }
+            },
+        )
+        .expect("prefix query");
+
+    let pfx_in = encode_portable(WireCodec::Json, &23i64).expect("encode");
+    let pfx_out = ctx
+        .query_wire_raw(
+            "demo/pfx/item",
+            Routing::Unscoped,
+            WireCodec::Json,
+            pfx_in,
+            Some(777),
+        )
+        .await
+        .expect("prefix query_wire_raw");
+    assert_eq!(seen_origin.load(Ordering::Acquire), 777);
+    match pfx_out {
+        QueryOutcome::Answer((c, bytes)) => {
+            let v: i64 = decode_portable(c, &bytes).expect("decode");
+            assert_eq!(v, 123);
+        }
+        QueryOutcome::Miss => panic!("expected prefix query answer"),
+    }
+
+    drop(root);
+}

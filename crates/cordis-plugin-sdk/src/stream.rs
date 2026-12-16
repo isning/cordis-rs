@@ -28,7 +28,7 @@ use crate::portable_codec::{ArchivedView, PortableRkyvSerializer, decode_archive
 use crate::wasm_host::{WasmStreamRxResource, WasmStreamTxResource};
 
 /// Disarmable handle ensuring a registered `effect_sync` closure is both
-/// neutralized and removed from the Fiber disposal journal (`S9`, `AP-71`).
+/// neutralized and removed from the Fiber disposal journal.
 pub struct DisarmEffectOnDrop {
     armed: Arc<AtomicBool>,
     #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]

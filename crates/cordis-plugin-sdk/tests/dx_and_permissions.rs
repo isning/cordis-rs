@@ -413,3 +413,168 @@ fn derive_plugin_config_handles_option_nested_and_opaque_fields() {
     assert_eq!(fallback_any_of[0], serde_json::json!({}));
     assert_eq!(fallback_any_of[1]["type"], "null");
 }
+
+#[derive(serde::Deserialize, PluginConfig)]
+struct UnitCfg;
+
+#[derive(serde::Deserialize, PluginConfig)]
+#[allow(dead_code)]
+struct TupleCfg(u32, String);
+
+#[derive(serde::Deserialize, PluginConfig)]
+#[allow(dead_code)]
+struct GenericCfg<T> {
+    value: T,
+}
+
+#[test]
+fn derive_plugin_config_supports_unit_tuple_and_generic_structs() {
+    let u = UnitCfg::json_schema();
+    assert_eq!(u["type"], "null");
+
+    let t = TupleCfg::json_schema();
+    assert_eq!(t["type"], "array");
+    assert_eq!(t["prefixItems"].as_array().map(Vec::len), Some(2));
+
+    let g = GenericCfg::<i64>::json_schema();
+    assert_eq!(g["type"], "object");
+    assert!(g["properties"]["value"].is_object());
+}
+
+#[derive(serde::Deserialize, PluginConfig)]
+struct NonCloneCfg {
+    label: String,
+}
+
+#[cordis_plugin(name = "test.non-clone-cfg")]
+async fn non_clone_plugin(_ctx: Context, cfg: NonCloneCfg) -> PluginResult {
+    assert!(!cfg.label.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cordis_plugin_supports_non_clone_config_under_host_static() {
+    let root = CoreContext::new();
+    let cfg = NonCloneCfg {
+        label: "once".to_owned(),
+    };
+    let prepared = non_clone_plugin.prepare_plugin(cfg).expect("prepare");
+    let handle = root.spawn(prepared).await.expect("spawn");
+    handle.ready().await.expect("ready");
+    handle.dispose().await.expect("dispose");
+}
+
+#[test]
+fn service_return_preserves_service_error_variants_and_status() {
+    let err = cordis_plugin_sdk::ServiceError::PermissionDenied {
+        detail: "missing vault.read".to_owned(),
+    };
+    let plugin_err =
+        <Result<u32, cordis_plugin_sdk::ServiceError> as cordis_plugin_sdk::ServiceReturn>::into_result(
+            Err(err),
+        )
+        .expect_err("must be err");
+    assert_eq!(
+        plugin_err.status_code(),
+        cordis_plugin_sdk::AbiStatusCode::PermissionDenied
+    );
+
+    let roundtrip =
+        <Result<u32, cordis_plugin_sdk::ServiceError> as cordis_plugin_sdk::ServiceReturn>::from_err(
+            plugin_err,
+        )
+        .expect_err("must roundtrip err");
+    assert!(matches!(
+        roundtrip,
+        cordis_plugin_sdk::ServiceError::PermissionDenied { .. }
+    ));
+}
+
+#[test]
+fn dispatch_error_wire_codec_unsupported_preserves_codec_changed_status() {
+    let err = cordis_core::event::DispatchError::WireCodecUnsupported {
+        incoming_codec: cordis_core::WireCodecId::from(cordis_plugin_sdk::WireCodec::Json),
+        bucket_codec_mask: cordis_core::WireCodecMask::EMPTY,
+    };
+    let pe = cordis_plugin_sdk::PluginError::from(err);
+    assert_eq!(
+        pe.status_code(),
+        cordis_plugin_sdk::AbiStatusCode::CodecChanged
+    );
+    let ee = EventError::from_plugin_error("demo/ev", pe);
+    assert!(matches!(ee, EventError::CodecChanged { ref event } if event == "demo/ev"));
+}
+
+#[cordis_service(name = "demo.guarded", portable)]
+trait DemoGuardedSvc {
+    async fn secret(&self) -> PluginResult<u32>;
+}
+
+struct DemoGuardedSvcImpl;
+impl DemoGuardedSvc for DemoGuardedSvcImpl {
+    #[cordis_require_permission("demo:secret")]
+    async fn secret(&self) -> PluginResult<u32> {
+        Ok(99)
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn static_portable_dispatch_preserves_tls_caller_permission_checker() {
+    use cordis_plugin_sdk::{
+        AbiStatusCode, PortableDispatch, WireCodec, WireResult, decode_portable, encode_portable,
+    };
+
+    struct StaticChecker(bool);
+    impl CallerPermissionCheck for StaticChecker {
+        fn has_permission(&self, _caller: &str, perm: &str) -> bool {
+            self.0 && perm == "demo:secret"
+        }
+    }
+
+    let root = CoreContext::new();
+    let static_ctx = Context::from_core(root.clone());
+    let svc = DemoGuardedSvcService::new(DemoGuardedSvcImpl);
+    let req = encode_portable(WireCodec::Json, &()).expect("encode");
+
+    let allow_caller = CallerContext {
+        plugin_id: "static-caller-allow".to_owned(),
+        checker: Arc::new(StaticChecker(true)),
+    };
+    let ok_bytes = with_caller_context(
+        allow_caller,
+        svc.dispatch_portable_with_ctx(
+            Some(&static_ctx),
+            "secret".to_owned(),
+            WireCodec::Json,
+            req.clone(),
+        ),
+    )
+    .await
+    .expect("static caller with permission must succeed");
+    match decode_portable::<WireResult<u32>>(WireCodec::Json, &ok_bytes).expect("decode") {
+        WireResult::Ok(v) => assert_eq!(v, 99),
+        WireResult::Err(e) => panic!("unexpected err: {e:?}"),
+    }
+
+    let deny_caller = CallerContext {
+        plugin_id: "static-caller-deny".to_owned(),
+        checker: Arc::new(StaticChecker(false)),
+    };
+    let deny_bytes = with_caller_context(
+        deny_caller,
+        svc.dispatch_portable_with_ctx(
+            Some(&static_ctx),
+            "secret".to_owned(),
+            WireCodec::Json,
+            req,
+        ),
+    )
+    .await
+    .expect("dispatch returns WireResult::Err");
+    match decode_portable::<WireResult<u32>>(WireCodec::Json, &deny_bytes).expect("decode err") {
+        WireResult::Err(denied) => {
+            assert_eq!(denied.status_code(), AbiStatusCode::PermissionDenied);
+        }
+        WireResult::Ok(v) => panic!("denied static caller succeeded with {v}"),
+    }
+}

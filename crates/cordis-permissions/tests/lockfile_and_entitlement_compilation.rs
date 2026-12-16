@@ -1,20 +1,20 @@
-//! Forward invariant tests for Track 3 permission engine & contract guarantees
-//! (`P1–P6`, `#9`).
+//! Forward invariant tests for permission lockfile defaults, reserved
+//! namespaces, preset grants, and entitlement compilation.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use cordis_permissions::{
-    ContainerDirs, FsAccessMode, LocalizedText, FsScopeRule, NetConnectTarget, NetListenTarget, PermissionChecker,
-    PermissionEntitlements, PermissionGrant, PermissionLockEntry, PermissionLockfile,
-    PermissionPolicyConfig, PermissionPreset, PermissionRequirement,
-    PERMISSIONS_SCHEMA_VERSION, RESERVED_PERMISSION_NAMESPACES, is_reserved_permission_namespace,
+    ContainerDirs, FsAccessMode, FsScopeRule, LocalizedText, NetConnectTarget, NetListenTarget,
+    PERMISSIONS_SCHEMA_VERSION, PermissionChecker, PermissionEntitlements, PermissionGrant,
+    PermissionLockEntry, PermissionLockfile, PermissionPolicyConfig, PermissionPreset,
+    PermissionRequirement, RESERVED_PERMISSION_NAMESPACES, is_reserved_permission_namespace,
     lock_entry_from_entitlements, validate_custom_permission_id,
 };
 
 fn test_dirs(label: &str) -> ContainerDirs {
-    let base = std::env::temp_dir().join(format!("cordis-track3-{label}"));
+    let base = std::env::temp_dir().join(format!("cordis-perm-compile-{label}"));
     ContainerDirs {
         data_dir: base.join("data"),
         cache_dir: base.join("cache"),
@@ -23,14 +23,14 @@ fn test_dirs(label: &str) -> ContainerDirs {
 }
 
 #[test]
-fn p1_lockfile_default_uses_current_schema_version() {
+fn lockfile_default_uses_current_schema_version() {
     let lock = PermissionLockfile::default();
     assert_eq!(lock.schema_version, PERMISSIONS_SCHEMA_VERSION);
     assert_eq!(lock.schema_version, 1);
 }
 
 #[test]
-fn p5_service_event_js_namespaces_are_reserved() {
+fn service_event_js_namespaces_are_reserved() {
     for ns in ["service", "event", "js"] {
         assert!(RESERVED_PERMISSION_NAMESPACES.contains(&ns));
         assert!(is_reserved_permission_namespace(ns));
@@ -41,7 +41,7 @@ fn p5_service_event_js_namespaces_are_reserved() {
 }
 
 #[test]
-fn p4_standard_and_trusted_presets_grant_event_query_and_waterfall() {
+fn standard_and_trusted_presets_grant_event_query_and_waterfall() {
     for preset in [PermissionPreset::Standard, PermissionPreset::Trusted] {
         let policy = PermissionPolicyConfig {
             preset,
@@ -52,7 +52,7 @@ fn p4_standard_and_trusted_presets_grant_event_query_and_waterfall() {
             &PermissionEntitlements::default(),
             None,
             &policy,
-            test_dirs("p4"),
+            test_dirs("presets"),
         )
         .expect("compile grant");
         let checker = PermissionChecker::new(grant);
@@ -64,8 +64,8 @@ fn p4_standard_and_trusted_presets_grant_event_query_and_waterfall() {
 }
 
 #[test]
-fn p2_lockfile_write_path_grants_both_fs_read_and_fs_write() {
-    let root = std::env::temp_dir().join(format!("cordis-track3-p2-{}", std::process::id()));
+fn lockfile_write_path_grants_both_fs_read_and_fs_write() {
+    let root = std::env::temp_dir().join(format!("cordis-perm-write-path-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&root);
     let lock = PermissionLockEntry {
         plugin_id: "org.example.fs".to_owned(),
@@ -77,7 +77,7 @@ fn p2_lockfile_write_path_grants_both_fs_read_and_fs_write() {
         &PermissionEntitlements::default(),
         Some(&lock),
         &PermissionPolicyConfig::default(),
-        test_dirs("p2"),
+        test_dirs("write-path"),
     )
     .expect("compile grant");
     let checker = PermissionChecker::new(grant);
@@ -88,7 +88,7 @@ fn p2_lockfile_write_path_grants_both_fs_read_and_fs_write() {
 }
 
 #[test]
-fn p3_lock_entry_from_entitlements_sets_allow_private_listen_for_loopback_targets() {
+fn lock_entry_from_entitlements_sets_allow_private_listen_for_loopback_targets() {
     let entitlements = PermissionEntitlements {
         required: vec![PermissionRequirement::NetListen {
             targets: vec!["127.0.0.1:8080".to_owned()],
@@ -104,7 +104,7 @@ fn p3_lock_entry_from_entitlements_sets_allow_private_listen_for_loopback_target
         &entitlements,
         Some(&lock),
         &PermissionPolicyConfig::default(),
-        test_dirs("p3"),
+        test_dirs("loopback"),
     )
     .expect("compile grant");
     let checker = PermissionChecker::new(grant);
@@ -120,7 +120,7 @@ fn p3_lock_entry_from_entitlements_sets_allow_private_listen_for_loopback_target
 }
 
 #[test]
-fn p6_allow_hosts_and_approved_hosts_grant_net_connect_unless_denied() {
+fn allow_hosts_and_approved_hosts_grant_net_connect_unless_denied() {
     // Via policy.allow_hosts
     let mut policy = PermissionPolicyConfig::default();
     policy.allow_hosts.insert("93.184.216.34:443".to_owned());
@@ -129,7 +129,7 @@ fn p6_allow_hosts_and_approved_hosts_grant_net_connect_unless_denied() {
         &PermissionEntitlements::default(),
         None,
         &policy,
-        test_dirs("p6a"),
+        test_dirs("allow-hosts"),
     )
     .expect("compile grant");
     let checker = PermissionChecker::new(grant);
@@ -146,7 +146,7 @@ fn p6_allow_hosts_and_approved_hosts_grant_net_connect_unless_denied() {
         &PermissionEntitlements::default(),
         Some(&lock),
         &PermissionPolicyConfig::default(),
-        test_dirs("p6b"),
+        test_dirs("approved-hosts"),
     )
     .expect("compile grant");
     let checker2 = PermissionChecker::new(grant2);
@@ -164,7 +164,7 @@ fn p6_allow_hosts_and_approved_hosts_grant_net_connect_unless_denied() {
             ..Default::default()
         }),
         &denied_policy,
-        test_dirs("p6c"),
+        test_dirs("denied-hosts"),
     )
     .expect("compile grant");
     let checker3 = PermissionChecker::new(grant3);
@@ -173,7 +173,7 @@ fn p6_allow_hosts_and_approved_hosts_grant_net_connect_unless_denied() {
 
 #[test]
 fn trusted_preset_compiles_concrete_required_fs_net_and_env_targets() {
-    let base = std::env::temp_dir().join(format!("cordis-track3-trusted-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("cordis-perm-trusted-{}", std::process::id()));
     let read_dir = base.join("ro");
     let write_dir = base.join("rw");
     std::fs::create_dir_all(&read_dir).unwrap();
