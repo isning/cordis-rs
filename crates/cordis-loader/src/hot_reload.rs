@@ -571,6 +571,23 @@ struct KeyOperationGuard {
     _lifecycle_permit: tokio::sync::OwnedSemaphorePermit,
 }
 
+/// Result returned from blocking staging/preparation tasks.
+///
+/// Rust drops struct fields strictly in declaration order (RFC 1857),
+/// guaranteeing that `prepared`, `resolved`, `staged`, and the cancellation
+/// `guard` (`MountCancelGuard` / `ReloadCancelGuard`) always drop before
+/// `op_guard` releases the per-key semaphore and global lifecycle permit—both
+/// when a `spawn_blocking` `JoinHandle` is dropped before completion and when
+/// held across `.await` points such as `old_gate.drain(...).await`.
+struct StagedBlockingOutcome<G> {
+    prepared: PreparedPlugin,
+    resolved: ResolvedBundleInput,
+    staged: StagedArtifact,
+    artifact_kind: ArtifactKind,
+    guard: G,
+    op_guard: KeyOperationGuard,
+}
+
 /// RAII guard that prunes orphaned `key_locks` entries on any exit or async cancellation when the
 /// key is not mounted and no other waiter references its semaphore.
 struct KeyLockPruneGuard {
@@ -899,51 +916,50 @@ impl HotReloadController {
 
         // Offload bundle reads, SHA-256 hashing, staging copy, and native
         // `dlopen` (`Library::new`) onto Tokio's blocking pool.
-        let (mount_guard, staged, artifact_kind, resolved, prepared, op_guard) =
-            tokio::task::spawn_blocking(move || {
-                // Keep `op_guard` declared before `mount_guard` (and last in the `Ok` tuple) so
-                // error/panic unwinds and cancelled-future tuple drops always run
-                // `MountCancelGuard::drop` and drop staged/prepared state before releasing permits.
-                let op_guard = op_guard;
-                let mut mount_guard = mount_guard;
-                let (staged, artifact_kind, resolved, prepared) =
-                    stage_and_validate_artifact_blocking(
-                        &staging,
-                        &resolver,
-                        &key_for_blocking,
-                        &source_for_blocking,
-                        false,
-                        None,
-                        None,
-                        None,
-                        None,
-                        bundle_policy,
-                        permission_store.as_ref(),
-                        container_root.as_deref(),
-                        policy,
-                        &config_for_blocking,
-                        &inject_for_blocking,
-                        |lease| mount_guard.staged_lease = Some(lease),
-                        || mount_guard.resolver_registered = true,
-                    )?;
-                mount_guard.effective_id = resolved.bundle_plugin_id.clone();
-                Ok::<_, HotReloadError>((
-                    mount_guard,
-                    staged,
-                    artifact_kind,
-                    resolved,
-                    prepared,
-                    op_guard,
-                ))
+        let staged_mount = tokio::task::spawn_blocking(move || {
+            // Keep `op_guard` declared before `mount_guard` (and last in `StagedBlockingOutcome`)
+            // so error/panic unwinds and cancelled-future drops always run `MountCancelGuard::drop`
+            // and drop staged/prepared state before releasing permits.
+            let op_guard = op_guard;
+            let mut mount_guard = mount_guard;
+            let (staged, artifact_kind, resolved, prepared) =
+                stage_and_validate_artifact_blocking(
+                    &staging,
+                    &resolver,
+                    &key_for_blocking,
+                    &source_for_blocking,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    bundle_policy,
+                    permission_store.as_ref(),
+                    container_root.as_deref(),
+                    policy,
+                    &config_for_blocking,
+                    &inject_for_blocking,
+                    |lease| mount_guard.staged_lease = Some(lease),
+                    || mount_guard.resolver_registered = true,
+                )?;
+            mount_guard.effective_id = resolved.bundle_plugin_id.clone();
+            Ok::<_, HotReloadError>(StagedBlockingOutcome {
+                prepared,
+                resolved,
+                staged,
+                artifact_kind,
+                guard: mount_guard,
+                op_guard,
             })
-            .await
-            .map_err(|join_err| HotReloadError::SpawnFailed {
-                key: key.clone(),
-                generation: 0,
-                detail: format!("blocking mount staging task failed: {join_err}"),
-            })??;
+        })
+        .await
+        .map_err(|join_err| HotReloadError::SpawnFailed {
+            key: key.clone(),
+            generation: 0,
+            detail: format!("blocking mount staging task failed: {join_err}"),
+        })??;
 
-        let staged_generation = staged.generation;
+        let staged_generation = staged_mount.staged.generation;
         let root = self.root.clone();
         let slots = Arc::clone(&self.slots);
         let pending = Arc::clone(&self.pending_disposals);
@@ -960,8 +976,12 @@ impl HotReloadController {
         // or deletes an in-use staged artifact.
         let spawn_task = tokio::spawn(async move {
             let _pending_guard = pending_guard;
-            let _op_guard = op_guard;
-            let mut mount_guard = mount_guard;
+            let _op_guard = staged_mount.op_guard;
+            let mut mount_guard = staged_mount.guard;
+            let staged = staged_mount.staged;
+            let resolved = staged_mount.resolved;
+            let artifact_kind = staged_mount.artifact_kind;
+            let prepared = staged_mount.prepared;
 
             let handle =
                 root.spawn(prepared)
@@ -1113,53 +1133,54 @@ impl HotReloadController {
         let config_for_blocking = config.clone();
         let inject_for_blocking = inject.clone();
 
-        let (mut reload_guard, staged, artifact_kind, resolved, prepared, op_guard) =
-            tokio::task::spawn_blocking(move || {
-                // Keep `op_guard` declared before `reload_guard` (and last in the `Ok` tuple) so
-                // error/panic unwinds and cancelled-future tuple drops always run
-                // `ReloadCancelGuard::drop` and drop staged/prepared state before releasing permits.
-                let op_guard = op_guard;
-                let mut reload_guard = reload_guard;
-                let (staged, artifact_kind, resolved, prepared) =
-                    stage_and_validate_artifact_blocking(
-                        &staging,
-                        &resolver_for_blocking,
-                        &key_for_blocking,
-                        &source_for_blocking,
-                        true,
-                        expected_id_for_blocking.as_deref(),
-                        old_baseline_for_blocking.as_ref(),
-                        old_checker_for_blocking
-                            .as_deref()
-                            .map(PermissionChecker::grant),
-                        Some(old_artifact_kind),
-                        bundle_policy,
-                        permission_store.as_ref(),
-                        container_root.as_deref(),
-                        policy,
-                        &config_for_blocking,
-                        &inject_for_blocking,
-                        |lease| reload_guard.new_staged_lease = Some(lease),
-                        || reload_guard.resolver_touched = true,
-                    )?;
-                Ok::<_, HotReloadError>((
-                    reload_guard,
-                    staged,
-                    artifact_kind,
-                    resolved,
-                    prepared,
-                    op_guard,
-                ))
+        let mut staged_reload = tokio::task::spawn_blocking(move || {
+            // Keep `op_guard` declared before `reload_guard` (and last in `StagedBlockingOutcome`)
+            // so error/panic unwinds and cancelled-future drops always run
+            // `ReloadCancelGuard::drop` and drop staged/prepared state before releasing permits.
+            let op_guard = op_guard;
+            let mut reload_guard = reload_guard;
+            let (staged, artifact_kind, resolved, prepared) =
+                stage_and_validate_artifact_blocking(
+                    &staging,
+                    &resolver_for_blocking,
+                    &key_for_blocking,
+                    &source_for_blocking,
+                    true,
+                    expected_id_for_blocking.as_deref(),
+                    old_baseline_for_blocking.as_ref(),
+                    old_checker_for_blocking
+                        .as_deref()
+                        .map(PermissionChecker::grant),
+                    Some(old_artifact_kind),
+                    bundle_policy,
+                    permission_store.as_ref(),
+                    container_root.as_deref(),
+                    policy,
+                    &config_for_blocking,
+                    &inject_for_blocking,
+                    |lease| reload_guard.new_staged_lease = Some(lease),
+                    || reload_guard.resolver_touched = true,
+                )?;
+            Ok::<_, HotReloadError>(StagedBlockingOutcome {
+                prepared,
+                resolved,
+                staged,
+                artifact_kind,
+                guard: reload_guard,
+                op_guard,
             })
-            .await
-            .map_err(|join_err| HotReloadError::SpawnFailed {
-                key: key.to_owned(),
-                generation: prev_gen,
-                detail: format!("blocking reload staging task failed: {join_err}"),
-            })??;
+        })
+        .await
+        .map_err(|join_err| HotReloadError::SpawnFailed {
+            key: key.to_owned(),
+            generation: prev_gen,
+            detail: format!("blocking reload staging task failed: {join_err}"),
+        })??;
 
         // 3. Flip Active -> Draining admission gate and wait up to `drain_timeout`
         //    for in-flight calls to complete before forcing Fiber disposal.
+        //    `staged_reload` stays intact across this `.await` so cancelling `reload()`
+        //    drops `prepared`/`staged`/`ReloadCancelGuard` BEFORE `op_guard` releases permits.
         let (forced_drain, _remaining, drain_elapsed) =
             old_gate.drain(self.policy.drain_timeout).await;
         if forced_drain {
@@ -1171,16 +1192,17 @@ impl HotReloadController {
         // `root.spawn(old_prepared)`) into a detached Tokio task holding the owned permits,
         // `old_staged_lease`, and `PendingDisposalGuard`, so cancelling `reload()` mid-dispose/spawn
         // never orphans a live/partially-disposed fiber or deletes an in-use staged artifact.
-        reload_guard.phase = ReloadCancelPhase::AfterDispose {
+        staged_reload.guard.phase = ReloadCancelPhase::AfterDispose {
             _old_staged_lease: Arc::clone(&old_staged_lease),
-            effective_id: resolved
+            effective_id: staged_reload
+                .resolved
                 .bundle_plugin_id
                 .clone()
                 .or_else(|| expected_plugin_id.clone()),
         };
 
         let key_owned = key.to_owned();
-        let new_generation = staged.generation;
+        let new_generation = staged_reload.staged.generation;
         let root = self.root.clone();
         let resolver = Arc::clone(&self.resolver);
         let slots = Arc::clone(&self.slots);
@@ -1195,9 +1217,12 @@ impl HotReloadController {
 
         let post_drain_task = tokio::spawn(async move {
             let _pending_guard = pending_guard;
-            let _op_guard = op_guard;
-            let mut reload_guard = reload_guard;
-            let prepared = prepared;
+            let _op_guard = staged_reload.op_guard;
+            let mut reload_guard = staged_reload.guard;
+            let staged = staged_reload.staged;
+            let resolved = staged_reload.resolved;
+            let artifact_kind = staged_reload.artifact_kind;
+            let prepared = staged_reload.prepared;
 
             if let Err(err) = old_handle.dispose().await {
                 return Err(HotReloadError::DrainFailed {
