@@ -604,3 +604,12 @@ async fn portable_service_require_permission_does_not_recurse_and_enforces_calle
         cordis_plugin_sdk::WireResult::Ok(v) => panic!("unpermitted caller succeeded with {v}"),
     }
 }
+
+#[test]
+fn postcard_depth_limited_deserializer_preserves_binary_human_readable_flag() {
+    let addr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 42, 7));
+    let bytes = encode_portable(WireCodec::Postcard, &addr).expect("encode IpAddr postcard");
+    let decoded: std::net::IpAddr =
+        decode_portable(WireCodec::Postcard, &bytes).expect("decode IpAddr postcard");
+    assert_eq!(decoded, addr);
+}

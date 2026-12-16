@@ -383,6 +383,7 @@ where
     fn deserialize_unit_struct<V: serde::de::Visitor<'de>>(self, name: &'static str, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_unit_struct(name, visitor) }
     fn deserialize_identifier<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_identifier(visitor) }
     fn deserialize_ignored_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_ignored_any(visitor) }
+    fn is_human_readable(&self) -> bool { self.inner.is_human_readable() }
 
     fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         let next = self.remaining.checked_sub(1).ok_or_else(|| {
@@ -757,6 +758,12 @@ impl<T> Default for PortableReturnEncoder<T> {
     }
 }
 
+fn rollback_stream_rx_handle(ctx: Option<&crate::Context>, handle: crate::AbiStreamRxHandle) {
+    if let Some(c) = ctx {
+        let _ = <crate::CordisStreamRx<()> as crate::CordisFfiTransfer>::from_abi(handle, c);
+    }
+}
+
 impl<T> PortableReturnEncoder<crate::CordisStreamRx<T>>
 where
     T: Send + 'static + Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
@@ -767,11 +774,23 @@ where
         codec: WireCodec,
         result: PluginResult<crate::CordisStreamRx<T>>,
     ) -> PluginResult<AbiBytes> {
-        let wire: WireResult<crate::AbiStreamRxHandle, PluginError> = match result {
-            Ok(rx) => WireResult::Ok(rx.into_abi_with_ctx(ctx, codec)?),
-            Err(err) => WireResult::Err(err),
+        let (wire, transferred): (
+            WireResult<crate::AbiStreamRxHandle, PluginError>,
+            Option<crate::AbiStreamRxHandle>,
+        ) = match result {
+            Ok(rx) => {
+                let handle = rx.into_abi_with_ctx(ctx, codec)?;
+                (WireResult::Ok(handle), Some(handle))
+            }
+            Err(err) => (WireResult::Err(err), None),
         };
-        encode_portable(codec, &wire)
+        let encoded = encode_portable(codec, &wire);
+        if encoded.is_err()
+            && let Some(handle) = transferred
+        {
+            rollback_stream_rx_handle(ctx, handle);
+        }
+        encoded
     }
 }
 
@@ -1025,11 +1044,23 @@ where
         codec: WireCodec,
         result: PluginResult<(A, crate::CordisStreamRx<T>)>,
     ) -> PluginResult<AbiBytes> {
-        let wire: WireResult<(A, crate::AbiStreamRxHandle), PluginError> = match result {
-            Ok((meta, rx)) => WireResult::Ok((meta, rx.into_abi_with_ctx(ctx, codec)?)),
-            Err(err) => WireResult::Err(err),
+        let (wire, transferred): (
+            WireResult<(A, crate::AbiStreamRxHandle), PluginError>,
+            Option<crate::AbiStreamRxHandle>,
+        ) = match result {
+            Ok((meta, rx)) => {
+                let handle = rx.into_abi_with_ctx(ctx, codec)?;
+                (WireResult::Ok((meta, handle)), Some(handle))
+            }
+            Err(err) => (WireResult::Err(err), None),
         };
-        encode_portable(codec, &wire)
+        let encoded = encode_portable(codec, &wire);
+        if encoded.is_err()
+            && let Some(handle) = transferred
+        {
+            rollback_stream_rx_handle(ctx, handle);
+        }
+        encoded
     }
 }
 
@@ -1044,11 +1075,23 @@ where
         codec: WireCodec,
         result: PluginResult<(crate::CordisStreamRx<T>, B)>,
     ) -> PluginResult<AbiBytes> {
-        let wire: WireResult<(crate::AbiStreamRxHandle, B), PluginError> = match result {
-            Ok((rx, meta)) => WireResult::Ok((rx.into_abi_with_ctx(ctx, codec)?, meta)),
-            Err(err) => WireResult::Err(err),
+        let (wire, transferred): (
+            WireResult<(crate::AbiStreamRxHandle, B), PluginError>,
+            Option<crate::AbiStreamRxHandle>,
+        ) = match result {
+            Ok((rx, meta)) => {
+                let handle = rx.into_abi_with_ctx(ctx, codec)?;
+                (WireResult::Ok((handle, meta)), Some(handle))
+            }
+            Err(err) => (WireResult::Err(err), None),
         };
-        encode_portable(codec, &wire)
+        let encoded = encode_portable(codec, &wire);
+        if encoded.is_err()
+            && let Some(handle) = transferred
+        {
+            rollback_stream_rx_handle(ctx, handle);
+        }
+        encoded
     }
 }
 
