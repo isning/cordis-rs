@@ -812,7 +812,7 @@ impl RuntimeStore {
                 let Some(bundle_name) = bundle_dir.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                if bundle_name.starts_with(".tmp-") {
+                if bundle_name.starts_with(".tmp-") || bundle_name.starts_with(".stale-") {
                     continue;
                 }
                 let composite = format!("{abi_name}/{bundle_name}");
@@ -820,9 +820,14 @@ impl RuntimeStore {
                     report.preserved.push(composite);
                 } else {
                     let bytes = dir_size_bytes(&bundle_dir);
-                    fs::remove_dir_all(&bundle_dir)?;
-                    report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
-                    report.removed.push(composite);
+                    match fs::remove_dir_all(&bundle_dir) {
+                        Ok(()) => {
+                            report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+                            report.removed.push(composite);
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err.into()),
+                    }
                 }
             }
 

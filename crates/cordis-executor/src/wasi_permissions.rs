@@ -48,23 +48,59 @@ pub(crate) fn check_authority_capability(
     name: &str,
     scope: &str,
 ) -> bool {
-    if name.is_empty() {
+    let name_trimmed = name.trim();
+    if name_trimmed.is_empty() {
         return false;
     }
     let checker = authority.checker();
-    let canonical = normalize_permission_id_cow(name);
+    let canonical = normalize_permission_id_cow(name_trimmed);
     let canon = canonical.as_ref();
     let rules = checker.rules();
     if rules.denied_permissions().contains(canon) {
         return false;
     }
-    if !scope.is_empty() && scope != "*" {
-        let scoped = format!("{canon}:{scope}");
-        if rules.denied_permissions().contains(&scoped) {
+    let scope_trimmed = scope.trim();
+    if !scope_trimmed.is_empty() && scope_trimmed != "*" {
+        let scoped_raw = format!("{canon}:{scope_trimmed}");
+        let scoped_canon = normalize_permission_id_cow(&scoped_raw);
+        if rules.denied_permissions().contains(scoped_canon.as_ref()) {
             return false;
         }
-        if checker.check_permission(&scoped).is_ok() {
+        if checker.check_permission(scoped_canon.as_ref()).is_ok() {
             return true;
+        }
+        // Target-scoped built-in domains must enforce their concrete target
+        // allowlists, SSRF guards, and portless/path denies directly without
+        // falling back to the unscoped domain permission.
+        match canon {
+            "net:listen" => return false,
+            "net:connect" => {
+                return checker
+                    .check_net_connect(NetConnectTarget::new(scope_trimmed))
+                    .is_ok();
+            }
+            "net:https" => {
+                return checker
+                    .check_net_connect(NetConnectTarget::new(scope_trimmed).with_https(true))
+                    .is_ok();
+            }
+            "net:http" => {
+                return checker
+                    .check_net_connect(NetConnectTarget::new(scope_trimmed).with_https(false))
+                    .is_ok();
+            }
+            "fs:read" => {
+                return checker
+                    .check_fs_path(std::path::Path::new(scope_trimmed), FsAccessMode::Read)
+                    .is_ok();
+            }
+            "fs:write" => {
+                return checker
+                    .check_fs_path(std::path::Path::new(scope_trimmed), FsAccessMode::Write)
+                    .is_ok();
+            }
+            "env:read" => return checker.check_env_var(scope_trimmed).is_ok(),
+            _ => {}
         }
     }
     checker.check_permission(canon).is_ok()
