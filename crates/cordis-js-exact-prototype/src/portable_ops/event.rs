@@ -13,6 +13,12 @@ pub(crate) async fn op_context_portable_event_query(
 ) -> Result<PortableEventQueryProjection, deno_error::JsErrorBox> {
     let context = {
         let state = state.borrow();
+        if let Some(sandbox) = state.try_borrow::<crate::permissions::JsSandboxState>() {
+            sandbox
+                .checker
+                .check_permission("event:emit")
+                .map_err(|e| deno_error::JsErrorBox::generic(format!("permission denied: {e}")))?;
+        }
         let domain = state.borrow::<DomainState>();
         let Some(context) = domain
             .foreign_contexts
@@ -68,6 +74,12 @@ pub(crate) async fn op_context_portable_event_waterfall_start(
 ) -> Result<PortableEventWaterfallProjection, deno_error::JsErrorBox> {
     let context = {
         let state = state.borrow();
+        if let Some(sandbox) = state.try_borrow::<crate::permissions::JsSandboxState>() {
+            sandbox
+                .checker
+                .check_permission("event:emit")
+                .map_err(|e| deno_error::JsErrorBox::generic(format!("permission denied: {e}")))?;
+        }
         let domain = state.borrow::<DomainState>();
         let Some(context) = domain
             .foreign_contexts
@@ -129,13 +141,17 @@ pub(crate) async fn op_context_portable_event_waterfall_resume(
     suspension: u32,
     #[serde] outcome: PortableWaterfallTailOutcomeProjection,
 ) -> Result<PortableEventWaterfallProjection, deno_error::JsErrorBox> {
-    let tail = {
+    enum ValidatedWaterfallOutcome {
+        Result(Result<ValuePacket, PortableEventFailure>),
+        Next(PortableAroundFailure),
+        Panic(String),
+    }
+
+    let (tail, validated_outcome) = {
         let mut state = state.borrow_mut();
-        let tail = state
-            .borrow_mut::<DomainState>()
-            .portable_event_waterfalls
-            .remove(&suspension);
-        let Some(tail) = tail else {
+        crate::permissions::check_sandbox_permission(&state, "event:emit")?;
+        let domain = state.borrow_mut::<DomainState>();
+        if !domain.portable_event_waterfalls.contains_key(&suspension) {
             return Ok(PortableEventWaterfallProjection::Error {
                 error: PortableEventErrorProjection {
                     kind: "adapter",
@@ -145,27 +161,38 @@ pub(crate) async fn op_context_portable_event_waterfall_resume(
                     receipt: None,
                 },
             });
-        };
-        tail
-    };
-    let outcome = match outcome {
-        PortableWaterfallTailOutcomeProjection::Ok { packet } => Ok(ValuePacket::try_from(packet)?),
-        PortableWaterfallTailOutcomeProjection::Error { code, message } => {
-            Err(PortableEventFailure { code, message })
         }
-        PortableWaterfallTailOutcomeProjection::Next { receipt } => {
-            let failure = {
-                let mut state = state.borrow_mut();
-                state
-                    .borrow_mut::<DomainState>()
+        let validated_outcome = match outcome {
+            PortableWaterfallTailOutcomeProjection::Ok { packet } => {
+                ValidatedWaterfallOutcome::Result(Ok(ValuePacket::try_from(packet)?))
+            }
+            PortableWaterfallTailOutcomeProjection::Error { code, message } => {
+                ValidatedWaterfallOutcome::Result(Err(PortableEventFailure { code, message }))
+            }
+            PortableWaterfallTailOutcomeProjection::Next { receipt } => {
+                let failure = domain
                     .portable_event_next_failures
                     .remove(&receipt)
                     .ok_or_else(|| {
                         deno_error::JsErrorBox::type_error(
                             "stale portable Event Next failure receipt",
                         )
-                    })?
-            };
+                    })?;
+                ValidatedWaterfallOutcome::Next(failure)
+            }
+            PortableWaterfallTailOutcomeProjection::Panic { diagnostic } => {
+                ValidatedWaterfallOutcome::Panic(diagnostic)
+            }
+        };
+        let tail = domain
+            .portable_event_waterfalls
+            .remove(&suspension)
+            .expect("suspension presence verified above");
+        (tail, validated_outcome)
+    };
+    let outcome = match validated_outcome {
+        ValidatedWaterfallOutcome::Result(outcome) => outcome,
+        ValidatedWaterfallOutcome::Next(failure) => {
             return match failure {
                 PortableAroundFailure::Invocation(failure) => {
                     match tail.1.resume_invocation(failure).await {
@@ -207,7 +234,7 @@ pub(crate) async fn op_context_portable_event_waterfall_resume(
                 }
             };
         }
-        PortableWaterfallTailOutcomeProjection::Panic { diagnostic } => {
+        ValidatedWaterfallOutcome::Panic(diagnostic) => {
             return match tail.1.resume_panic(diagnostic).await {
                 Ok(packet) => Ok(PortableEventWaterfallProjection::Complete {
                     packet: PortablePacketProjection::try_from(packet)?,
@@ -233,28 +260,36 @@ pub(crate) fn op_context_portable_event_consume_failure_receipt(
     state: &mut OpState,
     #[bigint] instance: u64,
     receipt: u32,
-) -> bool {
+) -> Result<bool, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_any_permission(state, &["event:emit", "event:subscribe"])?;
     let domain = state.borrow_mut::<DomainState>();
     let Some((owner, identity)) = domain.event_failure_receipts.remove(&receipt) else {
-        return false;
+        return Ok(false);
     };
     if owner != instance {
         domain
             .event_failure_receipts
             .insert(receipt, (owner, identity));
-        return false;
+        return Ok(false);
     }
     domain.last_consumed_event_failure_receipt = Some((receipt, identity));
-    true
+    Ok(true)
 }
 
 fn register_portable_event_callback(
-    state: &mut DomainState,
+    op_state: &mut OpState,
     instance: u64,
     descriptor: PortableEventContractProjection,
     callback: v8::Global<v8::Function>,
     kind: PortableEventCallbackKind,
 ) -> Result<PortableEventRegistrationProjection, deno_error::JsErrorBox> {
+    if let Some(sandbox) = op_state.try_borrow::<crate::permissions::JsSandboxState>() {
+        sandbox
+            .checker
+            .check_permission("event:subscribe")
+            .map_err(|e| deno_error::JsErrorBox::generic(format!("permission denied: {e}")))?;
+    }
+    let state = op_state.borrow_mut::<DomainState>();
     let context = state
         .foreign_contexts
         .get(&instance)
@@ -431,24 +466,25 @@ pub(crate) fn op_context_portable_event_registration_remove(
     state: &mut OpState,
     #[bigint] instance: u64,
     registration: u32,
-) -> String {
+) -> Result<String, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "event:subscribe")?;
     let domain = state.borrow_mut::<DomainState>();
     let Some(record) = domain.portable_event_registrations.get_mut(&registration) else {
-        return "staleRegistration".into();
+        return Ok("staleRegistration".into());
     };
     if record.instance != instance || !domain.foreign_contexts.contains_key(&instance) {
-        return "staleRegistration".into();
+        return Ok("staleRegistration".into());
     }
     let callback = record.callback;
     let Some(control) = record.registration.take() else {
-        return "alreadyRemoved".into();
+        return Ok("alreadyRemoved".into());
     };
     let removed = control.remove();
     domain.portable_event_callbacks.remove(&callback);
     if removed {
-        "removed".into()
+        Ok("removed".into())
     } else {
-        "staleRegistration".into()
+        Ok("staleRegistration".into())
     }
 }
 
@@ -461,7 +497,7 @@ pub(crate) fn op_context_portable_event_on_query(
     #[scoped] callback: v8::Global<v8::Function>,
 ) -> Result<PortableEventRegistrationProjection, deno_error::JsErrorBox> {
     register_portable_event_callback(
-        state.borrow_mut::<DomainState>(),
+        state,
         instance,
         descriptor,
         callback,
@@ -478,7 +514,7 @@ pub(crate) fn op_context_portable_event_on_observer(
     #[scoped] callback: v8::Global<v8::Function>,
 ) -> Result<PortableEventRegistrationProjection, deno_error::JsErrorBox> {
     register_portable_event_callback(
-        state.borrow_mut::<DomainState>(),
+        state,
         instance,
         descriptor,
         callback,
@@ -495,7 +531,7 @@ pub(crate) fn op_context_portable_event_on_mapper(
     #[scoped] callback: v8::Global<v8::Function>,
 ) -> Result<PortableEventRegistrationProjection, deno_error::JsErrorBox> {
     register_portable_event_callback(
-        state.borrow_mut::<DomainState>(),
+        state,
         instance,
         descriptor,
         callback,
@@ -512,7 +548,7 @@ pub(crate) fn op_context_portable_event_on_around(
     #[scoped] callback: v8::Global<v8::Function>,
 ) -> Result<PortableEventRegistrationProjection, deno_error::JsErrorBox> {
     register_portable_event_callback(
-        state.borrow_mut::<DomainState>(),
+        state,
         instance,
         descriptor,
         callback,
@@ -527,15 +563,15 @@ pub(crate) fn op_context_portable_event_on_around(
 pub(crate) fn op_context_portable_event_dispatcher_set(
     state: &mut OpState,
     #[scoped] dispatcher: v8::Global<v8::Function>,
-) {
-    let previous = state
-        .borrow_mut::<DomainState>()
-        .portable_event_dispatcher
-        .replace(dispatcher);
-    assert!(
-        previous.is_none(),
-        "portable Event dispatcher installed twice"
-    );
+) -> Result<(), deno_error::JsErrorBox> {
+    let slot = &mut state.borrow_mut::<DomainState>().portable_event_dispatcher;
+    if slot.is_some() {
+        return Err(deno_error::JsErrorBox::generic(
+            "portable Event dispatcher installed twice",
+        ));
+    }
+    *slot = Some(dispatcher);
+    Ok(())
 }
 
 #[op2]
@@ -543,6 +579,7 @@ pub(crate) fn op_context_portable_event_dispatcher_set(
 pub(crate) fn op_context_portable_event_take(
     state: &mut OpState,
 ) -> Result<PortableEventInvocationProjection, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_any_permission(state, &["event:emit", "event:subscribe"])?;
     let domain = state.borrow_mut::<DomainState>();
     let invocation = domain
         .portable_event_invocation
@@ -557,6 +594,7 @@ pub(crate) fn op_context_portable_event_callback(
     state: &mut OpState,
     callback: u32,
 ) -> Result<v8::Global<v8::Function>, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_any_permission(state, &["event:emit", "event:subscribe"])?;
     let domain = state.borrow_mut::<DomainState>();
     domain.portable_event_active_callback = Some(callback);
     domain
@@ -567,23 +605,26 @@ pub(crate) fn op_context_portable_event_callback(
 }
 
 #[op2(fast)]
-pub(crate) fn op_context_portable_event_checkpoint(state: &mut OpState) -> bool {
+pub(crate) fn op_context_portable_event_checkpoint(
+    state: &mut OpState,
+) -> Result<bool, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_any_permission(state, &["event:emit", "event:subscribe"])?;
     let domain = state.borrow::<DomainState>();
     let Some(callback) = domain.portable_event_active_callback else {
-        return false;
+        return Ok(false);
     };
     let Some(instance) = domain
         .portable_event_callbacks
         .get(&callback)
         .map(|callback| callback.instance)
     else {
-        return false;
+        return Ok(false);
     };
     let Some(checkpoint) = domain.portable_event_checkpoints.get(&instance) else {
-        return false;
+        return Ok(false);
     };
     checkpoint.mark_entered();
-    true
+    Ok(true)
 }
 
 #[op2(fast)]
@@ -631,6 +672,7 @@ pub(crate) fn op_context_portable_event_finish(
     invocation: u32,
     #[serde] outcome: PortableEventCallbackOutcomeProjection,
 ) -> Result<(), deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_any_permission(state, &["event:emit", "event:subscribe"])?;
     let domain = state.borrow_mut::<DomainState>();
     if domain.portable_event_active_invocation != Some(invocation) {
         return Ok(());
@@ -674,6 +716,7 @@ pub(crate) async fn op_context_portable_event_next(
 ) -> Result<PortableEventNextProjection, deno_error::JsErrorBox> {
     let capability = {
         let state = state.borrow();
+        crate::permissions::check_sandbox_any_permission(&state, &["event:emit", "event:subscribe"])?;
         state
             .borrow::<DomainState>()
             .portable_event_next

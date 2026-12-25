@@ -320,3 +320,35 @@ async fn concurrent_and_repeated_close_share_one_terminal_drain() {
     assert_eq!(group.close().await, first);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
+
+#[cfg(feature = "experimental-foreign")]
+#[tokio::test]
+async fn effect_group_close_drains_when_owning_root_context_was_dropped_first() {
+    let cleaned = Arc::new(AtomicUsize::new(0));
+    let group = {
+        let root = Context::new();
+        let group = root
+            .experimental_effect_group(EffectGroupStrategy::SequentialLifo)
+            .expect("create effect group");
+        let cleaned_cb = Arc::clone(&cleaned);
+        group
+            .effect(move || {
+                let cleaned_cb = Arc::clone(&cleaned_cb);
+                async move {
+                    cleaned_cb.fetch_add(1, Ordering::SeqCst);
+                    Ok::<(), Infallible>(())
+                }
+            })
+            .expect("register cleanup in group");
+        group
+    };
+
+    let report = tokio::time::timeout(Duration::from_secs(2), group.close())
+        .await
+        .expect("EffectGroup::close must not deadlock after root drop");
+    assert!(
+        report.failures().is_empty(),
+        "expected clean drain report: {report:?}"
+    );
+    assert_eq!(cleaned.load(Ordering::SeqCst), 1);
+}

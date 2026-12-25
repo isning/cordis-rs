@@ -72,8 +72,14 @@ impl HarnessShutdown {
     /// Commit framework-owned reverse-order teardown and await its receipt.
     #[doc(hidden)]
     pub async fn run(self) -> HarnessShutdownReceipt {
+        let binding = self
+            .members
+            .first()
+            .and_then(|member| member.fiber.fiber.runtime_root())
+            .map(|root| root.runtime.clone())
+            .unwrap_or_else(crate::runtime::RuntimeBinding::shared_unattached);
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        crate::effect::spawn_completion(async move {
+        binding.spawn_completion(async move {
             let receipt = self.run_owned().await;
             let _ = sender.send(receipt);
         });

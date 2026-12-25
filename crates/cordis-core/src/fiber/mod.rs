@@ -37,7 +37,7 @@ use parking_lot::Mutex;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 #[cfg(test)]
 pub(crate) struct EraJournalProbe {
@@ -560,21 +560,104 @@ pub struct TerminalCleanupFailure {
 ///
 /// `pub(crate)` on purpose (ADR 0004): callers receive the opaque [`FiberHandle`]
 /// control handle and [`FiberId`] correlation value, never the Fiber body.
+/// Strictly monotonic terminal lifecycle bits for a [`Fiber`].
+///
+/// Bits can only transition `0 -> 1` via `fetch_or`; once set they never clear.
+/// `GRAPH_TERMINAL` and `TEARDOWN_CLAIMED` are orthogonal: a group disposal
+/// marking `GRAPH_TERMINAL` never strips `TEARDOWN_CLAIMED` from the single
+/// teardown owner that must drive `teardown_body()` through `DISPOSED`.
+pub(crate) struct TerminalPhase(AtomicU8);
+
+impl TerminalPhase {
+    const GRAPH_TERMINAL: u8 = 1 << 0;
+    const TEARDOWN_CLAIMED: u8 = 1 << 1;
+    const DISPOSED: u8 = 1 << 2;
+
+    const fn new() -> Self {
+        Self(AtomicU8::new(0))
+    }
+
+    pub(crate) fn mark_graph_terminal(&self) {
+        self.0.fetch_or(Self::GRAPH_TERMINAL, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_graph_terminal(&self) -> bool {
+        (self.0.load(Ordering::SeqCst) & Self::GRAPH_TERMINAL) != 0
+    }
+
+    /// Monotonically claim terminal teardown ownership. Returns `true` if
+    /// another owner already claimed it.
+    pub(crate) fn claim_teardown(&self) -> bool {
+        (self.0.fetch_or(Self::TEARDOWN_CLAIMED, Ordering::SeqCst) & Self::TEARDOWN_CLAIMED) != 0
+    }
+
+    pub(crate) fn is_teardown_claimed(&self) -> bool {
+        (self.0.load(Ordering::SeqCst) & Self::TEARDOWN_CLAIMED) != 0
+    }
+
+    pub(crate) fn mark_disposed(&self) {
+        self.0.fetch_or(Self::DISPOSED, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_disposed(&self) -> bool {
+        (self.0.load(Ordering::SeqCst) & Self::DISPOSED) != 0
+    }
+}
+
+/// Reversible, active-phase orthogonal runtime flags for a [`Fiber`].
+pub(crate) struct FiberRuntimeFlags(AtomicU8);
+
+impl FiberRuntimeFlags {
+    pub(crate) const GENERATION_REPLACING: u8 = 1 << 0;
+    pub(crate) const DRAINING: u8 = 1 << 1;
+    pub(crate) const CAPTURING_CLEANUP: u8 = 1 << 2;
+    pub(crate) const CREATION_PENDING: u8 = 1 << 3;
+    pub(crate) const APPLIED: u8 = 1 << 4;
+
+    const fn new() -> Self {
+        Self(AtomicU8::new(0))
+    }
+
+    pub(crate) fn set(&self, flag: u8) {
+        self.0.fetch_or(flag, Ordering::SeqCst);
+    }
+
+    pub(crate) fn clear(&self, flag: u8) {
+        self.0.fetch_and(!flag, Ordering::SeqCst);
+    }
+
+    pub(crate) fn contains(&self, flag: u8) -> bool {
+        (self.0.load(Ordering::SeqCst) & flag) != 0
+    }
+}
+
+struct RuntimeFlagGuard<'a> {
+    flags: &'a FiberRuntimeFlags,
+    bit: u8,
+}
+
+impl<'a> RuntimeFlagGuard<'a> {
+    fn acquire(flags: &'a FiberRuntimeFlags, bit: u8) -> Self {
+        flags.set(bit);
+        Self { flags, bit }
+    }
+}
+
+impl Drop for RuntimeFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.flags.clear(self.bit);
+    }
+}
+
 pub(crate) struct Fiber {
     id: FiberId,
-    /// Lifecycle liveness is separate from opaque correlation identity.
-    alive: AtomicBool,
-    /// Terminal Open-to-Closing claim. Besides arbitration, this is a
-    /// synchronous generation-gate close: gated publication rechecks it so
-    /// nothing can commit after terminal disposal has linearized.
-    disposing: AtomicBool,
+    /// Strictly monotonic terminal lifecycle bits (`GRAPH_TERMINAL | TEARDOWN_CLAIMED | DISPOSED`).
+    pub(crate) terminal: TerminalPhase,
+    /// Reversible active-phase runtime flags (`GENERATION_REPLACING`, `DRAINING`,
+    /// `CAPTURING_CLEANUP`, `CREATION_PENDING`, `APPLIED`).
+    pub(crate) runtime_flags: FiberRuntimeFlags,
     #[cfg(feature = "internal-api")]
     generation_closing: tokio::sync::watch::Sender<u64>,
-    /// A same-Fiber generation replacement has committed but its detached
-    /// owner may not have published `Unloading` yet. This closes the same tiny
-    /// admission window for restart/update replacement without conflating it
-    /// with terminal Fiber liveness.
-    generation_replacing: AtomicBool,
     /// Exact identity of the generation whose gate can currently open. A
     /// fresh identity is installed before every apply; old capabilities never
     /// compare equal after a replacement.
@@ -582,9 +665,6 @@ pub(crate) struct Fiber {
     generation: Mutex<GenerationId>,
     /// Serializes exact Service mutation with the synchronous generation-close claim.
     pub(crate) service_mutation_gate: Mutex<()>,
-    /// Full terminal barrier publication: set only after cleanup, Disposed,
-    /// exact residency release, and conditional Registry prune have finished.
-    dispose_complete: AtomicBool,
     dispose_done: tokio::sync::Notify,
     /// Display name resolved from the plugin name.
     pub(crate) name: String,
@@ -599,7 +679,6 @@ pub(crate) struct Fiber {
     /// cleanup before claiming older entries or publishing a terminal barrier.
     drain_cleanup: Mutex<Option<Arc<DrainCleanup>>>,
     terminal_cleanup_failures: Mutex<Vec<TerminalCleanupFailure>>,
-    capturing_terminal_cleanup: AtomicBool,
     runtime_domain_member: Mutex<Option<crate::plugin::RuntimeDomainMemberLease>>,
     runtime_domain_shutdown: Mutex<Option<crate::plugin::RuntimeDomainShutdown>>,
     /// The settle protocol slot. Everything about when this fiber may
@@ -615,25 +694,15 @@ pub(crate) struct Fiber {
     pub(crate) spawn_state: SpawnState,
     /// The exact private Registry residency capability for this Fiber.
     pub(crate) residency: Mutex<Option<ResidencyClaim>>,
-    /// Drain-in-flight mark: set across [`Fiber::drain_disposables`],
-    /// where the fiber's `Context::run` tasks are being joined. Read by
-    /// the settle-context refusal (ADR 0019) — an observer entry called
-    /// from one of those tasks is waiting out a drain that awaits it.
-    draining: AtomicBool,
+    /// Parent fiber cleanup token for ungrouped `SpawnOrigin::Foreign` children (`AP-68`).
+    #[cfg(feature = "experimental-foreign")]
+    pub(crate) parent_disposable: Mutex<Option<(std::sync::Weak<Fiber>, crate::effect::DisposableToken)>>,
     /// Test-only source mutant: stop a drain after its first claimed cleanup.
     #[cfg(test)]
     t112_mutate_stop_after_first_cleanup: AtomicBool,
     /// Test-only source mutant: let a stale capability issue into a replacement journal.
     #[cfg(all(test, feature = "experimental-foreign"))]
     pub(crate) t111_mutate_admit_stale_generation: AtomicBool,
-    /// The first apply has run (any outcome). With `creation_pending`,
-    /// gates first-apply ownership: only the creation's initial pass may
-    /// run it, so a convergence that wins the slot in the spawn window
-    /// can neither double-apply nor swallow a first-apply failure.
-    pub(crate) applied: AtomicBool,
-    /// Set from allocation until the spawn transaction's handoff (or a
-    /// teardown). See `applied`.
-    pub(crate) creation_pending: AtomicBool,
     pub(crate) explicit_restart_count: std::sync::atomic::AtomicU64,
 }
 
@@ -657,6 +726,12 @@ impl Fiber {
         });
     }
 
+    /// Central notification hook whenever a generation closes or transitions out
+    /// of an open admission state.
+    pub(crate) fn transition_generation_closed(&self) {
+        self.broadcast_generation_closing();
+    }
+
     /// Allocate one fresh Fiber with an unforgeable correlation identity.
     pub(crate) fn new(name: impl Into<String>) -> Arc<Self> {
         Self::new_with_edges(name, Vec::new())
@@ -668,15 +743,13 @@ impl Fiber {
     ) -> Arc<Self> {
         Arc::new(Self {
             id: FiberId(Arc::new(0)),
-            alive: AtomicBool::new(true),
-            disposing: AtomicBool::new(false),
+            terminal: TerminalPhase::new(),
+            runtime_flags: FiberRuntimeFlags::new(),
             #[cfg(feature = "internal-api")]
             generation_closing: tokio::sync::watch::channel(0).0,
-            generation_replacing: AtomicBool::new(false),
             #[cfg(feature = "internal-api")]
             generation: Mutex::new(GenerationId::fresh()),
             service_mutation_gate: Mutex::new(()),
-            dispose_complete: AtomicBool::new(false),
             dispose_done: tokio::sync::Notify::new(),
             name: name.into(),
             dependency_edges: Mutex::new(dependency_edges.into()),
@@ -684,22 +757,18 @@ impl Fiber {
             disposables: Mutex::new(DisposableList::new()),
             drain_cleanup: Mutex::new(None),
             terminal_cleanup_failures: Mutex::new(Vec::new()),
-            capturing_terminal_cleanup: AtomicBool::new(false),
             runtime_domain_member: Mutex::new(None),
             runtime_domain_shutdown: Mutex::new(None),
             slot: InertiaSlot::new(),
             error: Mutex::new(None),
             spawn_state: SpawnState::new(),
             residency: Mutex::new(None),
-            draining: AtomicBool::new(false),
+            #[cfg(feature = "experimental-foreign")]
+            parent_disposable: Mutex::new(None),
             #[cfg(test)]
             t112_mutate_stop_after_first_cleanup: AtomicBool::new(false),
             #[cfg(all(test, feature = "experimental-foreign"))]
             t111_mutate_admit_stale_generation: AtomicBool::new(false),
-            applied: AtomicBool::new(false),
-            // the spawn transaction marks its own window; fibers built
-            // any other way (the root, test fixtures) have none
-            creation_pending: AtomicBool::new(false),
             explicit_restart_count: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -774,6 +843,14 @@ impl Fiber {
         // Reliable state wakeups are protocol signals, separate from optional
         // Runtime observation. Revisions were committed with the state write;
         // the wake comes only after the state transition's durable follow-up.
+        if matches!(old, FiberState::Loading | FiberState::Active)
+            || matches!(
+                next,
+                FiberState::Unloading | FiberState::Failed | FiberState::Disposed
+            )
+        {
+            self.transition_generation_closed();
+        }
         self.state.notify();
 
         if let Some(root) = root {
@@ -785,6 +862,8 @@ impl Fiber {
                         realm: crate::ServiceRealm::new(root.realm_membership.clone(), slot.realm),
                         previous: (old == FiberState::Active).then(|| id.clone()),
                         current: (next == FiberState::Active).then_some(id),
+                        #[cfg(feature = "experimental-foreign")]
+                        portable: (next == FiberState::Active).then_some(slot.portable).flatten(),
                     },
                 );
             }
@@ -812,9 +891,9 @@ impl Fiber {
     }
 
     pub(crate) fn claim_terminal_while_gated(&self) -> bool {
-        let already_claimed = self.disposing.swap(true, Ordering::SeqCst);
+        let already_claimed = self.terminal.claim_teardown();
         if !already_claimed {
-            self.broadcast_generation_closing();
+            self.transition_generation_closed();
         }
         already_claimed
     }
@@ -835,11 +914,12 @@ impl Fiber {
         let root = self.spawn_state.root();
         let _roster = root.as_ref().map(|root| root.harness_terminal_gate.lock());
         let _gate = self.service_mutation_gate.lock();
-        if self.disposing.load(Ordering::SeqCst) {
+        if self.terminal.is_teardown_claimed() {
             return false;
         }
-        self.generation_replacing.store(true, Ordering::SeqCst);
-        self.broadcast_generation_closing();
+        self.runtime_flags
+            .set(FiberRuntimeFlags::GENERATION_REPLACING);
+        self.transition_generation_closed();
         true
     }
 
@@ -940,6 +1020,7 @@ impl Fiber {
     fn open_generation(&self) {
         let _gate = self.service_mutation_gate.lock();
         *self.generation.lock() = GenerationId::fresh();
+        self.broadcast_generation_closing();
     }
 
     /// Whether this fiber can still create effects, i.e. it has not been
@@ -947,7 +1028,7 @@ impl Fiber {
     /// with [`FiberState::Active`], while this predicate is true for
     /// Pending/Loading/Failed fibers too.
     pub(crate) fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Relaxed)
+        !self.terminal.is_graph_terminal()
     }
 
     /// Error out when creating effects on a disposed fiber (mirrors TS
@@ -972,7 +1053,10 @@ impl Fiber {
     /// the runtime's duration (it is permanently Active).
     pub(crate) fn assert_can_register(&self) -> std::result::Result<(), GenerationClosed> {
         self.assert_alive()?;
-        if self.disposing.load(Ordering::SeqCst) || self.generation_replacing.load(Ordering::SeqCst)
+        if self.terminal.is_teardown_claimed()
+            || self
+                .runtime_flags
+                .contains(FiberRuntimeFlags::GENERATION_REPLACING)
         {
             return Err(GenerationClosed);
         }
@@ -1099,17 +1183,18 @@ impl Fiber {
                 crate::effect::report_cleanup_failure(report_logger.as_ref(), &failure);
             }
         };
+        let binding = self.runtime_binding();
         if async_cleanup {
-            crate::effect::detach_cleanup(work);
+            binding.detach_cleanup(work);
         } else {
             // A synchronous cleanup finishes in its first poll, so this owner
             // never reaches the hand-off; it runs wherever its drain runs.
-            crate::effect::CallerDriven::new(None, work).await;
+            crate::effect::CallerDriven::new(binding, None, work).await;
         }
         // `Err` means the framework task ended before publishing an outcome;
         // the exact cleanup claim remains consumed either way.
         if let Ok(Some(failure)) = rx.await {
-            if self.capturing_terminal_cleanup.load(Ordering::SeqCst) {
+            if self.runtime_flags.contains(FiberRuntimeFlags::CAPTURING_CLEANUP) {
                 self.terminal_cleanup_failures
                     .lock()
                     .push(TerminalCleanupFailure {
@@ -1155,9 +1240,8 @@ impl Fiber {
     pub(crate) async fn drain_disposables(self: &Arc<Self>) {
         self.wait_claimed_drain_cleanup().await;
         let tokens: Vec<_> = self.disposables.lock().tokens();
-        self.draining.store(true, Ordering::SeqCst);
+        let _draining = RuntimeFlagGuard::acquire(&self.runtime_flags, FiberRuntimeFlags::DRAINING);
         self.run_tokens_contained(tokens).await;
-        self.draining.store(false, Ordering::SeqCst);
     }
 
     /// Reconstruct the exact semantic settle target from Fiber-owned edges,
@@ -1236,15 +1320,21 @@ impl Fiber {
                 self.transition(FiberState::Unloading).await;
                 self.drain_disposables().await;
             }
-            // Pending: never applied, no effects to drain. Unloading: the
-            // drain is already owned by whoever set that state (reload or
-            // dispose) — running a second one here would double-dispose.
+            // Recover any remaining un-popped disposables if a prior inline
+            // settle pass was cancelled mid-Unloading. Because every caller of
+            // `settle_once_inner` holds the exclusive `InertiaSlot` and
+            // `drain_disposables` pops each token before running it, re-entry
+            // is idempotent and cannot double-dispose already-drained tokens.
+            FiberState::Unloading => {
+                self.drain_disposables().await;
+            }
+            // Pending: never applied, no effects to drain.
             // Disposed: unreachable through the liveness guard above, kept
             // explicit so the match stays exhaustive. Every arm is spelled
             // out so a future FiberState variant breaks this match at
             // compile time instead of silently landing in a no-op
             // (fail-fast, STATE_TABLE posture).
-            FiberState::Pending | FiberState::Unloading | FiberState::Disposed => {}
+            FiberState::Pending | FiberState::Disposed => {}
         }
         if target.has_missing() {
             // Pending attests no apply outcome. Clear any stale parked failure
@@ -1260,8 +1350,8 @@ impl Fiber {
         // fiber Pending — the durable committed recheck keeps drift visible,
         // and the waiting initial pass settles toward the live target.
         if !owns_first_apply
-            && self.creation_pending.load(Ordering::SeqCst)
-            && !self.applied.load(Ordering::SeqCst)
+            && self.runtime_flags.contains(FiberRuntimeFlags::CREATION_PENDING)
+            && !self.runtime_flags.contains(FiberRuntimeFlags::APPLIED)
         {
             return;
         }
@@ -1273,7 +1363,7 @@ impl Fiber {
                 // may register anything into its fresh journal.
                 #[cfg(feature = "internal-api")]
                 self.open_generation();
-                self.generation_replacing.store(false, Ordering::SeqCst);
+                self.runtime_flags.clear(FiberRuntimeFlags::GENERATION_REPLACING);
                 self.transition(FiberState::Loading).await;
                 let ctx = state.scope.with_fiber(self.clone());
                 // Containment is the boundary's catch-and-convert policy: a
@@ -1288,7 +1378,7 @@ impl Fiber {
                     state.plugin.clone().apply_boxed(ctx.clone()),
                 )
                 .await;
-                self.applied.store(true, Ordering::SeqCst);
+                self.runtime_flags.set(FiberRuntimeFlags::APPLIED);
                 match outcome {
                     Ok(Ok(())) => {
                         self.store_error(None);
@@ -1351,12 +1441,12 @@ impl Fiber {
     where
         F: FnOnce(&Self) -> bool + Send,
     {
-        if self.dispose_complete.load(Ordering::SeqCst) {
+        if self.terminal.is_disposed() {
             return completed_is_success.then_some(()).ok_or(());
         }
         // Cancellation while waiting here is precommit and therefore inert.
         self.slot.claim().await;
-        if self.dispose_complete.load(Ordering::SeqCst) {
+        if self.terminal.is_disposed() {
             self.slot.abandon();
             return completed_is_success.then_some(()).ok_or(());
         }
@@ -1406,8 +1496,9 @@ impl Fiber {
                 operation: "fiber dispose",
                 context: format!("fiber={:?}", self.name),
             });
+        let binding = self.runtime_binding();
         let fiber = self.clone();
-        crate::effect::CallerDriven::new(report, async move {
+        crate::effect::CallerDriven::new(binding, report, async move {
             fiber.complete_claimed_dispose().await;
         })
         .await;
@@ -1434,7 +1525,7 @@ impl Fiber {
             let notified = self.dispose_done.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.dispose_complete.load(Ordering::SeqCst) {
+            if self.terminal.is_disposed() {
                 return;
             }
             notified.await;
@@ -1442,13 +1533,14 @@ impl Fiber {
     }
 
     fn publish_dispose_complete(&self) {
-        self.dispose_complete.store(true, Ordering::SeqCst);
+        self.terminal.mark_disposed();
         self.dispose_done.notify_waiters();
     }
 
     fn declare_graph_terminal(self: &Arc<Self>) {
-        self.creation_pending.store(false, Ordering::SeqCst);
-        self.slot.pin_inactive();
+        self.runtime_flags.clear(FiberRuntimeFlags::CREATION_PENDING);
+        self.terminal.mark_graph_terminal();
+        self.slot.settle_rechecks_terminal();
         // mark dead BEFORE draining: every registration path (provide,
         // listeners, effects, spawn) gates on is_alive(), so this closes
         // the dispose-window TOCTOU — work pushed while cleanups run
@@ -1462,7 +1554,6 @@ impl Fiber {
         // fiber and let kick's alive gate absorb it. The root handle is
         // copied out under the spawn-state lock and the unregister runs
         // after its release — no nested acquisition (ADR 0010 decision 4).
-        self.alive.store(false, Ordering::Relaxed);
         let root = self.spawn_state.root();
         if let Some(root) = root {
             root.deps.unregister(self);
@@ -1487,18 +1578,21 @@ impl Fiber {
     /// or publishing Disposed.
     async fn teardown_body(self: &Arc<Self>) {
         // the creation window closes with the teardown, whatever ended it
-        self.creation_pending.store(false, Ordering::SeqCst);
+        self.runtime_flags.clear(FiberRuntimeFlags::CREATION_PENDING);
         if self.state() == FiberState::Disposed {
             return; // a prior teardown ran to completion
         }
         self.transition(FiberState::Unloading).await;
         self.declare_graph_terminal();
+        self.slot.pin_inactive();
         self.terminal_cleanup_failures.lock().clear();
-        self.capturing_terminal_cleanup
-            .store(true, Ordering::SeqCst);
-        self.drain_disposables().await;
-        self.capturing_terminal_cleanup
-            .store(false, Ordering::SeqCst);
+        {
+            let _capturing = RuntimeFlagGuard::acquire(
+                &self.runtime_flags,
+                FiberRuntimeFlags::CAPTURING_CLEANUP,
+            );
+            self.drain_disposables().await;
+        }
         let runtime_domain_member = self.runtime_domain_member.lock().take();
         if let Some(runtime_domain_member) = runtime_domain_member {
             runtime_domain_member.release().await;
@@ -1516,11 +1610,20 @@ impl Fiber {
         self.spawn_state.root()
     }
 
+    pub(crate) fn runtime_binding(&self) -> Arc<crate::runtime::RuntimeBinding> {
+        self.spawn_state
+            .root()
+            .map(|root| root.runtime.clone())
+            .unwrap_or_else(crate::runtime::RuntimeBinding::shared_unattached)
+    }
+
     pub(crate) fn install_runtime_domain_member(
         &self,
         domain: crate::plugin::RuntimeDomainShutdown,
         member: crate::plugin::RuntimeDomainMemberLease,
+        runtime: Arc<crate::runtime::RuntimeBinding>,
     ) {
+        domain.bind_runtime(runtime);
         let replaced_domain = self.runtime_domain_shutdown.lock().replace(domain);
         let replaced = self.runtime_domain_member.lock().replace(member);
         debug_assert!(replaced_domain.is_none());
@@ -1538,7 +1641,7 @@ impl Fiber {
             return;
         }
         self.slot.claim().await;
-        if self.dispose_complete.load(Ordering::SeqCst) {
+        if self.terminal.is_disposed() {
             self.slot.abandon();
             return;
         }
@@ -1580,7 +1683,7 @@ impl Fiber {
                 return;
             }
             self.slot.claim().await;
-            if !self.is_alive() {
+            if self.terminal.is_disposed() {
                 self.slot.abandon();
                 return;
             }
@@ -1601,6 +1704,15 @@ impl Fiber {
     }
 
     pub(crate) fn release_residency(&self) {
+        #[cfg(feature = "experimental-foreign")]
+        {
+            let parent_entry = self.parent_disposable.lock().take();
+            if let Some((parent, token)) = parent_entry
+                && let Some(parent) = parent.upgrade()
+            {
+                drop(parent.remove_disposable(token));
+            }
+        }
         let claim = self.residency.lock().take();
         if let Some(claim) = claim {
             let root = self.spawn_state.root();
@@ -1746,6 +1858,7 @@ impl Context {
         let report_logger = self.logger();
         // The cleanup is a one-shot `FnOnce`: captures move straight into
         // the join loop, no re-clone per invocation.
+        let task_logger = report_logger.clone();
         let cleanup: Cleanup = crate::effect::fut_cleanup(move || {
             Box::pin(async move {
                 loop {
@@ -1765,7 +1878,7 @@ impl Context {
                                 *slot = RunSlot::Pending;
                                 None
                             }
-                            RunSlot::Done => None,
+                            RunSlot::Done => return,
                         }
                     };
                     if let Some(join) = joined {
@@ -1780,24 +1893,54 @@ impl Context {
         // join-effect first (see the ordering trick above); the gated
         // seam's only refusal here is admission, so map it onto the
         // operation's variant
-        crate::gated::push_gated(&fiber, cleanup, &mut crate::gated::NoPublish)
+        let (token, ()) = crate::gated::push_gated(&fiber, cleanup, &mut crate::gated::NoPublish)
             .map_err(|_| TaskRegistrationError::InactiveContext)?;
 
-        // then spawn and park — no await in between, so a concurrent
-        // drain either sees Pending (waits for this park) or Running.
-        // The wrapper consumes the task's output inside the task, so the
-        // output needs no Send bound and the framework retains nothing:
-        // the drain-join observes completion, not a value (callers
-        // deliver outcomes through their own channels). The
-        // settle-context scope marks this task as the fiber's own for
-        // its whole life, so the fiber's lifecycle entries refuse from
-        // inside it instead of deadlocking against the join this
-        // registration created (ADR 0019).
+        // Spawn and park (`AP-57` / `DR2-B2`):
+        // 1. Wrapper runs `catch_contained(run_task(scoped, task))`, drops `task`,
+        //    reports any panic via `task_logger`, then calls `remove_disposable(token)`.
+        // 2. Only when `removed.is_some()` (drain has not claimed the cleanup yet)
+        //    does it transition `cell` to `Done` and notify waiters; otherwise the
+        //    drain holds `Running(join)` and joins until task exit (ADR 0019).
+        // 3. `Context::run` stores `Running(join)` only if `cell` is still `Pending`,
+        //    dropping `join` outside the lock if already `Done`.
         let scoped = fiber.clone();
+        let task_cell = cell.clone();
+        let task_parked = parked.clone();
         let join: tokio::task::JoinHandle<()> = handle.spawn(async move {
-            settle_ctx::run_task(scoped, task).await;
+            let outcome = crate::contained::catch_contained(settle_ctx::run_task(
+                scoped.clone(),
+                task,
+            ))
+            .await;
+            if let Err(payload) = outcome {
+                crate::contained::report_text(
+                    Some(&task_logger),
+                    format!("cordis: ctx.run task panicked: {payload}"),
+                );
+            }
+            let removed = scoped.remove_disposable(token);
+            let was_removed = removed.is_some();
+            drop(removed);
+            if was_removed {
+                let stale = {
+                    let mut slot = task_cell.lock();
+                    std::mem::replace(&mut *slot, RunSlot::Done)
+                };
+                drop(stale);
+                task_parked.notify_waiters();
+            }
         });
-        *cell.lock() = RunSlot::Running(join);
+        let stale_join = {
+            let mut slot = cell.lock();
+            if matches!(*slot, RunSlot::Pending) {
+                *slot = RunSlot::Running(join);
+                None
+            } else {
+                Some(join)
+            }
+        };
+        drop(stale_join);
         parked.notify_waiters();
         Ok(())
     }
@@ -2067,10 +2210,17 @@ impl FiberHandle {
             .map_err(ReadyError::Recursion)?;
         let fiber = &self.fiber;
         loop {
-            if fiber.slot.has_committed_recheck()
+            if fiber.is_alive()
+                && fiber.slot.has_committed_recheck()
                 && let Some(root) = fiber.spawn_state.root()
             {
                 fiber.slot.kick(fiber, &root);
+                if fiber.is_alive()
+                    && fiber.slot.is_idle()
+                    && fiber.slot.has_committed_recheck()
+                {
+                    fiber.slot.drive_pending_recheck_inline(fiber, &root).await;
+                }
             }
             fiber.slot.wait_idle().await;
             #[cfg(test)]
@@ -2078,7 +2228,7 @@ impl FiberHandle {
             let (observed, sequence) = fiber.state.observe();
             #[cfg(test)]
             probe_ready_transient(fiber.id(), ReadyTransientPhase::AfterObserve);
-            if !fiber.slot.is_idle() || fiber.slot.has_committed_recheck() {
+            if !fiber.slot.is_idle() || (fiber.is_alive() && fiber.slot.has_committed_recheck()) {
                 continue;
             }
             // A complete racing lifecycle pass can claim the slot, publish, and
@@ -2194,7 +2344,7 @@ impl FiberHandle {
 
         let candidates = fibers
             .iter()
-            .filter(|fiber| !fiber.dispose_complete.load(Ordering::SeqCst))
+            .filter(|fiber| !fiber.terminal.is_disposed())
             .cloned()
             .collect::<Vec<_>>();
 
@@ -2207,10 +2357,11 @@ impl FiberHandle {
                     operation: "fiber group dispose",
                     context: format!("members={}", fibers.len()),
                 });
-            crate::effect::CallerDriven::new(report, async move {
+            let binding = candidates[0].runtime_binding();
+            crate::effect::CallerDriven::new(binding, report, async move {
                 let mut owners = Vec::with_capacity(candidates.len());
                 for fiber in &candidates {
-                    if !fiber.dispose_complete.load(Ordering::SeqCst) && !fiber.claim_terminal() {
+                    if !fiber.terminal.is_disposed() && !fiber.claim_terminal() {
                         owners.push(Arc::clone(fiber));
                     }
                 }
@@ -2329,7 +2480,7 @@ impl FiberHandle {
 
     #[cfg(feature = "internal-api")]
     pub(crate) fn request_foreign_dispose(&self) -> bool {
-        if self.fiber.dispose_complete.load(Ordering::SeqCst) || self.fiber.claim_terminal() {
+        if self.fiber.terminal.is_disposed() || self.fiber.claim_terminal() {
             return false;
         }
         let report = self
@@ -2341,8 +2492,9 @@ impl FiberHandle {
                 operation: "foreign fiber dispose",
                 context: format!("fiber={:?}", self.fiber.name),
             });
+        let binding = self.fiber.runtime_binding();
         let fiber = self.fiber.clone();
-        crate::effect::detach(crate::effect::CallerDriven::new(report, async move {
+        binding.detach(crate::effect::CallerDriven::new(binding.clone(), report, async move {
             fiber.slot.claim().await;
             fiber.complete_claimed_dispose().await;
         }));
@@ -2351,12 +2503,12 @@ impl FiberHandle {
 
     #[cfg(feature = "internal-api")]
     pub(crate) fn foreign_dispose_claimed(&self) -> bool {
-        self.fiber.disposing.load(Ordering::SeqCst)
+        self.fiber.terminal.is_teardown_claimed()
     }
 
     #[cfg(feature = "internal-api")]
     pub(crate) fn foreign_dispose_complete(&self) -> bool {
-        self.fiber.dispose_complete.load(Ordering::SeqCst)
+        self.fiber.terminal.is_disposed()
     }
 
     #[cfg(feature = "internal-api")]
@@ -2364,7 +2516,7 @@ impl FiberHandle {
         let mut closing = self.fiber.generation_closing.subscribe();
         loop {
             closing.borrow_and_update();
-            if self.fiber.disposing.load(Ordering::SeqCst) {
+            if self.fiber.terminal.is_teardown_claimed() {
                 return;
             }
             closing
@@ -2725,7 +2877,7 @@ mod caller_driven_owner_tests {
         fiber.slot.claim().await;
         assert!(!fiber.claim_terminal(), "first terminal claim");
         let owner_fiber = fiber.clone();
-        let mut owner = Box::pin(crate::effect::CallerDriven::new(None, async move {
+        let mut owner = Box::pin(crate::effect::CallerDriven::new(crate::runtime::RuntimeBinding::new(None), None, async move {
             owner_fiber.complete_claimed_dispose().await;
             std::panic::panic_any("dispose owner probe");
         }));

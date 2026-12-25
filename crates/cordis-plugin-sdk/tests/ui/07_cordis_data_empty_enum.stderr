@@ -1,0 +1,5 @@
+error: #[cordis_data] enum must have at least one variant
+ --> tests/ui/07_cordis_data_empty_enum.rs:4:10
+  |
+4 | pub enum EmptyData {}
+  |          ^^^^^^^^^

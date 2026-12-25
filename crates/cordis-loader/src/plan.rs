@@ -13,6 +13,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+#[cfg(feature = "internal-api")]
+use crate::handoff::LoadRollbackGuard;
+
 struct Lineage;
 struct Occurrence;
 
@@ -580,20 +583,31 @@ impl LoadPlan {
                 });
                 continue;
             };
+            let mut fiber_guard = LoadRollbackGuard::new(ctx.logger());
+            fiber_guard.push_fiber(fiber);
             let state = match ready.expect("ready outcome accompanies admitted Fiber") {
                 Ok(cordis_core::FiberState::Active) => {
+                    let fiber = fiber_guard
+                        .take_single_fiber()
+                        .expect("rollback guard owns the admitted fiber");
                     handoff.push_owned(id.clone(), entry, context, fiber);
                     ManagedStartupState::Active
                 }
                 Ok(cordis_core::FiberState::Pending) => {
+                    let fiber = fiber_guard
+                        .take_single_fiber()
+                        .expect("rollback guard owns the admitted fiber");
                     handoff.push_owned(id.clone(), entry, context, fiber);
                     ManagedStartupState::Pending
                 }
-                Ok(state) => ManagedStartupState::Failed {
-                    diagnostic: format!("Core occurrence settled as {state:?} during admission"),
-                },
+                Ok(state) => {
+                    fiber_guard.rollback_async().await;
+                    ManagedStartupState::Failed {
+                        diagnostic: format!("Core occurrence settled as {state:?} during admission"),
+                    }
+                }
                 Err(error) => {
-                    cordis_core::__internal::rollback_fiber(fiber, &ctx.logger()).await;
+                    fiber_guard.rollback_async().await;
                     ManagedStartupState::Failed {
                         diagnostic: error.to_string(),
                     }

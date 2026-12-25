@@ -597,16 +597,19 @@ async fn portable_event_refuses_same_serialized_domain_before_claiming_once_list
     )
     .unwrap();
     let _listener = provider
+        .enter()
+        .unwrap()
         .on_portable_query(
             event.clone(),
             Arc::new(|value| async move { Ok(Some(value)) }),
             ListenerOptions::default().once(),
         )
-        .unwrap()
         .unwrap();
 
     assert!(matches!(
         provider
+            .enter()
+            .unwrap()
             .query_portable(event.clone(), crate::Routing::Unscoped, packet())
             .await
             .unwrap(),
@@ -614,6 +617,8 @@ async fn portable_event_refuses_same_serialized_domain_before_claiming_once_list
     ));
     assert!(matches!(
         consumer_capability
+            .enter()
+            .unwrap()
             .query_portable(event.clone(), crate::Routing::Unscoped, packet())
             .await
             .unwrap(),
@@ -621,6 +626,8 @@ async fn portable_event_refuses_same_serialized_domain_before_claiming_once_list
     ));
     assert!(matches!(
         consumer_capability
+            .enter()
+            .unwrap()
             .query_portable(event, crate::Routing::Unscoped, packet())
             .await
             .unwrap(),
@@ -660,17 +667,20 @@ async fn portable_event_refuses_a_serialized_cycle_across_two_domains() {
     )
     .unwrap();
     let _backward = caller
+        .enter()
+        .unwrap()
         .on_portable_query(
             backward.clone(),
             Arc::new(|value| async move { Ok(Some(value)) }),
             ListenerOptions::default().once(),
         )
-        .unwrap()
         .unwrap();
 
     let receiver = peer.clone();
     let back = backward.clone();
     let _forward = peer
+        .enter()
+        .unwrap()
         .on_portable_query(
             forward.clone(),
             Arc::new(move |value: ValuePacket| {
@@ -679,6 +689,8 @@ async fn portable_event_refuses_a_serialized_cycle_across_two_domains() {
                 async move {
                     assert!(matches!(
                         receiver
+                            .enter()
+                            .unwrap()
                             .query_portable(back, crate::Routing::Unscoped, value.clone())
                             .await
                             .unwrap(),
@@ -689,17 +701,18 @@ async fn portable_event_refuses_a_serialized_cycle_across_two_domains() {
             }),
             ListenerOptions::default(),
         )
-        .unwrap()
         .unwrap();
     assert!(matches!(
         caller
+            .enter()
+            .unwrap()
             .query_portable(forward, crate::Routing::Unscoped, packet())
             .await
             .unwrap(),
         Ok(crate::QueryOutcome::Answer(_))
     ));
     assert!(matches!(
-        peer.query_portable(backward, crate::Routing::Unscoped, packet())
+        peer.enter().unwrap().query_portable(backward, crate::Routing::Unscoped, packet())
             .await
             .unwrap(),
         Ok(crate::QueryOutcome::Answer(_))
@@ -734,6 +747,8 @@ async fn portable_around_next_cannot_reenter_its_own_serialized_domain() {
     )
     .unwrap();
     let _outer = peer
+        .enter()
+        .unwrap()
         .on_portable_around(
             event.clone(),
             Arc::new(|value, next: PortableNext| async move {
@@ -748,11 +763,12 @@ async fn portable_around_next_cannot_reenter_its_own_serialized_domain() {
             }),
             ListenerOptions::default(),
         )
-        .unwrap()
         .unwrap();
     let inner_calls = Arc::new(AtomicUsize::new(0));
     let calls = inner_calls.clone();
     let _inner = peer
+        .enter()
+        .unwrap()
         .on_portable_around(
             event.clone(),
             Arc::new(move |value, _next: PortableNext| {
@@ -761,9 +777,10 @@ async fn portable_around_next_cannot_reenter_its_own_serialized_domain() {
             }),
             ListenerOptions::default(),
         )
-        .unwrap()
         .unwrap();
     let result = caller
+        .enter()
+        .unwrap()
         .waterfall_portable(
             event,
             crate::Routing::Unscoped,

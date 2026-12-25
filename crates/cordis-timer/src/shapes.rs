@@ -92,12 +92,14 @@ fn prepare_one_shot(
     ctx: &Context,
     delay: Duration,
 ) -> Result<OneShotParts, TimerRegistrationError> {
-    if !cordis_core::__internal::generation_cleanup_admitted(ctx) {
-        return Err(TimerRegistrationError::InactiveContext);
+    let (cancellation, mut cleanup) = commit_cancellation(ctx)?;
+    match prepare_deadline(delay) {
+        Ok(deadline) => Ok((deadline, cancellation, cleanup)),
+        Err(err) => {
+            cleanup.abandon();
+            Err(err)
+        }
     }
-    let deadline = prepare_deadline(delay)?;
-    let (cancellation, cleanup) = commit_cancellation(ctx)?;
-    Ok((deadline, cancellation, cleanup))
 }
 
 type OneShotParts = (
@@ -112,27 +114,25 @@ impl TimerExt for Context {
         delay: Duration,
         work: F,
     ) -> Result<Timeout<F>, TimerRegistrationError> {
-        if !cordis_core::__internal::generation_cleanup_admitted(self) {
-            return Err(TimerRegistrationError::InactiveContext);
-        }
-        let deadline = prepare_deadline(delay)?;
-        let (cancellation, cleanup) = commit_cancellation(self)?;
+        let (deadline, cancellation, cleanup) = prepare_one_shot(self, delay)?;
         Ok(Timeout {
-            work: Some(Box::pin(work)),
-            deadline: Some(deadline),
-            cancellation,
-            cleanup,
-            terminated: false,
+            state: TimeoutState::Active {
+                work: Box::pin(work),
+                deadline,
+                cancellation,
+                cleanup,
+            },
         })
     }
 
     fn sleep(&self, delay: Duration) -> Result<Sleep, TimerRegistrationError> {
         let (deadline, cancellation, cleanup) = prepare_one_shot(self, delay)?;
         Ok(Sleep {
-            deadline: Some(deadline),
-            cancellation,
-            cleanup,
-            terminated: false,
+            state: SleepState::Active {
+                deadline,
+                cancellation,
+                cleanup,
+            },
         })
     }
 
@@ -140,16 +140,20 @@ impl TimerExt for Context {
         if period.is_zero() {
             return Err(TimerRegistrationError::ZeroPeriod);
         }
-        if !cordis_core::__internal::generation_cleanup_admitted(self) {
-            return Err(TimerRegistrationError::InactiveContext);
-        }
-        let scheduler = prepare_interval(period)?;
-        let (cancellation, cleanup) = commit_cancellation(self)?;
+        let (cancellation, mut cleanup) = commit_cancellation(self)?;
+        let scheduler = match prepare_interval(period) {
+            Ok(scheduler) => scheduler,
+            Err(err) => {
+                cleanup.abandon();
+                return Err(err);
+            }
+        };
         Ok(Interval {
-            scheduler: Some(scheduler),
-            cancellation,
-            cleanup,
-            terminated: false,
+            state: IntervalState::Active {
+                scheduler,
+                cancellation,
+                _cleanup: cleanup,
+            },
         })
     }
 }
@@ -181,10 +185,16 @@ impl Drop for EffectEntry {
 /// `Err(TimerCancelled)` and then terminates the stream. Dropping the Interval
 /// abandons it without emitting a value.
 pub struct Interval {
-    scheduler: Option<tokio::time::Interval>,
-    cancellation: Arc<GenerationCancellation>,
-    cleanup: EffectEntry,
-    terminated: bool,
+    state: IntervalState,
+}
+
+enum IntervalState {
+    Active {
+        scheduler: tokio::time::Interval,
+        cancellation: Arc<GenerationCancellation>,
+        _cleanup: EffectEntry,
+    },
+    Terminated,
 }
 
 impl Stream for Interval {
@@ -192,40 +202,41 @@ impl Stream for Interval {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        if this.terminated {
-            return Poll::Ready(None);
-        }
-        if this.cancellation.is_cancelled(cx) {
-            this.terminated = true;
-            this.cleanup.abandon();
-            this.scheduler.take();
-            return Poll::Ready(Some(Err(TimerCancelled)));
-        }
-
-        let scheduler = this
-            .scheduler
-            .as_mut()
-            .expect("live Interval has scheduler");
-        match Pin::new(scheduler).poll_tick(cx) {
-            Poll::Pending => {
-                if this.cancellation.is_cancelled(cx) {
-                    this.terminated = true;
-                    this.cleanup.abandon();
-                    this.scheduler.take();
-                    Poll::Ready(Some(Err(TimerCancelled)))
+        let outcome = match &mut this.state {
+            IntervalState::Terminated => return Poll::Ready(None),
+            IntervalState::Active {
+                scheduler,
+                cancellation,
+                ..
+            } => {
+                if cancellation.is_cancelled(cx) {
+                    Some(Err(TimerCancelled))
                 } else {
-                    Poll::Pending
+                    match Pin::new(scheduler).poll_tick(cx) {
+                        Poll::Pending => {
+                            if cancellation.is_cancelled(cx) {
+                                Some(Err(TimerCancelled))
+                            } else {
+                                None
+                            }
+                        }
+                        Poll::Ready(_) => {
+                            if cancellation.is_cancelled(cx) {
+                                Some(Err(TimerCancelled))
+                            } else {
+                                Some(Ok(()))
+                            }
+                        }
+                    }
                 }
             }
-            Poll::Ready(_) => {
-                if this.cancellation.is_cancelled(cx) {
-                    this.terminated = true;
-                    this.cleanup.abandon();
-                    this.scheduler.take();
-                    Poll::Ready(Some(Err(TimerCancelled)))
-                } else {
-                    Poll::Ready(Some(Ok(())))
-                }
+        };
+        match outcome {
+            None => Poll::Pending,
+            Some(Ok(())) => Poll::Ready(Some(Ok(()))),
+            Some(Err(TimerCancelled)) => {
+                this.state = IntervalState::Terminated;
+                Poll::Ready(Some(Err(TimerCancelled)))
             }
         }
     }
@@ -281,11 +292,17 @@ impl GenerationCancellation {
 ///
 /// Panics if polled again after returning its terminal result.
 pub struct Timeout<F: Future> {
-    work: Option<Pin<Box<F>>>,
-    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
-    cancellation: Arc<GenerationCancellation>,
-    cleanup: EffectEntry,
-    terminated: bool,
+    state: TimeoutState<F>,
+}
+
+enum TimeoutState<F: Future> {
+    Active {
+        work: Pin<Box<F>>,
+        deadline: Pin<Box<tokio::time::Sleep>>,
+        cancellation: Arc<GenerationCancellation>,
+        cleanup: EffectEntry,
+    },
+    Terminated,
 }
 
 impl<F: Future> Future for Timeout<F> {
@@ -293,24 +310,25 @@ impl<F: Future> Future for Timeout<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        assert!(!this.terminated, "polled Timeout after completion");
-        let result = {
-            let work = this.work.as_mut().expect("live Timeout owns work");
-            let deadline = this.deadline.as_mut().expect("live Timeout owns deadline");
-            poll_timeout(
+        let result = match &mut this.state {
+            TimeoutState::Terminated => panic!("polled Timeout after completion"),
+            TimeoutState::Active {
+                work,
+                deadline,
+                cancellation,
+                cleanup,
+            } => poll_timeout(
                 work.as_mut(),
                 deadline.as_mut(),
-                &this.cancellation,
-                &mut this.cleanup,
+                cancellation,
+                cleanup,
                 cx,
-            )
+            ),
         };
         if result.is_ready() {
-            this.terminated = true;
             // Terminal work/deadline destruction happens in the caller's poll
             // frame. Generation cleanup owns only the cancellation signal.
-            this.work.take();
-            this.deadline.take();
+            this.state = TimeoutState::Terminated;
         }
         result
     }
@@ -393,10 +411,16 @@ where
 ///
 /// Panics if polled again after returning its terminal result.
 pub struct Sleep {
-    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
-    cancellation: Arc<GenerationCancellation>,
-    cleanup: EffectEntry,
-    terminated: bool,
+    state: SleepState,
+}
+
+enum SleepState {
+    Active {
+        deadline: Pin<Box<tokio::time::Sleep>>,
+        cancellation: Arc<GenerationCancellation>,
+        cleanup: EffectEntry,
+    },
+    Terminated,
 }
 
 impl Future for Sleep {
@@ -404,34 +428,39 @@ impl Future for Sleep {
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        assert!(!this.terminated, "polled Sleep after completion");
-
-        let deadline = this.deadline.as_mut().expect("live Sleep owns deadline");
-        let result = if this.cancellation.is_cancelled(cx) {
-            this.cleanup.abandon();
-            Poll::Ready(Err(TimerCancelled))
-        } else if deadline.as_mut().poll(cx).is_ready() {
-            if this.cancellation.is_cancelled(cx) {
-                this.cleanup.abandon();
-                Poll::Ready(Err(TimerCancelled))
-            } else if this.cleanup.disarm() {
-                Poll::Ready(Ok(()))
-            } else {
-                // Generation cleanup claimed this exact occurrence before
-                // natural completion could disarm it, so cancellation owns
-                // the boundary even if its signal has not executed yet.
-                Poll::Ready(Err(TimerCancelled))
+        let result = match &mut this.state {
+            SleepState::Terminated => panic!("polled Sleep after completion"),
+            SleepState::Active {
+                deadline,
+                cancellation,
+                cleanup,
+            } => {
+                if cancellation.is_cancelled(cx) {
+                    cleanup.abandon();
+                    Poll::Ready(Err(TimerCancelled))
+                } else if deadline.as_mut().poll(cx).is_ready() {
+                    if cancellation.is_cancelled(cx) {
+                        cleanup.abandon();
+                        Poll::Ready(Err(TimerCancelled))
+                    } else if cleanup.disarm() {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        // Generation cleanup claimed this exact occurrence before
+                        // natural completion could disarm it, so cancellation owns
+                        // the boundary even if its signal has not executed yet.
+                        Poll::Ready(Err(TimerCancelled))
+                    }
+                } else if cancellation.is_cancelled(cx) {
+                    cleanup.abandon();
+                    Poll::Ready(Err(TimerCancelled))
+                } else {
+                    Poll::Pending
+                }
             }
-        } else if this.cancellation.is_cancelled(cx) {
-            this.cleanup.abandon();
-            Poll::Ready(Err(TimerCancelled))
-        } else {
-            Poll::Pending
         };
 
         if result.is_ready() {
-            this.terminated = true;
-            this.deadline.take();
+            this.state = SleepState::Terminated;
         }
         result
     }

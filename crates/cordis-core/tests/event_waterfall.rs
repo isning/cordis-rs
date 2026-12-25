@@ -63,7 +63,7 @@ async fn waterfall_is_an_owned_outer_to_inner_onion_and_veto_skips_tail() {
     let tail_hits = Arc::new(AtomicUsize::new(0));
 
     ctx.on::<Flow, _>(around(|_, value, next: Next<Flow>| async move {
-        Ok::<_, cordis_core::event::InvocationFailure>(format!(
+        Ok::<_, DispatchError>(format!(
             "outer({})",
             next.call(value).await?
         ))
@@ -254,7 +254,8 @@ async fn waterfall_contains_tail_panic_and_outer_around_can_recover_downstream_f
     ctx.on::<Flow, _>(around(|_, value, next: Next<Flow>| async move {
         match next.call(value).await {
             Ok(output) => Ok::<_, io::Error>(output),
-            Err(error) => Ok::<_, io::Error>(format!("recovered:{}", error.diagnostic())),
+            Err(DispatchError::Invocation(error)) => Ok::<_, io::Error>(format!("recovered:{}", error.diagnostic())),
+            Err(other) => panic!("unexpected dispatch error: {other:?}"),
         }
     }))
     .unwrap();
@@ -351,10 +352,11 @@ async fn waterfall_query_resolver_failure_enters_tail_without_listener_identity_
     ctx.on::<Flow, _>(around(|_, value, next: Next<Flow>| async move {
         match next.call(value).await {
             Ok(output) => Ok::<_, io::Error>(output),
-            Err(error) => {
+            Err(DispatchError::Invocation(error)) => {
                 assert!(error.registration_id().is_none());
                 Ok::<_, io::Error>(format!("caught:{}", error.diagnostic()))
             }
+            Err(other) => panic!("unexpected dispatch error: {other:?}"),
         }
     }))
     .unwrap();
@@ -373,12 +375,12 @@ async fn waterfall_query_resolver_failure_enters_tail_without_listener_identity_
 async fn prepend_is_outermost_for_waterfall() {
     let ctx = Context::new();
     ctx.on::<Flow, _>(around(|_, value, next: Next<Flow>| async move {
-        Ok::<_, cordis_core::event::InvocationFailure>(format!("a({})", next.call(value).await?))
+        Ok::<_, DispatchError>(format!("a({})", next.call(value).await?))
     }))
     .unwrap();
     ctx.on_with::<Flow, _>(
         around(|_, value, next: Next<Flow>| async move {
-            Ok::<_, cordis_core::event::InvocationFailure>(format!(
+            Ok::<_, DispatchError>(format!(
                 "p({})",
                 next.call(value).await?
             ))

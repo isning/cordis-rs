@@ -1,6 +1,7 @@
-const ops = globalThis.__cordisOps
+const ops = typeof __cordisBridgeOps !== 'undefined' ? __cordisBridgeOps : globalThis.__cordisOps
+const core = typeof __cordisBridgeCore !== 'undefined' ? __cordisBridgeCore : globalThis.__cordisCore
 const nodeHost = typeof globalThis.process?.versions?.node === 'string'
-const timerOwnership = globalThis.__cordisTimerOwnership
+const timerOwnership = typeof __cordisBridgeOps !== 'undefined' ? __cordisBridgeTimerOwnership : globalThis.__cordisTimerOwnership
 
 function runWithTimerOwner(owner, callback) {
   return timerOwnership ? timerOwnership.run(owner, callback) : callback()
@@ -22,7 +23,7 @@ const childFibers = new Map()
 const fiberSettlements = new WeakMap()
 const pendingChildViews = new WeakSet()
 const busyFibers = new WeakSet()
-const activationScope = new globalThis.__cordisCore.AsyncVariable()
+const activationScope = new core.AsyncVariable()
 const queuedFiberUpdates = new WeakMap()
 const fiberConfigVersions = new WeakMap()
 async function portableProviderDispatch() {
@@ -40,15 +41,42 @@ async function portableProviderDispatch() {
     const packet = await Reflect.apply(callback, undefined, [request, claims])
     ops.op_context_portable_provider_finish(BigInt(invocation), { status: 'ok', packet })
   } catch (error) {
-    ops.op_context_portable_provider_finish(BigInt(invocation), {
-      status: 'error',
-      code: String(error?.code ?? 'portable/js-provider'),
-      message: String(error?.diagnostic ?? error?.message ?? error),
-      receipt: error?.receipt,
-    })
+    let code = 'portable/js-provider'
+    let message = 'JavaScript portable provider threw an unprintable value'
+    let receipt
+    try {
+      code = String(error?.code ?? 'portable/js-provider')
+    } catch {}
+    try {
+      message = String(error?.diagnostic ?? error?.message ?? error)
+    } catch {}
+    try {
+      receipt = error?.receipt
+    } catch {}
+    try {
+      ops.op_context_portable_provider_finish(BigInt(invocation), {
+        status: 'error',
+        code,
+        message,
+        receipt,
+      })
+    } catch {
+      ops.op_context_portable_provider_finish(BigInt(invocation), {
+        status: 'error',
+        code,
+        message,
+      })
+    }
   }
 }
 ops.op_context_portable_provider_dispatcher_set(portableProviderDispatch)
+function safeDiagnostic(error, fallback = 'JavaScript threw an unprintable value') {
+  try {
+    return String(error?.message ?? error)
+  } catch {
+    return fallback
+  }
+}
 async function portableEventDispatch() {
   const { invocation, callback: callbackId, request, next } = ops.op_context_portable_event_take()
   const callback = ops.op_context_portable_event_callback(callbackId)
@@ -69,20 +97,37 @@ async function portableEventDispatch() {
       ? { status: 'miss' }
       : { status: 'ok', packet })
   } catch (error) {
-    if (error instanceof PortableEventError && error.nextReceipt !== undefined) {
-      ops.op_context_portable_event_finish(invocation, { status: 'next', receipt: error.nextReceipt })
-    } else if (error?.name === 'PortableEventCodecError'
-        || error?.kind === 'listenerDomain'
-        || error instanceof PortableEventError) {
-      ops.op_context_portable_event_finish(invocation, {
-        status: 'error',
-        code: String(error?.code ?? `portable/${error.kind}`),
-        message: String(error?.message ?? error),
-      })
-    } else {
+    let outcome
+    try {
+      const nextReceipt = error instanceof PortableEventError ? error.nextReceipt : undefined
+      if (Number.isInteger(nextReceipt) && nextReceipt >= 0 && nextReceipt <= 0xffffffff) {
+        outcome = { status: 'next', receipt: nextReceipt }
+      } else if (error?.name === 'PortableEventCodecError'
+          || error?.kind === 'listenerDomain'
+          || error instanceof PortableEventError) {
+        outcome = {
+          status: 'error',
+          code: String(error?.code ?? `portable/${error.kind}`),
+          message: String(error?.message ?? error),
+        }
+      } else {
+        outcome = {
+          status: 'panic',
+          diagnostic: String(error?.stack ?? error?.message ?? error),
+        }
+      }
+    } catch {
+      outcome = {
+        status: 'panic',
+        diagnostic: 'JavaScript portable event listener threw an unprintable value',
+      }
+    }
+    try {
+      ops.op_context_portable_event_finish(invocation, outcome)
+    } catch {
       ops.op_context_portable_event_finish(invocation, {
         status: 'panic',
-        diagnostic: String(error?.stack ?? error?.message ?? error),
+        diagnostic: 'JavaScript portable event listener threw an unprintable value',
       })
     }
   }
@@ -786,20 +831,36 @@ export async function waterfallPortableEvent(ctx, descriptor, packet, tail) {
   try {
     outcome = { status: 'ok', packet: await tail(suspended.packet) }
   } catch (error) {
-    const diagnostic = error instanceof Error ? error.message : String(error)
-    outcome = error instanceof PortableEventError && error.nextReceipt !== undefined
-      ? { status: 'next', receipt: error.nextReceipt }
-      : error?.name === 'PortableEventCodecError'
-      || error?.kind === 'listenerDomain'
-      || error instanceof PortableEventError
-      ? {
-          status: 'error',
-          code: typeof error?.code === 'string' ? error.code : 'cordis/js-waterfall-tail',
-          message: diagnostic,
-        }
-      : { status: 'panic', diagnostic }
+    try {
+      const diagnostic = error instanceof Error ? String(error.message) : String(error)
+      const nextReceipt = error instanceof PortableEventError ? error.nextReceipt : undefined
+      outcome = Number.isInteger(nextReceipt) && nextReceipt >= 0 && nextReceipt <= 0xffffffff
+        ? { status: 'next', receipt: nextReceipt }
+        : error?.name === 'PortableEventCodecError'
+        || error?.kind === 'listenerDomain'
+        || error instanceof PortableEventError
+        ? {
+            status: 'error',
+            code: typeof error?.code === 'string' ? error.code : 'cordis/js-waterfall-tail',
+            message: diagnostic,
+          }
+        : { status: 'panic', diagnostic }
+    } catch {
+      outcome = {
+        status: 'panic',
+        diagnostic: 'JavaScript waterfall tail threw an unprintable value',
+      }
+    }
   }
-  const completed = await ops.op_context_portable_event_waterfall_resume(suspended.suspension, outcome)
+  let completed
+  try {
+    completed = await ops.op_context_portable_event_waterfall_resume(suspended.suspension, outcome)
+  } catch (error) {
+    completed = await ops.op_context_portable_event_waterfall_resume(suspended.suspension, {
+      status: 'panic',
+      diagnostic: safeDiagnostic(error, 'JavaScript waterfall tail produced an invalid outcome'),
+    })
+  }
   /* cordis-test-support:waterfall-second-resume */
   if (completed.status === 'error') {
     const failure = portableEventFailure(record, completed.error)
@@ -1025,10 +1086,10 @@ function serviceAccessor(ctx, name) {
   }.bind(undefined)
 }
 
-function mixinResolve(ctx, name) {
+function mixinResolve(ctx, name, forWrite = false) {
   const record = recordOf(ctx)
   if (record.foreign === undefined) return undefined
-  return ops.op_context_mixin_resolve(record.foreign, name)
+  return ops.op_context_mixin_resolve(record.foreign, name, forWrite)
 }
 
 function mixinGet(ctx, mixin) {
@@ -1319,7 +1380,7 @@ function settleChildActivation(fiber, child) {
       try {
         initialization = runWithTimerOwner(rawRecord(fiber.ctx).foreign, () => invokeChild(fiber))
       } finally {
-        globalThis.__cordisCore.setAsyncContext(previous)
+        core.setAsyncContext(previous)
       }
       if (initialization) await initialization
     } catch (error) {
@@ -1331,7 +1392,8 @@ function settleChildActivation(fiber, child) {
         if (acknowledged) await ops.op_context_child_ready(child)
         throw error
       }
-      if (!ops.op_context_child_fail_begin(child, String(error?.message ?? error))) {
+      const diagnostic = safeDiagnostic(error, 'JavaScript child activation threw an unprintable value')
+      if (!ops.op_context_child_fail_begin(child, diagnostic)) {
         throw new Error('child Fiber failure settlement failed', { cause: error })
       }
       try {
@@ -1455,7 +1517,7 @@ function proxyHandler(proxyOf) {
       if (rootAccessors.get(record.root)?.has(key)) {
         return Reflect.set(target, key, value, receiver)
       }
-      const mixin = mixinResolve(ctx, key)
+      const mixin = mixinResolve(ctx, key, true)
       if (mixin) {
         const source = serviceGet(ctx, mixin.source)
         if (source === undefined) {
@@ -1810,15 +1872,10 @@ async function settleClaimedChildEffects(child, step, stopOnFailure) {
   })
   const outcomes = await Promise.all(pending.map((promise) => promise.then(
     () => ({ failed: false, diagnostic: '' }),
-    (error) => {
-      let diagnostic
-      try {
-        diagnostic = String(error?.message ?? error)
-      } catch {
-        diagnostic = 'JavaScript Effect cleanup threw an unprintable value'
-      }
-      return { failed: true, diagnostic }
-    },
+    (error) => ({
+      failed: true,
+      diagnostic: safeDiagnostic(error, 'JavaScript Effect cleanup threw an unprintable value'),
+    }),
   )))
   if (!ops.op_context_child_effect_resolve(child, step.tokens, outcomes)) {
     throw new Error('child Effect outcome settlement failed')

@@ -8,6 +8,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::Ordering;
 
 use crate::context::{RealmKey, Root};
@@ -107,7 +108,8 @@ impl Drop for EraHandoffGuard {
         let edges = self.old_publication_edges.clone();
         let source = self.source.clone();
         let attribution = self.attribution.clone();
-        crate::effect::detach(super::settle_ctx::with_attribution(
+        let binding = root.runtime.clone();
+        binding.detach(super::settle_ctx::with_attribution(
             attribution,
             async move {
                 cleanup_undelivered_successor(&root, &edges, &source, FiberHandle::new(successor))
@@ -141,7 +143,7 @@ impl FiberHandle {
     ) -> std::result::Result<FiberHandle, EraSwapError> {
         super::settle_ctx::refuse_recursion(&self.fiber, LifecycleOperation::EraSwap)
             .map_err(EraSwapError::Recursion)?;
-        if !self.fiber.is_alive() || self.fiber.disposing.load(Ordering::SeqCst) {
+        if !self.fiber.is_alive() || self.fiber.terminal.is_teardown_claimed() {
             return Err(EraSwapError::Closed);
         }
         if self.fiber.spawn_state.contract() != Some(change.contract()) {
@@ -166,56 +168,70 @@ impl FiberHandle {
         // generation gate before the cleanup journal. Taking it first closes
         // new publication admission without inverting that shared order.
         let roster_root = self.fiber.spawn_state.root();
-        let roster_gate = roster_root
-            .as_ref()
-            .map(|root| root.harness_terminal_gate.lock());
-        let generation_gate = self.fiber.service_mutation_gate.lock();
-        // A gated provide holds this journal through slot publication. Holding
-        // it across the edge snapshot and terminal claim either includes that
-        // publication or closes its admission. Exact set/remove may run in
-        // parallel, but neither can add an edge to this source.
-        let journal = self.fiber.disposables.lock();
-        #[cfg(test)]
-        {
-            let probe = super::ERA_JOURNAL_PROBE
-                .lock()
+        let (old_publication_edges, mut entry_dependents, retained_snapshot, recursion_err, already_disposing) = {
+            let _roster_gate = roster_root
                 .as_ref()
-                .filter(|probe| &probe.target == self.fiber.id())
-                .cloned();
-            if let Some(probe) = probe {
-                probe.reached.wait();
-                probe.resume.wait();
-            }
-        }
-        let old_publication_edges = recipe.root.services.slots_owned_by(&self.fiber);
-        // Retain the fallback Registry snapshot until after the journal is
-        // released: its final Arc may own user-defined Drop behavior.
-        let (mut entry_dependents, retained_snapshot) = recipe
-            .root
-            .dependents_for_edges_with_retention(&old_publication_edges);
-        for dependent in &entry_dependents {
-            if std::ptr::eq(self.fiber.as_ref(), dependent.as_ref()) {
-                continue;
-            }
-            if let Err(error) =
-                super::settle_ctx::refuse_recursion(dependent, LifecycleOperation::EraSwap)
+                .map(|root| root.harness_terminal_gate.lock());
+            let _generation_gate = self.fiber.service_mutation_gate.lock();
+            // A gated provide holds this journal through slot publication. Holding
+            // it across the edge snapshot and terminal claim either includes that
+            // publication or closes its admission. Exact set/remove may run in
+            // parallel, but neither can add an edge to this source.
+            let _journal = self.fiber.disposables.lock();
+            #[cfg(test)]
             {
-                drop(journal);
-                self.fiber.slot.abandon();
-                return Err(EraSwapError::Recursion(error));
+                let probe = super::ERA_JOURNAL_PROBE
+                    .lock()
+                    .as_ref()
+                    .filter(|probe| &probe.target == self.fiber.id())
+                    .cloned();
+                if let Some(probe) = probe {
+                    probe.reached.wait();
+                    probe.resume.wait();
+                }
             }
+            let old_publication_edges = recipe.root.services.slots_owned_by(&self.fiber);
+            // Retain the fallback Registry snapshot and dependent Arcs until
+            // after all three locks are released so no user-defined Drop runs
+            // under lock (AP-51).
+            let (entry_dependents, retained_snapshot) = recipe
+                .root
+                .dependents_for_edges_with_retention(&old_publication_edges);
+            let mut recursion_err = None;
+            for dependent in &entry_dependents {
+                if std::ptr::eq(self.fiber.as_ref(), dependent.as_ref()) {
+                    continue;
+                }
+                if let Err(error) =
+                    super::settle_ctx::refuse_recursion(dependent, LifecycleOperation::EraSwap)
+                {
+                    recursion_err = Some(error);
+                    break;
+                }
+            }
+            let already_disposing = if recursion_err.is_none() {
+                self.fiber.claim_terminal_while_gated()
+            } else {
+                false
+            };
+            (
+                old_publication_edges,
+                entry_dependents,
+                retained_snapshot,
+                recursion_err,
+                already_disposing,
+            )
+        };
+        drop(retained_snapshot);
+        if let Some(error) = recursion_err {
+            drop(entry_dependents);
+            self.fiber.slot.abandon();
+            return Err(EraSwapError::Recursion(error));
         }
         // Fresh-query dependents are not knowable yet. Preserve the current
         // exact-allocation attribution across the postclaim task so their
-        // later `ready` backstop can make the same self-wait decision. The task
-        // starts on the completion runtime because successor creation can poll
-        // arbitrary Plugin apply work.
+        // later `ready` backstop can make the same self-wait decision.
         let caller_attribution = super::settle_ctx::capture_attribution();
-        let already_disposing = self.fiber.claim_terminal_while_gated();
-        drop(journal);
-        drop(generation_gate);
-        drop(roster_gate);
-        drop(retained_snapshot);
         entry_dependents.retain(|dependent| !std::ptr::eq(self.fiber.as_ref(), dependent.as_ref()));
         if already_disposing {
             self.fiber.slot.abandon();
@@ -227,7 +243,8 @@ impl FiberHandle {
         let completion_edges = old_publication_edges.clone();
         let completion_source = source.clone();
         let (send, receive) = tokio::sync::oneshot::channel();
-        let _join = crate::effect::spawn_completion(super::settle_ctx::with_attribution(
+        let binding = recipe.root.runtime.clone();
+        let _join = binding.spawn_completion(super::settle_ctx::with_attribution(
             caller_attribution,
             async move {
                 let result = run_committed_replacement(

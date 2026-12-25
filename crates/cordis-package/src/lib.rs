@@ -3,10 +3,10 @@
 //! This leaf crate reads ordinary `package.json` bytes and freezes the package
 //! identity, entry declarations, dependency declarations, ordered `exports`
 //! targets, and caller-selected application metadata. It can then prepare the
-//! exact package-internal ESM graph and publish prepared targets through one
-//! immutable [`PreparedTargetCatalog`] implementing Loader's ordinary
-//! synchronous resolver seam. It does not execute JavaScript or resolve
-//! external packages.
+//! exact package-internal ESM graph and pure target-identity metadata. Loader's
+//! synchronous resolver adapter lives in `cordis-loader::package_catalog` so
+//! this crate remains a pure Level 0 package parser with zero runtime or loader
+//! dependencies.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -22,9 +22,8 @@ mod catalog;
 mod graph;
 
 pub use catalog::{
-    CatalogBuildError, CatalogFingerprint, CatalogResolveError, PreparedTargetBinding,
-    PreparedTargetCatalog, PreparedTargetCatalogBuilder, PreparedTargetIdentity, TargetFailure,
-    TargetOccurrencePreparer, TargetPhase, TargetTerminalState,
+    CatalogBuildError, CatalogFingerprint, CatalogResolveError, PreparedTargetIdentity,
+    TargetFailure, TargetPhase, TargetTerminalState,
 };
 
 pub use graph::{
@@ -37,6 +36,11 @@ pub use graph::{
 pub struct Sha256Digest([u8; 32]);
 
 impl Sha256Digest {
+    /// Construct a [`Sha256Digest`] from a raw 32-byte SHA-256 digest.
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     /// Hash the exact bytes supplied by the package source.
     pub fn of(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())
@@ -232,8 +236,7 @@ pub enum ExportTarget {
 /// Ordered package subpath exports.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PackageExports {
-    declared: bool,
-    entries: Vec<(PackageSubpath, ExportTarget)>,
+    entries: Option<Vec<(PackageSubpath, ExportTarget)>>,
 }
 
 impl PackageExports {
@@ -243,12 +246,14 @@ impl PackageExports {
     /// while an absent field permits a later resolver to inspect `module` and
     /// `main`.
     pub fn is_declared(&self) -> bool {
-        self.declared
+        self.entries.is_some()
     }
 
     /// Iterate in package declaration order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&PackageSubpath, &ExportTarget)> {
         self.entries
+            .as_deref()
+            .unwrap_or(&[])
             .iter()
             .map(|(subpath, target)| (subpath, target))
     }
@@ -261,6 +266,7 @@ impl PackageExports {
     /// Return the exact declared target for one subpath.
     pub fn get(&self, requested: &str) -> Option<&ExportTarget> {
         self.entries
+            .as_deref()?
             .iter()
             .find_map(|(subpath, target)| (subpath.as_str() == requested).then_some(target))
     }
@@ -352,6 +358,43 @@ impl PreparedPackage {
     }
 }
 
+/// Input source for [`PackageReader::read`].
+#[derive(Debug, Clone, Copy)]
+pub struct PackageSource<'a> {
+    input: PackageInput<'a>,
+    content_sha256: Option<Sha256Digest>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PackageInput<'a> {
+    Bytes(&'a [u8]),
+    Path(&'a Path),
+}
+
+impl<'a> PackageSource<'a> {
+    /// Read a manifest directly from raw bytes.
+    pub fn bytes(bytes: &'a [u8]) -> Self {
+        Self {
+            input: PackageInput::Bytes(bytes),
+            content_sha256: None,
+        }
+    }
+
+    /// Read a `package.json` manifest from a filesystem path.
+    pub fn path(path: &'a Path) -> Self {
+        Self {
+            input: PackageInput::Path(path),
+            content_sha256: None,
+        }
+    }
+
+    /// Attach an optional package-content SHA-256 identity from acquisition.
+    pub fn with_content_identity(mut self, content_sha256: Option<Sha256Digest>) -> Self {
+        self.content_sha256 = content_sha256;
+        self
+    }
+}
+
 /// Configurable reader for existing JavaScript package manifests.
 #[derive(Debug, Clone, Default)]
 pub struct PackageReader {
@@ -371,38 +414,20 @@ impl PackageReader {
         self
     }
 
-    /// Parse exact manifest bytes and compute their source identity.
-    pub fn read(&self, bytes: &[u8]) -> Result<PreparedPackage, PackageError> {
-        self.read_with_content_identity(bytes, None)
-    }
-
-    /// Read an existing `package.json` file and compute its manifest identity.
-    pub fn read_path(&self, path: impl AsRef<Path>) -> Result<PreparedPackage, PackageError> {
-        self.read_path_with_content_identity(path, None)
-    }
-
-    /// Read an existing `package.json` file and attach a package-content
-    /// identity supplied by the package acquisition layer.
-    pub fn read_path_with_content_identity(
-        &self,
-        path: impl AsRef<Path>,
-        content_sha256: Option<Sha256Digest>,
-    ) -> Result<PreparedPackage, PackageError> {
-        let path = path.as_ref();
-        let bytes = fs::read(path).map_err(|source| PackageError::ReadManifest {
-            path: path.to_owned(),
-            source,
-        })?;
-        self.read_with_content_identity(&bytes, content_sha256)
-    }
-
-    /// Parse manifest bytes and attach a package-content identity supplied by
-    /// the package acquisition layer.
-    pub fn read_with_content_identity(
-        &self,
-        bytes: &[u8],
-        content_sha256: Option<Sha256Digest>,
-    ) -> Result<PreparedPackage, PackageError> {
+    /// Read and validate a manifest from raw bytes or a filesystem path.
+    pub fn read(&self, source: PackageSource<'_>) -> Result<PreparedPackage, PackageError> {
+        let owned;
+        let bytes: &[u8] = match source.input {
+            PackageInput::Bytes(bytes) => bytes,
+            PackageInput::Path(path) => {
+                owned = fs::read(path).map_err(|source| PackageError::ReadManifest {
+                    path: path.to_owned(),
+                    source,
+                })?;
+                &owned
+            }
+        };
+        let content_sha256 = source.content_sha256;
         let source: Value = serde_json::from_slice(bytes).map_err(PackageError::Json)?;
         let object = source.as_object().ok_or(PackageError::ManifestNotObject)?;
         let name = required_string(object, "name")?.to_owned();
@@ -602,8 +627,7 @@ fn parse_exports(source: Option<&Value>) -> Result<PackageExports, PackageError>
     };
     match source {
         Value::Object(object) if object.is_empty() => Ok(PackageExports {
-            declared: true,
-            entries: Vec::new(),
+            entries: Some(Vec::new()),
         }),
         Value::Object(object) if object.keys().any(|key| key.starts_with('.')) => {
             if object.keys().any(|key| !key.starts_with('.')) {
@@ -616,13 +640,14 @@ fn parse_exports(source: Option<&Value>) -> Result<PackageExports, PackageError>
                 exports.push((subpath, target));
             }
             Ok(PackageExports {
-                declared: true,
-                entries: exports,
+                entries: Some(exports),
             })
         }
         _ => Ok(PackageExports {
-            declared: true,
-            entries: vec![(PackageSubpath(".".to_owned()), parse_target(source, ".")?)],
+            entries: Some(vec![(
+                PackageSubpath(".".to_owned()),
+                parse_target(source, ".")?,
+            )]),
         }),
     }
 }

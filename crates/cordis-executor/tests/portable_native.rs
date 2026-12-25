@@ -46,7 +46,7 @@ impl NativePortableService for Echo {
             nodes: vec![
                 PortableValueNode::Fields(vec![("text".into(), 1), ("suffix".into(), 2)]),
                 PortableValueNode::Text(request.text),
-                PortableValueNode::Bytes(request.suffix),
+                PortableValueNode::Bytes(request.suffix.into()),
             ],
         })
     }
@@ -60,7 +60,7 @@ impl NativePortableService for Echo {
             ] if packet.root == 0 && fields == &vec![("text".into(), 1), ("suffix".into(), 2)] => {
                 Ok(EchoRequest {
                     text: text.clone(),
-                    suffix: suffix.clone(),
+                    suffix: suffix.to_vec(),
                 })
             }
             _ => Err(codec_error("request-shape", "echo request shape mismatch")),
@@ -73,7 +73,7 @@ impl NativePortableService for Echo {
             nodes: vec![
                 PortableValueNode::Fields(vec![("text".into(), 1), ("bytes".into(), 2)]),
                 PortableValueNode::Text(response.text),
-                PortableValueNode::Bytes(response.bytes),
+                PortableValueNode::Bytes(response.bytes.into()),
             ],
         })
     }
@@ -87,7 +87,7 @@ impl NativePortableService for Echo {
             ] if packet.root == 0 && fields == &vec![("text".into(), 1), ("bytes".into(), 2)] => {
                 Ok(EchoResponse {
                     text: text.clone(),
-                    bytes: bytes.clone(),
+                    bytes: bytes.to_vec(),
                 })
             }
             _ => Err(codec_error(

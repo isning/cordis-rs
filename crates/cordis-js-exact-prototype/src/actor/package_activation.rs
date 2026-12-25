@@ -5,16 +5,213 @@ use super::*;
 fn literal_inject_package_entry(
     package: &cordis_package::PreparedPackage,
 ) -> Result<&cordis_package::PackagePath, String> {
+    literal_inject_package_subpath_entry(package, ".")
+}
+
+fn literal_inject_package_subpath_entry<'a>(
+    package: &'a cordis_package::PreparedPackage,
+    subpath: &str,
+) -> Result<&'a cordis_package::PackagePath, String> {
     if package.exports().is_declared() {
-        let root = package
+        let target = package
             .exports()
-            .root()
-            .ok_or_else(|| "package exports does not declare root '.'".to_owned())?;
-        return select_literal_inject_export(root);
+            .get(subpath)
+            .ok_or_else(|| format!("package exports does not declare subpath '{subpath}'"))?;
+        return select_literal_inject_export(target);
     }
-    package
-        .main_entry()
-        .ok_or_else(|| "package has neither root exports nor main/module entry".to_owned())
+    if subpath == "." {
+        return package
+            .module_entry()
+            .or_else(|| package.main_entry())
+            .ok_or_else(|| "package has neither root exports nor main/module entry".to_owned());
+    }
+    Err(format!(
+        "package without exports does not support subpath '{subpath}'"
+    ))
+}
+
+const MAX_CONFINED_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+
+struct ConfinedPackageEntry {
+    specifier: ModuleSpecifier,
+    package_name: String,
+    package_entry: String,
+}
+
+fn read_confined_regular_file(
+    canonical_root: &Path,
+    canonical_target: &Path,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
+    #[cfg(unix)]
+    let file =
+        crate::permissions::open_confined_file_unix(canonical_root, canonical_target, false)
+            .with_context(|| format!("open {}", canonical_target.display()))?;
+    #[cfg(not(unix))]
+    let file =
+        crate::permissions::open_confined_file_non_unix(canonical_root, canonical_target, false)
+            .with_context(|| format!("open {}", canonical_target.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat {}", canonical_target.display()))?;
+    if !meta.is_file() {
+        anyhow::bail!("'{}' is not a regular file", canonical_target.display());
+    }
+    if meta.len() > max_bytes as u64 {
+        anyhow::bail!(
+            "'{}' exceeds size limit of {max_bytes} bytes",
+            canonical_target.display()
+        );
+    }
+    use std::io::Read;
+    let mut buf = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("read {}", canonical_target.display()))?;
+    if buf.len() > max_bytes {
+        anyhow::bail!(
+            "'{}' exceeds size limit of {max_bytes} bytes",
+            canonical_target.display()
+        );
+    }
+    Ok(buf)
+}
+
+fn resolve_confined_filesystem_package(
+    isolate: &JsRuntime,
+    package_root_raw: &str,
+    package_subpath: &str,
+) -> anyhow::Result<ConfinedPackageEntry> {
+    let (checker, sandbox_root) = {
+        let op_state = isolate.op_state();
+        let op_state = op_state.borrow();
+        let Some(sandbox) = op_state.try_borrow::<crate::permissions::JsSandboxState>() else {
+            anyhow::bail!(
+                "filesystem package requires V8EnvironmentProfile::WebT059 or a confined sandbox domain"
+            );
+        };
+        (Arc::clone(&sandbox.checker), sandbox.package_root.clone())
+    };
+    let requested_root = if let Ok(url) = ModuleSpecifier::parse(package_root_raw) {
+        if url.scheme() != "file" {
+            anyhow::bail!(
+                "confined filesystem package root must use file:// scheme: '{package_root_raw}'"
+            );
+        }
+        if let Some(host) = url.host_str()
+            && !host.is_empty()
+            && !host.eq_ignore_ascii_case("localhost")
+        {
+            anyhow::bail!(
+                "confined filesystem package root must not specify remote host: '{package_root_raw}'"
+            );
+        }
+        url.to_file_path().map_err(|()| {
+            anyhow::anyhow!("malformed file:// package root URL '{package_root_raw}'")
+        })?
+    } else {
+        let path = std::path::PathBuf::from(package_root_raw);
+        if !path.is_absolute() {
+            anyhow::bail!(
+                "confined filesystem package root must be a file:// URL or absolute path: '{package_root_raw}'"
+            );
+        }
+        path
+    };
+    checker
+        .check_module_path(&requested_root, &sandbox_root)
+        .map_err(|err| anyhow::anyhow!("permission denied loading package root: {err}"))?;
+    let canonical_sandbox_root = std::fs::canonicalize(&sandbox_root).with_context(|| {
+        format!(
+            "canonicalize sandbox package root {}",
+            sandbox_root.display()
+        )
+    })?;
+    let canonical_pkg_root = std::fs::canonicalize(&requested_root).with_context(|| {
+        format!(
+            "canonicalize filesystem package root {}",
+            requested_root.display()
+        )
+    })?;
+    if !canonical_pkg_root.starts_with(&canonical_sandbox_root) {
+        anyhow::bail!(
+            "permission denied loading package root '{}': escapes sandbox package root",
+            requested_root.display()
+        );
+    }
+    let pkg_json_path = canonical_pkg_root.join("package.json");
+    checker
+        .check_module_path(&pkg_json_path, &canonical_sandbox_root)
+        .map_err(|err| anyhow::anyhow!("permission denied reading package.json: {err}"))?;
+    let canonical_pkg_json = std::fs::canonicalize(&pkg_json_path)
+        .with_context(|| format!("canonicalize {}", pkg_json_path.display()))?;
+    if !canonical_pkg_json.starts_with(&canonical_sandbox_root) {
+        anyhow::bail!(
+            "permission denied reading '{}': escapes sandbox package root",
+            pkg_json_path.display()
+        );
+    }
+    let manifest_bytes = read_confined_regular_file(
+        &canonical_sandbox_root,
+        &canonical_pkg_json,
+        MAX_CONFINED_MANIFEST_BYTES,
+    )?;
+    let prepared = cordis_package::PackageReader::new().read(&manifest_bytes)?;
+    let selected = literal_inject_package_subpath_entry(&prepared, package_subpath)
+        .map_err(anyhow::Error::msg)?;
+    let entry_path = canonical_pkg_root.join(selected.as_str().trim_start_matches("./"));
+    checker
+        .check_module_path(&entry_path, &canonical_sandbox_root)
+        .map_err(|err| anyhow::anyhow!("permission denied loading package entry: {err}"))?;
+    let canonical_entry = std::fs::canonicalize(&entry_path)
+        .with_context(|| format!("canonicalize package entry {}", entry_path.display()))?;
+    if !canonical_entry.starts_with(&canonical_sandbox_root) {
+        anyhow::bail!(
+            "permission denied loading package entry '{}': escapes sandbox package root",
+            entry_path.display()
+        );
+    }
+    #[cfg(unix)]
+    let entry_file = crate::permissions::open_confined_file_unix(
+        &canonical_sandbox_root,
+        &canonical_entry,
+        false,
+    )
+    .with_context(|| format!("open package entry {}", canonical_entry.display()))?;
+    #[cfg(not(unix))]
+    let entry_file = crate::permissions::open_confined_file_non_unix(
+        &canonical_sandbox_root,
+        &canonical_entry,
+        false,
+    )
+    .with_context(|| format!("open package entry {}", canonical_entry.display()))?;
+    if !entry_file
+        .metadata()
+        .with_context(|| format!("stat package entry {}", canonical_entry.display()))?
+        .is_file()
+    {
+        anyhow::bail!(
+            "package entry '{}' is not a regular file",
+            canonical_entry.display()
+        );
+    }
+    drop(entry_file);
+    let specifier = ModuleSpecifier::from_file_path(&canonical_entry).map_err(|()| {
+        anyhow::anyhow!(
+            "cannot convert package entry '{}' to file:// URL",
+            canonical_entry.display()
+        )
+    })?;
+    let package_entry = canonical_entry
+        .strip_prefix(&canonical_pkg_root)
+        .ok()
+        .map(|rel| format!("./{}", rel.to_string_lossy().replace('\\', "/")))
+        .unwrap_or_else(|| selected.as_str().to_owned());
+    Ok(ConfinedPackageEntry {
+        specifier,
+        package_name: prepared.name().to_owned(),
+        package_entry,
+    })
 }
 
 fn select_literal_inject_export(
@@ -42,6 +239,54 @@ fn select_literal_inject_export(
         }
         _ => Err("unsupported package root export target".to_owned()),
     }
+}
+
+fn verify_confined_inline_specifier(
+    isolate: &JsRuntime,
+    specifier: &ModuleSpecifier,
+) -> anyhow::Result<()> {
+    let (checker, sandbox_root) = {
+        let op_state = isolate.op_state();
+        let op_state = op_state.borrow();
+        let Some(sandbox) = op_state.try_borrow::<crate::permissions::JsSandboxState>() else {
+            return Ok(());
+        };
+        (Arc::clone(&sandbox.checker), sandbox.package_root.clone())
+    };
+    if specifier.scheme() != "file" {
+        anyhow::bail!(
+            "inline package module specifier '{specifier}' must use file:// scheme in confined sandbox mode"
+        );
+    }
+    if let Some(host) = specifier.host_str()
+        && !host.is_empty()
+        && !host.eq_ignore_ascii_case("localhost")
+    {
+        anyhow::bail!(
+            "inline package module specifier '{specifier}' must not specify remote host in confined sandbox mode"
+        );
+    }
+    let canonical = specifier.as_str();
+    let base = canonical.split(['?', '#']).next().unwrap_or(canonical);
+    if base.starts_with("file:///cordis-v8-")
+        || base.starts_with("file:///cordis-package-prepare-")
+        || base.starts_with("file:///cordis-js-")
+    {
+        anyhow::bail!(
+            "inline package module specifier '{specifier}' collides with reserved host wrapper prefix in confined sandbox mode"
+        );
+    }
+    let path = specifier.to_file_path().map_err(|()| {
+        anyhow::anyhow!(
+            "inline package module specifier '{specifier}' is not a valid local file path"
+        )
+    })?;
+    checker
+        .check_module_path(&path, &sandbox_root)
+        .map_err(|err| {
+            anyhow::anyhow!("permission denied loading inline package module '{specifier}': {err}")
+        })?;
+    Ok(())
 }
 
 fn package_config_source(package: &V8PackageModulePlugin) -> anyhow::Result<(String, String)> {
@@ -98,6 +343,11 @@ pub(super) async fn evaluate_package_component_metadata(
         let module = isolate.load_side_es_module(&entry.specifier).await?;
         evaluate_loaded_module(isolate, module, "package component entry").await?;
         entry.specifier
+    } else if let Some((package_root, package_subpath)) = package.filesystem_source() {
+        let entry = resolve_confined_filesystem_package(isolate, package_root, package_subpath)?;
+        let module = isolate.load_side_es_module(&entry.specifier).await?;
+        evaluate_loaded_module(isolate, module, "package component entry").await?;
+        entry.specifier
     } else if let Some(graph) = package.graph() {
         let _lease = isolate
             .op_state()
@@ -119,6 +369,7 @@ pub(super) async fn evaluate_package_component_metadata(
         let manifest = cordis_package::PackageReader::new().read(manifest)?;
         let selected = literal_inject_package_entry(&manifest).map_err(anyhow::Error::msg)?;
         let specifier = ModuleSpecifier::parse(package_root)?.join(selected.as_str())?;
+        verify_confined_inline_specifier(isolate, &specifier)?;
         let module = isolate
             .load_side_es_module_from_code(&specifier, entry_source.to_owned())
             .await?;
@@ -130,7 +381,8 @@ pub(super) async fn evaluate_package_component_metadata(
         NEXT_PACKAGE_PREPARE_PROBE.fetch_add(1, Ordering::Relaxed)
     ))?;
     let source = format!(
-        r#"import * as namespace from {};
+        r#"import {{ ops }} from 'cordis:internal-bridge';
+import * as namespace from {};
 const component = 'default' in namespace ? namespace.default : namespace;
 const callback = typeof component === 'function' ? component : component?.apply;
 if (typeof callback !== 'function') throw new TypeError('invalid component, expected function/class/object apply');
@@ -151,13 +403,11 @@ if ({}) {{
   metadata.name = typeof component.name === 'string' && component.name || null;
   metadata.hasConfig = Reflect.has(component, 'Config');
 }}
-globalThis.__cordisOps.op_record_trace(metadata);"#,
+ops.op_record_trace(metadata);"#,
         serde_json::to_string(entry.as_str())?,
         cfg!(feature = "test-support"),
     );
-    let module = isolate
-        .load_side_es_module_from_code(&probe, source)
-        .await?;
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &probe, source).await?;
     evaluate_loaded_module(isolate, module, "package component metadata probe").await?;
     let value = take_recorded_trace(isolate).context("component metadata probe did not report")?;
     let names: Vec<String> = serde_json::from_value(value["names"].clone())?;
@@ -215,6 +465,19 @@ pub(super) async fn start_package_activation(
     package_plugin: &V8PackageModulePlugin,
     node_package_resolver: Option<&crate::v8_host::node_host::PackageResolver>,
 ) -> anyhow::Result<(PackageActivationFuture, v8::Global<v8::Function>)> {
+    let is_confined = isolate
+        .op_state()
+        .borrow()
+        .try_borrow::<crate::permissions::JsSandboxState>()
+        .is_some();
+    if is_confined {
+        if package_plugin.config_source_adapter.is_some() {
+            anyhow::bail!("config source adapters are not permitted in confined sandbox mode");
+        }
+        if package_plugin.loader_occurrence_id.is_some() {
+            anyhow::bail!("loader occurrence hooks are not permitted in confined sandbox mode");
+        }
+    }
     let config = package_plugin
         .config
         .as_ref()
@@ -236,6 +499,19 @@ pub(super) async fn start_package_activation(
                 .load_side_es_module(&entry.specifier)
                 .await
                 .context("load Node package entry")?;
+            (
+                entry.specifier,
+                entry.package_name,
+                entry.package_entry,
+                module,
+            )
+        } else if let Some((package_root, package_subpath)) = package_plugin.filesystem_source() {
+            let entry =
+                resolve_confined_filesystem_package(isolate, package_root, package_subpath)?;
+            let module = isolate
+                .load_side_es_module(&entry.specifier)
+                .await
+                .context("load confined filesystem package entry")?;
             (
                 entry.specifier,
                 entry.package_name,
@@ -268,6 +544,7 @@ pub(super) async fn start_package_activation(
             let package = cordis_package::PackageReader::new().read(manifest)?;
             let entry = literal_inject_package_entry(&package).map_err(anyhow::Error::msg)?;
             let specifier = ModuleSpecifier::parse(package_root)?.join(entry.as_str())?;
+            verify_confined_inline_specifier(isolate, &specifier)?;
             let module = isolate
                 .load_side_es_module_from_code(&specifier, entry_source.to_owned())
                 .await
@@ -280,11 +557,27 @@ pub(super) async fn start_package_activation(
             )
         };
     evaluate_loaded_module(isolate, entry_module, "package entry module").await?;
+    let loader_begin_expr = if is_confined {
+        "loaderHooks.begin"
+    } else {
+        "(loaderHooks.begin ?? globalThis.__cordisLoaderOccurrenceBegin)"
+    };
+    let loader_commit_expr = if is_confined {
+        "loaderHooks.commit"
+    } else {
+        "(loaderHooks.commit ?? globalThis.__cordisLoaderOccurrenceCommit)"
+    };
+    let service_probe_expr = if is_confined {
+        "{}"
+    } else {
+        "globalThis.__cordisPackageServiceProbe ? await globalThis.__cordisPackageServiceProbe() : {}"
+    };
     let specifier = ModuleSpecifier::parse(&format!(
         "file:///cordis-v8-package-module-plugin-{instance}.mjs"
     ))?;
     let source = format!(
-        r#"import * as plugin from {};
+        r#"import {{ ops, timerOwnership as bridgeTimerOwnership, packageModuleDisposers, loaderHooks }} from 'cordis:internal-bridge';
+import * as plugin from {};
 	{}
 	import {{ ValidationError }} from 'cordis';
 let cancelled = false;
@@ -296,7 +589,7 @@ export function cancel() {{
 export async function activate() {{
 	try {{
 	const packageName = {};
-const ctx = globalThis.__cordisOps.op_host_context_factory()(BigInt({instance}), undefined, {{ baseUrl: {} }});
+const ctx = ops.op_host_context_factory()(BigInt({instance}), undefined, {{ baseUrl: {} }});
 const component = 'default' in plugin ? plugin.default : plugin;
 const apply = typeof component === 'function' ? component : component?.apply;
 const inject = component?.inject ?? [];
@@ -322,7 +615,7 @@ if (loaderOccurrenceId !== null) {{
     ...(loaderOccurrenceInject.length ? {{ inject: loaderOccurrenceInject }} : {{}}),
     ...(sourceConfig === undefined ? {{}} : {{ config: sourceConfig }}),
   }});
-  globalThis.__cordisLoaderOccurrenceBegin?.(loaderOccurrenceId, Object.freeze({{
+  {loader_begin_expr}?.(loaderOccurrenceId, Object.freeze({{
     instance: BigInt({instance}),
     ctx,
     options: loaderOptions,
@@ -357,7 +650,7 @@ if (constructor) {{
 }}
   return disposer;
 }};
-const timerOwnership = globalThis.__cordisTimerOwnership;
+const timerOwnership = bridgeTimerOwnership;
 let registeredDisposer;
 const registerDisposer = () => {{
   disposer = initialize();
@@ -387,13 +680,12 @@ if (loaderOccurrenceId !== null) {{
     ctx,
     options: loaderOptions,
   }});
-  globalThis.__cordisLoaderOccurrenceCommit?.(loaderOccurrenceId, occurrence);
+  {loader_commit_expr}?.(loaderOccurrenceId, occurrence);
 }}
-globalThis.__cordisPackageModuleDisposers ??= new Map();
-globalThis.__cordisPackageModuleDisposers.set(BigInt({instance}), registeredDisposer);
-const serviceTrace = globalThis.__cordisPackageServiceProbe ? await globalThis.__cordisPackageServiceProbe() : {{}};
+packageModuleDisposers.set(BigInt({instance}), registeredDisposer);
+const serviceTrace = {service_probe_expr};
 if (cancelled) return;
-globalThis.__cordisOps.op_record_correlated_trace(BigInt({instance}), {{
+ops.op_record_correlated_trace(BigInt({instance}), {{
   name, inject,
 	  package: packageName,
 	  packageEntry: {},
@@ -415,11 +707,23 @@ globalThis.__cordisOps.op_record_correlated_trace(BigInt({instance}), {{
 }});
 }} catch (error) {{
   if (cancelled) return;
-  globalThis.__cordisOps.op_record_correlated_trace(BigInt({instance}), {{
+  let name;
+  let message = 'JavaScript package activation threw an unprintable value';
+  let stack;
+  try {{
+    if (error?.name !== undefined) name = String(error.name);
+  }} catch {{}}
+  try {{
+    message = String(error?.message ?? error);
+  }} catch {{}}
+  try {{
+    if (error?.stack !== undefined) stack = String(error.stack);
+  }} catch {{}}
+  ops.op_record_correlated_trace(BigInt({instance}), {{
     __cordisPackageActivationError: {{
-      name: error?.name,
-      message: error?.message ?? String(error),
-      stack: error?.stack,
+      name,
+      message,
+      stack,
     }},
   }});
 }}
@@ -439,8 +743,7 @@ globalThis.__cordisOps.op_record_correlated_trace(BigInt({instance}), {{
         config_resolution,
         serde_json::to_string(&entry_name)?,
     );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .context("load function Plugin package-module-plugin module")?;
     evaluate_loaded_module(isolate, module, "package activation wrapper").await?;
@@ -485,7 +788,12 @@ pub(super) fn finish_package_activation(
         }
         Ok(function_plugin_evaluation(isolate, trace))
     });
-    if result.is_err() && package.loader_occurrence_id.is_some() {
+    let is_confined = isolate
+        .op_state()
+        .borrow()
+        .try_borrow::<crate::permissions::JsSandboxState>()
+        .is_some();
+    if !is_confined && result.is_err() && package.loader_occurrence_id.is_some() {
         isolate.execute_script(
             "cordis:loader-occurrence-abort",
             format!("globalThis.__cordisLoaderOccurrenceAbort?.(BigInt({instance}));"),
@@ -498,37 +806,31 @@ pub(super) async fn evaluate_package_module_plugin_disposal(
     isolate: &mut JsRuntime,
     instance: u64,
 ) -> anyhow::Result<crate::v8_host::FixtureEvaluation> {
-    isolate.execute_script(
-        "cordis:package-module-close-preflight",
-        format!(
-            r#"(() => {{
-  const disposers = globalThis.__cordisPackageModuleDisposers;
-  const key = BigInt({instance});
-  if (typeof disposers?.get(key) === 'function') return;
-  disposers?.delete(key);
-  globalThis.__cordisLoaderOccurrenceRemove?.(key);
-  globalThis.__cordisOps.op_record_trace({{ packageModuleClosed: true, asyncDisposerAwaited: false }});
-}})();"#,
-        ),
-    )?;
-    if let Some(trace) = take_recorded_trace(isolate) {
-        return Ok(function_plugin_evaluation(isolate, trace));
-    }
+    let is_confined = isolate
+        .op_state()
+        .borrow()
+        .try_borrow::<crate::permissions::JsSandboxState>()
+        .is_some();
+    let loader_remove_expr = if is_confined {
+        "loaderHooks.remove"
+    } else {
+        "(loaderHooks.remove ?? globalThis.__cordisLoaderOccurrenceRemove)"
+    };
     let specifier = ModuleSpecifier::parse(&format!(
         "file:///cordis-v8-literal-inject-package-close-{instance}.mjs"
     ))?;
     let source = format!(
-        r#"const disposers = globalThis.__cordisPackageModuleDisposers;
+        r#"import {{ ops, packageModuleDisposers, loaderHooks }} from 'cordis:internal-bridge';
 const key = BigInt({instance});
-const disposer = disposers?.get(key);
+const disposer = packageModuleDisposers.get(key);
 try {{
   if (typeof disposer === 'function') {{
     await disposer();
   }}
-  globalThis.__cordisOps.op_record_trace({{ packageModuleClosed: true, asyncDisposerAwaited: typeof disposer === 'function' }});
+  ops.op_record_trace({{ packageModuleClosed: true, asyncDisposerAwaited: typeof disposer === 'function' }});
 }} finally {{
-  disposers?.delete(key);
-  globalThis.__cordisLoaderOccurrenceRemove?.(key);
+  packageModuleDisposers.delete(key);
+  {loader_remove_expr}?.(key);
 }}
 "#,
     );

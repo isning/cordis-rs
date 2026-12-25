@@ -45,6 +45,7 @@ struct UpdateHook {
     global: bool,
     scope: Option<Arc<ScopeNode>>,
     once: bool,
+    once_disposable: Option<Arc<crate::effect::OnceDisposableSlot>>,
     kind: UpdateKind,
 }
 #[derive(Clone)]
@@ -112,6 +113,11 @@ impl UpdateStore {
             }
             Some(claimed)
         };
+        if let Some(hook) = &claimed
+            && let Some(slot) = &hook.once_disposable
+        {
+            slot.reclaim();
+        }
         drop(claimed);
         true
     }
@@ -336,6 +342,9 @@ struct UpdatePublish {
 }
 
 impl crate::gated::PublishStep for UpdatePublish {
+    type Output = ();
+    type Error = crate::gated::PublishRefused;
+
     fn publish(&mut self) -> std::result::Result<(), crate::gated::PublishRefused> {
         self.store.add(
             self.contract,
@@ -369,12 +378,16 @@ impl Context {
         let store = self.root.updates.clone();
         let contract = TypeId::of::<P>();
         let id = fresh_listener_registration_id();
+        let once_disposable = options
+            .is_once()
+            .then(|| Arc::new(crate::effect::OnceDisposableSlot::default()));
         let hook = UpdateHook {
             id: id.clone(),
             prepend: options.is_prepend(),
             global: options.is_global(),
             scope: self.scope.clone(),
             once: options.is_once(),
+            once_disposable: once_disposable.clone(),
             kind: sealed::UpdateListenerImpl::into_update_kind(listener, self.clone()),
         };
         let fiber = self.fiber().clone();
@@ -383,12 +396,15 @@ impl Context {
             contract,
             hook: Some(hook),
         };
-        let token = crate::gated::push_gated(
+        let (token, ()) = crate::gated::push_gated(
             &fiber,
             cleanup(store.clone(), contract, id.clone()),
             &mut publish,
         )
         .map_err(|_| ListenerRegistrationError::InactiveContext)?;
+        if let Some(slot) = once_disposable {
+            slot.arm(&fiber, token);
+        }
         let remove_store = store.clone();
         Ok(ListenerRegistration {
             remove: Arc::new(move |registration| remove_store.remove(contract, registration)),

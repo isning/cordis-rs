@@ -14,6 +14,7 @@ pub(super) fn op_event_on(
     global: bool,
     once: bool,
 ) -> Result<u32, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "event:subscribe")?;
     let state = state.borrow_mut::<DomainState>();
     state.event_profile_observed = true;
     let entry = state
@@ -226,6 +227,7 @@ pub(super) fn op_foreign_event_on(
     global: bool,
     once: bool,
 ) -> Result<u32, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "event:subscribe")?;
     let state = state.borrow_mut::<DomainState>();
     let record = state
         .foreign_contexts
@@ -288,6 +290,7 @@ pub(super) fn op_foreign_event_candidate(
     epoch: u32,
     index: u32,
 ) -> Result<Option<(u32, usize, u32)>, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "event:emit")?;
     let state = state.borrow_mut::<DomainState>();
     let record = state
         .foreign_contexts
@@ -315,6 +318,7 @@ pub(super) fn op_foreign_event_emit(
     #[string] event: String,
     #[serde] selected: Option<Vec<u32>>,
 ) -> Result<GuestDispatchStep, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "event:emit")?;
     let state = state.borrow_mut::<DomainState>();
     let record = state
         .foreign_contexts
@@ -349,24 +353,32 @@ pub(super) fn op_foreign_event_emit(
 // unscoped, so borrow one live generation in the same runtime for admission.
 #[op2(fast)]
 #[bigint]
-pub(super) fn op_foreign_root_event_anchor(state: &mut OpState, root_projection: u32) -> u64 {
-    state
+pub(super) fn op_foreign_root_event_anchor(
+    state: &mut OpState,
+    root_projection: u32,
+) -> Result<u64, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_any_permission(state, &["event:emit", "event:subscribe"])?;
+    Ok(state
         .borrow::<DomainState>()
         .foreign_contexts
         .iter()
         .find(|(_, record)| {
             record.root_projection == root_projection && record.generation.validate().is_ok()
         })
-        .map_or(0, |(&instance, _)| instance)
+        .map_or(0, |(&instance, _)| instance))
 }
 
 #[op2(fast)]
-pub(super) fn op_event_off(state: &mut OpState, callback: u32) -> bool {
+pub(super) fn op_event_off(
+    state: &mut OpState,
+    callback: u32,
+) -> Result<bool, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "event:subscribe")?;
     let state = state.borrow_mut::<DomainState>();
     let Some(entry) = state.event_callbacks.remove(&callback) else {
-        return false;
+        return Ok(false);
     };
-    entry.registration.remove()
+    Ok(entry.registration.remove())
 }
 
 #[op2]
@@ -374,6 +386,7 @@ pub(super) fn op_event_callback(
     state: &mut OpState,
     callback: u32,
 ) -> Result<v8::Global<v8::Function>, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_any_permission(state, &["event:emit", "event:subscribe"])?;
     state
         .borrow::<DomainState>()
         .event_callbacks
@@ -591,6 +604,7 @@ pub(super) fn op_event_start(
     #[string] mode: String,
     routing_handle: u32,
 ) -> Result<GuestDispatchStep, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "event:emit")?;
     let state = state.borrow_mut::<DomainState>();
     state.event_profile_observed = true;
     let entry = state
@@ -648,6 +662,7 @@ pub(super) fn op_event_resume(
     session: u32,
     #[serde] outcomes: Vec<GuestInvocationOutcome>,
 ) -> Result<GuestDispatchStep, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_permission(state, "event:emit")?;
     let state = state.borrow_mut::<DomainState>();
     let mut seen = BTreeSet::new();
     for outcome in &outcomes {
@@ -713,6 +728,7 @@ pub(super) fn op_event_next(
     session: u32,
     invocation: u32,
 ) -> Result<GuestDispatchStep, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_any_permission(state, &["event:emit", "event:subscribe"])?;
     let state = state.borrow_mut::<DomainState>();
     if state
         .consumed_next_tokens

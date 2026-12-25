@@ -1,0 +1,15 @@
+[package]
+name = "stabby-provider-fixture"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+cordis-plugin-abi = { path = "../../../cordis-plugin-abi" }
+cordis-plugin-sdk = { path = "../../../cordis-plugin-sdk" }
+stabby-interop-contract = { path = "../stabby-interop-contract" }
+stabby = "72"

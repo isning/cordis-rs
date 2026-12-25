@@ -17,7 +17,8 @@ pub use listener::{
 pub use types::{
     DispatchError, DispatchOutcomeKind, Event, EventOperation, InvocationFailure,
     InvocationFailureKind, ListenerRegistrationError, ListenerRegistrationId, ListenerRole,
-    ParallelFailures, QueryOutcome, Routing,
+    OpaqueWirePayload, ParallelFailures, QueryOutcome, Routing, WireBytes, WireEvent,
+    WireTranscoder,
 };
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
 pub use types::{

@@ -45,6 +45,7 @@ pub(super) struct TerminalOccurrence {
 }
 
 impl TerminalOccurrence {
+
     pub(super) fn new() -> Self {
         let (admission_done, _) = tokio::sync::watch::channel(false);
         let (task_ready, _) = tokio::sync::watch::channel(false);
@@ -360,7 +361,7 @@ impl TerminalOccurrence {
                     let owner = provider.clone();
                     let completed = self.clone();
                     let logger = provider.fiber_ctx().map(|ctx| ctx.logger());
-                    crate::effect::detach_cleanup(async move {
+                    provider.runtime_binding().detach_cleanup(async move {
                         if let Some(failure) =
                             crate::effect::execute_cleanup(cleanup).await.finish().await
                         {

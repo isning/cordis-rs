@@ -10,10 +10,11 @@ use cordis_core::{FiberState, Plugin, PreparedPlugin};
 use cordis_loader::outcome::{EntryOutcome, LoaderFailure};
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, PluginEntry};
-use cordis_package::{
-    CatalogBuildError, ModuleGraphBuilder, PackageReader, PreparedTargetCatalogBuilder,
-    PreparedTargetIdentity, Sha256Digest, TargetFailure, TargetPhase,
+use cordis_loader::package_catalog::{
+    CatalogBuildError, PreparedTargetCatalogBuilder, PreparedTargetIdentity, TargetFailure,
+    TargetPhase,
 };
+use cordis_package::{ModuleGraphBuilder, PackageReader, PackageSource, Sha256Digest};
 use serde_json::Value;
 
 const DECLARED_PACKAGE_DIGEST: &str =
@@ -84,7 +85,7 @@ async fn unchanged_t004_package_resolves_through_one_catalog_and_load_plan() {
 
     let content: Sha256Digest = DECLARED_PACKAGE_DIGEST.parse().unwrap();
     let package = PackageReader::new()
-        .read_path_with_content_identity(root.join("package.json"), Some(content))
+        .read(PackageSource::path(&root.join("package.json")).with_content_identity(Some(content)))
         .unwrap();
     let graph = ModuleGraphBuilder::new()
         .build_from_entry(&package, &root, "./run-official.mjs")

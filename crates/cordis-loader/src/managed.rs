@@ -17,6 +17,7 @@ use cordis_core::logger::Logger;
 use cordis_core::{Context, FiberHandle, FiberId, FiberState, PreparedPlugin, UpdateOutcome};
 use futures::FutureExt;
 
+use crate::handoff::LoadRollbackGuard;
 use crate::plan::{EntryId, PluginEntry};
 use crate::resolver::{PluginResolver, resolve_entry};
 
@@ -45,7 +46,13 @@ enum TerminalMember {
 }
 
 tokio::task_local! {
-    static ACTIVE_MUTATION: EntryId;
+    static ACTIVE_MUTATIONS: Vec<(usize, Option<EntryId>)>;
+}
+
+fn push_active_mutation(owner_ptr: usize, id: Option<EntryId>) -> Vec<(usize, Option<EntryId>)> {
+    let mut stack = ACTIVE_MUTATIONS.try_with(Clone::clone).unwrap_or_default();
+    stack.push((owner_ptr, id));
+    stack
 }
 
 struct MutationReservation {
@@ -217,12 +224,7 @@ impl ManagedEntry {
     where
         R: PluginResolver + ?Sized,
     {
-        let entry = self
-            .owner
-            .current(&self.id, self.revision)
-            .ok_or(ManagedMutationError::Conflict)?
-            .entry;
-        self.owner.replace(self, entry, resolver).await
+        self.owner.replace_inner(self, None, resolver).await
     }
 
     /// Remove this exact occurrence and wait for Core's terminal barrier.
@@ -329,10 +331,8 @@ impl Drop for ManagedAdmissionResult {
         let Some(ManagedAdmissionOutcome::Ready { fiber, .. }) = self.outcome.take() else {
             return;
         };
-        let logger = self.logger.clone();
-        cordis_core::__internal::detach_completion(async move {
-            cordis_core::__internal::rollback_fiber(fiber, &logger).await;
-        });
+        let mut guard = LoadRollbackGuard::new(self.logger.clone());
+        guard.push_fiber(fiber);
     }
 }
 
@@ -418,14 +418,12 @@ impl Drop for ManagedAdmissionBatch {
         if rows.is_empty() {
             return;
         }
-        let logger = self.logger.clone();
-        cordis_core::__internal::detach_completion(async move {
-            for row in rows.into_iter().rev() {
-                if let ManagedAdmissionOutcome::Ready { fiber, .. } = row {
-                    cordis_core::__internal::rollback_fiber(fiber, &logger).await;
-                }
+        let mut guard = LoadRollbackGuard::new(self.logger.clone());
+        for row in rows {
+            if let ManagedAdmissionOutcome::Ready { fiber, .. } = row {
+                guard.push_fiber(fiber);
             }
-        });
+        }
     }
 }
 
@@ -471,12 +469,10 @@ impl Drop for ManagedHandoff {
         let Some(rows) = self.rows.take() else {
             return;
         };
-        let logger = self.logger.clone();
-        cordis_core::__internal::detach_completion(async move {
-            for (_, _, _, fiber) in rows.into_iter().rev() {
-                cordis_core::__internal::rollback_fiber(fiber, &logger).await;
-            }
-        });
+        let mut guard = LoadRollbackGuard::new(self.logger.clone());
+        for (_, _, _, fiber) in rows {
+            guard.push_fiber(fiber);
+        }
     }
 }
 
@@ -489,6 +485,8 @@ impl ManagedLoad {
     ) -> Result<(Occurrence, MutationReservation), ManagedMutationError> {
         loop {
             let notified = self.mutation_completed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let mut state = self.state.lock();
                 if state.disposed || state.closing {
@@ -514,8 +512,13 @@ impl ManagedLoad {
                 if !wait_if_busy {
                     return Err(ManagedMutationError::Conflict);
                 }
-                if ACTIVE_MUTATION
-                    .try_with(|active| active == id)
+                if ACTIVE_MUTATIONS
+                    .try_with(|stack| {
+                        let self_ptr = Arc::as_ptr(&self.state) as usize;
+                        stack
+                            .iter()
+                            .any(|(owner_ptr, active)| *owner_ptr == self_ptr && active.as_ref() == Some(id))
+                    })
                     .unwrap_or(false)
                 {
                     return Err(ManagedMutationError::Conflict);
@@ -531,6 +534,8 @@ impl ManagedLoad {
     ) -> Result<MutationReservation, ManagedMutationError> {
         loop {
             let notified = self.mutation_completed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let mut state = self.state.lock();
                 if state.disposed || state.closing {
@@ -547,8 +552,13 @@ impl ManagedLoad {
                         id: id.clone(),
                     });
                 }
-                if ACTIVE_MUTATION
-                    .try_with(|active| active == id)
+                if ACTIVE_MUTATIONS
+                    .try_with(|stack| {
+                        let self_ptr = Arc::as_ptr(&self.state) as usize;
+                        stack
+                            .iter()
+                            .any(|(owner_ptr, active)| *owner_ptr == self_ptr && active.as_ref() == Some(id))
+                    })
                     .unwrap_or(false)
                 {
                     return Err(ManagedMutationError::Conflict);
@@ -571,15 +581,12 @@ impl ManagedLoad {
         token: &ManagedEntry,
         entry: PluginEntry,
     ) -> Result<ManagedLiveUpdate, ManagedMutationError> {
-        let current = self
-            .current(&token.id, token.revision)
-            .ok_or(ManagedMutationError::Conflict)?;
-        if !same_occurrence_shape(&entry, &current.entry) {
-            return Err(ManagedMutationError::StructuralChange);
-        }
         let (current, reservation) = self
             .reserve_existing(&token.id, token.revision, false)
             .await?;
+        if !same_occurrence_shape(&entry, &current.entry) {
+            return Err(ManagedMutationError::StructuralChange);
+        }
         Ok(ManagedLiveUpdate {
             owner: self.clone(),
             id: token.id.clone(),
@@ -666,8 +673,17 @@ impl ManagedLoad {
 
     /// Dispose every Loader-owned occurrence and join every Core terminal barrier.
     pub async fn dispose(&self) -> Result<(), ManagedMutationError> {
+        let self_ptr = Arc::as_ptr(&self.state) as usize;
+        if ACTIVE_MUTATIONS
+            .try_with(|stack| stack.iter().any(|(owner_ptr, _)| *owner_ptr == self_ptr))
+            .unwrap_or(false)
+        {
+            return Err(ManagedMutationError::Conflict);
+        }
         loop {
             let notified = self.terminal_completed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let (result, start) = {
                 let mut state = self.state.lock();
                 state.closing = true;
@@ -683,18 +699,23 @@ impl ManagedLoad {
             }
             if start {
                 let owner = self.clone();
+                let active_stack = push_active_mutation(self_ptr, None);
                 cordis_core::__internal::caller_driven_completion(async move {
-                    let mut attempt = TerminalAttempt {
-                        owner: owner.clone(),
-                        published: false,
-                    };
-                    let result = owner
-                        .dispose_owned()
-                        .await
-                        .map_err(|error| error.to_string());
-                    owner.state.lock().terminal_result = Some(result);
-                    attempt.published = true;
-                    owner.terminal_completed.notify_waiters();
+                    ACTIVE_MUTATIONS
+                        .scope(active_stack, async {
+                            let mut attempt = TerminalAttempt {
+                                owner: owner.clone(),
+                                published: false,
+                            };
+                            let result = owner
+                                .dispose_owned()
+                                .await
+                                .map_err(|error| error.to_string());
+                            owner.state.lock().terminal_result = Some(result);
+                            attempt.published = true;
+                            owner.terminal_completed.notify_waiters();
+                        })
+                        .await;
                 })
                 .await;
                 continue;
@@ -706,6 +727,8 @@ impl ManagedLoad {
     async fn dispose_owned(&self) -> Result<(), ManagedMutationError> {
         loop {
             let notified = self.mutation_completed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.state.lock().pending_mutations == 0 {
                 break;
             }
@@ -785,18 +808,30 @@ impl ManagedLoad {
     where
         R: PluginResolver + ?Sized,
     {
-        if !same_occurrence_shape(
-            &entry,
-            &self
-                .current(&token.id, token.revision)
-                .ok_or(ManagedMutationError::Conflict)?
-                .entry,
-        ) {
-            return Err(ManagedMutationError::StructuralChange);
-        }
+        self.replace_inner(token, Some(entry), resolver).await
+    }
+
+    async fn replace_inner<R>(
+        &self,
+        token: &ManagedEntry,
+        entry: Option<PluginEntry>,
+        resolver: &R,
+    ) -> Result<ManagedEntry, ManagedMutationError>
+    where
+        R: PluginResolver + ?Sized,
+    {
         let (current, reservation) = self
             .reserve_existing(&token.id, token.revision, true)
             .await?;
+        let entry = match entry {
+            Some(entry) => {
+                if !same_occurrence_shape(&entry, &current.entry) {
+                    return Err(ManagedMutationError::StructuralChange);
+                }
+                entry
+            }
+            None => current.entry.clone(),
+        };
         let prepared = match resolve_entry(&entry, resolver) {
             Ok(Some(prepared)) => prepared,
             Ok(None) => return Err(ManagedMutationError::Unresolved),
@@ -810,10 +845,11 @@ impl ManagedLoad {
         let owner = self.clone();
         let id = token.id.clone();
         let revision = token.revision;
+        let active_stack = push_active_mutation(Arc::as_ptr(&self.state) as usize, Some(id.clone()));
         cordis_core::__internal::caller_driven_completion(async move {
             let _reservation = reservation;
-            ACTIVE_MUTATION
-                .scope(id.clone(), async {
+            ACTIVE_MUTATIONS
+                .scope(active_stack, async {
                     match current.fiber.update(change).await {
                         Ok(UpdateOutcome::Committed(_)) => {}
                         Ok(UpdateOutcome::Vetoed) => return Err(ManagedMutationError::Vetoed),
@@ -858,10 +894,11 @@ impl ManagedLoad {
         let owner = self.clone();
         let id = token.id.clone();
         let revision = token.revision;
+        let active_stack = push_active_mutation(Arc::as_ptr(&self.state) as usize, Some(id.clone()));
         cordis_core::__internal::caller_driven_completion(async move {
             let _reservation = reservation;
-            ACTIVE_MUTATION
-                .scope(id.clone(), async {
+            ACTIVE_MUTATIONS
+                .scope(active_stack, async {
                     current
                         .fiber
                         .dispose()
@@ -911,10 +948,14 @@ impl ManagedLoad {
         };
         let owner = self.clone();
         let reserved_id = removed.id.clone();
+        let active_stack = push_active_mutation(
+            Arc::as_ptr(&self.state) as usize,
+            Some(reserved_id.clone()),
+        );
         cordis_core::__internal::caller_driven_completion(async move {
             let _reservation = reservation;
-            ACTIVE_MUTATION
-                .scope(reserved_id.clone(), async {
+            ACTIVE_MUTATIONS
+                .scope(active_stack, async {
                     let candidate = removed
                         .context
                         .spawn(prepared)
@@ -1156,5 +1197,50 @@ mod panic_completion_tests {
             vec![1, 2],
             "remaining terminal members drain before the panic resumes"
         );
+    }
+
+    #[tokio::test]
+    async fn reentrant_dispose_and_nested_mutations_return_conflict_without_deadlock() {
+        let managed_a = ManagedLoad::new(Vec::new(), Vec::new());
+        let managed_b = ManagedLoad::new(Vec::new(), Vec::new());
+        let ptr_a = std::sync::Arc::as_ptr(&managed_a.state) as usize;
+        let ptr_b = std::sync::Arc::as_ptr(&managed_b.state) as usize;
+
+        let mut builder = crate::LoadPlanBuilder::new();
+        let mut entry1 = crate::PluginEntry::new(serde_json::json!({}));
+        entry1.key = Some("reentrant.a".to_owned());
+        let id_a = builder.add_plugin(None, entry1).unwrap();
+        let mut entry2 = crate::PluginEntry::new(serde_json::json!({}));
+        entry2.key = Some("reentrant.b".to_owned());
+        let id_b = builder.add_plugin(None, entry2).unwrap();
+
+        // 1. Nested cross-ManagedLoad mutation (load_a -> load_b -> load_a.dispose()) must not shadow load_a.
+        let stack_a = super::push_active_mutation(ptr_a, Some(id_a));
+        let nested_res = super::ACTIVE_MUTATIONS
+            .scope(stack_a, async {
+                let stack_ab = super::push_active_mutation(ptr_b, Some(id_b));
+                super::ACTIVE_MUTATIONS
+                    .scope(stack_ab, async { managed_a.dispose().await })
+                    .await
+            })
+            .await;
+        assert!(
+            matches!(nested_res, Err(super::ManagedMutationError::Conflict)),
+            "nested load_a -> load_b -> load_a.dispose() must fail fast with Conflict, got: {nested_res:?}"
+        );
+
+        // 2. Re-entrant dispose inside an active dispose frame (None entry) must fail fast with Conflict.
+        let dispose_stack = super::push_active_mutation(ptr_a, None);
+        let reentrant_dispose = super::ACTIVE_MUTATIONS
+            .scope(dispose_stack, async { managed_a.dispose().await })
+            .await;
+        assert!(
+            matches!(reentrant_dispose, Err(super::ManagedMutationError::Conflict)),
+            "re-entrant dispose inside dispose_owned must fail fast with Conflict, got: {reentrant_dispose:?}"
+        );
+
+        // Outside active frames, dispose succeeds cleanly.
+        managed_a.dispose().await.unwrap();
+        managed_b.dispose().await.unwrap();
     }
 }

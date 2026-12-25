@@ -393,17 +393,27 @@ fn select_export_target<'a>(
         ExportTarget::Path(path) => TargetSelection::Selected(path),
         ExportTarget::Blocked => TargetSelection::Blocked,
         ExportTarget::Alternatives(targets) => {
+            let mut saw_blocked = false;
             for target in targets {
-                if let TargetSelection::Selected(path) = select_export_target(target, conditions) {
-                    return TargetSelection::Selected(path);
+                match select_export_target(target, conditions) {
+                    TargetSelection::Selected(path) => return TargetSelection::Selected(path),
+                    TargetSelection::Blocked => saw_blocked = true,
+                    TargetSelection::NoMatch => {}
                 }
             }
-            TargetSelection::Blocked
+            if saw_blocked {
+                TargetSelection::Blocked
+            } else {
+                TargetSelection::NoMatch
+            }
         }
         ExportTarget::Conditions(branches) => {
             for branch in branches {
                 if branch.name() == "default" || conditions.contains(branch.name()) {
-                    return select_export_target(branch.target(), conditions);
+                    match select_export_target(branch.target(), conditions) {
+                        TargetSelection::NoMatch => continue,
+                        other => return other,
+                    }
                 }
             }
             TargetSelection::NoMatch

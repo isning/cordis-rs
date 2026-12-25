@@ -1,0 +1,5 @@
+error: unknown #[cordis_plugin] attribute `bogus`; expected one of: name, version, struct_name, inject, permissions, locales, safe_unload, export
+ --> tests/ui/02_plugin_unknown_attr.rs:3:37
+  |
+3 | #[cordis_plugin(name = "ok.plugin", bogus = "x")]
+  |                                     ^^^^^

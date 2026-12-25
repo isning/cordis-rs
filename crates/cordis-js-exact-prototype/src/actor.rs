@@ -461,6 +461,16 @@ impl V8PackageModulePlugin {
         }
     }
 
+    fn filesystem_source(&self) -> Option<(&str, &str)> {
+        match &self.source {
+            V8PackageSource::Filesystem {
+                package_root,
+                package_subpath,
+            } => Some((package_root.as_str(), package_subpath.as_str())),
+            V8PackageSource::Inline { .. } | V8PackageSource::PreparedGraph(_) => None,
+        }
+    }
+
     fn filesystem_root(&self) -> anyhow::Result<ModuleSpecifier> {
         match &self.source {
             V8PackageSource::Filesystem { package_root, .. } => {
@@ -1387,6 +1397,22 @@ impl V8ActorExecutor {
         )
     }
 
+    /// Start one confined Compatibility Domain governed by an official JS/TS package's
+    /// `package.json` entitlements, `CompatibilityModuleLoader` root guard, and V8 sandbox ops.
+    pub fn start_confined_package(
+        domain: V8CompatibilityDomainId,
+        sandbox: crate::permissions::JsPackageSandboxConfig,
+    ) -> Result<Self, V8ActorError> {
+        Self::start_domain(
+            domain,
+            V8EnvironmentProfile::Minimal,
+            BTreeMap::new(),
+            false,
+            None,
+            Some(sandbox),
+        )
+    }
+
     /// Start a domain and explicitly select whether Node advances while no
     /// lifecycle command is executing.
     #[doc(hidden)]
@@ -1401,6 +1427,7 @@ impl V8ActorExecutor {
             environment,
             host_modules,
             drive_event_loop_while_idle,
+            None,
             None,
         )
     }
@@ -1419,6 +1446,7 @@ impl V8ActorExecutor {
             host_modules,
             true,
             Some(addon),
+            None,
         )
     }
 
@@ -1428,6 +1456,7 @@ impl V8ActorExecutor {
         host_modules: BTreeMap<String, ModuleSpecifier>,
         drive_event_loop_while_idle: bool,
         dsh_pty_addon: Option<crate::v8_host::dsh_pty::DshPtyAddon>,
+        sandbox: Option<crate::permissions::JsPackageSandboxConfig>,
     ) -> Result<Self, V8ActorError> {
         let (commands, receiver) = async_mpsc::unbounded_channel();
         let (ready, started) = mpsc::sync_channel(1);
@@ -1460,6 +1489,7 @@ impl V8ActorExecutor {
                             host_modules,
                             drive_event_loop_while_idle,
                             dsh_pty_addon,
+                            sandbox,
                         ),
                     )
                 }));
@@ -3724,7 +3754,7 @@ async fn evaluate_t109_disposer_activation(
     let specifier =
         ModuleSpecifier::parse(&format!("file:///cordis-v8-t109-disposer-{instance}.mjs"))?;
     let source = format!(
-        r#"const ops = globalThis.__cordisOps;
+        r#"import {{ ops }} from 'cordis:internal-bridge';
 const foreign = BigInt({});
 const disposer = () => {{
   ops.op_t109_guest_checkpoint();
@@ -3735,8 +3765,7 @@ ops.op_record_trace({{ t109Disposer: 'registered' }});
 "#,
         serde_json::to_string(&instance.to_string())?,
     );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .context("load T109 disposer module")?;
     let evaluated = isolate.mod_evaluate(module);
@@ -3764,8 +3793,8 @@ async fn evaluate_promise_effect_activation(
         "file:///cordis-v8-promise-effect-activate-{instance}.mjs"
     ))?;
     let source = format!(
-        r#"import {{ configs, plugin, snapshot }} from {};
-const ops = globalThis.__cordisOps;
+        r#"import {{ ops }} from 'cordis:internal-bridge';
+import {{ configs, plugin, snapshot }} from {};
 const foreign = BigInt({});
 const context = ops.op_host_context_factory()(foreign);
 try {{
@@ -3789,8 +3818,7 @@ try {{
         serde_json::to_string(&instance.to_string())?,
         serde_json::to_string(mode.fixture_key())?,
     );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .context("load Promise Effect activation module")?;
     let evaluated = isolate.mod_evaluate(module);
@@ -3818,8 +3846,8 @@ async fn evaluate_iterator_effect_activation(
         "file:///cordis-v8-iterator-effect-activate-{instance}.mjs"
     ))?;
     let source = format!(
-        r#"import {{ configs, plugin, snapshot }} from {};
-const ops = globalThis.__cordisOps;
+        r#"import {{ ops }} from 'cordis:internal-bridge';
+import {{ configs, plugin, snapshot }} from {};
 const foreign = BigInt({});
 const context = ops.op_host_context_factory()(foreign);
 try {{
@@ -3843,8 +3871,7 @@ try {{
         serde_json::to_string(&instance.to_string())?,
         serde_json::to_string(mode.fixture_key())?,
     );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .context("load iterator Effect activation module")?;
     let evaluated = isolate.mod_evaluate(module);
@@ -3930,8 +3957,18 @@ async fn run_idle_child_effects(
     };
     let tokens = claims.iter().map(|claim| claim.token).collect::<Vec<_>>();
     let turn = context.and_then(|context| domain_control.lock().begin_cleanup_turn(child, context));
+    let is_confined = isolate
+        .op_state()
+        .borrow()
+        .try_borrow::<crate::permissions::JsSandboxState>()
+        .is_some();
+    let fixture_name = if is_confined {
+        None
+    } else {
+        Some("promise-effects.mjs")
+    };
     let result = if let Some(turn) = turn {
-        let result = evaluate_effect_cleanup(isolate, child, &tokens, "promise-effects.mjs")
+        let result = evaluate_effect_cleanup(isolate, child, &tokens, fixture_name)
             .await
             .and_then(|()| take_effect_outcomes(isolate).context("child Effect outcomes missing"));
         if complete_actor_turn(domain_control, isolate, turn) {
@@ -3963,23 +4000,26 @@ async fn evaluate_effect_cleanup(
     isolate: &mut JsRuntime,
     instance: u64,
     tokens: &[u32],
-    fixture_name: &str,
+    fixture_name: Option<&str>,
 ) -> anyhow::Result<()> {
-    let fixture_root = std::env::var_os("CORDIS_DSH_EFFECT_FIXTURE_ROOT")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/scenarios")
-        });
-    let fixture = ModuleSpecifier::from_file_path(fixture_root.join(fixture_name))
-        .map_err(|_| anyhow::anyhow!("Effect fixture path is not a file URL"))?;
     let specifier = ModuleSpecifier::parse(&format!(
         "file:///cordis-v8-effect-cleanup-{instance}-{}.mjs",
         tokens.first().copied().unwrap_or_default()
     ))?;
-    let source = format!(
-        r#"import {{ snapshot }} from {};
-const ops = globalThis.__cordisOps;
-const tokens = {};
+    let tokens_json = serde_json::to_string(tokens)?;
+    let source = if let Some(fixture_name) = fixture_name {
+        let fixture_root = std::env::var_os("CORDIS_DSH_EFFECT_FIXTURE_ROOT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/scenarios")
+            });
+        let fixture = ModuleSpecifier::from_file_path(fixture_root.join(fixture_name))
+            .map_err(|_| anyhow::anyhow!("Effect fixture path is not a file URL"))?;
+        let fixture_json = serde_json::to_string(fixture.as_str())?;
+        format!(
+            r#"import {{ ops }} from 'cordis:internal-bridge';
+import {{ snapshot }} from {fixture_json};
+const tokens = {tokens_json};
 try {{
   const pending = tokens.map((token) => {{
     try {{
@@ -3991,21 +4031,51 @@ try {{
   }});
   const outcomes = await Promise.all(pending.map((promise) => promise.then(
     () => ({{ failed: false, diagnostic: '' }}),
-    (error) => ({{
-      failed: true,
-      diagnostic: String(error?.message ?? error),
-    }}),
+    (error) => {{
+      let diagnostic;
+      try {{
+        diagnostic = String(error?.message ?? error);
+      }} catch {{
+        diagnostic = 'JavaScript Effect cleanup threw an unprintable value';
+      }}
+      return {{ failed: true, diagnostic }};
+    }},
   )));
   ops.op_record_effect_outcomes(outcomes);
 }} finally {{
   ops.op_record_trace(snapshot());
 }}
 "#,
-        serde_json::to_string(fixture.as_str())?,
-        serde_json::to_string(tokens)?,
-    );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+        )
+    } else {
+        format!(
+            r#"import {{ ops }} from 'cordis:internal-bridge';
+const tokens = {tokens_json};
+const pending = tokens.map((token) => {{
+  try {{
+    const effect = ops.op_effect_callback_take(token);
+    return Promise.resolve(Reflect.apply(effect, undefined, []));
+  }} catch (error) {{
+    return Promise.reject(error);
+  }}
+}});
+const outcomes = await Promise.all(pending.map((promise) => promise.then(
+  () => ({{ failed: false, diagnostic: '' }}),
+  (error) => {{
+    let diagnostic;
+    try {{
+      diagnostic = String(error?.message ?? error);
+    }} catch {{
+      diagnostic = 'JavaScript Effect cleanup threw an unprintable value';
+    }}
+    return {{ failed: true, diagnostic }};
+  }},
+)));
+ops.op_record_effect_outcomes(outcomes);
+"#,
+        )
+    };
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .context("load Effect cleanup module")?;
     evaluate_loaded_module(isolate, module, "Effect cleanup").await
@@ -4089,7 +4159,7 @@ async fn evaluate_named_fixture(
     .map_err(|_| anyhow::anyhow!("{label} fixture path is not a file URL"))?;
     let specifier = ModuleSpecifier::parse(&format!("file:///cordis-v8-{label}-{instance}.mjs"))?;
     let source = format!(
-        "import {{ {export_name} }} from {};\nglobalThis.__cordisOps.op_record_trace(await {export_name}());\n",
+        "import {{ ops }} from 'cordis:internal-bridge';\nimport {{ {export_name} }} from {};\nops.op_record_trace(await {export_name}());\n",
         serde_json::to_string(fixture.as_str())?,
     );
     evaluate_fixture_source(isolate, label, specifier, source).await
@@ -4101,8 +4171,7 @@ async fn evaluate_fixture_source(
     specifier: ModuleSpecifier,
     source: String,
 ) -> anyhow::Result<crate::v8_host::FixtureEvaluation> {
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .with_context(|| format!("load {label} differential module"))?;
     let evaluated = isolate.mod_evaluate(module);
@@ -4366,8 +4435,8 @@ async fn evaluate_function_plugin(
         "successConfig"
     };
     let source = format!(
-        r#"import plugin, {{ successConfig, failureConfig, takeCheckpoint }} from {};
-const ops = globalThis.__cordisOps;
+        r#"import {{ ops }} from 'cordis:internal-bridge';
+import plugin, {{ successConfig, failureConfig, takeCheckpoint }} from {};
 const foreign = BigInt({});
 const context = ops.op_host_context_factory()(foreign);
 try {{
@@ -4403,8 +4472,8 @@ async fn evaluate_function_plugin_disposal(
         "file:///cordis-v8-function-plugin-dispose-{instance}.mjs"
     ))?;
     let source = format!(
-        r#"import {{ takeCheckpoint }} from {};
-const ops = globalThis.__cordisOps;
+        r#"import {{ ops }} from 'cordis:internal-bridge';
+import {{ takeCheckpoint }} from {};
 const foreign = BigInt({});
 if (ops.op_function_plugin_effect_has(foreign)) {{
   const effect = ops.op_function_plugin_effect_take(foreign);
@@ -4415,8 +4484,7 @@ if (ops.op_function_plugin_effect_has(foreign)) {{
         serde_json::to_string(fixture.as_str())?,
         serde_json::to_string(&instance.to_string())?,
     );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .context("load function Plugin dispose module")?;
     let evaluated = isolate.mod_evaluate(module);

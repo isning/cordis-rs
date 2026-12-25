@@ -814,3 +814,35 @@ fn declaration_panics_unwind_before_lifecycle_admission() {
     assert!(std::panic::catch_unwind(|| PreparedPlugin::from_input(InjectPanics, ())).is_err());
     assert_eq!(ordinary_fiber_count(&ctx), 0);
 }
+
+#[tokio::test]
+async fn root_config_is_publicly_reexported_and_usable() {
+    struct NoopRootPlugin;
+
+    impl Plugin for NoopRootPlugin {
+        type Config = ();
+        type Input = ();
+        type PrepareError = Infallible;
+        type ApplyError = Infallible;
+
+        fn prepare(&self, _config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+            Ok(())
+        }
+
+        async fn apply(
+            &self,
+            _ctx: Context,
+            _input: &Self::Input,
+        ) -> Result<(), Self::ApplyError> {
+            Ok(())
+        }
+    }
+
+    let handle = tokio::runtime::Handle::current();
+    let root = Context::with_config(cordis_core::RootConfig::default().with_runtime(handle));
+    let fiber = root
+        .spawn(PreparedPlugin::from_input(NoopRootPlugin, ()))
+        .await
+        .expect("spawn fiber under custom RootConfig");
+    assert_eq!(fiber.state(), FiberState::Active);
+}

@@ -267,13 +267,14 @@ pub enum PortableCapabilityError {
     },
 }
 
-fn classify_bilateral(error: crate::gated::BilateralGatedError) -> PortableCapabilityError {
+fn classify_bilateral<E>(error: crate::gated::BilateralGatedError<E>) -> PortableCapabilityError {
     match error {
         crate::gated::BilateralGatedError::ConsumerInactive => {
             PortableCapabilityError::StaleGeneration
         }
         crate::gated::BilateralGatedError::ProviderInactive
-        | crate::gated::BilateralGatedError::PublishRefused => {
+        | crate::gated::BilateralGatedError::OwnerObligationLost
+        | crate::gated::BilateralGatedError::PublishRefused(_) => {
             PortableCapabilityError::StaleOccurrence
         }
     }
@@ -573,7 +574,7 @@ impl PortableCapabilityOwned {
             self.owner_token,
             &mut admission,
         ) {
-            Ok(cleanup) => cleanup,
+            Ok((cleanup, ())) => cleanup,
             Err(crate::gated::BilateralGatedError::ConsumerInactive) => {
                 if Arc::ptr_eq(&owner, &provider) {
                     self.occurrence
@@ -605,7 +606,7 @@ impl PortableCapabilityOwned {
                     .map_err(|failure| PortableCapabilityError::Cleanup { failure })?;
                 return Err(PortableCapabilityError::StaleOccurrence);
             }
-            Err(crate::gated::BilateralGatedError::PublishRefused) => {
+            Err(crate::gated::BilateralGatedError::OwnerObligationLost | crate::gated::BilateralGatedError::PublishRefused(_)) => {
                 self.occurrence
                     .terminal
                     .wait_barrier()
@@ -615,6 +616,92 @@ impl PortableCapabilityOwned {
             }
         };
         drop(owner_cleanup);
+        self.occurrence
+            .terminal
+            .request_finalizer(PortableTerminalClaim::CallerCancellation);
+        let won = self
+            .occurrence
+            .terminal
+            .remove_and_execute(&provider)
+            .await
+            .map_err(|failure| PortableCapabilityError::Cleanup { failure })?;
+        if won {
+            Ok(())
+        } else {
+            Err(PortableCapabilityError::StaleOccurrence)
+        }
+    }
+
+    /// Detached release used by [`PortableCapabilityTransfer::drop`] (`AP-66`):
+    /// runs on a framework completion task without the synchronous caller
+    /// re-entry gate so serialized execution domains cannot stall cleanup.
+    pub(crate) async fn release_detached(self) -> Result<(), PortableCapabilityError> {
+        if let Some(outcome) = self.occurrence.terminal.barrier_outcome() {
+            outcome.map_err(|failure| PortableCapabilityError::Cleanup { failure })?;
+            return Err(PortableCapabilityError::StaleOccurrence);
+        }
+        let Some(owner) = self.owner.upgrade() else {
+            return Err(PortableCapabilityError::StaleOwnerGeneration);
+        };
+        let occurrence_open = {
+            let state = self.occurrence.state.lock();
+            if state.owner_claim != self.claim {
+                return Err(PortableCapabilityError::StaleOccurrence);
+            }
+            state.open
+        };
+        if !occurrence_open {
+            self.occurrence
+                .terminal
+                .wait_barrier()
+                .await
+                .map_err(|failure| PortableCapabilityError::Cleanup { failure })?;
+            return Err(PortableCapabilityError::StaleOccurrence);
+        }
+        let Some(provider) = self.occurrence.provider.upgrade() else {
+            self.occurrence
+                .terminal
+                .wait_barrier()
+                .await
+                .map_err(|failure| PortableCapabilityError::Cleanup { failure })?;
+            return Err(PortableCapabilityError::StaleOccurrence);
+        };
+        if !provider.admits_generation(&self.occurrence.provider_generation)
+            || !self.occurrence.state.lock().open
+        {
+            self.occurrence
+                .terminal
+                .wait_barrier()
+                .await
+                .map_err(|failure| PortableCapabilityError::Cleanup { failure })?;
+            return Err(PortableCapabilityError::StaleOccurrence);
+        }
+        let mut admission = CapabilityReleaseAdmission {
+            occurrence: &self.occurrence,
+            claim: self.claim,
+        };
+        let owner_cleanup = match crate::gated::claim_gated_bilateral_generation(
+            &owner,
+            &self.owner_generation,
+            &provider,
+            &self.occurrence.provider_generation,
+            self.owner_token,
+            &mut admission,
+        ) {
+            Ok((cleanup, ())) => cleanup,
+            Err(_) => {
+                self.occurrence
+                    .terminal
+                    .wait_barrier()
+                    .await
+                    .map_err(|failure| PortableCapabilityError::Cleanup { failure })?;
+                return Err(PortableCapabilityError::StaleOccurrence);
+            }
+        };
+        drop(owner_cleanup);
+        self.occurrence
+            .terminal
+            .request_finalizer(PortableTerminalClaim::CallerCancellation);
         let won = self
             .occurrence
             .terminal
@@ -674,6 +761,9 @@ struct CapabilityReleaseAdmission<'a> {
 }
 
 impl crate::gated::PublishStep for CapabilityReleaseAdmission<'_> {
+    type Output = ();
+    type Error = crate::gated::PublishRefused;
+
     fn publish(&mut self) -> Result<(), crate::gated::PublishRefused> {
         let state = self.occurrence.state.lock();
         if !state.open || state.owner_claim != self.claim {
@@ -827,6 +917,9 @@ impl PortableCapabilityTransfer {
             refused: Option<PortableCapabilityError>,
         }
         impl crate::gated::PublishStep for TransferCommit<'_> {
+            type Output = ();
+            type Error = crate::gated::PublishRefused;
+
             fn publish(&mut self) -> Result<(), crate::gated::PublishRefused> {
                 let mut state = self.occurrence.state.lock();
                 if !state.open || state.owner_claim != self.claim {
@@ -866,7 +959,7 @@ impl PortableCapabilityTransfer {
             &mut step,
         );
         let destination_token = match moved {
-            Ok(token) => token,
+            Ok((token, ())) => token,
             Err(error) => {
                 let error = step.refused.unwrap_or(match error {
                     crate::gated::TransferGatedError::SourceInactive
@@ -880,7 +973,7 @@ impl PortableCapabilityTransfer {
                     crate::gated::TransferGatedError::ProviderInactive => {
                         PortableCapabilityError::StaleOccurrence
                     }
-                    crate::gated::TransferGatedError::PublishRefused => {
+                    crate::gated::TransferGatedError::PublishRefused(_) => {
                         PortableCapabilityError::StaleOccurrence
                     }
                 });
@@ -908,8 +1001,13 @@ impl Drop for PortableCapabilityTransfer {
         let Some(owner) = self.owner.take() else {
             return;
         };
-        crate::effect::spawn_completion(async move {
-            let _ = owner.release().await;
+        let binding = owner
+            .owner
+            .upgrade()
+            .map(|fiber| fiber.runtime_binding())
+            .unwrap_or_else(crate::runtime::RuntimeBinding::shared_unattached);
+        binding.spawn_completion(async move {
+            let _ = owner.release_detached().await;
         });
     }
 }
@@ -1273,7 +1371,12 @@ impl Drop for PortableOperationGuard {
         let Some(control) = self.0.take() else {
             return;
         };
-        crate::effect::spawn_completion(async move {
+        let binding = control
+            .provider
+            .upgrade()
+            .map(|fiber| fiber.runtime_binding())
+            .unwrap_or_else(crate::runtime::RuntimeBinding::shared_unattached);
+        binding.spawn_completion(async move {
             let _ = control
                 .cancel_occurrence(PortableTerminalClaim::CallerCancellation)
                 .await;
@@ -1439,7 +1542,7 @@ impl PortableCapabilityRef {
             cleanup,
             &mut step,
         );
-        let token = match admission {
+        let (token, ()) = match admission {
             Ok(token) => token,
             Err(error) => {
                 control.terminal.mark_admission_refused();
@@ -1452,7 +1555,8 @@ impl PortableCapabilityRef {
         let guard = PortableOperationGuard(Some(control.clone()));
         let endpoint = self.occurrence.endpoint.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let task = crate::effect::spawn_completion(async move {
+        let binding = provider.runtime_binding();
+        let task = binding.spawn_completion(async move {
             let _wait = wait;
             let result =
                 match crate::contained::catch_contained(
@@ -1485,6 +1589,9 @@ struct CapabilityAdmission<'a> {
 }
 
 impl crate::gated::PublishStep for CapabilityAdmission<'_> {
+    type Output = ();
+    type Error = crate::gated::PublishRefused;
+
     fn publish(&mut self) -> Result<(), crate::gated::PublishRefused> {
         let mut state = self.occurrence.state.lock();
         if !state.open {
@@ -1598,6 +1705,9 @@ impl ForeignContextCapability {
             ledger: &'a Arc<PortableCapabilityLedger>,
         }
         impl crate::gated::PublishStep for Issue<'_> {
+            type Output = ();
+            type Error = crate::gated::PublishRefused;
+
             fn publish(&mut self) -> Result<(), crate::gated::PublishRefused> {
                 self.occurrence.state.lock().open = true;
                 self.ledger.update(|state| state.resources += 1);
@@ -1611,7 +1721,7 @@ impl ForeignContextCapability {
         // Test-only scheduling point immediately before the authoritative
         // exact-generation gate/journal commit. It owns no framework lock.
         probe_capability_issue_admission();
-        let (owner_token, resource_token) = crate::gated::push_gated_generation_pair(
+        let (owner_token, resource_token, ()) = crate::gated::push_gated_generation_pair(
             &provider,
             &generation,
             owner_cleanup(&occurrence),
