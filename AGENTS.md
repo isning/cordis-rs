@@ -16,14 +16,19 @@ The five canonical triage roles, with label strings equal to their names. See `d
 
 Single-context: one `CONTEXT.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
 
+### Testing policy
+
+Mandatory 5-layer verification pyramid (`[L0-VERUS]` biconditional `<==>` pure-core proofs + 10–15 row spec-anchor tables vs. non-Verus `0` unhit semantic branches and `0` surviving diff mutants), 4-section named-struct `Table-Driven` test layout (`< 800` lines per file), shared `cordis_test!` watchdog/starvation/FD-leak harness (`tests/support/harness.rs`), 4-lane 3-OS feature-union CI matrix, and protected referee locks (`ci/guard-protected-paths.sh`, `ci/policy-scan.sh`, `ci/coverage-gate.sh`, `ci/verus-gate.sh`, `ci/mutants-gate.sh`, `ci/miri-gate.sh`, `ci/asan-ffi-gate.sh`). Read `docs/agents/testing-policy.md` before writing or modifying any code or tests.
+
 ## CI gates
 
 Before committing, run `ci/gates.sh` — the repository's eight local
-pre-commit gates (toolchain contract, fmt, clippy, vocabulary, tests, docs,
+pre-commit gates (toolchain contract, fmt, clippy, vocabulary + policy scan, tests, docs,
 examples, and floating-latest compatibility), once each, with a PASS/FAIL
 summary. CI additionally owns the explicit MSRV compile, dependency audit/policy,
-dedicated Loom model, and release-package lanes; those lanes are not duplicated
-by the default local runner, and the audit lane relies on CI-provisioned tools. Pass a run-id unique
+4-lane 3-OS feature-union matrix, dedicated Loom model, Miri + ASan-FFI UB gates,
+Verus/diff-coverage/cargo-mutants referee gates, protected-path tamper check,
+and release-package lanes. Pass a run-id unique
 to your session — ticket
 number or feature slug, e.g. `ci/gates.sh t19 fmt` — so all your
 invocations share one log directory (`target/gates/<run-id>/`) and never
