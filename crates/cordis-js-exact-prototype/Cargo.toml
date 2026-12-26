@@ -42,10 +42,12 @@ test-support = []
 [dependencies]
 anyhow = "1"
 url = "2"
+cordis-bundle = { workspace = true }
 cordis-core = { workspace = true, features = ["experimental-foreign"] }
 cordis-executor = { path = "../cordis-executor", features = ["experimental-foreign"] }
-cordis-loader = { workspace = true, features = ["internal-api"] }
+cordis-loader = { workspace = true, features = ["internal-api", "package-catalog"] }
 cordis-permissions = { path = "../cordis-permissions" }
+cordis-permissions-contract = { workspace = true, features = ["serde", "fs"] }
 cordis-plugin-abi = { workspace = true }
 cordis-plugin-sdk = { path = "../cordis-plugin-sdk" }
 deno_core = { version = "0.413.0", optional = true }

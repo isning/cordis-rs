@@ -2,7 +2,6 @@
 //! and hot-reload privilege-escalation blocking (#279 & #280).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -174,12 +173,13 @@ impl HostPermissionsConfig {
 
     /// Reads and parses `[permissions]` from a `cordis.toml` file on disk.
     pub fn from_toml_file(path: &Path) -> Result<Self, PermissionHostError> {
-        let raw = read_bounded_utf8_file_nofollow(path, MAX_BUNDLE_MANIFEST_BYTES).map_err(
-            |source| PermissionHostError::Io {
-                path: path.to_path_buf(),
-                source,
-            },
-        )?;
+        let raw =
+            read_bounded_utf8_file_nofollow(path, MAX_BUNDLE_MANIFEST_BYTES).map_err(|source| {
+                PermissionHostError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                }
+            })?;
         Self::from_toml_str(&raw)
     }
 
@@ -291,53 +291,15 @@ impl HostPermissionStore {
         self.policy.effective_policy_for(plugin_id)
     }
 
-    /// Persists the lockfile atomically to disk via `tempfile::NamedTempFile`
-    /// (`0o600`, `sync_all`, automatic cleanup on error, cross-platform atomic persist, and
-    /// parent-directory `fsync` on Unix).
+    /// Persists the lockfile atomically to disk via [`safe_fs::write_file_atomic`]
+    /// (`0o600`, no-follow parent directory creation, non-symlink/non-dir target check,
+    /// `sync_all`, automatic rollback on error, and parent-directory `fsync` on Unix).
     pub fn save(&self) -> Result<(), PermissionHostError> {
-        use std::io::Write as _;
-
-        let parent = self
-            .lockfile_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|source| PermissionHostError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
+        safe_fs::ensure_parent_dirs_nofollow(&self.lockfile_path)
+            .map_err(|e| map_lockfile_safe_fs_err(&self.lockfile_path, e))?;
         let serialized = serde_json::to_string_pretty(&self.lockfile)?;
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".cordis-permissions-lock-")
-            .tempfile_in(parent)
-            .map_err(|source| PermissionHostError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        tmp.as_file_mut()
-            .write_all(serialized.as_bytes())
-            .and_then(|()| tmp.as_file().sync_all())
-            .map_err(|source| PermissionHostError::Io {
-                path: tmp.path().to_path_buf(),
-                source,
-            })?;
-        tmp.persist(&self.lockfile_path)
-            .map_err(|err| PermissionHostError::Io {
-                path: self.lockfile_path.clone(),
-                source: err.error,
-            })?;
-        #[cfg(unix)]
-        {
-            let dir = fs::File::open(parent).map_err(|source| PermissionHostError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-            dir.sync_all().map_err(|source| PermissionHostError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-        Ok(())
+        safe_fs::write_file_atomic(&self.lockfile_path, serialized.as_bytes(), 0o600)
+            .map_err(|e| map_lockfile_safe_fs_err(&self.lockfile_path, e))
     }
 
     /// Records explicit operator approval for `plugin_id`'s entitlements and persists the lockfile.
@@ -608,13 +570,23 @@ pub(crate) fn ensure_native_load_allowed_for(
 /// Converts a plugin's declarative [`PermissionEntitlements`] into a [`PermissionLockEntry`].
 pub use cordis_permissions::lock_entry_from_entitlements;
 
+fn map_lockfile_safe_fs_err(
+    fallback_path: &Path,
+    err: cordis_bundle::SafeFsError,
+) -> PermissionHostError {
+    match err {
+        cordis_bundle::SafeFsError::Io { path, source } => PermissionHostError::Io { path, source },
+        other => PermissionHostError::Io {
+            path: fallback_path.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, other.to_string()),
+        },
+    }
+}
+
 fn read_bounded_utf8_file_nofollow(path: &Path, max_bytes: u64) -> std::io::Result<String> {
-    let bytes = safe_fs::read_regular_file_bounded_nofollow(path, max_bytes).map_err(|err| {
-        match err {
+    safe_fs::read_regular_file_utf8_bounded(path, max_bytes, safe_fs::SymlinkPolicy::NoFollow)
+        .map_err(|err| match err {
             cordis_bundle::SafeFsError::Io { source, .. } => source,
             other => std::io::Error::new(std::io::ErrorKind::InvalidInput, other.to_string()),
-        }
-    })?;
-    String::from_utf8(bytes)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+        })
 }

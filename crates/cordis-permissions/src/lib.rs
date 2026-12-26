@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak};
 
@@ -1266,15 +1266,6 @@ pub fn normalize_permission_id(perm_id: &str) -> String {
     normalize_permission_id_cow(perm_id).into_owned()
 }
 
-/// Canonicalizes an [`IpAddr`] by unwrapping IPv4-mapped IPv6 addresses
-/// (`::ffff:a.b.c.d`) to their canonical [`IpAddr::V4`] representation.
-pub fn canonicalize_ip_addr(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-    }
-}
-
 fn parse_ipv6_with_optional_zone(raw: &str) -> Option<Ipv6Addr> {
     if let Some((addr_part, zone)) = raw.split_once('%') {
         if zone.is_empty()
@@ -1936,11 +1927,10 @@ impl PermissionChecker {
             });
         }
 
-        let target_port = target.port.or(host_port).or_else(|| {
-            target
-                .is_https
-                .map(|https| if https { 443 } else { 80 })
-        });
+        let target_port = target
+            .port
+            .or(host_port)
+            .or_else(|| target.is_https.map(|https| if https { 443 } else { 80 }));
         let format_resource = || format_host_port(&bare_host, target_port);
 
         if rules.denied_permissions.contains("net:https")
@@ -2056,14 +2046,13 @@ impl PermissionChecker {
             });
         }
 
-        let resolved = resolve_with_symlink_check(path).map_err(|reason| {
-            PermissionError::Denied {
+        let resolved =
+            resolve_with_symlink_check(path).map_err(|reason| PermissionError::Denied {
                 plugin_id: self.grant.plugin_id.clone(),
                 permission: perm.to_owned(),
                 resource: path.display().to_string(),
                 reason: reason.to_owned(),
-            }
-        })?;
+            })?;
 
         let container_roots = [
             self.grant.container_dirs.get(ContainerDirKind::Data),
@@ -2493,98 +2482,7 @@ impl CallerPermissionCheck for PermissionChecker {
 /// `198.18/15`, `240/4`), IPv6 ULA/link-local/site-local, IPv4-mapped/compatible,
 /// NAT64, 6to4, and Teredo addresses.
 pub fn is_private_or_metadata_ip(ip: IpAddr) -> bool {
-    match canonicalize_ip_addr(ip) {
-        IpAddr::V4(v4) => is_private_v4(v4),
-        IpAddr::V6(v6) => is_private_v6(v6),
-    }
-}
-
-fn is_private_v4(ip: Ipv4Addr) -> bool {
-    use ipnet::Ipv4Net;
-    use std::sync::LazyLock;
-
-    static BLOCKED_V4: LazyLock<Vec<Ipv4Net>> = LazyLock::new(|| {
-        [
-            "0.0.0.0/8",
-            "10.0.0.0/8",
-            "100.64.0.0/10",
-            "127.0.0.0/8",
-            "169.254.0.0/16",
-            "172.16.0.0/12",
-            "192.0.0.0/24",
-            "192.0.2.0/24",
-            "192.168.0.0/16",
-            "198.18.0.0/15",
-            "198.51.100.0/24",
-            "203.0.113.0/24",
-            "224.0.0.0/4",
-            "240.0.0.0/4",
-        ]
-        .into_iter()
-        .map(|cidr| cidr.parse::<Ipv4Net>().expect("valid static IPv4 CIDR"))
-        .collect()
-    });
-
-    BLOCKED_V4.iter().any(|net| net.contains(&ip))
-}
-
-fn is_private_v6(ip: Ipv6Addr) -> bool {
-    use ipnet::Ipv6Net;
-    use std::sync::LazyLock;
-
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_private_v4(v4);
-    }
-
-    static BLOCKED_V6: LazyLock<Vec<Ipv6Net>> = LazyLock::new(|| {
-        [
-            "::/128",
-            "::1/128",
-            "100::/64",
-            "64:ff9b:1::/48",
-            "2001::/32",
-            "2001:2::/48",
-            "2001:10::/28",
-            "2001:20::/28",
-            "2001:db8::/32",
-            "3fff::/20",
-            "5f00::/16",
-            "fc00::/7",
-            "fe80::/10",
-            "fec0::/10",
-            "ff00::/8",
-        ]
-        .into_iter()
-        .map(|cidr| cidr.parse::<Ipv6Net>().expect("valid static IPv6 CIDR"))
-        .collect()
-    });
-
-    if BLOCKED_V6.iter().any(|net| net.contains(&ip)) {
-        return true;
-    }
-
-    let segs = ip.segments();
-    // Deprecated IPv4-compatible IPv6 ::a.b.c.d
-    if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
-        let v4 = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
-        return is_private_v4(v4);
-    }
-    // NAT64 well-known prefix 64:ff9b::/96
-    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
-        let v4 = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
-        return is_private_v4(v4);
-    }
-    // 6to4 (2002::/16) — embeds IPv4 in segs[1..3]
-    if segs[0] == 0x2002 {
-        let v4 = Ipv4Addr::from(((segs[1] as u32) << 16) | (segs[2] as u32));
-        return is_private_v4(v4);
-    }
-    // IPv4-translated (::ffff:0:0:0/96)
-    if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
-        let v4 = Ipv4Addr::from(((segs[6] as u32) << 16) | (segs[7] as u32));
-        return is_private_v4(v4);
-    }
-    false
+    cordis_permissions_contract::is_non_public_ip(ip)
 }
 
 fn percent_decode_path(input: &str) -> Result<String, &'static str> {
@@ -2664,70 +2562,9 @@ pub fn normalize_confined_path(path: &Path) -> PathBuf {
     out
 }
 
-/// Checks whether `path` lies inside `root` after normalizing Windows verbatim
-/// disk prefixes (and comparing path components case-insensitively on Windows).
-pub fn confined_path_starts_with(path: &Path, root: &Path) -> bool {
-    #[cfg(not(windows))]
-    {
-        path.starts_with(root)
-    }
-    #[cfg(windows)]
-    {
-        let norm_path = normalize_confined_path(path);
-        let norm_root = normalize_confined_path(root);
-        let mut path_comps = norm_path.components();
-        for root_comp in norm_root.components() {
-            let Some(path_comp) = path_comps.next() else {
-                return false;
-            };
-            let matches = match (path_comp, root_comp) {
-                (Component::Prefix(a), Component::Prefix(b)) => a
-                    .as_os_str()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
-                (Component::RootDir, Component::RootDir) => true,
-                (Component::CurDir, Component::CurDir) => true,
-                (Component::ParentDir, Component::ParentDir) => true,
-                (Component::Normal(a), Component::Normal(b)) => {
-                    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-                }
-                _ => false,
-            };
-            if !matches {
-                return false;
-            }
-        }
-        true
-    }
-}
-
 /// Checks whether two confined paths refer to the same location after
 /// normalizing Windows verbatim disk prefixes and Windows case-insensitivity.
-pub fn confined_paths_equal(a: &Path, b: &Path) -> bool {
-    #[cfg(not(windows))]
-    {
-        a == b
-    }
-    #[cfg(windows)]
-    {
-        confined_path_starts_with(a, b) && confined_path_starts_with(b, a)
-    }
-}
-
-fn is_symlink_or_reparse_point(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
-}
+pub use cordis_permissions_contract::confined_path_equal as confined_paths_equal;
 
 fn resolve_with_symlink_check(path: &Path) -> Result<PathBuf, &'static str> {
     use std::collections::VecDeque;
@@ -2801,7 +2638,7 @@ fn resolve_with_symlink_check(path: &Path) -> Result<PathBuf, &'static str> {
             Step::Normal(name) => {
                 resolved.push(&name);
                 match std::fs::symlink_metadata(&resolved) {
-                    Ok(meta) if is_symlink_or_reparse_point(&meta) => {
+                    Ok(meta) if cordis_permissions_contract::is_symlink_or_reparse(&meta) => {
                         hops += 1;
                         if hops > MAX_SYMLINK_HOPS {
                             return Err("symlink loop detected while resolving sandbox path");

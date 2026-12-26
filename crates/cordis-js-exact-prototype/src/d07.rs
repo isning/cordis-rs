@@ -1,11 +1,10 @@
 //! Executable evidence for the mixed native and pinned T062 Loader plan.
 
 use super::*;
+use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, ManagedStartupState, PluginEntry};
-use cordis_package::{
-    CatalogResolveError, PreparedTargetCatalogBuilder, PreparedTargetIdentity, Sha256Digest,
-};
+use cordis_package::{CatalogResolveError, PreparedTargetIdentity, Sha256Digest};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -261,7 +261,11 @@ impl BundleManifest {
 
     /// Reads, parses, and validates a `cordis.bundle.json` file with `O_NOFOLLOW` and size bounds.
     pub fn from_file(path: &Path) -> Result<Self, BundleError> {
-        let bytes = safe_fs::read_regular_file_bounded_nofollow(path, MAX_BUNDLE_MANIFEST_BYTES)?;
+        let bytes = safe_fs::read_regular_file_bounded(
+            path,
+            MAX_BUNDLE_MANIFEST_BYTES,
+            safe_fs::SymlinkPolicy::NoFollow,
+        )?;
         let raw = String::from_utf8(bytes).map_err(|err| {
             BundleError::Invalid(format!("bundle manifest is not valid UTF-8: {err}"))
         })?;
@@ -285,14 +289,16 @@ impl BundleManifest {
             )));
         }
         validate_semver_version(&self.version)?;
-        validate_plugin_id(&self.plugin_id)
-            .map_err(|e| BundleError::Invalid(format!("invalid plugin_id `{}`: {e}", self.plugin_id)))?;
+        validate_plugin_id(&self.plugin_id).map_err(|e| {
+            BundleError::Invalid(format!("invalid plugin_id `{}`: {e}", self.plugin_id))
+        })?;
         self.permissions
             .validate(&self.plugin_id)
             .map_err(|e| BundleError::Invalid(format!("invalid permissions manifest: {e}")))?;
         if let Some(ref locales) = self.locales {
-            validate_relative_locales_path(locales.as_str())
-                .map_err(|e| BundleError::Invalid(format!("invalid locales path `{locales}`: {e}")))?;
+            validate_relative_locales_path(locales.as_str()).map_err(|e| {
+                BundleError::Invalid(format!("invalid locales path `{locales}`: {e}"))
+            })?;
         }
         for art in &self.artifacts {
             art.validate()?;
@@ -388,14 +394,9 @@ impl BundleManifest {
 
 /// Validates that `version` is a strict SemVer string without leading or trailing whitespace.
 pub fn validate_semver_version(version: &str) -> Result<(), BundleError> {
-    if version.is_empty() || version.trim() != version {
-        return Err(BundleError::Invalid(format!(
-            "invalid semver version `{version}`: must be non-empty without leading/trailing whitespace"
-        )));
-    }
-    semver::Version::parse(version)
-        .map(|_| ())
-        .map_err(|e| BundleError::Invalid(format!("invalid semver version `{version}`: {e}")))
+    cordis_permissions_contract::validate_semver_version(version).map_err(|reason| {
+        BundleError::Invalid(format!("invalid semver version `{version}`: {reason}"))
+    })
 }
 
 /// Validates that `(kind, abi, triple)` form a supported Cordis artifact target contract.

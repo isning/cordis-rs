@@ -15,14 +15,13 @@
 //! the final `Arc` drops and `retain` was not set.
 
 use std::ffi::OsString;
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-static STAGE_NONCE: AtomicU64 = AtomicU64::new(0);
+use cordis_bundle::safe_fs::{self, SafeFsError, SymlinkPolicy};
 
 /// Policy controlling how a native dynamic library file is prepared before
 /// `dlopen` / `LoadLibrary`.
@@ -56,33 +55,12 @@ fn non_regular_file_error(source: &Path) -> io::Error {
     )
 }
 
-fn open_regular_source_file(source: &Path) -> io::Result<File> {
-    #[cfg(unix)]
-    let src_file = {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        // Open directly with libc::O_NONBLOCK so FIFOs return immediately without
-        // blocking and there is no pre-open metadata TOCTOU window (AP-41).
-        opts.custom_flags(libc::O_NONBLOCK);
-        opts.open(source)?
-    };
-
-    #[cfg(not(unix))]
-    let src_file = {
-        // Check metadata before opening so non-regular files cannot block
-        // `File::open`, and missing files / broken symlinks surface `NotFound`.
-        if !std::fs::metadata(source)?.is_file() {
-            return Err(non_regular_file_error(source));
-        }
-        File::open(source)?
-    };
-
-    if !src_file.metadata()?.is_file() {
-        return Err(non_regular_file_error(source));
+fn safe_fs_to_io(err: SafeFsError) -> io::Error {
+    match err {
+        SafeFsError::Io { source, .. } => source,
+        SafeFsError::NotRegularFile { path } => non_regular_file_error(&path),
+        other => io::Error::new(io::ErrorKind::InvalidInput, other.to_string()),
     }
-    Ok(src_file)
 }
 
 /// Shared, rollback-safe lease over a uniquely staged dynamic library file
@@ -261,19 +239,12 @@ fn direct_immutable_library_lease(source: &Path) -> io::Result<Arc<StagedFileLea
     }
     check_readonly_metadata(source, &sym_meta)?;
 
-    // Open with `O_NOFOLLOW | O_NONBLOCK` on Unix and re-verify metadata +
+    // Open with `SymlinkPolicy::NoFollow` (`O_NOFOLLOW | O_NONBLOCK` on Unix,
+    // `O_NONBLOCK` cleared after `fstat().is_file()`) and re-verify metadata +
     // device/inode identity on the descriptor so symlinks, FIFOs, or
     // concurrently replaced files are rejected without blocking before `dlopen`.
-    #[cfg(unix)]
-    let src_file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(source)?
-    };
-    #[cfg(not(unix))]
-    let src_file = open_regular_source_file(source)?;
+    let src_file =
+        safe_fs::open_regular_file(source, SymlinkPolicy::NoFollow).map_err(safe_fs_to_io)?;
 
     let fd_meta = src_file.metadata()?;
     check_readonly_metadata(source, &fd_meta)?;
@@ -302,42 +273,11 @@ fn direct_immutable_library_lease(source: &Path) -> io::Result<Arc<StagedFileLea
 /// into a freshly created private staging directory (`0o700` on Unix),
 /// returning a shared [`Arc<StagedFileLease>`].
 pub(crate) fn stage_dynamic_library_lease(source: &Path) -> io::Result<Arc<StagedFileLease>> {
-    let mut src_file = open_regular_source_file(source)?;
-
-    let pid = std::process::id();
-    let time_part = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let base_tmp = std::env::temp_dir();
-
-    let mut stage_dir = None;
-    for _ in 0..64 {
-        let seq = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
-        let nonce = time_part.wrapping_add(seq);
-        let candidate = base_tmp.join(format!("cordis-exec-stage-{pid}-{nonce:016x}"));
-        let mut builder = DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&candidate) {
-            Ok(()) => {
-                stage_dir = Some(candidate);
-                break;
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-
-    let stage_dir = stage_dir.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "failed to allocate unique staging directory for dynamic library",
-        )
-    })?;
+    let mut src_file =
+        safe_fs::open_regular_file(source, SymlinkPolicy::Follow).map_err(safe_fs_to_io)?;
+    let stage_dir =
+        safe_fs::create_private_temp_dir(&format!("cordis-exec-stage-{}-", std::process::id()))?
+            .keep();
 
     let file_name = source
         .file_name()

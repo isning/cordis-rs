@@ -9,16 +9,45 @@
 #   self-assumptions, a non-empty spec-anchor table, and a clean `verus` run).
 # - Verified symbols listed here are exempt from white-box `llvm-cov --branch`
 #   branch hunting (`ci/coverage-gate.sh`) and `cargo-mutants` (`ci/mutants-gate.sh`).
-#
-# Entry schema example:
-# [[targets]]
-# ticket = "T07"
-# crate = "cordis-plugin-abi"
-# source_file = "crates/cordis-plugin-abi/src/bytes.rs"
-# symbol = "AbiBytesWriter::try_extend_from_slice"
-# spec_anchor_test_file = "crates/cordis-plugin-abi/src/bytes.rs"
-# spec_anchor_table = "ABI_BYTES_WRITER_SPEC_ANCHOR_CASES"
-# min_anchor_rows = 10
 
 schema_version = 1
-targets = []
+
+[[targets]]
+ticket = "T05"
+crate = "cordis-permissions-contract"
+source_file = "crates/cordis-permissions-contract/src/lib.rs"
+symbol = "cordis_permissions_contract::validate_plugin_id_bytes"
+spec_anchor_test_file = "crates/cordis-permissions-contract/tests/contract_validators.rs"
+spec_anchor_table = "PLUGIN_ID_SPEC_ANCHOR_CASES"
+min_anchor_rows = 12
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-permissions-contract/src/lib.rs"]
+
+[[targets]]
+ticket = "T05"
+crate = "cordis-permissions-contract"
+source_file = "crates/cordis-permissions-contract/src/lib.rs"
+symbol = "cordis_permissions_contract::is_non_public_ipv4_octets"
+spec_anchor_test_file = "crates/cordis-permissions-contract/tests/contract_net_and_path_confinement.rs"
+spec_anchor_table = "NON_PUBLIC_IPV4_SPEC_ANCHOR_CASES"
+min_anchor_rows = 14
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-permissions-contract/src/lib.rs"]
+
+[[targets]]
+ticket = "T05"
+crate = "cordis-permissions-contract"
+source_file = "crates/cordis-permissions-contract/src/lib.rs"
+symbol = "cordis_permissions_contract::confined_segments_starts_with"
+spec_anchor_test_file = "crates/cordis-permissions-contract/tests/contract_net_and_path_confinement.rs"
+spec_anchor_table = "CONFINED_SEGMENTS_SPEC_ANCHOR_CASES"
+min_anchor_rows = 10
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-permissions-contract/src/lib.rs"]
+
+[[targets]]
+ticket = "T05"
+crate = "cordis-permissions-contract"
+source_file = "crates/cordis-permissions-contract/src/lib.rs"
+symbol = "cordis_permissions_contract::utf16_unit_confined_ascii_eq"
+spec_anchor_test_file = "crates/cordis-permissions-contract/tests/contract_net_and_path_confinement.rs"
+spec_anchor_table = "UTF16_SURROGATE_SPEC_ANCHOR_CASES"
+min_anchor_rows = 10
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-permissions-contract/src/lib.rs"]

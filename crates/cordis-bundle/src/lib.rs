@@ -23,10 +23,13 @@ pub use runtime_store::{
     SdkMetaManifest, read_elf_soname, verify_elf_soname,
 };
 pub use safe_fs::{
-    OwnershipPolicy, SafeFsError, create_private_dir, create_private_dir_all, mkdir_confined,
-    open_confined_dir, open_confined_file, open_regular_file_nofollow, read_confined_file_bounded,
-    read_open_file_bounded, read_regular_file_bounded_nofollow, verify_open_dir_security,
-    verify_open_file_security,
+    ConfinedDir, OwnershipPolicy, SafeFsError, SymlinkPolicy, create_private_dir,
+    create_private_temp_dir, create_private_temp_dir_in, ensure_parent_dirs_nofollow,
+    ensure_private_dir, mkdir_confined, open_confined_dir, open_confined_file, open_dir_nofollow,
+    open_regular_file, read_confined_file_bounded, read_confined_target_bounded,
+    read_confined_target_utf8_bounded, read_open_file_bounded, read_regular_file_bounded,
+    read_regular_file_utf8_bounded, verify_open_dir_security, verify_open_file_security,
+    write_confined_target, write_file_atomic,
 };
 pub use schema::{
     ArtifactEntry, ArtifactKind, BUNDLE_SCHEMA_VERSION, BundleError, BundleManifest,

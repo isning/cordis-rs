@@ -30,7 +30,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CORDIS_SDK_FAST_FEATURES: "cordis-bundle/http-fetch,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-executor/experimental-foreign,cordis-loader/polyglot-routing,cordis-wasm-prototype/test-support,cordis-js-exact-prototype/dsh-host,cordis-js-exact-prototype/test-support"
+  CORDIS_SDK_FAST_FEATURES: "cordis-permissions-contract/fs,cordis-bundle/http-fetch,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-executor/experimental-foreign,cordis-loader/polyglot-routing,cordis-wasm-prototype/test-support,cordis-js-exact-prototype/dsh-host,cordis-js-exact-prototype/test-support"
 
 jobs:
   fast-gate:

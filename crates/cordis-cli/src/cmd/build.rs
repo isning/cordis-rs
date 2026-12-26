@@ -14,8 +14,7 @@ use cordis_bundle::{
 };
 
 use crate::cmd::{
-    PluginManifestFile, load_manifest, set_temp_file_mode, split_long_flag, take_opt_value,
-    validate_plugin_manifest,
+    PluginManifestFile, load_manifest, split_long_flag, take_opt_value, validate_plugin_manifest,
 };
 use crate::rustc_wrapper::{
     ENV_RUSTC_WRAPPER_ACTIVE, ENV_RUSTC_WRAPPER_CONFIG, RustcWrapperConfig, SharedRuntimeMode,
@@ -293,9 +292,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     };
 
-    let artifact_bytes =
-        safe_fs::read_regular_file_bounded_nofollow(&artifact_src, MAX_BUNDLE_ARTIFACT_BYTES)
-            .map_err(|e| format!("failed to read artifact '{}': {e}", artifact_src.display()))?;
+    let artifact_bytes = safe_fs::read_regular_file_bounded(
+        &artifact_src,
+        MAX_BUNDLE_ARTIFACT_BYTES,
+        safe_fs::SymlinkPolicy::NoFollow,
+    )
+    .map_err(|e| format!("failed to read artifact '{}': {e}", artifact_src.display()))?;
 
     if target == ArtifactKind::Native && shared.mode.is_some() {
         tls_audit::audit_binary_bytes(&artifact_bytes).map_err(|e| {
@@ -366,14 +368,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
     new_entry.validate().map_err(|e| e.to_string())?;
 
     let mut bundle = if bundle_path.is_file() {
-        let existing_bytes =
-            safe_fs::read_regular_file_bounded_nofollow(&bundle_path, MAX_BUNDLE_MANIFEST_BYTES)
-                .map_err(|e| {
-                    format!(
-                        "failed to read existing bundle '{}': {e}",
-                        bundle_path.display()
-                    )
-                })?;
+        let existing_bytes = safe_fs::read_regular_file_bounded(
+            &bundle_path,
+            MAX_BUNDLE_MANIFEST_BYTES,
+            safe_fs::SymlinkPolicy::NoFollow,
+        )
+        .map_err(|e| {
+            format!(
+                "failed to read existing bundle '{}': {e}",
+                bundle_path.display()
+            )
+        })?;
         let mut existing: BundleManifest =
             serde_json::from_slice(&existing_bytes).map_err(|e| {
                 format!(
@@ -445,8 +450,14 @@ fn copy_locales_into_bundle(
     locales_rel: &SafeRelPath,
 ) -> Result<(), String> {
     let raw_locales = manifest_root.join(locales_rel.as_path());
-    let (src_dir, _fd) = match safe_fs::open_confined_dir(manifest_root, locales_rel) {
-        Ok(pair) => pair,
+    let root_dir = safe_fs::ConfinedDir::open_root(manifest_root).map_err(|err| {
+        format!(
+            "unsafe manifest root directory '{}': {err}",
+            manifest_root.display()
+        )
+    })?;
+    let src_dir = match root_dir.open_subdir(locales_rel) {
+        Ok(dir) => dir,
         Err(safe_fs::SafeFsError::Io { ref source, .. })
             if source.kind() == std::io::ErrorKind::NotFound =>
         {
@@ -466,26 +477,27 @@ fn copy_locales_into_bundle(
             out_dir.display()
         )
     })?;
-    let entries = fs::read_dir(&src_dir)
-        .map_err(|e| format!("failed to read locales directory '{}': {e}", src_dir.display()))?;
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
+    let names = src_dir.read_entry_names().map_err(|e| {
+        format!(
+            "failed to read locales directory '{}': {e}",
+            src_dir.root().display()
+        )
+    })?;
+    for name in names {
         if !name.ends_with(".json") {
             continue;
         }
         let Ok(rel_file) = SafeRelPath::parse_single_filename(&name) else {
             continue;
         };
-        let bytes =
-            safe_fs::read_confined_file_bounded(&src_dir, &rel_file, MAX_BUNDLE_MANIFEST_BYTES)
-                .map_err(|e| {
-                    format!(
-                        "failed to read confined locale file '{}': {e}",
-                        src_dir.join(rel_file.as_path()).display()
-                    )
-                })?;
+        let bytes = src_dir
+            .read_file_bounded(&rel_file, MAX_BUNDLE_MANIFEST_BYTES)
+            .map_err(|e| {
+                format!(
+                    "failed to read confined locale file '{}': {e}",
+                    src_dir.root().join(rel_file.as_path()).display()
+                )
+            })?;
         write_atomic(&dst_dir.join(rel_file.as_path()), &bytes, 0o644)?;
     }
     Ok(())
@@ -569,9 +581,10 @@ fn resolve_shared_runtime(
     let sdk_meta_manifest_path = sdk_meta_dir.join("manifest.json");
 
     let loaded_meta: Option<SdkMetaManifest> = if sdk_meta_manifest_path.is_file() {
-        let bytes = safe_fs::read_regular_file_bounded_nofollow(
+        let bytes = safe_fs::read_regular_file_bounded(
             &sdk_meta_manifest_path,
             MAX_BUNDLE_MANIFEST_BYTES,
+            safe_fs::SymlinkPolicy::NoFollow,
         )
         .map_err(|e| {
             format!(
@@ -854,16 +867,6 @@ fn native_lib_affixes(triple: &str) -> (&'static str, &'static str) {
 }
 
 fn write_atomic(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|e| format!("failed to create temp file in '{}': {e}", parent.display()))?;
-    set_temp_file_mode(&tmp, mode, dest)?;
-    tmp.write_all(bytes)
-        .map_err(|e| format!("failed to write '{}': {e}", dest.display()))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| format!("failed to sync '{}': {e}", dest.display()))?;
-    tmp.persist(dest)
-        .map_err(|e| format!("failed to atomically replace '{}': {}", dest.display(), e.error))?;
-    Ok(())
+    safe_fs::write_file_atomic(dest, bytes, mode)
+        .map_err(|e| format!("failed to atomically replace '{}': {e}", dest.display()))
 }

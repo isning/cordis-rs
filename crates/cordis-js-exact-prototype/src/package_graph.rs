@@ -105,7 +105,9 @@ impl PreparedPackageGraph {
                     error,
                 )
             })?;
-            let package = PackageReader::new().read(&manifest).map_err(|error| {
+            let package = PackageReader::new()
+                .read(cordis_package::PackageSource::bytes(&manifest))
+                .map_err(|error| {
                 failure(
                     PackageGraphPhase::Prepare,
                     input.root.display().to_string(),

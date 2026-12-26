@@ -6,10 +6,18 @@
 // clones) so guest Object.prototype getters on missing optional/Bun-only op
 // names can never observe or exfiltrate Deno.core or Deno.core.ops.
 const rawCore = typeof Deno !== 'undefined' && Deno?.core ? Deno.core : globalThis.__cordisCore;
-const rawOps = rawCore?.ops ?? globalThis.__cordisOps;
-const ops = rawOps
-  ? Object.freeze(Object.defineProperties(Object.create(null), Object.getOwnPropertyDescriptors(rawOps)))
-  : undefined;
+const opsTarget = Object.create(null);
+for (const candidate of [rawCore?.ops, globalThis.__cordisOps]) {
+  if (candidate) {
+    for (const key of Reflect.ownKeys(candidate)) {
+      if (typeof key === 'string') {
+        opsTarget[key] = candidate[key];
+      }
+    }
+  }
+}
+const hasOps = Object.keys(opsTarget).length > 0;
+const ops = hasOps ? Object.freeze(opsTarget) : undefined;
 let core;
 if (rawCore) {
   const descriptors = Object.assign(Object.create(null), Object.getOwnPropertyDescriptors(rawCore));
