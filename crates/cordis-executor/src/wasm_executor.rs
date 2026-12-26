@@ -1590,12 +1590,11 @@ impl WasmStoreState {
         &mut self,
         derived: ForeignContext,
     ) -> Result<Resource<WasmContextResource>, WitPluginError> {
-        if self
-            .plugin_derived_context_count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                (cur < MAX_HOST_HANDLES_PER_PLUGIN).then_some(cur + 1)
-            })
-            .is_err()
+        if cordis_core::__internal::fetch_increment_below_usize(
+            &self.plugin_derived_context_count,
+            MAX_HOST_HANDLES_PER_PLUGIN,
+        )
+        .is_none()
         {
             return Err(plugin_err_with_status(
                 WitStatusCode::QuotaExceeded,

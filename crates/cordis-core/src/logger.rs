@@ -1,12 +1,15 @@
 //! Runtime-local diagnostic logging through exact exporter occurrences.
 //!
-//! [`Logger`] is a core foundation facility, not a Service. Each call creates one
-//! immutable [`LogRecord`], assigns its Runtime-local sequence and [`SystemTime`],
-//! snapshots the current exporter occurrences, and then filters/invokes them with
-//! no exporter-store lock held. Exporter registrations are exact, generation-owned
-//! occurrences controlled by move-only [`ExporterRegistration`] capabilities.
+//! [`Logger`] is a core foundation facility, not a Service. Each call assigns a
+//! monotonic Runtime-local sequence (and optional wall-clock [`SystemTime`],
+//! `None` on clockless `wasm32-unknown-unknown` targets), snapshots the current
+//! copy-on-write exporter slice (`O(1)` zero-allocation fast return when empty),
+//! and filters/invokes occurrences with no exporter-store lock held. Exporter
+//! registrations are exact, generation-owned occurrences controlled by move-only
+//! [`ExporterRegistration`] capabilities.
 
 use crate::context::Context;
+use crate::runtime::fetch_checked_add_one_u64;
 use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -70,7 +73,7 @@ impl fmt::Debug for Level {
 #[derive(Debug, Clone)]
 pub struct LogRecord {
     sequence: u64,
-    timestamp: SystemTime,
+    timestamp: Option<SystemTime>,
     channel: String,
     level: Level,
     text: String,
@@ -81,8 +84,10 @@ impl LogRecord {
     pub fn sequence(&self) -> u64 {
         self.sequence
     }
-    /// Wall-clock time captured when this record was assigned.
-    pub fn timestamp(&self) -> SystemTime {
+    /// Wall-clock time captured when this record was assigned, or `None` on
+    /// clockless `wasm32-unknown-unknown` targets where causal order is carried
+    /// by [`Self::sequence`].
+    pub fn timestamp(&self) -> Option<SystemTime> {
         self.timestamp
     }
     /// Logger channel that emitted this record.
@@ -97,6 +102,16 @@ impl LogRecord {
     pub fn text(&self) -> &str {
         &self.text
     }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn capture_timestamp() -> Option<SystemTime> {
+    None
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn capture_timestamp() -> Option<SystemTime> {
+    Some(SystemTime::now())
 }
 
 /// A sink for immutable log records.
@@ -140,14 +155,7 @@ impl Logger {
     /// Assign one immutable record and synchronously attempt the current exporter snapshot.
     pub fn log(&self, level: Level, text: impl fmt::Display) {
         let sequence = self.service.next_sequence();
-        let record = LogRecord {
-            sequence,
-            timestamp: SystemTime::now(),
-            channel: self.name.clone(),
-            level,
-            text: text.to_string(),
-        };
-        self.service.dispatch(record);
+        self.service.dispatch_raw(sequence, &self.name, level, text);
     }
     /// Log at [`Level::Error`].
     pub fn error(&self, text: impl fmt::Display) {
@@ -243,6 +251,7 @@ impl Exporter for BufferExporter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ExporterKey(u64);
 
+#[derive(Clone)]
 struct ExporterOccurrence {
     key: ExporterKey,
     exporter: Arc<dyn Exporter>,
@@ -281,7 +290,7 @@ impl ExporterRegistration {
 pub(crate) struct LoggerService {
     sequence: AtomicU64,
     exporter_sequence: AtomicU64,
-    exporters: Mutex<Vec<ExporterOccurrence>>,
+    exporters: Mutex<Arc<Vec<ExporterOccurrence>>>,
 }
 
 impl Default for LoggerService {
@@ -289,7 +298,15 @@ impl Default for LoggerService {
         Self {
             sequence: AtomicU64::new(0),
             exporter_sequence: AtomicU64::new(0),
-            exporters: Mutex::new(Vec::new()),
+            exporters: Mutex::new(Arc::new(Vec::new())),
+        }
+    }
+}
+
+fn release_exporter_snapshot(snapshot: Arc<Vec<ExporterOccurrence>>) {
+    if let Some(entries) = Arc::into_inner(snapshot) {
+        for entry in entries {
+            crate::contained::contain("log exporter drop", None, || drop(entry));
         }
     }
 }
@@ -307,61 +324,80 @@ impl LoggerService {
     }
 
     fn next_sequence(&self) -> u64 {
-        self.sequence
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_add(1)
-            })
+        fetch_checked_add_one_u64(&self.sequence, Ordering::Relaxed)
             .expect("log record sequence space exhausted")
             + 1
     }
 
     pub(crate) fn reserve_exporter(&self) -> ExporterKey {
-        let previous = self
-            .exporter_sequence
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_add(1)
-            })
+        let previous = fetch_checked_add_one_u64(&self.exporter_sequence, Ordering::Relaxed)
             .expect("exporter occurrence identity space exhausted");
         ExporterKey(previous + 1)
     }
 
     pub(crate) fn insert_reserved(&self, key: ExporterKey, exporter: Arc<dyn Exporter>) {
-        self.exporters
-            .lock()
-            .push(ExporterOccurrence { key, exporter });
+        let previous = {
+            let mut guard = self.exporters.lock();
+            let mut next = Vec::with_capacity(guard.len() + 1);
+            next.extend(guard.iter().cloned());
+            next.push(ExporterOccurrence { key, exporter });
+            std::mem::replace(&mut *guard, Arc::new(next))
+        };
+        release_exporter_snapshot(previous);
     }
 
     fn remove_exporter(&self, key: ExporterKey) -> bool {
-        let removed = {
-            let mut list = self.exporters.lock();
-            list.iter()
-                .position(|entry| entry.key == key)
-                .map(|index| list.remove(index))
+        let previous = {
+            let mut guard = self.exporters.lock();
+            let Some(index) = guard.iter().position(|entry| entry.key == key) else {
+                return false;
+            };
+            let mut next = Vec::with_capacity(guard.len() - 1);
+            for (i, entry) in guard.iter().enumerate() {
+                if i != index {
+                    next.push(entry.clone());
+                }
+            }
+            Some(std::mem::replace(&mut *guard, Arc::new(next)))
         };
-        removed.is_some()
+        // Release the old snapshot outside the exporter-store lock with per-entry
+        // panic containment so user `Exporter::drop` callbacks cannot deadlock or abort.
+        if let Some(previous) = previous {
+            release_exporter_snapshot(previous);
+        }
+        true
     }
 
-    fn dispatch(&self, record: LogRecord) {
+    fn dispatch_raw(&self, sequence: u64, channel: &str, level: Level, text: impl fmt::Display) {
         let identity = self as *const Self as usize;
         if EXPORTER_CALLBACK_STACK.with(|stack| stack.borrow().contains(&identity)) {
             crate::contained::report_text(
                 None,
                 format!(
                     "cordis: reentrant log suppressed [{}] {}: {}",
-                    record.level.as_str(),
-                    record.channel,
-                    record.text
+                    level.as_str(),
+                    channel,
+                    text
                 ),
             );
             return;
         }
-        let exporters: Vec<Arc<dyn Exporter>> = self
-            .exporters
-            .lock()
-            .iter()
-            .map(|entry| entry.exporter.clone())
-            .collect();
-        for exporter in exporters {
+        let snapshot = {
+            let guard = self.exporters.lock();
+            if guard.is_empty() {
+                return;
+            }
+            Arc::clone(&*guard)
+        };
+        let record = LogRecord {
+            sequence,
+            timestamp: capture_timestamp(),
+            channel: channel.to_owned(),
+            level,
+            text: text.to_string(),
+        };
+        for entry in snapshot.iter() {
+            let exporter = &entry.exporter;
             crate::contained::contain("log exporter", None, || {
                 EXPORTER_CALLBACK_STACK.with(|stack| {
                     struct Reset<'a>(&'a RefCell<Vec<usize>>, usize);
@@ -381,12 +417,12 @@ impl LoggerService {
                     }
                 });
             });
-            // An exporter can remove its own occurrence from inside export().
-            // Its snapshot Arc may then be the last reference. Destruction
-            // after the callback boundary must be contained separately so a
-            // panicking Drop cannot escape a lifecycle holder's log call.
-            crate::contained::contain("log exporter drop", None, || drop(exporter));
         }
+        // Multiple exporters may remove their own occurrences inside `export()`,
+        // making `snapshot` the final owner of several `Arc<dyn Exporter>` values.
+        // Drop each entry in its own containment boundary so two panicking
+        // destructors cannot compound into a double-panic process abort.
+        release_exporter_snapshot(snapshot);
     }
 }
 
@@ -443,32 +479,27 @@ impl crate::gated::PublishStep for ExporterPublish<'_> {
     }
 }
 
-/// Convert `PascalCase` / `camelCase` / `snake_case` to `kebab-case` —
-/// the logger-name fallback, a faithful port of cosmokit-1.8.1
-/// `tokenize(source, [45, 95], 45)` (the tokenizer behind its
-/// `paramCase`, aliased `hyphenate`): `-` and `_` are delimiters
-/// collapsed into a single `-`, leading delimiters are stripped, digits
-/// and other characters pass through *without* resetting the LOWER state
-/// (so `foo2B` still splits at the `B`), and an UPPER→lower boundary
-/// splits only when the next char is lowercase (`HTTPServer` →
-/// `http-server`).
+/// Convert `PascalCase` / `camelCase` / `snake_case` to `kebab-case` in a
+/// single pass without allocating a `Vec<char>` — a faithful port of
+/// cosmokit-1.8.1 `tokenize(source, [45, 95], 45)` (`paramCase` / `hyphenate`):
+/// `-` and `_` collapse into a single `-`, leading delimiters are stripped,
+/// digits and non-ASCII characters pass through without resetting the `Lower`
+/// state (so `foo2B` splits at `B`), and an `Upper -> lower` boundary splits
+/// only when the peeked next char is ASCII lowercase (`HTTPServer` -> `http-server`).
 fn hyphenate(name: &str) -> String {
-    /// The tokenizer state (cosmokit's `State` enum).
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum State {
         Delim,
         Upper,
         Lower,
     }
-    let chars: Vec<char> = name.chars().collect();
+    let mut chars = name.chars().peekable();
     let mut out = String::with_capacity(name.len() + 4);
     let mut state = State::Delim;
-    for (i, &ch) in chars.iter().enumerate() {
+    while let Some(ch) = chars.next() {
         if ch.is_ascii_uppercase() {
             if state == State::Upper {
-                // UPPER run: split before the capital that starts a new
-                // lowercase word ("HTTPServer" splits before "Server")
-                if chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase()) {
+                if chars.peek().is_some_and(char::is_ascii_lowercase) {
                     out.push('-');
                 }
             } else if state != State::Delim {
@@ -480,14 +511,11 @@ fn hyphenate(name: &str) -> String {
             out.push(ch);
             state = State::Lower;
         } else if ch == '-' || ch == '_' {
-            // delimiters collapse into one '-'; leading ones are stripped
             if state != State::Delim {
                 out.push('-');
             }
             state = State::Delim;
         } else {
-            // digits and anything else pass through WITHOUT resetting the
-            // state, so "foo2B" / "x9Y" still split at the capital
             out.push(ch);
         }
     }
@@ -497,19 +525,107 @@ fn hyphenate(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::hyphenate;
+
+    struct HyphenateCase {
+        name: &'static str,
+        input: &'static str,
+        expected: &'static str,
+    }
+
+    const HYPHENATE_CASES: &[HyphenateCase] = &[
+        HyphenateCase {
+            name: "empty_string",
+            input: "",
+            expected: "",
+        },
+        HyphenateCase {
+            name: "pascal_case",
+            input: "FooBar",
+            expected: "foo-bar",
+        },
+        HyphenateCase {
+            name: "camel_case",
+            input: "fooBar",
+            expected: "foo-bar",
+        },
+        HyphenateCase {
+            name: "acronym_run_before_word",
+            input: "HTTPServer",
+            expected: "http-server",
+        },
+        HyphenateCase {
+            name: "trailing_acronym_run",
+            input: "parseJSON",
+            expected: "parse-json",
+        },
+        HyphenateCase {
+            name: "single_lowercase_word",
+            input: "root",
+            expected: "root",
+        },
+        HyphenateCase {
+            name: "snake_case",
+            input: "foo_bar",
+            expected: "foo-bar",
+        },
+        HyphenateCase {
+            name: "collapsed_repeated_delimiters",
+            input: "Foo--__Bar",
+            expected: "foo-bar",
+        },
+        HyphenateCase {
+            name: "leading_delimiters_stripped",
+            input: "-_Foo",
+            expected: "foo",
+        },
+        HyphenateCase {
+            name: "digits_preserve_lower_state_before_capital",
+            input: "foo2B",
+            expected: "foo2-b",
+        },
+        HyphenateCase {
+            name: "single_letter_digit_capital",
+            input: "x9Y",
+            expected: "x9-y",
+        },
+        HyphenateCase {
+            name: "trailing_underscore_becomes_hyphen",
+            input: "foo_",
+            expected: "foo-",
+        },
+        HyphenateCase {
+            name: "trailing_hyphen_preserved",
+            input: "Bar-",
+            expected: "bar-",
+        },
+        HyphenateCase {
+            name: "slash_passes_through_without_resetting_lower",
+            input: "audit/Probe",
+            expected: "audit/-probe",
+        },
+        HyphenateCase {
+            name: "multibyte_utf8_preserved_across_ascii_split",
+            input: "logger核心Probe",
+            expected: "logger核心-probe",
+        },
+    ];
+
     #[test]
-    fn hyphenates_names_like_cosmokit() {
-        assert_eq!(hyphenate("FooBar"), "foo-bar");
-        assert_eq!(hyphenate("fooBar"), "foo-bar");
-        assert_eq!(hyphenate("HTTPServer"), "http-server");
-        assert_eq!(hyphenate("root"), "root");
-        assert_eq!(hyphenate("foo_bar"), "foo-bar");
-        assert_eq!(hyphenate("Foo--Bar"), "foo-bar");
-        assert_eq!(hyphenate("-Foo"), "foo");
-        assert_eq!(hyphenate("foo2B"), "foo2-b");
-        assert_eq!(hyphenate("x9Y"), "x9-y");
-        assert_eq!(hyphenate("foo_"), "foo-");
-        assert_eq!(hyphenate("Bar-"), "bar-");
-        assert_eq!(hyphenate("audit/Probe"), "audit/-probe");
+    fn hyphenates_names_like_cosmokit_single_pass_table() {
+        let mut failures = Vec::new();
+        for c in HYPHENATE_CASES {
+            let actual = hyphenate(c.input);
+            if actual != c.expected {
+                failures.push(format!(
+                    "case [{}]: input={:?} expected={:?} got={:?}",
+                    c.name, c.input, c.expected, actual
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "HyphenateCase table failures:\n{}",
+            failures.join("\n")
+        );
     }
 }

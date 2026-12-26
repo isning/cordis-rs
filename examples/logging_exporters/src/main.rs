@@ -148,7 +148,7 @@ async fn main() -> Result<(), BoxError> {
         .expect("buffer received post-registration logs")
         .clone();
     let _ = record.sequence();
-    let _ = record.timestamp();
+    assert!(record.timestamp().is_some());
     assert!(!record.channel().is_empty());
     let _ = record.level().as_str();
     assert!(!record.text().is_empty());

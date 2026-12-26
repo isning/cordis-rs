@@ -559,8 +559,7 @@ impl RuntimeDomainShutdown {
     ) -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT_IDENTITY: AtomicUsize = AtomicUsize::new(0);
-        let identity = NEXT_IDENTITY
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        let identity = crate::runtime::fetch_checked_add_one_usize(&NEXT_IDENTITY, Ordering::Relaxed)
             .expect("runtime domain identity space exhausted");
         let (revision, _receiver) = tokio::sync::watch::channel(0);
         Self {

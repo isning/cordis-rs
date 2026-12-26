@@ -6,6 +6,20 @@ repo_root="$PWD"
 target_dir="$repo_root/target/internal-api-contract"
 mkdir -p "$target_dir"
 workdir="$(mktemp -d "$target_dir/probe.XXXXXX")"
+trap 'rm -rf "$workdir"' EXIT
+
+offline_args=()
+if [ "${CORDIS_CI_OFFLINE:-0}" = "1" ]; then
+  offline_args+=(--offline)
+fi
+
+# Direct feature-graph probe: `cordis-timer` must never pull `cordis-core/internal-api`.
+timer_features="$(cargo tree --locked "${offline_args[@]}" --manifest-path "$repo_root/crates/cordis-timer/Cargo.toml" -e features --edges normal)"
+if printf '%s\n' "$timer_features" | grep -Fq 'internal-api'; then
+  printf '%s\n' "$timer_features" >&2
+  echo "internal-api-contract: cordis-timer unexpectedly enabled cordis-core/internal-api" >&2
+  exit 1
+fi
 
 make_case() {
   local name="$1"
@@ -24,17 +38,20 @@ publish = false
 
 [dependencies]
 cordis-core = { path = "$repo_root/crates/cordis-core" }
+cordis-timer = { path = "$repo_root/crates/cordis-timer" }
 EOF
 cat >"$workdir/default-core/src/main.rs" <<'EOF'
 use cordis_core::service::{ExecutorLocalContract, ServiceName};
+use cordis_timer::TimerExt as _;
 
 fn main() {
-    let _ = cordis_core::__internal::generation_cleanup_admitted;
+    let _ = cordis_core::__internal::execution_handle;
+    let _ = cordis_core::__internal::capture_foreign_context;
     let _ = cordis_core::InjectSpec::none().require_executor_local((), ());
 }
 EOF
-if CARGO_TARGET_DIR="$target_dir" cargo check --quiet --manifest-path "$workdir/default-core/Cargo.toml" >"$workdir/default-core.log" 2>&1; then
-  echo "internal-api-contract: default cordis-core unexpectedly exposed __internal" >&2
+if CARGO_TARGET_DIR="$target_dir" cargo check --quiet "${offline_args[@]}" --manifest-path "$workdir/default-core/Cargo.toml" >"$workdir/default-core.log" 2>&1; then
+  echo "internal-api-contract: default cordis-core + cordis-timer unexpectedly exposed __internal" >&2
   exit 1
 fi
 grep -q '__internal' "$workdir/default-core.log" || {
@@ -72,10 +89,12 @@ cordis-loader = { path = "$repo_root/crates/cordis-loader" }
 EOF
 cat >"$workdir/sibling-unification/src/main.rs" <<'EOF'
 fn main() {
-    let _ = cordis_core::__internal::generation_cleanup_admitted;
+    let _ = cordis_core::__internal::execution_handle;
+    let _ = cordis_core::__internal::shared_execution_handle;
+    let _ = cordis_core::__internal::capture_foreign_context;
     cordis_core::__internal::detach_completion(async {});
 }
 EOF
-CARGO_TARGET_DIR="$target_dir" cargo check --quiet --manifest-path "$workdir/sibling-unification/Cargo.toml"
+CARGO_TARGET_DIR="$target_dir" cargo check --quiet "${offline_args[@]}" --manifest-path "$workdir/sibling-unification/Cargo.toml"
 
-echo "internal-api-contract: default core hidden, sibling-unified direct core reachable"
+echo "internal-api-contract: default core + cordis-timer hidden, sibling-unified direct core reachable"

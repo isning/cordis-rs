@@ -78,13 +78,12 @@ impl V8ManagedLoaderBridge {
             .entry(&entry_id)
             .ok_or(ManagedMutationError::Conflict)?;
         let update = current.begin_live_update(declaration.clone()).await?;
-        let token = self
-            .next_live_update
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| ManagedMutationError::Conflict)?
-            .to_string();
+        let token = cordis_core::__internal::fetch_checked_add_one_u64(
+            &self.next_live_update,
+            Ordering::Relaxed,
+        )
+        .ok_or(ManagedMutationError::Conflict)?
+        .to_string();
         let mut state = self.state.lock();
         let state = state.as_mut().ok_or(ManagedMutationError::Disposed)?;
         if !Arc::ptr_eq(&binding, &state.binding) {

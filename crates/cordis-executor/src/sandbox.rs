@@ -365,11 +365,8 @@ impl ExecutorMetrics {
     pub fn record_call(&self, duration: Duration) {
         self.calls_total.fetch_add(1, Ordering::Relaxed);
         let delta = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
-        let _ = self.call_duration_us_total.fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |current| Some(current.saturating_add(delta)),
-        );
+        let _ =
+            cordis_core::__internal::fetch_saturating_add_u64(&self.call_duration_us_total, delta);
     }
 
     /// Records one structured plugin error.
@@ -523,5 +520,48 @@ mod tests {
         assert_eq!(stale_permit.record_failure(), CircuitBreakerState::Closed);
         assert_eq!(breaker.state(), CircuitBreakerState::Closed);
         assert_eq!(breaker.consecutive_failures(), 0);
+    }
+
+    #[test]
+    fn executor_metrics_and_execution_guard_saturate_and_record_once() {
+        let metrics = std::sync::Arc::new(ExecutorMetrics::new());
+        assert_eq!(metrics.snapshot(), ExecutorMetricsSnapshot::default());
+
+        metrics.record_call(Duration::from_micros(250));
+        let snap1 = metrics.snapshot();
+        assert_eq!(snap1.calls_total, 1);
+        assert_eq!(snap1.call_duration_us_total, 250);
+
+        // Saturating duration accumulation across u64::MAX microsecond boundary.
+        metrics.record_call(Duration::MAX);
+        let snap2 = metrics.snapshot();
+        assert_eq!(snap2.calls_total, 2);
+        assert_eq!(snap2.call_duration_us_total, u64::MAX);
+
+        let breaker = CircuitBreaker::new(CircuitBreakerConfig {
+            failure_threshold: 2,
+            cooldown: Duration::from_secs(60),
+        });
+
+        ExecutionGuard::acquire(&breaker, std::sync::Arc::clone(&metrics))
+            .expect("guard ok")
+            .finish_ok();
+        ExecutionGuard::acquire(&breaker, std::sync::Arc::clone(&metrics))
+            .expect("guard error")
+            .finish_error();
+        assert_eq!(
+            ExecutionGuard::acquire(&breaker, std::sync::Arc::clone(&metrics))
+                .expect("guard trap")
+                .finish_trap(),
+            CircuitBreakerState::Closed
+        );
+        // Dropping an unfinalized guard must record the call exactly once.
+        drop(ExecutionGuard::metrics_only(std::sync::Arc::clone(&metrics)));
+
+        let final_snap = metrics.snapshot();
+        assert_eq!(final_snap.calls_total, 6);
+        assert_eq!(final_snap.errors_total, 1);
+        assert_eq!(final_snap.traps_total, 1);
+        assert_eq!(final_snap.call_duration_us_total, u64::MAX);
     }
 }

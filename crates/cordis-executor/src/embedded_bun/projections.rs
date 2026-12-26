@@ -274,9 +274,9 @@ impl WorkerProjections {
         self: &Arc<Self>,
         context: ForeignContext,
     ) -> Result<Projection, ProjectionError> {
-        let id = NEXT_PROJECTION
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| ProjectionError::Exhausted)?;
+        let id =
+            cordis_core::__internal::fetch_checked_add_one_i32(&NEXT_PROJECTION, Ordering::Relaxed)
+                .ok_or(ProjectionError::Exhausted)?;
         self.project_at(id, context)
     }
 
@@ -497,9 +497,10 @@ impl WorkerProjections {
             else {
                 return 0;
             };
-            let Ok(id) = NEXT_PROJECTION
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            else {
+            let Some(id) = cordis_core::__internal::fetch_checked_add_one_i32(
+                &NEXT_PROJECTION,
+                Ordering::Relaxed,
+            ) else {
                 return 0;
             };
             let realms = {
@@ -858,11 +859,10 @@ impl WorkerProjections {
                 if Self::root_event_anchor(root) == 0 {
                     return 0;
                 }
-                let Ok(token) =
-                    NEXT_REGISTRY.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                        value.checked_add(1)
-                    })
-                else {
+                let Some(token) = cordis_core::__internal::fetch_checked_add_one_i32(
+                    &NEXT_REGISTRY,
+                    Ordering::Relaxed,
+                ) else {
                     return 0;
                 };
                 table
@@ -1089,9 +1089,10 @@ impl WorkerProjections {
                     serde_json::from_slice(input.to_bytes()).ok()?;
                 let table = slot.borrow().upgrade()?;
                 let context = table.context(id).ok()?;
-                let token = NEXT_MIXIN
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                    .ok()?;
+                let token = cordis_core::__internal::fetch_checked_add_one_i32(
+                    &NEXT_MIXIN,
+                    Ordering::Relaxed,
+                )?;
                 let result = match context.register_mixin(source, entries) {
                     Ok(registration) => {
                         let inserted = {
@@ -1353,11 +1354,10 @@ impl WorkerProjections {
             let Ok(context) = table.context(id) else {
                 return 0;
             };
-            let Ok(token) =
-                NEXT_EFFECT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                    value.checked_add(1)
-                })
-            else {
+            let Some(token) = cordis_core::__internal::fetch_checked_add_one_i32(
+                &NEXT_EFFECT,
+                Ordering::Relaxed,
+            ) else {
                 return 0;
             };
             let weak = Arc::downgrade(&table);
@@ -1446,11 +1446,10 @@ impl WorkerProjections {
             if flags & 4 != 0 {
                 options = options.once();
             }
-            let Ok(token) =
-                NEXT_LISTENER.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                    value.checked_add(1)
-                })
-            else {
+            let Some(token) = cordis_core::__internal::fetch_checked_add_one_i32(
+                &NEXT_LISTENER,
+                Ordering::Relaxed,
+            ) else {
                 return 0;
             };
             let registration = context.on_dynamic_named::<BunNamedEvent, _, _, _, _, _, _>(
@@ -1832,5 +1831,125 @@ mod effect_index_tests {
         assert_eq!(*order.lock(), [3, 4, 1]);
         assert!(table.drain_effects(&[]).await.is_empty());
         assert_eq!(*order.lock(), [3, 4, 1, 2]);
+
+        #[derive(Clone)]
+        struct CaptureExec(Arc<Mutex<Vec<ForeignContext>>>);
+
+        struct CaptureInst(Arc<Mutex<Vec<ForeignContext>>>);
+
+        impl crate::ForeignInstance for CaptureInst {
+            type Error = std::io::Error;
+
+            fn activate<'a>(
+                &'a mut self,
+                context: ForeignContext,
+            ) -> crate::ExecutorFuture<'a, Result<(), Self::Error>> {
+                self.0.lock().push(context);
+                Box::pin(async { Ok(()) })
+            }
+
+            fn close(self) -> crate::ExecutorFuture<'static, Result<(), Self::Error>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        impl crate::PluginExecutor for CaptureExec {
+            type Config = ();
+            type Definition = ();
+            type Instance = CaptureInst;
+            type Error = std::io::Error;
+
+            fn prepare(&self, (): ()) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn instantiate<'a>(
+                &'a self,
+                (): (),
+            ) -> crate::ExecutorFuture<'a, Result<Self::Instance, Self::Error>> {
+                let slot = Arc::clone(&self.0);
+                Box::pin(async move { Ok(CaptureInst(slot)) })
+            }
+        }
+
+        extern "C" fn noop_effect_wake(_: i32) {}
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let exec = Arc::new(CaptureExec(Arc::clone(&captured)));
+        let plug_a = crate::ForeignPlugin::new("bun/cas-a", Arc::clone(&exec));
+        let def_a = cordis_core::Plugin::prepare(&plug_a, ()).unwrap();
+        let h1 = root
+            .spawn(cordis_core::PreparedPlugin::from_input(plug_a, def_a))
+            .await
+            .unwrap();
+        let plug_b = crate::ForeignPlugin::new("bun/cas-b", exec);
+        let def_b = cordis_core::Plugin::prepare(&plug_b, ()).unwrap();
+        let h2 = root
+            .spawn(cordis_core::PreparedPlugin::from_input(plug_b, def_b))
+            .await
+            .unwrap();
+        let mut fcs = captured.lock().drain(..).collect::<Vec<_>>();
+        let fc2 = fcs.pop().unwrap();
+        let fc1 = fcs.pop().unwrap();
+
+        std::thread::spawn(move || {
+            let worker = Arc::new(WorkerProjections::default());
+            worker.bind_current_worker().expect("bind worker thread");
+
+            let p1 = worker.project(fc1).expect("first projection");
+            let p2 = worker.project(fc2).expect("second projection");
+            assert!(p1.id() >= 1);
+            assert_eq!(p2.id(), p1.id() + 1);
+
+            let root_uid = worker.contexts.lock()[&p1.id()].root;
+            let reg1 = WorkerProjections::new_registry_identity(root_uid);
+            let reg2 = WorkerProjections::new_registry_identity(root_uid);
+            assert!(reg1 >= 1);
+            assert_eq!(reg2, reg1 + 1);
+
+            worker.effect_dispatch.lock().wake = Some(noop_effect_wake);
+            let eff1 = WorkerProjections::open_effect(p1.id());
+            let eff2 = WorkerProjections::open_effect(p1.id());
+            assert!(eff1 >= 1);
+            assert_eq!(eff2, eff1 + 1);
+            assert!(worker.effects.lock().remove(eff1).unwrap().disarm());
+            assert!(worker.effects.lock().remove(eff2).unwrap().disarm());
+
+            let lis1 =
+                unsafe { WorkerProjections::register_listener(p1.id(), c"bun.cas.ev".as_ptr(), 0) };
+            let lis2 =
+                unsafe { WorkerProjections::register_listener(p1.id(), c"bun.cas.ev".as_ptr(), 0) };
+            assert!(lis1 >= 1);
+            assert_eq!(lis2, lis1 + 1);
+
+            let mixin_raw = unsafe {
+                WorkerProjections::register_mixin(
+                    p1.id(),
+                    cr#"["bun.mixin.src",[["bun.mixin.dst","bun.mixin.src"]]]"#.as_ptr(),
+                )
+            };
+            assert!(!mixin_raw.is_null());
+            let mixin_json = unsafe { CString::from_raw(mixin_raw) }
+                .into_string()
+                .expect("utf8 mixin json");
+            let parsed: serde_json::Value =
+                serde_json::from_str(&mixin_json).expect("valid mixin json");
+            assert!(parsed["token"].as_i64().unwrap_or(0) >= 1);
+
+            worker.interrupt();
+            let fenced_child = unsafe {
+                WorkerProjections::start_child(
+                    p1.id(),
+                    reg1,
+                    cr#"["fenced-child",[],{}]"#.as_ptr(),
+                )
+            };
+            assert_eq!(fenced_child, 0);
+        })
+        .join()
+        .expect("worker projection CAS thread");
+
+        h1.dispose().await.unwrap();
+        h2.dispose().await.unwrap();
     }
 }

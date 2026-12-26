@@ -1020,12 +1020,12 @@ impl Drop for StabbyHostBridge {
 
 impl StabbyHostBridge {
     fn derive_child(&self, context: ForeignContext, new_realm: bool) -> Result<Arc<Self>, AbiError> {
-        let prev = self
-            .derived_context_count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                (c < MAX_HOST_HANDLES_PER_PLUGIN).then_some(c + 1)
-            });
-        if prev.is_err() {
+        if cordis_core::__internal::fetch_increment_below_usize(
+            &self.derived_context_count,
+            MAX_HOST_HANDLES_PER_PLUGIN,
+        )
+        .is_none()
+        {
             return Err(AbiError::new(
                 AbiStatusCode::QuotaExceeded,
                 "cordis/resource-exhausted",
@@ -2153,12 +2153,11 @@ extern "C" fn host_register_effect(
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
             return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
-        if bridge
-            .effect_count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                (c < MAX_HOST_HANDLES_PER_PLUGIN).then_some(c + 1)
-            })
-            .is_err()
+        if cordis_core::__internal::fetch_increment_below_usize(
+            &bridge.effect_count,
+            MAX_HOST_HANDLES_PER_PLUGIN,
+        )
+        .is_none()
         {
             return AbiOutcome::Err(AbiError::new(
                 AbiStatusCode::QuotaExceeded,
@@ -2196,12 +2195,11 @@ extern "C" fn host_register_async_effect(
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
             return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
-        if bridge
-            .effect_count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                (c < MAX_HOST_HANDLES_PER_PLUGIN).then_some(c + 1)
-            })
-            .is_err()
+        if cordis_core::__internal::fetch_increment_below_usize(
+            &bridge.effect_count,
+            MAX_HOST_HANDLES_PER_PLUGIN,
+        )
+        .is_none()
         {
             return AbiOutcome::Err(AbiError::new(
                 AbiStatusCode::QuotaExceeded,
@@ -2265,12 +2263,11 @@ extern "C" fn host_spawn_task(host_data: *mut c_void, future: AbiFuture<()>) -> 
         let Some(bridge) = (unsafe { bridge_ref(host_data) }) else {
             return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
-        if bridge
-            .spawned_task_count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                (c < MAX_HOST_HANDLES_PER_PLUGIN).then_some(c + 1)
-            })
-            .is_err()
+        if cordis_core::__internal::fetch_increment_below_usize(
+            &bridge.spawned_task_count,
+            MAX_HOST_HANDLES_PER_PLUGIN,
+        )
+        .is_none()
         {
             return AbiOutcome::Err(AbiError::new(
                 AbiStatusCode::QuotaExceeded,
@@ -3829,11 +3826,35 @@ mod tests {
 
     #[tokio::test]
     async fn stabby_vtable_scope_realm_handles_and_toctou_event_codec_changed_error() {
+        static ASYNC_EFFECT_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+        extern "C" fn record_async_effect(state: *mut c_void) -> AbiFuture<()> {
+            let flag = unsafe { &*(state as *const AtomicUsize) };
+            flag.fetch_add(1, Ordering::SeqCst);
+            AbiFuture::new(async {
+                ASYNC_EFFECT_RUNS.fetch_add(1, Ordering::SeqCst);
+                AbiOutcome::Ok(())
+            })
+        }
+
         extern "C" fn scope_realm_and_event_apply(
             host: AbiHostContext,
             _cfg: AbiBytes,
         ) -> AbiFuture<()> {
             let vtable = unsafe { &*host.vtable() };
+            let local_runs = AtomicUsize::new(0);
+            match (vtable.register_async_effect)(
+                host.host_data(),
+                record_async_effect,
+                AbiOwnedPtr::new(local_runs),
+            ) {
+                AbiOutcome::Ok(()) => {}
+                other => {
+                    return AbiFuture::err(AbiError::internal(format!(
+                        "register_async_effect failed: {other:?}"
+                    )));
+                }
+            }
             let event = "inv.stabby.toctou";
 
             let mask = (vtable.event_codec_mask)(host.host_data(), AbiStr::from(event));
@@ -4010,6 +4031,8 @@ mod tests {
             .await
             .expect("stabby scope/realm/toctou plugin must succeed");
         assert_eq!(seen.load(Ordering::SeqCst), 1);
+        let before_dispose = ASYNC_EFFECT_RUNS.load(Ordering::SeqCst);
         handle.dispose().await.unwrap();
+        assert_eq!(ASYNC_EFFECT_RUNS.load(Ordering::SeqCst), before_dispose + 1);
     }
 }

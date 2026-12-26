@@ -3,13 +3,12 @@
 use super::super::*;
 
 fn next_capability_handle(state: &DomainState) -> Result<u32, deno_error::JsErrorBox> {
-    state
-        .next_portable_capability
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
-            value.checked_add(1)
-        })
-        .map(|previous| previous + 1)
-        .map_err(|_| deno_error::JsErrorBox::generic("portable capability handle overflow"))
+    cordis_core::__internal::fetch_checked_add_one_u32(
+        &state.next_portable_capability,
+        Ordering::SeqCst,
+    )
+    .map(|previous| previous + 1)
+    .ok_or_else(|| deno_error::JsErrorBox::generic("portable capability handle overflow"))
 }
 
 /// Issue one Core-owned move-only capability from an exact V8 generation.

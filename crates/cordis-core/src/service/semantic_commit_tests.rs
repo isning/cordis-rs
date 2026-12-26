@@ -1,6 +1,10 @@
 use super::{DRIFT_KICK_PROBE, DriftKickProbe, VISIBLE_PUBLISH_PROBE, VisiblePublishProbe};
 use crate::logger::{BufferExporter, Level};
+#[cfg(not(target_family = "wasm"))]
+use crate::test_harness as harness;
 use crate::{Context, FiberState, InjectSpec, Plugin, PreparedPlugin, Service};
+#[cfg(not(target_family = "wasm"))]
+use harness::cordis_test;
 use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
@@ -48,7 +52,8 @@ impl Plugin for PublicProvider {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(not(target_family = "wasm"))]
+cordis_test! {
 async fn disposed_dependent_last_arc_does_not_orphan_provider_restart() {
     let root = Context::new();
     let buffer = Arc::new(BufferExporter::new(8, Level::Debug).unwrap());
@@ -141,11 +146,12 @@ async fn disposed_dependent_last_arc_does_not_orphan_provider_restart() {
     survivor.dispose().await.unwrap();
     provider.dispose().await.unwrap();
 }
+}
 
 struct AtomicVisibility;
 
 impl Service for AtomicVisibility {
-    const NAME: &'static str = "issue101/atomic-visibility";
+    const NAME: &'static str = "service/atomic-visibility";
 }
 
 struct WantsAtomicVisibility(Arc<AtomicUsize>);
@@ -187,7 +193,8 @@ impl Drop for ProbeReset {
     }
 }
 
-#[tokio::test]
+#[cfg(not(target_family = "wasm"))]
+cordis_test! {
 async fn visible_publish_commits_recheck_before_kick_window() {
     let root = Context::new();
     let applies = Arc::new(AtomicUsize::new(0));
@@ -238,4 +245,5 @@ async fn visible_publish_commits_recheck_before_kick_window() {
     assert_eq!(applies.load(Ordering::SeqCst), 1);
     root.try_service::<AtomicVisibility>()
         .expect("dropping the publication capability is inert");
+}
 }

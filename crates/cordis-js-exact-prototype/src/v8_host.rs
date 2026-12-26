@@ -578,13 +578,10 @@ impl PortableInvocationRegistry {
     }
 
     fn begin(&self) -> (u64, Arc<PortableInvocationCompletion>) {
-        let invocation = self
-            .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_add(1)
-            })
-            .expect("portable invocation identity overflow")
-            + 1;
+        let invocation =
+            cordis_core::__internal::fetch_checked_add_one_u64(&self.next, Ordering::Relaxed)
+                .expect("portable invocation identity overflow")
+                + 1;
         let completion = Arc::new(PortableInvocationCompletion::new());
         let mut state = self.state.lock();
         let previous = state.pending.insert(invocation, Arc::clone(&completion));
@@ -806,16 +803,16 @@ impl PortableServiceEndpoint for V8PortableEndpoint {
         let allocate = |count: usize| -> Result<Vec<u32>, PortableServiceFailure> {
             (0..count)
                 .map(|_| {
-                    self.capability_handles
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
-                            value.checked_add(1)
-                        })
-                        .map(|previous| previous + 1)
-                        .map_err(|_| PortableServiceFailure {
-                            code: "portable/representation-exhausted".into(),
-                            message: "V8 capability representation space exhausted".into(),
-                            receipt: None,
-                        })
+                    cordis_core::__internal::fetch_checked_add_one_u32(
+                        &self.capability_handles,
+                        Ordering::SeqCst,
+                    )
+                    .map(|previous| previous + 1)
+                    .ok_or_else(|| PortableServiceFailure {
+                        code: "portable/representation-exhausted".into(),
+                        message: "V8 capability representation space exhausted".into(),
+                        receipt: None,
+                    })
                 })
                 .collect()
         };
@@ -1373,10 +1370,9 @@ struct GuestInvocationHub {
 
 impl GuestInvocationHub {
     fn allocate_id(&self) -> Result<u32, GuestListenerFailure> {
-        self.next_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        cordis_core::__internal::fetch_checked_add_one_u32(&self.next_id, Ordering::Relaxed)
             .map(|id| id + 1)
-            .map_err(|_| GuestListenerFailure("event invocation ID exhausted".into()))
+            .ok_or_else(|| GuestListenerFailure("event invocation ID exhausted".into()))
     }
 
     async fn invoke(&self, callback: u32) -> Result<Option<()>, GuestListenerFailure> {

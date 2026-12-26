@@ -61,11 +61,7 @@ pub(crate) struct SnCounters {
 impl SnCounters {
     /// Allocated realm keys start at 1 because the default realm uses 0.
     pub(crate) fn next_realm_key(&self) -> RealmKey {
-        let previous = self
-            .realm
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |key| {
-                key.checked_add(1)
-            })
+        let previous = crate::runtime::fetch_checked_add_one_u64(&self.realm, Ordering::Relaxed)
             .expect("Service realm identity space exhausted");
         RealmKey(previous + 1)
     }

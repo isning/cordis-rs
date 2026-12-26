@@ -1,11 +1,18 @@
 //! A user Input destructor can mutate a Service after old-era disposal.
+
+#[path = "../../../tests/support/harness.rs"]
+mod harness;
+
 use cordis_core::{
     Context, FiberState, InjectSpec, Plugin, PreparedChange, PreparedPlugin, Service,
 };
+use harness::cordis_test;
 use parking_lot::Mutex;
 use std::convert::Infallible;
 use std::sync::Arc;
+use tokio::runtime as tokio_rt;
 use tokio::sync::Notify;
+use tokio_rt::Builder as TokioBuilder;
 
 struct Value;
 impl Service for Value {
@@ -65,7 +72,7 @@ impl Plugin for Dependent {
         Ok(())
     }
 }
-#[tokio::test]
+cordis_test! {
 async fn input_drop_panic_waits_for_final_dependent_convergence() {
     let root = Context::new();
     let publication = Arc::new(Mutex::new(None));
@@ -110,7 +117,7 @@ async fn input_drop_panic_waits_for_final_dependent_convergence() {
     let observed_dependent = dependent.clone();
     let (polled, observed_poll) = tokio::sync::oneshot::channel();
     let observer = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let runtime = TokioBuilder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
@@ -143,6 +150,7 @@ async fn input_drop_panic_waits_for_final_dependent_convergence() {
     assert_eq!(dependent.ready().await.unwrap(), FiberState::Active);
     assert_eq!(root.runtime_snapshot().fibers().len(), 2);
 }
+}
 
 struct PanicReport(Mutex<Option<tokio::sync::oneshot::Sender<String>>>);
 impl cordis_core::logger::Exporter for PanicReport {
@@ -153,7 +161,7 @@ impl cordis_core::logger::Exporter for PanicReport {
     }
 }
 
-#[tokio::test]
+cordis_test! {
 async fn canceled_caller_still_reports_original_drop_panic_after_final_barrier() {
     let root = Context::new();
     let (send, mut receive) = tokio::sync::oneshot::channel();
@@ -208,4 +216,5 @@ async fn canceled_caller_still_reports_original_drop_panic_after_final_barrier()
         .unwrap();
     assert!(record.contains("old era input destructor"), "{record}");
     assert_eq!(dependent.ready().await.unwrap(), FiberState::Active);
+}
 }

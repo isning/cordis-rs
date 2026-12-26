@@ -269,12 +269,15 @@ impl CommittedServiceDrift {
             retained_snapshot,
         } = self;
         #[cfg(test)]
-        if let Some(probe) = DRIFT_KICK_PROBE.lock().clone()
-            && probe.root.ptr_eq(&Arc::downgrade(root))
-            && probe.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            probe.reached.wait();
-            probe.resume.wait();
+            let probe = DRIFT_KICK_PROBE.lock().clone();
+            if let Some(probe) = probe
+                && probe.root.ptr_eq(&Arc::downgrade(root))
+                && probe.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                probe.reached.wait();
+                probe.resume.wait();
+            }
         }
         for fiber in affected {
             fiber.kick_committed_recheck(root);

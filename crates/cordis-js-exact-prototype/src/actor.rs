@@ -2522,13 +2522,12 @@ impl ActorClient {
         if self.domain_control.lock().admission != DomainAdmission::Open {
             return Err(V8ActorError::Unavailable);
         }
-        let prepared = self
-            .next_prepared_config
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_add(1)
-            })
-            .map(|previous| previous + 1)
-            .map_err(|_| V8ActorError::Unavailable)?;
+        let prepared = cordis_core::__internal::fetch_checked_add_one_u64(
+            &self.next_prepared_config,
+            Ordering::Relaxed,
+        )
+        .map(|previous| previous + 1)
+        .ok_or(V8ActorError::Unavailable)?;
         let (reply, response) = mpsc::sync_channel(1);
         self.commands
             .send(ActorCommand::PrepareConfig {
@@ -2560,13 +2559,12 @@ impl ActorClient {
         if self.domain_control.lock().admission != DomainAdmission::Open {
             return Err(V8ActorError::Unavailable);
         }
-        let instance = self
-            .next_instance
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_add(1)
-            })
-            .map(|previous| previous + 1)
-            .map_err(|_| V8ActorError::Unavailable)?;
+        let instance = cordis_core::__internal::fetch_checked_add_one_u64(
+            &self.next_instance,
+            Ordering::Relaxed,
+        )
+        .map(|previous| previous + 1)
+        .ok_or(V8ActorError::Unavailable)?;
         let (reply, response) = oneshot::channel();
         let barrier = self.next_instantiate_barrier.lock().take();
         self.commands
