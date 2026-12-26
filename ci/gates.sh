@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # gates: the eight local pre-commit checks, including the floating-stable
 # compatibility check. CI separately provisions the explicit MSRV compile,
-# dependency audit/policy, dedicated Loom model, and release-package lanes;
-# this runner does not install their extra tools or duplicate those jobs.
+# dependency audit/policy, dedicated Loom model, Miri/ASan-FFI, Verus/mutants,
+# unified coverage, and release-package lanes; this runner does not install
+# their extra tools or duplicate those jobs.
 # Run it before committing; ask follow-up questions of a gate's log
 # instead of re-running the gate.
 #
@@ -72,7 +73,11 @@ gate_fmt()    { cargo fmt --all --check; }
 
 gate_clippy() { cargo clippy --locked --workspace --all-targets -- -D warnings; }
 
-gate_vocab()  { ci/harness-vocab-scan.sh; }
+gate_vocab()  {
+  ci/harness-vocab-scan.sh \
+    && ci/guard-protected-paths.sh --ticket "$run_id" \
+    && ci/policy-scan.sh
+}
 
 gate_test()   { ci/internal-api-contract.sh && timeout --kill-after=5s "${GATES_TEST_TIMEOUT:-300}" cargo test --locked --workspace; }
 

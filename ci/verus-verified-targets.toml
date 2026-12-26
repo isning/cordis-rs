@@ -1,0 +1,24 @@
+# Normative ledger of [L0-VERUS] pure-core functions proved panic-free with
+# biconditional (`<==>`, iff) postconditions under `#[cfg(verus)]` and paired
+# with a 10-15 row production `rustc` Table-Driven spec-anchor table.
+#
+# Guarded by `ci/guard-protected-paths.sh` and validated by `ci/verus-gate.sh`:
+# - Zero `vstd` dependencies are permitted in any production `Cargo.toml`.
+# - An entry may be added only in the same diff that passes `ci/verus-gate.sh`
+#   (confirming `<==>` in `ensures`, zero unverified `#[verifier::external_body]`
+#   self-assumptions, a non-empty spec-anchor table, and a clean `verus` run).
+# - Verified symbols listed here are exempt from white-box `llvm-cov --branch`
+#   branch hunting (`ci/coverage-gate.sh`) and `cargo-mutants` (`ci/mutants-gate.sh`).
+#
+# Entry schema example:
+# [[targets]]
+# ticket = "T07"
+# crate = "cordis-plugin-abi"
+# source_file = "crates/cordis-plugin-abi/src/bytes.rs"
+# symbol = "AbiBytesWriter::try_extend_from_slice"
+# spec_anchor_test_file = "crates/cordis-plugin-abi/src/bytes.rs"
+# spec_anchor_table = "ABI_BYTES_WRITER_SPEC_ANCHOR_CASES"
+# min_anchor_rows = 10
+
+schema_version = 1
+targets = []
