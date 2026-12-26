@@ -571,7 +571,7 @@ pub struct WasmGenerationControl {
 
 #[derive(Default)]
 struct HardInterruptCompletion {
-    owner: cordis_core::__internal::CoalescedCallerDrivenBool,
+    owner: cordis_core::__internal::CoalescedCallerDriven<bool>,
     #[cfg(feature = "test-support")]
     owner_panic: AtomicBool,
 }
@@ -835,11 +835,11 @@ impl WasmGenerationControl {
         let owner_completion = completion.clone();
         completion
             .owner
-            .run_or_observe_foreign(
+            .start_or_observe_foreign(
                 &capability,
                 "Wasm hard interrupt",
                 format!("generation={:?}", self.generation),
-                Some(async move {
+                async move {
                     interrupted.store(true, Ordering::SeqCst);
                     #[cfg(feature = "test-support")]
                     if inner
@@ -858,7 +858,7 @@ impl WasmGenerationControl {
                         panic!("injected hard-interrupt owner panic");
                     }
                     true
-                }),
+                },
             )
             .await
     }
@@ -2060,12 +2060,9 @@ enum GuestShutdown {
 
 impl GuestActor {
     fn next_invocation(&self) -> Result<u64, WasmError> {
-        self.next_invocation
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
-                value.checked_add(1)
-            })
+        cordis_core::__internal::fetch_checked_add_one_u64(&self.next_invocation, Ordering::SeqCst)
             .map(|previous| previous + 1)
-            .map_err(|_| WasmError::new(FailureKind::Host, "actor invocation identity exhausted"))
+            .ok_or_else(|| WasmError::new(FailureKind::Host, "actor invocation identity exhausted"))
     }
 
     fn observe_invocation(&self, invocation_id: u64, observation: WasmActorInvocationObservation) {

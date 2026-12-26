@@ -496,7 +496,7 @@ fn log_record_accessors_are_semantic() {
     ctx.logger().with_name("audit").warn("hello");
     let record = buffer.snapshot().pop().unwrap();
     assert!(record.sequence() > 0);
-    let _: std::time::SystemTime = record.timestamp();
+    assert!(record.timestamp().is_some());
     assert_eq!(record.channel(), "audit");
     assert_eq!(record.level(), Level::Warn);
     assert_eq!(record.text(), "hello");
@@ -806,80 +806,5 @@ fn exporter_reentrancy_guard_is_runtime_local() {
     assert_eq!(buffer.snapshot()[0].text(), "bridged-to-other-runtime");
 }
 
-#[tokio::test]
-async fn exact_remove_can_win_while_generation_drain_is_in_progress() {
-    use cordis_core::logger::ExporterRegistration;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::Notify;
-
-    struct Counter(Arc<AtomicUsize>);
-    impl Exporter for Counter {
-        fn export(&self, _record: &LogRecord) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    struct DrainRacePlugin {
-        counter: Arc<AtomicUsize>,
-        registration: Arc<Mutex<Option<ExporterRegistration>>>,
-        cleanup_started: Arc<Notify>,
-        cleanup_release: Arc<Notify>,
-    }
-    impl Plugin for DrainRacePlugin {
-        type Config = ();
-        type Input = ();
-        type PrepareError = Infallible;
-        type ApplyError = std::io::Error;
-
-        fn prepare(&self, (): ()) -> Result<(), Infallible> {
-            Ok(())
-        }
-        async fn apply(&self, ctx: Context, _prepared: &()) -> Result<(), std::io::Error> {
-            let registration = ctx
-                .add_exporter(Arc::new(Counter(self.counter.clone())))
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-            *self.registration.lock() = Some(registration);
-            let started = self.cleanup_started.clone();
-            let release = self.cleanup_release.clone();
-            ctx.effect(move || async move {
-                started.notify_one();
-                release.notified().await;
-            })
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-            Ok(())
-        }
-    }
-
-    let root = Context::new();
-    let counter = Arc::new(AtomicUsize::new(0));
-    let registration = Arc::new(Mutex::new(None));
-    let cleanup_started = Arc::new(Notify::new());
-    let cleanup_release = Arc::new(Notify::new());
-    let fiber_handle = root
-        .spawn(PreparedPlugin::from_input(
-            DrainRacePlugin {
-                counter: counter.clone(),
-                registration: registration.clone(),
-                cleanup_started: cleanup_started.clone(),
-                cleanup_release: cleanup_release.clone(),
-            },
-            (),
-        ))
-        .await
-        .unwrap();
-    fiber_handle.ready().await.unwrap();
-    let exact = registration
-        .lock()
-        .take()
-        .expect("apply published exporter");
-    root.logger().info("before drain");
-    assert_eq!(counter.load(Ordering::SeqCst), 1);
-
-    let dispose = tokio::spawn(async move { fiber_handle.dispose().await });
-    cleanup_started.notified().await;
-    assert!(exact.remove());
-    root.logger().info("removed during drain");
-    assert_eq!(counter.load(Ordering::SeqCst), 1);
-    cleanup_release.notify_one();
-    dispose.await.unwrap().unwrap();
-}
+#[cfg(not(target_family = "wasm"))]
+mod logger_parts;

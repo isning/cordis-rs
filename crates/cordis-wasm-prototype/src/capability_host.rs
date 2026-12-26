@@ -557,12 +557,12 @@ impl HostState {
     }
 
     fn allocate_capability_rep(&self) -> wasmtime::Result<u32> {
-        self.next_capability_rep
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
-                value.checked_add(1)
-            })
-            .map(|previous| previous + 1)
-            .map_err(|_| host_error("Wasm capability representation space exhausted"))
+        cordis_core::__internal::fetch_checked_add_one_u32(
+            &self.next_capability_rep,
+            Ordering::SeqCst,
+        )
+        .map(|previous| previous + 1)
+        .ok_or_else(|| host_error("Wasm capability representation space exhausted"))
     }
 
     pub(super) fn account_capability_resource(&mut self) {

@@ -2214,12 +2214,16 @@ impl FiberHandle {
                 && fiber.slot.has_committed_recheck()
                 && let Some(root) = fiber.spawn_state.root()
             {
-                fiber.slot.kick(fiber, &root);
-                if fiber.is_alive()
-                    && fiber.slot.is_idle()
-                    && fiber.slot.has_committed_recheck()
-                {
-                    fiber.slot.drive_pending_recheck_inline(fiber, &root).await;
+                #[cfg(not(target_family = "wasm"))]
+                fiber.slot.drive_committed_recheck(fiber, &root);
+                #[cfg(target_family = "wasm")]
+                if root.runtime.has_live_driver() {
+                    fiber.slot.drive_committed_recheck(fiber, &root);
+                } else {
+                    fiber
+                        .slot
+                        .drive_committed_recheck_wasm_unattached(fiber, &root)
+                        .await;
                 }
             }
             fiber.slot.wait_idle().await;

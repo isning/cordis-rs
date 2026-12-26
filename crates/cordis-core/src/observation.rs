@@ -304,11 +304,7 @@ impl ObservationHub {
     where
         O: RuntimeObserver,
     {
-        let id = self
-            .next_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(1)
-            })
+        let id = crate::runtime::fetch_checked_add_one_u64(&self.next_id, Ordering::Relaxed)
             .expect("Runtime observer identity space exhausted")
             + 1;
         let callback = runtime_observer_sealed::Sealed::into_callback(observer);

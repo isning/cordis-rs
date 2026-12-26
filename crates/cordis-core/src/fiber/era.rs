@@ -17,6 +17,17 @@ use crate::plugin::{PreparedChange, PreparedPlugin};
 use super::spawn::{SpawnError, spawn_prepared_era_successor};
 use super::{EraSwapError, EraSwapFailure, Fiber, FiberHandle, LifecycleOperation};
 
+#[cfg(test)]
+pub(super) struct EraSnapshotDropProbe {
+    pub(super) target: super::FiberId,
+    pub(super) reached: Arc<std::sync::Barrier>,
+    pub(super) resume: Arc<std::sync::Barrier>,
+}
+
+#[cfg(test)]
+pub(super) static ERA_SNAPSHOT_DROP_PROBE: parking_lot::Mutex<Option<Arc<EraSnapshotDropProbe>>> =
+    parking_lot::Mutex::new(None);
+
 enum EraOwnerFailure {
     Transaction(EraSwapError),
     InputDropPanic(InputDropPanic),
@@ -54,6 +65,52 @@ impl Drop for InputDropPanic {
     fn drop(&mut self) {
         if self.payload.is_some() {
             self.report();
+        }
+    }
+}
+
+/// Unwind-safe RAII guard holding `source.slot` (`INERTIA_ACTIVE`) between
+/// `slot.claim().await` and completion-task handoff in [`FiberHandle::era_swap`].
+///
+/// - Before `claim_terminal_while_gated()` commits terminal ownership (`owns_terminal_claim == false`),
+///   dropping this guard (on early error return or user destructor panic while dropping
+///   `retained_snapshot` / `entry_dependents`) immediately releases `slot.abandon()`.
+/// - Once `claim_terminal_while_gated()` commits terminal ownership (`owns_terminal_claim == true`),
+///   an unwind before `spawn_completion` transfers full terminal teardown
+///   (`complete_claimed_dispose`, which drains disposables, calls `slot.abandon()`,
+///   releases residency, and notifies `dispose_done`) onto `runtime_binding().spawn_completion(...)`
+///   so neither `InertiaSlot` nor `wait_dispose_complete` can ever wedge.
+struct AbandonSlotOnDrop {
+    fiber: Option<Arc<Fiber>>,
+    owns_terminal_claim: bool,
+}
+
+impl AbandonSlotOnDrop {
+    fn new(fiber: Arc<Fiber>) -> Self {
+        Self {
+            fiber: Some(fiber),
+            owns_terminal_claim: false,
+        }
+    }
+
+    fn into_claimed_source(mut self) -> Arc<Fiber> {
+        self.fiber
+            .take()
+            .expect("claimed source fiber is owned until completion handoff")
+    }
+}
+
+impl Drop for AbandonSlotOnDrop {
+    fn drop(&mut self) {
+        let Some(fiber) = self.fiber.take() else {
+            return;
+        };
+        if self.owns_terminal_claim {
+            let _join = fiber.runtime_binding().spawn_completion(async move {
+                fiber.complete_claimed_dispose().await;
+            });
+        } else {
+            fiber.slot.abandon();
         }
     }
 }
@@ -160,15 +217,21 @@ impl FiberHandle {
         // lifecycle pass holds the slot; capture its edges only after winning
         // that slot, before the irreversible terminal claim.
         self.fiber.slot.claim().await;
+        let mut slot_guard = AbandonSlotOnDrop::new(Arc::clone(&self.fiber));
         if !self.fiber.is_alive() {
-            self.fiber.slot.abandon();
             return Err(EraSwapError::Closed);
         }
         // Lifecycle and admission operations that need both locks take the
         // generation gate before the cleanup journal. Taking it first closes
         // new publication admission without inverting that shared order.
         let roster_root = self.fiber.spawn_state.root();
-        let (old_publication_edges, mut entry_dependents, retained_snapshot, recursion_err, already_disposing) = {
+        let (
+            old_publication_edges,
+            mut entry_dependents,
+            retained_snapshot,
+            recursion_err,
+            already_disposing,
+        ) = {
             let _roster_gate = roster_root
                 .as_ref()
                 .map(|root| root.harness_terminal_gate.lock());
@@ -210,7 +273,11 @@ impl FiberHandle {
                 }
             }
             let already_disposing = if recursion_err.is_none() {
-                self.fiber.claim_terminal_while_gated()
+                let already = self.fiber.claim_terminal_while_gated();
+                if !already {
+                    slot_guard.owns_terminal_claim = true;
+                }
+                already
             } else {
                 false
             };
@@ -222,10 +289,21 @@ impl FiberHandle {
                 already_disposing,
             )
         };
+        #[cfg(test)]
+        {
+            let probe = ERA_SNAPSHOT_DROP_PROBE
+                .lock()
+                .as_ref()
+                .filter(|probe| probe.target == *self.fiber.id())
+                .cloned();
+            if let Some(probe) = probe {
+                probe.reached.wait();
+                probe.resume.wait();
+            }
+        }
         drop(retained_snapshot);
         if let Some(error) = recursion_err {
             drop(entry_dependents);
-            self.fiber.slot.abandon();
             return Err(EraSwapError::Recursion(error));
         }
         // Fresh-query dependents are not knowable yet. Preserve the current
@@ -234,16 +312,15 @@ impl FiberHandle {
         let caller_attribution = super::settle_ctx::capture_attribution();
         entry_dependents.retain(|dependent| !std::ptr::eq(self.fiber.as_ref(), dependent.as_ref()));
         if already_disposing {
-            self.fiber.slot.abandon();
             return Err(EraSwapError::Closed);
         }
 
-        let source = self.fiber.clone();
         let completion_root = recipe.root.clone();
         let completion_edges = old_publication_edges.clone();
-        let completion_source = source.clone();
+        let completion_source = Arc::clone(&self.fiber);
         let (send, receive) = tokio::sync::oneshot::channel();
         let binding = recipe.root.runtime.clone();
+        let source = slot_guard.into_claimed_source();
         let _join = binding.spawn_completion(super::settle_ctx::with_attribution(
             caller_attribution,
             async move {
@@ -1461,3 +1538,8 @@ mod tests {
         successor.dispose().await.unwrap();
     }
 }
+
+#[cfg(test)]
+#[cfg(not(target_family = "wasm"))]
+#[path = "era_unwind_tests.rs"]
+mod era_unwind_tests;

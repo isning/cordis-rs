@@ -713,3 +713,5 @@ fn cancellation_reclaiming_an_already_handed_off_successor_is_detected() {
 fn offered_but_unaccepted_handoff_without_guard_cleanup_is_detected() {
     handoff_model(offer_treating_send_as_delivery, accept_or_cancel);
 }
+
+mod loom_era_parts;

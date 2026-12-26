@@ -54,6 +54,10 @@ mod harness;
 mod update;
 
 #[cfg(test)]
+#[cfg(not(target_family = "wasm"))]
+#[path = "../../../tests/support/harness.rs"]
+pub(crate) mod test_harness;
+#[cfg(test)]
 mod vocabulary_inventory;
 
 /// Published-sibling implementation seams for semantic leaf crates.
@@ -152,6 +156,20 @@ pub mod __internal {
         ForeignContextCapability, ForeignFiberProjection, GenerationContext, StaleForeignGeneration,
     };
     pub use crate::effect::CoalescedCallerDriven;
+    pub use crate::runtime::{
+        fetch_checked_add_one_i32, fetch_checked_add_one_u32, fetch_checked_add_one_u64,
+        fetch_checked_add_one_usize, fetch_increment_below_usize, fetch_saturating_add_u64,
+    };
+
+    /// Resolve the non-ephemeral Tokio execution handle bound to `ctx`.
+    pub fn execution_handle(ctx: &crate::Context) -> tokio::runtime::Handle {
+        ctx.root.runtime.execution_handle()
+    }
+
+    /// Resolve the shared unattached non-ephemeral Tokio execution handle.
+    pub fn shared_execution_handle() -> tokio::runtime::Handle {
+        crate::runtime::RuntimeBinding::shared_unattached().execution_handle()
+    }
 
     /// Start executor-owned cleanup on the framework completion runtime.
     #[cfg(feature = "experimental-foreign")]

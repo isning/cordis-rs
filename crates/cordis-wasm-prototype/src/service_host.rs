@@ -74,16 +74,16 @@ impl PortableServiceEndpoint for WasmPortableEndpoint {
         let allocate = |count: usize| -> Result<Vec<u32>, PortableServiceFailure> {
             (0..count)
                 .map(|_| {
-                    self.next_capability_rep
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
-                            value.checked_add(1)
-                        })
-                        .map(|previous| previous + 1)
-                        .map_err(|_| PortableServiceFailure {
-                            code: "portable/representation-exhausted".into(),
-                            message: "Wasm capability representation space exhausted".into(),
-                            receipt: None,
-                        })
+                    cordis_core::__internal::fetch_checked_add_one_u32(
+                        &self.next_capability_rep,
+                        Ordering::SeqCst,
+                    )
+                    .map(|previous| previous + 1)
+                    .ok_or_else(|| PortableServiceFailure {
+                        code: "portable/representation-exhausted".into(),
+                        message: "Wasm capability representation space exhausted".into(),
+                        receipt: None,
+                    })
                 })
                 .collect()
         };

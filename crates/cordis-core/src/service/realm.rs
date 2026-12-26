@@ -40,8 +40,8 @@ impl RealmMembership {
 ///
 /// A realm carries no Service name, hierarchy, fallback rule, Event routing,
 /// lifecycle ownership, or textual rendezvous policy. Allocate one through
-/// [`Context::new_service_realm`] and install mappings atomically through
-/// [`Context::with_service_realms`]. Realms from different Runtimes always
+/// [`crate::Context::new_service_realm`] and install mappings atomically through
+/// [`crate::Context::with_service_realms`]. Realms from different Runtimes always
 /// compare unequal.
 #[derive(Clone)]
 pub struct ServiceRealm {
@@ -135,4 +135,3 @@ pub enum RealmMappingError {
         service: String,
     },
 }
-

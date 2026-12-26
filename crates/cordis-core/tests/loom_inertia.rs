@@ -586,22 +586,26 @@ impl ReadyHistoryModel {
     /// can interleave with this read-modify-write, matching the production
     /// critical section.
     fn publish(&self, next: usize) -> Option<StatePublication> {
-        self.state
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |word| {
-                let current = StatePublication::unpack(word);
-                (current.state != next).then(|| {
-                    StatePublication {
-                        state: next,
-                        sequence: current.sequence + 1,
-                    }
-                    .pack()
-                })
-            })
-            .ok()
-            .map(|previous| StatePublication {
+        let mut word = self.state.load(Ordering::SeqCst);
+        loop {
+            let current = StatePublication::unpack(word);
+            if current.state == next {
+                return None;
+            }
+            let updated = StatePublication {
                 state: next,
-                sequence: StatePublication::unpack(previous).sequence + 1,
-            })
+                sequence: current.sequence + 1,
+            };
+            match self.state.compare_exchange_weak(
+                word,
+                updated.pack(),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(updated),
+                Err(actual) => word = actual,
+            }
+        }
     }
 
     /// `StatePublication::observe` (`mod.rs` L186-L189).
@@ -1100,129 +1104,4 @@ fn off_runtime_commit_must_not_be_consumed_without_drive() {
     });
 }
 
-/// Phase-1 scenario 4: two semantic mutations race around one holder's target
-/// inspection and acknowledgement. Any acknowledgement the holder actually
-/// publishes must be covered by its inspected target version; after both
-/// mutations stop, one finite final drain reaches revision 2.
-///
-/// The holder returns each intermediate acknowledgement as an oracle event
-/// `(inspected, acknowledged_revision)` through its join handle. The protocol
-/// never reads these events, and they add no synchronization beyond the join
-/// the model already performs, so the oracle introduces no happens-before edge
-/// absent from production. The events are checked after the join and before
-/// the final drain, which overwrites `settled` but cannot erase them.
-#[test]
-fn two_mutations_preserve_revision_inspection_coverage() {
-    two_mutator_model(|inspected, observed_revision| inspected >= observed_revision);
-}
-
-/// Scenario 4 negative control. This deliberately removes the holder's
-/// covering-inspection guard: it acknowledges whatever revision it observes
-/// after its target inspection, even when a mutation committed in between.
-/// The final drain still reaches revision 2, so only the intermediate
-/// acknowledgement oracle can fail. Loom must find that interleaving within the
-/// same declared range as the positive model.
-#[test]
-#[should_panic(expected = "intermediate acknowledgement outran its target inspection")]
-fn unguarded_intermediate_acknowledgement_is_detected() {
-    two_mutator_model(|_inspected, _observed_revision| true);
-}
-
-/// Shared declared range and history for scenario 4. `acknowledgement_permitted`
-/// is the holder's decision `(inspected, observed_revision) -> acknowledge?`.
-fn two_mutator_model(acknowledgement_permitted: fn(usize, usize) -> bool) {
-    let mut builder = loom::model::Builder::new();
-    builder.max_threads = 4; // main + two mutators + holder
-    builder.max_branches = 48;
-    // This is the first larger Phase-1 scenario. Keep its declared range
-    // explicit and bounded; the smaller core models remain exhaustive without
-    // a preemption bound.
-    let preemption_bound = std::env::var("CORDIS_LOOM_INERTIA_PREEMPTION_BOUND")
-        .ok()
-        .map(|value| {
-            value
-                .parse()
-                .expect("CORDIS_LOOM_INERTIA_PREEMPTION_BOUND must be an integer")
-        })
-        .unwrap_or(3);
-    builder.preemption_bound = Some(preemption_bound);
-    builder.max_permutations = None;
-    builder.max_duration = None;
-    eprintln!(
-        "CORDIS_LOOM_RANGE actors=4 max_threads=4 max_branches=48 preemption_bound={preemption_bound} max_permutations=none max_duration=none"
-    );
-    builder.check(move || {
-        let committed = Arc::new(AtomicUsize::new(0));
-        let settled = Arc::new(AtomicUsize::new(0));
-        let target_version = Arc::new(Mutex::new(0usize));
-
-        let spawn_mutator = |committed: Arc<AtomicUsize>, target_version: Arc<Mutex<usize>>| {
-            thread::spawn(move || {
-                let mut target = target_version.lock().unwrap();
-                let revision = committed.fetch_add(1, Ordering::SeqCst) + 1;
-                // ADR 0031 semantic commit keeps target readers excluded
-                // until the corresponding revision and visibility agree.
-                *target = revision;
-            })
-        };
-
-        let a = spawn_mutator(committed.clone(), target_version.clone());
-        let b = spawn_mutator(committed.clone(), target_version.clone());
-
-        let holder = {
-            let committed = committed.clone();
-            let settled = settled.clone();
-            let target_version = target_version.clone();
-            thread::spawn(move || {
-                // Oracle-only record, local to the holder until join.
-                let mut acknowledgements = Vec::new();
-                let inspected = *target_version.lock().unwrap();
-                thread::yield_now();
-                let observed_revision = committed.load(Ordering::SeqCst);
-
-                // If a newer commit landed after the target inspection, the
-                // production holder must re-inspect rather than acknowledge it.
-                if acknowledgement_permitted(inspected, observed_revision) {
-                    settled.store(observed_revision, Ordering::SeqCst);
-                    acknowledgements.push((inspected, observed_revision));
-                }
-                acknowledgements
-            })
-        };
-
-        a.join().unwrap();
-        b.join().unwrap();
-        let acknowledgements = holder.join().unwrap();
-
-        // Intermediate acknowledgement oracle, checked before the final drain
-        // overwrites `settled`.
-        for &(inspected, acknowledged_revision) in &acknowledgements {
-            assert!(
-                acknowledged_revision <= inspected,
-                "intermediate acknowledgement outran its target inspection: revision {acknowledged_revision}, target version {inspected}"
-            );
-        }
-        assert_eq!(
-            settled.load(Ordering::SeqCst),
-            acknowledgements
-                .last()
-                .map_or(0, |&(_, acknowledged_revision)| acknowledged_revision),
-            "oracle events diverged from the holder's published acknowledgement"
-        );
-
-        // Explicit progress assumption for LC-07's finite drain: mutations have
-        // stopped and a legitimate holder gets one final covering inspection.
-        let inspected = *target_version.lock().unwrap();
-        let observed_revision = committed.load(Ordering::SeqCst);
-        assert!(
-            inspected >= observed_revision,
-            "final drain inspected target {inspected} behind revision {observed_revision}"
-        );
-        settled.store(observed_revision, Ordering::SeqCst);
-
-        assert_eq!(observed_revision, 2);
-        assert_eq!(inspected, 2);
-        assert_eq!(settled.load(Ordering::SeqCst), 2);
-    });
-    eprintln!("CORDIS_LOOM_RESULT declared_range_completed preemption_bound={preemption_bound}");
-}
+mod loom_inertia_parts;
