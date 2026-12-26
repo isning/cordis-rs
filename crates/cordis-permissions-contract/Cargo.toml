@@ -10,9 +10,23 @@ description = "Pure permission contract types and validators for Cordis plugins"
 [features]
 default = []
 serde = ["dep:serde"]
+fs = ["dep:libc"]
 
 [dependencies]
 serde = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
 [lints]
 workspace = true
+
+[[test]]
+name = "contract_validators"
+
+[[test]]
+name = "contract_net_and_path_confinement"
+
+[[test]]
+name = "confined_fs_primitives"
+required-features = ["fs"]

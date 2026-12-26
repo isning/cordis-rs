@@ -7,11 +7,11 @@ use crate::{
 };
 use cordis_core::{Plugin, PreparedPlugin};
 use cordis_executor::ForeignPlugin;
+use cordis_loader::package_catalog::{PreparedTargetCatalog, PreparedTargetCatalogBuilder};
 use cordis_loader::plan::{EntryId, InjectEntry, LoadPlan, LoadPlanBuilder, PluginEntry};
 use cordis_loader::resolver::PluginRequest;
 use cordis_package::{
-    CatalogResolveError, PreparedTargetCatalog, PreparedTargetCatalogBuilder,
-    PreparedTargetIdentity, Sha256Digest, TargetFailure, TargetPhase,
+    CatalogResolveError, PreparedTargetIdentity, Sha256Digest, TargetFailure, TargetPhase,
 };
 use serde::Deserialize;
 use serde_json::Value;

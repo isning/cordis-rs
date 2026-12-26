@@ -1099,7 +1099,6 @@ dependencies = [
  "httparse",
  "libc",
  "object 0.36.7",
- "parking_lot",
  "rustls",
  "rustls-native-certs",
  "semver",
@@ -1172,11 +1171,13 @@ name = "cordis-js-exact-prototype"
 version = "0.6.1"
 dependencies = [
  "anyhow",
+ "cordis-bundle",
  "cordis-core",
  "cordis-executor",
  "cordis-loader",
  "cordis-package",
  "cordis-permissions",
+ "cordis-permissions-contract",
  "cordis-plugin-abi",
  "cordis-plugin-sdk",
  "deno_core",
@@ -1266,6 +1267,7 @@ dependencies = [
 name = "cordis-permissions-contract"
 version = "0.6.1"
 dependencies = [
+ "libc",
  "serde",
 ]
 

@@ -15,7 +15,7 @@ path = "src/main.rs"
 [dependencies]
 cordis-bundle = { workspace = true, features = ["http-fetch"] }
 cordis-permissions.workspace = true
-cordis-permissions-contract = { workspace = true, features = ["serde"] }
+cordis-permissions-contract = { workspace = true, features = ["serde", "fs"] }
 object = { version = "0.36.7", default-features = false, features = ["read_core", "elf", "macho", "pe"] }
 rustc-demangle = "0.1.28"
 semver.workspace = true

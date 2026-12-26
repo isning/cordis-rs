@@ -564,9 +564,7 @@ mod http_fetch_tests {
                 let n = stream.read(&mut req_buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&req_buf[..n]);
                 if req.starts_with("GET /redirect ") {
-                    let resp = format!(
-                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/chunked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    );
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: /sub/.././chunked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = stream.write_all(resp.as_bytes());
                 } else if req.starts_with("GET /chunked ") {
                     let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
@@ -663,4 +661,113 @@ fn runtime_store_gc_does_not_traverse_or_delete_symlinked_abi_dir() {
         "gc must never traverse into or delete files inside a symlinked ABI directory"
     );
     assert_eq!(fs::read(&sentinel).unwrap(), b"do-not-delete");
+
+    // Incomplete installed directories (missing declared filename or sdk_filename) return Ok(false).
+    let deps = RuntimeDeps {
+        abi_hash: "0123456789abcdef".to_owned(),
+        soname: "libstd-test.dylib".to_owned(),
+        filename: SafeRelPath::parse_single_filename("libstd-test.dylib").unwrap(),
+        sdk_soname: Some("libcordis_sdk.dylib".to_owned()),
+        sdk_filename: Some(SafeRelPath::parse_single_filename("libcordis_sdk.dylib").unwrap()),
+        bundle_sha256: valid_sha(),
+        url: None,
+    };
+    let rt_dir = store.runtime_dir(&deps.abi_hash, &deps.bundle_sha256);
+    assert!(!store.is_installed_complete(&deps).unwrap());
+    fs::create_dir_all(rt_dir.parent().unwrap()).unwrap();
+    symlink(outside_dir.path(), &rt_dir).unwrap();
+    assert!(store.is_installed_complete(&deps).is_err());
+    fs::remove_file(&rt_dir).unwrap();
+    fs::create_dir_all(&rt_dir).unwrap();
+    assert!(!store.is_installed_complete(&deps).unwrap());
+    fs::write(rt_dir.join("libstd-test.dylib"), b"FAKE_MACH_O").unwrap();
+    assert!(!store.is_installed_complete(&deps).unwrap());
+    symlink(&sentinel, rt_dir.join("libcordis_sdk.dylib")).unwrap();
+    assert!(store.is_installed_complete(&deps).is_err());
+    fs::remove_file(rt_dir.join("libcordis_sdk.dylib")).unwrap();
+    fs::write(rt_dir.join("libcordis_sdk.dylib"), b"FAKE_MACH_O").unwrap();
+    assert!(store.is_installed_complete(&deps).unwrap());
+
+    // Archive missing declared filename must fail `verify_staged_dir` during `install_verified_bytes`.
+    let mut bad_arch = cordis_bundle::RuntimeArchive::new("0123456789abcdef").unwrap();
+    bad_arch
+        .add_file(
+            SafeRelPath::parse_single_filename("unrelated.dylib").unwrap(),
+            b"FAKE".to_vec(),
+        )
+        .unwrap();
+    let (bad_arch_bytes, bad_sha) = bad_arch.encode().unwrap();
+    let bad_deps = RuntimeDeps {
+        bundle_sha256: bad_sha,
+        ..deps.clone()
+    };
+    assert!(matches!(
+        store.install_verified_bytes(&bad_deps, &bad_arch_bytes),
+        Err(cordis_bundle::RuntimeStoreError::InvalidArchive(_))
+    ));
+
+    assert!(cordis_bundle::RuntimeArchive::decode(b"CORDISRT\x01\x01\x00\x00\x00{").is_err());
+    let mut bad_manifest = cordis_bundle::BundleManifest {
+        bundle_schema: 1,
+        plugin_id: "Invalid_Upper".to_owned(),
+        version: "0.1.0".to_owned(),
+        host_compat: cordis_bundle::HostCompatReq::parse(">=0.1.0").unwrap(),
+        permissions: Default::default(),
+        locales: None,
+        artifacts: vec![],
+        extensions: Default::default(),
+    };
+    assert!(bad_manifest.validate().is_err());
+    bad_manifest.plugin_id = "org.example.valid".to_owned();
+    bad_manifest
+        .permissions
+        .defines
+        .push(cordis_permissions_contract::PermissionDefinition {
+            name: "fs:squatted".to_owned(),
+            level: Default::default(),
+            description: Default::default(),
+        });
+    assert!(bad_manifest.validate().is_err());
+
+    let confined_rt = cordis_bundle::ConfinedDir::open_root(&rt_dir).unwrap();
+    let (_, opened) = confined_rt
+        .open_file(&SafeRelPath::parse_single_filename("libstd-test.dylib").unwrap())
+        .unwrap();
+    use std::os::fd::AsRawFd as _;
+    assert_eq!(unsafe { libc::fcntl(opened.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK, 0);
+
+    let ro_parent = store_dir.path().join("ro_parent");
+    fs::create_dir_all(&ro_parent).unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o500)).unwrap();
+    let ro_res = cordis_bundle::safe_fs::ensure_private_dir(&ro_parent.join("child"));
+    let ro_atomic = cordis_bundle::safe_fs::write_file_atomic(&ro_parent.join("a.json"), b"x", 0o600);
+    fs::set_permissions(rt_dir.parent().unwrap(), fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable_rt = store.is_installed_complete(&deps);
+    let _ = fs::set_permissions(rt_dir.parent().unwrap(), fs::Permissions::from_mode(0o700));
+    let _ = fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o700));
+    if unsafe { libc::geteuid() } != 0 {
+        assert_eq!(ro_res.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            ro_atomic,
+            Err(cordis_bundle::SafeFsError::Io { ref source, .. })
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert!(matches!(
+            unreadable_rt,
+            Err(cordis_bundle::RuntimeStoreError::SafeFs(
+                cordis_bundle::SafeFsError::Io { .. }
+            ))
+        ));
+    }
+    assert!(matches!(
+        cordis_bundle::safe_fs::ensure_parent_dirs_nofollow(&sentinel.join("under_file.txt")),
+        Err(cordis_bundle::SafeFsError::NotDirectory { .. })
+    ));
+    let bare = std::path::Path::new("Cargo.toml");
+    assert!(
+        !cordis_bundle::safe_fs::read_confined_target_bounded(bare, bare, 65536)
+            .expect("bare Cargo.toml")
+            .is_empty()
+    );
 }

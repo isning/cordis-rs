@@ -38,45 +38,6 @@ struct ConfinedPackageEntry {
     package_entry: String,
 }
 
-fn read_confined_regular_file(
-    canonical_root: &Path,
-    canonical_target: &Path,
-    max_bytes: usize,
-) -> anyhow::Result<Vec<u8>> {
-    #[cfg(unix)]
-    let file =
-        crate::permissions::open_confined_file_unix(canonical_root, canonical_target, false)
-            .with_context(|| format!("open {}", canonical_target.display()))?;
-    #[cfg(not(unix))]
-    let file =
-        crate::permissions::open_confined_file_non_unix(canonical_root, canonical_target, false)
-            .with_context(|| format!("open {}", canonical_target.display()))?;
-    let meta = file
-        .metadata()
-        .with_context(|| format!("stat {}", canonical_target.display()))?;
-    if !meta.is_file() {
-        anyhow::bail!("'{}' is not a regular file", canonical_target.display());
-    }
-    if meta.len() > max_bytes as u64 {
-        anyhow::bail!(
-            "'{}' exceeds size limit of {max_bytes} bytes",
-            canonical_target.display()
-        );
-    }
-    use std::io::Read;
-    let mut buf = Vec::new();
-    file.take((max_bytes + 1) as u64)
-        .read_to_end(&mut buf)
-        .with_context(|| format!("read {}", canonical_target.display()))?;
-    if buf.len() > max_bytes {
-        anyhow::bail!(
-            "'{}' exceeds size limit of {max_bytes} bytes",
-            canonical_target.display()
-        );
-    }
-    Ok(buf)
-}
-
 fn resolve_confined_filesystem_package(
     isolate: &JsRuntime,
     package_root_raw: &str,
@@ -121,19 +82,21 @@ fn resolve_confined_filesystem_package(
     checker
         .check_module_path(&requested_root, &sandbox_root)
         .map_err(|err| anyhow::anyhow!("permission denied loading package root: {err}"))?;
-    let canonical_sandbox_root = std::fs::canonicalize(&sandbox_root).with_context(|| {
+    let sandbox_dir = cordis_bundle::ConfinedDir::open_root(&sandbox_root).with_context(|| {
         format!(
-            "canonicalize sandbox package root {}",
+            "open confined sandbox package root {}",
             sandbox_root.display()
         )
     })?;
+    let canonical_sandbox_root = sandbox_dir.root().to_path_buf();
     let canonical_pkg_root = std::fs::canonicalize(&requested_root).with_context(|| {
         format!(
             "canonicalize filesystem package root {}",
             requested_root.display()
         )
     })?;
-    if !canonical_pkg_root.starts_with(&canonical_sandbox_root) {
+    if !cordis_permissions::confined_path_starts_with(&canonical_pkg_root, &canonical_sandbox_root)
+    {
         anyhow::bail!(
             "permission denied loading package root '{}': escapes sandbox package root",
             requested_root.display()
@@ -145,18 +108,26 @@ fn resolve_confined_filesystem_package(
         .map_err(|err| anyhow::anyhow!("permission denied reading package.json: {err}"))?;
     let canonical_pkg_json = std::fs::canonicalize(&pkg_json_path)
         .with_context(|| format!("canonicalize {}", pkg_json_path.display()))?;
-    if !canonical_pkg_json.starts_with(&canonical_sandbox_root) {
+    let Some(pkg_json_rel_os) = cordis_permissions::confined_path_strip_prefix(
+        &canonical_pkg_json,
+        &canonical_sandbox_root,
+    ) else {
         anyhow::bail!(
             "permission denied reading '{}': escapes sandbox package root",
             pkg_json_path.display()
         );
-    }
-    let manifest_bytes = read_confined_regular_file(
-        &canonical_sandbox_root,
-        &canonical_pkg_json,
-        MAX_CONFINED_MANIFEST_BYTES,
-    )?;
-    let prepared = cordis_package::PackageReader::new().read(&manifest_bytes)?;
+    };
+    let pkg_json_rel_str = pkg_json_rel_os
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 path '{}'", canonical_pkg_json.display()))?
+        .replace('\\', "/");
+    let pkg_json_rel = cordis_bundle::SafeRelPath::parse(&pkg_json_rel_str)
+        .map_err(|e| anyhow::anyhow!("invalid package.json relative path: {e}"))?;
+    let manifest_bytes = sandbox_dir
+        .read_file_bounded(&pkg_json_rel, MAX_CONFINED_MANIFEST_BYTES as u64)
+        .with_context(|| format!("read {}", canonical_pkg_json.display()))?;
+    let prepared = cordis_package::PackageReader::new()
+        .read(cordis_package::PackageSource::bytes(&manifest_bytes))?;
     let selected = literal_inject_package_subpath_entry(&prepared, package_subpath)
         .map_err(anyhow::Error::msg)?;
     let entry_path = canonical_pkg_root.join(selected.as_str().trim_start_matches("./"));
@@ -165,48 +136,33 @@ fn resolve_confined_filesystem_package(
         .map_err(|err| anyhow::anyhow!("permission denied loading package entry: {err}"))?;
     let canonical_entry = std::fs::canonicalize(&entry_path)
         .with_context(|| format!("canonicalize package entry {}", entry_path.display()))?;
-    if !canonical_entry.starts_with(&canonical_sandbox_root) {
+    let Some(entry_rel_os) =
+        cordis_permissions::confined_path_strip_prefix(&canonical_entry, &canonical_sandbox_root)
+    else {
         anyhow::bail!(
             "permission denied loading package entry '{}': escapes sandbox package root",
             entry_path.display()
         );
-    }
-    #[cfg(unix)]
-    let entry_file = crate::permissions::open_confined_file_unix(
-        &canonical_sandbox_root,
-        &canonical_entry,
-        false,
-    )
-    .with_context(|| format!("open package entry {}", canonical_entry.display()))?;
-    #[cfg(not(unix))]
-    let entry_file = crate::permissions::open_confined_file_non_unix(
-        &canonical_sandbox_root,
-        &canonical_entry,
-        false,
-    )
-    .with_context(|| format!("open package entry {}", canonical_entry.display()))?;
-    if !entry_file
-        .metadata()
-        .with_context(|| format!("stat package entry {}", canonical_entry.display()))?
-        .is_file()
-    {
-        anyhow::bail!(
-            "package entry '{}' is not a regular file",
-            canonical_entry.display()
-        );
-    }
-    drop(entry_file);
-    let specifier = ModuleSpecifier::from_file_path(&canonical_entry).map_err(|()| {
+    };
+    let entry_rel_str = entry_rel_os
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 path '{}'", canonical_entry.display()))?
+        .replace('\\', "/");
+    let entry_rel = cordis_bundle::SafeRelPath::parse(&entry_rel_str)
+        .map_err(|e| anyhow::anyhow!("invalid package entry relative path: {e}"))?;
+    let (resolved_entry, _entry_file) = sandbox_dir
+        .open_file(&entry_rel)
+        .with_context(|| format!("open package entry {}", canonical_entry.display()))?;
+    let specifier = ModuleSpecifier::from_file_path(&resolved_entry).map_err(|()| {
         anyhow::anyhow!(
             "cannot convert package entry '{}' to file:// URL",
-            canonical_entry.display()
+            resolved_entry.display()
         )
     })?;
-    let package_entry = canonical_entry
-        .strip_prefix(&canonical_pkg_root)
-        .ok()
-        .map(|rel| format!("./{}", rel.to_string_lossy().replace('\\', "/")))
-        .unwrap_or_else(|| selected.as_str().to_owned());
+    let package_entry =
+        cordis_permissions::confined_path_strip_prefix(&resolved_entry, &canonical_pkg_root)
+            .map(|rel| format!("./{}", rel.to_string_lossy().replace('\\', "/")))
+            .unwrap_or_else(|| selected.as_str().to_owned());
     Ok(ConfinedPackageEntry {
         specifier,
         package_name: prepared.name().to_owned(),
@@ -366,7 +322,8 @@ pub(super) async fn evaluate_package_component_metadata(
         let (package_root, manifest, entry_source) = package
             .inline()
             .ok_or_else(|| anyhow::anyhow!("prepared package graph was not installed"))?;
-        let manifest = cordis_package::PackageReader::new().read(manifest)?;
+        let manifest = cordis_package::PackageReader::new()
+            .read(cordis_package::PackageSource::bytes(manifest))?;
         let selected = literal_inject_package_entry(&manifest).map_err(anyhow::Error::msg)?;
         let specifier = ModuleSpecifier::parse(package_root)?.join(selected.as_str())?;
         verify_confined_inline_specifier(isolate, &specifier)?;
@@ -541,7 +498,8 @@ pub(super) async fn start_package_activation(
             let (package_root, manifest, entry_source) = package_plugin
                 .inline()
                 .ok_or_else(|| anyhow::anyhow!("prepared package graph was not installed"))?;
-            let package = cordis_package::PackageReader::new().read(manifest)?;
+            let package = cordis_package::PackageReader::new()
+                .read(cordis_package::PackageSource::bytes(manifest))?;
             let entry = literal_inject_package_entry(&package).map_err(anyhow::Error::msg)?;
             let specifier = ModuleSpecifier::parse(package_root)?.join(entry.as_str())?;
             verify_confined_inline_specifier(isolate, &specifier)?;

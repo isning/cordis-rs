@@ -134,7 +134,7 @@ impl TryFrom<PortableNodeProjection> for PortableValueNode {
             }
             PortableNodeProjection::Float64(value) => Self::Float64(value),
             PortableNodeProjection::Text(value) => Self::Text(value),
-            PortableNodeProjection::Bytes(value) => Self::Bytes(value),
+            PortableNodeProjection::Bytes(value) => Self::Bytes(value.into()),
             PortableNodeProjection::Sequence(value) => Self::Sequence(value),
             PortableNodeProjection::Fields(value) => Self::Fields(value),
             PortableNodeProjection::Variant(case, value) => Self::Variant(case, value),
@@ -153,7 +153,7 @@ impl TryFrom<PortableValueNode> for PortableNodeProjection {
             PortableValueNode::Unsigned(value) => Self::Unsigned(value.to_string()),
             PortableValueNode::Float64(value) => Self::Float64(value),
             PortableValueNode::Text(value) => Self::Text(value),
-            PortableValueNode::Bytes(value) => Self::Bytes(value),
+            PortableValueNode::Bytes(value) => Self::Bytes(value.to_vec()),
             PortableValueNode::Sequence(value) => Self::Sequence(value),
             PortableValueNode::Fields(value) => Self::Fields(value),
             PortableValueNode::Variant(case, value) => Self::Variant(case, value),

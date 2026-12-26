@@ -22,8 +22,8 @@ use cordis_executor::{
     ExecutorFuture, ForeignContext, ForeignFiberProjection, ForeignGenerationHandle,
     ForeignInstance, PluginExecutor,
 };
+use cordis_loader::package_catalog::PreparedTargetCatalog;
 use cordis_loader::{EntryId, ManagedLiveUpdate, ManagedLoad, ManagedMutationError, PluginEntry};
-use cordis_package::PreparedTargetCatalog;
 use deno_core::{JsRuntime, ModuleSpecifier, v8};
 use parking_lot::{Condvar, Mutex};
 use serde_json::Value;

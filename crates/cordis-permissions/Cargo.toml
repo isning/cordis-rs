@@ -7,7 +7,7 @@ repository.workspace = true
 description = "Fail-closed runtime permission engine, SSRF/path guards, and host-owned policy interner for Cordis plugins"
 
 [dependencies]
-cordis-permissions-contract = { workspace = true, features = ["serde"] }
+cordis-permissions-contract = { workspace = true, features = ["serde", "fs"] }
 ipnet.workspace = true
 serde.workspace = true
 thiserror.workspace = true

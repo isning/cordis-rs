@@ -3816,7 +3816,8 @@ pub(crate) fn compatibility_runtime() -> JsRuntime {
         ..Default::default()
     });
     {
-        let mut op_state = runtime.op_state().borrow_mut();
+        let op_state_rc = runtime.op_state();
+        let mut op_state = op_state_rc.borrow_mut();
         op_state.put(loader.graphs.clone());
         op_state.put(loader.host_wrappers.clone());
     }
@@ -3842,7 +3843,8 @@ pub(crate) fn compatibility_runtime_confined(
         ..Default::default()
     });
     {
-        let mut op_state = runtime.op_state().borrow_mut();
+        let op_state_rc = runtime.op_state();
+        let mut op_state = op_state_rc.borrow_mut();
         op_state.put(loader.graphs.clone());
         op_state.put(loader.host_wrappers.clone());
         op_state
@@ -3909,7 +3911,8 @@ pub(crate) fn compatibility_node_worker(
     };
     let worker = MainWorker::bootstrap_from_options(&main_module, services, options);
     {
-        let mut op_state = worker.js_runtime.op_state().borrow_mut();
+        let op_state_rc = worker.js_runtime.op_state();
+        let mut op_state = op_state_rc.borrow_mut();
         op_state.put(loader.graphs.clone());
         op_state.put(loader.host_wrappers.clone());
     }

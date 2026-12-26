@@ -10,7 +10,7 @@ use cordis_permissions_contract::{FsAccessMode, FsScopeRule, PermissionEntitleme
 
 use crate::cmd::{
     LoadedInput, load_locale_catalog, load_manifest_or_bundle, resolve_with_catalog,
-    set_temp_file_mode, split_long_flag, take_opt_value,
+    split_long_flag, take_opt_value,
 };
 
 /// Prints usage help for `cordis perms`.
@@ -167,11 +167,17 @@ fn parse_single_perms_args(args: &[String], sub: &str) -> Result<Option<PermsArg
 }
 
 fn load_lockfile_if_exists(path: &Path) -> Result<PermissionLockfile, String> {
-    if !path.exists() {
+    if let Err(err) = std::fs::symlink_metadata(path)
+        && err.kind() == std::io::ErrorKind::NotFound
+    {
         return Ok(PermissionLockfile::default());
     }
-    let bytes = safe_fs::read_regular_file_bounded_nofollow(path, MAX_BUNDLE_MANIFEST_BYTES)
-        .map_err(|e| format!("failed to read lockfile '{}': {e}", path.display()))?;
+    let bytes = safe_fs::read_regular_file_bounded(
+        path,
+        MAX_BUNDLE_MANIFEST_BYTES,
+        safe_fs::SymlinkPolicy::NoFollow,
+    )
+    .map_err(|e| format!("failed to read lockfile '{}': {e}", path.display()))?;
     let lockfile: PermissionLockfile = serde_json::from_slice(&bytes)
         .map_err(|e| format!("failed to parse lockfile '{}': {e}", path.display()))?;
     if lockfile.schema_version != 1 {
@@ -185,25 +191,16 @@ fn load_lockfile_if_exists(path: &Path) -> Result<PermissionLockfile, String> {
 }
 
 fn save_lockfile_atomic(path: &Path, lockfile: &PermissionLockfile) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+    safe_fs::ensure_parent_dirs_nofollow(path).map_err(|e| {
+        format!(
+            "failed to create parent directory for '{}': {e}",
+            path.display()
+        )
+    })?;
     let json = serde_json::to_string_pretty(lockfile)
         .map_err(|e| format!("failed to serialize lockfile: {e}"))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|e| format!("failed to stage lockfile in '{}': {e}", parent.display()))?;
-    set_temp_file_mode(&tmp, 0o600, path)?;
-    tmp.write_all(format!("{json}\n").as_bytes())
-        .map_err(|e| format!("failed to write staged lockfile: {e}"))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| format!("failed to sync staged lockfile: {e}"))?;
-    tmp.persist(path)
-        .map_err(|e| format!("failed to persist lockfile '{}': {}", path.display(), e.error))?;
-    Ok(())
+    safe_fs::write_file_atomic(path, format!("{json}\n").as_bytes(), 0o600)
+        .map_err(|e| format!("failed to persist lockfile '{}': {e}", path.display()))
 }
 
 fn artifact_digest_for_lock(loaded: &LoadedInput) -> String {

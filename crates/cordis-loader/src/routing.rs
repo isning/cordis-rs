@@ -892,11 +892,10 @@ impl UnifiedArtifactResolver {
 
     /// Construct a new unified resolver backed by an explicit host-owned [`HostRuntimeEnv`].
     pub fn with_host_env(host_env: Arc<HostRuntimeEnv>) -> Result<Self, ArtifactRoutingError> {
-        let wasm_executor = WasmtimeExecutor::new().map_err(|err| {
-            ArtifactRoutingError::WasmEngineInit {
+        let wasm_executor =
+            WasmtimeExecutor::new().map_err(|err| ArtifactRoutingError::WasmEngineInit {
                 message: err.to_string(),
-            }
-        })?;
+            })?;
         Ok(Self {
             static_factories: RwLock::new(HashMap::new()),
             artifact_paths: RwLock::new(HashMap::new()),
@@ -1415,12 +1414,13 @@ impl PluginResolver for UnifiedArtifactResolver {
                         config_source: None,
                         loader_occurrence: None,
                     };
-                    let input = plugin.prepare(worker_cfg).map_err(|err| {
-                        ArtifactRoutingError::JsLoad {
-                            path: path.clone(),
-                            message: err.to_string(),
-                        }
-                    })?;
+                    let input =
+                        plugin
+                            .prepare(worker_cfg)
+                            .map_err(|err| ArtifactRoutingError::JsLoad {
+                                path: path.clone(),
+                                message: err.to_string(),
+                            })?;
                     let mut prepared = PreparedPlugin::from_input(plugin, input);
                     if !request.inject().is_empty() {
                         prepared = prepared
@@ -1585,12 +1585,16 @@ pub(crate) fn prepare_c_abi_executor(
     inject: &[InjectEntry],
 ) -> Result<PreparedPlugin, ArtifactRoutingError> {
     let preloaded_runtime = match (runtime_deps, runtime_store) {
-        (Some(deps), Some(store)) => Some(store.preload(deps).map_err(|err| {
-            ArtifactRoutingError::CAbiLoad {
-                path: display_path.to_path_buf(),
-                message: format!("failed to preload runtime_deps: {err}"),
-            }
-        })?),
+        (Some(deps), Some(store)) => {
+            Some(
+                store
+                    .preload(deps)
+                    .map_err(|err| ArtifactRoutingError::CAbiLoad {
+                        path: display_path.to_path_buf(),
+                        message: format!("failed to preload runtime_deps: {err}"),
+                    })?,
+            )
+        }
         (Some(_), None) => {
             return Err(ArtifactRoutingError::RuntimeStoreMissing {
                 path: display_path.to_path_buf(),
@@ -1631,12 +1635,16 @@ pub(crate) fn prepare_stabby_executor(
     inject: &[InjectEntry],
 ) -> Result<PreparedPlugin, ArtifactRoutingError> {
     let preloaded = match (runtime_deps, runtime_store) {
-        (Some(deps), Some(store)) => Some(store.preload(deps).map_err(|err| {
-            ArtifactRoutingError::StabbyLoad {
-                path: display_path.to_path_buf(),
-                message: format!("failed to preload runtime_deps: {err}"),
-            }
-        })?),
+        (Some(deps), Some(store)) => {
+            Some(
+                store
+                    .preload(deps)
+                    .map_err(|err| ArtifactRoutingError::StabbyLoad {
+                        path: display_path.to_path_buf(),
+                        message: format!("failed to preload runtime_deps: {err}"),
+                    })?,
+            )
+        }
         (Some(_), None) => {
             return Err(ArtifactRoutingError::RuntimeStoreMissing {
                 path: display_path.to_path_buf(),
@@ -1715,7 +1723,7 @@ pub(crate) fn prepare_container_dirs(
             ),
         ));
     }
-    safe_fs::create_private_dir_all(container_root)
+    safe_fs::ensure_private_dir(container_root)
         .map_err(|source| (container_root.to_path_buf(), source))?;
     let mk_sub = |sub: &str| -> Result<PathBuf, (PathBuf, std::io::Error)> {
         let rel = SafeRelPath::parse(&format!("{plugin_id}/{sub}")).map_err(|err| {

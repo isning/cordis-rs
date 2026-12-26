@@ -7,13 +7,15 @@
 //! [`LocalMirrorFetcher`].
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use cordis_permissions_contract::confined_path_strip_prefix;
+pub use cordis_permissions_contract::is_non_public_ip;
 use thiserror::Error;
 
-use crate::safe_fs::{self, SafeFsError};
+use crate::safe_fs::{ConfinedDir, SafeFsError};
 use crate::types::SafeRelPath;
 
 /// Default maximum runtime archive download size (256 MiB).
@@ -176,98 +178,6 @@ impl UrlAccessPolicy for PublicIpOnlyPolicy {
     }
 }
 
-/// Returns `true` if `ip` is loopback, private, link-local, CGNAT, ULA, multicast,
-/// unspecified, broadcast, or an IPv4-mapped IPv6 address wrapping any of those.
-#[must_use]
-pub fn is_non_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_non_public_v4(v4),
-        IpAddr::V6(v6) => is_non_public_v6(v6),
-    }
-}
-
-fn is_non_public_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        // "This network" (0.0.0.0/8)
-        || a == 0
-        // Shared Address Space / CGNAT (100.64.0.0/10)
-        || (a == 100 && (64..=127).contains(&b))
-        // IETF Protocol Assignments (192.0.0.0/24)
-        || (a == 192 && b == 0 && c == 0)
-        // Benchmarking (198.18.0.0/15)
-        || (a == 198 && (18..=19).contains(&b))
-        // Reserved / Future use (240.0.0.0/4)
-        || a >= 240
-}
-
-fn is_non_public_v6(ip: Ipv6Addr) -> bool {
-    // IPv4-mapped IPv6 (::ffff:0:0/96)
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return is_non_public_v4(mapped);
-    }
-    let segs = ip.segments();
-    let seg0 = segs[0];
-    let seg1 = segs[1];
-    if ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        // Unique local (fc00::/7)
-        || (seg0 & 0xfe00) == 0xfc00
-        // Link-local unicast (fe80::/10)
-        || (seg0 & 0xffc0) == 0xfe80
-        // Deprecated site-local (fec0::/10)
-        || (seg0 & 0xffc0) == 0xfec0
-        // Discard-Only Address Block (100::/64)
-        || (seg0 == 0x0100 && seg1 == 0 && segs[2] == 0 && segs[3] == 0)
-        // Local-use NAT64 (64:ff9b:1::/48)
-        || (seg0 == 0x0064 && seg1 == 0xff9b && segs[2] == 0x0001)
-        // Teredo (2001::/32)
-        || (seg0 == 0x2001 && seg1 == 0x0000)
-        // Benchmarking (2001:2::/48)
-        || (seg0 == 0x2001 && seg1 == 0x0002 && segs[2] == 0x0000)
-        // ORCHID (2001:10::/28)
-        || (seg0 == 0x2001 && (seg1 & 0xfff0) == 0x0010)
-        // ORCHIDv2 (2001:20::/28)
-        || (seg0 == 0x2001 && (seg1 & 0xfff0) == 0x0020)
-        // Documentation (2001:db8::/32)
-        || (seg0 == 0x2001 && seg1 == 0x0db8)
-        // Documentation (3fff::/20)
-        || (seg0 == 0x3fff && (seg1 & 0xf000) == 0x0000)
-        // SRv6 SIDs (5f00::/16)
-        || seg0 == 0x5f00
-    {
-        return true;
-    }
-    // Deprecated IPv4-compatible IPv6 (::/96, excluding :: and ::1 already caught above)
-    if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
-        let v4 = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
-        return is_non_public_v4(v4);
-    }
-    // IPv4-translated (::ffff:0:0:0/96)
-    if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
-        let v4 = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
-        return is_non_public_v4(v4);
-    }
-    // NAT64 well-known prefix (64:ff9b::/96)
-    if seg0 == 0x0064 && seg1 == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
-        let v4 = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
-        return is_non_public_v4(v4);
-    }
-    // 6to4 (2002::/16) — embeds IPv4 in segs[1..3]
-    if seg0 == 0x2002 {
-        let v4 = Ipv4Addr::from((u32::from(segs[1]) << 16) | u32::from(segs[2]));
-        return is_non_public_v4(v4);
-    }
-    false
-}
-
 /// Synchronous, bounded runtime archive fetcher.
 pub trait RuntimeFetcher: Send + Sync {
     /// Fetches raw archive bytes from `url`, failing closed if the payload exceeds `max_bytes`.
@@ -337,39 +247,26 @@ impl LocalMirrorFetcher {
         };
         let candidate = Path::new(normalized_part);
         let rel_str = if candidate.is_absolute() {
-            let canonical_root = std::fs::canonicalize(&self.mirror_root).map_err(|source| {
-                FetchError::Io {
-                    url: url.to_owned(),
-                    source,
-                }
-            })?;
-            let strip_verbatim = |path: &Path| -> PathBuf {
-                #[cfg(windows)]
-                {
-                    if let Some(s) = path.to_str() {
-                        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-                            return PathBuf::from(format!(r"\\{unc}"));
-                        }
-                        if let Some(rest) = s.strip_prefix(r"\\?\") {
-                            return PathBuf::from(rest);
-                        }
-                    }
-                }
-                path.to_path_buf()
+            let stripped = if let Some(rel) =
+                confined_path_strip_prefix(candidate, &self.mirror_root)
+            {
+                rel.to_path_buf()
+            } else {
+                let canonical_root =
+                    std::fs::canonicalize(&self.mirror_root).map_err(|source| FetchError::Io {
+                        url: url.to_owned(),
+                        source,
+                    })?;
+                confined_path_strip_prefix(candidate, &canonical_root)
+                    .map(Path::to_path_buf)
+                    .ok_or_else(|| FetchError::Denied {
+                        url: url.to_owned(),
+                        reason: format!(
+                            "file:// path is outside configured mirror_root `{}`",
+                            self.mirror_root.display()
+                        ),
+                    })?
             };
-            let canonical_root_norm = strip_verbatim(&canonical_root);
-            let candidate_norm = strip_verbatim(candidate);
-            let stripped = candidate_norm
-                .strip_prefix(&self.mirror_root)
-                .or_else(|_| candidate_norm.strip_prefix(&canonical_root))
-                .or_else(|_| candidate_norm.strip_prefix(&canonical_root_norm))
-                .map_err(|_| FetchError::Denied {
-                    url: url.to_owned(),
-                    reason: format!(
-                        "file:// path is outside configured mirror_root `{}`",
-                        self.mirror_root.display()
-                    ),
-                })?;
             let raw_rel = stripped.to_str().ok_or_else(|| FetchError::InvalidUrl {
                 url: url.to_owned(),
                 reason: "non-UTF-8 path".to_owned(),
@@ -378,6 +275,13 @@ impl LocalMirrorFetcher {
         } else {
             normalized_part.replace('\\', "/")
         };
+        if rel_str.is_empty() {
+            return Err(FetchError::Denied {
+                url: url.to_owned(),
+                reason: "file:// path resolves to mirror_root directory rather than a file"
+                    .to_owned(),
+            });
+        }
         SafeRelPath::parse(&rel_str).map_err(|err| FetchError::Denied {
             url: url.to_owned(),
             reason: err.to_string(),
@@ -385,25 +289,31 @@ impl LocalMirrorFetcher {
     }
 }
 
+fn map_mirror_safe_fs_error(url: &str, source: SafeFsError) -> FetchError {
+    match source {
+        SafeFsError::TooLarge { max_bytes, .. } => FetchError::TooLarge {
+            url: url.to_owned(),
+            max_bytes,
+        },
+        SafeFsError::SymlinkOrEscape { detail, .. } => FetchError::Denied {
+            url: url.to_owned(),
+            reason: detail,
+        },
+        other => FetchError::SafeFs {
+            url: url.to_owned(),
+            source: other,
+        },
+    }
+}
+
 impl RuntimeFetcher for LocalMirrorFetcher {
     fn fetch(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, FetchError> {
         let rel = self.resolve_mirror_rel(url)?;
-        safe_fs::read_confined_file_bounded(&self.mirror_root, &rel, max_bytes).map_err(|source| {
-            match source {
-                SafeFsError::TooLarge { max_bytes, .. } => FetchError::TooLarge {
-                    url: url.to_owned(),
-                    max_bytes,
-                },
-                SafeFsError::SymlinkOrEscape { detail, .. } => FetchError::Denied {
-                    url: url.to_owned(),
-                    reason: detail,
-                },
-                other => FetchError::SafeFs {
-                    url: url.to_owned(),
-                    source: other,
-                },
-            }
-        })
+        let mirror_dir = ConfinedDir::open_root(&self.mirror_root)
+            .map_err(|source| map_mirror_safe_fs_error(url, source))?;
+        mirror_dir
+            .read_file_bounded(&rel, max_bytes)
+            .map_err(|source| map_mirror_safe_fs_error(url, source))
     }
 }
 
@@ -704,9 +614,8 @@ fn remove_dot_segments(path: &str) -> String {
             input = rest;
         } else if let Some(rest) = input.strip_prefix("./") {
             input = rest;
-        } else if let Some(rest) = input.strip_prefix("/./") {
+        } else if input.starts_with("/./") {
             input = &input[2..];
-            let _ = rest;
         } else if input == "/." {
             trailing_slash = true;
             break;

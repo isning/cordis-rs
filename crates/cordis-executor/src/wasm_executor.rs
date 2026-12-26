@@ -8,7 +8,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash as _;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -548,56 +547,20 @@ fn hex_encode_32(bytes: &[u8; 32]) -> String {
     out
 }
 
-fn open_dir_nofollow(dir: &Path) -> Result<std::fs::File, WasmLoadError> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT opens the directory
-        // handle itself without following NTFS junctions or directory symlinks.
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = opts.open(dir).map_err(|err| {
-        #[cfg(unix)]
-        if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
-            return WasmLoadError::Engine(format!(
-                "cwasm cache directory `{}` must be a real non-symlink directory: {err}",
-                dir.display()
-            ));
-        }
-        WasmLoadError::Io(err)
-    })?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        let meta = file.metadata()?;
-        if !meta.is_dir() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(WasmLoadError::Engine(format!(
-                "cwasm cache directory `{}` must be a real non-symlink directory",
-                dir.display()
-            )));
-        }
-    }
-    Ok(file)
-}
-
 fn validate_cwasm_cache_dir_impl(dir: &Path) -> Result<(), WasmLoadError> {
-    let dir_file = open_dir_nofollow(dir)?;
+    let dir_file = safe_fs::open_dir_nofollow(dir).map_err(|err| match err {
+        safe_fs::SafeFsError::Io { source, .. } => WasmLoadError::Io(source),
+        other => WasmLoadError::Engine(format!(
+            "cwasm cache directory `{}` must be a real non-symlink directory: {other}",
+            dir.display()
+        )),
+    })?;
     safe_fs::verify_open_dir_security(&dir_file, dir, OwnershipPolicy::private_owner_only())
         .map_err(|err| WasmLoadError::Engine(format!("cwasm cache directory rejected: {err}")))
 }
 
 fn read_verified_cwasm_cache_file(path: &Path) -> Result<Vec<u8>, WasmLoadError> {
-    let mut file = safe_fs::open_regular_file_nofollow(path)
+    let mut file = safe_fs::open_regular_file(path, safe_fs::SymlinkPolicy::NoFollow)
         .map_err(|err| WasmLoadError::Engine(format!("cwasm cache file rejected: {err}")))?;
     safe_fs::verify_open_file_security(&file, path, OwnershipPolicy::private_owner_only())
         .map_err(|err| WasmLoadError::Engine(format!("cwasm cache file rejected: {err}")))?;
@@ -606,38 +569,22 @@ fn read_verified_cwasm_cache_file(path: &Path) -> Result<Vec<u8>, WasmLoadError>
 }
 
 fn ensure_cwasm_cache_dir_impl(dir: &Path) -> Result<(), WasmLoadError> {
-    if !dir.exists() {
-        safe_fs::create_private_dir_all(dir)?;
+    match validate_cwasm_cache_dir_impl(dir) {
+        Ok(()) => Ok(()),
+        Err(WasmLoadError::Io(_)) => {
+            safe_fs::ensure_private_dir(dir)?;
+            validate_cwasm_cache_dir_impl(dir)
+        }
+        Err(err) => Err(err),
     }
-    validate_cwasm_cache_dir_impl(dir)
 }
-
-static NEXT_CWASM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn write_cwasm_atomic(dir: &Path, final_path: &Path, bytes: &[u8]) -> Result<(), WasmLoadError> {
     ensure_cwasm_cache_dir_impl(dir)?;
-    let seq = NEXT_CWASM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = dir.join(format!(".tmp-{}-{seq}.cwasm", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        drop(file);
-        std::fs::rename(&tmp_path, final_path)?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(WasmLoadError::Io(err));
-    }
-    Ok(())
+    safe_fs::write_file_atomic(final_path, bytes, 0o600).map_err(|err| match err {
+        safe_fs::SafeFsError::Io { source, .. } => WasmLoadError::Io(source),
+        other => WasmLoadError::Engine(format!("cwasm cache write rejected: {other}")),
+    })
 }
 
 #[derive(Default)]
@@ -3861,8 +3808,9 @@ impl ForeignInstance for WasmComponentInstance {
                 .await
                 .map_err(|_| WasmLoadError::Engine("wasm execution semaphore closed".into()))?;
 
-            let stream_registry = HostStreamRegistry::for_context(&context)
-                .map_err(|e| WasmLoadError::Engine(format!("failed to bind stream registry: {e}")))?;
+            let stream_registry = HostStreamRegistry::for_context(&context).map_err(|e| {
+                WasmLoadError::Engine(format!("failed to bind stream registry: {e}"))
+            })?;
             *stream_registry_slot.lock() = Some(Arc::clone(&stream_registry));
 
             let generation_id = NEXT_WASM_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -4288,7 +4236,9 @@ impl EpochTickerGuard {
                     }
                 }
             })
-            .map_err(|e| WasmLoadError::Engine(format!("failed to spawn epoch ticker thread: {e}")))?;
+            .map_err(|e| {
+                WasmLoadError::Engine(format!("failed to spawn epoch ticker thread: {e}"))
+            })?;
         Ok(Self {
             stop,
             handle: Some(handle),
@@ -4874,5 +4824,39 @@ impl PluginExecutor for WasmtimeExecutor {
                 stream_cancelled: Arc::new(AtomicBool::new(false)),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod cwasm_cache_dir_tests {
+    use super::*;
+
+    #[test]
+    fn cwasm_cache_dir_creates_missing_private_dir_and_rejects_symlinks_or_world_writable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fresh = tmp.path().join("auto_cwasm_cache");
+        assert!(!fresh.exists());
+        ensure_cwasm_cache_dir_impl(&fresh).expect("create missing private cache dir");
+        assert!(fresh.is_dir());
+        validate_cwasm_cache_dir_impl(&fresh).expect("validate fresh private cache dir");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let link = tmp.path().join("symlink_cache");
+            symlink(&fresh, &link).expect("create symlink");
+            assert!(validate_cwasm_cache_dir_impl(&link).is_err());
+            assert!(ensure_cwasm_cache_dir_impl(&link).is_err());
+
+            if unsafe { libc::geteuid() } != 0 {
+                std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o777))
+                    .expect("chmod 0777");
+                assert!(validate_cwasm_cache_dir_impl(&fresh).is_err());
+                assert!(ensure_cwasm_cache_dir_impl(&fresh).is_err());
+                std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o700))
+                    .expect("restore 0700");
+            }
+        }
     }
 }

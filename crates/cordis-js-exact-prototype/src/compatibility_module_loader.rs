@@ -165,46 +165,62 @@ fn read_confined_module_source(
     path: &std::path::Path,
     package_root: &std::path::Path,
 ) -> Result<String, ModuleLoaderError> {
-    let canonical_root = std::fs::canonicalize(package_root).map_err(ModuleLoaderError::from_err)?;
+    let pkg_dir = cordis_bundle::ConfinedDir::open_root(package_root).map_err(|err| match err {
+        cordis_bundle::SafeFsError::Io { source, .. } => ModuleLoaderError::from_err(source),
+        other => ModuleLoaderError::type_error(format!(
+            "permission denied loading module \"{}\": {other}",
+            path.display()
+        )),
+    })?;
     let canonical_target = std::fs::canonicalize(path).map_err(ModuleLoaderError::from_err)?;
-    if !canonical_target.starts_with(&canonical_root) {
+    let Some(rel_path) =
+        cordis_permissions::confined_path_strip_prefix(&canonical_target, pkg_dir.root())
+    else {
         return Err(ModuleLoaderError::type_error(format!(
             "permission denied loading module \"{}\": escapes package root",
             path.display()
         )));
-    }
-    #[cfg(unix)]
-    let file = crate::permissions::open_confined_file_unix(&canonical_root, &canonical_target, false)
-        .map_err(ModuleLoaderError::from_err)?;
-    #[cfg(not(unix))]
-    let file =
-        crate::permissions::open_confined_file_non_unix(&canonical_root, &canonical_target, false)
-            .map_err(ModuleLoaderError::from_err)?;
-    let meta = file.metadata().map_err(ModuleLoaderError::from_err)?;
-    if !meta.is_file() {
+    };
+    let Some(raw_rel) = rel_path.to_str() else {
         return Err(ModuleLoaderError::type_error(format!(
-            "permission denied loading module \"{}\": target is not a regular file",
+            "permission denied loading module \"{}\": non-UTF-8 path",
             path.display()
         )));
-    }
-    if meta.len() > MAX_CONFINED_MODULE_BYTES as u64 {
-        return Err(ModuleLoaderError::type_error(format!(
-            "permission denied loading module \"{}\": exceeds size limit of {MAX_CONFINED_MODULE_BYTES} bytes",
+    };
+    let rel_norm = raw_rel.replace('\\', "/");
+    let rel = cordis_bundle::SafeRelPath::parse(&rel_norm).map_err(|err| {
+        ModuleLoaderError::type_error(format!(
+            "permission denied loading module \"{}\": {err}",
             path.display()
-        )));
-    }
-    use std::io::Read;
-    let mut buf = Vec::new();
-    file.take((MAX_CONFINED_MODULE_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(ModuleLoaderError::from_err)?;
-    if buf.len() > MAX_CONFINED_MODULE_BYTES {
-        return Err(ModuleLoaderError::type_error(format!(
-            "permission denied loading module \"{}\": exceeds size limit of {MAX_CONFINED_MODULE_BYTES} bytes",
-            path.display()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+        ))
+    })?;
+    pkg_dir
+        .read_file_utf8_bounded(&rel, MAX_CONFINED_MODULE_BYTES as u64)
+        .map_err(|err| match err {
+            cordis_bundle::SafeFsError::TooLarge { max_bytes, .. } => {
+                ModuleLoaderError::type_error(format!(
+                    "permission denied loading module \"{}\": exceeds size limit of {max_bytes} bytes",
+                    path.display()
+                ))
+            }
+            cordis_bundle::SafeFsError::NotRegularFile { .. } => ModuleLoaderError::type_error(
+                format!(
+                    "permission denied loading module \"{}\": target is not a regular file",
+                    path.display()
+                ),
+            ),
+            cordis_bundle::SafeFsError::SymlinkOrEscape { detail, .. } => {
+                ModuleLoaderError::type_error(format!(
+                    "permission denied loading module \"{}\": {detail}",
+                    path.display()
+                ))
+            }
+            cordis_bundle::SafeFsError::Io { source, .. } => ModuleLoaderError::from_err(source),
+            other => ModuleLoaderError::type_error(format!(
+                "permission denied loading module \"{}\": {other}",
+                path.display()
+            )),
+        })
 }
 
 impl CompatibilityModuleLoader {
@@ -228,11 +244,16 @@ impl CompatibilityModuleLoader {
             return Ok(());
         }
         if self.permission_guard.is_some() {
+            let is_top_level_host_preload = matches!(
+                referrer_base,
+                None | Some("" | "." | "-no-referrer-")
+            ) && self.host_wrappers.contains(base);
             if resolved.scheme() == "ext" || base == INTERNAL_BRIDGE_SPECIFIER {
                 let allowed_referrer = matches!(referrer_base, Some(HOST_SPECIFIER))
                     || referrer_base.is_some_and(|r| {
                         r.starts_with("ext:") || self.host_wrappers.contains(r)
-                    });
+                    })
+                    || (base == INTERNAL_BRIDGE_SPECIFIER && is_top_level_host_preload);
                 if !allowed_referrer {
                     return Err(ModuleLoaderError::type_error(format!(
                         "internal Cordis runtime module '{canonical}' cannot be imported directly in confined mode"
@@ -263,7 +284,7 @@ impl CompatibilityModuleLoader {
                 {
                     let allowed_referrer = referrer_base
                         .is_some_and(|r| self.host_wrappers.contains(r))
-                        || (referrer_base.is_none() && self.host_wrappers.contains(base));
+                        || is_top_level_host_preload;
                     if !allowed_referrer {
                         return Err(ModuleLoaderError::type_error(format!(
                             "internal Cordis host wrapper module '{canonical}' cannot be imported directly in confined mode"
@@ -296,7 +317,9 @@ impl CompatibilityModuleLoader {
         let Some((checker, package_root)) = &self.permission_guard else {
             return Ok(());
         };
-        if Self::is_builtin_virtual_module(module_specifier) {
+        if Self::is_builtin_virtual_module(module_specifier)
+            || self.host_wrappers.contains(module_specifier.as_str())
+        {
             return Ok(());
         }
         let check_result = if module_specifier.scheme() == "file" {
@@ -305,7 +328,7 @@ impl CompatibilityModuleLoader {
                 .is_some_and(|host| !host.is_empty() && !host.eq_ignore_ascii_case("localhost"))
             {
                 Err(cordis_permissions::PermissionError::Denied {
-                    plugin_id: checker.grant().plugin_id.clone(),
+                    plugin_id: checker.grant().plugin_id().to_owned(),
                     permission: "js:module-import".to_owned(),
                     resource: module_specifier.as_str().to_owned(),
                     reason: "remote file:// module URLs are not permitted".to_owned(),
@@ -314,7 +337,7 @@ impl CompatibilityModuleLoader {
                 match module_specifier.to_file_path() {
                     Ok(decoded_path) => checker.check_module_path(&decoded_path, package_root),
                     Err(()) => Err(cordis_permissions::PermissionError::Denied {
-                        plugin_id: checker.grant().plugin_id.clone(),
+                        plugin_id: checker.grant().plugin_id().to_owned(),
                         permission: "js:module-import".to_owned(),
                         resource: module_specifier.as_str().to_owned(),
                         reason: "malformed file:// module URL".to_owned(),

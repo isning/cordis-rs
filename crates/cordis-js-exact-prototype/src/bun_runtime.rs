@@ -25,9 +25,9 @@ use cordis_executor::{
 };
 use cordis_loader::{
     ManagedLoad,
+    package_catalog::PreparedTargetCatalog,
     plan::{EntryId, PluginEntry},
 };
-use cordis_package::PreparedTargetCatalog;
 use std::sync::{Arc, Mutex, Weak};
 use std::{
     cell::RefCell,

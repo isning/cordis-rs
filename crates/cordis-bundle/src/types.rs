@@ -169,7 +169,7 @@ impl SafeRelPath {
     }
 
     /// Iterates over the normal path segments.
-    pub fn segments(&self) -> impl Iterator<Item = &str> {
+    pub fn segments(&self) -> impl DoubleEndedIterator<Item = &str> {
         self.0.split('/')
     }
 }
@@ -401,11 +401,12 @@ impl HostCompatReq {
 
     /// Parses `host_version` as SemVer and checks whether it satisfies this requirement.
     pub fn matches_str(&self, host_version: &str) -> Result<bool, TypeValidationError> {
-        let parsed =
-            semver::Version::parse(host_version).map_err(|e| TypeValidationError::InvalidHostCompat {
+        let parsed = semver::Version::parse(host_version).map_err(|e| {
+            TypeValidationError::InvalidHostCompat {
                 value: host_version.to_owned(),
                 reason: format!("invalid host version: {e}"),
-            })?;
+            }
+        })?;
         Ok(self.req.matches(&parsed))
     }
 }

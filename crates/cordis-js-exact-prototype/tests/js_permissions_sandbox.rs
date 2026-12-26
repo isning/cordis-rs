@@ -56,7 +56,7 @@ fn package_json_auto_assembles_entitlements_and_falls_back_cleanly() {
     assert_eq!(loaded.plugin_id, "cordisjs.plugin-weather");
     assert_eq!(loaded.locales.as_deref(), Some("locales"));
     assert_eq!(loaded.permissions.required.len(), 1);
-    assert_eq!(loaded.permissions.required[0].domain, "net.connect");
+    assert_eq!(loaded.permissions.required[0].domain(), "net.connect");
 
     // 2. Plain package.json without cordis.permissions falls back to fail-closed empty permissions
     let bare_dir = unique_temp_dir("bare_pkg");
@@ -117,6 +117,30 @@ fn package_json_auto_assembles_entitlements_and_falls_back_cleanly() {
         mismatch_err.to_string().contains("does not match"),
         "unexpected mismatch error: {mismatch_err}"
     );
+
+    // 5. Companion-only cordis.plugin.json (no package.json) + safe/unsafe locales validation
+    let only_comp_dir = unique_temp_dir("companion_only");
+    std::fs::write(
+        only_comp_dir.join("cordis.plugin.json"),
+        r#"{
+  "plugin_id": "demo.companion-only",
+  "locales": "locales",
+  "permissions": { "schema_version": 1, "required": [] }
+}"#,
+    )
+    .unwrap();
+    let only_comp = load_js_package_entitlements(&only_comp_dir).expect("companion-only manifest");
+    assert_eq!(only_comp.plugin_id, "demo.companion-only");
+    assert_eq!(only_comp.locales.as_deref(), Some("locales"));
+
+    #[cfg(unix)]
+    {
+        let outside_locales = unique_temp_dir("outside_locales");
+        std::os::unix::fs::symlink(&outside_locales, only_comp_dir.join("locales")).unwrap();
+        let sym_err = load_js_package_entitlements(&only_comp_dir)
+            .expect_err("symlinked locales dir must fail closed");
+        assert!(sym_err.to_string().contains("locales"));
+    }
 }
 
 #[tokio::test]
@@ -479,12 +503,7 @@ async fn confined_import_cordis_and_start_confined_package_work_without_global_l
   "cordis": {
     "permissions": {
       "schema_version": 1,
-      "required": [
-        { "domain": "service.provide", "targets": ["*"], "reason": "Provide plugin service" },
-        { "domain": "service.call", "targets": ["*"], "reason": "Call plugin service" },
-        { "domain": "event.emit", "targets": ["*"], "reason": "Emit plugin events" },
-        { "domain": "event.subscribe", "targets": ["*"], "reason": "Subscribe plugin events" }
-      ]
+      "required": []
     }
   }
 }"#;
@@ -596,8 +615,8 @@ globalThis.__cordisImportOk = JSON.stringify({
         .unwrap()
         .to_string();
     let guest_config = V8GuestConfig::package_module_plugin(
-        domain,
-        V8PackageModulePlugin::new(root_url, manifest, entry_source),
+        domain.clone(),
+        V8PackageModulePlugin::new(root_url.clone(), manifest, entry_source),
     );
     let base = ForeignPlugin::new("demo-confined-cordis", Arc::clone(&executor));
     let definition = Plugin::prepare(&base, guest_config).unwrap();
@@ -611,6 +630,22 @@ globalThis.__cordisImportOk = JSON.stringify({
         .expect("confined package plugin must activate cleanly");
     assert_eq!(fiber.state(), FiberState::Active);
     fiber.dispose().await.expect("dispose confined fiber");
+
+    // 3. Confined filesystem package activation via ConfinedDir (`from_filesystem_package`)
+    let fs_guest_config = V8GuestConfig::package_module_plugin(
+        domain,
+        V8PackageModulePlugin::from_filesystem_package(root_url),
+    );
+    let fs_base = ForeignPlugin::new("demo-confined-fs-pkg", Arc::clone(&executor));
+    let fs_def = Plugin::prepare(&fs_base, fs_guest_config).unwrap();
+    let fs_plugin = fs_base.with_inject(fs_def.executor_definition().inject());
+    let fs_prepared = PreparedPlugin::from_input(fs_plugin, fs_def);
+    let fs_fiber = host_ctx
+        .spawn(fs_prepared)
+        .await
+        .expect("confined filesystem package plugin must activate cleanly");
+    assert_eq!(fs_fiber.state(), FiberState::Active);
+    fs_fiber.dispose().await.expect("dispose confined fs fiber");
     executor.shutdown().await.expect("shutdown confined actor");
 }
 
@@ -699,7 +734,7 @@ try {
   out.provideBlocked = String(e).includes('permission denied');
 }
 try {
-  ctx.on('demo/event', () => {});
+  ctx.on('r5.event', () => {});
   out.subscribeBlocked = false;
 } catch (e) {
   out.subscribeBlocked = String(e).includes('permission denied');
