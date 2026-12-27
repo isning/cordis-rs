@@ -588,7 +588,7 @@ impl RuntimeDomainShutdown {
         if !matches!(membership.phase, RuntimeDomainPhase::Open) {
             return None;
         }
-        membership.members += 1;
+        membership.members = membership.members.checked_add(1)?;
         Some(RuntimeDomainMemberLease {
             state: Some(Arc::clone(&self.state)),
         })

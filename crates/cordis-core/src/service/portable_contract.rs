@@ -502,7 +502,10 @@ impl PortableWaitGraph {
             // Edge recording is unconditional so dynamically mounted Serialized
             // domains still observe in-flight transitive wait chains.
             for target in slice {
-                *edges.entry((origin_id, target.id())).or_default() += 1;
+                let count = edges.entry((origin_id, target.id())).or_default();
+                *count = count
+                    .checked_add(1)
+                    .expect("PortableWaitGraph edge refcount overflow");
             }
         }
         Ok(PortableWait {
@@ -552,7 +555,9 @@ impl Drop for PortableWait {
         for target in slice {
             let key = (self.origin.id(), target.id());
             let count = edges.get_mut(&key).expect("wait owns one graph edge");
-            *count -= 1;
+            *count = count
+                .checked_sub(1)
+                .expect("PortableWaitGraph edge refcount underflow");
             if *count == 0 {
                 edges.remove(&key);
             }

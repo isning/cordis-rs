@@ -1467,18 +1467,18 @@ impl Context {
         let mut node = self.intercept.as_deref();
         while let Some(current) = node {
             if current.name == S::NAME {
-                configured.push(current.configured.clone());
+                if !current.configured.matches::<S>() {
+                    return Err(crate::service::ConfigResolutionError::ContractMismatch {
+                        service: S::NAME,
+                    });
+                }
+                configured.push(&current.configured);
             }
             node = current.outer.as_deref();
         }
         configured.reverse();
 
-        if configured.iter().any(|layer| !layer.matches::<S>()) {
-            return Err(crate::service::ConfigResolutionError::ContractMismatch {
-                service: S::NAME,
-            });
-        }
-        let layers = configured.iter().map(|layer| {
+        let layers = configured.into_iter().map(|layer| {
             layer
                 .downcast_ref::<S::Layer>()
                 .expect("matching Service contracts retain their declared Layer type")

@@ -176,6 +176,12 @@ pub mod __internal {
     pub fn detach_executor_cleanup(work: impl std::future::Future<Output = ()> + Send + 'static) {
         crate::runtime::RuntimeBinding::shared_unattached().detach_cleanup(work);
     }
+
+    /// Extract a UTF-8-bounded (`<= 4096` byte) diagnostic from a caught panic
+    /// payload and destroy the payload under an isolated unwind boundary.
+    pub fn consume_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+        crate::contained::consume_panic_payload(payload, "non-string panic payload")
+    }
     pub use crate::fiber::{RetainedSpawnOutcome, spawn_prepared_retaining_initial_failure};
     use crate::logger::Logger;
     pub use crate::mixin::{ForeignMixinError, ForeignMixinProjection, ForeignMixinRegistration};

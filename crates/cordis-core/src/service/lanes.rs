@@ -125,7 +125,7 @@ impl crate::gated::PublishStep for PortableInvocationAdmission<'_> {
             .get_slot(self.key, self.name.as_str())
             .filter(|slot| {
                 (ServiceStore::visible(slot)
-                    || Weak::ptr_eq(&slot.owner, &Arc::downgrade(self.consumer)))
+                    || std::ptr::eq(slot.owner.as_ptr(), Arc::as_ptr(self.consumer)))
                     && slot.occurrence_id == *self.occurrence
                     && slot.generation == *self.provider_generation
             })
@@ -1400,7 +1400,7 @@ impl Context {
             if value.validate().is_err() {
                 return Err(MultiLanePublishError::StaleExecutorLocalValue { service: name });
             }
-            if !Weak::ptr_eq(&value.owner, &Arc::downgrade(&fiber))
+            if !std::ptr::eq(value.owner.as_ptr(), Arc::as_ptr(&fiber))
                 || value.owner_generation != slot_generation
             {
                 return Err(MultiLanePublishError::ExecutorLocalValueGenerationMismatch {

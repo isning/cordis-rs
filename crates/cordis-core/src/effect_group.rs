@@ -103,25 +103,55 @@ struct GroupInner {
     strategy: EffectGroupStrategy,
     owner: Weak<crate::fiber::Fiber>,
     generation: crate::fiber::GenerationId,
+    runtime_binding: Arc<crate::runtime::RuntimeBinding>,
     state: Mutex<GroupState>,
     terminal: AtomicBool,
     done: tokio::sync::Notify,
 }
 
 impl GroupInner {
-    async fn drain(self: Arc<Self>) -> bool {
+    fn ensure_drain_started(self: &Arc<Self>) {
+        let owner = self.owner.upgrade();
         let work = {
-            let owner = self.owner.upgrade();
             let _gate = owner
                 .as_ref()
                 .map(|fiber| fiber.service_mutation_gate.lock());
             let mut state = self.state.lock();
             if !state.open {
-                return false;
+                return;
             }
             state.open = false;
+            if state.work.is_empty() {
+                state.report = Some(EffectGroupReport::default());
+                self.terminal.store(true, Ordering::Release);
+                self.done.notify_waiters();
+                return;
+            }
             std::mem::take(&mut state.work)
         };
+
+        let group = Arc::clone(self);
+        let captured = crate::fiber::capture_settle_attribution();
+        drop(self.runtime_binding.spawn_completion(async move {
+            crate::fiber::with_settle_attribution(captured, async move {
+                match owner {
+                    Some(owner) => {
+                        crate::fiber::with_drain_joined_attribution(
+                            owner,
+                            group.run_drain_work(work),
+                        )
+                        .await;
+                    }
+                    None => {
+                        group.run_drain_work(work).await;
+                    }
+                }
+            })
+            .await;
+        }));
+    }
+
+    async fn run_drain_work(&self, work: BTreeMap<u64, Cleanup>) {
         let work = work.into_values().rev();
 
         let mut failures = Vec::new();
@@ -154,7 +184,6 @@ impl GroupInner {
         self.state.lock().report = Some(EffectGroupReport { failures });
         self.terminal.store(true, Ordering::Release);
         self.done.notify_waiters();
-        true
     }
 
     async fn wait_report(&self) -> EffectGroupReport {
@@ -235,7 +264,7 @@ impl EffectGroup {
         generation: &crate::fiber::GenerationId,
         child: &crate::FiberHandle,
     ) -> Result<(), EffectGroupRegistrationError> {
-        if !Weak::ptr_eq(&self.inner.owner, &Arc::downgrade(owner))
+        if !std::ptr::eq(self.inner.owner.as_ptr(), Arc::as_ptr(owner))
             || &self.inner.generation != generation
         {
             return Err(EffectGroupRegistrationError::Closed);
@@ -256,7 +285,10 @@ impl EffectGroup {
             drop(state);
             return Err((EffectGroupRegistrationError::Closed, cleanup));
         }
-        state.sequence += 1;
+        state.sequence = state
+            .sequence
+            .checked_add(1)
+            .expect("EffectGroup sequence counter overflow");
         let token = state.sequence;
         state.work.insert(token, cleanup);
         Ok(EffectGroupRegistration {
@@ -268,14 +300,13 @@ impl EffectGroup {
     /// Close the group now, or join terminal cleanup already claimed by the
     /// owning generation. Every caller observes the same immutable report.
     pub async fn close(&self) -> EffectGroupReport {
+        self.inner.ensure_drain_started();
+        let report = self.inner.wait_report().await;
         let registration = self.outer.lock().take();
         if let Some(registration) = registration {
-            let disposed = registration.dispose().await;
-            if !matches!(disposed, Ok(true)) {
-                let _ = self.inner.clone().drain().await;
-            }
+            let _ = registration.disarm();
         }
-        self.inner.wait_report().await
+        report
     }
 }
 
@@ -301,6 +332,7 @@ impl Context {
             strategy,
             owner: Arc::downgrade(self.fiber()),
             generation,
+            runtime_binding: Arc::clone(&self.root.runtime),
             state: Mutex::new(GroupState {
                 open: true,
                 sequence: 0,
@@ -338,9 +370,7 @@ fn register_outer(
 ) -> Result<EffectRegistration, EffectRegistrationError> {
     let generation = group.generation.clone();
     let cleanup = normalized_async_cleanup(move || async move {
-        if !group.clone().drain().await {
-            return Ok(());
-        }
+        group.ensure_drain_started();
         let report = group.wait_report().await;
         if report.failures().is_empty() {
             Ok(())
@@ -356,4 +386,129 @@ fn register_outer(
         }
     });
     context.register_cleanup_generation(&generation, cleanup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EffectGroupRegistrationError, EffectGroupStrategy};
+    use crate::test_harness as harness;
+    use crate::{Context, FiberState, Plugin, PreparedPlugin};
+    use harness::cordis_test;
+    use std::convert::Infallible;
+    use std::sync::Arc;
+
+    struct DummyChild;
+
+    impl Plugin for DummyChild {
+        type Config = ();
+        type Input = ();
+        type PrepareError = Infallible;
+        type ApplyError = Infallible;
+
+        fn prepare(&self, (): ()) -> Result<(), Infallible> {
+            Ok(())
+        }
+
+        async fn apply(&self, _ctx: Context, _: &()) -> Result<(), Infallible> {
+            Ok(())
+        }
+    }
+
+    struct RegisterChildCase {
+        name: &'static str,
+        mismatch_owner: bool,
+        close_group_first: bool,
+        expect_admitted: bool,
+        expected_child_state_after_close: FiberState,
+    }
+
+    cordis_test! {
+        async fn register_child_while_gated_enforces_exact_owner_and_open_group_table() {
+            const CASES: &[RegisterChildCase] = &[
+                RegisterChildCase {
+                    name: "matching_owner_and_generation_disposes_child_on_group_close",
+                    mismatch_owner: false,
+                    close_group_first: false,
+                    expect_admitted: true,
+                    expected_child_state_after_close: FiberState::Disposed,
+                },
+                RegisterChildCase {
+                    name: "mismatched_owner_pointer_refuses_closed_without_admitting_child",
+                    mismatch_owner: true,
+                    close_group_first: false,
+                    expect_admitted: false,
+                    expected_child_state_after_close: FiberState::Active,
+                },
+                RegisterChildCase {
+                    name: "closed_group_refuses_matching_owner_without_admitting_child",
+                    mismatch_owner: false,
+                    close_group_first: true,
+                    expect_admitted: false,
+                    expected_child_state_after_close: FiberState::Active,
+                },
+            ];
+
+            let mut failures = Vec::new();
+            for case in CASES {
+                let root = Context::new();
+                let other_root = Context::new();
+                let group = root
+                    .experimental_effect_group(EffectGroupStrategy::SequentialLifo)
+                    .unwrap();
+                let child = root
+                    .spawn(PreparedPlugin::from_input(DummyChild, ()))
+                    .await
+                    .unwrap();
+
+                if case.close_group_first {
+                    assert!(group.close().await.failures().is_empty());
+                }
+
+                let candidate_owner = if case.mismatch_owner {
+                    Arc::clone(other_root.fiber())
+                } else {
+                    Arc::clone(root.fiber())
+                };
+                let generation = root.fiber().capture_generation().unwrap();
+
+                let res = {
+                    let _gate = candidate_owner.service_mutation_gate.lock();
+                    group.register_child_while_gated(&candidate_owner, &generation, &child)
+                };
+
+                if res.is_ok() != case.expect_admitted {
+                    failures.push(format!(
+                        "[{}] expected admitted={}, got {res:?}",
+                        case.name, case.expect_admitted
+                    ));
+                }
+                if !case.expect_admitted && res != Err(EffectGroupRegistrationError::Closed) {
+                    failures.push(format!(
+                        "[{}] expected Closed error, got {res:?}",
+                        case.name
+                    ));
+                }
+
+                assert!(group.close().await.failures().is_empty());
+                if child.state() != case.expected_child_state_after_close {
+                    failures.push(format!(
+                        "[{}] expected child state {:?}, got {:?}",
+                        case.name,
+                        case.expected_child_state_after_close,
+                        child.state()
+                    ));
+                }
+                if child.state() == FiberState::Active {
+                    child.dispose().await.unwrap();
+                }
+            }
+
+            assert!(
+                failures.is_empty(),
+                "RegisterChildCase failures ({}):\n{}",
+                failures.len(),
+                failures.join("\n")
+            );
+        }
+    }
 }

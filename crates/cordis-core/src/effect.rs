@@ -317,7 +317,6 @@ pub(crate) fn report_cleanup_failure(
     crate::contained::report_text(logger, format!("cordis: effect cleanup {failure}"));
 }
 
-
 /// Race-free disposable-slot reclaimer for `.once()` listeners and update hooks (`AP-64`).
 #[derive(Default)]
 pub(crate) struct OnceDisposableSlot {
@@ -393,7 +392,10 @@ impl DisposableList {
 
     /// Commit one cleanup obligation; returns its exact claim token.
     pub(crate) fn push(&mut self, cleanup: Cleanup) -> DisposableToken {
-        self.sn += 1;
+        self.sn = self
+            .sn
+            .checked_add(1)
+            .expect("DisposableList sequence counter overflow");
         let sn = self.sn;
         self.map.insert(sn, cleanup);
         DisposableToken(sn)
@@ -680,10 +682,12 @@ impl Context {
     /// drain (LIFO) or early by the returned [`EffectRegistration`]. A
     /// cleanup with nothing to await belongs on
     /// [`Context::effect_sync`] instead. Framework-owned execution starts on
-    /// Cordis's process-wide completion runtime, so Tokio time/IO primitives
-    /// created by the cleanup bind there and are independent of the caller's
-    /// runtime lifetime. Runtime-bound resources captured before cleanup
-    /// execution remain tied to the external runtime that created them.
+    /// this Runtime's completion runtime (the explicit handle configured on
+    /// [`RootConfig`](crate::RootConfig) or the Root-bound fallback completion
+    /// runtime), so Tokio time/IO primitives created by the cleanup bind there
+    /// and are independent of the caller's ephemeral runtime lifetime.
+    /// Runtime-bound resources captured before cleanup execution remain tied
+    /// to the external runtime that created them.
     ///
     /// Fails with [`EffectRegistrationError::InactiveContext`] when the
     /// generation is closed (stable Pending or Failed, draining, or
@@ -736,8 +740,9 @@ impl Context {
         // the gated seam can only refuse on admission — map it onto the
         // operation's one variant
         let completion = cleanup.completion_receipt();
-        let (token, ()) = crate::gated::push_gated(self.fiber(), cleanup, &mut crate::gated::NoPublish)
-            .map_err(|_| EffectRegistrationError::InactiveContext)?;
+        let (token, ()) =
+            crate::gated::push_gated(self.fiber(), cleanup, &mut crate::gated::NoPublish)
+                .map_err(|_| EffectRegistrationError::InactiveContext)?;
         Ok(EffectRegistration {
             token,
             owner: Arc::downgrade(self.fiber()),
@@ -1143,12 +1148,23 @@ impl<T: Clone + Send + Sync + 'static> CoalescedCallerDriven<T> {
                 std::sync::Arc::new(move |payload, report| {
                     let mut inner = orphaned.inner.lock();
                     if inner.failure_delivered {
+                        drop(inner);
+                        let _ = crate::contained::consume_panic_payload(
+                            payload,
+                            "non-string panic payload",
+                        );
                         return;
                     }
                     if inner.observers == 0 {
                         drop(inner);
                         match report {
-                            Some(report) => report.report(&payload),
+                            Some(report) => {
+                                report.report(&payload);
+                                let _ = crate::contained::consume_panic_payload(
+                                    payload,
+                                    "non-string panic payload",
+                                );
+                            }
                             None => std::panic::resume_unwind(payload),
                         }
                     } else {
@@ -1174,7 +1190,11 @@ impl<T: Clone + Send + Sync + 'static> CoalescedCallerDriven<T> {
             delivered: false,
         };
         if register {
-            self.state.inner.lock().observers += 1;
+            let mut inner = self.state.inner.lock();
+            inner.observers = inner
+                .observers
+                .checked_add(1)
+                .expect("CoalescedCallerDriven observer count overflow");
         }
         loop {
             let changed = self.state.changed.notified();
@@ -1209,16 +1229,17 @@ impl<T> Drop for CoalescedObserver<T> {
             return;
         }
         let mut inner = self.state.inner.lock();
-        inner.observers -= 1;
+        inner.observers = inner
+            .observers
+            .checked_sub(1)
+            .expect("CoalescedCallerDriven observer count underflow");
         if self.delivered {
             inner.failure_delivered = true;
             let orphan = inner.orphan.take();
             drop(inner);
             if let Some((payload, _report)) = orphan {
-                let _ = crate::contained::consume_panic_payload(
-                    payload,
-                    "non-string panic payload",
-                );
+                let _ =
+                    crate::contained::consume_panic_payload(payload, "non-string panic payload");
             }
             return;
         }
@@ -1248,8 +1269,8 @@ impl<T> Drop for CoalescedObserver<T> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CallerDriven, DisposableList, EffectFailureKind, EffectTestCompletionHook,
-        execute_cleanup, normalized_async_cleanup, sync_cleanup,
+        CallerDriven, DisposableList, EffectFailureKind, EffectTestCompletionHook, execute_cleanup,
+        normalized_async_cleanup, sync_cleanup,
     };
     use std::future::Future;
     use std::pin::Pin;
@@ -1374,11 +1395,15 @@ mod tests {
         let (prefix_tx, prefix_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let mut owner = Box::pin(CallerDriven::new(crate::runtime::RuntimeBinding::new(None), None, async move {
-            prefix_tx.send(std::thread::current().id()).unwrap();
-            let _ = release_rx.await;
-            done_tx.send(()).unwrap();
-        }));
+        let mut owner = Box::pin(CallerDriven::new(
+            crate::runtime::RuntimeBinding::new(None),
+            None,
+            async move {
+                prefix_tx.send(std::thread::current().id()).unwrap();
+                let _ = release_rx.await;
+                done_tx.send(()).unwrap();
+            },
+        ));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
 
         assert!(owner.as_mut().poll(&mut cx).is_pending());
@@ -1399,10 +1424,14 @@ mod tests {
     #[test]
     fn caller_driven_relays_an_owner_panic_after_first_pending() {
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let mut owner = Box::pin(CallerDriven::new(crate::runtime::RuntimeBinding::new(None), None, async move {
-            let _ = release_rx.await;
-            std::panic::panic_any("caller-driven owner probe");
-        }));
+        let mut owner = Box::pin(CallerDriven::new(
+            crate::runtime::RuntimeBinding::new(None),
+            None,
+            async move {
+                let _ = release_rx.await;
+                std::panic::panic_any("caller-driven owner probe");
+            },
+        ));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(owner.as_mut().poll(&mut cx).is_pending());
         release_tx.send(()).unwrap();
@@ -1436,10 +1465,14 @@ mod tests {
             context: "caller gone".to_owned(),
         };
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let mut owner = Box::pin(CallerDriven::new(crate::runtime::RuntimeBinding::new(None), Some(report), async move {
-            let _ = release_rx.await;
-            std::panic::panic_any("orphaned owner probe");
-        }));
+        let mut owner = Box::pin(CallerDriven::new(
+            crate::runtime::RuntimeBinding::new(None),
+            Some(report),
+            async move {
+                let _ = release_rx.await;
+                std::panic::panic_any("orphaned owner probe");
+            },
+        ));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(owner.as_mut().poll(&mut cx).is_pending());
         drop(owner);
@@ -1484,11 +1517,7 @@ mod tests {
         .await
         .unwrap();
         let second_owner = owner.clone();
-        let second = tokio::spawn(async move {
-            second_owner
-                .observe()
-                .await
-        });
+        let second = tokio::spawn(async move { second_owner.observe().await });
         release.send(()).unwrap();
         let canonical = tokio::time::timeout(std::time::Duration::from_secs(2), first)
             .await
@@ -1584,11 +1613,7 @@ mod tests {
         .await
         .unwrap();
         let second_owner = owner.clone();
-        let second = tokio::spawn(async move {
-            second_owner
-                .observe()
-                .await
-        });
+        let second = tokio::spawn(async move { second_owner.observe().await });
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while owner.observer_count() != 1 {
                 tokio::task::yield_now().await;
@@ -1639,11 +1664,7 @@ mod tests {
         .await
         .unwrap();
         let observer_owner = owner.clone();
-        let observer = tokio::spawn(async move {
-            observer_owner
-                .observe()
-                .await
-        });
+        let observer = tokio::spawn(async move { observer_owner.observe().await });
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while owner.observer_count() != 1 {
                 tokio::task::yield_now().await;
@@ -1670,7 +1691,11 @@ mod tests {
     #[test]
     fn caller_driven_prefix_panic_unwinds_inline_without_handoff() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut owner = Box::pin(CallerDriven::new(crate::runtime::RuntimeBinding::new(None), None, PollPanic(tx)));
+        let mut owner = Box::pin(CallerDriven::new(
+            crate::runtime::RuntimeBinding::new(None),
+            None,
+            PollPanic(tx),
+        ));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             owner.as_mut().poll(&mut cx)

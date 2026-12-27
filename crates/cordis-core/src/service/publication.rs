@@ -268,7 +268,7 @@ impl crate::context::ForeignContextCapability {
         if value.validate().is_err() {
             return Err(ExecutorLocalPublishError::StaleValue { service: name });
         }
-        if !Weak::ptr_eq(&value.owner, &Arc::downgrade(&owner))
+        if !std::ptr::eq(value.owner.as_ptr(), Arc::as_ptr(&owner))
             || value.owner_generation != generation
         {
             return Err(ExecutorLocalPublishError::ValueGenerationMismatch { service: name });
@@ -380,7 +380,7 @@ impl crate::context::ForeignContextCapability {
         if value.validate().is_err() {
             return Err(ExecutorLocalSetError::StaleValue { service: name });
         }
-        if !Weak::ptr_eq(&value.owner, &Arc::downgrade(&owner))
+        if !std::ptr::eq(value.owner.as_ptr(), Arc::as_ptr(&owner))
             || value.owner_generation != generation
         {
             return Err(ExecutorLocalSetError::ValueGenerationMismatch { service: name });

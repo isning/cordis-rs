@@ -641,7 +641,7 @@ impl ServiceStore {
             }
         }
         let Some(slot) = state.get_slot(key, name.as_str()).filter(|slot| {
-            Self::visible(slot) || Weak::ptr_eq(&slot.owner, &Arc::downgrade(&consumer))
+            Self::visible(slot) || std::ptr::eq(slot.owner.as_ptr(), Arc::as_ptr(&consumer))
         }) else {
             return Err(match expected {
                 Some(_) => PortableServiceError::StaleOccurrence {
@@ -721,7 +721,7 @@ impl ServiceStore {
                 service: name.clone(),
             });
         };
-        if !Weak::ptr_eq(&slot.owner, &Arc::downgrade(owner)) {
+        if !std::ptr::eq(slot.owner.as_ptr(), Arc::as_ptr(owner)) {
             return Err(ExecutorLocalSetError::ForeignProvider {
                 service: name.clone(),
             });
@@ -1178,16 +1178,16 @@ impl ServiceStore {
     /// inverted index.
     pub(crate) fn slots_owned_by(&self, fiber: &Arc<Fiber>) -> Vec<(String, RealmKey)> {
         let state = self.state.read();
-        let owner_ptr = Arc::as_ptr(fiber) as usize;
-        let owner_weak = Arc::downgrade(fiber);
-        let Some(entries) = state.slots_by_fiber.get(&owner_ptr) else {
+        let owner_ptr = Arc::as_ptr(fiber);
+        let Some(entries) = state.slots_by_fiber.get(&(owner_ptr as usize)) else {
             return Vec::new();
         };
         entries
             .iter()
             .filter_map(|(key, name)| {
                 let slot = state.get_slot(*key, name.as_str())?;
-                Weak::ptr_eq(&slot.owner, &owner_weak).then(|| (name.as_str().to_owned(), *key))
+                std::ptr::eq(slot.owner.as_ptr(), owner_ptr)
+                    .then(|| (name.as_str().to_owned(), *key))
             })
             .collect()
     }
@@ -1216,17 +1216,16 @@ impl ServiceStore {
         );
 
         let state = self.state.write();
-        let owner_ptr = Arc::as_ptr(fiber) as usize;
-        let owner_weak = Arc::downgrade(fiber);
+        let owner_ptr = Arc::as_ptr(fiber);
         let visibility = state
             .slots_by_fiber
-            .get(&owner_ptr)
+            .get(&(owner_ptr as usize))
             .map(|entries| {
                 entries
                     .iter()
                     .filter_map(|(key, name)| {
                         let slot = state.get_slot(*key, name.as_str())?;
-                        Weak::ptr_eq(&slot.owner, &owner_weak).then(|| {
+                        std::ptr::eq(slot.owner.as_ptr(), owner_ptr).then(|| {
                             ServiceVisibilityOccurrence {
                                 service: name.as_str().to_owned(),
                                 realm: *key,

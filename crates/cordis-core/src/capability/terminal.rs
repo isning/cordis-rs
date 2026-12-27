@@ -89,7 +89,7 @@ impl TerminalOccurrence {
         if state.retained.is_some() {
             return;
         }
-        state.contenders += 1;
+        state.contenders = state.contenders.saturating_add(1);
         state.winner.get_or_insert(contender);
     }
 
@@ -101,7 +101,7 @@ impl TerminalOccurrence {
         state.finalizer_started = true;
         if state.winner.is_none() {
             state.winner = Some(default);
-            state.contenders += 1;
+            state.contenders = state.contenders.saturating_add(1);
         }
         true
     }

@@ -24,6 +24,8 @@
 mod era;
 mod inertia;
 mod settle_ctx;
+#[cfg(feature = "experimental-foreign")]
+pub(crate) use settle_ctx::drain_joined as with_drain_joined_attribution;
 pub(crate) use settle_ctx::{
     capture_attribution as capture_settle_attribution, with_attribution as with_settle_attribution,
 };
