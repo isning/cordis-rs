@@ -20,11 +20,11 @@ use serde::{Deserialize, Serialize};
 
 /// Standalone `cordis.plugin.json` source manifest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginManifestFile {
     /// Canonical plugin ID.
     pub plugin_id: String,
-    /// Plugin SemVer version.
-    #[serde(default = "default_version")]
+    /// Plugin SemVer version (required).
     pub version: String,
     /// Optional confined relative locales directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -32,10 +32,6 @@ pub struct PluginManifestFile {
     /// Declarative sandbox permissions.
     #[serde(default)]
     pub permissions: PermissionEntitlements,
-}
-
-fn default_version() -> String {
-    "0.1.0".to_owned()
 }
 
 /// Unified loaded manifest input (either `cordis.plugin.json` or `cordis.bundle.json`).

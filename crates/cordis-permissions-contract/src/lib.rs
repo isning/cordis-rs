@@ -1563,8 +1563,11 @@ pub fn sanitize_localized_display(raw: &str) -> String {
 /// Typed permission identifier (built-in such as `net:https`, `fs:read`,
 /// `sys:exec:/usr/bin/git`, or custom `<namespace>:<action>`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(try_from = "String")
+)]
 pub struct PermissionId(String);
 
 impl PermissionId {
@@ -1572,18 +1575,14 @@ impl PermissionId {
     /// bytes, control characters, and Unicode bidirectional overrides.
     pub fn new(raw: impl Into<String>) -> Result<Self, &'static str> {
         let s = raw.into();
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            return Err("permission id must not be empty");
-        }
-        if trimmed.contains('\0')
-            || trimmed
-                .chars()
-                .any(|c| c.is_control() || is_bidi_control(c))
-        {
+        if s.chars().any(|c| c.is_control() || is_bidi_control(c)) {
             return Err(
                 "permission id must not contain NUL, control characters, or Bidi overrides",
             );
+        }
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Err("permission id must not be empty");
         }
         if trimmed.len() == s.len() {
             Ok(Self(s))
@@ -1602,6 +1601,14 @@ impl PermissionId {
     #[must_use]
     pub fn into_inner(self) -> String {
         self.0
+    }
+}
+
+impl TryFrom<String> for PermissionId {
+    type Error = &'static str;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::new(raw)
     }
 }
 
@@ -1662,7 +1669,11 @@ impl FsAccessMode {
 /// Strongly typed filesystem scope rule pairing an [`FsAccessMode`] with a
 /// host filesystem root [`PathBuf`].
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct FsScopeRule {
     /// Granted access mode (`Read` or `Write`).
     pub mode: FsAccessMode,
@@ -1716,9 +1727,24 @@ impl ContainerDirKind {
     }
 }
 
-/// Scoped container directories always owned by a plugin instance.
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+struct RawContainerDirs {
+    data_dir: PathBuf,
+    cache_dir: PathBuf,
+    tmp_dir: PathBuf,
+}
+
+/// Scoped container directories owned by a plugin instance.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(try_from = "RawContainerDirs")
+)]
 pub struct ContainerDirs {
     /// Persistent plugin data directory.
     pub data_dir: PathBuf,
@@ -1729,17 +1755,33 @@ pub struct ContainerDirs {
 }
 
 impl ContainerDirs {
-    /// Constructs a [`ContainerDirs`] bundle from explicit paths.
-    pub fn new(
+    /// Constructs a validated [`ContainerDirs`] bundle, rejecting empty or relative paths.
+    pub fn try_new(
         data_dir: impl Into<PathBuf>,
         cache_dir: impl Into<PathBuf>,
         tmp_dir: impl Into<PathBuf>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, &'static str> {
+        let dirs = Self {
             data_dir: data_dir.into(),
             cache_dir: cache_dir.into(),
             tmp_dir: tmp_dir.into(),
+        };
+        dirs.validate()?;
+        Ok(dirs)
+    }
+
+    /// Validates that `data_dir`, `cache_dir`, and `tmp_dir` are non-empty absolute paths.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.data_dir.is_absolute() {
+            return Err("container data_dir must be a non-empty absolute path");
         }
+        if !self.cache_dir.is_absolute() {
+            return Err("container cache_dir must be a non-empty absolute path");
+        }
+        if !self.tmp_dir.is_absolute() {
+            return Err("container tmp_dir must be a non-empty absolute path");
+        }
+        Ok(())
     }
 
     /// Returns the path corresponding to `kind`.
@@ -1750,6 +1792,14 @@ impl ContainerDirs {
             ContainerDirKind::Cache => &self.cache_dir,
             ContainerDirKind::Tmp => &self.tmp_dir,
         }
+    }
+}
+
+impl TryFrom<RawContainerDirs> for ContainerDirs {
+    type Error = &'static str;
+
+    fn try_from(raw: RawContainerDirs) -> Result<Self, Self::Error> {
+        Self::try_new(raw.data_dir, raw.cache_dir, raw.tmp_dir)
     }
 }
 
@@ -1778,44 +1828,57 @@ impl Default for LocalizedText {
     }
 }
 
+fn bcp47_subtags(tag: &str) -> impl Iterator<Item = &str> {
+    tag.trim().split(['-', '_']).filter(|s| !s.is_empty())
+}
+
+fn bcp47_match_rank(candidate: &str, requested: &str) -> u8 {
+    let mut cand_iter = bcp47_subtags(candidate);
+    let Some(cand_primary) = cand_iter.next() else {
+        return 0;
+    };
+    let mut req_iter = bcp47_subtags(requested);
+    if let Some(req_primary) = req_iter.next()
+        && cand_primary.eq_ignore_ascii_case(req_primary)
+    {
+        loop {
+            match (cand_iter.next(), req_iter.next()) {
+                (None, None) => return 3,
+                (Some(cs), Some(rs)) if cs.eq_ignore_ascii_case(rs) => continue,
+                _ => return 2,
+            }
+        }
+    }
+    if cand_primary.eq_ignore_ascii_case("en") {
+        1
+    } else {
+        0
+    }
+}
+
 impl LocalizedText {
-    /// Resolves the best-matching localized string for `locale` (case-insensitive
-    /// exact BCP 47 match -> language prefix match -> `"en"` -> first entry) and
-    /// sanitizes it with [`sanitize_localized_display`].
+    /// Resolves the best-matching localized string for `locale` in a single pass
+    /// with zero intermediate `String` allocations (case-insensitive exact BCP 47
+    /// subtag match -> primary language subtag match -> `"en"` fallback -> first
+    /// entry) and sanitizes it with [`sanitize_localized_display`].
     #[must_use]
     pub fn resolve(&self, locale: &str) -> String {
         match self {
             Self::Plain(s) => sanitize_localized_display(s),
             Self::Map(map) => {
-                if map.is_empty() {
-                    return String::new();
-                }
-                let req_norm = locale.trim().replace('_', "-").to_ascii_lowercase();
-                if !req_norm.is_empty() {
-                    if let Some((_, v)) = map
-                        .iter()
-                        .find(|(k, _)| k.trim().replace('_', "-").eq_ignore_ascii_case(&req_norm))
-                    {
-                        return sanitize_localized_display(v);
-                    }
-                    let primary = req_norm.split('-').next().unwrap_or(&req_norm);
-                    if let Some((_, v)) = map.iter().find(|(k, _)| {
-                        let kn = k.trim().replace('_', "-").to_ascii_lowercase();
-                        kn == primary || kn.split('-').next() == Some(primary)
-                    }) {
-                        return sanitize_localized_display(v);
+                let mut best_rank = 0u8;
+                let mut best_val: Option<&str> = None;
+                for (k, v) in map {
+                    let rank = bcp47_match_rank(k, locale);
+                    if best_val.is_none() || rank > best_rank {
+                        best_rank = rank;
+                        best_val = Some(v.as_str());
+                        if rank == 3 {
+                            break;
+                        }
                     }
                 }
-                if let Some((_, v)) = map.iter().find(|(k, _)| {
-                    let kn = k.trim().replace('_', "-").to_ascii_lowercase();
-                    kn == "en" || kn.starts_with("en-")
-                }) {
-                    return sanitize_localized_display(v);
-                }
-                map.values()
-                    .next()
-                    .map(|v| sanitize_localized_display(v))
-                    .unwrap_or_default()
+                best_val.map_or_else(String::new, sanitize_localized_display)
             }
         }
     }
@@ -1835,7 +1898,11 @@ pub enum PermissionLevel {
 
 /// Custom permission declared by a plugin under its own namespace.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct PermissionDefinition {
     /// Canonical custom permission ID (`<owner_plugin_id>:<action>`).
     pub name: String,
@@ -1852,8 +1919,11 @@ pub struct PermissionDefinition {
 /// Only [`PermissionRequirement::NetConnect`] carries `allow_private_ips`; all
 /// other domains omit it by construction.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(tag = "domain"))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(tag = "domain", deny_unknown_fields)
+)]
 pub enum PermissionRequirement {
     /// Read-only filesystem access (`fs.read`).
     #[cfg_attr(feature = "serde", serde(rename = "fs.read"))]
@@ -1991,16 +2061,19 @@ impl PermissionRequirement {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(deny_unknown_fields)
 )]
 pub struct PermissionEntitlements {
     /// Entitlements schema version (must equal [`PERMISSIONS_SCHEMA_VERSION`]).
     pub schema_version: u32,
     /// Custom permissions defined by this plugin under its own namespace.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub defines: Vec<PermissionDefinition>,
     /// Permissions required for the plugin to function.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub required: Vec<PermissionRequirement>,
     /// Optional permissions that unlock extra features when granted.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub optional: Vec<PermissionRequirement>,
 }
 
@@ -2763,5 +2836,25 @@ mod tests {
             &u(b"rel\\.\\..\\leaf"),
             &u(b"rel\\..")
         ));
+    }
+
+    #[test]
+    fn raw_container_dirs_try_from_enforces_absolute_paths() {
+        let abs = std::env::temp_dir().join("cordis_raw_dirs");
+        let ok = ContainerDirs::try_from(RawContainerDirs {
+            data_dir: abs.join("d"),
+            cache_dir: abs.join("c"),
+            tmp_dir: abs.join("t"),
+        })
+        .expect("absolute RawContainerDirs must succeed");
+        assert_eq!(ok.data_dir, abs.join("d"));
+        assert!(
+            ContainerDirs::try_from(RawContainerDirs {
+                data_dir: PathBuf::from("rel"),
+                cache_dir: abs.clone(),
+                tmp_dir: abs,
+            })
+            .is_err()
+        );
     }
 }

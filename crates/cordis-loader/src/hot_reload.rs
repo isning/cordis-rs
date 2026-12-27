@@ -5,8 +5,8 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use cordis_core::{Context, FiberHandle, PreparedPlugin};
@@ -34,9 +34,9 @@ use crate::plan::{InjectEntry, PluginEntry};
 use crate::resolver::{PluginRequest, PluginResolver};
 use crate::routing::{
     ArtifactKind, ArtifactRoutingError, StabbyLoadSource, UnifiedArtifactResolver,
-    detect_artifact_kind, detect_artifact_kind_from_bytes, locate_bundle_file,
-    ensure_default_checker, prepare_c_abi_executor, prepare_container_and_checker, prepare_container_dirs, prepare_stabby_executor,
-    validate_bundle_target_matches_kind,
+    detect_artifact_kind, detect_artifact_kind_from_bytes, ensure_default_checker,
+    locate_bundle_file, prepare_c_abi_executor, prepare_container_and_checker,
+    prepare_container_dirs, prepare_stabby_executor, validate_bundle_target_matches_kind,
 };
 
 #[cfg(unix)]
@@ -1548,7 +1548,15 @@ fn stage_and_validate_artifact_blocking(
     inject: &[InjectEntry],
     on_staged: impl FnOnce(Arc<StagedFileLease>),
     on_resolver_touch: impl FnOnce(),
-) -> Result<(StagedArtifact, ArtifactKind, ResolvedBundleInput, PreparedPlugin), HotReloadError> {
+) -> Result<
+    (
+        StagedArtifact,
+        ArtifactKind,
+        ResolvedBundleInput,
+        PreparedPlugin,
+    ),
+    HotReloadError,
+> {
     let resolved = resolve_bundle_if_applicable_blocking(
         source_path,
         is_upgrade,
@@ -1668,9 +1676,10 @@ fn resolve_bundle_if_applicable_blocking(
 
     let lock_baseline = lock_entry_from_entitlements(
         &manifest.plugin_id,
-        &selected.artifact.artifact_digest,
+        selected.artifact.artifact_digest.to_string(),
         &manifest.permissions,
-    );
+    )
+    .map_err(PermissionHostError::Compile)?;
 
     let mut compiled_checker = None;
     if let Some(store_lock) = permission_store {
@@ -1683,9 +1692,9 @@ fn resolve_bundle_if_applicable_blocking(
             let store = store_lock.read();
             Arc::new(store.evaluate_hot_reload_upgrade_with_grant(
                 &manifest.plugin_id,
-                &selected.artifact.artifact_digest,
+                selected.artifact.artifact_digest.to_string(),
                 &manifest.permissions,
-                dirs,
+                Some(dirs),
                 previous_baseline,
                 previous_grant,
             )?)

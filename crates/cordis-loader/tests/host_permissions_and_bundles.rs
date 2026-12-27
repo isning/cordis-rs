@@ -21,9 +21,8 @@ use cordis_loader::routing::{
     ArtifactKind, ArtifactRoutingError, UnifiedArtifactResolver,
     validate_bundle_target_matches_kind,
 };
-use cordis_permissions::PermissionError;
+use cordis_permissions::{ContainerDirs, PermissionError};
 use cordis_plugin_abi::v1::{LocalizedText, PermissionEntitlements, PermissionRequirement};
-use cordis_plugin_sdk::permissions::ContainerDirs;
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 
@@ -154,7 +153,7 @@ allow_env = ["PUBLIC_WEATHER_KEY"]
     let store = HostPermissionStore::open(&lock_path, cfg).expect("open store");
     let entitlements = PermissionEntitlements::default();
     let checker = store
-        .compile_checker("demo.weather", &entitlements, dirs)
+        .compile_checker("demo.weather", &entitlements, Some(dirs))
         .expect("compile checker");
 
     // `net.connect` allowed by plugin override; `api.weather.example:443` allowed.
@@ -204,8 +203,11 @@ fn hot_reload_lockfile_persists_and_blocks_privilege_escalation() {
         optional: vec![],
     };
 
+    let d1 = format!("sha256:{}", "1".repeat(64));
+    let d2 = format!("sha256:{}", "2".repeat(64));
+    let d3 = format!("sha256:{}", "3".repeat(64));
     store
-        .approve_and_persist("demo.reload", "sha256:v1", &v1_entitlements)
+        .approve_and_persist("demo.reload", &d1, &v1_entitlements)
         .expect("approve v1");
     assert!(lock_path.exists());
 
@@ -214,12 +216,7 @@ fn hot_reload_lockfile_persists_and_blocks_privilege_escalation() {
 
     // Same-or-subset entitlements hot-reload succeeds.
     let ok_checker = reopened
-        .evaluate_hot_reload_upgrade(
-            "demo.reload",
-            "sha256:v1-patch",
-            &v1_entitlements,
-            dirs.clone(),
-        )
+        .evaluate_hot_reload_upgrade("demo.reload", &d2, &v1_entitlements, Some(dirs.clone()))
         .expect("same-permission hot reload should succeed");
     assert!(ok_checker.check_permission("fs.read").is_ok());
 
@@ -242,7 +239,7 @@ fn hot_reload_lockfile_persists_and_blocks_privilege_escalation() {
     };
 
     let err = reopened
-        .evaluate_hot_reload_upgrade("demo.reload", "sha256:v2", &v2_escalated, dirs)
+        .evaluate_hot_reload_upgrade("demo.reload", &d3, &v2_escalated, Some(dirs))
         .expect_err("escalated hot reload must be blocked");
     match err {
         PermissionHostError::PrivilegeEscalationBlocked { plugin_id, diff } => {
@@ -308,7 +305,7 @@ async fn multi_target_bundle_routing_sha256_and_n_minus_1_golden_fixture() {
         "bundle_schema": 1,
         "plugin_id": "demo.router",
         "version": "1.2.0",
-        "host_compat": ">= 0.6.0 < 1.0.0",
+        "host_compat": ">= 0.6.0, < 1.0.0",
         "permissions": {
             "schema_version": 1,
             "defines": [],
@@ -382,7 +379,7 @@ async fn unified_artifact_resolver_unwraps_bundle_and_rejects_tampered_sha256() 
         "bundle_schema": 1,
         "plugin_id": "demo.bundle-resolver",
         "version": "1.0.0",
-        "host_compat": ">=0.6.0 <1.0.0",
+        "host_compat": ">=0.6.0, <1.0.0",
         "permissions": {
             "schema_version": 1,
             "defines": [],
@@ -464,7 +461,7 @@ async fn hot_reload_controller_enforces_bundle_permission_upgrade_gate_end_to_en
             "bundle_schema": 1,
             "plugin_id": "demo.gated-reload",
             "version": version,
-            "host_compat": ">=0.6.0 <1.0.0",
+            "host_compat": ">=0.6.0, <1.0.0",
             "permissions": entitlements,
             "artifacts": [
                 {
@@ -589,7 +586,7 @@ async fn hot_reload_without_lockfile_allows_unchanged_entitlements_and_blocks_es
             "bundle_schema": 1,
             "plugin_id": "demo.toml-only",
             "version": "1.0.0",
-            "host_compat": ">=0.6.0 <1.0.0",
+            "host_compat": ">=0.6.0, <1.0.0",
             "permissions": entitlements,
             "artifacts": [{
                 "target": "wasm",
@@ -699,14 +696,14 @@ fn bundle_negative_security_invariants() {
     };
 
     // 1. `../` path traversal in entry is rejected.
-    let traversal = make_manifest(1, ">=0.6.0 <1.0.0", "../escape.wasm", serde_json::json!([]));
+    let traversal = make_manifest(1, ">=0.6.0, <1.0.0", "../escape.wasm", serde_json::json!([]));
     assert!(matches!(
         HostBundleManifest::from_json_str(&traversal.to_string()),
         Err(BundleRoutingError::Invalid(_))
     ));
 
     // 2. `bundle_schema > 1` is rejected fail-closed.
-    let future_schema = make_manifest(2, ">=0.6.0 <1.0.0", "mod.wasm", serde_json::json!([]));
+    let future_schema = make_manifest(2, ">=0.6.0, <1.0.0", "mod.wasm", serde_json::json!([]));
     assert!(matches!(
         HostBundleManifest::from_json_str(&future_schema.to_string()),
         Err(BundleRoutingError::Invalid(_))
@@ -720,7 +717,7 @@ fn bundle_negative_security_invariants() {
     ));
 
     // 4. Empty capability identifier is rejected during validate().
-    let empty_cap = make_manifest(1, ">=0.6.0 <1.0.0", "mod.wasm", serde_json::json!([""]));
+    let empty_cap = make_manifest(1, ">=0.6.0, <1.0.0", "mod.wasm", serde_json::json!([""]));
     assert!(matches!(
         HostBundleManifest::from_json_str(&empty_cap.to_string()),
         Err(BundleRoutingError::Invalid(_))
@@ -729,7 +726,7 @@ fn bundle_negative_security_invariants() {
     // 5. Unsupported `required_caps` skips the artifact and fails closed with NoCompatibleArtifact.
     let unsupported_cap = make_manifest(
         1,
-        ">=0.6.0 <1.0.0",
+        ">=0.6.0, <1.0.0",
         "mod.wasm",
         serde_json::json!(["cordis.future.cap@9.0.0"]),
     );
@@ -762,8 +759,7 @@ fn bundle_negative_security_invariants() {
         std::fs::write(&outside_file, &wasm_bytes).unwrap();
         std::os::unix::fs::symlink(&outside_file, bundle_sub.join("link.wasm")).unwrap();
 
-        let sym_manifest =
-            make_manifest(1, ">=0.6.0 <1.0.0", "link.wasm", serde_json::json!([]));
+        let sym_manifest = make_manifest(1, ">=0.6.0, <1.0.0", "link.wasm", serde_json::json!([]));
         let parsed_sym =
             HostBundleManifest::from_json_str(&sym_manifest.to_string()).expect("parse manifest");
         let err = parsed_sym
@@ -789,7 +785,7 @@ async fn restricted_preset_and_deny_native_load_block_bundle_and_raw_native_libs
         "bundle_schema": 1,
         "plugin_id": "demo.native-blocked",
         "version": "1.0.0",
-        "host_compat": ">=0.6.0 <1.0.0",
+        "host_compat": ">=0.6.0, <1.0.0",
         "permissions": {
             "schema_version": 1,
             "defines": [],
@@ -1180,7 +1176,7 @@ fn bundle_manifest_from_file_enforces_size_cap_and_rejects_symlink() {
     #[cfg(unix)]
     {
         let real_path = dir.path().join("real.bundle.json");
-        std::fs::write(&real_path, r#"{"bundle_schema":1,"plugin_id":"org.example.sym"}"#).unwrap();
+        std::fs::write(&real_path, r#"{"bundle_schema":1,"plugin_id":"org.example.sym","version":"1.0.0","permissions":{"schema_version":1}}"#).unwrap();
         let link_path = dir.path().join("link.bundle.json");
         std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
         let sym_err = HostBundleManifest::from_file(&link_path)
@@ -1255,11 +1251,11 @@ fn host_permission_store_rejects_mismatched_lockfile_plugin_id() {
     std::fs::write(
         &lock_path,
         r#"{
-  "version": 1,
+  "schema_version": 1,
   "plugins": {
     "plugin.a": {
       "plugin_id": "plugin.b",
-      "artifact_digest": "sha256:0000",
+      "artifact_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
       "approved_permissions": ["net:connect"],
       "approved_hosts": ["api.example.com"],
       "approved_env": [],

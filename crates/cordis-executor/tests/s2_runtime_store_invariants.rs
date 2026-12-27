@@ -305,9 +305,14 @@ async fn dual_hash_runtime_coexistence_and_cross_plugin_abi_owned_bytes_rpc() {
     fs::write(&url_a, &bytes_a).unwrap();
 
     let mut arch_b = RuntimeArchive::new(&abi_b).unwrap();
-    arch_b.add_file(SafeRelPath::parse(&libstd_filename).unwrap(), libstd_bytes).unwrap();
     arch_b
-        .add_file(SafeRelPath::parse("metadata.json").unwrap(), br#"{"runtime":"B"}"#.to_vec())
+        .add_file(SafeRelPath::parse(&libstd_filename).unwrap(), libstd_bytes)
+        .unwrap();
+    arch_b
+        .add_file(
+            SafeRelPath::parse("metadata.json").unwrap(),
+            br#"{"runtime":"B"}"#.to_vec(),
+        )
         .unwrap();
     let (bytes_b, sha_b) = arch_b.encode().unwrap();
     let url_b = mirror.join("rt_b.cordisrt");
@@ -349,7 +354,7 @@ async fn dual_hash_runtime_coexistence_and_cross_plugin_abi_owned_bytes_rpc() {
                 preset: cordis_permissions::PermissionPreset::Standard,
                 ..Default::default()
             },
-            cordis_permissions::ContainerDirs::new("", "", ""),
+            None,
         )
         .expect("compile standard test authority");
         Arc::new(cordis_permissions::PluginAuthority::from_grant(grant))

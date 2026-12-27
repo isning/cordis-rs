@@ -47,11 +47,7 @@ fn standard_gate_authority(plugin_id: &str) -> Arc<cordis_permissions::PluginAut
         &cordis_plugin_abi::v1::PermissionEntitlements::default(),
         None,
         &policy,
-        cordis_plugin_abi::v1::ContainerDirs {
-            data_dir: std::path::PathBuf::new(),
-            cache_dir: std::path::PathBuf::new(),
-            tmp_dir: std::path::PathBuf::new(),
-        },
+        None,
     )
     .expect("compile standard gate authority");
     Arc::new(cordis_permissions::PluginAuthority::from_grant(grant))
@@ -596,7 +592,7 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
                 &cordis_permissions::PermissionEntitlements::default(),
                 None,
                 &policy,
-                cordis_permissions::ContainerDirs::new("", "", ""),
+                None,
             )
             .expect("compile standard gate authority");
             Arc::new(cordis_permissions::PluginAuthority::from_grant(grant))

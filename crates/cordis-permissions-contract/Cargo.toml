@@ -18,6 +18,9 @@ serde = { workspace = true, optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true
 
@@ -30,3 +33,6 @@ name = "contract_net_and_path_confinement"
 [[test]]
 name = "confined_fs_primitives"
 required-features = ["fs"]
+
+[[test]]
+name = "serde_and_container_contract"

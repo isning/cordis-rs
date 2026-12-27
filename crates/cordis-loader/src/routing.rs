@@ -24,13 +24,12 @@ use cordis_executor::{
     WasmArtifactKind, WasmComponentDefinition, WasmtimeExecutor, detect_wasm_artifact_kind,
 };
 use cordis_permissions::{
-    PermissionChecker, PermissionGrant, PermissionPolicyInterner, PermissionPreset,
+    ContainerDirs, PermissionChecker, PermissionGrant, PermissionPolicyInterner, PermissionPreset,
     PluginAuthority, SharedPermissionRules,
 };
 use cordis_permissions_contract::validate_plugin_id;
 use cordis_plugin_abi::c_abi_v1;
 use cordis_plugin_abi::stabby_v1;
-use cordis_plugin_sdk::permissions::ContainerDirs;
 use object::read::macho::{MachOFatFile32, MachOFatFile64};
 use object::{FileKind, Object, ObjectSymbol};
 use parking_lot::RwLock;
@@ -849,16 +848,14 @@ impl HostRuntimeEnv {
     }
 
     /// Compiles a default fail-closed [`PluginAuthority`] (`PermissionPreset::Restricted`,
-    /// empty `ContainerDirs` with no host preopens) interned in this host environment.
+    /// `None` container dirs with no host preopens) interned in this host environment.
     #[must_use]
     pub fn default_restricted_authority(&self, plugin_id: &str) -> Arc<PluginAuthority> {
         let slot = self
             .permission_interner
             .intern(SharedPermissionRules::default());
         Arc::new(PluginAuthority::from_grant(PermissionGrant::from_slot(
-            plugin_id,
-            ContainerDirs::new("", "", ""),
-            slot,
+            plugin_id, None, slot,
         )))
     }
 }
@@ -1361,12 +1358,8 @@ impl PluginResolver for UnifiedArtifactResolver {
                 })?
                 .with_config(CodecId::Json, config_bytes);
                 if let Some(checker) = compiled_checker {
-                    let container_dirs = checker.grant().container_dirs().clone();
                     let authority = Arc::new(PluginAuthority::new(checker));
                     def = def.with_authority(authority);
-                    if !container_dirs.data_dir.as_os_str().is_empty() {
-                        def = def.with_container_dirs(container_dirs);
-                    }
                 } else {
                     // Fail-closed default: `PermissionPreset::Restricted` with no preopen dirs.
                     def = def.with_authority(
@@ -1766,9 +1759,10 @@ pub(crate) fn prepare_container_and_checker_with_interner(
     })?;
     let dirs = prepare_container_dirs(container_root, plugin_id)
         .map_err(|(path, source)| ArtifactRoutingError::Io { path, source })?;
-    let authority = store
-        .read()
-        .compile_authority(interner, plugin_id, entitlements, dirs)?;
+    let authority =
+        store
+            .read()
+            .compile_authority(interner, plugin_id, entitlements, Some(dirs))?;
     Ok(Arc::clone(authority.checker_arc()))
 }
 
@@ -1790,7 +1784,9 @@ pub(crate) fn prepare_container_and_checker(
     })?;
     let dirs = prepare_container_dirs(container_root, plugin_id)
         .map_err(|(path, source)| ArtifactRoutingError::Io { path, source })?;
-    let checker = store.read().compile_checker(plugin_id, entitlements, dirs)?;
+    let checker = store
+        .read()
+        .compile_checker(plugin_id, entitlements, Some(dirs))?;
     Ok(Arc::new(checker))
 }
 
@@ -1942,7 +1938,7 @@ CORDIS_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg_ptr,
             "bundle_schema": 1,
             "plugin_id": "rel.bundle.demo",
             "version": "1.0.0",
-            "host_compat": ">= 0.6.0 < 1.0.0",
+            "host_compat": ">=0.6.0, <1.0.0",
             "permissions": {
                 "schema_version": 1,
                 "defines": [],
@@ -2043,7 +2039,7 @@ CORDIS_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg_ptr,
             "bundle_schema": 1,
             "plugin_id": "native.bundled.demo",
             "version": "1.0.0",
-            "host_compat": ">= 0.6.0 < 1.0.0",
+            "host_compat": ">=0.6.0, <1.0.0",
             "permissions": {
                 "schema_version": 1,
                 "defines": [],
@@ -2114,8 +2110,11 @@ CORDIS_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg_ptr,
         assert!(env.runtime_store().is_none());
 
         let auth = env.default_restricted_authority("plugin.demo");
-        assert_eq!(auth.checker().grant().preset(), PermissionPreset::Restricted);
-        assert!(auth.container_dirs().data_dir.as_os_str().is_empty());
+        assert_eq!(
+            auth.checker().grant().preset(),
+            PermissionPreset::Restricted
+        );
+        assert!(auth.container_dirs().is_none());
 
         let root = tempfile::TempDir::new().expect("tempdir");
         assert!(prepare_container_dirs(root.path(), "../escape").is_err());

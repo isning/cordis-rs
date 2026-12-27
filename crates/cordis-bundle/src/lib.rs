@@ -34,10 +34,11 @@ pub use safe_fs::{
 pub use schema::{
     ArtifactEntry, ArtifactKind, BUNDLE_SCHEMA_VERSION, BundleError, BundleManifest,
     DEFAULT_WASM_MEMORY_CAP_BYTES, MAX_BUNDLE_ARTIFACT_BYTES, MAX_BUNDLE_MANIFEST_BYTES,
-    WASM_GUEST_OPT_LEVEL, WASM_GUEST_STACK_SIZE_BYTES, WasmBundleExtension,
-    validate_abi_for_target, validate_semver_version,
+    MAX_WASM_LINEAR_MEMORY_BYTES, MIN_WASM_MEMORY_CAP_BYTES, WASM_GUEST_OPT_LEVEL,
+    WASM_GUEST_STACK_SIZE_BYTES, WasmBundleExtension, validate_abi_for_target,
+    validate_semver_version,
 };
 pub use types::{
     DEFAULT_HOST_COMPAT, HOST_TARGET_TRIPLE, HostCompatReq, SafeRelPath, Sha256Digest,
-    TargetTriple, TypeValidationError, serde_bare_hex, validate_abi_hash,
+    TargetTriple, TypeValidationError, encode_lower_hex, serde_bare_hex, validate_abi_hash,
 };

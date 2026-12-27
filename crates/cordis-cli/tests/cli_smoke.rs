@@ -366,11 +366,10 @@ fn cli_build_emits_multi_target_bundle_and_enforces_dual_track_compat() {
     assert!(diff_stdout.contains("REAPPROVAL_REQUIRED"));
     assert!(diff_stdout.contains("从插件数据容器中读取配置与状态文件"));
 
-    // Must-Ignore: unknown non-security extensions & top-level metadata are tolerated
+    // Extensions accept arbitrary keys while unknown top-level keys fail closed
     let mut with_ext = bundle_val.clone();
     with_ext["extensions"] =
         serde_json::json!({ "marketplace.badge": "verified", "future_flag": true });
-    with_ext["future_non_security_note"] = serde_json::json!("ignored-by-v1");
     let ext_bundle = base.join("ext.bundle.json");
     std::fs::write(&ext_bundle, serde_json::to_string_pretty(&with_ext).unwrap()).unwrap();
     let inspect_ext = Command::new(cordis_bin())
@@ -380,9 +379,12 @@ fn cli_build_emits_multi_target_bundle_and_enforces_dual_track_compat() {
         .unwrap();
     assert!(
         inspect_ext.status.success(),
-        "Must-Ignore extension should succeed: {}",
+        "extensions should succeed: {}",
         String::from_utf8_lossy(&inspect_ext.stderr)
     );
+    with_ext["future_non_security_note"] = serde_json::json!("rejected-top-level");
+    std::fs::write(&ext_bundle, serde_json::to_string_pretty(&with_ext).unwrap()).unwrap();
+    assert!(!Command::new(cordis_bin()).args(["plugin", "inspect"]).arg(&ext_bundle).output().unwrap().status.success());
 
     // Fail-Closed: higher permissions.schema_version must be rejected
     let mut bad_schema = bundle_val.clone();
@@ -543,7 +545,7 @@ fn cli_accepts_semver_operator_whitespace_and_rejects_mismatched_bundle_abi() {
         String::from_utf8_lossy(&build_comma.stderr)
     );
 
-    // Space-separated operator whitespace (`>= 0.6.0 < 1.0.0`) must also be accepted.
+    // Space-separated operator whitespace without comma (`>= 0.6.0 < 1.0.0`) must fail closed.
     let build_space = Command::new(cordis_bin())
         .args([
             "build",
@@ -561,9 +563,8 @@ fn cli_accepts_semver_operator_whitespace_and_rejects_mismatched_bundle_abi() {
         .output()
         .unwrap();
     assert!(
-        build_space.status.success(),
-        "expected `>= 0.6.0 < 1.0.0` to succeed, stderr={}",
-        String::from_utf8_lossy(&build_space.stderr)
+        !build_space.status.success(),
+        "expected space-separated `>= 0.6.0 < 1.0.0` without comma to fail",
     );
 
     // BundleManifest::validate must reject incompatible `abi` for `target`.
@@ -614,8 +615,7 @@ fn cli_perms_diff_reports_private_listen_and_preserves_scoped_reasons() {
         "reason": {
           "en": "Bind local webhook server",
           "zh-CN": "监听本地回调端口"
-        },
-        "allow_private_ips": true
+        }
       },
       {
         "domain": "sys.exec",
@@ -980,7 +980,7 @@ fn cli_rejects_non_semver_drive_prefix_and_bad_required_caps() {
             "bundle_schema": 1,
             "plugin_id": "demo.bundle.bad",
             "version": "1.2.3 ",
-            "host_compat": ">=0.6.0 <1.0.0",
+            "host_compat": ">=0.6.0, <1.0.0",
             "permissions": {
                 "schema_version": 1,
                 "defines": [],
@@ -1008,7 +1008,7 @@ fn cli_rejects_non_semver_drive_prefix_and_bad_required_caps() {
                 "bundle_schema": 1,
                 "plugin_id": "demo.drive",
                 "version": "0.1.0",
-                "host_compat": ">=0.6.0 <1.0.0",
+                "host_compat": ">=0.6.0, <1.0.0",
                 "permissions": {
                     "schema_version": 1,
                     "defines": [],
@@ -1047,7 +1047,7 @@ fn cli_rejects_non_semver_drive_prefix_and_bad_required_caps() {
                 "bundle_schema": 1,
                 "plugin_id": "demo.caps",
                 "version": "0.1.0",
-                "host_compat": ">=0.6.0 <1.0.0",
+                "host_compat": ">=0.6.0, <1.0.0",
                 "permissions": {
                     "schema_version": 1,
                     "defines": [],
@@ -1176,9 +1176,7 @@ fn cli_build_sets_explicit_unix_file_modes_on_persisted_outputs() {
         String::from_utf8_lossy(&b_native.stderr)
     );
 
-    let mode_of = |p: &std::path::Path| {
-        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
-    };
+    let mode_of = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode_of(&dist_dir.join("cordis.bundle.json")), 0o644);
     assert_eq!(mode_of(&dist_dir.join("locales/en.json")), 0o644);
     let bundle_val: serde_json::Value =

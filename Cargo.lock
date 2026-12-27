@@ -1179,7 +1179,6 @@ dependencies = [
  "cordis-permissions",
  "cordis-permissions-contract",
  "cordis-plugin-abi",
- "cordis-plugin-sdk",
  "deno_core",
  "deno_crypto",
  "deno_error",
@@ -1223,7 +1222,6 @@ dependencies = [
  "cordis-permissions",
  "cordis-permissions-contract",
  "cordis-plugin-abi",
- "cordis-plugin-sdk",
  "futures",
  "object 0.36.7",
  "parking_lot",
@@ -1257,8 +1255,10 @@ name = "cordis-permissions"
 version = "0.6.1"
 dependencies = [
  "cordis-permissions-contract",
- "ipnet",
+ "parking_lot",
  "serde",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "url",
 ]
@@ -1269,6 +1269,7 @@ version = "0.6.1"
 dependencies = [
  "libc",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

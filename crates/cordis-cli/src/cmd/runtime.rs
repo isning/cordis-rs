@@ -13,7 +13,7 @@ use cordis_permissions::{
     NetConnectTarget, PermissionChecker, PermissionGrant, PermissionPolicyConfig,
     PermissionPreset,
 };
-use cordis_permissions_contract::{ContainerDirs, PermissionEntitlements};
+use cordis_permissions_contract::PermissionEntitlements;
 
 use crate::cmd::{load_manifest_or_bundle, split_long_flag, take_opt_value};
 
@@ -325,7 +325,6 @@ impl PermissionUrlPolicy {
         allow_private_ips: bool,
         allow_insecure_http: bool,
     ) -> Result<Self, String> {
-        let containers = ContainerDirs::new("/tmp", "/tmp", "/tmp");
         let host_set: BTreeSet<String> = allowed_hosts.iter().cloned().collect();
         let entitlements = PermissionEntitlements::default();
         let mut deny = BTreeSet::new();
@@ -339,14 +338,9 @@ impl PermissionUrlPolicy {
             deny,
             ..PermissionPolicyConfig::default()
         };
-        let grant = PermissionGrant::compile(
-            "cordis.cli.runtime",
-            &entitlements,
-            None,
-            &policy,
-            containers,
-        )
-        .map_err(|e| format!("failed to compile runtime fetch permission policy: {e}"))?;
+        let grant =
+            PermissionGrant::compile("cordis.cli.runtime", &entitlements, None, &policy, None)
+                .map_err(|e| format!("failed to compile runtime fetch permission policy: {e}"))?;
         Ok(Self {
             checker: PermissionChecker::new(grant),
         })

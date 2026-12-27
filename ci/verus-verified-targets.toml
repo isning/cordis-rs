@@ -51,3 +51,33 @@ spec_anchor_test_file = "crates/cordis-permissions-contract/tests/contract_net_a
 spec_anchor_table = "UTF16_SURROGATE_SPEC_ANCHOR_CASES"
 min_anchor_rows = 10
 verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-permissions-contract/src/lib.rs"]
+
+[[targets]]
+ticket = "T06"
+crate = "cordis-permissions"
+source_file = "crates/cordis-permissions/src/lib.rs"
+symbol = "cordis_permissions::permission_dominates_bytes"
+spec_anchor_test_file = "crates/cordis-permissions/tests/net_and_scoped_policy.rs"
+spec_anchor_table = "PERMISSION_DOMINANCE_SPEC_ANCHOR_CASES"
+min_anchor_rows = 14
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-permissions/src/lib.rs"]
+
+[[targets]]
+ticket = "T06"
+crate = "cordis-permissions"
+source_file = "crates/cordis-permissions/src/lib.rs"
+symbol = "cordis_permissions::host_port_subsumes_bytes"
+spec_anchor_test_file = "crates/cordis-permissions/tests/lockfile_and_upgrade_diff.rs"
+spec_anchor_table = "HOST_PORT_SUBSUMPTION_SPEC_ANCHOR_CASES"
+min_anchor_rows = 12
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-permissions/src/lib.rs"]
+
+[[targets]]
+ticket = "T06"
+crate = "cordis-permissions"
+source_file = "crates/cordis-permissions/src/lib.rs"
+symbol = "cordis_permissions::upgrade_requires_reapproval_core"
+spec_anchor_test_file = "crates/cordis-permissions/tests/lockfile_and_upgrade_diff.rs"
+spec_anchor_table = "UPGRADE_REAPPROVAL_SPEC_ANCHOR_CASES"
+min_anchor_rows = 12
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-permissions/src/lib.rs"]

@@ -5,7 +5,6 @@
 //! OS `dlopen` preloading (`PreloadedRuntime`) remains in `cordis-executor`.
 
 use std::collections::HashSet;
-use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -77,6 +76,7 @@ pub enum RuntimeStoreError {
 
 /// Non-circular build-input metadata used to compute the 16-hex `abi_hash`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AbiHashInputs {
     /// Full `rustc --version --verbose` release/commit identifier.
     pub rustc_version: String,
@@ -106,16 +106,13 @@ impl AbiHashInputs {
         hasher.update(b"\0");
         hasher.update(self.sdk_lockfile_sha256.as_bytes());
         let digest = hasher.finalize();
-        let mut hex = String::with_capacity(16);
-        for byte in &digest[..8] {
-            let _ = write!(&mut hex, "{byte:02x}");
-        }
-        hex
+        crate::types::lower_hex_string::<16>(&digest[..8])
     }
 }
 
 /// Single crate entry inside `sdk-meta/manifest.json` (dev-only archive).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SdkMetaCrateEntry {
     /// Rust crate name (underscores, e.g. `cordis_plugin_sdk`, `serde_derive`).
     pub crate_name: String,
@@ -132,6 +129,7 @@ pub struct SdkMetaCrateEntry {
 
 /// Build-time-only `(host_triple, target_triple)`-keyed dev archive manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SdkMetaManifest {
     /// Developer host triple (must match when compiling with `--shared-runtime`).
     pub host_triple: TargetTriple,
@@ -200,6 +198,7 @@ pub struct RuntimeCacheKey {
 ///
 /// Read from `cordis.bundle.json` **before** calling `dlopen` on a native plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuntimeDeps {
     /// 16-lowercase-hex deterministic ABI input hash.
     pub abi_hash: String,

@@ -76,11 +76,7 @@ fn standard_test_authority(plugin_id: &str) -> std::sync::Arc<cordis_permissions
         &cordis_permissions::PermissionEntitlements::default(),
         None,
         &policy,
-        cordis_permissions::ContainerDirs {
-            data_dir: std::path::PathBuf::new(),
-            cache_dir: std::path::PathBuf::new(),
-            tmp_dir: std::path::PathBuf::new(),
-        },
+        None,
     )
     .expect("compile standard test authority");
     std::sync::Arc::new(cordis_permissions::PluginAuthority::from_grant(grant))

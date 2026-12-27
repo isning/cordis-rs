@@ -205,9 +205,10 @@ fn safe_rel_path_and_digest_and_host_compat_invariants() {
     assert!(Sha256Digest::parse_prefixed(digest.as_hex()).is_err());
     assert!(Sha256Digest::parse_hex(&digest.as_hex().to_uppercase()).is_err());
 
-    let compat = HostCompatReq::parse(">=0.6.0 <1.0.0").unwrap();
+    let compat = HostCompatReq::parse(">=0.6.0, <1.0.0").unwrap();
     assert!(compat.matches_str("0.6.1").unwrap());
     assert!(!compat.matches_str("1.0.0").unwrap());
+    assert!(HostCompatReq::parse(">=0.6.0 <1.0.0").is_err());
     assert!(HostCompatReq::parse("").is_err());
     assert!(HostCompatReq::parse("   ").is_err());
     assert!(HostCompatReq::parse("not-a-semver-req").is_err());

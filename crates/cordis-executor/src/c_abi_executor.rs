@@ -41,7 +41,7 @@ use crate::library_staging::{
 };
 use crate::runtime_store::PreloadedRuntime;
 use crate::wasi_permissions::{
-    check_authority_capability, default_restricted_authority, with_host_caller_authority,
+    check_scoped_authority_capability, default_restricted_authority, with_host_caller_authority,
 };
 
 /// Function signature for guest allocator `cordis_alloc`.
@@ -593,7 +593,7 @@ unsafe extern "C" fn native_c_abi_host_call(
             op,
             req_bytes,
             |cap_name, scope| {
-                if check_authority_capability(&authority, cap_name, scope) {
+                if check_scoped_authority_capability(&authority, cap_name, scope) {
                     Ok(())
                 } else {
                     Err(STATUS_PERMISSION_DENIED)
@@ -962,12 +962,11 @@ impl CAbiExecutor {
     ) -> Result<Arc<LoadedCAbiLibrary>, CAbiLoadError> {
         let library_path = library_path.as_ref();
         let (lib, staged_lease) =
-            NativeLibraryLoader::load(library_path, stage_policy, preloaded_runtime.as_ref()).map_err(|e| {
-                CAbiLoadError::LibraryOpen {
+            NativeLibraryLoader::load(library_path, stage_policy, preloaded_runtime.as_ref())
+                .map_err(|e| CAbiLoadError::LibraryOpen {
                     path: library_path.to_path_buf(),
                     message: e.to_string(),
-                }
-            })?;
+                })?;
 
         struct LoaderGuard {
             lib: Option<Library>,

@@ -11,9 +11,7 @@ use cordis_permissions::{
     PermissionPolicyConfig, PermissionPolicyInterner, PermissionPreset, PermissionUpgradeDiff,
     PluginAuthority,
 };
-use cordis_permissions_contract::{
-    ContainerDirs, FsScopeRule, PermissionEntitlements, validate_plugin_id,
-};
+use cordis_permissions_contract::{ContainerDirs, FsScopeRule, PermissionEntitlements};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -38,9 +36,6 @@ pub enum PermissionHostError {
     /// Manifest validation or grant compilation failed.
     #[error("permission compilation failed: {0}")]
     Compile(#[from] PermissionError),
-    /// Lockfile schema version is not supported by this host.
-    #[error("unsupported permissions lockfile version {0} (expected 1)")]
-    UnsupportedLockfileVersion(u32),
     /// Hot-reload requested permissions beyond the locked approval set.
     #[error(
         "hot-reload privilege escalation blocked for `{plugin_id}` (added perms: {:?}, hosts: {:?}, env: {:?}, paths: {:?}, escalated_private_ips: {}, escalated_private_listen: {})",
@@ -90,7 +85,7 @@ pub struct HostPermissionsConfig {
     #[serde(default)]
     pub allow_env: BTreeSet<String>,
     /// Global allowed extra filesystem scope rules (read/write).
-    #[serde(default, deserialize_with = "deserialize_fs_scope_rules")]
+    #[serde(default)]
     pub allow_paths: BTreeSet<FsScopeRule>,
     /// Global private/loopback IP override (default `false`).
     #[serde(default)]
@@ -126,7 +121,7 @@ pub struct PluginPermissionOverride {
     #[serde(default)]
     pub allow_env: BTreeSet<String>,
     /// Additional allowed extra filesystem scope rules (read/write).
-    #[serde(default, deserialize_with = "deserialize_fs_scope_rules")]
+    #[serde(default)]
     pub allow_paths: BTreeSet<FsScopeRule>,
     /// Optional per-plugin private IP override.
     #[serde(default)]
@@ -134,34 +129,6 @@ pub struct PluginPermissionOverride {
     /// Optional per-plugin private/loopback listen bind override.
     #[serde(default)]
     pub allow_private_listen: Option<bool>,
-}
-
-/// Accepts either structured `{ mode = "read"|"write", path = "..." }` tables or
-/// shorthand string paths (defaulting to read-only `FsScopeRule::read`) in `cordis.toml`.
-fn deserialize_fs_scope_rules<'de, D>(deserializer: D) -> Result<BTreeSet<FsScopeRule>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum RuleOrPath {
-        Rule(FsScopeRule),
-        Path(PathBuf),
-    }
-
-    let items = Vec::<RuleOrPath>::deserialize(deserializer)?;
-    let mut set = BTreeSet::new();
-    for item in items {
-        match item {
-            RuleOrPath::Rule(rule) => {
-                set.insert(rule);
-            }
-            RuleOrPath::Path(path) => {
-                set.insert(FsScopeRule::read(path));
-            }
-        }
-    }
-    Ok(set)
 }
 
 impl HostPermissionsConfig {
@@ -251,24 +218,7 @@ impl HostPermissionStore {
                     });
                 }
             };
-        if lockfile.schema_version != 1 {
-            return Err(PermissionHostError::UnsupportedLockfileVersion(
-                lockfile.schema_version,
-            ));
-        }
-        for (key, entry) in &lockfile.plugins {
-            if !entry.plugin_id.is_empty() && entry.plugin_id != *key {
-                return Err(PermissionHostError::Compile(
-                    PermissionError::InvalidManifest {
-                        plugin_id: key.clone(),
-                        reason: format!(
-                            "lockfile entry for plugin '{key}' has mismatched plugin_id '{}'",
-                            entry.plugin_id
-                        ),
-                    },
-                ));
-            }
-        }
+        lockfile.validate()?;
         Ok(Self {
             lockfile_path,
             policy,
@@ -295,6 +245,7 @@ impl HostPermissionStore {
     /// (`0o600`, no-follow parent directory creation, non-symlink/non-dir target check,
     /// `sync_all`, automatic rollback on error, and parent-directory `fsync` on Unix).
     pub fn save(&self) -> Result<(), PermissionHostError> {
+        self.lockfile.validate()?;
         safe_fs::ensure_parent_dirs_nofollow(&self.lockfile_path)
             .map_err(|e| map_lockfile_safe_fs_err(&self.lockfile_path, e))?;
         let serialized = serde_json::to_string_pretty(&self.lockfile)?;
@@ -310,19 +261,7 @@ impl HostPermissionStore {
         artifact_digest: impl Into<String>,
         entitlements: &PermissionEntitlements,
     ) -> Result<PermissionLockEntry, PermissionHostError> {
-        validate_plugin_id(plugin_id).map_err(|reason| {
-            PermissionHostError::Compile(PermissionError::InvalidManifest {
-                plugin_id: plugin_id.to_owned(),
-                reason: reason.to_owned(),
-            })
-        })?;
-        entitlements.validate(plugin_id).map_err(|reason| {
-            PermissionHostError::Compile(PermissionError::InvalidManifest {
-                plugin_id: plugin_id.to_owned(),
-                reason,
-            })
-        })?;
-        let entry = lock_entry_from_entitlements(plugin_id, artifact_digest.into(), entitlements);
+        let entry = lock_entry_from_entitlements(plugin_id, artifact_digest.into(), entitlements)?;
         let previous = self
             .lockfile
             .plugins
@@ -344,7 +283,7 @@ impl HostPermissionStore {
         plugin_id: &str,
         artifact_digest: impl Into<String>,
         entitlements: &PermissionEntitlements,
-        container_dirs: ContainerDirs,
+        container_dirs: Option<ContainerDirs>,
     ) -> Result<PermissionChecker, PermissionHostError> {
         self.evaluate_hot_reload_upgrade_with_baseline(
             plugin_id,
@@ -361,7 +300,7 @@ impl HostPermissionStore {
         plugin_id: &str,
         artifact_digest: impl Into<String>,
         entitlements: &PermissionEntitlements,
-        container_dirs: ContainerDirs,
+        container_dirs: Option<ContainerDirs>,
         previous_baseline: Option<&PermissionLockEntry>,
     ) -> Result<PermissionChecker, PermissionHostError> {
         self.evaluate_hot_reload_upgrade_with_grant(
@@ -381,39 +320,26 @@ impl HostPermissionStore {
         plugin_id: &str,
         artifact_digest: impl Into<String>,
         entitlements: &PermissionEntitlements,
-        container_dirs: ContainerDirs,
+        container_dirs: Option<ContainerDirs>,
         previous_baseline: Option<&PermissionLockEntry>,
         previous_grant: Option<&PermissionGrant>,
     ) -> Result<PermissionChecker, PermissionHostError> {
-        validate_plugin_id(plugin_id).map_err(|reason| {
-            PermissionHostError::Compile(PermissionError::InvalidManifest {
-                plugin_id: plugin_id.to_owned(),
-                reason: reason.to_owned(),
-            })
-        })?;
-        entitlements.validate(plugin_id).map_err(|reason| {
-            PermissionHostError::Compile(PermissionError::InvalidManifest {
-                plugin_id: plugin_id.to_owned(),
-                reason,
-            })
-        })?;
-
         let requested =
-            lock_entry_from_entitlements(plugin_id, artifact_digest.into(), entitlements);
+            lock_entry_from_entitlements(plugin_id, artifact_digest.into(), entitlements)?;
         let existing_lock = self.lockfile.plugins.get(plugin_id);
-        if let Some(entry) = existing_lock
-            && !entry.plugin_id.is_empty()
-            && entry.plugin_id != plugin_id
-        {
-            return Err(PermissionHostError::Compile(
-                PermissionError::InvalidManifest {
-                    plugin_id: plugin_id.to_owned(),
-                    reason: format!(
-                        "lockfile entry for plugin '{plugin_id}' has mismatched plugin_id '{}'",
-                        entry.plugin_id
-                    ),
-                },
-            ));
+        if let Some(entry) = existing_lock {
+            if entry.plugin_id != plugin_id {
+                return Err(PermissionHostError::Compile(
+                    PermissionError::InvalidManifest {
+                        plugin_id: plugin_id.to_owned(),
+                        reason: format!(
+                            "lockfile entry for plugin '{plugin_id}' has mismatched plugin_id '{}'",
+                            entry.plugin_id
+                        ),
+                    },
+                ));
+            }
+            entry.validate()?;
         }
         let has_lock_entry = existing_lock.is_some();
         let diff =
@@ -465,7 +391,7 @@ impl HostPermissionStore {
         &self,
         plugin_id: &str,
         entitlements: &PermissionEntitlements,
-        container_dirs: ContainerDirs,
+        container_dirs: Option<ContainerDirs>,
     ) -> Result<PermissionChecker, PermissionHostError> {
         let policy = self.policy.effective_policy_for(plugin_id);
         let lock_entry = self.lockfile.plugins.get(plugin_id);
@@ -486,7 +412,7 @@ impl HostPermissionStore {
         interner: &Arc<PermissionPolicyInterner>,
         plugin_id: &str,
         entitlements: &PermissionEntitlements,
-        container_dirs: ContainerDirs,
+        container_dirs: Option<ContainerDirs>,
     ) -> Result<Arc<PluginAuthority>, PermissionHostError> {
         let effective = self.policy.effective_policy_for(plugin_id);
         let lock_entry = self.lockfile.plugins.get(plugin_id);

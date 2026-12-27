@@ -309,8 +309,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     let out_dir = out_dir.unwrap_or_else(|| manifest_root.join("dist"));
-    fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("failed to create output directory '{}': {e}", out_dir.display()))?;
+    fs::create_dir_all(&out_dir).map_err(|e| {
+        format!(
+            "failed to create output directory '{}': {e}",
+            out_dir.display()
+        )
+    })?;
     let target_sub = target.as_str();
     let target_rel_dir = SafeRelPath::parse(&format!("artifacts/{target_sub}/{}", target_triple.as_str()))
         .map_err(|e| format!("invalid artifact subdir: {e}"))?;

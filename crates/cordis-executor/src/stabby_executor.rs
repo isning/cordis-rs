@@ -58,8 +58,9 @@ use crate::library_staging::{
 use crate::runtime_store::PreloadedRuntime;
 use crate::stream::{CordisStreamLimits, CoreStreamAnchor, HostStreamRegistry};
 use crate::wasi_permissions::{
-    check_authority_capability, current_host_caller_authority, default_restricted_authority,
-    enter_host_caller_authority, with_host_caller_authority,
+    check_domain_authority_capability, check_scoped_authority_capability,
+    current_host_caller_authority, default_restricted_authority, enter_host_caller_authority,
+    with_host_caller_authority,
 };
 
 pub use cordis_plugin_abi::stabby_v1::StabbyPluginEntry;
@@ -349,7 +350,6 @@ pub struct StabbyExecutor {
     library: Arc<StabbyLoadedLibrary>,
     native_abi_table: Arc<NativeAbiTable>,
     authority: Arc<PluginAuthority>,
-    container_dirs: Option<ContainerDirs>,
 }
 
 impl StabbyExecutor {
@@ -531,12 +531,11 @@ impl StabbyExecutor {
         if let Some(ref rt) = preloaded_runtime
             && let Some(stage_dir) = staged.dir_to_remove().or_else(|| staged.path().parent())
         {
-            rt.stage_macos_symlinks(stage_dir).map_err(|err| {
-                StabbyLoadError::LibraryLoad {
+            rt.stage_macos_symlinks(stage_dir)
+                .map_err(|err| StabbyLoadError::LibraryLoad {
                     path: path_buf.clone(),
                     detail: err.to_string(),
-                }
-            })?;
+                })?;
         }
 
         let library = open_platform_plugin_library(staged.path(), preloaded_runtime.is_some())
@@ -625,7 +624,6 @@ impl StabbyExecutor {
             }),
             native_abi_table: Arc::new(NativeAbiTable::new()),
             authority: default_authority,
-            container_dirs: None,
         })
     }
 
@@ -641,7 +639,6 @@ impl StabbyExecutor {
     /// `caller_has_permission`, and `container_dir` hostcalls (`AP-70`).
     #[must_use]
     pub fn with_authority(mut self, authority: Arc<PluginAuthority>) -> Self {
-        self.container_dirs = Some(authority.container_dirs().clone());
         self.authority = authority;
         self
     }
@@ -649,8 +646,7 @@ impl StabbyExecutor {
     /// Attaches scoped [`ContainerDirs`] for `container_dir` hostcalls (`AP-70`).
     #[must_use]
     pub fn with_container_dirs(mut self, container_dirs: ContainerDirs) -> Self {
-        self.authority = Arc::new(self.authority.with_container_dirs(container_dirs.clone()));
-        self.container_dirs = Some(container_dirs);
+        self.authority = Arc::new(self.authority.with_container_dirs(Some(container_dirs)));
         self
     }
 
@@ -754,7 +750,6 @@ impl StabbyExecutor {
 pub struct StabbyInstance {
     native_abi_table: Arc<NativeAbiTable>,
     authority: Arc<PluginAuthority>,
-    container_dirs: Option<ContainerDirs>,
     config_json: Vec<u8>,
     scope: Option<HostAsyncScope>,
     publications: Arc<Mutex<HashMap<u64, MultiLanePublicationGuard>>>,
@@ -782,13 +777,11 @@ impl PluginExecutor for StabbyExecutor {
         let library = Arc::clone(&self.library);
         let native_abi_table = Arc::clone(&self.native_abi_table);
         let authority = self.authority.clone();
-        let container_dirs = self.container_dirs.clone();
         Box::pin(async move {
             Ok(StabbyInstance {
                 library,
                 native_abi_table,
                 authority,
-                container_dirs,
                 config_json: definition.config_json,
                 scope: None,
                 publications: Arc::new(Mutex::new(HashMap::new())),
@@ -807,7 +800,6 @@ impl ForeignInstance for StabbyInstance {
         let library = Arc::clone(&self.library);
         let fallback_table = Arc::clone(&self.native_abi_table);
         let authority = self.authority.clone();
-        let container_dirs = self.container_dirs.clone();
         let config_json = self.config_json.clone();
         let publications = Arc::clone(&self.publications);
 
@@ -825,7 +817,6 @@ impl ForeignInstance for StabbyInstance {
                 scope: scope.clone(),
                 native_abi_table: effective_table,
                 authority,
-                container_dirs,
                 publications: Arc::clone(&publications),
                 event_registrations: Arc::new(Mutex::new(HashMap::new())),
                 next_pub_id: Arc::new(AtomicU64::new(1)),
@@ -991,7 +982,6 @@ struct StabbyHostBridge {
     scope: HostAsyncScope,
     native_abi_table: Arc<NativeAbiTable>,
     authority: Arc<PluginAuthority>,
-    container_dirs: Option<ContainerDirs>,
     publications: Arc<Mutex<HashMap<u64, MultiLanePublicationGuard>>>,
     event_registrations: Arc<Mutex<HashMap<u64, cordis_core::event::ListenerRegistration>>>,
     next_pub_id: Arc<AtomicU64>,
@@ -1049,7 +1039,6 @@ impl StabbyHostBridge {
             scope: self.scope.clone(),
             native_abi_table: Arc::clone(&self.native_abi_table),
             authority: self.authority.clone(),
-            container_dirs: self.container_dirs.clone(),
             publications: Arc::clone(&self.publications),
             event_registrations: Arc::clone(&self.event_registrations),
             next_pub_id: Arc::clone(&self.next_pub_id),
@@ -1588,42 +1577,44 @@ fn build_portable_endpoint_for_ffi(
                 receipt: None,
             })?;
 
-            match with_host_caller_authority(
-                caller,
-                PanicSafeFuture::new(BoundaryPhase::ServiceCall, abi_fut),
-            )
-            .await {
-                Ok(AbiOutcome::Ok(env)) => {
-                    let env = env.ensure_host_owned();
-                    Ok(CodecResponse {
-                        codec: CodecId::from(env.codec),
-                        payload: env.payload.as_slice().to_vec(),
-                    })
-                }
-                Ok(AbiOutcome::Err(err)) => {
-                    let err = err.ensure_host_owned();
-                    Err(PortableServiceFailure {
-                        code: err.code.as_str().to_owned(),
-                        message: err.message.as_str().to_owned(),
-                        receipt: None,
-                    })
-                }
-                Ok(AbiOutcome::Panicked(diagnostic)) => {
-                    let diagnostic = diagnostic.ensure_host_owned();
-                    Err(PortableServiceFailure {
+                match with_host_caller_authority(
+                    caller,
+                    PanicSafeFuture::new(BoundaryPhase::ServiceCall, abi_fut),
+                )
+                .await
+                {
+                    Ok(AbiOutcome::Ok(env)) => {
+                        let env = env.ensure_host_owned();
+                        Ok(CodecResponse {
+                            codec: CodecId::from(env.codec),
+                            payload: env.payload.as_slice().to_vec(),
+                        })
+                    }
+                    Ok(AbiOutcome::Err(err)) => {
+                        let err = err.ensure_host_owned();
+                        Err(PortableServiceFailure {
+                            code: err.code.as_str().to_owned(),
+                            message: err.message.as_str().to_owned(),
+                            receipt: None,
+                        })
+                    }
+                    Ok(AbiOutcome::Panicked(diagnostic)) => {
+                        let diagnostic = diagnostic.ensure_host_owned();
+                        Err(PortableServiceFailure {
+                            code: "cordis/stabby-panic".to_owned(),
+                            message: diagnostic.as_str().to_owned(),
+                            receipt: None,
+                        })
+                    }
+                    Err(err) => Err(PortableServiceFailure {
                         code: "cordis/stabby-panic".to_owned(),
-                        message: diagnostic.as_str().to_owned(),
+                        message: err.to_string(),
                         receipt: None,
-                    })
+                    }),
                 }
-                Err(err) => Err(PortableServiceFailure {
-                    code: "cordis/stabby-panic".to_owned(),
-                    message: err.to_string(),
-                    receipt: None,
-                }),
-            }
-        })
-    })
+            })
+        },
+    )
 }
 
 fn map_codec_service_error(err: CodecServiceError) -> AbiError {
@@ -1658,19 +1649,25 @@ fn map_codec_service_error(err: CodecServiceError) -> AbiError {
             "cordis/stale-generation",
             err.to_string(),
         ),
-        CodecServiceError::Negotiation(_)
-        | CodecServiceError::ResponseCodecMismatch { .. } => AbiError::new(
-            AbiStatusCode::CodecUnsupported,
-            "cordis/codec-unsupported",
-            err.to_string(),
+        CodecServiceError::Negotiation(_) | CodecServiceError::ResponseCodecMismatch { .. } => {
+            AbiError::new(
+                AbiStatusCode::CodecUnsupported,
+                "cordis/codec-unsupported",
+                err.to_string(),
+            )
+        }
+        CodecServiceError::MalformedEnvelope { .. } | CodecServiceError::EncodeFailed { .. } => {
+            AbiError::new(
+                AbiStatusCode::InvalidArg,
+                "cordis/invalid-arg",
+                err.to_string(),
+            )
+        }
+        other => AbiError::new(
+            AbiStatusCode::Internal,
+            "cordis/service-call",
+            other.to_string(),
         ),
-        CodecServiceError::MalformedEnvelope { .. }
-        | CodecServiceError::EncodeFailed { .. } => AbiError::new(
-            AbiStatusCode::InvalidArg,
-            "cordis/invalid-arg",
-            err.to_string(),
-        ),
-        other => AbiError::new(AbiStatusCode::Internal, "cordis/service-call", other.to_string()),
     }
 }
 
@@ -2319,7 +2316,7 @@ fn require_stabby_capability(
     name: &str,
     scope: &str,
 ) -> Result<(), AbiError> {
-    if check_authority_capability(&bridge.authority, name, scope) {
+    if check_scoped_authority_capability(&bridge.authority, name, scope) {
         Ok(())
     } else {
         Err(AbiError::new(
@@ -2527,7 +2524,7 @@ extern "C" fn host_portable_service_codec_mask(host_data: *mut c_void, name: Abi
             return CodecMask::EMPTY;
         }
         let name_str = name.as_str();
-        if !check_authority_capability(&bridge.authority, "service:call", name_str) {
+        if !check_scoped_authority_capability(&bridge.authority, "service:call", name_str) {
             return CodecMask::EMPTY;
         }
         let Ok(contract) = default_portable_contract(name_str) else {
@@ -2703,10 +2700,10 @@ extern "C" fn host_event_codec_mask(host_data: *mut c_void, event_name: AbiStr) 
             return CodecMask::ALL;
         };
         let ev = event_name.as_str();
-        let allowed = check_authority_capability(&bridge.authority, "event:emit", ev)
-            || check_authority_capability(&bridge.authority, "event:query", ev)
-            || check_authority_capability(&bridge.authority, "event:waterfall", ev)
-            || check_authority_capability(&bridge.authority, "event:subscribe", ev);
+        let allowed = check_scoped_authority_capability(&bridge.authority, "event:emit", ev)
+            || check_scoped_authority_capability(&bridge.authority, "event:query", ev)
+            || check_scoped_authority_capability(&bridge.authority, "event:waterfall", ev)
+            || check_scoped_authority_capability(&bridge.authority, "event:subscribe", ev);
         if !allowed {
             return CodecMask::EMPTY;
         }
@@ -2741,7 +2738,17 @@ extern "C" fn host_on_wire_prefix(
         if bridge.context.validate().is_err() {
             return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
         }
-        if let Err(err) = require_stabby_capability(bridge, "event:subscribe", prefix.as_str()) {
+        if prefix.as_str().is_empty() {
+            if !check_domain_authority_capability(&bridge.authority, "event:subscribe") {
+                return AbiOutcome::Err(AbiError::new(
+                    AbiStatusCode::PermissionDenied,
+                    "cordis/capability-denied",
+                    "capability `event:subscribe` was not granted",
+                ));
+            }
+        } else if let Err(err) =
+            require_stabby_capability(bridge, "event:subscribe", prefix.as_str())
+        {
             return AbiOutcome::Err(err);
         }
         if codec_mask.is_empty() {
@@ -3043,12 +3050,10 @@ extern "C" fn host_with_isolated_service(
             .context
             .with_isolated_service(ServiceName::from(name.as_str().to_owned()))
         {
-            Ok(child_ctx) => {
-                match bridge.derive_child(child_ctx, true) {
-                    Ok(child_bridge) => AbiOutcome::Ok(Arc::into_raw(child_bridge) as *mut c_void),
-                    Err(err) => AbiOutcome::Err(err),
-                }
-            }
+            Ok(child_ctx) => match bridge.derive_child(child_ctx, true) {
+                Ok(child_bridge) => AbiOutcome::Ok(Arc::into_raw(child_bridge) as *mut c_void),
+                Err(err) => AbiOutcome::Err(err),
+            },
             Err(_) => AbiOutcome::Err(AbiError::unavailable("plugin generation is closed")),
         }
     }))
@@ -3079,12 +3084,10 @@ extern "C" fn host_with_service_realms(
         }
 
         match bridge.context.with_service_realms(resolved) {
-            Ok(Ok(child_ctx)) => {
-                match bridge.derive_child(child_ctx, true) {
-                    Ok(child_bridge) => AbiOutcome::Ok(Arc::into_raw(child_bridge) as *mut c_void),
-                    Err(err) => AbiOutcome::Err(err),
-                }
-            }
+            Ok(Ok(child_ctx)) => match bridge.derive_child(child_ctx, true) {
+                Ok(child_bridge) => AbiOutcome::Ok(Arc::into_raw(child_bridge) as *mut c_void),
+                Err(err) => AbiOutcome::Err(err),
+            },
             Ok(Err(err)) => AbiOutcome::Err(AbiError::new(
                 AbiStatusCode::InvalidArg,
                 "cordis/realm-mapping-error",
@@ -3122,12 +3125,10 @@ extern "C" fn host_with_child_scope(host_data: *mut c_void) -> AbiOutcome<*mut c
             return AbiOutcome::Err(AbiError::invalid_arg("null host context"));
         };
         match bridge.context.with_child_scope() {
-            Ok(child_ctx) => {
-                match bridge.derive_child(child_ctx, false) {
-                    Ok(child_bridge) => AbiOutcome::Ok(Arc::into_raw(child_bridge) as *mut c_void),
-                    Err(err) => AbiOutcome::Err(err),
-                }
-            }
+            Ok(child_ctx) => match bridge.derive_child(child_ctx, false) {
+                Ok(child_bridge) => AbiOutcome::Ok(Arc::into_raw(child_bridge) as *mut c_void),
+                Err(err) => AbiOutcome::Err(err),
+            },
             Err(_) => AbiOutcome::Err(AbiError::unavailable("plugin generation is closed")),
         }
     }))
@@ -3216,11 +3217,8 @@ extern "C" fn host_caller_has_permission(host_data: *mut c_void, permission_id: 
             return false;
         };
         let perm = permission_id.as_str();
-        if perm.is_empty() {
-            return false;
-        }
         current_host_caller_authority()
-            .is_some_and(|caller| caller.checker().check_permission(perm).is_ok())
+            .is_some_and(|caller| caller.checker().check_scoped_permission(perm))
     }))
     .unwrap_or(false)
 }
@@ -3240,22 +3238,13 @@ extern "C" fn host_container_dir(host_data: *mut c_void, kind: u8) -> AbiOutcome
                 )));
             }
         };
-        let dirs = bridge
-            .container_dirs
-            .as_ref()
-            .unwrap_or_else(|| bridge.authority.container_dirs());
-        let path = match dir_kind {
-            cordis_permissions::ContainerDirKind::Data => &dirs.data_dir,
-            cordis_permissions::ContainerDirKind::Cache => &dirs.cache_dir,
-            cordis_permissions::ContainerDirKind::Tmp => &dirs.tmp_dir,
-        };
-        if path.as_os_str().is_empty() {
-            AbiOutcome::Err(AbiError::not_found(
+        let Some(dirs) = bridge.authority.container_dirs() else {
+            return AbiOutcome::Err(AbiError::not_found(
                 "container_dirs not configured for this plugin instance",
-            ))
-        } else {
-            AbiOutcome::Ok(AbiStr::from(path.to_string_lossy().as_ref()))
-        }
+            ));
+        };
+        let path = dirs.get(dir_kind);
+        AbiOutcome::Ok(AbiStr::from(path.to_string_lossy().as_ref()))
     }))
     .unwrap_or_else(|_| AbiOutcome::Panicked(AbiStr::from("panic in host_container_dir")))
 }
@@ -3485,11 +3474,7 @@ mod tests {
             &cordis_permissions::PermissionEntitlements::default(),
             None,
             &policy,
-            ContainerDirs {
-                data_dir: PathBuf::new(),
-                cache_dir: PathBuf::new(),
-                tmp_dir: PathBuf::new(),
-            },
+            None,
         )
         .expect("compile standard test authority");
         Arc::new(PluginAuthority::from_grant(grant))
@@ -3576,7 +3561,6 @@ mod tests {
             scope,
             native_abi_table: Arc::new(NativeAbiTable::new()),
             authority: default_restricted_authority("test.stabby.bridge"),
-            container_dirs: None,
             publications: Arc::new(Mutex::new(HashMap::new())),
             event_registrations: Arc::new(Mutex::new(HashMap::new())),
             next_pub_id: Arc::new(AtomicU64::new(1)),
@@ -3723,7 +3707,6 @@ mod tests {
             }),
             native_abi_table: Arc::new(NativeAbiTable::new()),
             authority: standard_test_authority("test.stabby.portable"),
-            container_dirs: None,
         });
 
         let root = CoreContext::new();
@@ -4000,7 +3983,6 @@ mod tests {
             }),
             native_abi_table: Arc::new(NativeAbiTable::new()),
             authority: standard_test_authority("inv.stabby.scope_realm"),
-            container_dirs: None,
         });
         let prepared = executor
             .prepare_plugin(serde_json::json!({}))
@@ -4011,5 +3993,174 @@ mod tests {
             .expect("stabby scope/realm/toctou plugin must succeed");
         assert_eq!(seen.load(Ordering::SeqCst), 1);
         handle.dispose().await.unwrap();
+    }
+
+    extern "C" fn noop_wire_prefix_cb(
+        _state: *mut c_void,
+        _event_name: AbiStr,
+        _codec: WireCodec,
+        _payload: AbiBytes,
+        _origin_tag: StabbyOption<u64>,
+    ) -> AbiFuture<StabbyOption<AbiEnvelope>> {
+        AbiFuture::ready(AbiOutcome::Ok(StabbyOption::None()))
+    }
+
+    #[test]
+    fn stabby_host_permission_bridge_contracts_hold() {
+        struct ThreadWaker(std::thread::Thread);
+        impl std::task::Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+        let mut cx = std::task::Context::from_waker(&waker);
+
+        let mut fut = std::pin::pin!(async {
+            let root = CoreContext::new();
+            let _wire_reg = root
+                .on_wire_with(
+                    "demo.ev",
+                    cordis_core::WireCodecMask::from(CodecMask::from_codec(WireCodec::Json)),
+                    cordis_core::event::observer(
+                        |_ctx, _payload: cordis_core::event::OpaqueWirePayload| async {
+                            Ok::<(), std::convert::Infallible>(())
+                        },
+                    ),
+                    cordis_core::event::ListenerOptions::default(),
+                )
+                .expect("register demo.ev wire listener");
+
+            let captured = Arc::new(Mutex::new(None));
+            let plugin = ForeignPlugin::new(
+                "test.stabby.perm_contracts",
+                Arc::new(CaptureExecutor(Arc::clone(&captured))),
+            );
+            let input = Plugin::prepare(&plugin, ()).unwrap();
+            let handle = root
+                .spawn(PreparedPlugin::from_input(plugin, input))
+                .await
+                .expect("spawn capture");
+            let fctx = captured.lock().take().expect("captured ForeignContext");
+
+            let make_auth = |allow: &[&str], dirs: Option<ContainerDirs>| -> Arc<PluginAuthority> {
+                let grant = cordis_permissions::PermissionGrant::compile(
+                    "test.stabby.perm",
+                    &cordis_permissions::PermissionEntitlements::default(),
+                    None,
+                    &cordis_permissions::PermissionPolicyConfig {
+                        preset: cordis_permissions::PermissionPreset::Restricted,
+                        allow: allow.iter().copied().map(str::to_owned).collect(),
+                        ..Default::default()
+                    },
+                    dirs,
+                )
+                .expect("compile auth");
+                Arc::new(PluginAuthority::from_grant(grant))
+            };
+
+            let bridge_with = |auth: Arc<PluginAuthority>| -> Arc<StabbyHostBridge> {
+                let mut b = make_dummy_bridge(fctx.clone(), "test.stabby.perm");
+                Arc::get_mut(&mut b).expect("sole Arc").authority = auth;
+                b
+            };
+
+            let bridge_base = bridge_with(make_auth(&[], None));
+            let base_ptr = Arc::as_ptr(&bridge_base) as *mut c_void;
+
+            // 1. `require_stabby_capability` fail-closed vs granted.
+            assert!(require_stabby_capability(&bridge_base, "service:call", "svc.x").is_err());
+
+            // 2. `host_event_codec_mask` 4-domain disjunction: each single grant independently unlocks mask.
+            let json_mask = CodecMask::from_codec(WireCodec::Json);
+            assert_eq!(
+                host_event_codec_mask(base_ptr, AbiStr::from("demo.ev")),
+                CodecMask::EMPTY
+            );
+            for single_perm in [
+                "event:emit:demo.ev",
+                "event:query:demo.ev",
+                "event:waterfall:demo.ev",
+                "event:subscribe:demo.ev",
+            ] {
+                let b = bridge_with(make_auth(&[single_perm], None));
+                let ptr = Arc::as_ptr(&b) as *mut c_void;
+                assert_eq!(
+                    host_event_codec_mask(ptr, AbiStr::from("demo.ev")),
+                    json_mask,
+                    "single permission `{single_perm}` must authorize event_codec_mask"
+                );
+            }
+
+            // 3. `host_on_wire_prefix` empty-prefix domain check vs granted.
+            assert!(matches!(
+                host_on_wire_prefix(
+                    base_ptr,
+                    AbiStr::from(""),
+                    0,
+                    json_mask,
+                    AbiOwnedPtr::null(),
+                    noop_wire_prefix_cb,
+                ),
+                AbiOutcome::Err(ref e) if e.status == AbiStatusCode::PermissionDenied
+            ));
+            let sub_bridge = bridge_with(make_auth(&["event:subscribe"], None));
+            let sub_ptr = Arc::as_ptr(&sub_bridge) as *mut c_void;
+            assert!(matches!(
+                host_on_wire_prefix(
+                    sub_ptr,
+                    AbiStr::from(""),
+                    0,
+                    json_mask,
+                    AbiOwnedPtr::null(),
+                    noop_wire_prefix_cb,
+                ),
+                AbiOutcome::Ok(id) if id >= 1
+            ));
+
+            // 4. `host_caller_has_permission` true, false, and no-caller cases.
+            assert!(!host_caller_has_permission(
+                base_ptr,
+                AbiStr::from("demo:allowed")
+            ));
+            let caller_auth = make_auth(&["demo:allowed"], None);
+            {
+                let _guard = enter_host_caller_authority(Some(&caller_auth));
+                assert!(host_caller_has_permission(
+                    base_ptr,
+                    AbiStr::from("demo:allowed")
+                ));
+                assert!(!host_caller_has_permission(
+                    base_ptr,
+                    AbiStr::from("demo:missing")
+                ));
+            }
+
+            // 5. `host_container_dir` unconfigured vs configured.
+            assert!(matches!(
+                host_container_dir(base_ptr, 0),
+                AbiOutcome::Err(ref e) if e.status == AbiStatusCode::NotFound
+            ));
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let dirs = ContainerDirs::try_new(
+                tmp.path().join("d"),
+                tmp.path().join("c"),
+                tmp.path().join("t"),
+            )
+            .expect("dirs");
+            let dir_bridge = bridge_with(make_auth(&[], Some(dirs.clone())));
+            assert!(matches!(
+                host_container_dir(Arc::as_ptr(&dir_bridge) as *mut c_void, 0),
+                AbiOutcome::Ok(ref s) if s.as_str() == dirs.data_dir.to_string_lossy()
+            ));
+
+            handle.dispose().await.unwrap();
+        });
+        loop {
+            if let std::task::Poll::Ready(()) = fut.as_mut().poll(&mut cx) {
+                break;
+            }
+            std::thread::park();
+        }
     }
 }

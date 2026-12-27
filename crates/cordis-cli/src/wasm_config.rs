@@ -25,7 +25,7 @@ pub struct WasmBuildConfig {
     /// Whether the plugin explicitly opts into idle `Store` hibernation (`rehydrate()`).
     pub hibernatable: bool,
     /// Per-plugin linear memory ceiling in bytes (default: 2 MiB).
-    pub max_memory_bytes: usize,
+    pub max_memory_bytes: u64,
 }
 
 impl Default for WasmBuildConfig {
@@ -176,7 +176,7 @@ impl WasmBuildConfig {
             "--wasm-max-memory" => {
                 let raw = take_opt_value(args, i, inline, "--wasm-max-memory")?;
                 self.max_memory_bytes = raw
-                    .parse::<usize>()
+                    .parse::<u64>()
                     .map_err(|_| format!("invalid integer '{raw}' for --wasm-max-memory"))?;
                 Ok(true)
             }

@@ -198,7 +198,7 @@ async fn real_cdylib_responder_wire_bytes_owned_survives_provider_disposal() {
             preset: cordis_permissions::PermissionPreset::Standard,
             ..Default::default()
         },
-        cordis_permissions::ContainerDirs::new("", "", ""),
+        None,
     )
     .expect("compile trusted grant");
     let authority = std::sync::Arc::new(cordis_permissions::PluginAuthority::from_grant(grant));

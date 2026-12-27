@@ -7,10 +7,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use cordis_permissions::{
-    PermissionChecker, PermissionGrant, PermissionLockEntry, PermissionPolicyConfig,
+    ContainerDirs, PermissionChecker, PermissionGrant, PermissionLockEntry, PermissionPolicyConfig,
 };
 use cordis_plugin_abi::v1::{PermissionEntitlements, validate_plugin_id};
-use cordis_plugin_sdk::permissions::ContainerDirs;
 use deno_core::{JsRuntime, OpState, op2};
 use serde::Deserialize;
 
@@ -34,6 +33,7 @@ struct OfficialPackageJson {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OfficialPackageCordisSection {
     #[serde(default)]
     plugin_id: Option<String>,
@@ -44,8 +44,11 @@ struct OfficialPackageCordisSection {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CompanionManifestJson {
     plugin_id: String,
+    #[serde(default)]
+    version: Option<String>,
     #[serde(default)]
     locales: Option<String>,
     #[serde(default)]
@@ -166,6 +169,10 @@ fn load_optional_companion_manifest(
     let m: CompanionManifestJson =
         serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
     validate_plugin_id(&m.plugin_id).map_err(|e| anyhow!("invalid plugin_id: {e}"))?;
+    if let Some(ref ver) = m.version {
+        cordis_permissions::validate_semver_version(ver)
+            .map_err(|e| anyhow!("invalid companion version '{ver}': {e}"))?;
+    }
     if let Some(ref loc) = m.locales {
         validate_safe_locales_dir(pkg_dir, loc)?;
     }
@@ -501,22 +508,22 @@ pub fn compatibility_runtime_for_package(
 ) -> Result<(JsRuntime, Arc<PermissionChecker>)> {
     let pkg_dir = cordis_bundle::ConfinedDir::open_root(&package_root)
         .with_context(|| format!("open confined package root {}", package_root.display()))?;
-    let package_root = cordis_permissions::normalize_confined_path(pkg_dir.root());
+    let package_root = pkg_dir.root().to_path_buf();
     let loaded = load_js_package_entitlements(&package_root)?;
-    let grant = PermissionGrant::compile(
-        &loaded.plugin_id,
-        &loaded.permissions,
-        lock_entry,
-        policy,
-        container_dirs.clone(),
-    )
-    .map_err(|e| anyhow!("permission compilation failed: {e}"))?;
     cordis_bundle::safe_fs::ensure_private_dir(&container_dirs.data_dir)
         .map_err(|e| anyhow!("failed to create plugin data dir: {e}"))?;
     cordis_bundle::safe_fs::ensure_private_dir(&container_dirs.cache_dir)
         .map_err(|e| anyhow!("failed to create plugin cache dir: {e}"))?;
     cordis_bundle::safe_fs::ensure_private_dir(&container_dirs.tmp_dir)
         .map_err(|e| anyhow!("failed to create plugin tmp dir: {e}"))?;
+    let grant = PermissionGrant::compile(
+        &loaded.plugin_id,
+        &loaded.permissions,
+        lock_entry,
+        policy,
+        Some(container_dirs),
+    )
+    .map_err(|e| anyhow!("permission compilation failed: {e}"))?;
     let checker = Arc::new(PermissionChecker::new(grant));
 
     let mut runtime =
@@ -556,57 +563,6 @@ pub fn compatibility_runtime_for_package(
     Ok((runtime, checker))
 }
 
-fn resolve_root_for_match(root: &Path) -> Option<PathBuf> {
-    if let Ok(canon) = std::fs::canonicalize(root) {
-        return Some(cordis_permissions::normalize_confined_path(&canon));
-    }
-    let mut missing = Vec::new();
-    let mut cur = root;
-    loop {
-        if let Ok(canon) = std::fs::canonicalize(cur) {
-            let mut out = cordis_permissions::normalize_confined_path(&canon);
-            for comp in missing.into_iter().rev() {
-                out.push(comp);
-            }
-            return Some(out);
-        }
-        let name = cur.file_name()?.to_os_string();
-        missing.push(name);
-        cur = cur.parent()?;
-    }
-}
-
-fn find_matched_fs_root(
-    checker: &PermissionChecker,
-    canonical_target: &Path,
-    write: bool,
-) -> Option<PathBuf> {
-    let grant = checker.grant();
-    let cdirs = grant.container_dirs();
-    for root in [&cdirs.data_dir, &cdirs.cache_dir, &cdirs.tmp_dir] {
-        let Some(canon_root) = resolve_root_for_match(root) else {
-            continue;
-        };
-        if cordis_permissions::confined_path_starts_with(canonical_target, &canon_root) {
-            return Some(canon_root);
-        }
-    }
-    let extra_roots = if write {
-        grant.granted_write_paths()
-    } else {
-        grant.granted_paths()
-    };
-    for root in extra_roots {
-        let Some(canon_root) = resolve_root_for_match(root) else {
-            continue;
-        };
-        if cordis_permissions::confined_path_starts_with(canonical_target, &canon_root) {
-            return Some(canon_root);
-        }
-    }
-    None
-}
-
 #[op2]
 #[string]
 pub(crate) fn op_cordis_fs_read_text(
@@ -624,19 +580,13 @@ pub(crate) fn op_cordis_fs_read_text(
             "permission denied: fs read requires an absolute path",
         ));
     }
-    let canonical = sandbox
+    let checked = sandbox
         .checker
         .check_fs_path(req_path, cordis_permissions::FsAccessMode::Read)
         .map_err(|e| deno_error::JsErrorBox::generic(format!("permission denied: {e}")))?;
-    let matched_root =
-        find_matched_fs_root(&sandbox.checker, &canonical, false).ok_or_else(|| {
-            deno_error::JsErrorBox::generic(
-                "permission denied: target does not match any allowed filesystem root",
-            )
-        })?;
     cordis_bundle::safe_fs::read_confined_target_utf8_bounded(
-        &matched_root,
-        &canonical,
+        &checked.matched_root,
+        &checked.resolved,
         MAX_JS_FS_BYTES as u64,
     )
     .map_err(|e| deno_error::JsErrorBox::generic(format!("fs read failed: {e}")))
@@ -665,39 +615,23 @@ pub(crate) fn op_cordis_fs_write_text(
             "permission denied: fs write requires an absolute path",
         ));
     }
-    let canonical = sandbox
+    let checked = sandbox
         .checker
         .check_fs_path(req_path, cordis_permissions::FsAccessMode::Write)
         .map_err(|e| deno_error::JsErrorBox::generic(format!("permission denied: {e}")))?;
-    let dirs = sandbox.checker.grant().container_dirs();
-    for dir in [&dirs.data_dir, &dirs.cache_dir, &dirs.tmp_dir] {
-        if let Ok(canon_dir) = std::fs::canonicalize(dir)
-            && cordis_permissions::confined_paths_equal(
-                &canonical,
-                &cordis_permissions::normalize_confined_path(&canon_dir),
-            )
-        {
-            return Err(deno_error::JsErrorBox::generic(
-                "fs write failed: cannot overwrite container root directory",
-            ));
-        }
-    }
-    let matched_root =
-        find_matched_fs_root(&sandbox.checker, &canonical, true).ok_or_else(|| {
-            deno_error::JsErrorBox::generic(
-                "permission denied: target does not match any allowed filesystem root",
-            )
-        })?;
-    if cordis_permissions::confined_paths_equal(&canonical, &matched_root)
-        && matched_root.symlink_metadata().is_ok_and(|m| m.is_dir())
+    if cordis_permissions::confined_path_equal(&checked.resolved, &checked.matched_root)
+        && checked
+            .matched_root
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir())
     {
         return Err(deno_error::JsErrorBox::generic(
             "fs write failed: cannot overwrite allowed root directory",
         ));
     }
     cordis_bundle::safe_fs::write_confined_target(
-        &matched_root,
-        &canonical,
+        &checked.matched_root,
+        &checked.resolved,
         content.as_bytes(),
         0o600,
     )

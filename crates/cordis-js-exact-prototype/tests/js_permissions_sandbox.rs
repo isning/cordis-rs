@@ -7,8 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cordis_js_exact_prototype::permissions::{
     compatibility_runtime_for_package, load_js_package_entitlements,
 };
-use cordis_permissions::{PermissionPolicyConfig, PermissionPreset};
-use cordis_plugin_sdk::permissions::ContainerDirs;
+use cordis_permissions::{ContainerDirs, PermissionPolicyConfig, PermissionPreset};
 use deno_core::ModuleSpecifier;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);

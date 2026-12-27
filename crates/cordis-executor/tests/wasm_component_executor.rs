@@ -32,11 +32,7 @@ fn standard_test_authority(
         &cordis_plugin_abi::v1::PermissionEntitlements::default(),
         None,
         &policy,
-        cordis_plugin_abi::v1::ContainerDirs {
-            data_dir: std::path::PathBuf::new(),
-            cache_dir: std::path::PathBuf::new(),
-            tmp_dir: std::path::PathBuf::new(),
-        },
+        None,
     )
     .expect("compile standard test grant");
     Arc::new(cordis_permissions::PluginAuthority::from_grant(grant))

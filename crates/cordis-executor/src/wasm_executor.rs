@@ -51,8 +51,9 @@ use crate::c_abi_executor::dispatch_c_abi_host_op_async;
 use crate::sandbox::{ExecutionGuard, ExecutorMetrics, WasmAllocationMode, WasmResourceLimits};
 use crate::stream::{CordisStreamLimits, HostStreamRegistry};
 use crate::wasi_permissions::{
-    check_authority_capability, current_host_caller_authority, default_restricted_authority,
-    with_host_caller_authority,
+    DescriptorPermissionError, check_domain_authority_capability,
+    check_scoped_authority_capability, current_host_caller_authority, default_restricted_authority,
+    validate_descriptor_permissions_json, with_host_caller_authority,
 };
 
 use crate::dual_lane::{
@@ -223,7 +224,7 @@ pub struct WasmComponentDefinition {
     authority: Arc<PluginAuthority>,
     host_env: BTreeMap<String, String>,
     hibernatable: bool,
-    max_memory_bytes: Option<usize>,
+    max_memory_bytes: Option<u64>,
     cache_compiled_module: Option<bool>,
 }
 
@@ -330,13 +331,13 @@ impl WasmComponentDefinition {
     }
 
     /// Override the linear memory ceiling (in bytes) for this plugin's `Store`.
-    pub fn with_max_memory_bytes(mut self, max_memory_bytes: usize) -> Self {
+    pub fn with_max_memory_bytes(mut self, max_memory_bytes: u64) -> Self {
         self.max_memory_bytes = Some(max_memory_bytes);
         self
     }
 
     /// Return the optional per-plugin linear memory ceiling override.
-    pub fn max_memory_bytes(&self) -> Option<usize> {
+    pub fn max_memory_bytes(&self) -> Option<u64> {
         self.max_memory_bytes
     }
 
@@ -350,7 +351,7 @@ impl WasmComponentDefinition {
 
     /// Attach scoped [`ContainerDirs`] for WASI preopens and `container_dir` hostcalls.
     pub fn with_container_dirs(mut self, container_dirs: ContainerDirs) -> Self {
-        self.authority = Arc::new(self.authority.with_container_dirs(container_dirs));
+        self.authority = Arc::new(self.authority.with_container_dirs(Some(container_dirs)));
         self
     }
 
@@ -1508,7 +1509,7 @@ fn wire_codec_to_wit(codec: WireCodec) -> WitCodec {
 
 impl WasmStoreState {
     fn is_capability_granted(&self, name: &str, scope: &str) -> bool {
-        check_authority_capability(&self.authority, name, scope)
+        check_scoped_authority_capability(&self.authority, name, scope)
     }
 
     fn require_capability(&self, name: &str, scope: &str) -> Result<(), WitPluginError> {
@@ -2658,13 +2659,10 @@ impl wit_host::HostContext for WasmStoreState {
         _self_: Resource<WasmContextResource>,
         permission_id: String,
     ) -> wasmtime::Result<bool> {
-        if permission_id.is_empty() {
-            return Ok(false);
-        }
         Ok(self
             .active_caller
             .as_ref()
-            .is_some_and(|caller| caller.checker().check_permission(&permission_id).is_ok()))
+            .is_some_and(|caller| caller.checker().check_scoped_permission(&permission_id)))
     }
 
     async fn container_dir(
@@ -2672,24 +2670,27 @@ impl wit_host::HostContext for WasmStoreState {
         _self_: Resource<WasmContextResource>,
         kind: WitContainerDirKind,
     ) -> wasmtime::Result<Result<String, WitPluginError>> {
-        if let Err(err) = self.require_capability("fs:read", "") {
-            return Ok(Err(err));
+        if !check_domain_authority_capability(&self.authority, "fs:read") {
+            self.metrics.record_permission_denial();
+            return Ok(Err(plugin_err_with_status(
+                WitStatusCode::PermissionDenied,
+                "cordis/capability-denied",
+                "capability `fs:read` was not granted",
+            )));
         }
-        let dirs = self.authority.container_dirs();
-        let (path, virtual_path) = match kind {
-            WitContainerDirKind::Data => (&dirs.data_dir, "/data"),
-            WitContainerDirKind::Cache => (&dirs.cache_dir, "/cache"),
-            WitContainerDirKind::Tmp => (&dirs.tmp_dir, "/tmp"),
-        };
-        if path.as_os_str().is_empty() {
-            Ok(Err(plugin_err_with_status(
+        let Some(_dirs) = self.authority.container_dirs() else {
+            return Ok(Err(plugin_err_with_status(
                 WitStatusCode::NotFound,
                 "cordis/container-dir-unconfigured",
                 "container_dirs not configured for this plugin instance",
-            )))
-        } else {
-            Ok(Ok(virtual_path.to_owned()))
-        }
+            )));
+        };
+        let virtual_path = match kind {
+            WitContainerDirKind::Data => "/data",
+            WitContainerDirKind::Cache => "/cache",
+            WitContainerDirKind::Tmp => "/tmp",
+        };
+        Ok(Ok(virtual_path.to_owned()))
     }
 
     async fn stream_open(
@@ -3057,7 +3058,7 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                         op,
                         &req_bytes,
                         |cap_name, scope| {
-                            if check_authority_capability(&authority_for_auth, cap_name, scope) {
+                            if check_scoped_authority_capability(&authority_for_auth, cap_name, scope) {
                                 Ok(())
                             } else {
                                 metrics_for_auth.record_permission_denial();
@@ -3720,6 +3721,23 @@ pub struct WasmComponentInstance {
     stream_cancelled: Arc<AtomicBool>,
 }
 
+fn resolve_plugin_max_memory_bytes(
+    plugin_cap: Option<u64>,
+    executor_max: usize,
+) -> Result<usize, WasmLoadError> {
+    match plugin_cap {
+        Some(cap) => usize::try_from(cap)
+            .ok()
+            .filter(|&c| c <= executor_max)
+            .ok_or_else(|| {
+                WasmLoadError::Engine(format!(
+                    "plugin max_memory_bytes ({cap}) exceeds executor max_memory_bytes ({executor_max})"
+                ))
+            }),
+        None => Ok(executor_max),
+    }
+}
+
 impl ForeignInstance for WasmComponentInstance {
     type Error = WasmLoadError;
 
@@ -3735,19 +3753,16 @@ impl ForeignInstance for WasmComponentInstance {
         let plugin_derived_context_count = Arc::clone(&self.plugin_derived_context_count);
         let executor_derived_context_count = Arc::clone(&self.executor_derived_context_count);
         let mut limits = self.limits.clone();
-        let pooling_mem_err = if let Some(cap) = self.definition.max_memory_bytes
-            && cap > limits.max_memory_bytes
-        {
-            Some(WasmLoadError::Engine(format!(
-                "plugin max_memory_bytes ({cap}) exceeds executor max_memory_bytes ({})",
-                limits.max_memory_bytes
-            )))
-        } else {
-            None
+        let pooling_mem_err = match resolve_plugin_max_memory_bytes(
+            self.definition.max_memory_bytes,
+            limits.max_memory_bytes,
+        ) {
+            Ok(resolved_max) => {
+                limits.max_memory_bytes = resolved_max;
+                None
+            }
+            Err(err) => Some(err),
         };
-        if let Some(cap) = self.definition.max_memory_bytes {
-            limits.max_memory_bytes = cap;
-        }
         let metrics = Arc::clone(&self.metrics);
         let mirrored_epoch = Arc::clone(&self.mirrored_epoch);
         let soft_yield_ticks = self.soft_yield_ticks;
@@ -3897,107 +3912,24 @@ impl ForeignInstance for WasmComponentInstance {
                 ),
             )
             .await
-                .map_err(|e| {
-                    metrics.record_trap();
-                    WasmLoadError::Trap {
-                        phase: "descriptor",
-                        detail: format!("{e:#}"),
-                    }
-                })?;
-            let perms_raw = descriptor.permissions_json.trim();
-            if !perms_raw.is_empty() {
-                let parsed: serde_json::Value = serde_json::from_str(perms_raw).map_err(|err| {
-                    WasmLoadError::Engine(format!(
-                        "invalid permissions_json in Wasm plugin descriptor: {err}"
-                    ))
-                })?;
-                match parsed {
-                    serde_json::Value::Array(items) => {
-                        for item in items {
-                            let (cap_name, cap_scope) = match item {
-                                serde_json::Value::String(name) if !name.trim().is_empty() => {
-                                    (name, "*".to_owned())
-                                }
-                                serde_json::Value::Object(map) => {
-                                    let Some(name) = map
-                                        .get("name")
-                                        .and_then(|v| v.as_str())
-                                        .filter(|s| !s.trim().is_empty())
-                                    else {
-                                        return Err(WasmLoadError::Engine(
-                                            "permissions_json object entry missing non-empty `name`".into(),
-                                        ));
-                                    };
-                                    let scope = match map.get("scope") {
-                                        None | Some(serde_json::Value::Null) => "*".to_owned(),
-                                        Some(serde_json::Value::String(s)) => s.clone(),
-                                        Some(_) => {
-                                            return Err(WasmLoadError::Engine(
-                                                "permissions_json `scope` must be a string".into(),
-                                            ));
-                                        }
-                                    };
-                                    (name.to_owned(), scope)
-                                }
-                                _ => {
-                                    return Err(WasmLoadError::Engine(
-                                        "permissions_json array contains invalid capability entry".into(),
-                                    ));
-                                }
-                            };
-                            if store.data().require_capability(&cap_name, &cap_scope).is_err() {
-                                return Err(WasmLoadError::CapabilityDenied {
-                                    name: cap_name,
-                                    scope: cap_scope,
-                                });
-                            }
-                        }
-                    }
-                    serde_json::Value::Object(ref map) => {
-                        const ALLOWED_KEYS: [&str; 4] =
-                            ["schema_version", "defines", "required", "optional"];
-                        if let Some(unknown) = map.keys().find(|k| !ALLOWED_KEYS.contains(&k.as_str())) {
-                            return Err(WasmLoadError::Engine(format!(
-                                "unknown field `{unknown}` in permissions_json PermissionEntitlements object"
-                            )));
-                        }
-                        let entitlements: cordis_permissions::PermissionEntitlements =
-                            serde_json::from_value(parsed).map_err(|err| {
-                                WasmLoadError::Engine(format!(
-                                    "invalid PermissionEntitlements object in permissions_json: {err}"
-                                ))
-                            })?;
-                        entitlements
-                            .validate(store.data().authority.plugin_id())
-                            .map_err(|reason| {
-                                WasmLoadError::Engine(format!(
-                                    "invalid PermissionEntitlements in permissions_json: {reason}"
-                                ))
-                            })?;
-                        let required_only = cordis_permissions::PermissionEntitlements {
-                            optional: Vec::new(),
-                            defines: Vec::new(),
-                            ..entitlements
-                        };
-                        let items = store
-                            .data()
-                            .authority
-                            .checker()
-                            .audit_entitlements(&required_only, "en");
-                        if let Some(denied) = items.into_iter().find(|item| !item.granted) {
-                            return Err(WasmLoadError::CapabilityDenied {
-                                name: denied.id,
-                                scope: denied.description,
-                            });
-                        }
-                    }
-                    _ => {
-                        return Err(WasmLoadError::Engine(
-                            "permissions_json must be a JSON array or PermissionEntitlements object".into(),
-                        ));
-                    }
+            .map_err(|e| {
+                metrics.record_trap();
+                WasmLoadError::Trap {
+                    phase: "descriptor",
+                    detail: format!("{e:#}"),
                 }
-            }
+            })?;
+            validate_descriptor_permissions_json(
+                &store.data().authority,
+                Some(&store.data().metrics),
+                &descriptor.permissions_json,
+            )
+            .map_err(|err| match err {
+                DescriptorPermissionError::Invalid(msg) => WasmLoadError::Engine(msg),
+                DescriptorPermissionError::Denied { name, scope } => {
+                    WasmLoadError::CapabilityDenied { name, scope }
+                }
+            })?;
 
             // 2. Allocate root `context` resource and run guest activate() with
             //    the slot marked active so reentrant self-calls fail deterministically.
@@ -4760,14 +4692,7 @@ impl PluginExecutor for WasmtimeExecutor {
 
     fn prepare(&self, config: Self::Config) -> Result<Self::Definition, Self::Error> {
         let _kind = detect_wasm_artifact_kind(&config.wasm_bytes)?;
-        if let Some(cap) = config.max_memory_bytes
-            && cap > self.limits.max_memory_bytes
-        {
-            return Err(WasmLoadError::Engine(format!(
-                "plugin max_memory_bytes ({cap}) exceeds executor max_memory_bytes ({})",
-                self.limits.max_memory_bytes
-            )));
-        }
+        resolve_plugin_max_memory_bytes(config.max_memory_bytes, self.limits.max_memory_bytes)?;
         Ok(config)
     }
 
@@ -4858,5 +4783,269 @@ mod cwasm_cache_dir_tests {
                     .expect("restore 0700");
             }
         }
+    }
+
+    fn block_on_std<F: std::future::Future>(fut: F) -> F::Output {
+        struct ThreadWaker(std::thread::Thread);
+        impl std::task::Wake for ThreadWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            if let std::task::Poll::Ready(val) = fut.as_mut().poll(&mut cx) {
+                return val;
+            }
+            std::thread::park();
+        }
+    }
+
+    fn make_auth(
+        plugin_id: &str,
+        allow: &[&str],
+        dirs: Option<ContainerDirs>,
+    ) -> Arc<PluginAuthority> {
+        let grant = cordis_permissions::PermissionGrant::compile(
+            plugin_id,
+            &cordis_permissions::PermissionEntitlements::default(),
+            None,
+            &cordis_permissions::PermissionPolicyConfig {
+                preset: cordis_permissions::PermissionPreset::Restricted,
+                allow: allow.iter().copied().map(str::to_owned).collect(),
+                ..Default::default()
+            },
+            dirs,
+        )
+        .expect("compile test auth");
+        Arc::new(PluginAuthority::from_grant(grant))
+    }
+
+    #[test]
+    fn wasm_max_memory_bounds_and_host_context_permission_methods_hold() {
+        assert_eq!(
+            resolve_plugin_max_memory_bytes(None, 16_777_216).unwrap(),
+            16_777_216
+        );
+        assert_eq!(
+            resolve_plugin_max_memory_bytes(Some(2_097_152), 16_777_216).unwrap(),
+            2_097_152
+        );
+        assert_eq!(
+            resolve_plugin_max_memory_bytes(Some(16_777_216), 16_777_216).unwrap(),
+            16_777_216
+        );
+        assert!(resolve_plugin_max_memory_bytes(Some(16_777_217), 16_777_216).is_err());
+
+        let exec = WasmtimeExecutor::new().expect("new executor");
+        let max_mem = exec.limits.max_memory_bytes as u64;
+        let core_magic = b"\0asm\x01\0\0\0".to_vec();
+        assert!(
+            exec.prepare(
+                WasmComponentDefinition::from_bytes(
+                    "test.mem.ok",
+                    "test.mem.ok",
+                    core_magic.clone()
+                )
+                .expect("from_bytes")
+                .with_max_memory_bytes(max_mem)
+            )
+            .is_ok()
+        );
+        assert!(
+            exec.prepare(
+                WasmComponentDefinition::from_bytes("test.mem.over", "test.mem.over", core_magic)
+                    .expect("from_bytes")
+                    .with_max_memory_bytes(max_mem + 1)
+            )
+            .is_err()
+        );
+
+        struct CapExec(Arc<SyncMutex<Option<ForeignContext>>>);
+        struct CapInst(Arc<SyncMutex<Option<ForeignContext>>>);
+        impl crate::PluginExecutor for CapExec {
+            type Config = ();
+            type Definition = ();
+            type Instance = CapInst;
+            type Error = std::convert::Infallible;
+            fn prepare(&self, (): ()) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn instantiate(
+                &self,
+                (): (),
+            ) -> crate::ExecutorFuture<'_, Result<CapInst, Self::Error>> {
+                let s = Arc::clone(&self.0);
+                Box::pin(async move { Ok(CapInst(s)) })
+            }
+        }
+        impl crate::ForeignInstance for CapInst {
+            type Error = std::convert::Infallible;
+            fn activate(
+                &mut self,
+                ctx: ForeignContext,
+            ) -> crate::ExecutorFuture<'_, Result<(), Self::Error>> {
+                *self.0.lock() = Some(ctx);
+                Box::pin(async { Ok(()) })
+            }
+            fn close(self) -> crate::ExecutorFuture<'static, Result<(), Self::Error>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        block_on_std(async {
+            let root = cordis_core::Context::new();
+            let cap_slot = Arc::new(SyncMutex::new(None));
+            let plugin = crate::ForeignPlugin::new(
+                "test.wasm.cap",
+                Arc::new(CapExec(Arc::clone(&cap_slot))),
+            );
+            let input = cordis_core::Plugin::prepare(&plugin, ()).unwrap();
+            let handle = root
+                .spawn(cordis_core::PreparedPlugin::from_input(plugin, input))
+                .await
+                .expect("spawn capture");
+            let fctx = cap_slot.lock().take().expect("captured ForeignContext");
+
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let dirs = ContainerDirs::try_new(
+                tmp.path().join("d"),
+                tmp.path().join("c"),
+                tmp.path().join("t"),
+            )
+            .expect("container dirs");
+
+            let stream_reg = HostStreamRegistry::for_context(&fctx).expect("stream reg");
+            let host_env = BTreeMap::new();
+            let build_state = |auth: Arc<PluginAuthority>| {
+                build_component_store(ComponentStoreParams {
+                    engine: &exec.engine,
+                    generation_id: 1,
+                    context: fctx.clone(),
+                    live_slot: Weak::new(),
+                    codec_cache: Arc::new(PortableCodecCache::new()),
+                    next_handle_id: Arc::new(AtomicU64::new(1)),
+                    publications: Arc::new(SyncMutex::new(HashMap::new())),
+                    event_listeners: Arc::new(SyncMutex::new(HashMap::new())),
+                    stream_registry: Arc::clone(&stream_reg),
+                    open_streams: Arc::new(SyncMutex::new(Vec::new())),
+                    stream_cancel: Arc::new(Notify::new()),
+                    stream_cancelled: Arc::new(AtomicBool::new(false)),
+                    plugin_derived_context_count: Arc::new(AtomicUsize::new(0)),
+                    executor_derived_context_count: Arc::new(AtomicUsize::new(0)),
+                    live_stores: Arc::new(AtomicUsize::new(0)),
+                    limits: exec.limits.clone(),
+                    metrics: Arc::new(ExecutorMetrics::new()),
+                    authority: auth,
+                    host_env: &host_env,
+                    mirrored_epoch: Arc::new(AtomicU64::new(0)),
+                    soft_yield_ticks: 10,
+                    execution_semaphore: Arc::new(Semaphore::new(4)),
+                })
+                .expect("build store")
+            };
+
+            let mut denied_store = build_state(make_auth("test.wasm.denied", &[], None));
+            assert!(!denied_store.data().is_capability_granted("fs:read", "data"));
+            assert!(
+                !wit_host::HostContext::caller_has_permission(
+                    denied_store.data_mut(),
+                    Resource::new_own(0),
+                    "demo:perm".to_owned(),
+                )
+                .await
+                .unwrap()
+            );
+            assert!(
+                wit_host::HostContext::container_dir(
+                    denied_store.data_mut(),
+                    Resource::new_own(0),
+                    WitContainerDirKind::Data,
+                )
+                .await
+                .unwrap()
+                .is_err()
+            );
+
+            let mut nodir_store = build_state(make_auth("test.wasm.nodir", &["fs:read"], None));
+            assert!(
+                wit_host::HostContext::container_dir(
+                    nodir_store.data_mut(),
+                    Resource::new_own(0),
+                    WitContainerDirKind::Data,
+                )
+                .await
+                .unwrap()
+                .is_err()
+            );
+
+            let mut ok_store = build_state(make_auth(
+                "test.wasm.ok",
+                &["fs:read", "service:call:svc.ok"],
+                Some(dirs),
+            ));
+            assert!(
+                ok_store
+                    .data()
+                    .is_capability_granted("service:call", "svc.ok")
+            );
+            ok_store.data_mut().active_caller =
+                Some(make_auth("test.caller", &["demo:allowed"], None));
+            assert!(
+                wit_host::HostContext::caller_has_permission(
+                    ok_store.data_mut(),
+                    Resource::new_own(0),
+                    "demo:allowed".to_owned(),
+                )
+                .await
+                .unwrap()
+            );
+            assert!(
+                !wit_host::HostContext::caller_has_permission(
+                    ok_store.data_mut(),
+                    Resource::new_own(0),
+                    "demo:missing".to_owned(),
+                )
+                .await
+                .unwrap()
+            );
+            assert_eq!(
+                wit_host::HostContext::container_dir(
+                    ok_store.data_mut(),
+                    Resource::new_own(0),
+                    WitContainerDirKind::Data,
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+                "/data"
+            );
+            assert_eq!(
+                wit_host::HostContext::container_dir(
+                    ok_store.data_mut(),
+                    Resource::new_own(0),
+                    WitContainerDirKind::Cache,
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+                "/cache"
+            );
+            assert_eq!(
+                wit_host::HostContext::container_dir(
+                    ok_store.data_mut(),
+                    Resource::new_own(0),
+                    WitContainerDirKind::Tmp,
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+                "/tmp"
+            );
+
+            handle.dispose().await.unwrap();
+        });
     }
 }

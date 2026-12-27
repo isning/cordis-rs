@@ -180,17 +180,19 @@ fn load_lockfile_if_exists(path: &Path) -> Result<PermissionLockfile, String> {
     .map_err(|e| format!("failed to read lockfile '{}': {e}", path.display()))?;
     let lockfile: PermissionLockfile = serde_json::from_slice(&bytes)
         .map_err(|e| format!("failed to parse lockfile '{}': {e}", path.display()))?;
-    if lockfile.schema_version != 1 {
-        return Err(format!(
-            "unsupported lockfile schema_version {} in '{}' (expected 1)",
-            lockfile.schema_version,
-            path.display()
-        ));
-    }
+    lockfile
+        .validate()
+        .map_err(|e| format!("invalid lockfile '{}': {e}", path.display()))?;
     Ok(lockfile)
 }
 
 fn save_lockfile_atomic(path: &Path, lockfile: &PermissionLockfile) -> Result<(), String> {
+    lockfile.validate().map_err(|e| {
+        format!(
+            "refusing to persist invalid lockfile '{}': {e}",
+            path.display()
+        )
+    })?;
     safe_fs::ensure_parent_dirs_nofollow(path).map_err(|e| {
         format!(
             "failed to create parent directory for '{}': {e}",
@@ -207,8 +209,8 @@ fn artifact_digest_for_lock(loaded: &LoadedInput) -> String {
     loaded
         .bundle
         .as_ref()
-        .map(cordis_bundle::BundleManifest::primary_digest)
-        .unwrap_or_else(|| loaded.manifest.version.clone())
+        .and_then(cordis_bundle::BundleManifest::primary_digest)
+        .map_or_else(|| loaded.manifest.version.clone(), |d| d.to_string())
 }
 
 fn run_diff_core(opts: &PermsArgs) -> Result<ExitCode, String> {
@@ -223,7 +225,8 @@ fn run_diff_core(opts: &PermsArgs) -> Result<ExitCode, String> {
         &loaded.manifest.plugin_id,
         artifact_digest_for_lock(&loaded),
         &loaded.manifest.permissions,
-    );
+    )
+    .map_err(|e| e.to_string())?;
     let existing = lockfile.plugins.get(&loaded.manifest.plugin_id);
     let diff = diff_lock_entries(existing, &desired);
 
@@ -316,7 +319,8 @@ fn run_approve(args: &[String]) -> Result<(), String> {
         &loaded.manifest.plugin_id,
         artifact_digest_for_lock(&loaded),
         &loaded.manifest.permissions,
-    );
+    )
+    .map_err(|e| e.to_string())?;
     if !opts.yes {
         let existing = lockfile.plugins.get(&loaded.manifest.plugin_id);
         let diff = diff_lock_entries(existing, &entry);
