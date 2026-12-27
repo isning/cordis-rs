@@ -10,9 +10,10 @@ use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
 use cordis_executor::ForeignPlugin;
 use cordis_js_exact_prototype::{V8ActorExecutor, V8ActorPhase, V8ActorTerminal, V8GuestConfig};
 use cordis_loader::outcome::EntryOutcome;
+use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, PluginEntry};
-use cordis_package::{PreparedTargetCatalogBuilder, PreparedTargetIdentity, Sha256Digest};
+use cordis_package::{PreparedTargetIdentity, PreparedTargetSpec, Sha256Digest};
 use serde_json::Value;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -721,20 +722,20 @@ fn assert_actor_resources_zero(executor: &V8ActorExecutor) {
 }
 
 fn actor_identity() -> PreparedTargetIdentity {
-    PreparedTargetIdentity::new(
-        "r5-v8-actor",
-        "@r5/cordis-exact-fixtures",
-        None,
-        "2d9b4d69cb6f6ddb253252a417449c9cd5e094c37249f37298271ccdef482824"
+    PreparedTargetIdentity::new(PreparedTargetSpec {
+        resolve_key: "r5-v8-actor",
+        package_name: "@r5/cordis-exact-fixtures",
+        package_version: None,
+        artifact_sha256: "2d9b4d69cb6f6ddb253252a417449c9cd5e094c37249f37298271ccdef482824"
             .parse::<Sha256Digest>()
             .unwrap(),
-        "<t025-selected-fixture-probe>",
-        selected_fixture_digest(),
-        "v8-actor",
-        "cordis-js-v8@1",
-        "cordis@4.0.0-rc.13-selected",
-        "minimal-ecmascript",
-    )
+        entrypoint: "<t025-selected-fixture-probe>",
+        module_graph_sha256: Some(selected_fixture_digest()),
+        executor_id: "v8-actor",
+        executor_abi: "cordis-js-v8@1",
+        semantic_profile: "cordis@4.0.0-rc.13-selected",
+        environment_profile: "minimal-ecmascript",
+    })
     .unwrap()
 }
 

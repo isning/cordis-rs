@@ -10,10 +10,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use cordis_permissions_contract::{BoundedReadError, SymlinkPolicy, read_regular_file_bounded};
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
@@ -21,15 +21,37 @@ use thiserror::Error;
 mod catalog;
 mod graph;
 
+/// Maximum permitted byte size for a `package.json` manifest (`1 MiB`).
+pub const MAX_PACKAGE_MANIFEST_BYTES: u64 = 1_048_576;
+
+/// Maximum permitted byte size for one ECMAScript module source file (`16 MiB`).
+pub const MAX_MODULE_SOURCE_BYTES: u64 = 16_777_216;
+
 pub use catalog::{
     CatalogBuildError, CatalogFingerprint, CatalogResolveError, PreparedTargetIdentity,
-    TargetFailure, TargetPhase, TargetTerminalState,
+    PreparedTargetSpec, TargetFailure, TargetPhase, TargetTerminalState,
 };
 
 pub use graph::{
     ModuleEdge, ModuleEdgeKind, ModuleGraphBuilder, ModuleGraphError, ModuleGraphPhase,
     ModuleGraphTerminalState, ModuleId, ModuleTarget, PreparedModule, PreparedModuleGraph,
 };
+
+pub(crate) fn has_forbidden_path_char(text: &str) -> bool {
+    text.bytes()
+        .any(|byte| byte == b':' || byte == b'\\' || byte.is_ascii_control())
+        || text
+            .chars()
+            .any(cordis_permissions_contract::is_bidi_control)
+}
+
+const fn decode_lower_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
 
 /// A validated SHA-256 content identity.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,31 +63,52 @@ impl Sha256Digest {
         Self(bytes)
     }
 
+    /// Borrow the raw 32-byte SHA-256 digest without allocation.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     /// Hash the exact bytes supplied by the package source.
     pub fn of(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())
     }
 
+    /// Encode the digest as 64 lower-case ASCII hexadecimal bytes on the stack.
+    pub const fn to_hex_bytes(self) -> [u8; 64] {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = [0u8; 64];
+        let mut index = 0;
+        while index < 32 {
+            let byte = self.0[index];
+            out[index * 2] = HEX[(byte >> 4) as usize];
+            out[index * 2 + 1] = HEX[(byte & 0x0f) as usize];
+            index += 1;
+        }
+        out
+    }
+
     /// Return the lower-case hexadecimal representation.
     pub fn to_hex(self) -> String {
-        let mut output = String::with_capacity(64);
-        for byte in self.0 {
-            use fmt::Write as _;
-            write!(output, "{byte:02x}").expect("writing into a String cannot fail");
-        }
-        output
+        let hex = self.to_hex_bytes();
+        std::str::from_utf8(&hex)
+            .expect("lowercase ASCII hex is valid UTF-8")
+            .to_owned()
     }
 }
 
 impl fmt::Debug for Sha256Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Sha256Digest").field(&self.to_hex()).finish()
+        let hex = self.to_hex_bytes();
+        let text = std::str::from_utf8(&hex).expect("lowercase ASCII hex is valid UTF-8");
+        f.debug_tuple("Sha256Digest").field(&text).finish()
     }
 }
 
 impl fmt::Display for Sha256Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_hex())
+        let hex = self.to_hex_bytes();
+        let text = std::str::from_utf8(&hex).expect("lowercase ASCII hex is valid UTF-8");
+        f.write_str(text)
     }
 }
 
@@ -73,16 +116,17 @@ impl FromStr for Sha256Digest {
     type Err = PackageError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let raw = value.as_bytes();
+        if raw.len() != 64 {
             return Err(PackageError::InvalidContentIdentity);
         }
-        let mut bytes = [0; 32];
-        for (index, byte) in bytes.iter_mut().enumerate() {
-            let offset = index * 2;
-            let chunk = &value.as_bytes()[offset..offset + 2];
-            let text = std::str::from_utf8(chunk).expect("ASCII hex is valid UTF-8");
-            *byte =
-                u8::from_str_radix(text, 16).map_err(|_| PackageError::InvalidContentIdentity)?;
+        let mut bytes = [0u8; 32];
+        for (index, slot) in bytes.iter_mut().enumerate() {
+            let hi = decode_lower_hex_nibble(raw[index * 2])
+                .ok_or(PackageError::InvalidContentIdentity)?;
+            let lo = decode_lower_hex_nibble(raw[index * 2 + 1])
+                .ok_or(PackageError::InvalidContentIdentity)?;
+            *slot = hi * 16 + lo;
         }
         Ok(Self(bytes))
     }
@@ -154,18 +198,15 @@ impl PackagePath {
         let invalid_encoded = ["%2e", "%2f", "%5c"]
             .iter()
             .any(|needle| lowered.contains(needle));
-        let path = value.strip_prefix("./").unwrap_or(&value);
+        let path = &value[2..];
         let invalid_segment = path.is_empty()
             || path.split('/').any(|segment| {
-                segment.is_empty() || segment == "." || segment == ".." || segment == "node_modules"
+                segment.is_empty()
+                    || segment == "."
+                    || segment == ".."
+                    || segment.eq_ignore_ascii_case("node_modules")
             });
-        let windows_drive = path.as_bytes().get(1) == Some(&b':');
-        if value.contains(['\\', '\0'])
-            || value.starts_with('/')
-            || invalid_encoded
-            || invalid_segment
-            || windows_drive
-        {
+        if has_forbidden_path_char(&value) || invalid_encoded || invalid_segment {
             return Err(PackageError::InvalidPackagePath {
                 field: field.to_owned(),
                 value,
@@ -401,6 +442,29 @@ pub struct PackageReader {
     extension_keys: BTreeSet<String>,
 }
 
+fn map_manifest_read_error(requested: &Path, error: BoundedReadError) -> PackageError {
+    match error {
+        BoundedReadError::TooLarge { max_bytes, .. } => {
+            PackageError::ManifestTooLarge { max_bytes }
+        }
+        BoundedReadError::Io { source, .. } => PackageError::ReadManifest {
+            path: requested.to_owned(),
+            source,
+        },
+        BoundedReadError::SymlinkOrReparse { detail, .. } => PackageError::ReadManifest {
+            path: requested.to_owned(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, detail),
+        },
+        BoundedReadError::NotRegularFile { .. } => PackageError::ReadManifest {
+            path: requested.to_owned(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "package manifest path is not a regular file",
+            ),
+        },
+    }
+}
+
 impl PackageReader {
     /// Create a reader that captures no application-specific extensions.
     pub fn new() -> Self {
@@ -418,12 +482,21 @@ impl PackageReader {
     pub fn read(&self, source: PackageSource<'_>) -> Result<PreparedPackage, PackageError> {
         let owned;
         let bytes: &[u8] = match source.input {
-            PackageInput::Bytes(bytes) => bytes,
+            PackageInput::Bytes(bytes) => {
+                if (bytes.len() as u64) > MAX_PACKAGE_MANIFEST_BYTES {
+                    return Err(PackageError::ManifestTooLarge {
+                        max_bytes: MAX_PACKAGE_MANIFEST_BYTES,
+                    });
+                }
+                bytes
+            }
             PackageInput::Path(path) => {
-                owned = fs::read(path).map_err(|source| PackageError::ReadManifest {
-                    path: path.to_owned(),
-                    source,
-                })?;
+                owned = read_regular_file_bounded(
+                    path,
+                    MAX_PACKAGE_MANIFEST_BYTES,
+                    SymlinkPolicy::NoFollow,
+                )
+                .map_err(|error| map_manifest_read_error(path, error))?;
                 &owned
             }
         };
@@ -484,6 +557,12 @@ pub enum PackageError {
         #[source]
         source: std::io::Error,
     },
+    /// The manifest exceeds [`MAX_PACKAGE_MANIFEST_BYTES`].
+    #[error("package manifest exceeds maximum size of {max_bytes} bytes")]
+    ManifestTooLarge {
+        /// Maximum allowed byte length.
+        max_bytes: u64,
+    },
     /// The source is not valid JSON.
     #[error("package manifest is invalid JSON: {0}")]
     Json(serde_json::Error),
@@ -524,8 +603,8 @@ pub enum PackageError {
     /// An export target has an unsupported JSON shape.
     #[error("export target at `{0}` must be a string, object, array, or null")]
     InvalidExportTarget(String),
-    /// A caller-supplied package content identity is not valid SHA-256 hex.
-    #[error("package content identity must be 64 hexadecimal characters")]
+    /// A caller-supplied package content identity is not valid lowercase SHA-256 hex.
+    #[error("package content identity must be 64 lowercase hexadecimal characters")]
     InvalidContentIdentity,
 }
 

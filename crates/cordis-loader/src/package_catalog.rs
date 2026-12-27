@@ -10,10 +10,9 @@ use std::sync::Arc;
 use cordis_core::PreparedPlugin;
 pub use cordis_package::{
     CatalogBuildError, CatalogFingerprint, CatalogResolveError, PreparedTargetIdentity,
-    Sha256Digest, TargetFailure, TargetPhase, TargetTerminalState,
+    PreparedTargetSpec, Sha256Digest, TargetFailure, TargetPhase, TargetTerminalState,
 };
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 
 use crate::plan::InjectEntry;
 use crate::resolver::{PluginRequest, PluginResolver};
@@ -210,40 +209,9 @@ impl PluginResolver for PreparedTargetCatalog {
 }
 
 fn fingerprint(bindings: &[PreparedTargetBinding]) -> CatalogFingerprint {
-    let mut digest = Sha256::new();
-    field(&mut digest, b"cordis-prepared-target-catalog-v1");
-    for binding in bindings {
-        let identity = &binding.identity;
-        for value in [
-            identity.resolve_key(),
-            identity.package_name(),
-            identity.package_version().unwrap_or(""),
-            identity.entrypoint(),
-            identity.executor_id(),
-            identity.executor_abi(),
-            identity.semantic_profile(),
-            identity.environment_profile(),
-        ] {
-            field(&mut digest, value.as_bytes());
-        }
-        field(&mut digest, identity.artifact_sha256().to_hex().as_bytes());
-        match identity.module_graph_sha256() {
-            Some(graph) => field(&mut digest, graph.to_hex().as_bytes()),
-            None => field(&mut digest, b"entry-source-unavailable"),
-        }
-        match &binding.state {
-            BindingState::Ready(_) => field(&mut digest, b"ready"),
-            BindingState::Failed(failure) => {
-                field(&mut digest, b"failed");
-                field(&mut digest, failure.phase().as_str().as_bytes());
-                field(&mut digest, failure.diagnostic().as_bytes());
-            }
-        }
-    }
-    CatalogFingerprint::from_digest(Sha256Digest::from_bytes(digest.finalize().into()))
-}
-
-fn field(digest: &mut Sha256, value: &[u8]) {
-    digest.update((value.len() as u64).to_be_bytes());
-    digest.update(value);
+    CatalogFingerprint::compute(
+        bindings
+            .iter()
+            .map(|binding| (&binding.identity, binding.failure())),
+    )
 }

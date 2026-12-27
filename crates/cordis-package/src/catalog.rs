@@ -7,6 +7,7 @@
 use std::error::Error;
 use std::fmt;
 
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 use crate::Sha256Digest;
@@ -104,6 +105,31 @@ impl TargetFailure {
     }
 }
 
+/// Borrowed coordinates for constructing one [`PreparedTargetIdentity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparedTargetSpec<'a> {
+    /// Unique lookup key consumed by one Loader occurrence.
+    pub resolve_key: &'a str,
+    /// Ecosystem package name retained only as provenance.
+    pub package_name: &'a str,
+    /// Optional ecosystem display version retained only as provenance.
+    pub package_version: Option<&'a str>,
+    /// Exact acquired package content identity.
+    pub artifact_sha256: Sha256Digest,
+    /// Immutable package-relative entrypoint.
+    pub entrypoint: &'a str,
+    /// Exact unchanged module-graph identity when entry source was available.
+    pub module_graph_sha256: Option<Sha256Digest>,
+    /// Explicit executor selection; never inferred from package syntax.
+    pub executor_id: &'a str,
+    /// Exact executor binding ABI.
+    pub executor_abi: &'a str,
+    /// Exact Cordis semantic profile.
+    pub semantic_profile: &'a str,
+    /// Host environment profile, independent from Cordis semantics.
+    pub environment_profile: &'a str,
+}
+
 /// Reproducible identity for one exact prepared target binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedTargetIdentity {
@@ -120,103 +146,36 @@ pub struct PreparedTargetIdentity {
 }
 
 impl PreparedTargetIdentity {
-    /// Freeze the package, artifact, executor and compatibility coordinates.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        resolve_key: impl Into<String>,
-        package_name: impl Into<String>,
-        package_version: Option<&str>,
-        artifact_sha256: Sha256Digest,
-        entrypoint: impl Into<String>,
-        module_graph_sha256: Sha256Digest,
-        executor_id: impl Into<String>,
-        executor_abi: impl Into<String>,
-        semantic_profile: impl Into<String>,
-        environment_profile: impl Into<String>,
-    ) -> Result<Self, CatalogBuildError> {
-        Self::build_inner(
-            resolve_key,
-            package_name,
-            package_version,
-            artifact_sha256,
-            entrypoint,
-            Some(module_graph_sha256),
-            executor_id,
-            executor_abi,
-            semantic_profile,
-            environment_profile,
-        )
-    }
-
-    /// Retain the declared coordinates when the entry source was unavailable.
-    #[allow(clippy::too_many_arguments)]
-    pub fn without_entry_source(
-        resolve_key: impl Into<String>,
-        package_name: impl Into<String>,
-        package_version: Option<&str>,
-        artifact_sha256: Sha256Digest,
-        entrypoint: impl Into<String>,
-        executor_id: impl Into<String>,
-        executor_abi: impl Into<String>,
-        semantic_profile: impl Into<String>,
-        environment_profile: impl Into<String>,
-    ) -> Result<Self, CatalogBuildError> {
-        Self::build_inner(
-            resolve_key,
-            package_name,
-            package_version,
-            artifact_sha256,
-            entrypoint,
-            None,
-            executor_id,
-            executor_abi,
-            semantic_profile,
-            environment_profile,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_inner(
-        resolve_key: impl Into<String>,
-        package_name: impl Into<String>,
-        package_version: Option<&str>,
-        artifact_sha256: Sha256Digest,
-        entrypoint: impl Into<String>,
-        module_graph_sha256: Option<Sha256Digest>,
-        executor_id: impl Into<String>,
-        executor_abi: impl Into<String>,
-        semantic_profile: impl Into<String>,
-        environment_profile: impl Into<String>,
-    ) -> Result<Self, CatalogBuildError> {
-        let identity = Self {
-            resolve_key: resolve_key.into(),
-            package_name: package_name.into(),
-            package_version: package_version.map(str::to_owned),
-            artifact_sha256,
-            entrypoint: entrypoint.into(),
-            module_graph_sha256,
-            executor_id: executor_id.into(),
-            executor_abi: executor_abi.into(),
-            semantic_profile: semantic_profile.into(),
-            environment_profile: environment_profile.into(),
-        };
+    /// Validate and freeze the package, artifact, executor, and compatibility coordinates.
+    pub fn new(spec: PreparedTargetSpec<'_>) -> Result<Self, CatalogBuildError> {
         for (field, value) in [
-            ("resolve key", identity.resolve_key.as_str()),
-            ("package name", identity.package_name.as_str()),
-            ("entrypoint", identity.entrypoint.as_str()),
-            ("executor id", identity.executor_id.as_str()),
-            ("executor ABI", identity.executor_abi.as_str()),
-            ("semantic profile", identity.semantic_profile.as_str()),
-            ("environment profile", identity.environment_profile.as_str()),
+            ("resolve key", spec.resolve_key),
+            ("package name", spec.package_name),
+            ("entrypoint", spec.entrypoint),
+            ("executor id", spec.executor_id),
+            ("executor ABI", spec.executor_abi),
+            ("semantic profile", spec.semantic_profile),
+            ("environment profile", spec.environment_profile),
         ] {
             if value.is_empty() {
                 return Err(CatalogBuildError::EmptyField(field));
             }
         }
-        if identity.package_version.as_deref() == Some("") {
+        if spec.package_version == Some("") {
             return Err(CatalogBuildError::EmptyField("package version"));
         }
-        Ok(identity)
+        Ok(Self {
+            resolve_key: spec.resolve_key.to_owned(),
+            package_name: spec.package_name.to_owned(),
+            package_version: spec.package_version.map(str::to_owned),
+            artifact_sha256: spec.artifact_sha256,
+            entrypoint: spec.entrypoint.to_owned(),
+            module_graph_sha256: spec.module_graph_sha256,
+            executor_id: spec.executor_id.to_owned(),
+            executor_abi: spec.executor_abi.to_owned(),
+            semantic_profile: spec.semantic_profile.to_owned(),
+            environment_profile: spec.environment_profile.to_owned(),
+        })
     }
 
     /// Unique lookup key consumed by one Loader occurrence.
@@ -290,14 +249,72 @@ pub struct CatalogFingerprint(Sha256Digest);
 
 impl CatalogFingerprint {
     /// Wrap a computed catalog SHA-256 digest as a [`CatalogFingerprint`].
-    pub fn from_digest(digest: Sha256Digest) -> Self {
+    pub const fn from_digest(digest: Sha256Digest) -> Self {
         Self(digest)
+    }
+
+    /// Underlying raw [`Sha256Digest`].
+    pub const fn as_digest(self) -> Sha256Digest {
+        self.0
+    }
+
+    /// Stack-allocated 64-byte lower-case hexadecimal receipt.
+    pub const fn to_hex_bytes(self) -> [u8; 64] {
+        self.0.to_hex_bytes()
     }
 
     /// Lower-case SHA-256 receipt.
     pub fn to_hex(self) -> String {
         self.0.to_hex()
     }
+
+    /// Compute a collision-free deterministic receipt over an ordered sequence of
+    /// `(identity, optional_failure)` target bindings using explicit `0u8`/`1u8`
+    /// discriminant bytes and raw 32-byte SHA-256 digests.
+    pub fn compute<'a>(
+        entries: impl IntoIterator<Item = (&'a PreparedTargetIdentity, Option<&'a TargetFailure>)>,
+    ) -> Self {
+        let mut digest = Sha256::new();
+        hash_catalog_field(&mut digest, b"cordis-prepared-target-catalog-v2");
+        for (identity, failure) in entries {
+            hash_catalog_field(&mut digest, identity.resolve_key().as_bytes());
+            hash_catalog_field(&mut digest, identity.package_name().as_bytes());
+            match identity.package_version() {
+                None => digest.update([0u8]),
+                Some(version) => {
+                    digest.update([1u8]);
+                    hash_catalog_field(&mut digest, version.as_bytes());
+                }
+            }
+            digest.update(identity.artifact_sha256().as_bytes());
+            hash_catalog_field(&mut digest, identity.entrypoint().as_bytes());
+            match identity.module_graph_sha256() {
+                None => digest.update([0u8]),
+                Some(graph) => {
+                    digest.update([1u8]);
+                    digest.update(graph.as_bytes());
+                }
+            }
+            hash_catalog_field(&mut digest, identity.executor_id().as_bytes());
+            hash_catalog_field(&mut digest, identity.executor_abi().as_bytes());
+            hash_catalog_field(&mut digest, identity.semantic_profile().as_bytes());
+            hash_catalog_field(&mut digest, identity.environment_profile().as_bytes());
+            match failure {
+                None => digest.update([0u8]),
+                Some(failure) => {
+                    digest.update([1u8]);
+                    hash_catalog_field(&mut digest, failure.phase().as_str().as_bytes());
+                    hash_catalog_field(&mut digest, failure.diagnostic().as_bytes());
+                }
+            }
+        }
+        Self(Sha256Digest::from_bytes(digest.finalize().into()))
+    }
+}
+
+fn hash_catalog_field(digest: &mut Sha256, value: &[u8]) {
+    digest.update((value.len() as u64).to_be_bytes());
+    digest.update(value);
 }
 
 /// Catalog error returned at Loader's existing resolver seam.

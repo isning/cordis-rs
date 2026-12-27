@@ -21,6 +21,9 @@ runner; this crate only prepares their module graph and never rewrites them.
 and built `lib/index.js` from that same Cordis pin. It proves exact package-root
 export selection and retained external edges without a compatibility entry.
 
-`adversarial-js/` contains local negative fixtures. Its `escape.mjs` is a
-symlink to `outside-t022.mjs` and exercises rejection of sources outside the
-selected package root. `invalid.mjs` intentionally fails JavaScript parsing.
+`adversarial-js/` contains local negative regular-file fixtures (`invalid.mjs`
+intentionally fails JavaScript parsing, `nonliteral.mjs` exercises dynamic
+import rejection, `missing.mjs` exercises missing relative imports, and
+`common.cjs` exercises CommonJS rejection). Symlink-escape fixtures are created
+dynamically inside per-test `TempDir` sandboxes so the repository contains zero
+committed symbolic links.

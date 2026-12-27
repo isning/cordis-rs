@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use cordis_core::{Context, FiberState};
 use cordis_loader::LoadPlanBuilder;
-use cordis_package::PreparedTargetCatalogBuilder;
+use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
 use d7_plain_events::register_plain_event_matrix;
 use portable_event_matrix_t106::{
     register_around_matrix, register_query_matrix, verify_around_matrix,

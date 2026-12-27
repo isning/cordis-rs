@@ -19,11 +19,10 @@ use cordis_js_exact_prototype::{
     V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
 };
 use cordis_loader::outcome::EntryOutcome;
+use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, PluginEntry};
-use cordis_package::{
-    PreparedTargetCatalogBuilder, PreparedTargetIdentity, Sha256Digest, TargetFailure,
-};
+use cordis_package::{PreparedTargetIdentity, PreparedTargetSpec, Sha256Digest, TargetFailure};
 use serde_json::json;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -90,18 +89,18 @@ impl Plugin for RustProvider {
 }
 
 fn identity(key: &str, artifact: &[u8], executor: &str) -> PreparedTargetIdentity {
-    PreparedTargetIdentity::new(
-        key,
-        "@cordis/t094-generated-echo",
-        None,
-        Sha256Digest::of(artifact),
-        key,
-        Sha256Digest::of(artifact),
-        executor,
-        "cordis-portable@1",
-        "generated-portable",
-        "trusted-host",
-    )
+    PreparedTargetIdentity::new(PreparedTargetSpec {
+        resolve_key: key,
+        package_name: "@cordis/t094-generated-echo",
+        package_version: None,
+        artifact_sha256: Sha256Digest::of(artifact),
+        entrypoint: key,
+        module_graph_sha256: Some(Sha256Digest::of(artifact)),
+        executor_id: executor,
+        executor_abi: "cordis-portable@1",
+        semantic_profile: "generated-portable",
+        environment_profile: "trusted-host",
+    })
     .unwrap()
 }
 

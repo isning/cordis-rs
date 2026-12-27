@@ -2,9 +2,12 @@
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs;
 use std::path::{Path, PathBuf};
 
+use cordis_permissions_contract::{
+    BoundedReadError, SymlinkPolicy, confined_path_strip_prefix, join_slash_segments,
+    read_regular_file_bounded,
+};
 use oxc_allocator::Allocator;
 use oxc_module_lexer::{ImportType, ModuleLexer};
 use oxc_parser::Parser;
@@ -12,7 +15,10 @@ use oxc_span::SourceType;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
-use crate::{ExportTarget, PackageError, PackageKind, PackagePath, PreparedPackage, Sha256Digest};
+use crate::{
+    ExportTarget, MAX_MODULE_SOURCE_BYTES, PackageError, PackageKind, PackagePath, PreparedPackage,
+    Sha256Digest, has_forbidden_path_char,
+};
 
 /// Stable package-relative identity of one module source.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -263,7 +269,7 @@ impl ModuleGraphBuilder {
     ) -> Result<PreparedModuleGraph, ModuleGraphError> {
         PackagePath::export(entry, "module graph entry")
             .map_err(|error| resolution_error(ModuleGraphPhase::ResolveEntry, entry, error))?;
-        let root = fs::canonicalize(package_root.as_ref()).map_err(|error| {
+        let root = std::fs::canonicalize(package_root.as_ref()).map_err(|error| {
             ModuleGraphError::Resolution {
                 phase: ModuleGraphPhase::ResolveEntry,
                 request: entry.to_owned(),
@@ -274,19 +280,16 @@ impl ModuleGraphBuilder {
         let mut pending = VecDeque::from([(entry_id.clone(), entry_path)]);
         let mut queued = BTreeSet::from([entry_id.clone()]);
         let mut modules = BTreeMap::new();
+        let mut allocator = Allocator::default();
 
         while let Some((id, path)) = pending.pop_front() {
-            let source = fs::read(&path).map_err(|source| ModuleGraphError::ReadSource {
-                module: id.0.clone(),
-                source,
-            })?;
-            let edges = analyze_module(&root, package.kind(), &id, &path, &source)?;
-            for edge in &edges {
-                if let ModuleTarget::Internal(target) = &edge.target
-                    && queued.insert(target.clone())
-                {
-                    let path = root.join(target.as_str().trim_start_matches("./"));
-                    pending.push_back((target.clone(), path));
+            let source = read_module_source(&path, &id)?;
+            let (edges, internal_targets) =
+                analyze_module(&allocator, &root, package.kind(), &id, &path, &source)?;
+            allocator.reset();
+            for (target, target_path) in internal_targets {
+                if queued.insert(target.clone()) {
+                    pending.push_back((target, target_path));
                 }
             }
             modules.insert(
@@ -379,6 +382,21 @@ impl ModuleGraphBuilder {
     }
 }
 
+fn read_module_source(path: &Path, id: &ModuleId) -> Result<Vec<u8>, ModuleGraphError> {
+    read_regular_file_bounded(path, MAX_MODULE_SOURCE_BYTES, SymlinkPolicy::NoFollow).map_err(
+        |error| {
+            let source = match error {
+                BoundedReadError::Io { source, .. } => source,
+                other => std::io::Error::new(std::io::ErrorKind::InvalidData, other.to_string()),
+            };
+            ModuleGraphError::ReadSource {
+                module: id.0.clone(),
+                source,
+            }
+        },
+    )
+}
+
 enum TargetSelection<'a> {
     Selected(&'a PackagePath),
     Blocked,
@@ -421,13 +439,16 @@ fn select_export_target<'a>(
     }
 }
 
+type AnalyzedModule = (Vec<ModuleEdge>, Vec<(ModuleId, PathBuf)>);
+
 fn analyze_module(
+    allocator: &Allocator,
     root: &Path,
     package_kind: PackageKind,
     id: &ModuleId,
     path: &Path,
     source: &[u8],
-) -> Result<Vec<ModuleEdge>, ModuleGraphError> {
+) -> Result<AnalyzedModule, ModuleGraphError> {
     let text = std::str::from_utf8(source).map_err(|_| ModuleGraphError::InvalidUtf8 {
         module: id.0.clone(),
     })?;
@@ -448,8 +469,7 @@ fn analyze_module(
             module: id.0.clone(),
         });
     }
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, text, source_type).parse();
+    let parsed = Parser::new(allocator, text, source_type).parse();
     if !parsed.errors.is_empty() {
         return Err(ModuleGraphError::ParseModule {
             module: id.0.clone(),
@@ -463,6 +483,7 @@ fn analyze_module(
     }
     let lexer = ModuleLexer::new().build(&parsed.program);
     let mut edges = Vec::new();
+    let mut internal_targets = Vec::new();
     for import in lexer.imports {
         if import.t {
             continue;
@@ -479,7 +500,8 @@ fn analyze_module(
             });
         };
         let target = if is_relative(&specifier) {
-            let (target, _) = resolve_import(root, path, &specifier)?;
+            let (target, resolved_path) = resolve_import(root, path, &specifier)?;
+            internal_targets.push((target.clone(), resolved_path));
             ModuleTarget::Internal(target)
         } else {
             ModuleTarget::External(specifier.clone())
@@ -490,11 +512,12 @@ fn analyze_module(
             target,
         });
     }
-    Ok(edges)
+    Ok((edges, internal_targets))
 }
 
 fn resolve_entry(root: &Path, entry: &str) -> Result<(ModuleId, PathBuf), ModuleGraphError> {
-    let requested = root.join(entry.trim_start_matches("./"));
+    let relative = join_slash_segments([entry]);
+    let requested = root.join(relative);
     contain_path(root, requested, entry, ModuleGraphPhase::ResolveEntry)
 }
 
@@ -510,10 +533,18 @@ fn resolve_import(
             diagnostic: "query and fragment module identities are not supported".to_owned(),
         });
     }
+    if has_forbidden_path_char(specifier) {
+        return Err(ModuleGraphError::Resolution {
+            phase: ModuleGraphPhase::ResolveImport,
+            request: specifier.to_owned(),
+            diagnostic: "import specifier contains unsafe path or control characters".to_owned(),
+        });
+    }
+    let relative = join_slash_segments([specifier]);
     let requested = importer
         .parent()
         .expect("a contained module has a package parent")
-        .join(specifier);
+        .join(relative);
     contain_path(root, requested, specifier, ModuleGraphPhase::ResolveImport)
 }
 
@@ -528,27 +559,35 @@ fn contain_path(
         request: request.to_owned(),
         diagnostic: "nested dependencies are not package-owned module sources".to_owned(),
     };
-    if requested.strip_prefix(root).is_ok_and(|path| {
-        path.components()
-            .any(|part| part.as_os_str() == "node_modules")
+    if confined_path_strip_prefix(&requested, root).is_some_and(|path| {
+        path.components().any(|part| {
+            part.as_os_str()
+                .to_str()
+                .is_some_and(|segment| segment.eq_ignore_ascii_case("node_modules"))
+        })
     }) {
         return Err(nested_dependency());
     }
-    let canonical = fs::canonicalize(&requested).map_err(|error| ModuleGraphError::Resolution {
-        phase,
-        request: request.to_owned(),
-        diagnostic: error.to_string(),
-    })?;
-    if !canonical.starts_with(root) || !canonical.is_file() {
+    let canonical =
+        std::fs::canonicalize(&requested).map_err(|error| ModuleGraphError::Resolution {
+            phase,
+            request: request.to_owned(),
+            diagnostic: error.to_string(),
+        })?;
+    let Some(relative) = confined_path_strip_prefix(&canonical, root) else {
+        return Err(ModuleGraphError::Resolution {
+            phase,
+            request: request.to_owned(),
+            diagnostic: "resolved path is not a file contained by the package root".to_owned(),
+        });
+    };
+    if !std::fs::symlink_metadata(&canonical).is_ok_and(|meta| meta.is_file()) {
         return Err(ModuleGraphError::Resolution {
             phase,
             request: request.to_owned(),
             diagnostic: "resolved path is not a file contained by the package root".to_owned(),
         });
     }
-    let relative = canonical
-        .strip_prefix(root)
-        .expect("contained path has root prefix");
     let parts = relative
         .components()
         .map(|part| part.as_os_str().to_str())
@@ -558,14 +597,20 @@ fn contain_path(
             request: request.to_owned(),
             diagnostic: "module path is not valid UTF-8".to_owned(),
         })?;
-    if parts.contains(&"node_modules") {
+    if parts
+        .iter()
+        .any(|segment| segment.eq_ignore_ascii_case("node_modules"))
+    {
         return Err(nested_dependency());
     }
     Ok((ModuleId(format!("./{}", parts.join("/"))), canonical))
 }
 
 fn is_relative(specifier: &str) -> bool {
-    specifier.starts_with("./") || specifier.starts_with("../")
+    specifier == "."
+        || specifier == ".."
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
 }
 
 fn resolution_error(
@@ -587,15 +632,17 @@ fn graph_digest(
     modules: &BTreeMap<ModuleId, PreparedModule>,
 ) -> Sha256Digest {
     let mut digest = Sha256::new();
+    let manifest_hex = manifest_sha256.to_hex_bytes();
     hash_field(&mut digest, b"cordis-package-module-graph-v1");
     hash_field(&mut digest, package_name.as_bytes());
-    hash_field(&mut digest, manifest_sha256.to_string().as_bytes());
+    hash_field(&mut digest, &manifest_hex);
     hash_field(&mut digest, entry.as_str().as_bytes());
     hash_field(&mut digest, &(modules.len() as u64).to_be_bytes());
     for (id, module) in modules {
+        let source_hex = module.source_sha256.to_hex_bytes();
         hash_field(&mut digest, b"module");
         hash_field(&mut digest, id.as_str().as_bytes());
-        hash_field(&mut digest, module.source_sha256.to_string().as_bytes());
+        hash_field(&mut digest, &source_hex);
         hash_field(&mut digest, &(module.edges.len() as u64).to_be_bytes());
         for edge in &module.edges {
             hash_field(&mut digest, b"edge");
@@ -634,17 +681,19 @@ mod containment_tests {
     #[test]
     fn relative_source_cannot_enter_nested_dependency_tree() {
         let root = Path::new("package");
-        let requested = root.join("node_modules/dependency/index.js");
-        let error = contain_path(
-            root,
-            requested,
-            "./node_modules/dependency/index.js",
-            ModuleGraphPhase::ResolveImport,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(error, ModuleGraphError::Resolution { diagnostic, .. }
-            if diagnostic.contains("nested dependencies"))
-        );
+        for segment in ["node_modules", "Node_Modules", "NODE_MODULES"] {
+            let requested = root.join(format!("{segment}/dependency/index.js"));
+            let error = contain_path(
+                root,
+                requested,
+                &format!("./{segment}/dependency/index.js"),
+                ModuleGraphPhase::ResolveImport,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, ModuleGraphError::Resolution { diagnostic, .. }
+                if diagnostic.contains("nested dependencies"))
+            );
+        }
     }
 }

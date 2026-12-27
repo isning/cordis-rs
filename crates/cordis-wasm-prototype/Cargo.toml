@@ -22,7 +22,7 @@ tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 cordis-js-exact-prototype = { path = "../cordis-js-exact-prototype", features = ["test-support"] }
-cordis-loader.workspace = true
+cordis-loader = { workspace = true, features = ["package-catalog"] }
 cordis-package.workspace = true
 examples-common.workspace = true
 serde_json.workspace = true

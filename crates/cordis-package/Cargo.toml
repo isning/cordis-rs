@@ -12,6 +12,7 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
+cordis-permissions-contract = { workspace = true, features = ["fs"] }
 oxc_allocator = { workspace = true }
 oxc_module_lexer = { workspace = true }
 oxc_parser = { workspace = true }
@@ -19,6 +20,9 @@ oxc_span = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

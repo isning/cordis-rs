@@ -4,7 +4,9 @@ use super::*;
 use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, ManagedStartupState, PluginEntry};
-use cordis_package::{CatalogResolveError, PreparedTargetIdentity, Sha256Digest};
+use cordis_package::{
+    CatalogResolveError, PreparedTargetIdentity, PreparedTargetSpec, Sha256Digest,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -219,17 +221,18 @@ async fn exercise() {
     let mut native_catalog = PreparedTargetCatalogBuilder::new();
     native_catalog
         .add_ready(
-            PreparedTargetIdentity::without_entry_source(
-                NATIVE,
-                env!("CARGO_PKG_NAME"),
-                Some(env!("CARGO_PKG_VERSION")),
-                native_digest,
-                "d07::Native",
-                "native-rust",
-                "static-rust",
-                "native-rust",
-                "linux-x86_64",
-            )
+            PreparedTargetIdentity::new(PreparedTargetSpec {
+                resolve_key: NATIVE,
+                package_name: env!("CARGO_PKG_NAME"),
+                package_version: Some(env!("CARGO_PKG_VERSION")),
+                artifact_sha256: native_digest,
+                entrypoint: "d07::Native",
+                module_graph_sha256: None,
+                executor_id: "native-rust",
+                executor_abi: "static-rust",
+                semantic_profile: "native-rust",
+                environment_profile: "linux-x86_64",
+            })
             .unwrap(),
             move |request: PluginRequest<'_>| {
                 assert!(request.config().is_null() && request.inject().is_empty());

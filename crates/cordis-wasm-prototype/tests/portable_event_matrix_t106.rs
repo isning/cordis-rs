@@ -17,11 +17,12 @@ use cordis_js_exact_prototype::{
     V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
 };
 use cordis_loader::outcome::{EntryOutcome, LoadOutcome};
+use cordis_loader::package_catalog::{
+    PreparedTargetCatalogBuilder, PreparedTargetIdentity, PreparedTargetSpec, Sha256Digest,
+    TargetFailure, TargetPhase,
+};
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, PluginEntry};
-use cordis_package::{
-    PreparedTargetCatalogBuilder, PreparedTargetIdentity, Sha256Digest, TargetFailure, TargetPhase,
-};
 use cordis_wasm_prototype::{
     BASE_WORLD, VALUE_PACKET_SCHEMA, ValueNode as WasmValueNode, ValuePacket as WasmValuePacket,
     WASMTIME_VERSION, WasmExecutor, WasmOutputService, WasmPluginConfig, WasmResourceSnapshot,
@@ -566,18 +567,18 @@ impl EventExecutor {
                 "wasmtime",
             ),
         };
-        PreparedTargetIdentity::new(
-            key,
-            "cordis-event-fixture",
-            Some("1.0.0"),
-            Sha256Digest::of(artifact),
+        PreparedTargetIdentity::new(PreparedTargetSpec {
+            resolve_key: key,
+            package_name: "cordis-event-fixture",
+            package_version: Some("1.0.0"),
+            artifact_sha256: Sha256Digest::of(artifact),
             entrypoint,
-            module,
-            executor,
-            "cordis-portable-event@1",
-            "generated-portable",
-            "trusted-host",
-        )
+            module_graph_sha256: Some(module),
+            executor_id: executor,
+            executor_abi: "cordis-portable-event@1",
+            semantic_profile: "generated-portable",
+            environment_profile: "trusted-host",
+        })
         .unwrap()
     }
 }
@@ -915,21 +916,20 @@ pub(crate) fn assert_v8_zero(executor: &V8ActorExecutor) {
 }
 
 pub(crate) fn identity(key: &str) -> PreparedTargetIdentity {
-    PreparedTargetIdentity::new(
-        key,
-        "cordis-event-matrix",
-        Some("1.0.0"),
-        Sha256Digest::of(include_bytes!(
-            "../../cordis-executor/fixtures/portable/generated_lookup.rs"
-        )),
-        "generated_lookup.rs",
-        component_import_graph::digest(),
-        format!("rust-v8-wasmtime@{WASMTIME_VERSION}"),
-        "cordis-portable-event@1",
-        "generated-portable",
-        "trusted-host",
-    )
-    .unwrap()
+    let art = include_bytes!("../../cordis-executor/fixtures/portable/generated_lookup.rs");
+    let executor_id = format!("rust-v8-wasmtime@{WASMTIME_VERSION}");
+    PreparedTargetIdentity::new(PreparedTargetSpec {
+        resolve_key: key,
+        package_name: "cordis-event-matrix",
+        package_version: Some("1.0.0"),
+        artifact_sha256: Sha256Digest::of(art),
+        entrypoint: "generated_lookup.rs",
+        module_graph_sha256: Some(component_import_graph::digest()),
+        executor_id: &executor_id,
+        executor_abi: "cordis-portable-event@1",
+        semantic_profile: "generated-portable",
+        environment_profile: "trusted-host",
+    }).unwrap()
 }
 fn config(cell: usize, p: Language, c: Language, key: &str) -> Value {
     json!({"schema":"cordis.portable.event.matrix.v1","cell":cell,"provider":p.label(),"consumer":c.label(),"key":key})
@@ -1682,18 +1682,18 @@ fn add_js_pair(
         entry.key = Some(key.clone());
         catalog
             .add_ready(
-                PreparedTargetIdentity::new(
-                    &key,
-                    "cordis-js-identity-fixture",
-                    Some("1.0.0"),
-                    Sha256Digest::of(source),
-                    filename,
-                    Sha256Digest::of(source),
-                    "v8",
-                    "cordis-exact-js",
-                    "executor-local",
-                    "trusted-host",
-                )
+                PreparedTargetIdentity::new(PreparedTargetSpec {
+                    resolve_key: &key,
+                    package_name: "cordis-js-identity-fixture",
+                    package_version: Some("1.0.0"),
+                    artifact_sha256: Sha256Digest::of(source),
+                    entrypoint: filename,
+                    module_graph_sha256: Some(Sha256Digest::of(source)),
+                    executor_id: "v8",
+                    executor_abi: "cordis-exact-js",
+                    semantic_profile: "executor-local",
+                    environment_profile: "trusted-host",
+                })
                 .unwrap(),
                 move |request: PluginRequest<'_>| {
                     validate(request, &expected)?;

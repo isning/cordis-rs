@@ -11,7 +11,8 @@ use cordis_loader::package_catalog::{PreparedTargetCatalog, PreparedTargetCatalo
 use cordis_loader::plan::{EntryId, InjectEntry, LoadPlan, LoadPlanBuilder, PluginEntry};
 use cordis_loader::resolver::PluginRequest;
 use cordis_package::{
-    CatalogResolveError, PreparedTargetIdentity, Sha256Digest, TargetFailure, TargetPhase,
+    CatalogResolveError, PreparedTargetIdentity, PreparedTargetSpec, Sha256Digest, TargetFailure,
+    TargetPhase,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -586,36 +587,37 @@ impl DshWebComposition {
             let verified_package = preparation.is_ok().then(|| package_root.clone());
             match preparation {
                 Err(failure) => {
-                    let identity = PreparedTargetIdentity::without_entry_source(
-                        entry.id.clone(),
-                        entry.package.clone(),
-                        version.as_deref(),
-                        artifact,
-                        recorded_entrypoint.clone(),
-                        coordinates.actor,
-                        coordinates.adapter,
-                        coordinates.compatibility,
-                        coordinates.profile,
-                    )?;
+                    let identity = PreparedTargetIdentity::new(PreparedTargetSpec {
+                        resolve_key: &entry.id,
+                        package_name: &entry.package,
+                        package_version: version.as_deref(),
+                        artifact_sha256: artifact,
+                        entrypoint: &recorded_entrypoint,
+                        module_graph_sha256: None,
+                        executor_id: coordinates.actor,
+                        executor_abi: coordinates.adapter,
+                        semantic_profile: coordinates.compatibility,
+                        environment_profile: coordinates.profile,
+                    })?;
                     builder.add_failed(identity, failure)?;
                 }
                 Ok(_) => {
-                    let identity = PreparedTargetIdentity::new(
-                        entry.id.clone(),
-                        entry.package.clone(),
-                        version.as_deref(),
-                        artifact,
-                        recorded_entrypoint.clone(),
-                        Sha256Digest::of(
+                    let identity = PreparedTargetIdentity::new(PreparedTargetSpec {
+                        resolve_key: &entry.id,
+                        package_name: &entry.package,
+                        package_version: version.as_deref(),
+                        artifact_sha256: artifact,
+                        entrypoint: &recorded_entrypoint,
+                        module_graph_sha256: Some(Sha256Digest::of(
                             entry_source
                                 .as_ref()
                                 .expect("successful preparation read entry source"),
-                        ),
-                        coordinates.actor,
-                        coordinates.adapter,
-                        coordinates.compatibility,
-                        coordinates.profile,
-                    )?;
+                        )),
+                        executor_id: coordinates.actor,
+                        executor_abi: coordinates.adapter,
+                        semantic_profile: coordinates.compatibility,
+                        environment_profile: coordinates.profile,
+                    })?;
                     let target = PackageTarget {
                         #[cfg(feature = "v8")]
                         root: package_root,

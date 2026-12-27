@@ -5,9 +5,10 @@ mod support;
 use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
 use cordis_executor::ForeignPlugin;
 use cordis_loader::outcome::{EntryOutcome, LoaderFailure};
+use cordis_loader::package_catalog::{PreparedTargetCatalog, PreparedTargetCatalogBuilder};
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, PluginEntry};
-use cordis_package::{PreparedTargetCatalogBuilder, PreparedTargetIdentity, Sha256Digest};
+use cordis_package::{PreparedTargetIdentity, PreparedTargetSpec, Sha256Digest};
 use cordis_wasm_prototype::{
     BASE_WORLD, VALUE_PACKET_SCHEMA, ValueNode, ValuePacket, WASMTIME_VERSION, WasmEngine,
     WasmExecutor, WasmPluginConfig, WasmResourceSnapshot, unit_packet,
@@ -30,18 +31,19 @@ fn config(initial_config: ValuePacket) -> WasmPluginConfig {
 }
 
 fn identity(key: &str) -> PreparedTargetIdentity {
-    PreparedTargetIdentity::new(
-        key,
-        "@cordis/fixture-rust-component",
-        Some("0.1.0"),
-        Sha256Digest::of(RUST_COMPONENT),
-        "rust-guest.component.wasm",
-        Sha256Digest::of(WIT_WORLD),
-        format!("wasmtime-component@{WASMTIME_VERSION}"),
-        BASE_WORLD,
-        "cordis-rs-core@0.6.1",
-        "component-trusted-host",
-    )
+    let executor_id = format!("wasmtime-component@{WASMTIME_VERSION}");
+    PreparedTargetIdentity::new(PreparedTargetSpec {
+        resolve_key: key,
+        package_name: "@cordis/fixture-rust-component",
+        package_version: Some("0.1.0"),
+        artifact_sha256: Sha256Digest::of(RUST_COMPONENT),
+        entrypoint: "rust-guest.component.wasm",
+        module_graph_sha256: Some(Sha256Digest::of(WIT_WORLD)),
+        executor_id: &executor_id,
+        executor_abi: BASE_WORLD,
+        semantic_profile: "cordis-rs-core@0.6.1",
+        environment_profile: "component-trusted-host",
+    })
     .unwrap()
 }
 
@@ -49,7 +51,7 @@ fn catalog(
     key: &'static str,
     executor: Arc<WasmExecutor>,
     config: WasmPluginConfig,
-) -> cordis_package::PreparedTargetCatalog {
+) -> PreparedTargetCatalog {
     let mut catalog = PreparedTargetCatalogBuilder::new();
     catalog
         .add_ready(identity(key), move |request: PluginRequest<'_>| {

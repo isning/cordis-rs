@@ -8,12 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cordis_core::{FiberState, Plugin, PreparedPlugin};
 use cordis_loader::outcome::{EntryOutcome, LoaderFailure};
+use cordis_loader::package_catalog::{
+    CatalogBuildError, PreparedTargetCatalogBuilder, PreparedTargetIdentity, PreparedTargetSpec,
+    TargetFailure, TargetPhase,
+};
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, PluginEntry};
-use cordis_loader::package_catalog::{
-    CatalogBuildError, PreparedTargetCatalogBuilder, PreparedTargetIdentity, TargetFailure,
-    TargetPhase,
-};
 use cordis_package::{ModuleGraphBuilder, PackageReader, PackageSource, Sha256Digest};
 use serde_json::Value;
 
@@ -92,18 +92,18 @@ async fn unchanged_t004_package_resolves_through_one_catalog_and_load_plan() {
         .unwrap();
     let graph_digest = graph.graph_sha256().to_hex();
     assert_eq!(graph_digest, GRAPH_DIGEST);
-    let identity = PreparedTargetIdentity::new(
-        "r5-fixture",
-        package.name(),
-        package.version(),
-        content,
-        graph.entry().as_str(),
-        graph.graph_sha256(),
-        "v8",
-        "cordis-js-v8@1",
-        "cordis@4.0.0-rc.13-exact",
-        "node-esm",
-    )
+    let identity = PreparedTargetIdentity::new(PreparedTargetSpec {
+        resolve_key: "r5-fixture",
+        package_name: package.name(),
+        package_version: package.version(),
+        artifact_sha256: content,
+        entrypoint: graph.entry().as_str(),
+        module_graph_sha256: Some(graph.graph_sha256()),
+        executor_id: "v8",
+        executor_abi: "cordis-js-v8@1",
+        semantic_profile: "cordis@4.0.0-rc.13-exact",
+        environment_profile: "node-esm",
+    })
     .unwrap();
 
     let applies = Arc::new(AtomicUsize::new(0));
@@ -167,18 +167,18 @@ async fn unchanged_t004_package_resolves_through_one_catalog_and_load_plan() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn prepared_failure_keeps_its_phase_in_the_single_loader_outcome() {
-    let identity = PreparedTargetIdentity::new(
-        "broken-js",
-        "broken-js",
-        Some("1.0.0"),
-        Sha256Digest::of(b"artifact"),
-        "./index.mjs",
-        Sha256Digest::of(b"graph"),
-        "v8",
-        "cordis-js-v8@1",
-        "cordis@4.0.0-rc.13-exact",
-        "node-esm",
-    )
+    let identity = PreparedTargetIdentity::new(PreparedTargetSpec {
+        resolve_key: "broken-js",
+        package_name: "broken-js",
+        package_version: Some("1.0.0"),
+        artifact_sha256: Sha256Digest::of(b"artifact"),
+        entrypoint: "./index.mjs",
+        module_graph_sha256: Some(Sha256Digest::of(b"graph")),
+        executor_id: "v8",
+        executor_abi: "cordis-js-v8@1",
+        semantic_profile: "cordis@4.0.0-rc.13-exact",
+        environment_profile: "node-esm",
+    })
     .unwrap();
     let failure = TargetFailure::new(TargetPhase::Compile, "controlled compile failure").unwrap();
     let mut catalog = PreparedTargetCatalogBuilder::new();
@@ -348,18 +348,82 @@ fn catalog_fingerprint_is_stable_and_includes_the_binding_result() {
     assert_ne!(fingerprint("same"), fingerprint("different"));
 }
 
+#[test]
+fn catalog_fingerprint_distinguishes_absent_optional_coordinates_from_sentinel_strings() {
+    let base_artifact = Sha256Digest::of(b"artifact");
+    let magic_graph = Sha256Digest::of(b"entry-source-unavailable");
+
+    let without_graph = PreparedTargetIdentity::new(PreparedTargetSpec {
+        resolve_key: "target-a",
+        package_name: "@test/target-a",
+        package_version: None,
+        artifact_sha256: base_artifact,
+        entrypoint: "entry-source-unavailable",
+        module_graph_sha256: None,
+        executor_id: "v8",
+        executor_abi: "cordis-js-v8@1",
+        semantic_profile: "cordis@4.0.0-rc.13-exact",
+        environment_profile: "minimal-ecmascript",
+    })
+    .unwrap();
+    let with_magic_graph = PreparedTargetIdentity::new(PreparedTargetSpec {
+        resolve_key: "target-a",
+        package_name: "@test/target-a",
+        package_version: None,
+        artifact_sha256: base_artifact,
+        entrypoint: "entry-source-unavailable",
+        module_graph_sha256: Some(magic_graph),
+        executor_id: "v8",
+        executor_abi: "cordis-js-v8@1",
+        semantic_profile: "cordis@4.0.0-rc.13-exact",
+        environment_profile: "minimal-ecmascript",
+    })
+    .unwrap();
+    let with_version = PreparedTargetIdentity::new(PreparedTargetSpec {
+        resolve_key: "target-a",
+        package_name: "@test/target-a",
+        package_version: Some("0.0.0"),
+        artifact_sha256: base_artifact,
+        entrypoint: "entry-source-unavailable",
+        module_graph_sha256: None,
+        executor_id: "v8",
+        executor_abi: "cordis-js-v8@1",
+        semantic_profile: "cordis@4.0.0-rc.13-exact",
+        environment_profile: "minimal-ecmascript",
+    })
+    .unwrap();
+
+    let fp_of = |identity: PreparedTargetIdentity| {
+        let mut builder = PreparedTargetCatalogBuilder::new();
+        builder
+            .add_ready(identity, |_: PluginRequest<'_>| {
+                Ok(PreparedPlugin::from_input(FailingLifecycle, ()))
+            })
+            .unwrap();
+        builder.finish().fingerprint()
+    };
+
+    let fp_none = fp_of(without_graph);
+    let fp_some = fp_of(with_magic_graph);
+    let fp_ver = fp_of(with_version);
+    assert_ne!(fp_none, fp_some);
+    assert_ne!(fp_none, fp_ver);
+    assert_ne!(fp_some, fp_ver);
+}
+
 fn target_identity(key: &str) -> PreparedTargetIdentity {
-    PreparedTargetIdentity::new(
-        key,
-        format!("@test/{key}"),
-        Some("1.0.0"),
-        Sha256Digest::of(format!("artifact:{key}").as_bytes()),
-        "./index.mjs",
-        Sha256Digest::of(format!("graph:{key}").as_bytes()),
-        "v8",
-        "cordis-js-v8@1",
-        "cordis@4.0.0-rc.13-exact",
-        "minimal-ecmascript",
-    )
+    let pkg = format!("@test/{key}");
+    PreparedTargetIdentity::new(PreparedTargetSpec {
+        resolve_key: key,
+        package_name: &pkg,
+        package_version: Some("1.0.0"),
+        artifact_sha256: Sha256Digest::of(format!("artifact:{key}").as_bytes()),
+        entrypoint: "./index.mjs",
+        module_graph_sha256: Some(Sha256Digest::of(format!("graph:{key}").as_bytes())),
+        executor_id: "v8",
+        executor_abi: "cordis-js-v8@1",
+        semantic_profile: "cordis@4.0.0-rc.13-exact",
+        environment_profile: "minimal-ecmascript",
+    })
     .unwrap()
 }

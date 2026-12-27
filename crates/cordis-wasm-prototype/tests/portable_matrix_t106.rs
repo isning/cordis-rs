@@ -20,12 +20,13 @@ use cordis_js_exact_prototype::{
     V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
 };
 use cordis_loader::outcome::{EntryOutcome, LoadOutcome, LoaderFailure};
+use cordis_loader::package_catalog::{
+    PreparedTargetCatalog, PreparedTargetCatalogBuilder, PreparedTargetIdentity,
+    PreparedTargetSpec, Sha256Digest, TargetFailure, TargetPhase,
+};
 use cordis_loader::plan::{InjectEntry, IsolateEntry, RealmPolicy};
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, PluginEntry};
-use cordis_package::{
-    PreparedTargetCatalogBuilder, PreparedTargetIdentity, Sha256Digest, TargetFailure, TargetPhase,
-};
 use cordis_wasm_prototype::{
     BASE_WORLD, VALUE_PACKET_SCHEMA, ValueNode as WasmValueNode, ValuePacket as WasmValuePacket,
     WASMTIME_VERSION, WasmExecutor, WasmOutputService, WasmPluginConfig, WasmQueryEvent,
@@ -599,19 +600,18 @@ fn identity(
     abi: &str,
     profile: &str,
 ) -> PreparedTargetIdentity {
-    PreparedTargetIdentity::new(
-        key,
-        package,
-        Some("1.0.0"),
-        artifact,
+    PreparedTargetIdentity::new(PreparedTargetSpec {
+        resolve_key: key,
+        package_name: package,
+        package_version: Some("1.0.0"),
+        artifact_sha256: artifact,
         entrypoint,
-        graph,
-        executor,
-        abi,
-        profile,
-        "trusted-host",
-    )
-    .unwrap()
+        module_graph_sha256: Some(graph),
+        executor_id: executor,
+        executor_abi: abi,
+        semantic_profile: profile,
+        environment_profile: "trusted-host",
+    }).unwrap()
 }
 struct CellGraph {
     provider: Language,
@@ -778,7 +778,7 @@ fn portable_occurrence(target: &LoadedTarget) -> ServicePublicationId {
 }
 
 async fn assert_real_target_rejects_corrupt_config(
-    catalog: &cordis_package::PreparedTargetCatalog,
+    catalog: &PreparedTargetCatalog,
     key: &str,
     realm: &str,
     valid: &Value,
@@ -1168,7 +1168,7 @@ pub(crate) async fn restart_at_service_checkpoints(matrix: &ServiceMatrix) {
 pub(crate) fn verify_service_realms(
     matrix: &ServiceMatrix,
     root: &Context,
-    catalog: &cordis_package::PreparedTargetCatalog,
+    catalog: &PreparedTargetCatalog,
     outcome: &LoadOutcome,
     facade_provider: &FiberHandle,
 ) {

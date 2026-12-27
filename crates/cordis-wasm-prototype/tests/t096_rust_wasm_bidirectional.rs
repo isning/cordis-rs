@@ -19,10 +19,11 @@ use cordis_executor::{
     NativePortableEventError, NativePortableNext, NativePortableService, NativePortableServiceRef,
 };
 use cordis_loader::outcome::EntryOutcome;
+use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, PluginEntry};
 use cordis_package::{
-    PreparedTargetCatalogBuilder, PreparedTargetIdentity, Sha256Digest, TargetFailure, TargetPhase,
+    PreparedTargetIdentity, PreparedTargetSpec, Sha256Digest, TargetFailure, TargetPhase,
 };
 use cordis_wasm_prototype::{
     BASE_WORLD, VALUE_PACKET_SCHEMA, ValueNode as WasmValueNode, ValuePacket as WasmValuePacket,
@@ -258,18 +259,18 @@ fn component_config(command: &str) -> WasmPluginConfig {
 }
 
 fn identity(key: &str, artifact: &[u8], executor: &str) -> PreparedTargetIdentity {
-    PreparedTargetIdentity::new(
-        key,
-        "@cordis/t096-generated-portable",
-        None,
-        Sha256Digest::of(artifact),
-        key,
-        Sha256Digest::of(artifact),
-        executor,
-        "cordis-portable@1",
-        "generated-portable",
-        "trusted-host",
-    )
+    PreparedTargetIdentity::new(PreparedTargetSpec {
+        resolve_key: key,
+        package_name: "@cordis/t096-generated-portable",
+        package_version: None,
+        artifact_sha256: Sha256Digest::of(artifact),
+        entrypoint: key,
+        module_graph_sha256: Some(Sha256Digest::of(artifact)),
+        executor_id: executor,
+        executor_abi: "cordis-portable@1",
+        semantic_profile: "generated-portable",
+        environment_profile: "trusted-host",
+    })
     .unwrap()
 }
 

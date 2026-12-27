@@ -1243,12 +1243,14 @@ dependencies = [
 name = "cordis-package"
 version = "0.6.1"
 dependencies = [
+ "cordis-permissions-contract",
  "oxc_allocator",
  "oxc_module_lexer",
  "oxc_parser",
  "oxc_span",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

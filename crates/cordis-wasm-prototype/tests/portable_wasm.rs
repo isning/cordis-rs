@@ -26,12 +26,13 @@ use cordis_js_exact_prototype::{
     V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
 };
 use cordis_loader::outcome::{EntryOutcome, LoadOutcome};
+use cordis_loader::package_catalog::{
+    PreparedTargetCatalog, PreparedTargetCatalogBuilder, PreparedTargetIdentity,
+    PreparedTargetSpec, Sha256Digest, TargetFailure, TargetPhase,
+};
 use cordis_loader::plan::{InjectEntry, IsolateEntry, RealmPolicy};
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{EntryId, LoadPlanBuilder, PluginEntry};
-use cordis_package::{
-    PreparedTargetCatalogBuilder, PreparedTargetIdentity, Sha256Digest, TargetFailure, TargetPhase,
-};
 use cordis_wasm_prototype::{
     BASE_WORLD, VALUE_PACKET_SCHEMA, ValueNode as WasmValueNode, ValuePacket as WasmValuePacket,
     WasmActorInvocationObservation, WasmExecutor, WasmFlowEvent, WasmGenerationControlPort,
@@ -1087,19 +1088,18 @@ fn matrix_identity(key: &str, language: MatrixLanguage) -> PreparedTargetIdentit
             BASE_WORLD,
         ),
     };
-    PreparedTargetIdentity::new(
-        key,
-        package,
-        Some("1.0.0"),
-        artifact,
+    PreparedTargetIdentity::new(PreparedTargetSpec {
+        resolve_key: key,
+        package_name: package,
+        package_version: Some("1.0.0"),
+        artifact_sha256: artifact,
         entrypoint,
-        graph,
-        executor,
-        abi,
-        "generated-portable-capability",
-        "trusted-host",
-    )
-    .unwrap()
+        module_graph_sha256: Some(graph),
+        executor_id: executor,
+        executor_abi: abi,
+        semantic_profile: "generated-portable-capability",
+        environment_profile: "trusted-host",
+    }).unwrap()
 }
 
 fn matrix_config(cell: usize, role: &str, language: MatrixLanguage, key: &str) -> Value {
@@ -3073,7 +3073,7 @@ impl PendingCapabilityShutdown {
 
 pub(crate) async fn arm_capability_shutdown(
     cells: &[MatrixCell],
-    catalog: &cordis_package::PreparedTargetCatalog,
+    catalog: &PreparedTargetCatalog,
     outcome: &cordis_loader::outcome::LoadOutcome,
 ) -> PendingCapabilityShutdown {
     let cell = cells

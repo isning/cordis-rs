@@ -490,7 +490,7 @@ async fn unchanged_web_profile_serves_the_original_client_bundles() {
 async fn restart_stage_composition(
     executor: &V8ActorExecutor,
     load: &cordis_loader::ManagedLoad,
-    catalog: &cordis_package::PreparedTargetCatalog,
+    catalog: &cordis_loader::package_catalog::PreparedTargetCatalog,
     restart_id: &cordis_loader::EntryId,
     ids: &BTreeMap<String, (cordis_loader::EntryId, cordis_loader::PluginEntry)>,
     packages: &BTreeMap<String, String>,
