@@ -81,3 +81,23 @@ spec_anchor_test_file = "crates/cordis-permissions/tests/lockfile_and_upgrade_di
 spec_anchor_table = "UPGRADE_REAPPROVAL_SPEC_ANCHOR_CASES"
 min_anchor_rows = 12
 verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-permissions/src/lib.rs"]
+
+[[targets]]
+ticket = "T14"
+crate = "cordis-bundle"
+source_file = "crates/cordis-bundle/src/runtime_store.rs"
+symbol = "cordis_bundle::runtime_store::validate_archive_frame_header"
+spec_anchor_test_file = "crates/cordis-bundle/tests/runtime_store_spec_anchors.rs"
+spec_anchor_table = "RUNTIME_ARCHIVE_FRAME_SPEC_ANCHOR_CASES"
+min_anchor_rows = 12
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-bundle/src/runtime_store.rs"]
+
+[[targets]]
+ticket = "T14"
+crate = "cordis-bundle"
+source_file = "crates/cordis-bundle/src/runtime_store.rs"
+symbol = "cordis_bundle::runtime_store::validate_elf_strtab_lookup"
+spec_anchor_test_file = "crates/cordis-bundle/tests/runtime_store_spec_anchors.rs"
+spec_anchor_table = "ELF_STRTAB_LOOKUP_SPEC_ANCHOR_CASES"
+min_anchor_rows = 12
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-bundle/src/runtime_store.rs"]

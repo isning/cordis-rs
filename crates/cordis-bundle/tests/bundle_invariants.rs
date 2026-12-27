@@ -354,10 +354,7 @@ fn runtime_store_verifies_sha_soname_sdk_completeness_and_gc() {
 
     let std_elf = craft_minimal_elf64_with_soname("libstd-test.so");
     let sdk_elf = craft_minimal_elf64_with_soname("libcordis_sdk_test.so");
-    assert_eq!(
-        read_elf_soname(&std_elf).as_deref(),
-        Some("libstd-test.so")
-    );
+    assert_eq!(read_elf_soname(&std_elf).as_deref(), Some("libstd-test.so"));
     assert!(verify_elf_soname(&std_elf, "libstd-test.so", Path::new("libstd-test.so")).is_ok());
     assert!(matches!(
         verify_elf_soname(&std_elf, "libstd-wrong.so", Path::new("libstd-test.so")),
@@ -533,6 +530,11 @@ mod http_fetch_tests {
     struct CountingLoopbackPolicy(Arc<AtomicUsize>);
 
     impl UrlAccessPolicy for CountingLoopbackPolicy {
+        fn check_host(&self, _host: &str, _port: u16, is_https: bool) -> Result<(), FetchError> {
+            assert!(!is_https, "test server uses plaintext http://");
+            Ok(())
+        }
+
         fn check_connect(
             &self,
             _host: &str,
@@ -644,7 +646,9 @@ fn runtime_store_gc_does_not_traverse_or_delete_symlinked_abi_dir() {
 
     let store_dir = tempfile::tempdir().unwrap();
     let outside_dir = tempfile::tempdir().unwrap();
-    let outside_bundle = outside_dir.path().join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let outside_bundle = outside_dir
+        .path()
+        .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     fs::create_dir_all(&outside_bundle).unwrap();
     let sentinel = outside_bundle.join("precious.txt");
     fs::write(&sentinel, b"do-not-delete").unwrap();
@@ -654,9 +658,15 @@ fn runtime_store_gc_does_not_traverse_or_delete_symlinked_abi_dir() {
     symlink(outside_dir.path(), runtimes_root.join("symlinked_abi")).unwrap();
 
     let store = RuntimeStore::new(store_dir.path());
-    let report = store.gc(&HashSet::new()).unwrap();
-    assert!(report.removed.is_empty(), "gc must skip symlinked ABI dirs");
-    assert_eq!(report.reclaimed_bytes, 0);
+    assert!(
+        matches!(
+            store.gc(&HashSet::new()),
+            Err(RuntimeStoreError::SafeFs(
+                SafeFsError::SymlinkOrEscape { .. }
+            ))
+        ),
+        "gc must fail closed on symlinked ABI dirs"
+    );
     assert!(
         sentinel.is_file(),
         "gc must never traverse into or delete files inside a symlinked ABI directory"
@@ -735,20 +745,27 @@ fn runtime_store_gc_does_not_traverse_or_delete_symlinked_abi_dir() {
         .open_file(&SafeRelPath::parse_single_filename("libstd-test.dylib").unwrap())
         .unwrap();
     use std::os::fd::AsRawFd as _;
-    assert_eq!(unsafe { libc::fcntl(opened.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK, 0);
+    assert_eq!(
+        unsafe { libc::fcntl(opened.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK,
+        0
+    );
 
     let ro_parent = store_dir.path().join("ro_parent");
     fs::create_dir_all(&ro_parent).unwrap();
     use std::os::unix::fs::PermissionsExt as _;
     fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o500)).unwrap();
     let ro_res = cordis_bundle::safe_fs::ensure_private_dir(&ro_parent.join("child"));
-    let ro_atomic = cordis_bundle::safe_fs::write_file_atomic(&ro_parent.join("a.json"), b"x", 0o600);
+    let ro_atomic =
+        cordis_bundle::safe_fs::write_file_atomic(&ro_parent.join("a.json"), b"x", 0o600);
     fs::set_permissions(rt_dir.parent().unwrap(), fs::Permissions::from_mode(0o000)).unwrap();
     let unreadable_rt = store.is_installed_complete(&deps);
     let _ = fs::set_permissions(rt_dir.parent().unwrap(), fs::Permissions::from_mode(0o700));
     let _ = fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o700));
     if unsafe { libc::geteuid() } != 0 {
-        assert_eq!(ro_res.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            ro_res.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
         assert!(matches!(
             ro_atomic,
             Err(cordis_bundle::SafeFsError::Io { ref source, .. })

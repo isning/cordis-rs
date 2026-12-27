@@ -1099,6 +1099,7 @@ dependencies = [
  "httparse",
  "libc",
  "object 0.36.7",
+ "parking_lot",
  "rustls",
  "rustls-native-certs",
  "semver",

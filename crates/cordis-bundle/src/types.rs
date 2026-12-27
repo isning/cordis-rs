@@ -102,8 +102,9 @@ impl SafeRelPath {
         if raw.starts_with('/') || raw.ends_with('/') || raw.contains("//") {
             return Err(TypeValidationError::InvalidPath {
                 value: raw.to_owned(),
-                reason: "must be a clean relative path without leading, trailing, or duplicate slashes"
-                    .to_owned(),
+                reason:
+                    "must be a clean relative path without leading, trailing, or duplicate slashes"
+                        .to_owned(),
             });
         }
         if raw.split('/').any(|seg| matches!(seg, "." | "..")) {
@@ -231,12 +232,12 @@ impl Sha256Digest {
 
     /// Parses a `"sha256:<64-lowercase-hex>"` digest string.
     pub fn parse_prefixed(raw: &str) -> Result<Self, TypeValidationError> {
-        let hex = raw
-            .strip_prefix("sha256:")
-            .ok_or_else(|| TypeValidationError::InvalidDigest {
-                value: raw.to_owned(),
-                reason: "expected `sha256:<64-lowercase-hex>` prefix".to_owned(),
-            })?;
+        let hex =
+            raw.strip_prefix("sha256:")
+                .ok_or_else(|| TypeValidationError::InvalidDigest {
+                    value: raw.to_owned(),
+                    reason: "expected `sha256:<64-lowercase-hex>` prefix".to_owned(),
+                })?;
         Self::parse_hex(hex)
     }
 
@@ -507,7 +508,11 @@ impl<'de> Deserialize<'de> for TargetTriple {
 
 /// Validates a 16-lowercase-hex `abi_hash` string.
 pub fn validate_abi_hash(value: &str) -> Result<(), TypeValidationError> {
-    if value.len() != 16 || !value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if value.len() != 16
+        || !value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(TypeValidationError::InvalidDigest {
             value: value.to_owned(),
             reason: "abi_hash must be 16 lowercase hex characters".to_owned(),

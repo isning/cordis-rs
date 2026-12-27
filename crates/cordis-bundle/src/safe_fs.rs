@@ -490,7 +490,7 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], unix_mode: u32) -> Result<()
         }
         let mut tmp = tempfile::Builder::new()
             .prefix(".cordis-atomic-")
-            .tempfile_in(parent)
+            .tempfile_in(effective_parent_dir(path))
             .map_err(|source| SafeFsError::Io {
                 path: path.to_path_buf(),
                 source,
@@ -508,6 +508,68 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], unix_mode: u32) -> Result<()
             source: err.error,
         })?;
         Ok(())
+    }
+}
+
+/// Opens or creates a private (`0o600` on Unix) advisory lock file inside a
+/// parent-pinned non-symlink directory without following leaf symlinks, truncating
+/// existing contents, or blocking on FIFOs.
+pub fn open_advisory_lock_file_nofollow(path: &Path) -> Result<fs::File, SafeFsError> {
+    let Some(leaf_os) = path.file_name() else {
+        return Err(SafeFsError::NotRegularFile {
+            path: path.to_path_buf(),
+        });
+    };
+    let parent_dir = open_dir_nofollow(effective_parent_dir(path))?;
+
+    #[cfg(unix)]
+    {
+        unix_impl::open_advisory_lock_in_pinned_dir(&parent_dir, leaf_os, path)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (&parent_dir, leaf_os);
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            opts.custom_flags(cordis_permissions_contract::WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        if let Ok(existing_meta) = fs::symlink_metadata(path) {
+            if is_symlink_or_reparse(&existing_meta) {
+                return Err(SafeFsError::SymlinkOrEscape {
+                    path: path.to_path_buf(),
+                    detail: "advisory lock file is a symbolic link or reparse point".to_owned(),
+                });
+            }
+            if !existing_meta.is_file() {
+                return Err(SafeFsError::NotRegularFile {
+                    path: path.to_path_buf(),
+                });
+            }
+        }
+        let file = opts.open(path).map_err(|source| SafeFsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let meta = file.metadata().map_err(|source| SafeFsError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(SafeFsError::SymlinkOrEscape {
+                path: path.to_path_buf(),
+                detail: "advisory lock file handle is a reparse point".to_owned(),
+            });
+        }
+        if !meta.is_file() {
+            return Err(SafeFsError::NotRegularFile {
+                path: path.to_path_buf(),
+            });
+        }
+        Ok(file)
     }
 }
 
@@ -868,7 +930,7 @@ pub fn write_confined_target(
         {
             let _ = parent_dir;
             fallback_impl::write_leaf_in_parent(
-                parent,
+                effective_parent_dir(resolved_target),
                 leaf_os,
                 resolved_target,
                 bytes,
@@ -1218,6 +1280,88 @@ mod unix_impl {
         }
         names.sort();
         Ok(names)
+    }
+
+    pub(super) fn open_advisory_lock_in_pinned_dir(
+        parent_file: &fs::File,
+        leaf_os: &OsStr,
+        leaf_path: &Path,
+    ) -> Result<fs::File, SafeFsError> {
+        let c_leaf = os_to_cstring(leaf_os, leaf_path)?;
+        let parent_raw = parent_file.as_raw_fd();
+
+        // SAFETY: `parent_raw` is a live directory fd and `c_leaf` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                parent_raw,
+                c_leaf.as_ptr(),
+                or_c_flags!(
+                    libc::O_RDWR,
+                    libc::O_CREAT,
+                    libc::O_EXCL,
+                    libc::O_NOFOLLOW,
+                    libc::O_CLOEXEC
+                ),
+                PRIVATE_CREATE_MODE,
+            )
+        };
+        if !fd.is_negative() {
+            // SAFETY: `fd >= 0` is a freshly created regular-file descriptor owned by us.
+            return Ok(unsafe { fs::File::from_raw_fd(fd) });
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            return Err(SafeFsError::Io {
+                path: leaf_path.to_path_buf(),
+                source: err,
+            });
+        }
+
+        // SAFETY: `parent_raw` is a live directory fd; opening without `O_CREAT` and with
+        // `O_NOFOLLOW | O_NONBLOCK` rejects both live and dangling symlinks and avoids FIFO hangs.
+        let existing_fd = unsafe {
+            libc::openat(
+                parent_raw,
+                c_leaf.as_ptr(),
+                or_c_flags!(
+                    libc::O_RDWR,
+                    libc::O_NOFOLLOW,
+                    libc::O_NONBLOCK,
+                    libc::O_CLOEXEC
+                ),
+            )
+        };
+        if existing_fd.is_negative() {
+            let open_err = io::Error::last_os_error();
+            if is_symlink_errno(&open_err) {
+                return Err(SafeFsError::SymlinkOrEscape {
+                    path: leaf_path.to_path_buf(),
+                    detail: "advisory lock file is a symbolic link".to_owned(),
+                });
+            }
+            if open_err.raw_os_error() == Some(libc::EISDIR) {
+                return Err(SafeFsError::NotRegularFile {
+                    path: leaf_path.to_path_buf(),
+                });
+            }
+            return Err(SafeFsError::Io {
+                path: leaf_path.to_path_buf(),
+                source: open_err,
+            });
+        }
+        // SAFETY: `existing_fd >= 0` is a freshly opened owned descriptor from `openat`.
+        let file = unsafe { fs::File::from_raw_fd(existing_fd) };
+        let meta = file.metadata().map_err(|source| SafeFsError::Io {
+            path: leaf_path.to_path_buf(),
+            source,
+        })?;
+        if !meta.is_file() {
+            return Err(SafeFsError::NotRegularFile {
+                path: leaf_path.to_path_buf(),
+            });
+        }
+        clear_nonblock(file.as_raw_fd());
+        Ok(file)
     }
 
     pub(super) fn write_leaf_in_pinned_dir(

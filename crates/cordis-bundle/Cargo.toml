@@ -28,5 +28,8 @@ httparse = { version = "1.10", optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+parking_lot.workspace = true
+
 [lints]
 workspace = true

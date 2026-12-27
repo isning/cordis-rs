@@ -10,8 +10,7 @@ use cordis_bundle::{
     FetchError, HttpRuntimeFetcher, LocalMirrorFetcher, RuntimeDeps, RuntimeStore, UrlAccessPolicy,
 };
 use cordis_permissions::{
-    NetConnectTarget, PermissionChecker, PermissionGrant, PermissionPolicyConfig,
-    PermissionPreset,
+    NetConnectTarget, PermissionChecker, PermissionGrant, PermissionPolicyConfig, PermissionPreset,
 };
 use cordis_permissions_contract::PermissionEntitlements;
 
@@ -94,7 +93,9 @@ fn run_gc(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             "--store" => {
-                store_root = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--store")?));
+                store_root = Some(PathBuf::from(take_opt_value(
+                    args, &mut i, inline, "--store",
+                )?));
             }
             "--manifests-dir" => {
                 manifests_dirs.push(PathBuf::from(take_opt_value(
@@ -106,10 +107,7 @@ fn run_gc(args: &[String]) -> Result<(), String> {
             }
             "--bundle" => {
                 bundle_paths.push(PathBuf::from(take_opt_value(
-                    args,
-                    &mut i,
-                    inline,
-                    "--bundle",
+                    args, &mut i, inline, "--bundle",
                 )?));
             }
             "--json" if inline.is_none() => {
@@ -216,7 +214,9 @@ fn run_fetch(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             "--store" => {
-                store_root = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--store")?));
+                store_root = Some(PathBuf::from(take_opt_value(
+                    args, &mut i, inline, "--store",
+                )?));
             }
             "--mirror-root" => {
                 mirror_root = Some(PathBuf::from(take_opt_value(
@@ -248,8 +248,8 @@ fn run_fetch(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let bundle_path =
-        bundle_path.ok_or_else(|| "missing <bundle.json> path for cordis runtime fetch".to_owned())?;
+    let bundle_path = bundle_path
+        .ok_or_else(|| "missing <bundle.json> path for cordis runtime fetch".to_owned())?;
     let loaded = load_manifest_or_bundle(&bundle_path)?;
     let bundle = loaded.bundle.ok_or_else(|| {
         format!(
@@ -289,8 +289,7 @@ fn run_fetch(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let policy =
-        PermissionUrlPolicy::new(&allowed_hosts, allow_private_ips, allow_insecure_http)?;
+    let policy = PermissionUrlPolicy::new(&allowed_hosts, allow_private_ips, allow_insecure_http)?;
     let mut fetcher =
         HttpRuntimeFetcher::new(Arc::new(policy)).allow_insecure_http(allow_insecure_http);
     if let Some(mirror) = mirror_root {
@@ -348,6 +347,22 @@ impl PermissionUrlPolicy {
 }
 
 impl UrlAccessPolicy for PermissionUrlPolicy {
+    fn check_host(&self, host: &str, port: u16, is_https: bool) -> Result<(), FetchError> {
+        let trimmed = host.trim_matches(['[', ']']);
+        let mut target = NetConnectTarget::new(host)
+            .with_port(port)
+            .with_https(is_https);
+        if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+            target = target.with_resolved_ip(ip);
+        }
+        self.checker
+            .check_net_connect(target)
+            .map_err(|e| FetchError::Denied {
+                url: format!("{host}:{port}"),
+                reason: e.to_string(),
+            })
+    }
+
     fn check_connect(
         &self,
         host: &str,
@@ -420,4 +435,24 @@ fn extract_url_host_port(url: &str) -> Result<Option<String>, String> {
         format!("{host}:{effective_port}")
     };
     Ok(Some(canonical))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_url_policy_enforces_pre_dns_host_port_scheme_and_private_ip_bounds() {
+        let policy =
+            PermissionUrlPolicy::new(&["cdn.example.com:443".to_owned()], false, false).unwrap();
+        assert!(policy.check_host("cdn.example.com", 443, true).is_ok());
+        assert!(policy.check_host("cdn.example.com", 443, false).is_err());
+        assert!(policy.check_host("evil.example.com", 443, true).is_err());
+        assert!(policy.check_host("127.0.0.1", 443, true).is_err());
+        assert!(policy.check_host("[::1]", 443, true).is_err());
+
+        let priv_policy =
+            PermissionUrlPolicy::new(&["127.0.0.1:8080".to_owned()], true, true).unwrap();
+        assert!(priv_policy.check_host("127.0.0.1", 8080, false).is_ok());
+    }
 }
