@@ -532,9 +532,16 @@ impl ForeignContext {
     pub fn named_emit_candidate<E: Event>(
         &self,
         event: String,
-        epoch: Option<u32>,
+        epoch: Option<std::num::NonZeroU32>,
         index: usize,
-    ) -> Result<Option<(u32, usize, cordis_core::event::ListenerRegistrationId)>, ForeignHandleError>
+    ) -> Result<
+        Option<(
+            std::num::NonZeroU32,
+            usize,
+            cordis_core::event::ListenerRegistrationId,
+        )>,
+        ForeignHandleError,
+    >
     {
         self.capability
             .enter()
@@ -892,15 +899,19 @@ impl ForeignContext {
         self.capability.provide_multi_lane(name, payload)
     }
     /// Read `EventStore::wire_codec_mask` directly for `event` (single source of truth).
-    pub fn event_wire_codec_mask(&self, event: &str) -> cordis_core::WireCodecMask {
-        self.capability.event_wire_codec_mask(event)
+    pub fn event_wire_codec_mask(
+        &self,
+        event: &str,
+        routing: &cordis_core::event::Routing,
+    ) -> cordis_core::event::WireCodecMask {
+        self.capability.event_wire_codec_mask(event, routing)
     }
 
     /// Register a wire-only listener directly into Core's per-`EventName` mixed bucket.
     pub fn on_wire_with<L>(
         &self,
         event: impl Into<String>,
-        codec_mask: cordis_core::WireCodecMask,
+        codec_mask: cordis_core::event::WireCodecMask,
         listener: L,
         options: ListenerOptions,
     ) -> Result<ListenerRegistration, ForeignHandleError>
@@ -919,7 +930,7 @@ impl ForeignContext {
     pub fn on_wire_prefix_with<F, Fut, Err>(
         &self,
         prefix: impl Into<String>,
-        codec_mask: cordis_core::WireCodecMask,
+        codec_mask: cordis_core::event::WireCodecMask,
         listener: F,
         options: ListenerOptions,
     ) -> Result<ListenerRegistration, ForeignHandleError>

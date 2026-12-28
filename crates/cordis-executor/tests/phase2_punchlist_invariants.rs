@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use cordis_core::codec::WireCodecMask;
+use cordis_core::event::WireCodecMask;
 use cordis_core::event::{ListenerOptions, OpaqueWirePayload};
 use cordis_core::service::{PortableContract, ServiceName};
 use cordis_core::{Context as CoreContext, Plugin, PreparedPlugin};

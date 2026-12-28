@@ -320,7 +320,7 @@ pub enum AbiPoll<T> {
 
 /// Canonical Cordis v1 concrete wire codec bit identifier.
 ///
-/// Maps cleanly to `cordis_core::WireCodecId` under the `core-bridge` feature.
+/// Maps cleanly to `cordis_core::event::WireCodecId` under the `core-bridge` feature.
 #[repr(u8)]
 #[cfg_attr(not(target_arch = "wasm32"), stabby::stabby)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

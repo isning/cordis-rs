@@ -1261,6 +1261,7 @@ impl WasmComponentInvoker {
                 code: "cordis/stale-generation".into(),
                 message: "wasm fiber generation has been disposed".into(),
                 receipt: None,
+                status: None,
             });
         };
         let slot_id = Arc::as_ptr(&slot) as usize;
@@ -1270,6 +1271,7 @@ impl WasmComponentInvoker {
                 code: "cordis/wasm-reentrant-call".into(),
                 message: "reentrant call into wasm component store is not supported".into(),
                 receipt: None,
+                status: None,
             });
         }
         // Enforce global lock order `slot -> execution_semaphore` so
@@ -1284,6 +1286,7 @@ impl WasmComponentInvoker {
                 code: "cordis/executor-closed".into(),
                 message: "wasm execution semaphore closed".into(),
                 receipt: None,
+                status: None,
             });
         };
         let mut slot_guard = SlotCancelGuard::new(raw_slot_guard);
@@ -1296,6 +1299,7 @@ impl WasmComponentInvoker {
                     code,
                     message,
                     receipt: None,
+                    status: None,
                 });
             }
             Err(RehydrateError::Fatal(msg)) => {
@@ -1305,6 +1309,7 @@ impl WasmComponentInvoker {
                     code: "cordis/wasm-trap".into(),
                     message: msg,
                     receipt: None,
+                    status: None,
                 });
             }
             Err(RehydrateError::Closed) => {
@@ -1314,6 +1319,7 @@ impl WasmComponentInvoker {
                     code: "cordis/stale-generation".into(),
                     message: "wasm store is no longer live".into(),
                     receipt: None,
+                    status: None,
                 });
             }
         };
@@ -1329,6 +1335,7 @@ impl WasmComponentInvoker {
                 code: "cordis/quota-error".into(),
                 message: err.to_string(),
                 receipt: None,
+                status: None,
             });
         }
         let envelope = WitServiceEnvelope {
@@ -1362,6 +1369,7 @@ impl WasmComponentInvoker {
                             reply.payload.len()
                         ),
                         receipt: None,
+                        status: None,
                     });
                 }
                 Ok(CodecResponse {
@@ -1376,6 +1384,7 @@ impl WasmComponentInvoker {
                     code: err.code,
                     message: err.message,
                     receipt: None,
+                    status: None,
                 })
             }
             Err(trap) => {
@@ -1388,6 +1397,7 @@ impl WasmComponentInvoker {
                     code: "cordis/wasm-trap".into(),
                     message: trap.to_string(),
                     receipt: None,
+                    status: None,
                 })
             }
         }
@@ -1662,8 +1672,8 @@ impl WasmStoreState {
         };
         let dual_codec = wit_codec_to_dual(input.codec);
         let wire_payload = OpaqueWirePayload {
-            codec: cordis_core::WireCodecId::from_bit(dual_codec.to_bit()).unwrap_or(
-                cordis_core::WireCodecId::from_bit(CodecId::Json.to_bit())
+            codec: cordis_core::event::WireCodecId::from_bit(dual_codec.to_bit()).unwrap_or(
+                cordis_core::event::WireCodecId::from_bit(CodecId::Json.to_bit())
                     .expect("Json bit is valid"),
             ),
             bytes: WireBytes::Owned(Arc::new(input.payload)),
@@ -2313,7 +2323,7 @@ impl wit_host::HostContext for WasmStoreState {
                                 }
                                 let reply_codec = wit_codec_to_dual(reply.codec);
                                 Ok(Some(OpaqueWirePayload {
-                                    codec: cordis_core::WireCodecId::from_bit(reply_codec.to_bit()).unwrap_or(cordis_core::WireCodecId::from_bit(CodecId::Json.to_bit()).expect("Json bit is valid")),
+                                    codec: cordis_core::event::WireCodecId::from_bit(reply_codec.to_bit()).unwrap_or(cordis_core::event::WireCodecId::from_bit(CodecId::Json.to_bit()).expect("Json bit is valid")),
                                     bytes: WireBytes::Owned(Arc::new(reply.payload)),
                                     origin_tag: payload.origin_tag,
                                 }))
@@ -2346,7 +2356,7 @@ impl wit_host::HostContext for WasmStoreState {
                                 }
                                 let reply_codec = wit_codec_to_dual(reply.codec);
                                 Ok(OpaqueWirePayload {
-                                    codec: cordis_core::WireCodecId::from_bit(reply_codec.to_bit()).unwrap_or(cordis_core::WireCodecId::from_bit(CodecId::Json.to_bit()).expect("Json bit is valid")),
+                                    codec: cordis_core::event::WireCodecId::from_bit(reply_codec.to_bit()).unwrap_or(cordis_core::event::WireCodecId::from_bit(CodecId::Json.to_bit()).expect("Json bit is valid")),
                                     bytes: WireBytes::Owned(Arc::new(reply.payload)),
                                     origin_tag: payload.origin_tag,
                                 })
@@ -3019,6 +3029,7 @@ fn psf(code: &str, message: impl Into<String>) -> PortableServiceFailure {
         code: code.to_owned(),
         message: message.into(),
         receipt: None,
+        status: None,
     }
 }
 

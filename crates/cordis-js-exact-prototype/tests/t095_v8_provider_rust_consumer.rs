@@ -182,10 +182,10 @@ async fn load_plan_v8_providers_serve_generated_rust_consumers_through_core() {
         move |_, record| {
             if let RuntimeObservation::ListenerRegistration {
                 change,
-                runtime_event,
+                event,
                 ..
             } = record
-                && runtime_event == event_name
+                && event == event_name
             {
                 match change {
                     ListenerChange::Registered => {

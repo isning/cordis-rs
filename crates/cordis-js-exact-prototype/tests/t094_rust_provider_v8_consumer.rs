@@ -72,6 +72,7 @@ impl Plugin for RustProvider {
                         code: "echo/rejected".into(),
                         message: "domain request rejected".into(),
                         receipt: None,
+                        status: None,
                     });
                 }
                 Ok::<_, PortableServiceFailure>(GeneratedEchoResponse {
@@ -150,10 +151,10 @@ async fn load_plan_rust_provider_serves_generated_v8_consumer_through_core() {
         move |_, record| {
             if let RuntimeObservation::ListenerRegistration {
                 change,
-                runtime_event,
+                event,
                 ..
             } = record
-                && runtime_event == event_name
+                && event == event_name
             {
                 match change {
                     ListenerChange::Registered => {

@@ -1275,6 +1275,7 @@ version = "0.6.1"
 dependencies = [
  "cordis-core",
  "cordis-permissions-contract",
+ "cordis-plugin-abi",
  "rkyv",
  "stabby",
 ]
@@ -5593,6 +5594,7 @@ name = "logging_exporters"
 version = "0.6.1"
 dependencies = [
  "cordis-core",
+ "cordis-timer",
  "examples-common",
  "parking_lot",
  "tokio",

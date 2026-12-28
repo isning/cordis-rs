@@ -460,22 +460,31 @@ impl ForeignContextCapability {
         })
     }
 
-    /// Read the authoritative `WireCodecMask` for `event` on this Runtime.
+    /// Read the authoritative `WireCodecMask` for `event` and `routing` on this Runtime.
     #[doc(hidden)]
-    pub fn event_wire_codec_mask(&self, event: &str) -> crate::WireCodecMask {
-        self.0.root.events.wire_codec_mask_by_str(event)
+    pub fn event_wire_codec_mask(
+        &self,
+        event: &str,
+        routing: &crate::event::Routing,
+    ) -> crate::event::WireCodecMask {
+        if self.validate().is_err() {
+            return crate::event::WireCodecMask::EMPTY;
+        }
+        if let crate::event::Routing::Scoped(scope) = routing
+            && !scope.belongs_to(&self.0.root.scope_membership)
+        {
+            return crate::event::WireCodecMask::EMPTY;
+        }
+        self.0.root.events.wire_codec_mask_by_str(event, routing)
     }
 
     /// Return a `Logger` bound to this Runtime.
     #[doc(hidden)]
     pub fn logger(&self) -> crate::Logger {
-        let name = self
-            .0
-            .fiber
-            .upgrade()
-            .map(|f| f.name.clone())
-            .unwrap_or_else(|| "foreign".to_owned());
-        self.0.root.logger.logger_for_fiber(&name)
+        match self.0.fiber.upgrade() {
+            Some(fiber) => self.0.root.logger.logger_for_fiber(&fiber.name),
+            None => self.0.root.logger.logger_for_fiber("foreign"),
+        }
     }
 
     /// Read the authoritative insertion order of one foreign callback group.
@@ -576,17 +585,24 @@ impl ForeignContextCapability {
             .map_err(|()| StaleForeignGeneration)
     }
 
+    pub(crate) fn root(&self) -> &Arc<Root> {
+        &self.0.root
+    }
+
+    pub(crate) fn isolate_key(&self, name: &str) -> RealmKey {
+        self.0
+            .isolate
+            .as_deref()
+            .and_then(|layer| layer.lookup(name))
+            .unwrap_or(RealmKey::DEFAULT)
+    }
+
     pub(crate) fn service_parts(
         &self,
         name: &str,
     ) -> Result<(Arc<Root>, Arc<Fiber>, GenerationId, RealmKey), StaleForeignGeneration> {
         let (fiber, generation) = self.generation_parts()?;
-        let key = self
-            .0
-            .isolate
-            .as_deref()
-            .and_then(|layer| layer.lookup(name))
-            .unwrap_or(RealmKey::DEFAULT);
+        let key = self.isolate_key(name);
         Ok((self.0.root.clone(), fiber, generation, key))
     }
 
@@ -600,7 +616,7 @@ impl ForeignContextCapability {
 
 /// Live generation-pinned view obtained via [`ForeignContextCapability::enter`].
 ///
-/// Holds a validated [`Context`] and its pinned [`GenerationId`] so event,
+/// Holds a validated [`Context`] and its pinned `GenerationId` so event,
 /// scope, realm, and fiber-projection operations run against that exact apply
 /// generation without duplicating `Context` methods onto [`ForeignContextCapability`].
 #[cfg(feature = "internal-api")]
@@ -628,7 +644,7 @@ impl<'a> GenerationContext<'a> {
     pub fn on_wire_with<L>(
         &self,
         event: &str,
-        codec_mask: crate::codec::WireCodecMask,
+        codec_mask: crate::event::WireCodecMask,
         listener: L,
         options: crate::event::ListenerOptions,
     ) -> Result<crate::event::ListenerRegistration, crate::event::ListenerRegistrationError>
@@ -648,7 +664,7 @@ impl<'a> GenerationContext<'a> {
     pub fn on_wire_prefix_with<F, Fut, Err>(
         &self,
         prefix: &str,
-        codec_mask: crate::codec::WireCodecMask,
+        codec_mask: crate::event::WireCodecMask,
         listener: F,
         options: crate::event::ListenerOptions,
     ) -> Result<crate::event::ListenerRegistration, crate::event::ListenerRegistrationError>
@@ -801,10 +817,16 @@ impl<'a> GenerationContext<'a> {
     pub fn named_emit_candidate<E: crate::event::Event>(
         &self,
         event: String,
-        epoch: Option<u32>,
+        epoch: Option<std::num::NonZeroU32>,
         index: usize,
-    ) -> Result<Option<(u32, usize, crate::event::ListenerRegistrationId)>, StaleForeignGeneration>
-    {
+    ) -> Result<
+        Option<(
+            std::num::NonZeroU32,
+            usize,
+            crate::event::ListenerRegistrationId,
+        )>,
+        StaleForeignGeneration,
+    > {
         self.context
             .named_emit_candidate::<E>(event, epoch, index, &self.generation)
     }
@@ -945,10 +967,9 @@ impl<'a> GenerationContext<'a> {
     ) -> Result<ForeignContextCapability, crate::service::RealmMappingError> {
         let mut names = HashSet::with_capacity(realms.len());
         for (name, _) in &realms {
-            let owned = name.as_str().to_owned();
-            if !names.insert(owned.clone()) {
+            if !names.insert(name.as_str()) {
                 return Err(crate::service::RealmMappingError::DuplicateService {
-                    service: owned,
+                    service: name.as_str().to_owned(),
                 });
             }
         }
@@ -1285,6 +1306,15 @@ impl Context {
         )
     }
 
+    /// Project the exact Service realm currently selected for `name` by this Context's isolate axis.
+    #[cfg(feature = "experimental-foreign")]
+    pub fn effective_service_realm(&self, name: &str) -> crate::ServiceRealm {
+        crate::ServiceRealm::new(
+            self.root.realm_membership.clone(),
+            self.isolate_key(name),
+        )
+    }
+
     /// Derive a Context where the Service literally named `name` resolves to
     /// one fresh private realm — the day-one successor of upstream
     /// `ctx.isolate(name)` (`context.ts:65-69`; the rename is ADR 0008).
@@ -1363,7 +1393,7 @@ impl Context {
 
         let mut names = HashSet::with_capacity(pairs.len());
         for (name, _) in &pairs {
-            if !names.insert(name.clone()) {
+            if !names.insert(name.as_str()) {
                 return Err(crate::service::RealmMappingError::DuplicateService {
                     service: name.clone(),
                 });

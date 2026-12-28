@@ -1,7 +1,8 @@
 //! Forward & invariant tests for C2: per-EventName mixed buckets, WireBytes,
 //! 3-way HookLane, dual-dispatch seams, and atomic bucket_wire_codec_mask.
 
-use cordis_core::{Context, WireCodecId, WireCodecMask};
+use cordis_core::Context;
+use cordis_core::event::{WireCodecId, WireCodecMask};
 use cordis_core::event::{
     DispatchError, Event, ListenerOptions, ListenerRegistrationError, OpaqueWirePayload,
     QueryOutcome, Routing, WireBytes, WireEvent, WireTranscoder, around, mapper_sync,
@@ -129,7 +130,7 @@ async fn native_and_dual_only_bucket_performs_zero_wire_encoding() {
 #[tokio::test]
 async fn dual_once_single_fire_and_synchronous_codec_mask_recomputation() {
     let ctx = Context::new();
-    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(), WireCodecMask::ALL);
+    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped), WireCodecMask::ALL);
 
     let native_fires = Arc::new(AtomicUsize::new(0));
     let wire_fires = Arc::new(AtomicUsize::new(0));
@@ -151,14 +152,14 @@ async fn dual_once_single_fire_and_synchronous_codec_mask_recomputation() {
         )
         .unwrap();
 
-    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(), WireCodecMask::from_bits(0b0010));
+    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped), WireCodecMask::from_bits(0b0010));
 
     // First emit consumes the single-entry Dual once listener via Native lane.
     ctx.emit::<CalcEvent>(Routing::Unscoped, 1).await.unwrap();
     assert_eq!(native_fires.load(Ordering::SeqCst), 1);
     assert_eq!(wire_fires.load(Ordering::SeqCst), 0);
     // Mask must be synchronously recomputed back to WireCodecMask::ALL immediately upon once claim.
-    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(), WireCodecMask::ALL);
+    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped), WireCodecMask::ALL);
     // Registration was already consumed.
     assert!(!reg.remove());
 
@@ -173,7 +174,7 @@ async fn dual_once_single_fire_and_synchronous_codec_mask_recomputation() {
 #[tokio::test]
 async fn atomic_preflight_bucket_wire_codec_mask_validation_and_updates() {
     let ctx = Context::new();
-    assert_eq!(ctx.event_wire_codec_mask(CalcEvent::NAME), WireCodecMask::ALL);
+    assert_eq!(ctx.event_wire_codec_mask(CalcEvent::NAME, &Routing::Unscoped), WireCodecMask::ALL);
 
     let wire_hits = Arc::new(AtomicUsize::new(0));
     let wh = wire_hits.clone();
@@ -188,7 +189,7 @@ async fn atomic_preflight_bucket_wire_codec_mask_validation_and_updates() {
             ListenerOptions::default(),
         )
         .unwrap();
-    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(), WireCodecMask::from_bits(0b0011));
+    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped), WireCodecMask::from_bits(0b0011));
 
     let dual_reg = ctx
         .on_dual_with::<CalcEvent, _, _>(
@@ -199,7 +200,7 @@ async fn atomic_preflight_bucket_wire_codec_mask_validation_and_updates() {
         )
         .unwrap();
     // Bitwise-AND of WireCodecMask::from_bits(0b0011) and WireCodecMask::from_bits(0b0101) == WireCodecMask::from_bits(0b0001).
-    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(), WireCodecMask::from_bits(0b0001));
+    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped), WireCodecMask::from_bits(0b0001));
 
     // Unsupported codec bit WireCodecMask::from_bits(0b0010) is rejected atomically in preflight() without invoking hooks.
     let err = ctx
@@ -224,14 +225,14 @@ async fn atomic_preflight_bucket_wire_codec_mask_validation_and_updates() {
 
     // Removing the Dual listener immediately widens the bucket mask back to WireCodecMask::from_bits(0b0011).
     assert!(dual_reg.remove());
-    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(), WireCodecMask::from_bits(0b0011));
+    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped), WireCodecMask::from_bits(0b0011));
     ctx.emit_wire(CalcEvent::NAME, Routing::Unscoped, encode_u32(codec_id(0b0010), 100))
         .await
         .unwrap();
     assert_eq!(wire_hits.load(Ordering::SeqCst), 2);
 
     assert!(wire_reg.remove());
-    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(), WireCodecMask::ALL);
+    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped), WireCodecMask::ALL);
 }
 
 #[tokio::test]
@@ -467,8 +468,8 @@ fn wire_coexists_with_native_while_conflicting_native_types_still_fail() {
     assert!(matches!(
         conflict,
         Err(ListenerRegistrationError::EventContractMismatch {
-            event: CalcEvent::NAME
-        })
+            ref event
+        }) if event == CalcEvent::NAME
     ));
 }
 
@@ -488,3 +489,6 @@ fn on_dual_with_rejects_mismatched_native_and_wire_roles() {
         ListenerRegistrationError::DualRoleMismatch { .. }
     ));
 }
+
+
+mod event_dual_dispatch_parts;

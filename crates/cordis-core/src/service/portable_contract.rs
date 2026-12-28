@@ -15,17 +15,17 @@ pub struct PortableContract {
 impl PortableContract {
     /// Construct a contract coordinate. Empty coordinate segments are rejected.
     pub fn new(
-        namespace: impl Into<String>,
-        package: impl Into<String>,
-        interface: impl Into<String>,
-        version: impl Into<String>,
+        namespace: impl AsRef<str>,
+        package: impl AsRef<str>,
+        interface: impl AsRef<str>,
+        version: impl AsRef<str>,
         schema_sha256: [u8; 32],
     ) -> Result<Self, PortableContractError> {
         let parts = [
-            namespace.into(),
-            package.into(),
-            interface.into(),
-            version.into(),
+            namespace.as_ref(),
+            package.as_ref(),
+            interface.as_ref(),
+            version.as_ref(),
         ];
         if parts.iter().any(|part| part.is_empty()) {
             return Err(PortableContractError::EmptyCoordinateSegment);
@@ -572,6 +572,7 @@ pub trait PortableServiceEndpoint: Send + Sync + 'static {
             code: "portable-wire-frame-unsupported".into(),
             message: "this endpoint does not implement flat wire-frame invocation".into(),
             receipt: None,
+            status: None,
         })))
     }
 
@@ -585,6 +586,7 @@ pub trait PortableServiceEndpoint: Send + Sync + 'static {
             code: "portable-claims-unsupported".into(),
             message: "this endpoint has no generated capability carrier".into(),
             receipt: None,
+            status: None,
         })
     }
 }
@@ -623,6 +625,41 @@ pub struct PortableFailureReceipt {
     pub reference: Option<u64>,
 }
 
+/// Structured failure status carried across portable Service boundaries.
+#[non_exhaustive]
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PortableFailureStatus {
+    /// Invalid caller argument or payload.
+    InvalidArg = 1,
+    /// Target Service or method was not found.
+    NotFound = 2,
+    /// Caller lacked required permission.
+    PermissionDenied = 3,
+    /// Invocation exceeded its deadline.
+    Timeout = 4,
+    /// Invocation was cancelled.
+    Cancelled = 5,
+    /// Stream or channel backpressure capacity is full.
+    BackpressureFull = 6,
+    /// Resource or payload quota was exceeded.
+    QuotaExceeded = 7,
+    /// Provider or executor generation is draining.
+    Draining = 8,
+    /// Unclassified internal provider or adapter error.
+    Internal = 9,
+    /// Contract or ABI fingerprint mismatch.
+    AbiMismatch = 10,
+    /// Target capability or runtime service is unavailable.
+    Unavailable = 11,
+    /// Wire codec is not supported by the target endpoint.
+    CodecUnsupported = 12,
+    /// One-shot future or continuation was polled after completion.
+    PolledAfterCompletion = 13,
+    /// Cached codec negotiation was invalidated by a provider change.
+    CodecChanged = 14,
+}
+
 /// Provider-reported portable domain failure.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{code}: {message}")]
@@ -633,6 +670,8 @@ pub struct PortableServiceFailure {
     pub message: String,
     /// Structured executor receipt, independent from contract code and message.
     pub receipt: Option<PortableFailureReceipt>,
+    /// Optional structured failure status preserved across ABI boundaries.
+    pub status: Option<PortableFailureStatus>,
 }
 
 /// Failure to publish or resolve a portable Service.

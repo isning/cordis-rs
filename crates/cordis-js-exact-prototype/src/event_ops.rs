@@ -300,12 +300,12 @@ pub(super) fn op_foreign_event_candidate(
     let context = record.context.clone();
     let event = state.foreign_event_name(&event);
     let candidate = context
-        .named_emit_candidate::<ExactJsEvent>(event, (epoch != 0).then_some(epoch), index as usize)
+        .named_emit_candidate::<ExactJsEvent>(event, std::num::NonZeroU32::new(epoch), index as usize)
         .map_err(|error| deno_error::JsErrorBox::type_error(error.to_string()))?;
     Ok(candidate.and_then(|(epoch, len, id)| {
         state.event_callbacks.iter().find_map(|(&callback, entry)| {
             (entry.runtime == runtime && entry.registration.correlation_id() == id)
-                .then_some((epoch, len, callback))
+                .then_some((epoch.get(), len, callback))
         })
     }))
 }

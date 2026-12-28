@@ -137,7 +137,7 @@ async fn contract_conflict_crosses_the_executor_as_a_structured_registration_err
     assert!(matches!(
         error,
         ForeignEventRegistrationError::Registration(
-            ListenerRegistrationError::RuntimeEventContractMismatch { event }
+            ListenerRegistrationError::EventContractMismatch { event }
         ) if event == "cordis.test.registration-race"
     ));
 

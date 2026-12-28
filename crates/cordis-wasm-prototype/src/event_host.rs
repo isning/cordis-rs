@@ -161,9 +161,6 @@ pub(super) fn portable_event_registration_error(
         ),
         cordis_executor::ForeignEventRegistrationError::Registration(
             cordis_core::event::ListenerRegistrationError::EventContractMismatch { event },
-        ) => cordis::plugin::portable_event::Error::ContractMismatch(event.into()),
-        cordis_executor::ForeignEventRegistrationError::Registration(
-            cordis_core::event::ListenerRegistrationError::RuntimeEventContractMismatch { event },
         ) => cordis::plugin::portable_event::Error::ContractMismatch(event),
         other => cordis::plugin::portable_event::Error::AdapterError(other.to_string()),
     }
@@ -240,7 +237,7 @@ impl HostState {
             PortableEventDispatchError::StaleGeneration => {
                 Error::StaleGeneration("portable Event consumer generation is stale".into())
             }
-            PortableEventDispatchError::Dispatch(DispatchError::RuntimeEventContractMismatch {
+            PortableEventDispatchError::Dispatch(DispatchError::EventContractMismatch {
                 event,
             }) => Error::ContractMismatch(event),
             PortableEventDispatchError::Dispatch(DispatchError::InvalidPortablePacket {

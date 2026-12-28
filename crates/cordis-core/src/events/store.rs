@@ -12,9 +12,11 @@ use crate::context::{Context, ScopeNode};
 use crate::gated::{PublishRefused, PublishStep};
 use parking_lot::RwLock;
 use std::any::TypeId;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(feature = "experimental-foreign")]
+use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 
 #[cfg(test)]
 use parking_lot::Mutex;
@@ -406,44 +408,54 @@ impl HookEntry {
 /// Copy-on-write snapshot slice of live listener entries.
 ///
 /// `Option<Arc<HookEntry>>` has the same pointer size as `Arc<HookEntry>` via
-/// niche optimization, and storing a `Box<[_]>` inside `Arc` allows `Arc::try_unwrap`
-/// / `Arc::get_mut` when dropping or consuming an outdated snapshot so each
-/// removed callback runs under its own unwind boundary.
-pub(crate) type HookSlice = Arc<Box<[Option<Arc<HookEntry>>]>>;
+/// niche optimization, and storing a flat slice inside `Arc` allows `Arc::get_mut`
+/// when dropping or consuming an unshared snapshot so each removed callback runs
+/// under its own unwind boundary with a single heap allocation.
+pub(crate) type HookSlice = Arc<[Option<Arc<HookEntry>>]>;
 
-pub(crate) fn empty_hook_slice() -> HookSlice {
-    static EMPTY: OnceLock<HookSlice> = OnceLock::new();
-    EMPTY
-        .get_or_init(|| Arc::new(Vec::new().into_boxed_slice()))
-        .clone()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreflightLane {
+    NativeOnly,
+    Mixed,
+    Wire(crate::codec::WireCodecId),
+}
+
+pub(crate) struct PreflightQuery<'a> {
+    pub(crate) event: &'a EventName,
+    pub(crate) contract: &'a EventContract,
+    pub(crate) routing: &'a Routing,
+    pub(crate) operation: EventOperation,
+    pub(crate) selection: Option<&'a [ListenerRegistrationId]>,
+    pub(crate) lane: PreflightLane,
 }
 
 pub(crate) struct PreflightSnapshot {
     pub(crate) hooks: HookSlice,
     pub(crate) wire_only_hook_count: usize,
+    pub(crate) selected_indices: Option<Box<[usize]>>,
 }
 
 struct EventBucket {
     #[cfg(feature = "experimental-foreign")]
-    epoch: u32,
+    epoch: NonZeroU32,
     hooks: HookSlice,
+    index_by_id: HashMap<ListenerRegistrationId, usize>,
     wire_only_hook_count: usize,
     bucket_wire_codec_mask: crate::codec::WireCodecMask,
 }
 
-impl Default for EventBucket {
-    fn default() -> Self {
+impl EventBucket {
+    fn new(#[cfg(feature = "experimental-foreign")] epoch: NonZeroU32) -> Self {
         Self {
             #[cfg(feature = "experimental-foreign")]
-            epoch: 0,
-            hooks: empty_hook_slice(),
+            epoch,
+            hooks: HookSlice::default(),
+            index_by_id: HashMap::new(),
             wire_only_hook_count: 0,
             bucket_wire_codec_mask: crate::codec::WireCodecMask::ALL,
         }
     }
-}
 
-impl EventBucket {
     fn recompute_wire_meta(&mut self) {
         let mut wire_only_count = 0usize;
         let mut mask = crate::codec::WireCodecMask::ALL;
@@ -460,42 +472,62 @@ impl EventBucket {
     }
 
     fn add(&mut self, entry: Arc<HookEntry>) {
+        if entry.lane.is_wire_only() {
+            self.wire_only_hook_count += 1;
+        }
+        if let Some(codec_mask) = entry.lane.wire_codec_mask() {
+            self.bucket_wire_codec_mask = self.bucket_wire_codec_mask.intersection(codec_mask);
+        }
+        let id = entry.id.clone();
         let prepend = entry.prepend;
-        let mut next = Vec::with_capacity(self.hooks.len() + 1);
+        let prev_len = self.hooks.len();
+        let mut next = Vec::with_capacity(prev_len + 1);
         if prepend {
+            for idx in self.index_by_id.values_mut() {
+                *idx += 1;
+            }
+            self.index_by_id.insert(id, 0);
             next.push(Some(entry));
             next.extend(self.hooks.iter().cloned());
         } else {
+            self.index_by_id.insert(id, prev_len);
             next.extend(self.hooks.iter().cloned());
             next.push(Some(entry));
         }
-        self.hooks = Arc::new(next.into_boxed_slice());
-        self.recompute_wire_meta();
+        self.hooks = Arc::from(next);
     }
 
-    fn find(&self, id: &ListenerRegistrationId) -> Option<&Arc<HookEntry>> {
-        self.hooks
-            .iter()
-            .flatten()
-            .find(|entry| &entry.id == id)
+    fn find_indexed(&self, id: &ListenerRegistrationId) -> Option<(usize, &Arc<HookEntry>)> {
+        let &idx = self.index_by_id.get(id)?;
+        let entry = self.hooks[idx].as_ref()?;
+        Some((idx, entry))
     }
 
-    fn remove_by_id(&mut self, id: &ListenerRegistrationId, require_live_swap: bool) -> Option<(Arc<HookEntry>, HookSlice)> {
-        let pos = self
-            .hooks
-            .iter()
-            .position(|slot| slot.as_ref().is_some_and(|entry| &entry.id == id))?;
+    #[cfg(feature = "experimental-foreign")]
+    fn contains(&self, id: &ListenerRegistrationId) -> bool {
+        self.index_by_id.contains_key(id)
+    }
+
+    fn remove_by_id(
+        &mut self,
+        id: &ListenerRegistrationId,
+        require_live_swap: bool,
+    ) -> Option<(Arc<HookEntry>, HookSlice)> {
+        let &pos = self.index_by_id.get(id)?;
         let target = self.hooks[pos].as_ref().expect("matched entry is Some").clone();
         if require_live_swap && !target.live.swap(false, Ordering::AcqRel) {
             return None;
         }
+        self.index_by_id.remove(id);
         let mut next = Vec::with_capacity(self.hooks.len().saturating_sub(1));
         for (idx, slot) in self.hooks.iter().enumerate() {
             if idx != pos {
+                let entry = slot.as_ref().expect("bucket slots are populated");
+                self.index_by_id.insert(entry.id.clone(), next.len());
                 next.push(slot.clone());
             }
         }
-        let old_slice = std::mem::replace(&mut self.hooks, Arc::new(next.into_boxed_slice()));
+        let old_slice = std::mem::replace(&mut self.hooks, Arc::from(next));
         self.recompute_wire_meta();
         Some((target, old_slice))
     }
@@ -506,15 +538,64 @@ impl EventBucket {
 }
 
 #[derive(Default)]
+struct PrefixHookTable {
+    next_head: i64,
+    next_tail: i64,
+    entries: BTreeMap<i64, (String, Arc<HookEntry>)>,
+    by_id: HashMap<ListenerRegistrationId, i64>,
+}
+
+impl PrefixHookTable {
+    fn iter(&self) -> impl Iterator<Item = &(String, Arc<HookEntry>)> {
+        self.entries.values()
+    }
+
+    fn insert(&mut self, prefix: String, entry: Arc<HookEntry>) {
+        let seq = if entry.prepend {
+            self.next_head = self
+                .next_head
+                .checked_sub(1)
+                .expect("prefix hook head sequence exhausted");
+            self.next_head
+        } else {
+            let seq = self.next_tail;
+            self.next_tail = self
+                .next_tail
+                .checked_add(1)
+                .expect("prefix hook tail sequence exhausted");
+            seq
+        };
+        self.by_id.insert(entry.id.clone(), seq);
+        self.entries.insert(seq, (prefix, entry));
+    }
+
+    fn remove_by_id(
+        &mut self,
+        id: &ListenerRegistrationId,
+        require_live_swap: bool,
+    ) -> Option<(String, Arc<HookEntry>)> {
+        let &seq = self.by_id.get(id)?;
+        if require_live_swap {
+            let (_, entry) = self.entries.get(&seq)?;
+            if !entry.live.swap(false, Ordering::AcqRel) {
+                return None;
+            }
+        }
+        self.by_id.remove(id);
+        self.entries.remove(&seq)
+    }
+}
+
+#[derive(Default)]
 struct EventState {
     #[cfg(feature = "experimental-foreign")]
     next_epoch: u32,
     contracts: HashMap<EventName, EventContractBinding>,
     hooks: HashMap<EventName, EventBucket>,
-    /// Prefix-matched wire-only listeners. Empty in the common case so
-    /// dispatch and codec negotiation skip prefix scanning in O(1) with zero
-    /// allocation.
-    prefix_hooks: Vec<(String, Arc<HookEntry>)>,
+    /// Prefix-matched wire-only listeners indexed by monotonic signed sequence
+    /// so `prepend`, `append`, and `remove_by_id` run in `O(log H)` while empty
+    /// tables short-circuit in `O(1)` with zero allocation.
+    prefix_hooks: PrefixHookTable,
 }
 
 pub(crate) enum ClaimedUnregistration {
@@ -535,24 +616,47 @@ impl EventStore {
         Self::default()
     }
 
-    /// Return the atomic bitwise-AND codec mask across all live `WireOnly` and
-    /// `Dual` listeners in `event_name`'s bucket (defaulting to `0xFF` when none
-    /// are present) with zero heap allocation. `cordis-core` never interprets
-    /// individual bits.
-    pub(crate) fn wire_codec_mask_by_str(&self, event_name: &str) -> crate::codec::WireCodecMask {
+    /// Return the atomic bitwise-AND codec mask across all eligible live
+    /// `WireOnly` and `Dual` listeners matching `(event_name, routing)`
+    /// (defaulting to `0xFF` when none are present) with zero heap allocation.
+    pub(crate) fn wire_codec_mask_by_str(
+        &self,
+        event_name: &str,
+        routing: &Routing,
+    ) -> crate::codec::WireCodecMask {
         let state = self.state.read();
         let lookup = super::types::EventNameLookup::new(event_name);
-        let mut mask = state
-            .hooks
-            .get(&lookup as &dyn super::types::EventNameKey)
-            .map_or(crate::codec::WireCodecMask::ALL, |bucket| bucket.bucket_wire_codec_mask);
-        if !state.prefix_hooks.is_empty() {
-            for (prefix, entry) in &state.prefix_hooks {
-                if event_name.starts_with(prefix.as_str())
-                    && let Some(codec_mask) = entry.lane.wire_codec_mask()
+        let mut mask = match routing {
+            Routing::Unscoped => state
+                .hooks
+                .get(&lookup as &dyn super::types::EventNameKey)
+                .map_or(crate::codec::WireCodecMask::ALL, |bucket| {
+                    bucket.bucket_wire_codec_mask
+                }),
+            Routing::Scoped(_) => {
+                let mut scoped_mask = crate::codec::WireCodecMask::ALL;
+                if let Some(bucket) = state
+                    .hooks
+                    .get(&lookup as &dyn super::types::EventNameKey)
                 {
-                    mask = mask.intersection(codec_mask);
+                    for entry in bucket.hooks.iter().flatten() {
+                        if entry.is_eligible(routing)
+                            && let Some(codec_mask) = entry.lane.wire_codec_mask()
+                        {
+                            scoped_mask = scoped_mask.intersection(codec_mask);
+                        }
+                    }
                 }
+                scoped_mask
+            }
+        };
+        for (prefix, entry) in state.prefix_hooks.iter() {
+            if event_name.starts_with(prefix.as_str()) && entry.is_eligible(routing) {
+                let codec_mask = entry
+                    .lane
+                    .wire_codec_mask()
+                    .expect("prefix hook carries a wire_codec_mask");
+                mask = mask.intersection(codec_mask);
             }
         }
         mask
@@ -586,22 +690,24 @@ impl EventStore {
         let mut state = self.state.write();
         Self::bind_locked(&mut state, name, contract).map_err(|()| crate::gated::PublishRefused)?;
         let hook = Arc::new(hook.take().expect("HookPublish runs at most once"));
+        if let Some(bucket) = state.hooks.get_mut(name) {
+            bucket.add(hook);
+            return Ok(());
+        }
         #[cfg(feature = "experimental-foreign")]
-        if !state.hooks.contains_key(name) {
+        let epoch = {
             state.next_epoch = state
                 .next_epoch
                 .checked_add(1)
                 .expect("event list epochs exhausted");
-            let epoch = state.next_epoch;
-            state.hooks.insert(
-                name.clone(),
-                EventBucket {
-                    epoch,
-                    ..EventBucket::default()
-                },
-            );
-        }
-        state.hooks.entry(name.clone()).or_default().add(hook);
+            NonZeroU32::new(state.next_epoch).expect("checked_add from >= 0 produces non-zero")
+        };
+        let mut bucket = EventBucket::new(
+            #[cfg(feature = "experimental-foreign")]
+            epoch,
+        );
+        bucket.add(hook);
+        state.hooks.insert(name.clone(), bucket);
         Ok(())
     }
 
@@ -637,32 +743,17 @@ impl EventStore {
     ) -> Result<(), crate::gated::PublishRefused> {
         let mut state = self.state.write();
         let hook = Arc::new(hook.take().expect("HookPrefixPublish runs at most once"));
-        if hook.prepend {
-            state.prefix_hooks.insert(0, (prefix.to_owned(), hook));
-        } else {
-            state.prefix_hooks.push((prefix.to_owned(), hook));
-        }
+        state.prefix_hooks.insert(prefix.to_owned(), hook);
         Ok(())
     }
 
     pub(crate) fn remove_prefix(&self, id: &ListenerRegistrationId) -> bool {
         let removed = {
             let mut state = self.state.write();
-            let Some(pos) = state
-                .prefix_hooks
-                .iter()
-                .position(|(_, entry)| &entry.id == id)
-            else {
+            let Some(removed) = state.prefix_hooks.remove_by_id(id, true) else {
                 return false;
             };
-            if !state.prefix_hooks[pos]
-                .1
-                .live
-                .swap(false, Ordering::AcqRel)
-            {
-                return false;
-            }
-            state.prefix_hooks.remove(pos)
+            removed
         };
         drop(removed);
         true
@@ -695,11 +786,7 @@ impl EventStore {
         if matches!(entry.lane.wire_kind(), Some(HookKind::WirePrefix { .. })) {
             let removed = {
                 let mut state = self.state.write();
-                state
-                    .prefix_hooks
-                    .iter()
-                    .position(|(_, candidate)| candidate.id == entry.id)
-                    .map(|pos| state.prefix_hooks.remove(pos))
+                state.prefix_hooks.remove_by_id(&entry.id, false)
             };
             let unreg = match removed {
                 Some((prefix, removed_entry)) => {
@@ -733,9 +820,9 @@ impl EventStore {
         &self,
         name: &EventName,
         contract: &EventContract,
-        epoch: Option<u32>,
+        epoch: Option<NonZeroU32>,
         index: usize,
-    ) -> Option<(u32, usize, ListenerRegistrationId)> {
+    ) -> Option<(NonZeroU32, usize, ListenerRegistrationId)> {
         let state = self.state.read();
         let bucket = state.hooks.get(name)?;
         if epoch.is_some_and(|epoch| epoch != bucket.epoch)
@@ -765,24 +852,75 @@ impl EventStore {
             && state
                 .hooks
                 .get(name)
-                .is_some_and(|bucket| bucket.find(id).is_some())
+                .is_some_and(|bucket| bucket.contains(id))
     }
 
     fn validate_and_snapshot(
         bucket: Option<&EventBucket>,
-        prefix_hooks: &[(String, Arc<HookEntry>)],
-        event_name: &str,
-        routing: &Routing,
-        operation: EventOperation,
-        selection: Option<&[ListenerRegistrationId]>,
-        incoming_codec_bit: Option<crate::codec::WireCodecId>,
+        prefix_hooks: &PrefixHookTable,
+        query: &PreflightQuery<'_>,
     ) -> Result<PreflightSnapshot, DispatchError> {
+        let mut eligible_wire_codec_mask = crate::codec::WireCodecMask::ALL;
+        let mut check_eligible_entry = |entry: &HookEntry| -> Result<(), DispatchError> {
+            match query.lane {
+                PreflightLane::NativeOnly => {
+                    if entry.lane.native_kind().is_none() {
+                        return Ok(());
+                    }
+                }
+                PreflightLane::Mixed => {}
+                PreflightLane::Wire(_) => {
+                    if entry.lane.wire_kind().is_none() {
+                        return Ok(());
+                    }
+                    let codec_mask = entry
+                        .lane
+                        .wire_codec_mask()
+                        .expect("wire-capable HookLane carries a wire_codec_mask");
+                    eligible_wire_codec_mask = eligible_wire_codec_mask.intersection(codec_mask);
+                }
+            }
+            if !entry.lane.supports(query.operation) {
+                return Err(DispatchError::IncompatibleRole {
+                    operation: query.operation,
+                    role: entry.lane.role(),
+                });
+            }
+            Ok(())
+        };
+
+        if let Some(ids) = query.selection {
+            let Some(bucket) = bucket else {
+                return Ok(PreflightSnapshot {
+                    hooks: HookSlice::default(),
+                    wire_only_hook_count: 0,
+                    selected_indices: Some(Box::from([])),
+                });
+            };
+            let mut indices = Vec::with_capacity(ids.len());
+            let mut seen = HashSet::with_capacity(ids.len());
+            for id in ids {
+                if let Some((idx, entry)) = bucket.find_indexed(id)
+                    && seen.insert(idx)
+                {
+                    check_eligible_entry(entry)?;
+                    indices.push(idx);
+                }
+            }
+            return Ok(PreflightSnapshot {
+                hooks: bucket.hooks.clone(),
+                wire_only_hook_count: bucket.wire_only_hook_count,
+                selected_indices: Some(indices.into_boxed_slice()),
+            });
+        }
+
         // Single-pass scan over `prefix_hooks`: O(1) zero-allocation skip when
-        // empty, when explicit `selection` is active, or when no prefix matches.
+        // empty, on pure-native dispatch, or when no prefix matches.
         let mut matched_prepend: Vec<&Arc<HookEntry>> = Vec::new();
         let mut matched_append: Vec<&Arc<HookEntry>> = Vec::new();
-        if selection.is_none() && !prefix_hooks.is_empty() {
-            for (prefix, entry) in prefix_hooks {
+        if !matches!(query.lane, PreflightLane::NativeOnly) {
+            let event_name = query.event.as_str();
+            for (prefix, entry) in prefix_hooks.iter() {
                 if event_name.starts_with(prefix.as_str()) {
                     if entry.prepend {
                         matched_prepend.push(entry);
@@ -794,64 +932,21 @@ impl EventStore {
         }
         let matching_prefix_count = matched_prepend.len() + matched_append.len();
 
-        let wire_origin = incoming_codec_bit.is_some();
-        let mut eligible_wire_codec_mask = crate::codec::WireCodecMask::ALL;
-        let mut check_entry = |entry: &HookEntry| -> Result<(), DispatchError> {
-            if !entry.is_eligible(routing) {
-                return Ok(());
-            }
-            if wire_origin && entry.lane.wire_kind().is_none() {
-                return Ok(());
-            }
-            if let Some(codec_mask) = entry.lane.wire_codec_mask() {
-                eligible_wire_codec_mask = eligible_wire_codec_mask.intersection(codec_mask);
-            }
-            if !entry.lane.supports(operation) {
-                return Err(DispatchError::IncompatibleRole {
-                    operation,
-                    role: entry.lane.role(),
-                });
-            }
-            Ok(())
-        };
-
-        if let Some(ids) = selection {
-            let Some(bucket) = bucket else {
-                return Ok(PreflightSnapshot {
-                    hooks: empty_hook_slice(),
-                    wire_only_hook_count: 0,
-                });
-            };
-            for id in ids {
-                if let Some(entry) = bucket.find(id) {
-                    check_entry(entry)?;
-                }
-            }
-            if let Some(incoming_codec) = incoming_codec_bit
-                && !eligible_wire_codec_mask.contains(incoming_codec)
-            {
-                return Err(DispatchError::WireCodecUnsupported {
-                    incoming_codec,
-                    bucket_codec_mask: eligible_wire_codec_mask,
-                });
-            }
-            return Ok(PreflightSnapshot {
-                hooks: bucket.hooks.clone(),
-                wire_only_hook_count: bucket.wire_only_hook_count,
-            });
-        }
-
         if let Some(bucket) = bucket {
             for entry in bucket.hooks.iter().flatten() {
-                check_entry(entry)?;
+                if entry.is_eligible(query.routing) {
+                    check_eligible_entry(entry)?;
+                }
             }
         }
 
         for entry in matched_prepend.iter().chain(matched_append.iter()) {
-            check_entry(entry)?;
+            if entry.is_eligible(query.routing) {
+                check_eligible_entry(entry)?;
+            }
         }
 
-        if let Some(incoming_codec) = incoming_codec_bit
+        if let PreflightLane::Wire(incoming_codec) = query.lane
             && !eligible_wire_codec_mask.contains(incoming_codec)
         {
             return Err(DispatchError::WireCodecUnsupported {
@@ -865,10 +960,12 @@ impl EventStore {
                 Some(bucket) => Ok(PreflightSnapshot {
                     hooks: bucket.hooks.clone(),
                     wire_only_hook_count: bucket.wire_only_hook_count,
+                    selected_indices: None,
                 }),
                 None => Ok(PreflightSnapshot {
-                    hooks: empty_hook_slice(),
+                    hooks: HookSlice::default(),
                     wire_only_hook_count: 0,
+                    selected_indices: None,
                 }),
             };
         }
@@ -887,8 +984,9 @@ impl EventStore {
 
         let exact_wire_only = bucket.map_or(0, |b| b.wire_only_hook_count);
         Ok(PreflightSnapshot {
-            hooks: Arc::new(merged.into_boxed_slice()),
+            hooks: Arc::from(merged),
             wire_only_hook_count: exact_wire_only + matching_prefix_count,
+            selected_indices: None,
         })
     }
 
@@ -896,20 +994,17 @@ impl EventStore {
     ///
     /// - Under `read()`: validates already-bound contracts, atomically checks
     ///   `(bucket_wire_codec_mask & incoming_codec_bit) != 0` for wire
-    ///   dispatches, validates listener roles, and clones `Arc<Box<[_]>>` with
+    ///   dispatches, validates listener roles, and clones `Arc<[_]>` with
     ///   zero `Vec` allocations and zero per-hook cloning when no prefix hooks
     ///   match.
     /// - Under `write()` (cold fallback only): binds an unbound non-transient
     ///   lane contract and re-validates under the write guard.
     pub(crate) fn preflight(
         &self,
-        name: &EventName,
-        contract: &EventContract,
-        routing: &Routing,
-        operation: EventOperation,
-        selection: Option<&[ListenerRegistrationId]>,
-        incoming_codec_bit: Option<crate::codec::WireCodecId>,
+        query: PreflightQuery<'_>,
     ) -> Result<PreflightSnapshot, DispatchError> {
+        let name = query.event;
+        let contract = query.contract;
         // 1. Read fast path
         {
             let state = self.state.read();
@@ -917,11 +1012,7 @@ impl EventStore {
                 return Self::validate_and_snapshot(
                     state.hooks.get(name),
                     &state.prefix_hooks,
-                    name.as_str(),
-                    routing,
-                    operation,
-                    selection,
-                    incoming_codec_bit,
+                    &query,
                 );
             }
             if let Some(bound) = state.contracts.get(name) {
@@ -932,23 +1023,11 @@ impl EventStore {
                     return Self::validate_and_snapshot(
                         state.hooks.get(name),
                         &state.prefix_hooks,
-                        name.as_str(),
-                        routing,
-                        operation,
-                        selection,
-                        incoming_codec_bit,
+                        &query,
                     );
                 }
             } else if name.is_transient() && !state.hooks.contains_key(name) {
-                return Self::validate_and_snapshot(
-                    None,
-                    &state.prefix_hooks,
-                    name.as_str(),
-                    routing,
-                    operation,
-                    selection,
-                    incoming_codec_bit,
-                );
+                return Self::validate_and_snapshot(None, &state.prefix_hooks, &query);
             }
         }
 
@@ -957,15 +1036,7 @@ impl EventStore {
         if !name.is_transient() || state.hooks.contains_key(name) {
             Self::bind_locked(&mut state, name, contract).map_err(|()| name.dispatch_mismatch())?;
         }
-        Self::validate_and_snapshot(
-            state.hooks.get(name),
-            &state.prefix_hooks,
-            name.as_str(),
-            routing,
-            operation,
-            selection,
-            incoming_codec_bit,
-        )
+        Self::validate_and_snapshot(state.hooks.get(name), &state.prefix_hooks, &query)
     }
 }
 
@@ -1103,5 +1174,24 @@ mod refusal_tests {
             Err(super::super::types::ListenerRegistrationError::EventContractMismatch { .. })
         ));
         assert!(dropped_unlocked.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn prefix_remove_refuses_entry_already_claimed_before_table_cleanup() {
+        let root = Context::new();
+        let reg = root
+            .on_wire_prefix_with(
+                "pref/",
+                crate::codec::WireCodecMask::ALL,
+                |_, _, _| async { Ok::<_, std::convert::Infallible>(None) },
+                ListenerOptions::default().once(),
+            )
+            .unwrap();
+        {
+            let state = root.root.events.state.read();
+            let (_, entry) = state.prefix_hooks.iter().next().expect("prefix entry exists");
+            assert!(entry.live.swap(false, Ordering::AcqRel));
+        }
+        assert!(!reg.remove());
     }
 }

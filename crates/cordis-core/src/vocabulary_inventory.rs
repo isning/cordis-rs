@@ -10,10 +10,13 @@
 
 use crate::effect::EffectFailureKind;
 use crate::event::{
-    DispatchOutcomeKind, EventOperation, InvocationFailureKind, ListenerRole, Routing,
+    DispatchErrorKind, DispatchOutcomeKind, EventOperation, InvocationFailureKind,
+    ListenerRegistrationErrorKind, ListenerRole, Routing, WireBytes,
 };
 use crate::lifecycle::{LifecycleOperation, PluginFailureKind};
 use crate::observation::{ObservationRouting, RuntimeObservation};
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+use crate::service::PortableFailureStatus;
 
 fn record_category(record: &RuntimeObservation) -> &'static str {
     match record {
@@ -67,6 +70,54 @@ fn dispatch_outcome_kind(value: DispatchOutcomeKind) -> &'static str {
     }
 }
 
+fn dispatch_error_kind(value: DispatchErrorKind) -> &'static str {
+    match value {
+        DispatchErrorKind::ContractMismatch => "ContractMismatch",
+        DispatchErrorKind::InvalidPortablePacket => "InvalidPortablePacket",
+        DispatchErrorKind::ReentryUnavailable => "ReentryUnavailable",
+        DispatchErrorKind::ForeignScope => "ForeignScope",
+        DispatchErrorKind::IncompatibleRole => "IncompatibleRole",
+        DispatchErrorKind::WireCodecUnsupported => "WireCodecUnsupported",
+        DispatchErrorKind::InvocationFailure => "InvocationFailure",
+        DispatchErrorKind::ParallelFailure => "ParallelFailure",
+    }
+}
+
+fn listener_registration_error_kind(value: ListenerRegistrationErrorKind) -> &'static str {
+    match value {
+        ListenerRegistrationErrorKind::InactiveContext => "InactiveContext",
+        ListenerRegistrationErrorKind::ContractMismatch => "ContractMismatch",
+        ListenerRegistrationErrorKind::RoleMismatch => "RoleMismatch",
+    }
+}
+
+fn wire_bytes_kind(value: &WireBytes) -> &'static str {
+    match value {
+        WireBytes::Shared(_) => "Shared",
+        WireBytes::Owned(_) => "Owned",
+    }
+}
+
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+fn portable_failure_status(value: PortableFailureStatus) -> u8 {
+    match value {
+        PortableFailureStatus::InvalidArg => 1,
+        PortableFailureStatus::NotFound => 2,
+        PortableFailureStatus::PermissionDenied => 3,
+        PortableFailureStatus::Timeout => 4,
+        PortableFailureStatus::Cancelled => 5,
+        PortableFailureStatus::BackpressureFull => 6,
+        PortableFailureStatus::QuotaExceeded => 7,
+        PortableFailureStatus::Draining => 8,
+        PortableFailureStatus::Internal => 9,
+        PortableFailureStatus::AbiMismatch => 10,
+        PortableFailureStatus::Unavailable => 11,
+        PortableFailureStatus::CodecUnsupported => 12,
+        PortableFailureStatus::PolledAfterCompletion => 13,
+        PortableFailureStatus::CodecChanged => 14,
+    }
+}
+
 fn event_operation(value: EventOperation) -> &'static str {
     match value {
         EventOperation::Emit => "Emit",
@@ -115,9 +166,7 @@ fn runtime_observation_has_exactly_five_record_categories() {
     ];
     let record = RuntimeObservation::DispatchCompleted {
         operation: EventOperation::Emit,
-        event: "inventory",
-        #[cfg(feature = "experimental-foreign")]
-        runtime_event: "vocabulary/runtime-event".to_owned(),
+        event: "inventory".to_owned(),
         routing: ObservationRouting::Unscoped,
         outcome: DispatchOutcomeKind::Completed,
     };
@@ -164,6 +213,65 @@ fn event_vocabularies_keep_their_inventories() {
         ]
         .map(dispatch_outcome_kind),
         ["Completed", "Answered", "Missed", "Failed"]
+    );
+    assert_eq!(
+        [
+            DispatchErrorKind::ContractMismatch,
+            DispatchErrorKind::InvalidPortablePacket,
+            DispatchErrorKind::ReentryUnavailable,
+            DispatchErrorKind::ForeignScope,
+            DispatchErrorKind::IncompatibleRole,
+            DispatchErrorKind::WireCodecUnsupported,
+            DispatchErrorKind::InvocationFailure,
+            DispatchErrorKind::ParallelFailure,
+        ]
+        .map(dispatch_error_kind),
+        [
+            "ContractMismatch",
+            "InvalidPortablePacket",
+            "ReentryUnavailable",
+            "ForeignScope",
+            "IncompatibleRole",
+            "WireCodecUnsupported",
+            "InvocationFailure",
+            "ParallelFailure",
+        ]
+    );
+    assert_eq!(
+        [
+            ListenerRegistrationErrorKind::InactiveContext,
+            ListenerRegistrationErrorKind::ContractMismatch,
+            ListenerRegistrationErrorKind::RoleMismatch,
+        ]
+        .map(listener_registration_error_kind),
+        ["InactiveContext", "ContractMismatch", "RoleMismatch"]
+    );
+    let shared = WireBytes::Shared(std::sync::Arc::from([1_u8].as_slice()));
+    let owned = WireBytes::Owned(std::sync::Arc::new([1_u8]));
+    assert_eq!(
+        [wire_bytes_kind(&shared), wire_bytes_kind(&owned)],
+        ["Shared", "Owned"]
+    );
+    #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+    assert_eq!(
+        [
+            PortableFailureStatus::InvalidArg,
+            PortableFailureStatus::NotFound,
+            PortableFailureStatus::PermissionDenied,
+            PortableFailureStatus::Timeout,
+            PortableFailureStatus::Cancelled,
+            PortableFailureStatus::BackpressureFull,
+            PortableFailureStatus::QuotaExceeded,
+            PortableFailureStatus::Draining,
+            PortableFailureStatus::Internal,
+            PortableFailureStatus::AbiMismatch,
+            PortableFailureStatus::Unavailable,
+            PortableFailureStatus::CodecUnsupported,
+            PortableFailureStatus::PolledAfterCompletion,
+            PortableFailureStatus::CodecChanged,
+        ]
+        .map(portable_failure_status),
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     );
 
     // `ObservationRouting` is the one-to-one projection of `Routing`.

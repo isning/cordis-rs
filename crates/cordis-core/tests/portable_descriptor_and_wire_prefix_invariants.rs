@@ -4,11 +4,11 @@
 
 use cordis_core::event::{
     DispatchError, ListenerOptions, OpaqueWirePayload, QueryOutcome, Routing, WireBytes,
-    observer_sync,
+    WireCodecId, WireCodecMask, observer_sync,
 };
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
 use cordis_core::Service;
-use cordis_core::{Context, Plugin, PreparedPlugin, WireCodecId, WireCodecMask};
+use cordis_core::{Context, Plugin, PreparedPlugin};
 use parking_lot::Mutex;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -76,6 +76,7 @@ mod portable_descriptor_invariants {
                 MultiLanePayload::new().with_portable(
                     portable_contract.clone(),
                     portable_mask,
+                    None,
                     portable_endpoint(|_req: ValuePacket| async move { Ok(unit_packet()) }),
                 ),
             )
@@ -93,6 +94,7 @@ mod portable_descriptor_invariants {
                     .with_portable(
                         multi_contract.clone(),
                         multi_mask_v1,
+                        None,
                         portable_endpoint(|_req: ValuePacket| async move { Ok(unit_packet()) }),
                     ),
             )
@@ -141,6 +143,7 @@ mod portable_descriptor_invariants {
                     .with_portable(
                         multi_contract.clone(),
                         multi_mask_v2,
+                        None,
                         portable_endpoint(|_req: ValuePacket| async move { Ok(unit_packet()) }),
                     ),
             )
@@ -262,7 +265,7 @@ async fn wire_prefix_codec_mask_intersection_and_preflight_negotiation() {
             ListenerOptions::default(),
         )
         .unwrap();
-    assert_eq!(root.event_wire_codec_mask("bridge/ping"), WireCodecMask::from_bits(0b0000_0011));
+    assert_eq!(root.event_wire_codec_mask("bridge/ping", &Routing::Unscoped), WireCodecMask::from_bits(0b0000_0011));
 
     // Prefix wire listener on "bridge/" accepts bits 0b0110 (CBOR | RKYV)
     let prefix_reg = root
@@ -275,11 +278,11 @@ async fn wire_prefix_codec_mask_intersection_and_preflight_negotiation() {
         .unwrap();
 
     // Intersection for "bridge/ping" is 0b0011 & 0b0110 = 0b0010
-    assert_eq!(root.event_wire_codec_mask("bridge/ping"), WireCodecMask::from_bits(0b0000_0010));
+    assert_eq!(root.event_wire_codec_mask("bridge/ping", &Routing::Unscoped), WireCodecMask::from_bits(0b0000_0010));
     // For an event with no exact listener, only the prefix mask applies
-    assert_eq!(root.event_wire_codec_mask("bridge/other"), WireCodecMask::from_bits(0b0000_0110));
+    assert_eq!(root.event_wire_codec_mask("bridge/other", &Routing::Unscoped), WireCodecMask::from_bits(0b0000_0110));
     // Unrelated event remains WireCodecMask::ALL
-    assert_eq!(root.event_wire_codec_mask("unrelated/event"), WireCodecMask::ALL);
+    assert_eq!(root.event_wire_codec_mask("unrelated/event", &Routing::Unscoped), WireCodecMask::ALL);
 
     // Preflight rejects codec bit 0b0001 (not supported by prefix listener)
     let err = root
@@ -310,8 +313,8 @@ async fn wire_prefix_codec_mask_intersection_and_preflight_negotiation() {
 
     // After removing the prefix listener, mask restores to exact bucket's 0b0011
     assert!(prefix_reg.remove());
-    assert_eq!(root.event_wire_codec_mask("bridge/ping"), WireCodecMask::from_bits(0b0000_0011));
-    assert_eq!(root.event_wire_codec_mask("bridge/other"), WireCodecMask::ALL);
+    assert_eq!(root.event_wire_codec_mask("bridge/ping", &Routing::Unscoped), WireCodecMask::from_bits(0b0000_0011));
+    assert_eq!(root.event_wire_codec_mask("bridge/other", &Routing::Unscoped), WireCodecMask::ALL);
 }
 
 #[tokio::test]
@@ -421,18 +424,10 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
                 change,
                 listener,
                 event,
-                #[cfg(feature = "experimental-foreign")]
-                runtime_event,
                 ..
             } = record
             {
-                let _ = obs_tx.send((
-                    change,
-                    listener,
-                    event,
-                    #[cfg(feature = "experimental-foreign")]
-                    runtime_event,
-                ));
+                let _ = obs_tx.send((change, listener, event));
             }
             Ok::<_, Infallible>(())
         }))
@@ -452,7 +447,7 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
             ListenerOptions::default().once(),
         )
         .unwrap();
-    assert_eq!(root.event_wire_codec_mask("once/a"), WireCodecMask::from_bits(0b0000_0001));
+    assert_eq!(root.event_wire_codec_mask("once/a", &Routing::Unscoped), WireCodecMask::from_bits(0b0000_0001));
 
     root.emit_wire(
         "once/a",
@@ -463,7 +458,7 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
     .unwrap();
     // Claiming once must remove the prefix hook and restore codec mask
     assert_eq!(once_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(root.event_wire_codec_mask("once/a"), WireCodecMask::ALL);
+    assert_eq!(root.event_wire_codec_mask("once/a", &Routing::Unscoped), WireCodecMask::ALL);
 
     let reg_obs = tokio::time::timeout(std::time::Duration::from_secs(2), obs_rx.recv())
         .await
@@ -479,18 +474,11 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
         reg_obs.1, unreg_obs.1,
         "Registered and Unregistered must reference the same listener id"
     );
+    assert_eq!(reg_obs.2, "once/");
     assert_eq!(
         reg_obs.2, unreg_obs.2,
-        "Registered and Unregistered must report identical contract event"
+        "Registered and Unregistered must report identical semantic event prefix"
     );
-    #[cfg(feature = "experimental-foreign")]
-    {
-        assert_eq!(reg_obs.3, "once/");
-        assert_eq!(
-            reg_obs.3, unreg_obs.3,
-            "Registered and Unregistered must report identical runtime_event prefix"
-        );
-    }
 
     root.emit_wire(
         "once/b",
@@ -536,7 +524,7 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
         ))
         .await
         .unwrap();
-    assert_eq!(root.event_wire_codec_mask("plugin/ev"), WireCodecMask::from_bits(0b0000_0100));
+    assert_eq!(root.event_wire_codec_mask("plugin/ev", &Routing::Unscoped), WireCodecMask::from_bits(0b0000_0100));
 
     root.emit_wire(
         "plugin/ev",
@@ -548,7 +536,7 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
     assert_eq!(fiber_hits.load(Ordering::SeqCst), 1);
 
     handle.dispose().await.unwrap();
-    assert_eq!(root.event_wire_codec_mask("plugin/ev"), WireCodecMask::ALL);
+    assert_eq!(root.event_wire_codec_mask("plugin/ev", &Routing::Unscoped), WireCodecMask::ALL);
 
     root.emit_wire(
         "plugin/ev",

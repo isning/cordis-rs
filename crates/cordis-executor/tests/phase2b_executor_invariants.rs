@@ -183,14 +183,14 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
     let event = "inv.toctou.event";
 
     // No wire listeners -> empty intersection identity is 0xFF (all codecs allowed).
-    assert_eq!(root.event_wire_codec_mask(event).bits(), 0xFF);
+    assert_eq!(root.event_wire_codec_mask(event, &cordis_core::event::Routing::Unscoped).bits(), 0xFF);
 
-    let seen_all = Arc::new(Mutex::new(Vec::<(cordis_core::WireCodecId, Vec<u8>)>::new()));
+    let seen_all = Arc::new(Mutex::new(Vec::<(cordis_core::event::WireCodecId, Vec<u8>)>::new()));
     let seen_all_cb = Arc::clone(&seen_all);
     let _rkyv_and_polyglot = root
         .on_wire_with(
             event,
-            cordis_core::WireCodecMask::from_bits(CodecId::Rkyv.to_bit() | CodecId::Cbor.to_bit() | CodecId::Json.to_bit()),
+            cordis_core::event::WireCodecMask::from_bits(CodecId::Rkyv.to_bit() | CodecId::Cbor.to_bit() | CodecId::Json.to_bit()),
             observer(move |_ctx, payload: OpaqueWirePayload| {
                 let seen = Arc::clone(&seen_all_cb);
                 async move {
@@ -204,7 +204,7 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
         .expect("register persistent listener");
 
     assert_eq!(
-        root.event_wire_codec_mask(event).bits(),
+        root.event_wire_codec_mask(event, &cordis_core::event::Routing::Unscoped).bits(),
         CodecId::Rkyv.to_bit() | CodecId::Cbor.to_bit() | CodecId::Json.to_bit()
     );
 
@@ -214,7 +214,7 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
     let _once_reg = root
         .on_wire_with(
             event,
-            cordis_core::WireCodecMask::from_bits(CodecId::Cbor.to_bit() | CodecId::Json.to_bit()),
+            cordis_core::event::WireCodecMask::from_bits(CodecId::Cbor.to_bit() | CodecId::Json.to_bit()),
             observer(move |_ctx, _payload: OpaqueWirePayload| {
                 let hits = Arc::clone(&once_hits_cb);
                 async move {
@@ -227,7 +227,7 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
         .expect("register once listener");
 
     assert_eq!(
-        root.event_wire_codec_mask(event).bits(),
+        root.event_wire_codec_mask(event, &cordis_core::event::Routing::Unscoped).bits(),
         CodecId::Cbor.to_bit() | CodecId::Json.to_bit(),
         "EventStore::wire_codec_mask must reflect live intersection with polyglot once listener"
     );
@@ -238,7 +238,7 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
             event,
             Routing::Unscoped,
             OpaqueWirePayload {
-                codec: cordis_core::WireCodecId::from_bit(CodecId::Rkyv.to_bit()).unwrap(),
+                codec: cordis_core::event::WireCodecId::from_bit(CodecId::Rkyv.to_bit()).unwrap(),
                 bytes: WireBytes::Shared(Arc::from(b"rkyv-bytes".as_slice())),
                 origin_tag: None,
             },
@@ -257,7 +257,7 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
         event,
         Routing::Unscoped,
         OpaqueWirePayload {
-            codec: cordis_core::WireCodecId::from_bit(CodecId::Json.to_bit()).unwrap(),
+            codec: cordis_core::event::WireCodecId::from_bit(CodecId::Json.to_bit()).unwrap(),
             bytes: WireBytes::Shared(Arc::from(br#"{"fallback":true}"#.as_slice())),
             origin_tag: None,
         },
@@ -270,7 +270,7 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
 
     // After `once` listener is consumed, live mask widens back to include RKYV!
     assert_eq!(
-        root.event_wire_codec_mask(event).bits(),
+        root.event_wire_codec_mask(event, &cordis_core::event::Routing::Unscoped).bits(),
         CodecId::Rkyv.to_bit() | CodecId::Cbor.to_bit() | CodecId::Json.to_bit()
     );
 
@@ -279,7 +279,7 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
         event,
         Routing::Unscoped,
         OpaqueWirePayload {
-            codec: cordis_core::WireCodecId::from_bit(CodecId::Rkyv.to_bit()).unwrap(),
+            codec: cordis_core::event::WireCodecId::from_bit(CodecId::Rkyv.to_bit()).unwrap(),
             bytes: WireBytes::Shared(Arc::from(b"rkyv-fast".as_slice())),
             origin_tag: None,
         },

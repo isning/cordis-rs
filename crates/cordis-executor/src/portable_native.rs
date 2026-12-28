@@ -659,6 +659,7 @@ impl From<NativePortableCodecError> for PortableServiceFailure {
             code: error.code,
             message: error.message,
             receipt: None,
+            status: None,
         }
     }
 }
@@ -810,6 +811,7 @@ where
                 code: "capability-call-required".into(),
                 message: "generated endpoint requires its capability call envelope".into(),
                 receipt: None,
+                status: None,
             })
         })
     }
@@ -829,6 +831,7 @@ where
                 code: "capability-shape-mismatch".into(),
                 message: "call claims do not match the generated contract".into(),
                 receipt: None,
+                status: None,
             });
         }
         let handler = self.handler.clone();
@@ -1664,6 +1667,7 @@ where
                         code: "codec".into(),
                         message: error.to_string(),
                         receipt: None,
+                        status: None,
                     })
                 }) as cordis_core::__internal::PortableCapabilityFuture;
             }

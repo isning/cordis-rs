@@ -6,16 +6,24 @@ use std::sync::Arc;
 /// interning canonical `Arc<RealmKey>` allocations so `WeakServiceRealm`
 /// handles derived from snapshots remain valid while any `Context` or caller
 /// retains that realm.
+struct RealmKeyTable {
+    entries: std::collections::HashMap<RealmKey, std::sync::Weak<RealmKey>>,
+    next_sweep_len: usize,
+}
+
 pub(crate) struct RealmMembership {
     default_key: Arc<RealmKey>,
-    keys: parking_lot::Mutex<std::collections::HashMap<RealmKey, std::sync::Weak<RealmKey>>>,
+    keys: parking_lot::Mutex<RealmKeyTable>,
 }
 
 impl RealmMembership {
     pub(crate) fn new() -> Self {
         Self {
             default_key: Arc::new(RealmKey::DEFAULT),
-            keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            keys: parking_lot::Mutex::new(RealmKeyTable {
+                entries: std::collections::HashMap::new(),
+                next_sweep_len: 64,
+            }),
         }
     }
 
@@ -23,14 +31,15 @@ impl RealmMembership {
         if key == RealmKey::DEFAULT {
             return self.default_key.clone();
         }
-        let mut keys = self.keys.lock();
-        if let Some(existing) = keys.get(&key).and_then(std::sync::Weak::upgrade) {
+        let mut table = self.keys.lock();
+        if let Some(existing) = table.entries.get(&key).and_then(std::sync::Weak::upgrade) {
             return existing;
         }
         let arc = Arc::new(key);
-        keys.insert(key, Arc::downgrade(&arc));
-        if keys.len() > 64 {
-            keys.retain(|_, weak| weak.strong_count() > 0);
+        table.entries.insert(key, Arc::downgrade(&arc));
+        if table.entries.len() > table.next_sweep_len {
+            table.entries.retain(|_, weak| weak.upgrade().is_some());
+            table.next_sweep_len = table.entries.len().saturating_mul(2).max(64);
         }
         arc
     }
@@ -134,4 +143,80 @@ pub enum RealmMappingError {
         /// The Service name carrying the foreign realm.
         service: String,
     },
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometric_high_watermark_reclaims_expired_realms_without_quadratic_resweeps() {
+        let ctx = crate::Context::new();
+        let probe = ctx.new_service_realm();
+        let membership = Arc::clone(&probe.membership);
+        drop(probe);
+        assert!(Arc::ptr_eq(
+            &membership.intern(RealmKey::DEFAULT),
+            &membership.default_key
+        ));
+
+        // 1. Scale N = 64 (probe was 1, add 63 more -> 64 entries): below/equal to watermark 64.
+        let mut retained_small = Vec::new();
+        for idx in 2..=64 {
+            let r = ctx.new_service_realm();
+            if idx <= 20 {
+                retained_small.push(r);
+            }
+        }
+        assert_eq!(membership.keys.lock().entries.len(), 64);
+        assert_eq!(membership.keys.lock().next_sweep_len, 64);
+
+        // Crossing 64 -> 65 triggers a sweep: expired realms are reclaimed, leaving 20 live,
+        // and watermark clamps to max(20 * 2, 64) == 64.
+        let r65 = ctx.new_service_realm();
+        {
+            let guard = membership.keys.lock();
+            assert_eq!(guard.entries.len(), 20);
+            assert_eq!(guard.next_sweep_len, 64);
+        }
+        drop(r65);
+        drop(retained_small);
+
+        // 2. Scale N = 1024: retain 512 realms, release 512 realms, verify geometric watermark.
+        let mut retained_large = Vec::new();
+        for idx in 0..1024 {
+            let r = ctx.new_service_realm();
+            if idx < 512 {
+                retained_large.push(r);
+            }
+        }
+        let watermark_after_batch = membership.keys.lock().next_sweep_len;
+        assert!(
+            watermark_after_batch >= 512,
+            "watermark must grow geometrically past 64 when >64 live realms exist (got {watermark_after_batch})"
+        );
+
+        // Drop down to 200 live realms and allocate bounded ephemeral realms to cross `target_wm + 1`.
+        let (pre_len, target_wm) = {
+            let guard = membership.keys.lock();
+            (guard.entries.len(), guard.next_sweep_len)
+        };
+        retained_large.truncate(200);
+        let needed = target_wm.saturating_sub(pre_len) + 1;
+        let mut temp_hold = Vec::new();
+        for _ in 0..needed {
+            if temp_hold.len() == 16 {
+                temp_hold.pop();
+            }
+            let r = ctx.new_service_realm();
+            temp_hold.push(r);
+        }
+        let (final_len, final_wm) = {
+            let guard = membership.keys.lock();
+            (guard.entries.len(), guard.next_sweep_len)
+        };
+        assert_eq!(final_len, 200 + temp_hold.len());
+        assert_eq!(final_wm, final_len * 2);
+    }
 }

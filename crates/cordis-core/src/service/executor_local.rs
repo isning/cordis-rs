@@ -22,14 +22,14 @@ pub struct ExecutorLocalContract {
 impl ExecutorLocalContract {
     /// Construct one exact executor-local contract coordinate.
     pub fn new(
-        executor_family: impl Into<String>,
-        binding_abi: impl Into<String>,
-        local_contract: impl Into<String>,
+        executor_family: impl AsRef<str>,
+        binding_abi: impl AsRef<str>,
+        local_contract: impl AsRef<str>,
     ) -> Self {
         Self {
-            executor_family: Arc::from(executor_family.into()),
-            binding_abi: Arc::from(binding_abi.into()),
-            local_contract: Arc::from(local_contract.into()),
+            executor_family: Arc::from(executor_family.as_ref()),
+            binding_abi: Arc::from(binding_abi.as_ref()),
+            local_contract: Arc::from(local_contract.as_ref()),
         }
     }
 
@@ -60,8 +60,8 @@ pub struct ServiceName(Arc<str>);
 impl ServiceName {
     /// Own one exact Service name.
     #[cfg(feature = "internal-api")]
-    pub fn new(name: impl Into<String>) -> Self {
-        Self(Arc::from(name.into()))
+    pub fn new(name: impl AsRef<str>) -> Self {
+        Self(Arc::from(name.as_ref()))
     }
 
     /// Borrow the exact textual name.

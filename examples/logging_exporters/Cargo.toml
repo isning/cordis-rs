@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 cordis-core = { workspace = true }
+cordis-timer = { workspace = true }
 examples-common = { workspace = true }
 parking_lot = { workspace = true }
 tokio = { workspace = true }

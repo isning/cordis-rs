@@ -36,19 +36,21 @@ async fn check_public_dispatch() {
     ctx.observe_runtime(observer_sync(move |_, record: RuntimeObservation| {
         if let RuntimeObservation::ListenerRegistration {
             change: ListenerChange::Registered,
-            event: Flow::NAME,
+            event,
             listener,
             ..
         } = &record
+            && event == Flow::NAME
         {
             registration_tx.send(listener.clone()).unwrap();
         }
         if let RuntimeObservation::DispatchCompleted {
             operation: EventOperation::Waterfall,
-            event: Flow::NAME,
+            event,
             outcome,
             ..
         } = record
+            && event == Flow::NAME
         {
             completion_tx.send(outcome).unwrap();
         }

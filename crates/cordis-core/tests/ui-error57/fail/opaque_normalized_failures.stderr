@@ -32,11 +32,11 @@ error[E0624]: associated function `returned` is private
    |     pub(crate) fn returned(diagnostic: String) -> Self {
    |     -------------------------------------------------- private associated function defined here
 
-error[E0599]: no method named `downcast_ref` found for reference `&InvocationFailure` in the current scope
+error[E0599]: no method named `downcast_ref` found for reference `&cordis_core::event::InvocationFailure` in the current scope
   --> tests/ui-error57/fail/opaque_normalized_failures.rs:16:21
    |
 16 |     let _ = failure.downcast_ref::<std::io::Error>();
-   |                     ^^^^^^^^^^^^ method not found in `&InvocationFailure`
+   |                     ^^^^^^^^^^^^ method not found in `&cordis_core::event::InvocationFailure`
 
 error[E0624]: associated function `returned` is private
   --> tests/ui-error57/fail/opaque_normalized_failures.rs:17:32

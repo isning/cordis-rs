@@ -49,6 +49,7 @@ impl Plugin for Provider {
                         code: "echo/rejected".into(),
                         message: "domain request rejected".into(),
                         receipt: None,
+                        status: None,
                     });
                 }
                 Ok::<_, PortableServiceFailure>(GeneratedEchoResponse {

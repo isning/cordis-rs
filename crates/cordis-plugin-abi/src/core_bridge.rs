@@ -20,19 +20,19 @@ use crate::stabby_v1::{
 };
 use crate::v1::{AbiError, CodecMask, ContractFingerprint, WireCodec};
 
-impl From<WireCodec> for cordis_core::WireCodecId {
+impl From<WireCodec> for cordis_core::event::WireCodecId {
     #[inline]
     fn from(codec: WireCodec) -> Self {
-        cordis_core::WireCodecId::from_bit(codec.bit())
+        cordis_core::event::WireCodecId::from_bit(codec.bit())
             .expect("WireCodec discriminants are valid single-bit masks")
     }
 }
 
-impl TryFrom<cordis_core::WireCodecId> for WireCodec {
+impl TryFrom<cordis_core::event::WireCodecId> for WireCodec {
     type Error = AbiError;
 
     #[inline]
-    fn try_from(id: cordis_core::WireCodecId) -> Result<Self, Self::Error> {
+    fn try_from(id: cordis_core::event::WireCodecId) -> Result<Self, Self::Error> {
         WireCodec::from_single_bit(u8::from(id)).ok_or_else(|| {
             AbiError::codec_unsupported(format!(
                 "unsupported cordis-core wire codec bit: {:#04x}",
@@ -42,18 +42,18 @@ impl TryFrom<cordis_core::WireCodecId> for WireCodec {
     }
 }
 
-impl From<CodecMask> for cordis_core::WireCodecMask {
+impl From<CodecMask> for cordis_core::event::WireCodecMask {
     #[inline]
     fn from(mask: CodecMask) -> Self {
-        cordis_core::WireCodecMask::from(mask.bits())
+        cordis_core::event::WireCodecMask::from(mask.bits())
     }
 }
 
-impl TryFrom<cordis_core::WireCodecMask> for CodecMask {
+impl TryFrom<cordis_core::event::WireCodecMask> for CodecMask {
     type Error = AbiError;
 
     #[inline]
-    fn try_from(mask: cordis_core::WireCodecMask) -> Result<Self, Self::Error> {
+    fn try_from(mask: cordis_core::event::WireCodecMask) -> Result<Self, Self::Error> {
         CodecMask::from_bits(u8::from(mask)).ok_or_else(|| {
             AbiError::codec_unsupported(format!(
                 "unsupported cordis-core wire codec mask bits: {:#04x}",

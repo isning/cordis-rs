@@ -653,7 +653,7 @@ async fn unified_plan_routes_all_artifact_lanes_and_drains_cleanly() {
     let obs_reg = root
         .on_wire_prefix_with(
             "",
-            cordis_core::WireCodecMask::ALL,
+            cordis_core::event::WireCodecMask::ALL,
             move |_, name, _| {
                 let obs_c = Arc::clone(&obs_c);
                 let name = name.to_owned();

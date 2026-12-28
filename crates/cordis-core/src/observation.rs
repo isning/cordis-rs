@@ -10,7 +10,6 @@ use crate::event::{
 };
 use crate::fiber::{FiberId, FiberRole, FiberState};
 use crate::service::{ServiceOccurrenceId, ServiceRealm};
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -174,11 +173,8 @@ pub enum RuntimeObservation {
         change: ListenerChange,
         /// Opaque exact listener occurrence identity.
         listener: ListenerRegistrationId,
-        /// Native Event contract name retained for the stable Rust API.
-        event: &'static str,
-        /// Authoritative owned semantic Event name.
-        #[cfg(feature = "experimental-foreign")]
-        runtime_event: String,
+        /// Semantic Event contract name.
+        event: String,
         /// Semantic listener role.
         role: ListenerRole,
         /// Opaque registration Scope correlation identity.
@@ -191,11 +187,8 @@ pub enum RuntimeObservation {
     DispatchCompleted {
         /// Primitive dispatch operation.
         operation: EventOperation,
-        /// Native Event contract name retained for the stable Rust API.
-        event: &'static str,
-        /// Authoritative owned semantic Event name.
-        #[cfg(feature = "experimental-foreign")]
-        runtime_event: String,
+        /// Semantic Event contract name.
+        event: String,
         /// Correlation-only routing projection.
         routing: ObservationRouting,
         /// Semantic completion outcome.
@@ -226,11 +219,25 @@ pub(crate) type ObservationCallback = Arc<
         + Send
         + Sync,
 >;
-type RegisteredObserver = Arc<
+type RegisteredObserverCallback = Arc<
     dyn Fn(RuntimeObservation) -> crate::effect::BoxFuture<std::result::Result<(), String>>
         + Send
         + Sync,
 >;
+
+#[derive(Clone)]
+struct RegisteredObserver {
+    id: u64,
+    callback: RegisteredObserverCallback,
+}
+
+fn release_observer_snapshot(mut snapshot: Arc<Vec<RegisteredObserver>>) {
+    if let Some(entries) = Arc::get_mut(&mut snapshot) {
+        for entry in entries.drain(..) {
+            crate::contained::contain("runtime observer drop", None, || drop(entry.callback));
+        }
+    }
+}
 
 pub(crate) mod runtime_observer_sealed {
     use super::ObservationCallback;
@@ -252,7 +259,7 @@ pub(crate) struct ObservationHub {
     /// Private cleanup-key space only; never a delivery-order authority.
     next_id: AtomicU64,
     observer_count: AtomicUsize,
-    observers: parking_lot::Mutex<HashMap<u64, RegisteredObserver>>,
+    observers: parking_lot::Mutex<Arc<Vec<RegisteredObserver>>>,
     runtime: Arc<crate::runtime::RuntimeBinding>,
     #[cfg(test)]
     records: parking_lot::Mutex<Vec<RuntimeObservation>>,
@@ -263,7 +270,7 @@ impl ObservationHub {
         Self {
             next_id: AtomicU64::new(0),
             observer_count: AtomicUsize::new(0),
-            observers: parking_lot::Mutex::new(HashMap::new()),
+            observers: parking_lot::Mutex::new(Arc::new(Vec::new())),
             runtime,
             #[cfg(test)]
             records: parking_lot::Mutex::new(Vec::new()),
@@ -274,23 +281,27 @@ impl ObservationHub {
 struct ObserverPublish<'a> {
     hub: &'a ObservationHub,
     id: u64,
-    callback: Option<RegisteredObserver>,
+    callback: Option<RegisteredObserverCallback>,
+    previous: Option<Arc<Vec<RegisteredObserver>>>,
 }
 impl crate::gated::PublishStep for ObserverPublish<'_> {
     type Output = ();
     type Error = crate::gated::PublishRefused;
 
     fn publish(&mut self) -> std::result::Result<(), crate::gated::PublishRefused> {
-        let mut observers = self.hub.observers.lock();
-        match observers.entry(self.id) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(self.callback.take().expect("observer publish runs once"));
-                self.hub.observer_count.fetch_add(1, Ordering::Release);
-            }
-            std::collections::hash_map::Entry::Occupied(_) => {
-                unreachable!("observer identities are fresh and never reused")
-            }
-        }
+        let mut guard = self.hub.observers.lock();
+        debug_assert!(
+            guard.iter().all(|entry| entry.id != self.id),
+            "observer identities are fresh and never reused"
+        );
+        let mut next = Vec::with_capacity(guard.len() + 1);
+        next.extend(guard.iter().cloned());
+        next.push(RegisteredObserver {
+            id: self.id,
+            callback: self.callback.take().expect("observer publish runs once"),
+        });
+        self.previous = Some(std::mem::replace(&mut *guard, Arc::new(next)));
+        self.hub.observer_count.fetch_add(1, Ordering::Release);
         Ok(())
     }
 }
@@ -305,11 +316,10 @@ impl ObservationHub {
         O: RuntimeObserver,
     {
         let id = crate::runtime::fetch_checked_add_one_u64(&self.next_id, Ordering::Relaxed)
-            .expect("Runtime observer identity space exhausted")
-            + 1;
+            .expect("Runtime observer identity space exhausted");
         let callback = runtime_observer_sealed::Sealed::into_callback(observer);
         let registration = ctx.clone();
-        let callback: RegisteredObserver =
+        let callback: RegisteredObserverCallback =
             Arc::new(move |record| callback(registration.clone(), record));
         let hub = self.clone();
         let cleanup = crate::effect::sync_cleanup(move || {
@@ -319,9 +329,16 @@ impl ObservationHub {
             hub: self,
             id,
             callback: Some(callback),
+            previous: None,
         };
         crate::gated::push_gated(ctx.fiber(), cleanup, &mut publish)
             .map_err(|_| crate::effect::EffectRegistrationError::InactiveContext)?;
+        release_observer_snapshot(
+            publish
+                .previous
+                .take()
+                .expect("successful gated publish populates previous snapshot"),
+        );
         Ok(())
     }
 
@@ -344,17 +361,25 @@ impl ObservationHub {
     }
 
     fn remove(&self, id: u64) {
-        let removed = {
-            let mut observers = self.observers.lock();
-            let removed = observers.remove(&id);
-            if removed.is_some() {
-                self.observer_count.fetch_sub(1, Ordering::Release);
+        let previous = {
+            let mut guard = self.observers.lock();
+            let index = guard
+                .iter()
+                .position(|entry| entry.id == id)
+                .expect("armed cleanup owns one live observer entry");
+            let mut next = Vec::with_capacity(guard.len() - 1);
+            for (i, entry) in guard.iter().enumerate() {
+                if i != index {
+                    next.push(entry.clone());
+                }
             }
-            removed
+            let previous = std::mem::replace(&mut *guard, Arc::new(next));
+            self.observer_count.fetch_sub(1, Ordering::Release);
+            previous
         };
         // The callback may be the last Arc retaining arbitrary observer captures.
-        // Destroy it only after observer bookkeeping synchronization is released.
-        drop(removed);
+        // Destroy it outside observer bookkeeping synchronization under panic containment.
+        release_observer_snapshot(previous);
     }
 
     pub(crate) fn publish(&self, record: RuntimeObservation) {
@@ -364,17 +389,19 @@ impl ObservationHub {
         if self.observer_count.load(Ordering::Acquire) == 0 {
             return;
         }
-        let observers = self.observers.lock().values().cloned().collect::<Vec<_>>();
-        if observers.is_empty() {
-            return;
-        }
-        for callback in observers {
+        let snapshot = Arc::clone(&*self.observers.lock());
+        for entry in snapshot.iter() {
+            let callback = Arc::clone(&entry.callback);
             let record = record.clone();
             // The callback context was captured by the registration wrapper;
             // publication owns no source-operation completion dependency.
             self.runtime.spawn_observation(async move {
-                let outcome =
-                    crate::contained::catch_contained(async move { callback(record).await }).await;
+                let outcome = crate::contained::catch_contained(async move {
+                    let result = callback(record).await;
+                    drop(callback);
+                    result
+                })
+                .await;
                 match outcome {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => crate::contained::report_text(
@@ -388,6 +415,7 @@ impl ObservationHub {
                 }
             });
         }
+        release_observer_snapshot(snapshot);
     }
 
     #[cfg(test)]
@@ -1012,9 +1040,7 @@ mod tests {
                 .observations
                 .publish(RuntimeObservation::DispatchCompleted {
                     operation: EventOperation::Emit,
-                    event: "zero-observer-fast-path",
-                    #[cfg(feature = "experimental-foreign")]
-                    runtime_event: "zero-observer-fast-path".to_owned(),
+                    event: "zero-observer-fast-path".to_owned(),
                     routing: ObservationRouting::Unscoped,
                     outcome: DispatchOutcomeKind::Completed,
                 });
@@ -1045,12 +1071,39 @@ mod tests {
                 .observations
                 .publish(RuntimeObservation::DispatchCompleted {
                     operation: EventOperation::Emit,
-                    event: "zero-observer-restored",
-                    #[cfg(feature = "experimental-foreign")]
-                    runtime_event: "zero-observer-restored".to_owned(),
+                    event: "zero-observer-restored".to_owned(),
                     routing: ObservationRouting::Unscoped,
                     outcome: DispatchOutcomeKind::Completed,
                 });
         }
+    }
+
+    #[test]
+    fn release_observer_snapshot_contains_panicking_capture_drop() {
+        struct DropBomb(bool);
+        impl Drop for DropBomb {
+            fn drop(&mut self) {
+                if self.0 {
+                    panic!("unshared-observer-capture-drop-panic");
+                }
+            }
+        }
+
+        let ctx = Context::new();
+        let bomb = DropBomb(true);
+        ctx.observe_runtime(crate::event::observer_sync(move |_, _| {
+            let _hold = &bomb;
+            Ok::<_, std::convert::Infallible>(())
+        }))
+        .unwrap();
+        assert_eq!(ctx.root.observations.active_observer_count(), 1);
+
+        // Removing the sole registered observer without any in-flight `publish`
+        // task makes `previous` the exclusive `Arc` owner (`strong_count == 1`),
+        // verifying `release_observer_snapshot` contains `Drop` panics out-of-lock.
+        crate::contained::quiet_hook(|| {
+            ctx.root.observations.remove(0);
+        });
+        assert_eq!(ctx.root.observations.active_observer_count(), 0);
     }
 }

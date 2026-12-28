@@ -67,6 +67,7 @@ impl Plugin for NativeServiceProvider {
                     code: "echo/refused".into(),
                     message: "requested Component domain failure".into(),
                     receipt: None,
+                    status: None,
                 });
             }
             Ok(GeneratedEchoResponse {
@@ -144,10 +145,10 @@ impl Plugin for ObservationOwner {
             let _cleanup = &cleanup;
             if let RuntimeObservation::ListenerRegistration {
                 change,
-                runtime_event,
+                event,
                 ..
             } = record
-                && runtime_event == event_name
+                && event == event_name
             {
                 match change {
                     ListenerChange::Registered => {

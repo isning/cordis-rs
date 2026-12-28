@@ -45,6 +45,7 @@ impl PortableCalls<'_> {
                             code: "portable/js-provider-stale".into(),
                             message: "V8 provider instance is no longer active".into(),
                             receipt: None,
+                            status: None,
                         }),
                     );
                     return;
@@ -72,6 +73,7 @@ impl PortableCalls<'_> {
                             code: "portable/js-domain-closing".into(),
                             message: "V8 compatibility domain is closing".into(),
                             receipt: None,
+                            status: None,
                         }),
                     );
                     return;
@@ -104,6 +106,7 @@ impl PortableCalls<'_> {
                         code: "portable/js-provider".into(),
                         message: format!("{error:#}"),
                         receipt: None,
+                        status: None,
                     })
                 });
                 if let Some(trace) = take_recorded_trace(isolate) {
@@ -136,6 +139,7 @@ impl PortableCalls<'_> {
                             code: "portable/js-provider-stale".into(),
                             message: "V8 provider instance is no longer active".into(),
                             receipt: None,
+                            status: None,
                         }),
                     );
                     return;
@@ -180,6 +184,7 @@ impl PortableCalls<'_> {
                                     code: "portable/js-provider".into(),
                                     message: format!("{error:#}"),
                                     receipt: None,
+                                    status: None,
                                 })
                             });
                             complete_actor_turn(domain_control, isolate, turn);
@@ -191,6 +196,7 @@ impl PortableCalls<'_> {
                                 code: "portable/js-adapter".into(),
                                 message: format!("{error:#}"),
                                 receipt: None,
+                                status: None,
                             })
                         }
                     }
@@ -199,6 +205,7 @@ impl PortableCalls<'_> {
                         code: "portable/js-domain-closing".into(),
                         message: "V8 compatibility domain is closing".into(),
                         receipt: None,
+                        status: None,
                     })
                 };
                 portable_invocations.complete(invocation, result);

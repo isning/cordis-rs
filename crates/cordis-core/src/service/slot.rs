@@ -59,6 +59,8 @@ pub(super) struct ServiceContractBinding {
     executor_local: Option<ExecutorLocalContract>,
     #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
     portable: Option<PortableContract>,
+    #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+    portable_fingerprint: Option<core::num::NonZeroU64>,
 }
 
 impl ServiceContractBinding {
@@ -87,6 +89,12 @@ impl ServiceContractBinding {
         }
         #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
         if let (Some(a), Some(b)) = (&self.portable, &incoming.portable)
+            && a != b
+        {
+            return false;
+        }
+        #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+        if let (Some(a), Some(b)) = (self.portable_fingerprint, incoming.portable_fingerprint)
             && a != b
         {
             return false;
@@ -120,6 +128,10 @@ impl ServiceContractBinding {
             if self.portable.is_none() {
                 self.portable = incoming.portable.clone();
             }
+            #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+            if self.portable_fingerprint.is_none() {
+                self.portable_fingerprint = incoming.portable_fingerprint;
+            }
         }
     }
 }
@@ -128,7 +140,8 @@ impl ServiceContractBinding {
 pub(crate) struct PortableLaneSlot {
     pub(crate) contract: PortableContract,
     /// Opaque wire-codec bitmask; `cordis-core` does not interpret bits.
-    pub(crate) codec_mask: crate::codec::WireCodecMask,
+    pub(crate) codec_mask: crate::event::WireCodecMask,
+    pub(crate) contract_fingerprint: Option<core::num::NonZeroU64>,
     pub(crate) domain: PortableExecutionDomain,
     pub(crate) endpoint: Arc<dyn PortableServiceEndpoint>,
 }
@@ -158,6 +171,11 @@ impl ServiceSlot {
                 .portable
                 .as_ref()
                 .map(|entry| entry.contract.clone()),
+            #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+            portable_fingerprint: self
+                .portable
+                .as_ref()
+                .and_then(|entry| entry.contract_fingerprint),
         }
     }
 }
@@ -680,6 +698,7 @@ impl ServiceStore {
                 domain: portable.domain.clone(),
                 endpoint: portable.endpoint.clone(),
                 codec_mask: portable.codec_mask,
+                contract_fingerprint: portable.contract_fingerprint,
             },
         ))
     }
@@ -970,6 +989,7 @@ impl ServiceStore {
                 Some(PortableLaneSlot {
                     contract: lane.contract,
                     codec_mask: lane.codec_mask,
+                    contract_fingerprint: lane.contract_fingerprint,
                     domain,
                     endpoint: lane.endpoint,
                 })
@@ -1061,6 +1081,11 @@ impl ServiceStore {
                 .portable
                 .as_ref()
                 .map(|entry| entry.contract.clone()),
+            #[cfg(feature = "experimental-foreign")]
+            portable_fingerprint: incoming
+                .portable
+                .as_ref()
+                .and_then(|entry| entry.contract_fingerprint),
         };
         if let Some(bound) = state.contracts.get(name.as_str())
             && bound.ensure_compatible(&incoming_binding).is_err()

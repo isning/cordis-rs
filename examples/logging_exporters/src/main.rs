@@ -10,11 +10,13 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use cordis_core::event::{observer, observer_sync};
 use cordis_core::logger::{BufferExporter, Exporter, ExporterRegistration, LogRecord};
 use cordis_core::observation::{ResidencyChange, RuntimeObservation};
 use cordis_core::{BoxError, Context, FiberId, Level, Plugin, PreparedPlugin};
+use cordis_timer::{TimeoutOutcome, TimerExt};
 use examples_common::{Roster, section};
 use parking_lot::Mutex;
 
@@ -198,18 +200,10 @@ async fn main() -> Result<(), BoxError> {
     let first = roster.push(ctx.spawn(prepared_canary()).await?);
     let second = roster.push(ctx.spawn(prepared_canary()).await?);
     roster.report().await;
-    let mut observed_rx = observed_rx;
-    let mut observed = false;
-    for _ in 0..100_000 {
-        match observed_rx.try_recv() {
-            Ok(()) => {
-                observed = true;
-                break;
-            }
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => tokio::task::yield_now().await,
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break,
-        }
-    }
+    let observed = matches!(
+        ctx.timeout(Duration::from_secs(5), observed_rx)?.await,
+        Ok(TimeoutOutcome::Completed(Ok(())))
+    );
     assert!(
         observed,
         "successful observer receives detached residency observation"

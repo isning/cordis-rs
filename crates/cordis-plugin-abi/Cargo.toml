@@ -20,5 +20,8 @@ rkyv.workspace = true
 cordis-core = { workspace = true, optional = true }
 stabby.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+cordis-plugin-abi = { path = ".", features = ["core-bridge"] }
+
 [lints]
 workspace = true

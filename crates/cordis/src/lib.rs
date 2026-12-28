@@ -7,19 +7,34 @@
 
 pub use cordis_core::{
     BoxError, ConfigurableService, Context, Event, FiberHandle, FiberId, FiberState, InjectSpec,
-    Level, Logger, Plugin, PreparedChange, PreparedPlugin, QueryOutcome, RootConfig, Routing, Scope, Service,
-    ServiceRealm, UpdateOutcome, effect, lifecycle, logger, observation, plugin,
+    Level, Logger, Plugin, PreparedChange, PreparedPlugin, QueryOutcome, RootConfig, Routing,
+    Scope, Service, ServiceRealm, UpdateOutcome, lifecycle, logger, observation,
 };
+
+/// Generation-owned cleanup obligations and claim capabilities.
+pub mod effect {
+    pub use cordis_core::effect::{
+        CleanupResult, EffectCleanupReceipt, EffectFailure, EffectFailureKind, EffectRegistration,
+        EffectRegistrationError, TaskRegistrationError,
+    };
+}
 
 /// Stable typed event contracts and listener adapters.
 pub mod event {
     pub use cordis_core::event::{
-        DispatchError, DispatchOutcomeKind, Event, EventOperation, InvocationFailure,
-        InvocationFailureKind, Listener, ListenerOptions, ListenerRegistration,
-        ListenerRegistrationError, ListenerRegistrationId, ListenerRole, Next, ParallelFailures,
-        QueryOutcome, Routing, Scope, StatefulCallback, around, mapper, mapper_sync, observer,
-        observer_sync, responder, responder_sync, with_state,
+        DispatchError, DispatchErrorKind, DispatchOutcomeKind, Event, EventOperation,
+        InvalidWireCodecId, InvocationFailure, InvocationFailureKind, Listener, ListenerOptions,
+        ListenerRegistration, ListenerRegistrationError, ListenerRegistrationErrorKind,
+        ListenerRegistrationId, ListenerRole, Next, OpaqueWirePayload, ParallelFailures,
+        QueryOutcome, Routing, Scope, StatefulCallback, WireBytes, WireCodecId, WireCodecMask,
+        WireEvent, WireTranscoder, around, mapper, mapper_sync, observer, observer_sync, responder,
+        responder_sync, with_state,
     };
+}
+
+/// Typed Plugin preparation, sealing, and dependency declarations.
+pub mod plugin {
+    pub use cordis_core::plugin::{InjectSpec, Plugin, PreparedChange, PreparedPlugin};
 }
 
 /// Stable typed Service contracts and publication handles.

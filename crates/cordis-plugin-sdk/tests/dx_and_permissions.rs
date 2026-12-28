@@ -493,8 +493,8 @@ fn service_return_preserves_service_error_variants_and_status() {
 #[test]
 fn dispatch_error_wire_codec_unsupported_preserves_codec_changed_status() {
     let err = cordis_core::event::DispatchError::WireCodecUnsupported {
-        incoming_codec: cordis_core::WireCodecId::from(cordis_plugin_sdk::WireCodec::Json),
-        bucket_codec_mask: cordis_core::WireCodecMask::EMPTY,
+        incoming_codec: cordis_core::event::WireCodecId::from(cordis_plugin_sdk::WireCodec::Json),
+        bucket_codec_mask: cordis_core::event::WireCodecMask::EMPTY,
     };
     let pe = cordis_plugin_sdk::PluginError::from(err);
     assert_eq!(

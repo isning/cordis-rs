@@ -468,3 +468,113 @@ async fn clone_preserves_fiber_realm_scope_and_intercept_exactly() {
         "clone registrations retain the plugin Fiber's disposal ownership"
     );
 }
+
+
+#[test]
+fn realm_batch_validation_perturbation_table_and_effective_realm_queries_hold() {
+    #[derive(Clone, Copy)]
+    enum RowRealm {
+        LocalA,
+        LocalB,
+        Foreign,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ExpectedBatchOutcome {
+        Ok,
+        Duplicate(&'static str),
+        Foreign(&'static str),
+    }
+
+    struct RealmBatchValidationCase {
+        label: &'static str,
+        rows: &'static [(&'static str, RowRealm)],
+        expected: ExpectedBatchOutcome,
+    }
+
+    const CASES: &[RealmBatchValidationCase] = &[
+        RealmBatchValidationCase {
+            label: "valid_multi_service_batch",
+            rows: &[("svc.a", RowRealm::LocalA), ("svc.b", RowRealm::LocalB)],
+            expected: ExpectedBatchOutcome::Ok,
+        },
+        RealmBatchValidationCase {
+            label: "duplicate_precedes_foreign_when_foreign_is_first_row",
+            rows: &[("svc.dup", RowRealm::Foreign), ("svc.dup", RowRealm::LocalA)],
+            expected: ExpectedBatchOutcome::Duplicate("svc.dup"),
+        },
+        RealmBatchValidationCase {
+            label: "duplicate_precedes_foreign_when_foreign_is_middle_row",
+            rows: &[
+                ("svc.ok", RowRealm::LocalA),
+                ("svc.foreign", RowRealm::Foreign),
+                ("svc.ok", RowRealm::LocalB),
+            ],
+            expected: ExpectedBatchOutcome::Duplicate("svc.ok"),
+        },
+        RealmBatchValidationCase {
+            label: "single_foreign_after_valid_prefix_rolls_back_atomically",
+            rows: &[("svc.ok", RowRealm::LocalA), ("svc.bad", RowRealm::Foreign)],
+            expected: ExpectedBatchOutcome::Foreign("svc.bad"),
+        },
+    ];
+
+    let mut failures = Vec::new();
+    for case in CASES {
+        let rt = Context::new();
+        let other_rt = Context::new();
+        let local_a = rt.new_service_realm();
+        let local_b = rt.new_service_realm();
+        let foreign = other_rt.new_service_realm();
+
+        let batch: Vec<(String, ServiceRealm)> = case
+            .rows
+            .iter()
+            .map(|(name, kind)| {
+                let realm = match kind {
+                    RowRealm::LocalA => local_a.clone(),
+                    RowRealm::LocalB => local_b.clone(),
+                    RowRealm::Foreign => foreign.clone(),
+                };
+                ((*name).to_owned(), realm)
+            })
+            .collect();
+
+        match (rt.with_service_realms(batch), case.expected) {
+            (Ok(_derived), ExpectedBatchOutcome::Ok) => {
+                #[cfg(feature = "experimental-foreign")]
+                {
+                    if _derived.effective_service_realm("svc.a") != local_a
+                        || _derived.effective_service_realm("svc.b") != local_b
+                        || _derived.effective_service_realm("svc.unmapped")
+                            != rt.effective_service_realm("svc.unmapped")
+                    {
+                        failures.push(format!("{}: effective_service_realm mismatch", case.label));
+                    }
+                }
+            }
+            (
+                Err(RealmMappingError::DuplicateService { service }),
+                ExpectedBatchOutcome::Duplicate(exp),
+            ) if service == exp => {}
+            (
+                Err(RealmMappingError::ForeignRealm { service }),
+                ExpectedBatchOutcome::Foreign(exp),
+            ) if service == exp => {}
+            (res, exp) => {
+                failures.push(format!(
+                    "{}: unexpected result {:?}, expected {:?}",
+                    case.label,
+                    res.err(),
+                    exp
+                ));
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "RealmBatchValidationCase failed:\n{}",
+        failures.join("\n")
+    );
+}

@@ -1,7 +1,7 @@
 //! Issue 32 contract: exact listener occurrences, removal claims, and once consumption.
 
 mod common;
-
+mod event_occurrences_parts;
 use cordis_core::event::{
     DispatchError, InvocationFailureKind, ListenerOptions, ListenerRegistration,
     ListenerRegistrationError, around, mapper_sync, observer, observer_sync, responder_sync,
@@ -14,7 +14,6 @@ use std::convert::Infallible;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
 struct Ping;
 impl Event for Ping {
     const NAME: &'static str = "issue32/ping";
