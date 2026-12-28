@@ -336,14 +336,9 @@ pub(super) fn op_foreign_event_emit(
             .collect()
     });
     let future = Box::pin(async move {
-        let result = match selected {
-            Some(ids) => {
-                context
-                    .emit_named_filtered::<ExactJsEvent>(event, (), Some(&ids))
-                    .await
-            }
-            None => context.emit_named::<ExactJsEvent>(event, ()).await,
-        };
+        let result = context
+            .emit_named::<ExactJsEvent>(event, (), selected.as_deref())
+            .await;
         GuestDispatchCompletion::ForeignEmit(result.is_ok())
     });
     start_guest_dispatch(state, runtime, future)

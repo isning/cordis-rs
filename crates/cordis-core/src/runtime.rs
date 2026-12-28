@@ -22,9 +22,11 @@
 
 use std::future::Future;
 use std::pin::Pin;
+#[cfg(any(test, feature = "internal-api"))]
+use std::sync::atomic::AtomicUsize;
 #[cfg(feature = "internal-api")]
 use std::sync::atomic::{AtomicI32, AtomicU32};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::runtime as tokio_rt;
 #[cfg(not(target_family = "wasm"))]
@@ -48,6 +50,7 @@ pub fn fetch_checked_add_one_u64(atomic: &AtomicU64, order: Ordering) -> Option<
 /// Atomically increments `atomic` by `1` using `compare_exchange_weak`,
 /// returning `Some(previous)` on success or `None` at `usize::MAX` without
 /// mutating the counter.
+#[cfg(any(test, feature = "internal-api"))]
 pub fn fetch_checked_add_one_usize(atomic: &AtomicUsize, order: Ordering) -> Option<usize> {
     let mut current = atomic.load(order);
     loop {

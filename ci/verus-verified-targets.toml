@@ -9,16 +9,35 @@
 #   self-assumptions, a non-empty spec-anchor table, and a clean `verus` run).
 # - Verified symbols listed here are exempt from white-box `llvm-cov --branch`
 #   branch hunting (`ci/coverage-gate.sh`) and `cargo-mutants` (`ci/mutants-gate.sh`).
-#
-# Entry schema example:
-# [[targets]]
-# ticket = "T07"
-# crate = "cordis-plugin-abi"
-# source_file = "crates/cordis-plugin-abi/src/bytes.rs"
-# symbol = "AbiBytesWriter::try_extend_from_slice"
-# spec_anchor_test_file = "crates/cordis-plugin-abi/src/bytes.rs"
-# spec_anchor_table = "ABI_BYTES_WRITER_SPEC_ANCHOR_CASES"
-# min_anchor_rows = 10
 
 schema_version = 1
-targets = []
+
+[[targets]]
+ticket = "T04"
+crate = "cordis-core"
+source_file = "crates/cordis-core/src/service/portable_contract.rs"
+symbol = "cordis_core::service::validate_value_packet_step"
+spec_anchor_test_file = "crates/cordis-core/src/service/portable_contract.rs"
+spec_anchor_table = "VALUE_PACKET_STEP_SPEC_ANCHOR_CASES"
+min_anchor_rows = 12
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-core/src/service/portable_contract.rs"]
+
+[[targets]]
+ticket = "T04"
+crate = "cordis-core"
+source_file = "crates/cordis-core/src/service/portable_contract.rs"
+symbol = "cordis_core::service::wait_graph_policy_admits_edge"
+spec_anchor_test_file = "crates/cordis-core/src/service/portable_contract.rs"
+spec_anchor_table = "WAIT_GRAPH_POLICY_SPEC_ANCHOR_CASES"
+min_anchor_rows = 12
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-core/src/service/portable_contract.rs"]
+
+[[targets]]
+ticket = "T04"
+crate = "cordis-core"
+source_file = "crates/cordis-core/src/capability/stream.rs"
+symbol = "cordis_core::capability::stream::step_stream_credit_conservation"
+spec_anchor_test_file = "crates/cordis-core/src/capability/invariant_tests.rs"
+spec_anchor_table = "STREAM_CREDIT_CONSERVATION_SPEC_ANCHOR_CASES"
+min_anchor_rows = 14
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-core/src/capability/stream.rs"]

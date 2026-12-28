@@ -822,8 +822,8 @@ where
     ) -> Result<cordis_core::service::PortableCallReservation, PortableServiceFailure> {
         let transfers = S::transfer_contracts();
         let borrows = S::borrow_contracts();
-        if envelope.transfer_contracts() != transfers.iter().collect::<Vec<_>>()
-            || envelope.borrow_contracts() != borrows.iter().collect::<Vec<_>>()
+        if !envelope.transfer_contracts().eq(transfers.iter())
+            || !envelope.borrow_contracts().eq(borrows.iter())
             || envelope.stream_sender_count() != S::stream_sender_count()
             || envelope.stream_receiver_count() != S::stream_receiver_count()
         {
@@ -838,7 +838,7 @@ where
         Ok(cordis_core::service::PortableCallReservation::new(
             move |call| {
                 Box::pin(async move {
-                    let (packet, owned, borrowed, senders, receivers) = call.into_all_parts();
+                    let (packet, owned, borrowed, senders, receivers) = call.into_parts();
                     let request =
                         S::decode_request(packet).map_err(PortableServiceFailure::from)?;
                     let response = handler(NativePortableAdmittedCall {
@@ -1077,10 +1077,7 @@ impl<C: NativePortableCapability> NativePortableCapabilityOwned<C> {
 
     /// Stage this generated owner for a capability-bearing Service call.
     pub fn stage_call_transfer(self) -> PortableCapabilityTransfer {
-        self.inner.stage_transfer(ValuePacket {
-            root: 0,
-            nodes: vec![cordis_core::service::PortableValueNode::Unit],
-        })
+        self.inner.stage_call_transfer()
     }
 
     /// Stage a non-owning claim for a capability-bearing Service call.
@@ -1689,4 +1686,131 @@ where
         inner,
         _contract: PhantomData,
     })
+}
+
+#[cfg(test)]
+mod reserve_call_shape_tests {
+    use super::*;
+    use cordis_core::service::PortableValueNode;
+
+    fn unit_packet() -> ValuePacket {
+        ValuePacket {
+            root: 0,
+            nodes: vec![PortableValueNode::Unsigned(0)],
+        }
+    }
+
+    fn cap_contract() -> PortableContract {
+        PortableContract::new("cordis.test", "capability", "reserve-cap", "1.0.0", [77; 32])
+            .unwrap()
+    }
+
+    macro_rules! define_shape_service {
+        ($name:ident, $transfers:expr, $borrows:expr, $senders:expr, $receivers:expr) => {
+            struct $name;
+
+            impl NativePortableService for $name {
+                type Request = ();
+                type Response = ();
+
+                fn service_name() -> ServiceName {
+                    ServiceName::new("cordis.test.reserve-shape")
+                }
+
+                fn contract() -> PortableContract {
+                    PortableContract::new(
+                        "cordis.test",
+                        "service",
+                        "reserve-shape",
+                        "1.0.0",
+                        [78; 32],
+                    )
+                    .unwrap()
+                }
+
+                fn encode_request(_request: ()) -> Result<ValuePacket, NativePortableCodecError> {
+                    Ok(unit_packet())
+                }
+
+                fn decode_request(
+                    _packet: ValuePacket,
+                ) -> Result<(), NativePortableCodecError> {
+                    Ok(())
+                }
+
+                fn encode_response(_response: ()) -> Result<ValuePacket, NativePortableCodecError> {
+                    Ok(unit_packet())
+                }
+
+                fn decode_response(
+                    _packet: ValuePacket,
+                ) -> Result<(), NativePortableCodecError> {
+                    Ok(())
+                }
+            }
+
+            impl NativePortableCallService for $name {
+                fn transfer_contracts() -> Vec<PortableContract> {
+                    $transfers
+                }
+
+                fn borrow_contracts() -> Vec<PortableContract> {
+                    $borrows
+                }
+
+                fn stream_sender_count() -> usize {
+                    $senders
+                }
+
+                fn stream_receiver_count() -> usize {
+                    $receivers
+                }
+            }
+        };
+    }
+
+    define_shape_service!(EmptyClaimShape, Vec::new(), Vec::new(), 0, 0);
+    define_shape_service!(TransferOnlyShape, vec![cap_contract()], Vec::new(), 0, 0);
+    define_shape_service!(BorrowOnlyShape, Vec::new(), vec![cap_contract()], 0, 0);
+    define_shape_service!(SenderOnlyShape, Vec::new(), Vec::new(), 1, 0);
+    define_shape_service!(ReceiverOnlyShape, Vec::new(), Vec::new(), 0, 1);
+
+    #[test]
+    fn reserve_call_checks_each_claim_axis_independently() {
+        let empty = PortableCallEnvelope::new(unit_packet());
+        assert!(
+            call_endpoint::<EmptyClaimShape, _, _>(|_call| async { Ok(()) })
+                .reserve_call(&empty)
+                .is_ok()
+        );
+
+        let mut failures = Vec::new();
+        for (axis, endpoint) in [
+            (
+                "transfer_contracts",
+                call_endpoint::<TransferOnlyShape, _, _>(|_call| async { Ok(()) }),
+            ),
+            (
+                "borrow_contracts",
+                call_endpoint::<BorrowOnlyShape, _, _>(|_call| async { Ok(()) }),
+            ),
+            (
+                "stream_sender_count",
+                call_endpoint::<SenderOnlyShape, _, _>(|_call| async { Ok(()) }),
+            ),
+            (
+                "stream_receiver_count",
+                call_endpoint::<ReceiverOnlyShape, _, _>(|_call| async { Ok(()) }),
+            ),
+        ] {
+            match endpoint.reserve_call(&empty) {
+                Ok(_) => failures.push(format!("{axis}: unexpectedly admitted empty envelope")),
+                Err(err) if err.code != "capability-shape-mismatch" => {
+                    failures.push(format!("{axis}: wrong error code `{}`", err.code));
+                }
+                Err(_) => {}
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 }

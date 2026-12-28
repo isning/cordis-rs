@@ -210,7 +210,7 @@ pub(crate) async fn op_context_portable_invoke_call(
     let mut owner_metadata = Vec::with_capacity(owner_records.len());
     for (handle, record) in owner_records {
         owner_metadata.push((handle, record.provider, record.descriptor));
-        envelope = match envelope.attach_transfer(record.owned.stage_transfer(packet.clone())) {
+        envelope = match envelope.attach_transfer(record.owned.stage_call_transfer()) {
             Ok(envelope) => envelope,
             Err(_) => unreachable!("duplicate occurrences were rejected before staging"),
         };
@@ -252,7 +252,7 @@ pub(crate) async fn op_context_portable_invoke_call(
             };
             let committed = recovery.is_none();
             if let Some(recovery) = recovery {
-                let (_, owners, _, senders, receivers) = recovery.into_all_parts();
+                let (_, owners, _, senders, receivers) = recovery.into_parts();
                 let mut state = state.borrow_mut();
                 let domain = state.borrow_mut::<DomainState>();
                 for ((handle, provider, descriptor), transfer) in

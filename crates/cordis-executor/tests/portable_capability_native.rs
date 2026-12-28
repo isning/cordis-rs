@@ -45,10 +45,8 @@ impl cordis_core::service::PortableServiceEndpoint for RejectOnceEndpoint {
             Ok(cordis_core::service::PortableCallReservation::new(
                 move |call| {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    let (value, owned, borrowed) = call
-                        .into_parts()
-                        .ok()
-                        .expect("test endpoint accepts only owner claims");
+                    let (value, owned, borrowed, senders, receivers) = call.into_parts();
+                    assert!(senders.is_empty() && receivers.is_empty());
                     assert_eq!(owned.len(), 1);
                     assert!(borrowed.is_empty());
                     Box::pin(async move { Ok(value) })
@@ -401,10 +399,10 @@ async fn destination_refusal_returns_intact_envelope_for_retry() {
     let calls = Arc::new(AtomicUsize::new(0));
     assert!(contexts[1].bind_portable_execution_domain(
         cordis_core::__internal::PortableExecutionDomain::reentrant()
-    ));
+    ).is_ok());
     assert!(contexts[2].bind_portable_execution_domain(
         cordis_core::__internal::PortableExecutionDomain::reentrant()
-    ));
+    ).is_ok());
     let _publication = contexts[1]
         .provide_portable(
             name.clone(),
@@ -434,10 +432,8 @@ async fn destination_refusal_returns_intact_envelope_for_retry() {
             if code == "destination-refused"
     ));
     let recovery = recovery.expect("pre-commit refusal returns typed recovery authority");
-    let (value, mut transfers, borrows) = recovery
-        .into_parts()
-        .ok()
-        .expect("recovery has no stream halves");
+    let (value, mut transfers, borrows, senders, receivers) = recovery.into_parts();
+    assert!(senders.is_empty() && receivers.is_empty());
     assert!(borrows.is_empty());
     assert_eq!(transfers.len(), 1);
     let (transfer_value, owned) = transfers.remove(0).rollback();
@@ -445,7 +441,7 @@ async fn destination_refusal_returns_intact_envelope_for_retry() {
         transfer_value,
         ValuePacket {
             root: 0,
-            nodes: vec![PortableValueNode::Unit],
+            nodes: Vec::new(),
         }
     );
     assert_eq!(owned.occurrence(), occurrence);
@@ -716,8 +712,8 @@ async fn stale_provider_wins_over_same_domain_reentry_during_release() {
     }
     let contexts = captures.0.lock().clone();
     let domain = cordis_core::__internal::PortableExecutionDomain::serialized();
-    assert!(contexts[0].bind_portable_execution_domain(domain.clone()));
-    assert!(contexts[1].bind_portable_execution_domain(domain));
+    assert!(contexts[0].bind_portable_execution_domain(domain.clone()).is_ok());
+    assert!(contexts[1].bind_portable_execution_domain(domain).is_ok());
     let calls = Arc::new(AtomicUsize::new(0));
     let endpoint_calls = calls.clone();
     let endpoint: Arc<dyn cordis_core::__internal::PortableCapabilityEndpoint> =

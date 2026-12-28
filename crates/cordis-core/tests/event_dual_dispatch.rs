@@ -2,12 +2,12 @@
 //! 3-way HookLane, dual-dispatch seams, and atomic bucket_wire_codec_mask.
 
 use cordis_core::Context;
-use cordis_core::event::{WireCodecId, WireCodecMask};
 use cordis_core::event::{
     DispatchError, Event, ListenerOptions, ListenerRegistrationError, OpaqueWirePayload,
     QueryOutcome, Routing, WireBytes, WireEvent, WireTranscoder, around, mapper_sync,
     observer_sync, responder_sync,
 };
+use cordis_core::event::{WireCodecId, WireCodecMask};
 use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
@@ -120,9 +120,13 @@ async fn native_and_dual_only_bucket_performs_zero_wire_encoding() {
     assert_eq!(dual_wire_hits.load(Ordering::SeqCst), 0);
 
     // Wire-originated emit invokes Dual::wire and skips NativeOnly.
-    ctx.emit_wire(CalcEvent::NAME, Routing::Unscoped, encode_u32(codec_id(0b0001), 7))
-        .await
-        .unwrap();
+    ctx.emit_wire(
+        CalcEvent::NAME,
+        Routing::Unscoped,
+        encode_u32(codec_id(0b0001), 7),
+    )
+    .await
+    .unwrap();
     assert_eq!(native_hits.load(Ordering::SeqCst), 5);
     assert_eq!(dual_wire_hits.load(Ordering::SeqCst), 1);
 }
@@ -130,7 +134,10 @@ async fn native_and_dual_only_bucket_performs_zero_wire_encoding() {
 #[tokio::test]
 async fn dual_once_single_fire_and_synchronous_codec_mask_recomputation() {
     let ctx = Context::new();
-    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped), WireCodecMask::ALL);
+    assert_eq!(
+        ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped),
+        WireCodecMask::ALL
+    );
 
     let native_fires = Arc::new(AtomicUsize::new(0));
     let wire_fires = Arc::new(AtomicUsize::new(0));
@@ -152,21 +159,31 @@ async fn dual_once_single_fire_and_synchronous_codec_mask_recomputation() {
         )
         .unwrap();
 
-    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped), WireCodecMask::from_bits(0b0010));
+    assert_eq!(
+        ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped),
+        WireCodecMask::from_bits(0b0010)
+    );
 
     // First emit consumes the single-entry Dual once listener via Native lane.
     ctx.emit::<CalcEvent>(Routing::Unscoped, 1).await.unwrap();
     assert_eq!(native_fires.load(Ordering::SeqCst), 1);
     assert_eq!(wire_fires.load(Ordering::SeqCst), 0);
     // Mask must be synchronously recomputed back to WireCodecMask::ALL immediately upon once claim.
-    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped), WireCodecMask::ALL);
+    assert_eq!(
+        ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped),
+        WireCodecMask::ALL
+    );
     // Registration was already consumed.
     assert!(!reg.remove());
 
     // Subsequent wire emit must NOT fire the already-consumed Dual entry.
-    ctx.emit_wire(CalcEvent::NAME, Routing::Unscoped, encode_u32(codec_id(0b0010), 1))
-        .await
-        .unwrap();
+    ctx.emit_wire(
+        CalcEvent::NAME,
+        Routing::Unscoped,
+        encode_u32(codec_id(0b0010), 1),
+    )
+    .await
+    .unwrap();
     assert_eq!(native_fires.load(Ordering::SeqCst), 1);
     assert_eq!(wire_fires.load(Ordering::SeqCst), 0);
 }
@@ -174,7 +191,10 @@ async fn dual_once_single_fire_and_synchronous_codec_mask_recomputation() {
 #[tokio::test]
 async fn atomic_preflight_bucket_wire_codec_mask_validation_and_updates() {
     let ctx = Context::new();
-    assert_eq!(ctx.event_wire_codec_mask(CalcEvent::NAME, &Routing::Unscoped), WireCodecMask::ALL);
+    assert_eq!(
+        ctx.event_wire_codec_mask(CalcEvent::NAME, &Routing::Unscoped),
+        WireCodecMask::ALL
+    );
 
     let wire_hits = Arc::new(AtomicUsize::new(0));
     let wh = wire_hits.clone();
@@ -189,7 +209,10 @@ async fn atomic_preflight_bucket_wire_codec_mask_validation_and_updates() {
             ListenerOptions::default(),
         )
         .unwrap();
-    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped), WireCodecMask::from_bits(0b0011));
+    assert_eq!(
+        ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped),
+        WireCodecMask::from_bits(0b0011)
+    );
 
     let dual_reg = ctx
         .on_dual_with::<CalcEvent, _, _>(
@@ -200,11 +223,18 @@ async fn atomic_preflight_bucket_wire_codec_mask_validation_and_updates() {
         )
         .unwrap();
     // Bitwise-AND of WireCodecMask::from_bits(0b0011) and WireCodecMask::from_bits(0b0101) == WireCodecMask::from_bits(0b0001).
-    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped), WireCodecMask::from_bits(0b0001));
+    assert_eq!(
+        ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped),
+        WireCodecMask::from_bits(0b0001)
+    );
 
     // Unsupported codec bit WireCodecMask::from_bits(0b0010) is rejected atomically in preflight() without invoking hooks.
     let err = ctx
-        .emit_wire(CalcEvent::NAME, Routing::Unscoped, encode_u32(codec_id(0b0010), 99))
+        .emit_wire(
+            CalcEvent::NAME,
+            Routing::Unscoped,
+            encode_u32(codec_id(0b0010), 99),
+        )
         .await
         .unwrap_err();
     assert!(matches!(
@@ -218,21 +248,35 @@ async fn atomic_preflight_bucket_wire_codec_mask_validation_and_updates() {
     assert_eq!(wire_hits.load(Ordering::SeqCst), 0);
 
     // Supported codec bit WireCodecMask::from_bits(0b0001) succeeds.
-    ctx.emit_wire(CalcEvent::NAME, Routing::Unscoped, encode_u32(codec_id(0b0001), 99))
-        .await
-        .unwrap();
+    ctx.emit_wire(
+        CalcEvent::NAME,
+        Routing::Unscoped,
+        encode_u32(codec_id(0b0001), 99),
+    )
+    .await
+    .unwrap();
     assert_eq!(wire_hits.load(Ordering::SeqCst), 1);
 
     // Removing the Dual listener immediately widens the bucket mask back to WireCodecMask::from_bits(0b0011).
     assert!(dual_reg.remove());
-    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped), WireCodecMask::from_bits(0b0011));
-    ctx.emit_wire(CalcEvent::NAME, Routing::Unscoped, encode_u32(codec_id(0b0010), 100))
-        .await
-        .unwrap();
+    assert_eq!(
+        ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped),
+        WireCodecMask::from_bits(0b0011)
+    );
+    ctx.emit_wire(
+        CalcEvent::NAME,
+        Routing::Unscoped,
+        encode_u32(codec_id(0b0010), 100),
+    )
+    .await
+    .unwrap();
     assert_eq!(wire_hits.load(Ordering::SeqCst), 2);
 
     assert!(wire_reg.remove());
-    assert_eq!(ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped), WireCodecMask::ALL);
+    assert_eq!(
+        ctx.wire_codec_mask::<CalcEvent>(&Routing::Unscoped),
+        WireCodecMask::ALL
+    );
 }
 
 #[tokio::test]
@@ -320,10 +364,12 @@ async fn mixed_lane_waterfall_with_wire_codec_transcodes_only_at_lane_boundaries
 
     // Hook 1: NativeOnly Around: args + 1 on entry, output + 100 on return.
     let _h1 = ctx
-        .on::<CalcEvent, _>(around::<CalcEvent, _>(|_, args: u32, next: cordis_core::event::Next<CalcEvent>| async move {
-            let out = next.call(args + 1).await?;
-            Ok::<_, DispatchError>(out + 100)
-        }))
+        .on::<CalcEvent, _>(around::<CalcEvent, _>(
+            |_, args: u32, next: cordis_core::event::Next<CalcEvent>| async move {
+                let out = next.call(args + 1).await?;
+                Ok::<_, DispatchError>(out + 100)
+            },
+        ))
         .unwrap();
 
     // Hook 2: Dual Mapper (follows NativeOnly -> runs in Native lane with 0 transcoding): args * 2.
@@ -351,15 +397,17 @@ async fn mixed_lane_waterfall_with_wire_codec_transcodes_only_at_lane_boundaries
         .on_wire_with(
             CalcEvent::NAME,
             WireCodecMask::from_bits(0b0001),
-            around::<WireEvent, _>(|_, p: OpaqueWirePayload, next: cordis_core::event::Next<WireEvent>| async move {
-                let v = decode_u32(&p).map_err(|e| io::Error::other(e.to_string()))?;
-                let out = next
-                    .call(encode_u32(p.codec, v + 3))
-                    .await
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                let ov = decode_u32(&out)?;
-                Ok::<_, io::Error>(encode_u32(out.codec, ov + 200))
-            }),
+            around::<WireEvent, _>(
+                |_, p: OpaqueWirePayload, next: cordis_core::event::Next<WireEvent>| async move {
+                    let v = decode_u32(&p).map_err(|e| io::Error::other(e.to_string()))?;
+                    let out = next
+                        .call(encode_u32(p.codec, v + 3))
+                        .await
+                        .map_err(|e| io::Error::other(e.to_string()))?;
+                    let ov = decode_u32(&out)?;
+                    Ok::<_, io::Error>(encode_u32(out.codec, ov + 200))
+                },
+            ),
             ListenerOptions::default(),
         )
         .unwrap();
@@ -462,9 +510,8 @@ fn wire_coexists_with_native_while_conflicting_native_types_still_fail() {
         .unwrap();
 
     // Conflicting Native TypeId on the same EventName must still be rejected.
-    let conflict = ctx.on::<ConflictingCalcEvent, _>(observer_sync(|_, _: String| {
-        Ok::<_, Infallible>(())
-    }));
+    let conflict =
+        ctx.on::<ConflictingCalcEvent, _>(observer_sync(|_, _: String| Ok::<_, Infallible>(())));
     assert!(matches!(
         conflict,
         Err(ListenerRegistrationError::EventContractMismatch {
@@ -489,6 +536,5 @@ fn on_dual_with_rejects_mismatched_native_and_wire_roles() {
         ListenerRegistrationError::DualRoleMismatch { .. }
     ));
 }
-
 
 mod event_dual_dispatch_parts;

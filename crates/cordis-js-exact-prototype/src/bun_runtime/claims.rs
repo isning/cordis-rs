@@ -136,7 +136,7 @@ pub(super) fn reserve(
     };
     Ok(PortableCallReservation::new(
         move |call: PortableAdmittedCall| {
-            let (packet, owners, borrows, senders, receivers) = call.into_all_parts();
+            let (packet, owners, borrows, senders, receivers) = call.into_parts();
             service_outcome(endpoint.dispatch(
                 packet,
                 None,
@@ -222,7 +222,7 @@ impl StagedCall {
                 .capability_owners
                 .remove(handle)
                 .expect("owner checked under lock");
-            envelope = match envelope.attach_transfer(owned.stage_transfer(packet.clone())) {
+            envelope = match envelope.attach_transfer(owned.stage_call_transfer()) {
                 Ok(envelope) => envelope,
                 Err(_) => unreachable!("duplicate occurrences rejected before staging"),
             };
@@ -330,7 +330,7 @@ pub(super) unsafe extern "C" fn invoke_with_claims(
                     if let Some(recovery) = recovery
                         && context.validate().is_ok()
                     {
-                        let (_, owners, _, senders, receivers) = recovery.into_all_parts();
+                        let (_, owners, _, senders, receivers) = recovery.into_parts();
                         for (handle, owner) in handles.owners.into_iter().zip(owners) {
                             portable
                                 .capability_owners

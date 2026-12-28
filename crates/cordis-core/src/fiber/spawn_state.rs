@@ -72,6 +72,16 @@ pub(super) struct EraRecipe {
     pub(super) root: Arc<Root>,
 }
 
+/// One complete spawn-time installation payload.
+pub(crate) struct InstalledSpawn {
+    pub(crate) plugin: Arc<dyn SealedPlugin>,
+    pub(crate) name: String,
+    pub(crate) inject: InjectSpec,
+    pub(crate) scope: Context,
+    pub(crate) plugin_key: PluginKey,
+    pub(crate) spawning_ctx: Context,
+}
+
 /// The deep module around a fiber's spawn-time state.
 ///
 /// Root and isolated test fibers legitimately remain uninstalled. Required
@@ -91,16 +101,18 @@ impl SpawnState {
     /// Install the record once, after registry attachment and before declared
     /// dependency edges become visible. A repeated install is an invalid
     /// lifecycle transition and never overwrites the first record.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn install(
         &self,
-        plugin: Arc<dyn SealedPlugin>,
-        name: String,
-        inject: InjectSpec,
-        scope: Context,
-        plugin_key: PluginKey,
-        spawning_ctx: Context,
+        installed: InstalledSpawn,
     ) -> std::result::Result<(), SpawnStateError> {
+        let InstalledSpawn {
+            plugin,
+            name,
+            inject,
+            scope,
+            plugin_key,
+            spawning_ctx,
+        } = installed;
         let incoming = Stored {
             plugin,
             name,
@@ -131,10 +143,20 @@ impl SpawnState {
     /// `None` means no typed creation recipe is installed.
     pub(super) fn contract(&self) -> Option<std::any::TypeId> {
         let stored = self.stored.lock();
-        match &stored.as_ref()?.plugin_key {
-            PluginKey::Typed(contract) => Some(*contract),
-            PluginKey::Foreign(contract, _) => Some(*contract),
-            PluginKey::Anonymous(_) => None,
+        #[cfg(any(test, feature = "internal-api"))]
+        {
+            match &stored.as_ref()?.plugin_key {
+                PluginKey::Typed(contract) => Some(*contract),
+                #[cfg(feature = "internal-api")]
+                PluginKey::Foreign(contract, _) => Some(*contract),
+                #[cfg(test)]
+                PluginKey::Anonymous(_) => None,
+            }
+        }
+        #[cfg(not(any(test, feature = "internal-api")))]
+        {
+            let PluginKey::Typed(contract) = &stored.as_ref()?.plugin_key;
+            Some(*contract)
         }
     }
 
@@ -159,6 +181,7 @@ impl SpawnState {
         Ok(superseded)
     }
 
+    #[cfg(feature = "internal-api")]
     pub(super) fn replace_foreign_registry_identity(
         &self,
         identity: crate::plugin::ForeignRegistryIdentity,
@@ -167,13 +190,16 @@ impl SpawnState {
         let state = stored.as_mut().ok_or_else(invalid_plugin)?;
         let contract = match state.plugin_key {
             PluginKey::Foreign(contract, _) => contract,
-            PluginKey::Typed(_) | PluginKey::Anonymous(_) => return Err(SpawnStateError),
+            PluginKey::Typed(_) => return Err(SpawnStateError),
+            #[cfg(test)]
+            PluginKey::Anonymous(_) => return Err(SpawnStateError),
         };
         let key = PluginKey::Foreign(contract, identity);
         state.plugin_key = key;
         Ok(key)
     }
 
+    #[cfg(feature = "internal-api")]
     pub(super) fn replace_executor_local_requirements(
         &self,
         inject: InjectSpec,
@@ -281,7 +307,7 @@ fn invalid_plugin() -> SpawnStateError {
 
 #[cfg(test)]
 mod tests {
-    use super::{SpawnState, SpawnStateError};
+    use super::{InstalledSpawn, SpawnState, SpawnStateError};
     use crate::context::Context;
     use crate::fiber::Fiber;
     use crate::registry::PluginKey;
@@ -321,7 +347,14 @@ mod tests {
             runtime_domain_shutdown: _,
         } = PreparedPlugin::from_input(Noop, value);
         state
-            .install(plugin, name, inject, ctx.clone(), registry_key, ctx.clone())
+            .install(InstalledSpawn {
+                plugin,
+                name,
+                inject,
+                scope: ctx.clone(),
+                plugin_key: registry_key,
+                spawning_ctx: ctx.clone(),
+            })
             .unwrap();
         registry_key
     }
@@ -376,7 +409,14 @@ mod tests {
             runtime_domain_shutdown: _,
         } = PreparedPlugin::from_input(Recorder { seen: seen.clone() }, 3);
         state
-            .install(plugin, name, inject, ctx.clone(), registry_key, ctx.clone())
+            .install(InstalledSpawn {
+                plugin,
+                name,
+                inject,
+                scope: ctx.clone(),
+                plugin_key: registry_key,
+                spawning_ctx: ctx.clone(),
+            })
             .unwrap();
 
         state
@@ -421,8 +461,136 @@ mod tests {
             runtime_domain_shutdown: _,
         } = PreparedPlugin::from_input(Noop, 4);
         let err = state
-            .install(plugin, name, inject, ctx.clone(), registry_key, ctx.clone())
+            .install(InstalledSpawn {
+                plugin,
+                name,
+                inject,
+                scope: ctx.clone(),
+                plugin_key: registry_key,
+                spawning_ctx: ctx.clone(),
+            })
             .unwrap_err();
         assert_eq!(err, SpawnStateError);
+    }
+
+    #[test]
+    fn spawn_state_transition_table_covers_uninstalled_superseded_and_foreign_rebind() {
+        struct SpawnStateTransitionCase {
+            name: &'static str,
+            install_first: bool,
+            first_change: Option<u8>,
+            second_change: Option<u8>,
+            expect_ok: bool,
+            expect_superseded_on_second: bool,
+        }
+
+        const CASES: &[SpawnStateTransitionCase] = &[
+            SpawnStateTransitionCase {
+                name: "uninstalled_rejects_required_projections_and_change",
+                install_first: false,
+                first_change: Some(5),
+                second_change: None,
+                expect_ok: false,
+                expect_superseded_on_second: false,
+            },
+            SpawnStateTransitionCase {
+                name: "installed_accepts_single_deposited_change",
+                install_first: true,
+                first_change: Some(7),
+                second_change: None,
+                expect_ok: true,
+                expect_superseded_on_second: false,
+            },
+            SpawnStateTransitionCase {
+                name: "installed_second_change_updates_effective_input",
+                install_first: true,
+                first_change: Some(7),
+                second_change: Some(11),
+                expect_ok: true,
+                expect_superseded_on_second: true,
+            },
+        ];
+
+        let mut failures = Vec::new();
+        for case in CASES {
+            let ctx = Context::new();
+            let state = SpawnState::new();
+            let fiber = Fiber::new("transition-probe");
+            if case.install_first {
+                let _ = install(&state, &ctx, 1);
+            }
+            let before_eff = state.effective_input();
+            if before_eff.is_ok() != case.install_first
+                || state.required_context_for(&fiber).is_ok() != case.install_first
+                || state.required_root().is_ok() != case.install_first
+            {
+                failures.push(format!(
+                    "{}: pre-change projection state mismatch",
+                    case.name
+                ));
+            }
+            if let Some(v1) = case.first_change {
+                let r1 = state.commit_change(crate::PreparedChange::from_input::<Noop>(v1));
+                if r1.is_ok() != case.expect_ok {
+                    failures.push(format!("{}: first commit_change mismatch", case.name));
+                }
+            }
+            if let Some(v2) = case.second_change {
+                let prev_eff = state.effective_input().unwrap();
+                let _ = state
+                    .commit_change(crate::PreparedChange::from_input::<Noop>(v2))
+                    .unwrap();
+                let next_eff = state.effective_input().unwrap();
+                if (prev_eff != next_eff) != case.expect_superseded_on_second {
+                    failures.push(format!("{}: effective_input update mismatch", case.name));
+                }
+            }
+        }
+
+        #[cfg(feature = "internal-api")]
+        {
+            let ctx = Context::new();
+            let typed_state = SpawnState::new();
+            let fresh_id = crate::plugin::fresh_foreign_registry_identity();
+            assert_eq!(
+                typed_state.replace_foreign_registry_identity(fresh_id),
+                Err(SpawnStateError),
+                "uninstalled state must reject foreign identity rebind"
+            );
+            let _ = install(&typed_state, &ctx, 2);
+            assert_eq!(
+                typed_state.replace_foreign_registry_identity(fresh_id),
+                Err(SpawnStateError),
+                "typed plugin must reject foreign identity rebind"
+            );
+
+            let foreign_state = SpawnState::new();
+            let initial_id = crate::plugin::fresh_foreign_registry_identity();
+            let PreparedPlugin {
+                plugin,
+                name,
+                inject,
+                contract: _,
+                registry_key: _,
+                runtime_domain_shutdown: _,
+            } = PreparedPlugin::from_input(Noop, 5);
+            let contract_tid = std::any::TypeId::of::<Noop>();
+            foreign_state
+                .install(InstalledSpawn {
+                    plugin,
+                    name,
+                    inject,
+                    scope: ctx.clone(),
+                    plugin_key: PluginKey::Foreign(contract_tid, initial_id),
+                    spawning_ctx: ctx,
+                })
+                .unwrap();
+            let rebound = foreign_state
+                .replace_foreign_registry_identity(fresh_id)
+                .expect("foreign plugin accepts identity replacement");
+            assert_eq!(rebound, PluginKey::Foreign(contract_tid, fresh_id));
+        }
+
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 }

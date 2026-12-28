@@ -549,3 +549,125 @@ async fn t111_retained_host_publication_refuses_replaced_and_disposed_generation
     assert_eq!(snapshot.fibers().len(), 1);
     assert!(snapshot.services().is_empty());
 }
+
+#[path = "../../../tests/support/harness.rs"]
+mod harness;
+use harness::cordis_test;
+
+struct PublicationLifecycleCase {
+    name: &'static str,
+    replace_count: usize,
+    explicit_remove_before_dispose: bool,
+}
+
+const PUBLICATION_LIFECYCLE_CASES: &[PublicationLifecycleCase] = &[
+    PublicationLifecycleCase {
+        name: "provide_then_single_in_place_set_then_explicit_remove",
+        replace_count: 1,
+        explicit_remove_before_dispose: true,
+    },
+    PublicationLifecycleCase {
+        name: "provide_then_triple_in_place_set_preserves_occurrence_until_generation_dispose",
+        replace_count: 3,
+        explicit_remove_before_dispose: false,
+    },
+    PublicationLifecycleCase {
+        name: "provide_without_set_then_explicit_remove",
+        replace_count: 0,
+        explicit_remove_before_dispose: true,
+    },
+];
+
+cordis_test! {
+    async fn publication_lifecycle_in_place_set_and_withdraw_table_holds() {
+        let mut failures = Vec::new();
+        for case in PUBLICATION_LIFECYCLE_CASES {
+            let root = Context::new();
+            let slot = Arc::new(Mutex::new(None));
+            struct CapHolder(Arc<Mutex<Option<Context>>>);
+            impl Plugin for CapHolder {
+                type Config = ();
+                type Input = ();
+                type PrepareError = Infallible;
+                type ApplyError = Infallible;
+                fn prepare(&self, (): ()) -> Result<(), Infallible> {
+                    Ok(())
+                }
+                async fn apply(&self, ctx: Context, (): &()) -> Result<(), Infallible> {
+                    *self.0.lock() = Some(ctx);
+                    Ok(())
+                }
+            }
+            let provider = root
+                .spawn(PreparedPlugin::from_input(CapHolder(slot.clone()), ()))
+                .await
+                .unwrap();
+            let provider_ctx = slot.lock().take().unwrap();
+            let provider_cap = capture_foreign_context(&provider_ctx).unwrap();
+            let consumer_cap = capture_foreign_context(&root).unwrap();
+
+            let svc_name = ServiceName::new("dynamic.lifecycle.table");
+            let svc_contract = contract("lifecycle-v1");
+            let mut current_val = provider_cap
+                .bind_executor_local_value(svc_contract.clone())
+                .unwrap();
+            let publication = provider_cap
+                .provide_executor_local(svc_name.clone(), svc_contract.clone(), current_val.clone())
+                .unwrap();
+
+            // Resolve reference once before any `set_executor_local` calls; in-place updates
+            // must keep the exact same `ServiceOccurrenceId` valid on `retained_ref`!
+            let retained_ref: ExecutorLocalServiceRef = consumer_cap
+                .try_executor_local(&svc_name, &svc_contract)
+                .unwrap();
+            if retained_ref.value().as_ref() != Ok(&current_val) {
+                failures.push(format!("{}: initial value mismatch", case.name));
+            }
+
+            for step in 0..case.replace_count {
+                let next_val = provider_cap
+                    .bind_executor_local_value(svc_contract.clone())
+                    .unwrap();
+                let previous = provider_cap
+                    .set_executor_local(svc_name.clone(), svc_contract.clone(), next_val.clone())
+                    .unwrap();
+                if previous != current_val {
+                    failures.push(format!("{}: step {step} previous value mismatch", case.name));
+                }
+                if retained_ref.value().as_ref() != Ok(&next_val) {
+                    failures.push(format!(
+                        "{}: step {step} retained_ref broke across in-place set",
+                        case.name
+                    ));
+                }
+                current_val = next_val;
+            }
+
+            if case.explicit_remove_before_dispose {
+                publication.remove().unwrap();
+                if !matches!(
+                    retained_ref.value(),
+                    Err(ExecutorLocalLookupError::StaleOccurrence { .. })
+                ) {
+                    failures.push(format!("{}: retained_ref still live after remove()", case.name));
+                }
+                provider.dispose().await.unwrap();
+            } else {
+                provider.dispose().await.unwrap();
+                if !matches!(
+                    retained_ref.value(),
+                    Err(ExecutorLocalLookupError::StaleOccurrence { .. })
+                ) {
+                    failures.push(format!("{}: retained_ref still live after dispose()", case.name));
+                }
+                if publication.remove().is_ok() {
+                    failures.push(format!(
+                        "{}: remove() after generation disposal must fail closed",
+                        case.name
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+}

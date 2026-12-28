@@ -49,7 +49,7 @@ use wasmtime::{
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use crate::c_abi_executor::dispatch_c_abi_host_op_async;
-use crate::sandbox::{ExecutionGuard, ExecutorMetrics, WasmAllocationMode, WasmResourceLimits};
+use crate::sandbox::{CallLatencyGuard, ExecutorMetrics, WasmAllocationMode, WasmResourceLimits};
 use crate::stream::{CordisStreamLimits, HostStreamRegistry};
 use crate::wasi_permissions::{
     check_authority_capability, current_host_caller_authority, default_restricted_authority,
@@ -59,8 +59,8 @@ use crate::wasi_permissions::{
 use crate::dual_lane::{
     CodecId, CodecRequest, CodecResponse, CodecSet, ExecutorCleanupError,
     MAX_HOST_HANDLES_PER_PLUGIN, MAX_PORTABLE_PAYLOAD_BYTES, PortableCodecCache,
-    RetainedServicePublication, decode_cbor_bounded, default_portable_contract,
-    listener_options_from_flags, provide_codec_service, provide_codec_service_with_fingerprint,
+    decode_cbor_bounded, default_portable_contract, listener_options_from_flags,
+    provide_codec_service, provide_codec_service_with_fingerprint,
 };
 use crate::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, ForeignWireDispatchError,
@@ -1254,7 +1254,7 @@ impl WasmComponentInvoker {
         request: CodecRequest,
         caller: Option<Arc<PluginAuthority>>,
     ) -> Result<CodecResponse, PortableServiceFailure> {
-        let _call_guard = ExecutionGuard::metrics_only(Arc::clone(&self.metrics));
+        let _call_guard = CallLatencyGuard::new(Arc::clone(&self.metrics));
         let Some(slot) = self.live_slot.upgrade() else {
             self.metrics.record_error();
             return Err(PortableServiceFailure {
@@ -1659,7 +1659,7 @@ impl WasmStoreState {
             ));
         }
         let routing = if input.scoped {
-            let Ok(scope) = target_ctx.event_scope() else {
+            let Ok(scope) = target_ctx.scope() else {
                 return Err(plugin_err_with_status(
                     WitStatusCode::Draining,
                     "cordis/stale-generation",
@@ -2857,7 +2857,7 @@ impl wit_host::HostContext for WasmStoreState {
 struct CoreWasmStoreState {
     context: ForeignContext,
     authority: Arc<PluginAuthority>,
-    retained: Arc<SyncMutex<Vec<RetainedServicePublication>>>,
+    retained: Arc<SyncMutex<Vec<MultiLaneServicePublication>>>,
     #[allow(clippy::disallowed_types)]
     live_slot: Weak<AsyncMutex<Option<CoreWasmLiveStore>>>,
     live_stores: Arc<AtomicUsize>,
@@ -3099,7 +3099,7 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                     // Hold any newly created `OP_PROVIDE_SERVICE` publication until
                     // the reply is successfully written back to guest memory so
                     // reply failures or traps roll back the publication automatically.
-                    struct PendingCorePubGuard(Option<RetainedServicePublication>);
+                    struct PendingCorePubGuard(Option<MultiLaneServicePublication>);
                     impl Drop for PendingCorePubGuard {
                         fn drop(&mut self) {
                             if let Some(pub_guard) = self.0.take() {
@@ -3156,7 +3156,7 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                                     let mirrored_epoch_for_svc = Arc::clone(&mirrored_epoch_for_svc);
                                     let execution_semaphore_for_svc = Arc::clone(&execution_semaphore_for_svc);
                                     Box::pin(async move {
-                                        let _call_guard = ExecutionGuard::metrics_only(Arc::clone(
+                                        let _call_guard = CallLatencyGuard::new(Arc::clone(
                                             &metrics_for_svc,
                                         ));
                                         let Some(slot_arc) = weak.upgrade() else {
@@ -3482,7 +3482,7 @@ fn build_core_linker(engine: &Engine) -> Result<Arc<CoreLinker<CoreWasmStoreStat
                                 },
                             )
                             .map_err(|err| crate::c_abi_executor::portable_service_error_to_status(&err))?;
-                            pending_publication.0 = Some(RetainedServicePublication::MultiLane(publication));
+                            pending_publication.0 = Some(publication);
                             Ok(())
                         },
                     ),
@@ -3580,7 +3580,7 @@ async fn activate_core_wasm_module(
     authority: Arc<PluginAuthority>,
     config_bytes: Vec<u8>,
     core_live_slot: SharedCoreLiveSlot,
-    retained: Arc<SyncMutex<Vec<RetainedServicePublication>>>,
+    retained: Arc<SyncMutex<Vec<MultiLaneServicePublication>>>,
     mirrored_epoch: Arc<AtomicU64>,
     soft_yield_ticks: u64,
     execution_semaphore: Arc<Semaphore>,
@@ -3598,7 +3598,7 @@ async fn activate_core_wasm_module(
         .map_err(|_| WasmLoadError::Engine("wasm execution semaphore closed".into()))?;
     live_stores.fetch_add(1, Ordering::AcqRel);
     struct DrainRetainedOnErr {
-        retained: Arc<SyncMutex<Vec<RetainedServicePublication>>>,
+        retained: Arc<SyncMutex<Vec<MultiLaneServicePublication>>>,
         armed: bool,
     }
     impl Drop for DrainRetainedOnErr {
@@ -3774,7 +3774,7 @@ pub struct WasmComponentInstance {
     definition: WasmComponentDefinition,
     live_slot: SharedLiveSlot,
     core_live_slot: SharedCoreLiveSlot,
-    core_retained: Arc<SyncMutex<Vec<RetainedServicePublication>>>,
+    core_retained: Arc<SyncMutex<Vec<MultiLaneServicePublication>>>,
     publications: Arc<SyncMutex<HashMap<u64, MultiLaneServicePublication>>>,
     event_listeners: Arc<SyncMutex<HashMap<u64, ListenerRegistration>>>,
     stream_registry: Arc<SyncMutex<Option<Arc<HostStreamRegistry>>>>,
@@ -3835,9 +3835,11 @@ impl ForeignInstance for WasmComponentInstance {
             if let Some(err) = pooling_mem_err {
                 return Err(err);
             }
-            let _ = context.bind_portable_execution_domain(
-                cordis_core::__internal::PortableExecutionDomain::serialized(),
-            );
+            context
+                .bind_portable_execution_domain(
+                    cordis_core::__internal::PortableExecutionDomain::serialized(),
+                )
+                .map_err(|err| WasmLoadError::Engine(err.to_string()))?;
 
             let component = match compiled {
                 CompiledWasmArtifact::CoreModule(module) => {

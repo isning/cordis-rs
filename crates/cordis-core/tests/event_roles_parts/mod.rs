@@ -440,7 +440,8 @@ cordis_test! {
             }
             async fn apply(&self, ctx: Context, (): &()) -> Result<(), Infallible> {
                 let cap = capture_foreign_context(&ctx).unwrap();
-                assert!(cap.bind_portable_execution_domain(PortableExecutionDomain::serialized()));
+                cap.bind_portable_execution_domain(PortableExecutionDomain::serialized())
+                    .unwrap();
                 *self.0.lock() = Some(cap);
                 Ok(())
             }
@@ -448,7 +449,9 @@ cordis_test! {
 
         let root = Context::new();
         let caller_cap = capture_foreign_context(&root).unwrap();
-        assert!(caller_cap.bind_portable_execution_domain(PortableExecutionDomain::reentrant()));
+        caller_cap
+            .bind_portable_execution_domain(PortableExecutionDomain::reentrant())
+            .unwrap();
 
         let slot = Arc::new(parking_lot::Mutex::new(None));
         let handle = root

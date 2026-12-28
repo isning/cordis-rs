@@ -289,6 +289,7 @@ impl crate::context::ForeignContextCapability {
             mode: BindingMode::SingleLane,
             slot: Some(ServiceSlot {
                 owner: Arc::downgrade(&owner),
+                #[cfg(feature = "experimental-foreign")]
                 generation: generation.clone(),
                 occurrence_id: occurrence.clone(),
                 native: None,
@@ -568,7 +569,7 @@ impl Context {
             mode: BindingMode::SingleLane,
             slot: Some(ServiceSlot {
                 owner: Arc::downgrade(&fiber),
-                #[cfg(feature = "internal-api")]
+                #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
                 generation: slot_generation.clone(),
                 occurrence_id: occurrence.clone(),
                 native: Some((std::any::TypeId::of::<S>(), value)),
@@ -681,6 +682,7 @@ impl Context {
             mode: BindingMode::SingleLane,
             slot: Some(ServiceSlot {
                 owner: Arc::downgrade(&fiber),
+                #[cfg(feature = "experimental-foreign")]
                 generation: slot_generation.clone(),
                 occurrence_id: occurrence.clone(),
                 native: Some((std::any::TypeId::of::<S>(), value)),
@@ -710,10 +712,11 @@ impl Context {
             Err(crate::gated::BilateralGatedError::ConsumerInactive) => {
                 return Err(crate::context::StaleForeignGeneration);
             }
-            Err(
-                crate::gated::BilateralGatedError::ProviderInactive
-                | crate::gated::BilateralGatedError::OwnerObligationLost,
-            ) => {
+            Err(crate::gated::BilateralGatedError::ProviderInactive) => {
+                return Ok(Err(ServicePublishError::InactiveContext));
+            }
+            #[cfg(feature = "experimental-foreign")]
+            Err(crate::gated::BilateralGatedError::OwnerObligationLost) => {
                 return Ok(Err(ServicePublishError::InactiveContext));
             }
             Err(crate::gated::BilateralGatedError::PublishRefused(_)) => {

@@ -319,7 +319,7 @@ async fn complete_unchanged_host_graph_converges_to_explainable_states() {
 
     let cleanup = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        root.dispose_fiber_graph(),
+        cordis_core::__internal::dispose_fiber_graph(&root),
     )
     .await;
     if cleanup.is_err() {

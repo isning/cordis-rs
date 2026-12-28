@@ -7,9 +7,10 @@ use crate::context::ForeignContextCapability;
 use crate::fiber::{Fiber, GenerationId};
 use crate::service::{PortableContract, PortableServiceFailure, ValuePacket, ValuePacketError};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 mod call;
@@ -104,15 +105,129 @@ pub(crate) struct PortableCapabilityLedger {
 }
 
 #[derive(Default)]
-struct PortableCapabilityLedgerState {
+pub(super) struct PortableCapabilityLedgerState {
     next_occurrence: u64,
     resources: usize,
     operations: usize,
     streams: usize,
-    stream_items: usize,
-    stream_credits: usize,
+    pub(super) stream_items: usize,
+    pub(super) stream_credits: usize,
     waiting_senders: usize,
     waiting_receivers: usize,
+}
+
+impl PortableCapabilityLedgerState {
+    pub(super) fn inc_resources(&mut self) {
+        self.resources = self
+            .resources
+            .checked_add(1)
+            .expect("portable capability resources counter overflow");
+    }
+
+    pub(super) fn dec_resources(&mut self) {
+        self.resources = self
+            .resources
+            .checked_sub(1)
+            .expect("portable capability resources counter underflow");
+    }
+
+    pub(super) fn try_inc_operations(&mut self) -> bool {
+        let Some(next) = self.operations.checked_add(1) else {
+            return false;
+        };
+        self.operations = next;
+        true
+    }
+
+    pub(super) fn dec_operations(&mut self) {
+        self.operations = self
+            .operations
+            .checked_sub(1)
+            .expect("portable capability operations counter underflow");
+    }
+
+    pub(super) fn try_open_stream(&mut self, initial_credit: usize) -> bool {
+        let Some(streams) = self.streams.checked_add(1) else {
+            return false;
+        };
+        let Some(credits) = self.stream_credits.checked_add(initial_credit) else {
+            return false;
+        };
+        self.streams = streams;
+        self.stream_credits = credits;
+        true
+    }
+
+    pub(super) fn close_stream(&mut self, credits: usize, items: usize) {
+        let (_, next_credits, next_items) = stream::step_stream_credit_conservation(
+            credits,
+            self.stream_credits,
+            self.stream_items,
+            stream::STREAM_CREDIT_OP_CLOSE_DRAIN,
+            items,
+        )
+        .expect("portable capability stream close drain underflow");
+        self.stream_credits = next_credits;
+        self.stream_items = next_items;
+        self.streams = self
+            .streams
+            .checked_sub(1)
+            .expect("portable capability streams counter underflow");
+    }
+
+    pub(super) fn consume_credit_for_item(&mut self) {
+        let (_, next_credits, next_items) = stream::step_stream_credit_conservation(
+            1,
+            self.stream_credits,
+            self.stream_items,
+            stream::STREAM_CREDIT_OP_COMMIT_SEND,
+            1,
+        )
+        .expect("portable capability stream credit conservation violated");
+        self.stream_credits = next_credits;
+        self.stream_items = next_items;
+    }
+
+    pub(super) fn dec_stream_items(&mut self) {
+        let (_, next_credits, next_items) = stream::step_stream_credit_conservation(
+            0,
+            self.stream_credits,
+            self.stream_items,
+            stream::STREAM_CREDIT_OP_CONSUME_ITEM,
+            1,
+        )
+        .expect("portable capability stream_items counter underflow");
+        self.stream_credits = next_credits;
+        self.stream_items = next_items;
+    }
+
+    pub(super) fn inc_waiting_senders(&mut self) {
+        self.waiting_senders = self
+            .waiting_senders
+            .checked_add(1)
+            .expect("portable capability waiting_senders counter overflow");
+    }
+
+    pub(super) fn dec_waiting_senders(&mut self) {
+        self.waiting_senders = self
+            .waiting_senders
+            .checked_sub(1)
+            .expect("portable capability waiting_senders counter underflow");
+    }
+
+    pub(super) fn inc_waiting_receivers(&mut self) {
+        self.waiting_receivers = self
+            .waiting_receivers
+            .checked_add(1)
+            .expect("portable capability waiting_receivers counter overflow");
+    }
+
+    pub(super) fn dec_waiting_receivers(&mut self) {
+        self.waiting_receivers = self
+            .waiting_receivers
+            .checked_sub(1)
+            .expect("portable capability waiting_receivers counter underflow");
+    }
 }
 
 impl Default for PortableCapabilityLedger {
@@ -193,7 +308,7 @@ pub struct PortableCapabilitySnapshot {
     pub waiting_receivers: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 /// Opaque Runtime-local identity of one portable capability occurrence.
 pub struct PortableCapabilityOccurrenceId(u64);
 
@@ -343,7 +458,7 @@ impl PortableCapabilityOccurrence {
         self.terminal.before_mark_cleaned().await;
         let terminal_failure = self.terminal.cleanup_phase().await;
         if let Some(ledger) = self.ledger.upgrade() {
-            ledger.update(|state| state.resources -= 1);
+            ledger.update(PortableCapabilityLedgerState::dec_resources);
         }
         if let Some(failure) = terminal_failure {
             self.terminal.mark_failed(failure);
@@ -447,9 +562,13 @@ impl PortableCapabilityOwned {
         if let Err(error) = self.rotate_for_envelope() {
             return Err(PortableCapabilityIntoEnvelopeFailure { error, owner: self });
         }
+        let mut claim_ids = BTreeSet::new();
+        claim_ids.insert(self.occurrence.id);
         Ok(PortableCapabilityEnvelope {
             value,
+            value_validated: AtomicBool::new(false),
             claims: vec![self],
+            claim_ids,
         })
     }
 
@@ -479,6 +598,18 @@ impl PortableCapabilityOwned {
     pub fn stage_transfer(self, value: ValuePacket) -> PortableCapabilityTransfer {
         PortableCapabilityTransfer {
             value,
+            owner: Some(self),
+        }
+    }
+
+    /// Stage this owner for a multi-claim [`PortableCallEnvelope`] without
+    /// cloning or allocating a placeholder [`ValuePacket`].
+    pub fn stage_call_transfer(self) -> PortableCapabilityTransfer {
+        PortableCapabilityTransfer {
+            value: ValuePacket {
+                root: 0,
+                nodes: Vec::new(),
+            },
             owner: Some(self),
         }
     }
@@ -863,7 +994,14 @@ impl PortableCapabilityTransfer {
             .owner
             .take()
             .expect("staged transfer retains its owner");
-        (self.value.clone(), owner)
+        let value = std::mem::replace(
+            &mut self.value,
+            ValuePacket {
+                root: 0,
+                nodes: Vec::new(),
+            },
+        );
+        (value, owner)
     }
 
     /// Commit this transfer into one exact destination generation.
@@ -992,7 +1130,14 @@ impl PortableCapabilityTransfer {
         owner.owner = Arc::downgrade(&destination_fiber);
         owner.owner_generation = destination_generation;
         owner.owner_token = destination_token;
-        Ok((self.value.clone(), owner))
+        let value = std::mem::replace(
+            &mut self.value,
+            ValuePacket {
+                root: 0,
+                nodes: Vec::new(),
+            },
+        );
+        Ok((value, owner))
     }
 }
 
@@ -1015,7 +1160,9 @@ impl Drop for PortableCapabilityTransfer {
 /// Non-cloneable value plus explicit owned capability-transfer claims.
 pub struct PortableCapabilityEnvelope {
     value: ValuePacket,
+    value_validated: AtomicBool,
     claims: Vec<PortableCapabilityOwned>,
+    claim_ids: BTreeSet<PortableCapabilityOccurrenceId>,
 }
 
 /// Refused envelope attachment with both move-only inputs intact.
@@ -1087,6 +1234,15 @@ impl PortableCapabilityEnvelope {
     pub fn recover(self) -> (ValuePacket, Vec<PortableCapabilityOwned>) {
         (self.value, self.claims)
     }
+
+    fn ensure_value_validated(&self) -> Result<(), PortableCapabilityError> {
+        if !self.value_validated.load(Ordering::Acquire) {
+            self.value.validate()?;
+            self.value_validated.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// Attach another move-only owned claim without encoding it in the value graph.
     #[allow(
         clippy::result_large_err,
@@ -1104,11 +1260,7 @@ impl PortableCapabilityEnvelope {
         if let Err(error) = self.validate() {
             return Err(refused(error, self, claim));
         }
-        if self
-            .claims
-            .iter()
-            .any(|existing| existing.occurrence.id == claim.occurrence.id)
-        {
+        if self.claim_ids.contains(&claim.occurrence.id) {
             return Err(refused(
                 PortableCapabilityError::DuplicateOwnedClaim,
                 self,
@@ -1124,20 +1276,20 @@ impl PortableCapabilityEnvelope {
         if let Err(error) = claim.rotate_for_envelope() {
             return Err(refused(error, self, claim));
         }
+        self.claim_ids.insert(claim.occurrence.id);
         self.claims.push(claim);
         Ok(self)
     }
 
     /// Validate the complete value graph and every owned claim before callbacks.
     pub fn validate(&self) -> Result<(), PortableCapabilityError> {
-        self.value.validate()?;
-        let mut seen = HashSet::new();
+        self.ensure_value_validated()?;
+        if self.claim_ids.len() != self.claims.len() {
+            return Err(PortableCapabilityError::DuplicateOwnedClaim);
+        }
         for claim in &self.claims {
             claim.owner_parts()?;
             claim.occurrence.validate_owner(claim.claim)?;
-            if !seen.insert(claim.occurrence.id) {
-                return Err(PortableCapabilityError::DuplicateOwnedClaim);
-            }
         }
         Ok(())
     }
@@ -1260,7 +1412,7 @@ impl PortableOperationControl {
         self.terminal.before_mark_cleaned().await;
         let terminal_failure = self.terminal.cleanup_phase().await;
         if let Some(ledger) = self.ledger.upgrade() {
-            ledger.update(|state| state.operations -= 1);
+            ledger.update(PortableCapabilityLedgerState::dec_operations);
         }
         if let Some(failure) = terminal_failure {
             self.terminal.mark_failed(failure);
@@ -1601,14 +1753,14 @@ impl crate::gated::PublishStep for CapabilityAdmission<'_> {
             return Err(crate::gated::PublishRefused);
         };
         let mut counts = ledger.state.lock();
-        let Some(operations) = counts.operations.checked_add(1) else {
-            return Err(crate::gated::PublishRefused);
-        };
-        state.next_child = state
+        let child = state
             .next_child
             .checked_add(1)
             .ok_or(crate::gated::PublishRefused)?;
-        let child = state.next_child;
+        if !counts.try_inc_operations() {
+            return Err(crate::gated::PublishRefused);
+        }
+        state.next_child = child;
         // Keep the child joinable by parent release until its journal settles.
         let parent = Arc::downgrade(self.occurrence);
         self.operation.terminal.before_barrier(move || {
@@ -1617,7 +1769,6 @@ impl crate::gated::PublishStep for CapabilityAdmission<'_> {
             }
         });
         state.operations.insert(child, self.operation.clone());
-        counts.operations = operations;
         Ok(())
     }
 }
@@ -1710,7 +1861,8 @@ impl ForeignContextCapability {
 
             fn publish(&mut self) -> Result<(), crate::gated::PublishRefused> {
                 self.occurrence.state.lock().open = true;
-                self.ledger.update(|state| state.resources += 1);
+                self.ledger
+                    .update(PortableCapabilityLedgerState::inc_resources);
                 Ok(())
             }
         }
@@ -1765,5 +1917,7 @@ impl ForeignContextCapability {
     }
 }
 
+#[cfg(test)]
+mod invariant_tests;
 #[cfg(test)]
 mod tests;

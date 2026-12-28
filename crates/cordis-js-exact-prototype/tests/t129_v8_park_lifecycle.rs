@@ -257,7 +257,11 @@ async fn hard_interrupt_retires_parked_actor_and_replacement_remains_healthy() {
     assert_eq!(old_leases.len(), 2);
     assert!(old_leases.iter().all(|lease| lease.validate().is_ok()));
     let context = capture_foreign_context(&cycle.root).unwrap();
-    assert!(context.bind_portable_execution_domain(PortableExecutionDomain::reentrant()));
+    assert!(
+        context
+            .bind_portable_execution_domain(PortableExecutionDomain::reentrant())
+            .is_ok()
+    );
     let service = ServiceName::new("cordis.test.generated.cycle-source");
     let old_occurrence = context.try_portable(&service, &echo::contract()).unwrap();
     // The interrupt command can wake the nested guest before its test checkpoint

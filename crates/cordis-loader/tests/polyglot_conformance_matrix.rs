@@ -41,9 +41,9 @@ impl ForeignInstance for EchoProviderInst {
         &'a mut self,
         context: ForeignContext,
     ) -> cordis_executor::ExecutorFuture<'a, Result<(), Self::Error>> {
-        let _ = context.bind_portable_execution_domain(
+        context.bind_portable_execution_domain(
             cordis_core::__internal::PortableExecutionDomain::reentrant(),
-        );
+        ).unwrap();
         let contract = PortableContract::new(
             "cordis.portable",
             "codec-v1",
@@ -125,9 +125,9 @@ impl ForeignInstance for RustMathInst {
         &'a mut self,
         context: ForeignContext,
     ) -> cordis_executor::ExecutorFuture<'a, Result<(), Self::Error>> {
-        let _ = context.bind_portable_execution_domain(
+        context.bind_portable_execution_domain(
             cordis_core::__internal::PortableExecutionDomain::reentrant(),
-        );
+        ).unwrap();
         let contract = PortableContract::new(
             "cordis.portable",
             "codec-v1",
@@ -240,9 +240,9 @@ async fn call_portable_service(
             let payload = self.payload.clone();
             let out = Arc::clone(&self.out);
             Box::pin(async move {
-                let _ = context.bind_portable_execution_domain(
+                context.bind_portable_execution_domain(
                     cordis_core::__internal::PortableExecutionDomain::reentrant(),
-                );
+                ).unwrap();
                 let contract = PortableContract::new(
                     "cordis.portable",
                     "codec-v1",

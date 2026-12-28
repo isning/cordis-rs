@@ -62,7 +62,9 @@ async fn multi_lane_publication_and_atomic_set_share_occurrence_and_preserve_cod
     .unwrap();
 
     let foreign = capture_foreign_context(&root).unwrap();
-    assert!(foreign.bind_portable_execution_domain(PortableExecutionDomain::reentrant()));
+    foreign
+        .bind_portable_execution_domain(PortableExecutionDomain::reentrant())
+        .unwrap();
 
     let name = ServiceName::new(MultiSvc::NAME);
     let el_c = el_contract("multi");
@@ -132,7 +134,8 @@ async fn multi_lane_publication_and_atomic_set_share_occurrence_and_preserve_cod
                         current: Some(id),
                         ..
                     } if service == MultiSvc::NAME && *id == pub_id
-                ) && obs.portable_descriptor() == Some((&p_c, WireCodecMask::from_bits(0b0000_0101)))
+                ) && obs.portable_descriptor()
+                    == Some((&p_c, WireCodecMask::from_bits(0b0000_0101)))
             });
             if found {
                 break;
@@ -421,7 +424,6 @@ fn multi_lane_set_enforces_exact_lane_set_equality() {
     assert_eq!(root.try_service::<MultiSvc>().unwrap().0, 20);
 }
 
-
 #[path = "../../../tests/support/harness.rs"]
 mod harness;
 
@@ -486,7 +488,9 @@ async fn multi_lane_portable_fingerprint_monotonicity_and_status_roundtrip_table
     for case in FP_CASES {
         let root = Context::new();
         let cap_a = capture_foreign_context(&root).unwrap();
-        assert!(cap_a.bind_portable_execution_domain(PortableExecutionDomain::reentrant()));
+        cap_a
+            .bind_portable_execution_domain(PortableExecutionDomain::reentrant())
+            .unwrap();
 
         let realm_b = root.with_isolated_service(MultiSvc::NAME);
         let cap_b = capture_foreign_context(&realm_b).unwrap();
@@ -613,7 +617,8 @@ async fn multi_lane_portable_fingerprint_monotonicity_and_status_roundtrip_table
 
     let root = Context::new();
     let cap = capture_foreign_context(&root).unwrap();
-    assert!(cap.bind_portable_execution_domain(PortableExecutionDomain::reentrant()));
+    cap.bind_portable_execution_domain(PortableExecutionDomain::reentrant())
+        .unwrap();
     let name = ServiceName::new("c1.status.roundtrip");
     let p_c = portable_contract("status", 0x77);
     let publication = cap
@@ -662,5 +667,74 @@ async fn multi_lane_portable_fingerprint_monotonicity_and_status_roundtrip_table
         "MultiLaneFingerprint / PortableFailureStatus table failed:\n{}",
         failures.join("\n")
     );
+}
+
+async fn pending_invocation_slot_guard_decrements_on_poll_panic_so_dispose_settles() {
+    let root = Context::new();
+    let provider_ctx_slot = Arc::new(Mutex::new(None));
+    struct ProviderPlugin(Arc<Mutex<Option<Context>>>);
+    impl Plugin for ProviderPlugin {
+        type Config = ();
+        type Input = ();
+        type PrepareError = Infallible;
+        type ApplyError = Infallible;
+        fn prepare(&self, (): ()) -> Result<(), Infallible> {
+            Ok(())
+        }
+        async fn apply(&self, ctx: Context, (): &()) -> Result<(), Infallible> {
+            *self.0.lock() = Some(ctx);
+            Ok(())
+        }
+    }
+    let provider_handle = root
+        .spawn(PreparedPlugin::from_input(
+            ProviderPlugin(provider_ctx_slot.clone()),
+            (),
+        ))
+        .await
+        .unwrap();
+    let provider_ctx = provider_ctx_slot.lock().take().unwrap();
+    let provider_cap = capture_foreign_context(&provider_ctx).unwrap();
+    provider_cap
+        .bind_portable_execution_domain(PortableExecutionDomain::reentrant())
+        .unwrap();
+
+    let caller_cap = capture_foreign_context(&root).unwrap();
+    caller_cap
+        .bind_portable_execution_domain(PortableExecutionDomain::reentrant())
+        .unwrap();
+
+    let svc_name = ServiceName::new("c1.panic.pending_guard");
+    let p_c = portable_contract("panic-guard", 0x91);
+    let _pub = provider_cap
+        .provide_multi_lane(
+            svc_name.clone(),
+            MultiLanePayload::new().with_portable(
+                p_c.clone(),
+                WireCodecMask::from_bits(0x01),
+                None,
+                portable_endpoint(|_req: ValuePacket| async move {
+                    tokio::task::yield_now().await;
+                    panic!("provider callback panic after pending poll");
+                }),
+            ),
+        )
+        .unwrap();
+
+    let p_ref = caller_cap.try_portable(&svc_name, &p_c).unwrap();
+    let err = p_ref
+        .invoke(int_packet(7))
+        .await
+        .expect_err("panicking provider must surface ProviderPanicked");
+    assert!(matches!(
+        err,
+        PortableServiceError::ProviderPanicked { ref diagnostic }
+            if diagnostic.contains("provider callback panic after pending poll")
+    ));
+
+    // If `PendingInvocationSlotGuard` failed to decrement the in-flight slot counter
+    // during unwind, `provider_handle.dispose()` would deadlock waiting for drain.
+    provider_handle.dispose().await.unwrap();
+    assert_eq!(provider_handle.state(), FiberState::Disposed);
 }
 }

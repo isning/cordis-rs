@@ -72,6 +72,16 @@ name = "sync_dispatch"
 path = "tests/sync_dispatch.rs"
 required-features = ["experimental-foreign"]
 
+[[test]]
+name = "spawn_outcomes"
+path = "tests/spawn_outcomes.rs"
+required-features = ["internal-api"]
+
+[[test]]
+name = "perf_contracts"
+path = "tests/perf_contracts.rs"
+required-features = ["experimental-foreign"]
+
 [[bench]]
 name = "runtime_paths"
 harness = false

@@ -2,12 +2,12 @@
 //! - `ServiceSnapshot::portable_descriptor()` (Item 3 Core)
 //! - `Context::on_wire_prefix_with` prefix-matched wire event hooks (Item 3 Core)
 
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+use cordis_core::Service;
 use cordis_core::event::{
     DispatchError, ListenerOptions, OpaqueWirePayload, QueryOutcome, Routing, WireBytes,
     WireCodecId, WireCodecMask, observer_sync,
 };
-#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
-use cordis_core::Service;
 use cordis_core::{Context, Plugin, PreparedPlugin};
 use parking_lot::Mutex;
 use std::convert::Infallible;
@@ -61,7 +61,9 @@ mod portable_descriptor_invariants {
     async fn service_snapshot_exposes_portable_descriptor_only_for_portable_and_multi_lane_slots() {
         let root = Context::new();
         let foreign = capture_foreign_context(&root).unwrap();
-        assert!(foreign.bind_portable_execution_domain(PortableExecutionDomain::reentrant()));
+        foreign
+            .bind_portable_execution_domain(PortableExecutionDomain::reentrant())
+            .unwrap();
 
         // 1. Native-only service
         let _native_pub = root.provide(Arc::new(NativeOnlySvc)).unwrap();
@@ -236,7 +238,12 @@ async fn wire_prefix_matches_delivers_exact_name_and_origin_tag_and_skips_non_ma
         );
         assert_eq!(
             records[1],
-            ("ns/beta/deep".to_owned(), 0b0000_0010, b"world".to_vec(), None)
+            (
+                "ns/beta/deep".to_owned(),
+                0b0000_0010,
+                b"world".to_vec(),
+                None
+            )
         );
     }
 
@@ -265,7 +272,10 @@ async fn wire_prefix_codec_mask_intersection_and_preflight_negotiation() {
             ListenerOptions::default(),
         )
         .unwrap();
-    assert_eq!(root.event_wire_codec_mask("bridge/ping", &Routing::Unscoped), WireCodecMask::from_bits(0b0000_0011));
+    assert_eq!(
+        root.event_wire_codec_mask("bridge/ping", &Routing::Unscoped),
+        WireCodecMask::from_bits(0b0000_0011)
+    );
 
     // Prefix wire listener on "bridge/" accepts bits 0b0110 (CBOR | RKYV)
     let prefix_reg = root
@@ -278,11 +288,20 @@ async fn wire_prefix_codec_mask_intersection_and_preflight_negotiation() {
         .unwrap();
 
     // Intersection for "bridge/ping" is 0b0011 & 0b0110 = 0b0010
-    assert_eq!(root.event_wire_codec_mask("bridge/ping", &Routing::Unscoped), WireCodecMask::from_bits(0b0000_0010));
+    assert_eq!(
+        root.event_wire_codec_mask("bridge/ping", &Routing::Unscoped),
+        WireCodecMask::from_bits(0b0000_0010)
+    );
     // For an event with no exact listener, only the prefix mask applies
-    assert_eq!(root.event_wire_codec_mask("bridge/other", &Routing::Unscoped), WireCodecMask::from_bits(0b0000_0110));
+    assert_eq!(
+        root.event_wire_codec_mask("bridge/other", &Routing::Unscoped),
+        WireCodecMask::from_bits(0b0000_0110)
+    );
     // Unrelated event remains WireCodecMask::ALL
-    assert_eq!(root.event_wire_codec_mask("unrelated/event", &Routing::Unscoped), WireCodecMask::ALL);
+    assert_eq!(
+        root.event_wire_codec_mask("unrelated/event", &Routing::Unscoped),
+        WireCodecMask::ALL
+    );
 
     // Preflight rejects codec bit 0b0001 (not supported by prefix listener)
     let err = root
@@ -313,8 +332,14 @@ async fn wire_prefix_codec_mask_intersection_and_preflight_negotiation() {
 
     // After removing the prefix listener, mask restores to exact bucket's 0b0011
     assert!(prefix_reg.remove());
-    assert_eq!(root.event_wire_codec_mask("bridge/ping", &Routing::Unscoped), WireCodecMask::from_bits(0b0000_0011));
-    assert_eq!(root.event_wire_codec_mask("bridge/other", &Routing::Unscoped), WireCodecMask::ALL);
+    assert_eq!(
+        root.event_wire_codec_mask("bridge/ping", &Routing::Unscoped),
+        WireCodecMask::from_bits(0b0000_0011)
+    );
+    assert_eq!(
+        root.event_wire_codec_mask("bridge/other", &Routing::Unscoped),
+        WireCodecMask::ALL
+    );
 }
 
 #[tokio::test]
@@ -418,20 +443,19 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
 
     let root = Context::new();
     let (obs_tx, mut obs_rx) = tokio::sync::mpsc::unbounded_channel();
-    root
-        .observe_runtime(observer_sync(move |_ctx, record: RuntimeObservation| {
-            if let RuntimeObservation::ListenerRegistration {
-                change,
-                listener,
-                event,
-                ..
-            } = record
-            {
-                let _ = obs_tx.send((change, listener, event));
-            }
-            Ok::<_, Infallible>(())
-        }))
-        .unwrap();
+    root.observe_runtime(observer_sync(move |_ctx, record: RuntimeObservation| {
+        if let RuntimeObservation::ListenerRegistration {
+            change,
+            listener,
+            event,
+            ..
+        } = record
+        {
+            let _ = obs_tx.send((change, listener, event));
+        }
+        Ok::<_, Infallible>(())
+    }))
+    .unwrap();
 
     let once_hits = Arc::new(AtomicUsize::new(0));
     let once_hits_cb = once_hits.clone();
@@ -447,7 +471,10 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
             ListenerOptions::default().once(),
         )
         .unwrap();
-    assert_eq!(root.event_wire_codec_mask("once/a", &Routing::Unscoped), WireCodecMask::from_bits(0b0000_0001));
+    assert_eq!(
+        root.event_wire_codec_mask("once/a", &Routing::Unscoped),
+        WireCodecMask::from_bits(0b0000_0001)
+    );
 
     root.emit_wire(
         "once/a",
@@ -458,7 +485,10 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
     .unwrap();
     // Claiming once must remove the prefix hook and restore codec mask
     assert_eq!(once_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(root.event_wire_codec_mask("once/a", &Routing::Unscoped), WireCodecMask::ALL);
+    assert_eq!(
+        root.event_wire_codec_mask("once/a", &Routing::Unscoped),
+        WireCodecMask::ALL
+    );
 
     let reg_obs = tokio::time::timeout(std::time::Duration::from_secs(2), obs_rx.recv())
         .await
@@ -524,7 +554,10 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
         ))
         .await
         .unwrap();
-    assert_eq!(root.event_wire_codec_mask("plugin/ev", &Routing::Unscoped), WireCodecMask::from_bits(0b0000_0100));
+    assert_eq!(
+        root.event_wire_codec_mask("plugin/ev", &Routing::Unscoped),
+        WireCodecMask::from_bits(0b0000_0100)
+    );
 
     root.emit_wire(
         "plugin/ev",
@@ -536,7 +569,10 @@ async fn wire_prefix_once_and_fiber_dispose_cleanup() {
     assert_eq!(fiber_hits.load(Ordering::SeqCst), 1);
 
     handle.dispose().await.unwrap();
-    assert_eq!(root.event_wire_codec_mask("plugin/ev", &Routing::Unscoped), WireCodecMask::ALL);
+    assert_eq!(
+        root.event_wire_codec_mask("plugin/ev", &Routing::Unscoped),
+        WireCodecMask::ALL
+    );
 
     root.emit_wire(
         "plugin/ev",
@@ -580,7 +616,9 @@ async fn waterfall_with_wire_codec_enforces_wire_prefix_codec_mask() {
                 origin_tag: None,
             })
         },
-        |w: OpaqueWirePayload| Ok::<_, Infallible>(u32::from_le_bytes(w.bytes.as_slice().try_into().unwrap())),
+        |w: OpaqueWirePayload| {
+            Ok::<_, Infallible>(u32::from_le_bytes(w.bytes.as_slice().try_into().unwrap()))
+        },
         |v: &u32| {
             Ok::<_, Infallible>(OpaqueWirePayload {
                 codec: codec_id(0b0000_0010),
@@ -588,7 +626,9 @@ async fn waterfall_with_wire_codec_enforces_wire_prefix_codec_mask() {
                 origin_tag: None,
             })
         },
-        |w: OpaqueWirePayload| Ok::<_, Infallible>(u32::from_le_bytes(w.bytes.as_slice().try_into().unwrap())),
+        |w: OpaqueWirePayload| {
+            Ok::<_, Infallible>(u32::from_le_bytes(w.bytes.as_slice().try_into().unwrap()))
+        },
     );
 
     let err = root
@@ -626,7 +666,9 @@ async fn waterfall_with_wire_codec_enforces_wire_prefix_codec_mask() {
                 origin_tag: None,
             })
         },
-        |w: OpaqueWirePayload| Ok::<_, Infallible>(u32::from_le_bytes(w.bytes.as_slice().try_into().unwrap())),
+        |w: OpaqueWirePayload| {
+            Ok::<_, Infallible>(u32::from_le_bytes(w.bytes.as_slice().try_into().unwrap()))
+        },
         |v: &u32| {
             Ok::<_, Infallible>(OpaqueWirePayload {
                 codec: codec_id(0b0000_0001),
@@ -634,7 +676,9 @@ async fn waterfall_with_wire_codec_enforces_wire_prefix_codec_mask() {
                 origin_tag: None,
             })
         },
-        |w: OpaqueWirePayload| Ok::<_, Infallible>(u32::from_le_bytes(w.bytes.as_slice().try_into().unwrap())),
+        |w: OpaqueWirePayload| {
+            Ok::<_, Infallible>(u32::from_le_bytes(w.bytes.as_slice().try_into().unwrap()))
+        },
     );
     let out = root
         .waterfall_with_wire_codec::<PrefixedWaterfallEvent, _, _, Infallible>(

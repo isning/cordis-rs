@@ -812,9 +812,14 @@ impl ForeignInstance for StabbyInstance {
         let publications = Arc::clone(&self.publications);
 
         Box::pin(async move {
-            let _ = context.bind_portable_execution_domain(
-                cordis_core::__internal::PortableExecutionDomain::reentrant(),
-            );
+            context
+                .bind_portable_execution_domain(
+                    cordis_core::__internal::PortableExecutionDomain::reentrant(),
+                )
+                .map_err(|err| StabbyLoadError::PluginFailed {
+                    code: "cordis/stale-generation".into(),
+                    message: err.to_string(),
+                })?;
             let scope = HostAsyncScope::bind(&context)?;
             let effective_table = context
                 .try_service::<SharedNativeAbiTable>()
@@ -1724,9 +1729,9 @@ impl NativeBridgeOps for RuntimeNativeBridge {
                     "portable codec_mask must be non-empty",
                 ));
             }
-            let _ = fctx.bind_portable_execution_domain(
-                cordis_core::__internal::PortableExecutionDomain::reentrant(),
-            );
+            fctx.capability()
+                .ensure_reentrant_execution_domain()
+                .map_err(|err| AbiError::unavailable(err.to_string()))?;
             let p_contract = default_portable_contract(&request.name)
                 .map_err(|e| AbiError::invalid_arg(e.to_string()))?;
             let p_endpoint = build_portable_endpoint_for_ffi(
@@ -1777,9 +1782,13 @@ impl NativeBridgeOps for RuntimeNativeBridge {
         let Ok(fctx) = ForeignContext::try_new(ctx.clone()) else {
             return CodecMask::EMPTY;
         };
-        let _ = fctx.bind_portable_execution_domain(
-            cordis_core::__internal::PortableExecutionDomain::reentrant(),
-        );
+        if fctx
+            .capability()
+            .ensure_reentrant_execution_domain()
+            .is_err()
+        {
+            return CodecMask::EMPTY;
+        }
         let Ok(contract) = default_portable_contract(name) else {
             return CodecMask::EMPTY;
         };
@@ -1805,9 +1814,9 @@ impl NativeBridgeOps for RuntimeNativeBridge {
             let Ok(fctx) = ForeignContext::try_new(ctx) else {
                 return AbiOutcome::Err(AbiError::unavailable("plugin generation is closed"));
             };
-            let _ = fctx.bind_portable_execution_domain(
-                cordis_core::__internal::PortableExecutionDomain::reentrant(),
-            );
+            if let Err(err) = fctx.capability().ensure_reentrant_execution_domain() {
+                return AbiOutcome::Err(AbiError::unavailable(err.to_string()));
+            }
             let Ok(contract) = default_portable_contract(name.as_str()) else {
                 return AbiOutcome::Err(AbiError::invalid_arg("invalid portable contract"));
             };
@@ -2869,7 +2878,7 @@ fn parse_ffi_wire_event_args(
     let payload_vec = payload.ensure_host_owned().as_slice().to_vec();
     let context = bridge.context.clone();
     let routing = if scoped {
-        match context.event_scope() {
+        match context.scope() {
             Ok(scope) => Routing::Scoped(scope),
             Err(_) => return Err(AbiError::unavailable("plugin generation is closed")),
         }
@@ -3754,9 +3763,11 @@ mod tests {
             .await
             .unwrap();
         let context = captured.lock().take().expect("captured ForeignContext");
-        let _ = context.bind_portable_execution_domain(
-            cordis_core::__internal::PortableExecutionDomain::reentrant(),
-        );
+        context
+            .bind_portable_execution_domain(
+                cordis_core::__internal::PortableExecutionDomain::reentrant(),
+            )
+            .unwrap();
 
         let bridge = make_dummy_bridge(context, "test.dummy.provide");
         let host_data = Arc::as_ptr(&bridge) as *mut c_void;

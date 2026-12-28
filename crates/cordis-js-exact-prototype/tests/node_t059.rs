@@ -168,7 +168,7 @@ async fn pending_package_activation_does_not_block_a_later_package() {
         .unwrap();
     assert_eq!(provider_fiber.state(), FiberState::Active);
     assert_eq!(consumer_fiber.state(), FiberState::Active);
-    root.dispose_fiber_graph().await.unwrap();
+    cordis_core::__internal::dispose_fiber_graph(&root).await.unwrap();
     executor.shutdown().await.unwrap();
     let terminal = executor.snapshot();
     assert_eq!(terminal.terminal(), V8ActorTerminal::Closed);
@@ -299,7 +299,7 @@ async fn concurrent_package_settlement_keeps_failure_on_its_exact_generation() {
         .to_string();
     assert!(failure.contains("t124 exact pending failure"), "{failure}");
     assert!(executor.snapshot().host_diagnostics().is_empty());
-    root.dispose_fiber_graph().await.unwrap();
+    cordis_core::__internal::dispose_fiber_graph(&root).await.unwrap();
     executor.shutdown().await.unwrap();
 }
 

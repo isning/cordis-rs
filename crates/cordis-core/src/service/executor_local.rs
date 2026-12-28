@@ -10,7 +10,7 @@ use {super::Fiber, std::sync::Weak};
 
 /// Exact contract identity for an opaque value that stays inside one executor
 /// compatibility domain.
-#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+#[cfg(feature = "internal-api")]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ExecutorLocalContract {
     executor_family: Arc<str>,
@@ -18,7 +18,7 @@ pub struct ExecutorLocalContract {
     local_contract: Arc<str>,
 }
 
-#[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+#[cfg(feature = "internal-api")]
 impl ExecutorLocalContract {
     /// Construct one exact executor-local contract coordinate.
     pub fn new(
@@ -321,4 +321,123 @@ pub enum ExecutorLocalControlError {
         /// Service whose issuing generation is closed.
         service: ServiceName,
     },
+}
+
+#[cfg(all(test, feature = "internal-api"))]
+mod tests {
+    use super::*;
+    use crate::Context;
+    use crate::context::ForeignContextCapability;
+
+    struct LocalContractMatchCase {
+        name: &'static str,
+        provider_family: &'static str,
+        provider_abi: &'static str,
+        provider_contract: &'static str,
+        lookup_family: &'static str,
+        lookup_abi: &'static str,
+        lookup_contract: &'static str,
+        expect_match: bool,
+    }
+
+    const LOCAL_CONTRACT_MATCH_CASES: &[LocalContractMatchCase] = &[
+        LocalContractMatchCase {
+            name: "exact_family_abi_and_contract_match",
+            provider_family: "v8",
+            provider_abi: "abi-v4",
+            provider_contract: "cordis.http",
+            lookup_family: "v8",
+            lookup_abi: "abi-v4",
+            lookup_contract: "cordis.http",
+            expect_match: true,
+        },
+        LocalContractMatchCase {
+            name: "different_executor_family_rejected",
+            provider_family: "v8",
+            provider_abi: "abi-v4",
+            provider_contract: "cordis.http",
+            lookup_family: "bun",
+            lookup_abi: "abi-v4",
+            lookup_contract: "cordis.http",
+            expect_match: false,
+        },
+        LocalContractMatchCase {
+            name: "different_binding_abi_rejected",
+            provider_family: "v8",
+            provider_abi: "abi-v4",
+            provider_contract: "cordis.http",
+            lookup_family: "v8",
+            lookup_abi: "abi-v3",
+            lookup_contract: "cordis.http",
+            expect_match: false,
+        },
+        LocalContractMatchCase {
+            name: "different_local_contract_rejected",
+            provider_family: "v8",
+            provider_abi: "abi-v4",
+            provider_contract: "cordis.http",
+            lookup_family: "v8",
+            lookup_abi: "abi-v4",
+            lookup_contract: "cordis.ws",
+            expect_match: false,
+        },
+    ];
+
+    #[test]
+    fn local_contract_match_table_and_single_alloc_service_name_hold() {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let (name, stats) = crate::test_harness::CountingAlloc::measure_with_output(|| {
+                ServiceName::new("cordis.local.alpha")
+            });
+            assert_eq!(name.as_str(), "cordis.local.alpha");
+            assert_eq!(
+                stats.count, 1,
+                "ServiceName::new(&str) must allocate a single Arc<str> without intermediate String"
+            );
+        }
+
+        let mut failures = Vec::new();
+        for case in LOCAL_CONTRACT_MATCH_CASES {
+            let root = Context::new();
+            let foreign = ForeignContextCapability::capture(&root).expect("capture root");
+            let provider_contract = ExecutorLocalContract::new(
+                case.provider_family,
+                case.provider_abi,
+                case.provider_contract,
+            );
+            assert_eq!(provider_contract.executor_family(), case.provider_family);
+            assert_eq!(provider_contract.binding_abi(), case.provider_abi);
+            assert_eq!(provider_contract.local_contract(), case.provider_contract);
+
+            let lookup_contract = ExecutorLocalContract::new(
+                case.lookup_family,
+                case.lookup_abi,
+                case.lookup_contract,
+            );
+            let svc_name = ServiceName::new("cordis.local.svc");
+            let val = foreign
+                .bind_executor_local_value(provider_contract.clone())
+                .expect("bind executor local value");
+            assert_eq!(val.validate(), Ok(()));
+            let publication = foreign
+                .provide_executor_local(svc_name.clone(), provider_contract, val.clone())
+                .expect("publish executor local");
+
+            let resolved = foreign
+                .try_executor_local(&svc_name, &lookup_contract)
+                .and_then(|reference| reference.value());
+            match (case.expect_match, resolved) {
+                (true, Ok(got)) if got == val => {}
+                (false, Err(ExecutorLocalLookupError::ContractMismatch { service }))
+                    if service == svc_name => {}
+                (_, other) => failures.push(format!(
+                    "case `{}`: expected_match={}, got {:?}",
+                    case.name, case.expect_match, other
+                )),
+            }
+            publication.remove().expect("remove publication");
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
 }

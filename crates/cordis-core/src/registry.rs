@@ -3,32 +3,72 @@
 use crate::fiber::{Fiber, FiberId, LifecycleRecursion};
 use parking_lot::Mutex;
 use std::any::TypeId;
-use std::collections::HashMap;
+#[cfg(feature = "internal-api")]
+use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(
-    dead_code,
-    reason = "anonymous allocation and bulk removal are exercised by internal lifecycle probes"
-)]
 pub(crate) enum PluginKey {
     Typed(TypeId),
+    #[cfg(feature = "internal-api")]
     Foreign(TypeId, crate::plugin::ForeignRegistryIdentity),
+    #[cfg(test)]
     Anonymous(u64),
+}
+
+#[derive(Default)]
+struct PluginGroupMembers {
+    ordered: BTreeMap<u64, Arc<Fiber>>,
+    by_id: HashMap<FiberId, u64>,
+    next_seq: u64,
+}
+
+impl PluginGroupMembers {
+    fn insert(&mut self, fiber: Arc<Fiber>) {
+        let seq = self.next_seq;
+        self.next_seq = self
+            .next_seq
+            .checked_add(1)
+            .expect("PluginGroup sequence overflow");
+        let previous = self.by_id.insert(fiber.id().clone(), seq);
+        debug_assert!(
+            previous.is_none(),
+            "a Fiber may attach once per PluginGroup"
+        );
+        self.ordered.insert(seq, fiber);
+    }
+
+    fn remove(&mut self, id: &FiberId) -> Option<Arc<Fiber>> {
+        let seq = self.by_id.remove(id)?;
+        self.ordered.remove(&seq)
+    }
+
+    fn len(&self) -> usize {
+        self.ordered.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ordered.is_empty()
+    }
+
+    fn snapshot(&self) -> Vec<Arc<Fiber>> {
+        self.ordered.values().cloned().collect()
+    }
 }
 
 pub(crate) struct PluginGroup {
     id: PluginKey,
-    fibers: Mutex<Vec<Arc<Fiber>>>,
+    fibers: Mutex<PluginGroupMembers>,
 }
 
 impl PluginGroup {
     fn new(id: PluginKey) -> Arc<Self> {
         Arc::new(Self {
             id,
-            fibers: Mutex::new(Vec::new()),
+            fibers: Mutex::new(PluginGroupMembers::default()),
         })
     }
     fn fiber_count(&self) -> usize {
@@ -36,20 +76,68 @@ impl PluginGroup {
     }
     fn take_fiber(&self, fiber: &Arc<Fiber>) -> (Option<Arc<Fiber>>, bool) {
         let mut fibers = self.fibers.lock();
-        let removed = fibers
-            .iter()
-            .position(|candidate| Arc::ptr_eq(candidate, fiber))
-            .map(|index| fibers.remove(index));
+        let removed = fibers.remove(fiber.id());
         (removed, fibers.is_empty())
+    }
+}
+
+#[cfg(feature = "internal-api")]
+#[derive(Default)]
+pub(crate) struct ForeignAliasTable {
+    forward:
+        HashMap<crate::plugin::ForeignRegistryIdentity, crate::plugin::ForeignRegistryIdentity>,
+    reverse: HashMap<
+        crate::plugin::ForeignRegistryIdentity,
+        HashSet<crate::plugin::ForeignRegistryIdentity>,
+    >,
+}
+
+#[cfg(feature = "internal-api")]
+impl ForeignAliasTable {
+    pub(crate) fn resolve(
+        &self,
+        identity: crate::plugin::ForeignRegistryIdentity,
+    ) -> crate::plugin::ForeignRegistryIdentity {
+        self.forward.get(&identity).copied().unwrap_or(identity)
+    }
+
+    pub(crate) fn is_referenced(&self, identity: crate::plugin::ForeignRegistryIdentity) -> bool {
+        self.forward.contains_key(&identity) || self.reverse.contains_key(&identity)
+    }
+
+    pub(crate) fn replace(
+        &mut self,
+        source: crate::plugin::ForeignRegistryIdentity,
+        target: crate::plugin::ForeignRegistryIdentity,
+    ) -> crate::plugin::ForeignRegistryIdentity {
+        if let Some(old_target) = self.forward.remove(&target)
+            && let Some(sources) = self.reverse.get_mut(&old_target)
+        {
+            sources.remove(&target);
+            if sources.is_empty() {
+                self.reverse.remove(&old_target);
+            }
+        }
+        let resolved = self.forward.get(&source).copied().unwrap_or(source);
+        if resolved != target {
+            if let Some(repointed) = self.reverse.remove(&resolved) {
+                let target_sources = self.reverse.entry(target).or_default();
+                for alias in repointed {
+                    self.forward.insert(alias, target);
+                    target_sources.insert(alias);
+                }
+            }
+            self.forward.insert(resolved, target);
+            self.reverse.entry(target).or_default().insert(resolved);
+        }
+        resolved
     }
 }
 
 struct RegistryState {
     allocations: Mutex<HashMap<PluginKey, Arc<PluginGroup>>>,
     #[cfg(feature = "internal-api")]
-    foreign_aliases: Mutex<
-        HashMap<crate::plugin::ForeignRegistryIdentity, crate::plugin::ForeignRegistryIdentity>,
-    >,
+    foreign_aliases: Mutex<ForeignAliasTable>,
     /// Flat strong residency authority. Current-allocation detach does not
     /// remove a Fiber; only its exact terminal residency release does.
     residents: Mutex<HashMap<FiberId, Arc<Fiber>>>,
@@ -67,7 +155,7 @@ impl Registry {
             state: Arc::new(RegistryState {
                 allocations: Mutex::new(HashMap::new()),
                 #[cfg(feature = "internal-api")]
-                foreign_aliases: Mutex::new(HashMap::new()),
+                foreign_aliases: Mutex::new(ForeignAliasTable::default()),
                 residents: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 admissions: AtomicUsize::new(0),
@@ -84,19 +172,14 @@ impl Registry {
         let allocations = self.state.allocations.lock();
         allocations
             .get(&key)
-            .map_or_else(Vec::new, |allocation| allocation.fibers.lock().clone())
+            .map_or_else(Vec::new, |allocation| allocation.fibers.lock().snapshot())
     }
     #[cfg(feature = "internal-api")]
     pub(crate) fn resolve_foreign_identity(
         &self,
         identity: crate::plugin::ForeignRegistryIdentity,
     ) -> crate::plugin::ForeignRegistryIdentity {
-        self.state
-            .foreign_aliases
-            .lock()
-            .get(&identity)
-            .copied()
-            .unwrap_or(identity)
+        self.state.foreign_aliases.lock().resolve(identity)
     }
 
     #[cfg(feature = "internal-api")]
@@ -105,27 +188,14 @@ impl Registry {
         source: crate::plugin::ForeignRegistryIdentity,
         target: crate::plugin::ForeignRegistryIdentity,
     ) -> crate::plugin::ForeignRegistryIdentity {
-        let mut aliases = self.state.foreign_aliases.lock();
-        // The target becomes canonical. Keep a flat map so lookup neither
-        // allocates nor walks a chain after repeated replacements. An alias
-        // belongs to the Registry and outlives the current Fiber allocation.
-        aliases.remove(&target);
-        let resolved = aliases.get(&source).copied().unwrap_or(source);
-        if resolved != target {
-            for alias in aliases.values_mut().filter(|alias| **alias == resolved) {
-                *alias = target;
-            }
-            aliases.insert(resolved, target);
-        }
-        resolved
+        self.state.foreign_aliases.lock().replace(source, target)
     }
     #[cfg(feature = "internal-api")]
     pub(crate) fn foreign_identity_referenced(
         &self,
         identity: crate::plugin::ForeignRegistryIdentity,
     ) -> bool {
-        let aliases = self.state.foreign_aliases.lock();
-        aliases.contains_key(&identity) || aliases.values().any(|target| *target == identity)
+        self.state.foreign_aliases.lock().is_referenced(identity)
     }
     #[cfg(test)]
     pub(crate) fn admission_count(&self) -> usize {
@@ -158,8 +228,12 @@ impl Registry {
             previous.is_none(),
             "a Fiber may have only one residency occurrence"
         );
-        allocation.fibers.lock().push(fiber.clone());
-        let previous_resident = self.state.residents.lock().insert(fiber.id().clone(), fiber);
+        allocation.fibers.lock().insert(fiber.clone());
+        let previous_resident = self
+            .state
+            .residents
+            .lock()
+            .insert(fiber.id().clone(), fiber);
         debug_assert!(
             previous_resident.is_none(),
             "a Fiber may have only one flat residency entry"
@@ -169,6 +243,7 @@ impl Registry {
     }
     /// Move one live Fiber's exact residency occurrence to another grouping
     /// allocation without changing flat residency or Fiber identity.
+    #[cfg(feature = "internal-api")]
     pub(crate) fn move_fiber(&self, key: PluginKey, fiber: &Arc<Fiber>) {
         let (removed, old_allocation) = {
             let mut allocations = self.state.allocations.lock();
@@ -200,7 +275,7 @@ impl Registry {
                 .entry(key)
                 .or_insert_with(|| PluginGroup::new(key))
                 .clone();
-            allocation.fibers.lock().push(fiber.clone());
+            allocation.fibers.lock().insert(fiber.clone());
             *residency = Some(ResidencyClaim {
                 allocation: Arc::downgrade(&allocation),
                 fiber: Arc::downgrade(fiber),
@@ -226,8 +301,8 @@ impl Registry {
             return Ok(None);
         };
         let fibers = allocation.fibers.lock();
-        crate::fiber::refuse_group_removal_recursion(&fibers)?;
-        let frozen = fibers.clone();
+        crate::fiber::refuse_group_removal_recursion(fibers.ordered.values())?;
+        let frozen = fibers.snapshot();
         let detached = allocations
             .remove(&key)
             .expect("current allocation remains mapped while Registry lock is held");
@@ -398,19 +473,35 @@ mod tests {
         let first = crate::plugin::fresh_foreign_registry_identity();
         let second = crate::plugin::fresh_foreign_registry_identity();
         let third = crate::plugin::fresh_foreign_registry_identity();
+        let unused = crate::plugin::fresh_foreign_registry_identity();
         let key = |identity| PluginKey::Foreign(TypeId::of::<()>(), identity);
+        assert!(!registry.foreign_identity_referenced(first));
+        assert!(!registry.foreign_identity_referenced(unused));
+        assert!(registry.snapshot_group(key(first)).is_empty());
         let fiber = Fiber::new("alias");
         attach(&registry, key(first), &fiber);
+        assert_eq!(registry.snapshot_group(key(first)).len(), 1);
+        assert!(Arc::ptr_eq(&registry.snapshot_group(key(first))[0], &fiber));
         assert_eq!(registry.replace_foreign_identity(first, second), first);
         registry.move_fiber(key(second), &fiber);
+        assert!(registry.snapshot_group(key(first)).is_empty());
+        assert_eq!(registry.snapshot_group(key(second)).len(), 1);
+        assert!(Arc::ptr_eq(&registry.snapshot_group(key(second))[0], &fiber));
+        registry.move_fiber(key(second), &fiber);
+        assert_eq!(registry.snapshot_group(key(second)).len(), 1);
         assert_eq!(registry.replace_foreign_identity(first, third), second);
         registry.move_fiber(key(third), &fiber);
+        assert!(registry.snapshot_group(key(second)).is_empty());
+        assert_eq!(registry.snapshot_group(key(third)).len(), 1);
+        assert!(Arc::ptr_eq(&registry.snapshot_group(key(third))[0], &fiber));
         assert_eq!(registry.resolve_foreign_identity(first), third);
         assert_eq!(registry.resolve_foreign_identity(second), third);
         let claim = fiber.residency.lock().take().unwrap();
         claim.release();
+        assert!(registry.snapshot_group(key(third)).is_empty());
         assert_eq!(registry.resolve_foreign_identity(first), third);
         assert!(registry.foreign_identity_referenced(third));
+        assert!(!registry.foreign_identity_referenced(unused));
     }
 
     #[test]
@@ -449,7 +540,14 @@ mod tests {
         let fiber = Fiber::new(name.clone());
         fiber
             .spawn_state
-            .install(plugin, name, inject, ctx.clone(), registry_key, ctx.clone())
+            .install(crate::fiber::InstalledSpawn {
+                plugin,
+                name,
+                inject,
+                scope: ctx.clone(),
+                plugin_key: registry_key,
+                spawning_ctx: ctx.clone(),
+            })
             .unwrap();
         registry.attach_fiber(registry_key, fiber.clone());
 
@@ -606,6 +704,159 @@ mod tests {
             ));
             replacement.release_residency();
             assert_eq!(registry.resident_fiber_count(), 0);
+        }
+    }
+
+    #[test]
+    fn plugin_group_thousand_member_random_removal_preserves_insertion_order() {
+        let registry = Registry::new();
+        let key = PluginKey::Anonymous(404);
+        let mut live = Vec::with_capacity(1024);
+        for idx in 0..1024_usize {
+            let fiber = Fiber::new("group-member");
+            attach(&registry, key, &fiber);
+            live.push((idx, fiber));
+        }
+
+        let mut rng = crate::test_harness::SplitMix64::new(0x4E61_5749_1024_0034);
+        for _ in 0..512 {
+            let pick = rng.next_range(live.len());
+            let (_, removed) = live.remove(pick);
+            removed.release_residency();
+        }
+        assert_eq!(registry.resident_fiber_count(), 512);
+        let group = registry.state.allocations.lock().get(&key).unwrap().clone();
+        let snap = group.fibers.lock().snapshot();
+        assert_eq!(snap.len(), live.len());
+        for (actual, (_, expected)) in snap.iter().zip(&live) {
+            assert_eq!(
+                actual.id(),
+                expected.id(),
+                "BTreeMap sequence order must match insertion order"
+            );
+        }
+
+        for (_, remaining) in live {
+            remaining.release_residency();
+        }
+        assert_eq!(registry.resident_fiber_count(), 0);
+        assert!(!registry.state.allocations.lock().contains_key(&key));
+    }
+
+    use crate::test_harness::{self as harness, cordis_test};
+
+    cordis_test! {
+        async fn final_arc_fiber_drop_on_residency_release_can_reenter_registry_without_deadlock() {
+            use crate::{Context, Plugin, PreparedPlugin};
+            use std::convert::Infallible;
+
+            struct ReenterOnDrop {
+                root: std::sync::Weak<crate::context::Root>,
+                reentered: Arc<AtomicUsize>,
+            }
+
+            impl Drop for ReenterOnDrop {
+                fn drop(&mut self) {
+                    if let Some(root) = self.root.upgrade() {
+                        let _ = root.registry.snapshot_fibers();
+                        self.reentered.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+
+            struct DestructorProbePlugin;
+
+            impl Plugin for DestructorProbePlugin {
+                type Config = Arc<ReenterOnDrop>;
+                type Input = Arc<ReenterOnDrop>;
+                type PrepareError = Infallible;
+                type ApplyError = Infallible;
+
+                fn prepare(&self, cfg: Self::Config) -> Result<Self::Input, Infallible> {
+                    Ok(cfg)
+                }
+
+                async fn apply(&self, _ctx: Context, _input: &Self::Input) -> Result<(), Infallible> {
+                    Ok(())
+                }
+            }
+
+            let root_ctx = Context::new();
+            let reentered = Arc::new(AtomicUsize::new(0));
+            let guard = Arc::new(ReenterOnDrop {
+                root: Arc::downgrade(&root_ctx.root),
+                reentered: reentered.clone(),
+            });
+            let handle = root_ctx
+                .spawn(PreparedPlugin::from_input(DestructorProbePlugin, guard))
+                .await
+                .expect("spawn probe plugin");
+            handle.dispose().await.expect("dispose probe plugin");
+            drop(handle);
+            assert_eq!(
+                reentered.load(Ordering::SeqCst),
+                1,
+                "destructor reentered Registry::snapshot_fibers cleanly without deadlock"
+            );
+        }
+    }
+
+    #[cfg(feature = "internal-api")]
+    #[test]
+    fn foreign_alias_table_matches_splitmix64_bidirectional_reference_model() {
+        let mut table = ForeignAliasTable::default();
+        let ids: Vec<_> = (0..16)
+            .map(|_| crate::plugin::fresh_foreign_registry_identity())
+            .collect();
+        let mut model: Vec<_> = ids.clone();
+        let mut rng = crate::test_harness::SplitMix64::new(0xFA11_A57B_2026_0034);
+
+        for step in 0..240 {
+            let src_idx = rng.next_range(ids.len());
+            let dst_idx = rng.next_range(ids.len());
+            let src = ids[src_idx];
+            let dst = ids[dst_idx];
+
+            // Model semantics of ForeignAliasTable::replace(src, dst):
+            // 1. `dst` ceases to forward anywhere (becomes canonical root for itself).
+            model[dst_idx] = dst;
+            // 2. Let `resolved = model[src_idx]`; if `resolved != dst`, repoint `resolved`
+            //    and every alias currently forwarding to `resolved` directly to `dst`.
+            let expected_resolved = model[src_idx];
+            if expected_resolved != dst {
+                for entry in &mut model {
+                    if *entry == expected_resolved {
+                        *entry = dst;
+                    }
+                }
+                if let Some(res_pos) = ids.iter().position(|&x| x == expected_resolved) {
+                    model[res_pos] = dst;
+                }
+            }
+
+            let actual_resolved = table.replace(src, dst);
+            assert_eq!(
+                actual_resolved, expected_resolved,
+                "step {step}: replace return mismatch"
+            );
+
+            for (i, &id) in ids.iter().enumerate() {
+                assert_eq!(
+                    table.resolve(id),
+                    model[i],
+                    "step {step}: resolve mismatch for slot {i}"
+                );
+                let expected_ref = model[i] != id
+                    || model
+                        .iter()
+                        .enumerate()
+                        .any(|(j, &target)| j != i && target == id);
+                assert_eq!(
+                    table.is_referenced(id),
+                    expected_ref,
+                    "step {step}: is_referenced mismatch for slot {i}"
+                );
+            }
         }
     }
 }

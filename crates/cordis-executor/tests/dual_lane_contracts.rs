@@ -1,8 +1,7 @@
 //! Dual-lane service contract tests (NativeAbi zero-serialization + multi-codec Portable).
 
 use cordis_core::service::{
-    ExecutorLocalLookupError, PortableContract, PortableServiceError,
-    ServiceName,
+    ExecutorLocalLookupError, PortableContract, PortableServiceError, ServiceName,
 };
 use cordis_core::{Context, Plugin, PreparedPlugin};
 use cordis_executor::{
@@ -42,9 +41,13 @@ impl ForeignInstance for CaptureInstance {
     type Error = Infallible;
 
     fn activate(&mut self, context: ForeignContext) -> ExecutorFuture<'_, Result<(), Infallible>> {
-        assert!(context.bind_portable_execution_domain(
-            cordis_core::__internal::PortableExecutionDomain::reentrant()
-        ));
+        assert!(
+            context
+                .bind_portable_execution_domain(
+                    cordis_core::__internal::PortableExecutionDomain::reentrant()
+                )
+                .is_ok()
+        );
         self.0.0.lock().push(context);
         Box::pin(async { Ok(()) })
     }
@@ -54,7 +57,14 @@ impl ForeignInstance for CaptureInstance {
     }
 }
 
-async fn spawn_pair(root: &Context) -> (cordis_core::FiberHandle, ForeignContext, cordis_core::FiberHandle, ForeignContext) {
+async fn spawn_pair(
+    root: &Context,
+) -> (
+    cordis_core::FiberHandle,
+    ForeignContext,
+    cordis_core::FiberHandle,
+    ForeignContext,
+) {
     let captures = Arc::new(Captures::default());
     let mut handles = Vec::new();
     for name in ["provider", "consumer"] {
@@ -69,7 +79,12 @@ async fn spawn_pair(root: &Context) -> (cordis_core::FiberHandle, ForeignContext
     let contexts = captures.0.lock().clone();
     let consumer_handle = handles.pop().unwrap();
     let provider_handle = handles.pop().unwrap();
-    (provider_handle, contexts[0].clone(), consumer_handle, contexts[1].clone())
+    (
+        provider_handle,
+        contexts[0].clone(),
+        consumer_handle,
+        contexts[1].clone(),
+    )
 }
 
 struct ZeroCopyCounter {
@@ -83,7 +98,8 @@ impl ZeroCopyCounter {
 }
 
 #[tokio::test]
-async fn native_abi_lane_transfers_zero_serialization_endpoint_and_enforces_contract_and_staleness() {
+async fn native_abi_lane_transfers_zero_serialization_endpoint_and_enforces_contract_and_staleness()
+{
     let root = Context::new();
     let (provider_handle, provider_ctx, consumer_handle, consumer_ctx) = spawn_pair(&root).await;
     let table = Arc::new(NativeAbiTable::new());
@@ -109,14 +125,21 @@ async fn native_abi_lane_transfers_zero_serialization_endpoint_and_enforces_cont
         hits: AtomicUsize::new(0),
     });
     let _pub = table
-        .provide(&provider_ctx, service_name.clone(), &contract, Arc::clone(&endpoint))
+        .provide(
+            &provider_ctx,
+            service_name.clone(),
+            &contract,
+            Arc::clone(&endpoint),
+        )
         .unwrap();
     assert_eq!(table.len(), 1);
 
     // Wrong layout hash fails deterministically before dereferencing any endpoint.
     assert!(matches!(
         table.try_get::<ZeroCopyCounter>(&consumer_ctx, &service_name, &wrong_layout),
-        Err(NativeAbiError::Lookup(ExecutorLocalLookupError::ContractMismatch { .. }))
+        Err(NativeAbiError::Lookup(
+            ExecutorLocalLookupError::ContractMismatch { .. }
+        ))
     ));
 
     // Exact contract yields the exact Arc pointer (zero serialization, ptr_eq).
@@ -132,7 +155,9 @@ async fn native_abi_lane_transfers_zero_serialization_endpoint_and_enforces_cont
     assert!(table.is_empty());
     assert!(matches!(
         resolved.get(),
-        Err(NativeAbiError::Lookup(ExecutorLocalLookupError::StaleOccurrence { .. }))
+        Err(NativeAbiError::Lookup(
+            ExecutorLocalLookupError::StaleOccurrence { .. }
+        ))
     ));
 
     consumer_handle.dispose().await.unwrap();
@@ -179,7 +204,10 @@ async fn portable_lane_negotiates_highest_priority_codec_and_falls_back_cleanly(
     .await
     .unwrap();
     assert_eq!(rust_client.codec(), CodecId::Rkyv);
-    let out = rust_client.call("echo", b"hello-rkyv".to_vec()).await.unwrap();
+    let out = rust_client
+        .call("echo", b"hello-rkyv".to_vec())
+        .await
+        .unwrap();
     assert_eq!(out, b"hello-rkyv");
 
     // Polyglot consumer supports [cbor, json] -> negotiates cbor.
@@ -192,7 +220,10 @@ async fn portable_lane_negotiates_highest_priority_codec_and_falls_back_cleanly(
     .await
     .unwrap();
     assert_eq!(polyglot_client.codec(), CodecId::Cbor);
-    let out = polyglot_client.call("echo", b"hello-cbor".to_vec()).await.unwrap();
+    let out = polyglot_client
+        .call("echo", b"hello-cbor".to_vec())
+        .await
+        .unwrap();
     assert_eq!(out, b"hello-cbor");
 
     assert_eq!(guest_calls.load(Ordering::SeqCst), 2);
@@ -203,11 +234,13 @@ async fn portable_lane_negotiates_highest_priority_codec_and_falls_back_cleanly(
 }
 
 #[tokio::test]
-async fn portable_lane_rejects_contract_mismatch_unsupported_codec_and_stale_provider_before_guest() {
+async fn portable_lane_rejects_contract_mismatch_unsupported_codec_and_stale_provider_before_guest()
+{
     let root = Context::new();
     let (provider_handle, provider_ctx, consumer_handle, consumer_ctx) = spawn_pair(&root).await;
     let service_name = ServiceName::new("cordis.test.portable.strict");
-    let contract = PortableContract::new("cordis.test", "dual", "strict", "1.0.0", [21; 32]).unwrap();
+    let contract =
+        PortableContract::new("cordis.test", "dual", "strict", "1.0.0", [21; 32]).unwrap();
     let wrong_contract =
         PortableContract::new("cordis.test", "dual", "strict", "1.0.0", [22; 32]).unwrap();
     let guest_calls = Arc::new(AtomicUsize::new(0));
@@ -233,14 +266,30 @@ async fn portable_lane_rejects_contract_mismatch_unsupported_codec_and_stale_pro
 
     // 1. Contract mismatch rejected by core before any codec handshake or guest call.
     assert!(matches!(
-        bind_codec_service(&consumer_ctx, &service_name, &wrong_contract, &CodecSet::polyglot_default()).await,
-        Err(CodecServiceError::Service(PortableServiceError::ContractMismatch { .. }))
+        bind_codec_service(
+            &consumer_ctx,
+            &service_name,
+            &wrong_contract,
+            &CodecSet::polyglot_default()
+        )
+        .await,
+        Err(CodecServiceError::Service(
+            PortableServiceError::ContractMismatch { .. }
+        ))
     ));
 
     // 2. Disjoint codec set fails at bind time without invoking guest logic.
     assert!(matches!(
-        bind_codec_service(&consumer_ctx, &service_name, &contract, &CodecSet::new([CodecId::Rkyv])).await,
-        Err(CodecServiceError::Negotiation(CodecNegotiationError::NoCommonCodec { .. }))
+        bind_codec_service(
+            &consumer_ctx,
+            &service_name,
+            &contract,
+            &CodecSet::new([CodecId::Rkyv])
+        )
+        .await,
+        Err(CodecServiceError::Negotiation(
+            CodecNegotiationError::NoCommonCodec { .. }
+        ))
     ));
     assert_eq!(guest_calls.load(Ordering::SeqCst), 0);
 
@@ -264,7 +313,9 @@ async fn portable_lane_rejects_contract_mismatch_unsupported_codec_and_stale_pro
     provider_handle.dispose().await.unwrap();
     assert!(matches!(
         client.call("run", vec![]).await,
-        Err(CodecServiceError::Service(PortableServiceError::StaleOccurrence { .. }))
+        Err(CodecServiceError::Service(
+            PortableServiceError::StaleOccurrence { .. }
+        ))
     ));
     assert_eq!(guest_calls.load(Ordering::SeqCst), 0);
 

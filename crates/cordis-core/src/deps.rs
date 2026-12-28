@@ -6,13 +6,28 @@
 //! incomplete, callers fall back to scanning resident Fibers; index order,
 //! allocation, and history never participate in diagnostics or target equality.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 
 use crate::context::RealmKey;
 use crate::fiber::{Fiber, FiberId};
+
+#[derive(Clone, PartialEq, Eq)]
+struct OrderedFiberId(FiberId);
+
+impl PartialOrd for OrderedFiberId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrderedFiberId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.sort_key().cmp(&other.0.sort_key())
+    }
+}
 
 /// Optional reverse projection beside the authoritative Service store and
 /// Fiber-owned exact edges. A missing/incomplete projection changes cost only.
@@ -22,14 +37,9 @@ pub(crate) struct DependencyIndex {
 
 struct IndexState {
     /// resolved edge → the fibers declaring it. Ordering is nonsemantic.
-    reverse: HashMap<(String, RealmKey), Vec<Dependent>>,
+    reverse: HashMap<(String, RealmKey), BTreeMap<OrderedFiberId, Weak<Fiber>>>,
     /// Whether this projection is known complete. False means callers must scan authority.
     complete: bool,
-}
-
-struct Dependent {
-    id: FiberId,
-    fiber: Weak<Fiber>,
 }
 
 impl Default for DependencyIndex {
@@ -55,7 +65,7 @@ impl DependencyIndex {
     /// the attach-vs-dispose race between registry membership and this
     /// line) is skipped: its edges have no observer left to serve.
     pub(crate) fn register(&self, fiber: &Arc<Fiber>) {
-        let id = fiber.id().clone();
+        let id = OrderedFiberId(fiber.id().clone());
         let mut state = self.state.lock();
         if !state.complete {
             return;
@@ -74,10 +84,7 @@ impl DependencyIndex {
                 .reverse
                 .entry((edge.service.clone(), edge.realm))
                 .or_default()
-                .push(Dependent {
-                    id: id.clone(),
-                    fiber: Arc::downgrade(fiber),
-                });
+                .insert(id.clone(), Arc::downgrade(fiber));
         }
     }
 
@@ -86,13 +93,13 @@ impl DependencyIndex {
     /// (never registered,
     /// or a race-lost register after dispose) is a no-op.
     pub(crate) fn unregister(&self, fiber: &Fiber) {
-        let id = fiber.id();
+        let id = OrderedFiberId(fiber.id().clone());
         let mut state = self.state.lock();
         for edge in fiber.dependency_edges().iter() {
             let key = (edge.service.clone(), edge.realm);
-            if let Some(list) = state.reverse.get_mut(&key) {
-                list.retain(|d| d.id != *id);
-                if list.is_empty() {
+            if let Some(map) = state.reverse.get_mut(&key) {
+                map.remove(&id);
+                if map.is_empty() {
                     state.reverse.remove(&key);
                 }
             }
@@ -101,7 +108,9 @@ impl DependencyIndex {
 
     /// Replace the authoritative edges and their reverse projection while
     /// fan-out readers are excluded from the index.
+    #[cfg(feature = "internal-api")]
     pub(crate) fn replace(&self, fiber: &Arc<Fiber>, next: Arc<[crate::fiber::DependencyEdge]>) {
+        let id = OrderedFiberId(fiber.id().clone());
         let mut state = self.state.lock();
         let previous = fiber.swap_dependency_edges(next.clone());
         if !state.complete {
@@ -109,9 +118,9 @@ impl DependencyIndex {
         }
         for edge in previous.iter() {
             let key = (edge.service.clone(), edge.realm);
-            if let Some(list) = state.reverse.get_mut(&key) {
-                list.retain(|dependent| dependent.id != *fiber.id());
-                if list.is_empty() {
+            if let Some(map) = state.reverse.get_mut(&key) {
+                map.remove(&id);
+                if map.is_empty() {
                     state.reverse.remove(&key);
                 }
             }
@@ -122,10 +131,7 @@ impl DependencyIndex {
                     .reverse
                     .entry((edge.service.clone(), edge.realm))
                     .or_default()
-                    .push(Dependent {
-                        id: fiber.id().clone(),
-                        fiber: Arc::downgrade(fiber),
-                    });
+                    .insert(id.clone(), Arc::downgrade(fiber));
             }
         }
     }
@@ -152,25 +158,28 @@ impl DependencyIndex {
             }
             let mut emptied = Vec::new();
             for edge in edges {
-                let Some(list) = state.reverse.get_mut(edge) else {
+                let Some(map) = state.reverse.get_mut(edge) else {
                     continue;
                 };
-                let mut retained = Vec::with_capacity(list.len());
-                for dependent in std::mem::take(list) {
-                    if let Some(fiber) = dependent.fiber.upgrade() {
-                        upgraded.push((dependent.id.clone(), fiber));
-                        retained.push(dependent);
+                let mut dead = Vec::new();
+                for (id, weak) in map.iter() {
+                    if let Some(fiber) = weak.upgrade() {
+                        upgraded.push((id.0.clone(), fiber));
+                    } else {
+                        dead.push(id.clone());
                     }
-                    // A rejected `dependent` contains only FiberId + Weak; its
-                    // in-section drop cannot execute user code.
                 }
-                *list = retained;
-                if list.is_empty() {
+                for id in dead {
+                    // A rejected entry contains only OrderedFiberId + Weak; its
+                    // in-section drop cannot execute user code.
+                    map.remove(&id);
+                }
+                if map.is_empty() {
                     emptied.push(edge.clone());
                 }
             }
             for edge in emptied {
-                // The dropped list contains no entries. Removing the map row
+                // The dropped map contains no entries. Removing the map row
                 // cannot execute user code inside the section.
                 state.reverse.remove(&edge);
             }
@@ -195,16 +204,15 @@ impl DependencyIndex {
 
     #[cfg(test)]
     pub(crate) fn rebuild_for_test(&self, fibers: &[Arc<Fiber>]) {
-        let mut reverse: HashMap<(String, RealmKey), Vec<Dependent>> = HashMap::new();
+        let mut reverse: HashMap<(String, RealmKey), BTreeMap<OrderedFiberId, Weak<Fiber>>> =
+            HashMap::new();
         for fiber in fibers.iter().filter(|fiber| fiber.is_alive()) {
+            let id = OrderedFiberId(fiber.id().clone());
             for edge in fiber.dependency_edges().iter() {
                 reverse
                     .entry((edge.service.clone(), edge.realm))
                     .or_default()
-                    .push(Dependent {
-                        id: fiber.id().clone(),
-                        fiber: Arc::downgrade(fiber),
-                    });
+                    .insert(id.clone(), Arc::downgrade(fiber));
             }
         }
         let mut state = self.state.lock();
@@ -304,6 +312,113 @@ mod tests {
                 .dependents_of(&[("svc".to_owned(), RealmKey::DEFAULT)])
                 .unwrap()
                 .is_empty()
+        );
+        assert!(index.state.lock().reverse.is_empty());
+    }
+
+    #[test]
+    fn splitmix64_thousand_dependent_register_replace_unregister_parity_holds() {
+        use crate::test_harness::SplitMix64;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let services = ["svc.a", "svc.b", "svc.c", "svc.d", "svc.e", "svc.f"];
+        let index = DependencyIndex::new();
+        let mut rng = SplitMix64::new(0xDE95_1024_2026_0035);
+
+        let mut pool: Vec<(Arc<Fiber>, bool, Vec<usize>)> = Vec::with_capacity(1024);
+        let mut model: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+
+        for slot in 0..1024_usize {
+            let deg = rng.next_range(3) + 1;
+            let mut chosen = Vec::with_capacity(deg);
+            for _ in 0..deg {
+                let s = rng.next_range(services.len());
+                if !chosen.contains(&s) {
+                    chosen.push(s);
+                }
+            }
+            let edge_specs: Vec<(&str, RealmKey)> = chosen
+                .iter()
+                .map(|&s| (services[s], RealmKey::DEFAULT))
+                .collect();
+            let f = fiber("dep-member", &edge_specs);
+            index.register(&f);
+            for &s in &chosen {
+                model.entry(s).or_default().insert(slot);
+            }
+            pool.push((f, true, chosen));
+        }
+
+        for step in 0..600 {
+            let slot = rng.next_range(pool.len());
+            let action = rng.next_range(3);
+            match action {
+                0 if pool[slot].1 => {
+                    index.unregister(&pool[slot].0);
+                    for &s in &pool[slot].2 {
+                        model.get_mut(&s).unwrap().remove(&slot);
+                    }
+                    pool[slot].1 = false;
+                }
+                0 => {
+                    index.register(&pool[slot].0);
+                    for &s in &pool[slot].2 {
+                        model.entry(s).or_default().insert(slot);
+                    }
+                    pool[slot].1 = true;
+                }
+                #[cfg(feature = "internal-api")]
+                1 if pool[slot].1 => {
+                    let s_new = rng.next_range(services.len());
+                    let next_edges: Arc<[DependencyEdge]> = vec![DependencyEdge::new(
+                        services[s_new].to_owned(),
+                        RealmKey::DEFAULT,
+                    )]
+                    .into();
+                    index.replace(&pool[slot].0, next_edges);
+                    for &old_s in &pool[slot].2 {
+                        model.get_mut(&old_s).unwrap().remove(&slot);
+                    }
+                    model.entry(s_new).or_default().insert(slot);
+                    pool[slot].2 = vec![s_new];
+                }
+                _ => {
+                    if step % 25 == 0 {
+                        let q = rng.next_range(services.len());
+                        let query = [(services[q].to_owned(), RealmKey::DEFAULT)];
+                        let actual: BTreeSet<(u64, usize)> = index
+                            .dependents_of(&query)
+                            .unwrap()
+                            .into_iter()
+                            .map(|f| f.id().sort_key())
+                            .collect();
+                        let expected: BTreeSet<(u64, usize)> = model
+                            .get(&q)
+                            .into_iter()
+                            .flatten()
+                            .map(|&idx| pool[idx].0.id().sort_key())
+                            .collect();
+                        assert_eq!(
+                            actual, expected,
+                            "step {step}: dependents mismatch for {}",
+                            services[q]
+                        );
+                    }
+                }
+            }
+        }
+
+        for (slot, (f, registered, _)) in pool.iter().enumerate() {
+            if *registered {
+                index.unregister(f);
+                for set in model.values_mut() {
+                    set.remove(&slot);
+                }
+            }
+        }
+        assert!(
+            OrderedFiberId(pool[0].0.id().clone()) < OrderedFiberId(pool[1].0.id().clone()),
+            "OrderedFiberId PartialOrd must reflect monotonic FiberId creation sequence"
         );
         assert!(index.state.lock().reverse.is_empty());
     }

@@ -32,10 +32,10 @@ use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
 mod executor_local;
+#[cfg(not(feature = "internal-api"))]
+pub(crate) use executor_local::ServiceName;
 #[cfg(feature = "internal-api")]
 pub use executor_local::*;
-#[cfg(not(feature = "internal-api"))]
-pub(crate) use executor_local::{ExecutorLocalContract, ServiceName};
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
 mod portable_contract;
 #[cfg(feature = "experimental-foreign")]
@@ -292,15 +292,15 @@ mod publication;
 mod realm;
 mod slot;
 
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+use lanes::PortableAdmissionTarget;
+#[cfg(all(test, feature = "internal-api", feature = "experimental-foreign"))]
+use lanes::PortableInvocationRetirement;
 #[cfg(feature = "internal-api")]
 pub use lanes::*;
 pub use publication::*;
 pub use realm::*;
 pub(crate) use slot::*;
-#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
-use lanes::PortableAdmissionTarget;
-#[cfg(all(test, feature = "internal-api", feature = "experimental-foreign"))]
-use lanes::PortableInvocationRetirement;
 
 #[cfg(test)]
 mod semantic_commit_tests;
@@ -308,6 +308,90 @@ mod semantic_commit_tests;
 #[cfg(all(test, feature = "internal-api", feature = "experimental-foreign"))]
 pub(crate) mod portable_admission_tests;
 
+#[cfg(feature = "internal-api")]
+#[derive(Default)]
+pub(crate) struct DrainWaitGraph(
+    parking_lot::Mutex<HashMap<usize, std::collections::BTreeMap<usize, usize>>>,
+);
+
+#[cfg(feature = "internal-api")]
+pub(crate) struct DrainWaitGuard<'a> {
+    graph: &'a DrainWaitGraph,
+    owner_ptr: usize,
+    dep_ptr: usize,
+}
+
+#[cfg(feature = "internal-api")]
+impl Drop for DrainWaitGuard<'_> {
+    fn drop(&mut self) {
+        let mut adj = self.graph.0.lock();
+        let targets = adj
+            .get_mut(&self.owner_ptr)
+            .expect("DrainWaitGuard owns one origin bucket");
+        let count = targets
+            .get_mut(&self.dep_ptr)
+            .expect("DrainWaitGuard owns one edge refcount");
+        *count = count
+            .checked_sub(1)
+            .expect("DrainWaitGraph edge reference count underflow");
+        if *count == 0 {
+            targets.remove(&self.dep_ptr);
+        }
+        if targets.is_empty() {
+            adj.remove(&self.owner_ptr);
+        }
+    }
+}
+
+#[cfg(feature = "internal-api")]
+impl DrainWaitGraph {
+    pub(crate) fn try_acquire(
+        &self,
+        owner_ptr: usize,
+        dep_ptr: usize,
+    ) -> Option<DrainWaitGuard<'_>> {
+        if owner_ptr == dep_ptr {
+            return None;
+        }
+        let mut adj = self.0.lock();
+        if Self::reaches(&adj, dep_ptr, owner_ptr) {
+            return None;
+        }
+        let count = adj
+            .entry(owner_ptr)
+            .or_default()
+            .entry(dep_ptr)
+            .or_insert(0);
+        *count = count
+            .checked_add(1)
+            .expect("DrainWaitGraph edge reference count overflow");
+        Some(DrainWaitGuard {
+            graph: self,
+            owner_ptr,
+            dep_ptr,
+        })
+    }
+
+    fn reaches(
+        adj: &HashMap<usize, std::collections::BTreeMap<usize, usize>>,
+        from: usize,
+        target: usize,
+    ) -> bool {
+        let mut stack = vec![from];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(node) = stack.pop() {
+            if node == target {
+                return true;
+            }
+            if visited.insert(node)
+                && let Some(neighbors) = adj.get(&node)
+            {
+                stack.extend(neighbors.keys().copied());
+            }
+        }
+        false
+    }
+}
 
 #[cfg(feature = "internal-api")]
 pub(crate) async fn await_dependents_acyclic(
@@ -315,41 +399,198 @@ pub(crate) async fn await_dependents_acyclic(
     owner: &std::sync::Arc<crate::fiber::Fiber>,
     edges: &[(String, crate::context::RealmKey)],
 ) {
-    struct DrainWaitGuard<'a> {
-        root: &'a crate::context::Root,
-        owner_ptr: usize,
-    }
-    impl Drop for DrainWaitGuard<'_> {
-        fn drop(&mut self) {
-            self.root.service_drain_waits.lock().remove(&self.owner_ptr);
-        }
-    }
     let owner_ptr = std::sync::Arc::as_ptr(owner) as usize;
     for dependent in root.dependents_for_edges(edges) {
         if std::sync::Arc::ptr_eq(owner, &dependent) {
             continue;
         }
         let dep_ptr = std::sync::Arc::as_ptr(&dependent) as usize;
-        let would_cycle = {
-            let mut waits = root.service_drain_waits.lock();
-            let mut cursor = Some(dep_ptr);
-            let mut cycle = false;
-            while let Some(node) = cursor {
-                if node == owner_ptr {
-                    cycle = true;
-                    break;
-                }
-                cursor = waits.get(&node).copied();
-            }
-            if !cycle {
-                waits.insert(owner_ptr, dep_ptr);
-            }
-            cycle
-        };
-        if would_cycle {
+        let Some(_guard) = root.service_drain_waits.try_acquire(owner_ptr, dep_ptr) else {
             continue;
-        }
-        let _guard = DrainWaitGuard { root, owner_ptr };
+        };
         let _ = crate::fiber::FiberHandle::new(dependent).ready().await;
+    }
+}
+
+#[cfg(all(test, feature = "internal-api"))]
+mod drain_wait_graph_tests {
+    use super::DrainWaitGraph;
+
+    #[test]
+    fn drain_wait_graph_admits_diamond_dag_tracks_parallel_refcounts_and_rejects_cycles() {
+        let graph = DrainWaitGraph::default();
+        assert!(
+            graph.try_acquire(10, 10).is_none(),
+            "self-wait must fail closed"
+        );
+
+        let ab_first = graph.try_acquire(1, 2).expect("1 -> 2");
+        let ab_second = graph.try_acquire(1, 2).expect("1 -> 2 parallel edge");
+        let _ac = graph.try_acquire(1, 3).expect("1 -> 3");
+        let _bd = graph.try_acquire(2, 4).expect("2 -> 4");
+        let _cd = graph.try_acquire(3, 4).expect("3 -> 4 diamond join");
+
+        assert!(graph.try_acquire(2, 1).is_none(), "2 -> 1 closes 2-cycle");
+        assert!(
+            graph.try_acquire(4, 1).is_none(),
+            "4 -> 1 closes 3-hop cycle"
+        );
+
+        drop(ab_first);
+        assert!(
+            graph.try_acquire(2, 1).is_none(),
+            "dropping one parallel edge must preserve sibling edge"
+        );
+        drop(ab_second);
+        assert!(
+            graph.try_acquire(4, 1).is_none(),
+            "path 1 -> 3 -> 4 remains active"
+        );
+        let ba = graph.try_acquire(2, 1).expect("2 -> 1 now acyclic");
+        drop(ba);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_harness::{self as harness, cordis_test};
+
+    #[cfg(not(target_family = "wasm"))]
+    cordis_test! {
+        async fn await_dependents_acyclic_holds_provider_teardown_until_dependent_settles() {
+            use crate::service::{Service, ServicePublication};
+            use crate::{Context, FiberState, InjectSpec, Plugin, PreparedPlugin};
+            use parking_lot::Mutex;
+            use std::convert::Infallible;
+            use std::sync::Arc;
+            use tokio::sync::Notify;
+
+            struct DrainSvc;
+            impl Service for DrainSvc {
+                const NAME: &'static str = "test.local.drain";
+            }
+
+            struct LocalProvider {
+                pub_slot: Arc<Mutex<Option<ServicePublication<DrainSvc>>>>,
+            }
+            impl Plugin for LocalProvider {
+                type Config = ();
+                type Input = ();
+                type PrepareError = Infallible;
+                type ApplyError = Infallible;
+
+                fn prepare(&self, (): ()) -> Result<(), Infallible> {
+                    Ok(())
+                }
+
+                async fn apply(&self, ctx: Context, (): &()) -> Result<(), Infallible> {
+                    let pub_handle = ctx.provide(Arc::new(DrainSvc)).unwrap();
+                    *self.pub_slot.lock() = Some(pub_handle);
+                    Ok(())
+                }
+            }
+
+            struct SlowConsumer {
+                entered_cleanup: Arc<Notify>,
+                release_cleanup: Arc<Notify>,
+            }
+            impl Plugin for SlowConsumer {
+                type Config = ();
+                type Input = ();
+                type PrepareError = Infallible;
+                type ApplyError = Infallible;
+
+                fn inject(&self) -> InjectSpec {
+                    InjectSpec::none().require(DrainSvc::NAME)
+                }
+
+                fn prepare(&self, (): ()) -> Result<(), Infallible> {
+                    Ok(())
+                }
+
+                async fn apply(&self, ctx: Context, (): &()) -> Result<(), Infallible> {
+                    let entered = Arc::clone(&self.entered_cleanup);
+                    let release = Arc::clone(&self.release_cleanup);
+                    ctx.effect(move || async move {
+                        entered.notify_one();
+                        release.notified().await;
+                    })
+                    .unwrap();
+                    Ok(())
+                }
+            }
+
+            let root = Context::new();
+            let pub_slot = Arc::new(Mutex::new(None));
+            let entered_cleanup = Arc::new(Notify::new());
+            let release_cleanup = Arc::new(Notify::new());
+
+            let provider = root
+                .spawn(PreparedPlugin::from_input(
+                    LocalProvider {
+                        pub_slot: Arc::clone(&pub_slot),
+                    },
+                    (),
+                ))
+                .await
+                .unwrap();
+            let consumer = root
+                .spawn(PreparedPlugin::from_input(
+                    SlowConsumer {
+                        entered_cleanup: Arc::clone(&entered_cleanup),
+                        release_cleanup: Arc::clone(&release_cleanup),
+                    },
+                    (),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(consumer.ready().await.unwrap(), FiberState::Active);
+
+            let provider_fiber = Arc::clone(&provider.fiber);
+            let consumer_fiber = Arc::clone(&consumer.fiber);
+            let owner_ptr = Arc::as_ptr(&provider_fiber) as usize;
+            let dep_ptr = Arc::as_ptr(&consumer_fiber) as usize;
+
+            let entered_wait = entered_cleanup.notified();
+            tokio::pin!(entered_wait);
+            entered_wait.as_mut().enable();
+            pub_slot.lock().take().unwrap().remove().unwrap();
+            entered_wait.await;
+
+            let edges = [(
+                DrainSvc::NAME.to_owned(),
+                crate::context::RealmKey::DEFAULT,
+            )];
+            super::await_dependents_acyclic(&root.root, &consumer_fiber, &edges).await;
+
+            let mut wait_dep = Box::pin(super::await_dependents_acyclic(
+                &root.root,
+                &provider_fiber,
+                &edges,
+            ));
+            assert!(
+                futures::poll!(wait_dep.as_mut()).is_pending(),
+                "await_dependents_acyclic must wait while dependent fiber is settling"
+            );
+            assert!(
+                root.root
+                    .service_drain_waits
+                    .try_acquire(dep_ptr, owner_ptr)
+                    .is_none(),
+                "active drain wait edge must reject reverse cycle dep -> owner"
+            );
+            super::await_dependents_acyclic(&root.root, &consumer_fiber, &edges).await;
+
+            release_cleanup.notify_one();
+            wait_dep.await;
+            assert_eq!(consumer.ready().await.unwrap(), FiberState::Pending);
+            assert!(
+                root.root
+                    .service_drain_waits
+                    .try_acquire(dep_ptr, owner_ptr)
+                    .is_some(),
+                "settled drain wait must release DrainWaitGuard"
+            );
+            consumer.dispose().await.unwrap();
+            provider.dispose().await.unwrap();
+        }
     }
 }

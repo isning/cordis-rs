@@ -59,7 +59,7 @@ pub async fn run() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     }
     .await;
-    let disposal = root.dispose_fiber_graph().await;
+    let disposal = cordis_core::__internal::dispose_fiber_graph(&root).await;
     let shutdown = executor.shutdown().await;
     run?;
     disposal?;

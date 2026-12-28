@@ -96,7 +96,7 @@ pub(crate) struct Root {
     /// Unforgeable membership identity shared by every realm from this Runtime.
     pub(crate) realm_membership: Arc<crate::service::RealmMembership>,
     #[cfg(feature = "internal-api")]
-    pub(crate) service_drain_waits: parking_lot::Mutex<HashMap<usize, usize>>,
+    pub(crate) service_drain_waits: crate::service::DrainWaitGraph,
     /// Opaque Runtime membership carried by public Event Scope capabilities.
     pub(crate) scope_membership: Arc<ScopeMembership>,
     /// The runtime's id space.
@@ -362,11 +362,12 @@ impl ForeignContextCapability {
     pub fn bind_portable_execution_domain(
         &self,
         domain: crate::service::PortableExecutionDomain,
-    ) -> bool {
+    ) -> Result<(), crate::capability::PortableCapabilityError> {
         self.0
             .fiber
             .upgrade()
-            .is_some_and(|fiber| fiber.bind_portable_execution_domain(&self.0.generation, domain))
+            .ok_or(crate::capability::PortableCapabilityError::StaleGeneration)?
+            .bind_portable_execution_domain(&self.0.generation, domain)
     }
 
     /// Initialize native execution or verify an existing reentrant binding.
@@ -670,9 +671,8 @@ impl<'a> GenerationContext<'a> {
     ) -> Result<crate::event::ListenerRegistration, crate::event::ListenerRegistrationError>
     where
         F: Fn(Context, &str, crate::event::OpaqueWirePayload) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<
-                Output = Result<Option<crate::event::OpaqueWirePayload>, Err>,
-            > + Send
+        Fut: std::future::Future<Output = Result<Option<crate::event::OpaqueWirePayload>, Err>>
+            + Send
             + 'static,
         Err: std::error::Error + 'static,
     {
@@ -842,23 +842,9 @@ impl<'a> GenerationContext<'a> {
             .named_listener_is_registered::<E>(event, listener, &self.generation)
     }
 
-    /// Deliver a runtime-named notification through this exact generation.
-    #[cfg(feature = "experimental-foreign")]
-    pub async fn emit_named<E>(
-        &self,
-        event: String,
-        args: E::Args,
-    ) -> Result<Result<(), crate::event::DispatchError>, StaleForeignGeneration>
-    where
-        E: crate::event::Event,
-        E::Args: Clone,
-    {
-        self.emit_named_filtered::<E>(event, args, None).await
-    }
-
     /// Deliver a notification in the order selected by foreign receiver routing.
     #[cfg(feature = "experimental-foreign")]
-    pub async fn emit_named_filtered<E>(
+    pub async fn emit_named<E>(
         &self,
         event: String,
         args: E::Args,
@@ -870,57 +856,6 @@ impl<'a> GenerationContext<'a> {
     {
         self.context
             .emit_named_in_generation::<E>(event, args, selected, &self.generation)
-            .await
-    }
-
-    /// Query one runtime-named Event through this exact generation.
-    #[cfg(feature = "experimental-foreign")]
-    pub async fn query_named<E>(
-        &self,
-        event: String,
-        routing: crate::event::Routing,
-        args: E::Args,
-    ) -> Result<
-        Result<crate::event::QueryOutcome<E::Output>, crate::event::DispatchError>,
-        StaleForeignGeneration,
-    >
-    where
-        E: crate::event::Event,
-        E::Args: Clone,
-    {
-        self.context
-            .query_in_generation::<E>(
-                crate::events::EventName::foreign::<E>(event),
-                routing,
-                args,
-                &self.generation,
-            )
-            .await
-    }
-
-    /// Run one runtime-named waterfall through this exact generation.
-    #[cfg(feature = "experimental-foreign")]
-    pub async fn waterfall_named<E, F, Fut, Err>(
-        &self,
-        event: String,
-        routing: crate::event::Routing,
-        args: E::Args,
-        tail: F,
-    ) -> Result<Result<E::Output, crate::event::DispatchError>, StaleForeignGeneration>
-    where
-        E: crate::event::Event,
-        F: FnOnce(E::Args) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<E::Output, Err>> + Send + 'static,
-        Err: Error + 'static,
-    {
-        self.context
-            .waterfall_in_generation::<E, F, Fut, Err>(
-                crate::events::EventName::foreign::<E>(event),
-                routing,
-                args,
-                tail,
-                &self.generation,
-            )
             .await
     }
 
@@ -1015,12 +950,6 @@ impl<'a> GenerationContext<'a> {
             scope: Some(ScopeNode::derive(self.capability.0.scope.as_ref())),
             intercept: self.capability.0.intercept.clone(),
         }))
-    }
-
-    /// Project this exact generation's Event scope for routed dispatch.
-    #[cfg(feature = "experimental-foreign")]
-    pub fn event_scope(&self) -> crate::event::Scope {
-        self.scope()
     }
 
     /// Capture one exact-generation portable Event registration snapshot.
@@ -1185,7 +1114,7 @@ impl Context {
             logger: Arc::new(crate::logger::LoggerService::new()),
             realm_membership: Arc::new(crate::service::RealmMembership::new()),
             #[cfg(feature = "internal-api")]
-            service_drain_waits: parking_lot::Mutex::new(HashMap::new()),
+            service_drain_waits: crate::service::DrainWaitGraph::default(),
             scope_membership: Arc::new(ScopeMembership),
             sn,
             root_fiber,
@@ -1262,15 +1191,18 @@ impl Context {
             .snapshot_occurrences()
             .into_iter()
             .map(|record| ServiceSnapshot {
-                id: crate::observation::ServicePublicationId(record.id),
-                service: record.service,
-                realm: crate::ServiceRealm::new(self.root.realm_membership.clone(), record.realm),
-                provider: record.provider,
-                visible: record.visible,
-                #[cfg(feature = "experimental-foreign")]
-                portable: record.portable,
-                #[cfg(not(feature = "experimental-foreign"))]
-                portable: (),
+                inner: crate::observation::ServiceSnapshotInner {
+                    id: crate::observation::ServicePublicationId(record.id),
+                    service: record.service,
+                    realm: crate::ServiceRealm::new(
+                        self.root.realm_membership.clone(),
+                        record.realm,
+                    ),
+                    provider: record.provider,
+                    visible: record.visible,
+                    #[cfg(feature = "experimental-foreign")]
+                    portable: record.portable,
+                },
             })
             .collect();
 

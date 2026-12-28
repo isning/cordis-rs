@@ -7,7 +7,6 @@
 
 use crate::Context;
 use crate::effect::BoxFuture;
-use futures::FutureExt;
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -46,6 +45,7 @@ impl ConfiguredLayer {
 pub(crate) struct InjectEntry {
     pub(crate) name: String,
     pub(crate) configured: Option<ConfiguredLayer>,
+    #[cfg(feature = "internal-api")]
     pub(crate) executor_local_contract: Option<crate::service::ExecutorLocalContract>,
 }
 
@@ -86,6 +86,7 @@ impl InjectSpec {
             InjectEntry {
                 name,
                 configured: None,
+                #[cfg(feature = "internal-api")]
                 executor_local_contract: None,
             },
         );
@@ -120,6 +121,7 @@ impl InjectSpec {
             InjectEntry {
                 name,
                 configured: Some(ConfiguredLayer::new::<S, _>(layer)),
+                #[cfg(feature = "internal-api")]
                 executor_local_contract: None,
             },
         );
@@ -387,243 +389,261 @@ pub struct PreparedPlugin {
     pub(crate) inject: InjectSpec,
     pub(crate) contract: TypeId,
     pub(crate) registry_key: crate::registry::PluginKey,
+    #[cfg(any(test, feature = "internal-api"))]
     pub(crate) runtime_domain_shutdown: Option<RuntimeDomainShutdown>,
 }
 
-/// One executor/domain shutdown transaction retained by Loader outcomes.
-#[doc(hidden)]
-#[derive(Clone)]
-pub struct RuntimeDomainShutdown {
-    identity: RuntimeDomainIdentity,
-    state: Arc<RuntimeDomainState>,
-}
+#[cfg(any(test, feature = "internal-api"))]
+mod domain {
+    use crate::effect::BoxFuture;
+    use futures::FutureExt;
+    use std::sync::Arc;
 
-struct RuntimeDomainState {
-    runtime: parking_lot::Mutex<Option<Arc<crate::runtime::RuntimeBinding>>>,
-    membership: parking_lot::Mutex<RuntimeDomainMembership>,
-    shutdown: Arc<dyn Fn() -> BoxFuture<Result<(), String>> + Send + Sync>,
-    revision: tokio::sync::watch::Sender<u64>,
-}
-
-struct RuntimeDomainMembership {
-    members: usize,
-    retirement_requested: bool,
-    phase: RuntimeDomainPhase,
-}
-
-enum RuntimeDomainPhase {
-    Open,
-    ShuttingDown,
-    Closed(RuntimeDomainRetirement),
-}
-
-pub(crate) struct RuntimeDomainMemberLease {
-    state: Option<Arc<RuntimeDomainState>>,
-}
-
-impl Drop for RuntimeDomainMemberLease {
-    fn drop(&mut self) {
-        if let Some(state) = self.state.take() {
-            state.release_member();
-        }
+    /// One executor/domain shutdown transaction retained by Loader outcomes.
+    #[doc(hidden)]
+    #[derive(Clone)]
+    pub struct RuntimeDomainShutdown {
+        identity: RuntimeDomainIdentity,
+        state: Arc<RuntimeDomainState>,
     }
-}
 
-impl RuntimeDomainMemberLease {
-    pub(crate) async fn release(mut self) {
-        let Some(state) = self.state.take() else {
-            return;
-        };
-        if state.release_member() {
-            state.wait_closed().await;
-        }
+    struct RuntimeDomainState {
+        runtime: parking_lot::Mutex<Option<Arc<crate::runtime::RuntimeBinding>>>,
+        membership: parking_lot::Mutex<RuntimeDomainMembership>,
+        shutdown: Arc<dyn Fn() -> BoxFuture<Result<(), String>> + Send + Sync>,
+        closed: tokio::sync::watch::Sender<bool>,
     }
-}
 
-/// Result of requesting retirement for one shared executor domain.
-#[doc(hidden)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RuntimeDomainRetirement {
-    /// This request retired the final member and shut the domain down.
-    Shutdown,
-    /// Fibers outside this roster still own the domain.
-    Retained { members: usize },
-    /// The domain callback returned its original diagnostic.
-    Failed { diagnostic: String },
-    /// The domain callback panicked; the panic was contained and retained.
-    Panicked { diagnostic: String },
-}
+    struct RuntimeDomainMembership {
+        members: usize,
+        retirement_requested: bool,
+        phase: RuntimeDomainPhase,
+    }
 
-impl RuntimeDomainState {
-    fn release_member(self: &Arc<Self>) -> bool {
-        let start = {
-            let mut membership = self.membership.lock();
-            membership.members = membership
-                .members
-                .checked_sub(1)
-                .expect("runtime domain member lease is released exactly once");
-            if membership.members == 0
-                && membership.retirement_requested
-                && matches!(membership.phase, RuntimeDomainPhase::Open)
-            {
-                membership.phase = RuntimeDomainPhase::ShuttingDown;
-                true
-            } else {
-                false
+    enum RuntimeDomainPhase {
+        Open,
+        ShuttingDown,
+        Closed(RuntimeDomainRetirement),
+    }
+
+    pub(crate) struct RuntimeDomainMemberLease {
+        state: Option<Arc<RuntimeDomainState>>,
+    }
+
+    impl Drop for RuntimeDomainMemberLease {
+        fn drop(&mut self) {
+            if let Some(state) = self.state.take() {
+                state.release_member();
             }
-        };
-        if start {
-            Self::start_shutdown(Arc::clone(self));
         }
-        start
     }
 
-    async fn wait_closed(&self) -> RuntimeDomainRetirement {
-        let mut revision = self.revision.subscribe();
-        loop {
-            if let RuntimeDomainPhase::Closed(outcome) = &self.membership.lock().phase {
-                return outcome.clone();
+    impl RuntimeDomainMemberLease {
+        pub(crate) async fn release(mut self) {
+            let Some(state) = self.state.take() else {
+                return;
+            };
+            if state.release_member() {
+                state.wait_closed().await;
             }
-            revision
-                .changed()
-                .await
-                .expect("runtime domain completion retains its watch sender");
         }
     }
 
-    fn start_shutdown(state: Arc<Self>) {
-        let binding = state
-            .runtime
-            .lock()
-            .clone()
-            .unwrap_or_else(crate::runtime::RuntimeBinding::shared_unattached);
-        binding.spawn_completion(async move {
-            let callback =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (state.shutdown)()));
-            let outcome = match callback {
-                Ok(callback) => match std::panic::AssertUnwindSafe(callback).catch_unwind().await {
-                    Ok(Ok(())) => RuntimeDomainRetirement::Shutdown,
-                    Ok(Err(diagnostic)) => RuntimeDomainRetirement::Failed { diagnostic },
+    /// Result of requesting retirement for one shared executor domain.
+    #[doc(hidden)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum RuntimeDomainRetirement {
+        /// This request retired the final member and shut the domain down.
+        Shutdown,
+        /// Fibers outside this roster still own the domain.
+        Retained { members: usize },
+        /// The domain callback returned its original diagnostic.
+        Failed { diagnostic: String },
+        /// The domain callback panicked; the panic was contained and retained.
+        Panicked { diagnostic: String },
+    }
+
+    impl RuntimeDomainState {
+        fn release_member(self: &Arc<Self>) -> bool {
+            let start = {
+                let mut membership = self.membership.lock();
+                membership.members = membership
+                    .members
+                    .checked_sub(1)
+                    .expect("runtime domain member lease is released exactly once");
+                if membership.members == 0
+                    && membership.retirement_requested
+                    && matches!(membership.phase, RuntimeDomainPhase::Open)
+                {
+                    membership.phase = RuntimeDomainPhase::ShuttingDown;
+                    true
+                } else {
+                    false
+                }
+            };
+            if start {
+                Self::start_shutdown(Arc::clone(self));
+            }
+            start
+        }
+
+        async fn wait_closed(&self) -> RuntimeDomainRetirement {
+            let mut closed = self.closed.subscribe();
+            loop {
+                let _ = closed.borrow_and_update();
+                if let RuntimeDomainPhase::Closed(outcome) = &self.membership.lock().phase {
+                    return outcome.clone();
+                }
+                closed
+                    .changed()
+                    .await
+                    .expect("runtime domain completion retains its watch sender");
+            }
+        }
+
+        fn start_shutdown(state: Arc<Self>) {
+            let binding = state
+                .runtime
+                .lock()
+                .clone()
+                .unwrap_or_else(crate::runtime::RuntimeBinding::shared_unattached);
+            binding.spawn_completion(async move {
+                let callback =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (state.shutdown)()));
+                let outcome = match callback {
+                    Ok(callback) => {
+                        match std::panic::AssertUnwindSafe(callback).catch_unwind().await {
+                            Ok(Ok(())) => RuntimeDomainRetirement::Shutdown,
+                            Ok(Err(diagnostic)) => RuntimeDomainRetirement::Failed { diagnostic },
+                            Err(payload) => RuntimeDomainRetirement::Panicked {
+                                diagnostic: crate::contained::consume_panic_payload(
+                                    payload,
+                                    "non-string panic payload",
+                                ),
+                            },
+                        }
+                    }
                     Err(payload) => RuntimeDomainRetirement::Panicked {
                         diagnostic: crate::contained::consume_panic_payload(
                             payload,
                             "non-string panic payload",
                         ),
                     },
-                },
-                Err(payload) => RuntimeDomainRetirement::Panicked {
-                    diagnostic: crate::contained::consume_panic_payload(
-                        payload,
-                        "non-string panic payload",
-                    ),
-                },
-            };
-            state.membership.lock().phase = RuntimeDomainPhase::Closed(outcome);
-            let next = state.revision.borrow().checked_add(1).unwrap_or(u64::MAX);
-            state.revision.send_replace(next);
-        });
+                };
+                state.membership.lock().phase = RuntimeDomainPhase::Closed(outcome);
+                state.closed.send_replace(true);
+            });
+        }
     }
-}
 
 /// Opaque exact identity of one executor/runtime domain.
 #[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RuntimeDomainIdentity(usize);
 
-impl std::fmt::Debug for RuntimeDomainIdentity {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("RuntimeDomainIdentity(..)")
-    }
-}
-
-impl std::fmt::Debug for RuntimeDomainShutdown {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("RuntimeDomainShutdown")
-            .field("identity", &self.identity)
-            .finish_non_exhaustive()
-    }
-}
-
-impl RuntimeDomainShutdown {
-    pub(crate) fn bind_runtime(&self, runtime: Arc<crate::runtime::RuntimeBinding>) {
-        let mut slot = self.state.runtime.lock();
-        if slot.is_none() {
-            *slot = Some(runtime);
+    impl std::fmt::Debug for RuntimeDomainIdentity {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("RuntimeDomainIdentity(..)")
         }
     }
 
-    #[doc(hidden)]
-    pub fn new(
-        shutdown: impl Fn() -> BoxFuture<Result<(), String>> + Send + Sync + 'static,
-    ) -> Self {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT_IDENTITY: AtomicUsize = AtomicUsize::new(0);
-        let identity = crate::runtime::fetch_checked_add_one_usize(&NEXT_IDENTITY, Ordering::Relaxed)
-            .expect("runtime domain identity space exhausted");
-        let (revision, _receiver) = tokio::sync::watch::channel(0);
-        Self {
-            identity: RuntimeDomainIdentity(identity),
-            state: Arc::new(RuntimeDomainState {
-                runtime: parking_lot::Mutex::new(None),
-                membership: parking_lot::Mutex::new(RuntimeDomainMembership {
-                    members: 0,
-                    retirement_requested: false,
-                    phase: RuntimeDomainPhase::Open,
+    impl std::fmt::Debug for RuntimeDomainShutdown {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter
+                .debug_struct("RuntimeDomainShutdown")
+                .field("identity", &self.identity)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl RuntimeDomainShutdown {
+        pub(crate) fn bind_runtime(&self, runtime: Arc<crate::runtime::RuntimeBinding>) {
+            let mut slot = self.state.runtime.lock();
+            if slot.is_none() {
+                *slot = Some(runtime);
+            }
+        }
+
+        #[doc(hidden)]
+        pub fn new(
+            shutdown: impl Fn() -> BoxFuture<Result<(), String>> + Send + Sync + 'static,
+        ) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT_IDENTITY: AtomicUsize = AtomicUsize::new(0);
+            let identity =
+                crate::runtime::fetch_checked_add_one_usize(&NEXT_IDENTITY, Ordering::Relaxed)
+                    .expect("runtime domain identity space exhausted");
+            let (closed, _receiver) = tokio::sync::watch::channel(false);
+            Self {
+                identity: RuntimeDomainIdentity(identity),
+                state: Arc::new(RuntimeDomainState {
+                    runtime: parking_lot::Mutex::new(None),
+                    membership: parking_lot::Mutex::new(RuntimeDomainMembership {
+                        members: 0,
+                        retirement_requested: false,
+                        phase: RuntimeDomainPhase::Open,
+                    }),
+                    shutdown: Arc::new(shutdown),
+                    closed,
                 }),
-                shutdown: Arc::new(shutdown),
-                revision,
-            }),
+            }
         }
-    }
 
-    #[doc(hidden)]
-    pub fn identity(&self) -> RuntimeDomainIdentity {
-        self.identity
-    }
-
-    #[doc(hidden)]
-    pub(crate) fn acquire_member(&self) -> Option<RuntimeDomainMemberLease> {
-        let mut membership = self.state.membership.lock();
-        if !matches!(membership.phase, RuntimeDomainPhase::Open) {
-            return None;
+        #[doc(hidden)]
+        pub fn identity(&self) -> RuntimeDomainIdentity {
+            self.identity
         }
-        membership.members = membership.members.checked_add(1)?;
-        Some(RuntimeDomainMemberLease {
-            state: Some(Arc::clone(&self.state)),
-        })
-    }
 
-    #[doc(hidden)]
-    pub async fn shutdown(&self) -> RuntimeDomainRetirement {
-        let start = {
+        #[doc(hidden)]
+        pub(crate) fn acquire_member(&self) -> Option<RuntimeDomainMemberLease> {
             let mut membership = self.state.membership.lock();
-            membership.retirement_requested = true;
-            if membership.members != 0 {
-                return RuntimeDomainRetirement::Retained {
-                    members: membership.members,
-                };
+            if !matches!(membership.phase, RuntimeDomainPhase::Open) {
+                return None;
             }
-            match &membership.phase {
-                RuntimeDomainPhase::Open => {
-                    membership.phase = RuntimeDomainPhase::ShuttingDown;
-                    true
-                }
-                RuntimeDomainPhase::ShuttingDown => false,
-                RuntimeDomainPhase::Closed(outcome) => return outcome.clone(),
-            }
-        };
-        if start {
-            RuntimeDomainState::start_shutdown(Arc::clone(&self.state));
+            membership.members = membership.members.checked_add(1)?;
+            Some(RuntimeDomainMemberLease {
+                state: Some(Arc::clone(&self.state)),
+            })
         }
-        self.state.wait_closed().await
+
+        #[doc(hidden)]
+        pub async fn shutdown(&self) -> RuntimeDomainRetirement {
+            let start = {
+                let mut membership = self.state.membership.lock();
+                membership.retirement_requested = true;
+                if membership.members != 0 {
+                    return RuntimeDomainRetirement::Retained {
+                        members: membership.members,
+                    };
+                }
+                match &membership.phase {
+                    RuntimeDomainPhase::Open => {
+                        membership.phase = RuntimeDomainPhase::ShuttingDown;
+                        true
+                    }
+                    RuntimeDomainPhase::ShuttingDown => false,
+                    RuntimeDomainPhase::Closed(outcome) => return outcome.clone(),
+                }
+            };
+            if start {
+                RuntimeDomainState::start_shutdown(Arc::clone(&self.state));
+            }
+            self.state.wait_closed().await
+        }
     }
 }
+
+#[cfg(any(test, feature = "internal-api"))]
+pub(crate) use domain::RuntimeDomainMemberLease;
+#[cfg(any(test, feature = "internal-api"))]
+#[doc(hidden)]
+pub use domain::{RuntimeDomainIdentity, RuntimeDomainRetirement, RuntimeDomainShutdown};
 
 /// Core-issued identity for one foreign executor's semantic Plugin callback.
 ///
 /// The identity selects a real Registry allocation; it grants no lookup or
 /// lifecycle authority and exposes no Registry representation.
+#[cfg(feature = "internal-api")]
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ForeignRegistryIdentity(u64);
@@ -650,7 +670,7 @@ impl PreparedPlugin {
         let inject = plugin.inject();
         #[cfg(feature = "internal-api")]
         let runtime_domain_shutdown = plugin.runtime_domain_shutdown();
-        #[cfg(not(feature = "internal-api"))]
+        #[cfg(all(test, not(feature = "internal-api")))]
         let runtime_domain_shutdown = None;
         let contract = TypeId::of::<P>();
         Self {
@@ -661,6 +681,7 @@ impl PreparedPlugin {
             inject,
             contract,
             registry_key: crate::registry::PluginKey::Typed(contract),
+            #[cfg(any(test, feature = "internal-api"))]
             runtime_domain_shutdown,
         }
     }
@@ -851,6 +872,56 @@ mod runtime_domain_retirement_tests {
         drop(member);
         completion.await;
         assert_eq!(domain.shutdown().await, RuntimeDomainRetirement::Shutdown);
+
+        let expected_rt_id = tokio::runtime::Handle::current().id();
+        let observed_rt_id = Arc::new(parking_lot::Mutex::new(None));
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let bound_domain = RuntimeDomainShutdown::new({
+            let observed_rt_id = Arc::clone(&observed_rt_id);
+            let entered = Arc::clone(&entered);
+            let resume = Arc::clone(&resume);
+            move || {
+                let observed_rt_id = Arc::clone(&observed_rt_id);
+                let entered = Arc::clone(&entered);
+                let resume = Arc::clone(&resume);
+                Box::pin(async move {
+                    *observed_rt_id.lock() = Some(tokio::runtime::Handle::current().id());
+                    entered.notify_one();
+                    resume.notified().await;
+                    Ok(())
+                })
+            }
+        });
+        bound_domain.bind_runtime(crate::runtime::RuntimeBinding::new(Some(
+            tokio::runtime::Handle::current(),
+        )));
+        bound_domain.bind_runtime(crate::runtime::RuntimeBinding::shared_unattached());
+
+        let async_member = bound_domain
+            .acquire_member()
+            .expect("open bound domain admits member");
+        assert_eq!(
+            bound_domain.shutdown().await,
+            RuntimeDomainRetirement::Retained { members: 1 }
+        );
+        let mut release_fut = Box::pin(async_member.release());
+        assert!(
+            futures::poll!(release_fut.as_mut()).is_pending(),
+            "member.release() must wait until async domain shutdown completes"
+        );
+        entered.notified().await;
+        assert!(
+            futures::poll!(release_fut.as_mut()).is_pending(),
+            "member.release() remains pending while domain callback is parked"
+        );
+        resume.notify_one();
+        release_fut.await;
+        assert_eq!(*observed_rt_id.lock(), Some(expected_rt_id));
+        assert_eq!(
+            bound_domain.shutdown().await,
+            RuntimeDomainRetirement::Shutdown
+        );
     }
 
     #[tokio::test]

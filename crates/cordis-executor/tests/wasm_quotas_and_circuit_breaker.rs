@@ -34,8 +34,9 @@ async fn infinite_loop_wasm_guest_traps_on_fuel_exhaustion_with_zero_store_leak(
         ..WasmResourceLimits::default()
     };
     let executor = WasmtimeExecutor::with_limits(limits).expect("create WasmtimeExecutor");
-    let def = WasmComponentDefinition::from_bytes("quota.infinite.loop", "quota.infinite.loop", wasm)
-        .expect("valid core wasm definition");
+    let def =
+        WasmComponentDefinition::from_bytes("quota.infinite.loop", "quota.infinite.loop", wasm)
+            .expect("valid core wasm definition");
     let prepared = executor.prepare_plugin(def).expect("prepare plugin");
 
     let root = CoreContext::new();
@@ -108,15 +109,27 @@ async fn circuit_breaker_trips_open_and_recovers_after_cooldown() {
     });
 
     assert_eq!(breaker.state(), CircuitBreakerState::Closed);
-    assert!(breaker.allow_execution().is_ok());
+    breaker
+        .acquire_permit()
+        .expect("closed breaker admits")
+        .record_success();
 
-    assert_eq!(breaker.record_failure(), CircuitBreakerState::Closed);
-    assert_eq!(breaker.record_failure(), CircuitBreakerState::Closed);
-    assert_eq!(breaker.record_failure(), CircuitBreakerState::Open);
+    assert_eq!(
+        breaker.acquire_permit().unwrap().record_failure(),
+        CircuitBreakerState::Closed
+    );
+    assert_eq!(
+        breaker.acquire_permit().unwrap().record_failure(),
+        CircuitBreakerState::Closed
+    );
+    assert_eq!(
+        breaker.acquire_permit().unwrap().record_failure(),
+        CircuitBreakerState::Open
+    );
     assert_eq!(breaker.state(), CircuitBreakerState::Open);
 
     let err = breaker
-        .allow_execution()
+        .acquire_permit()
         .expect_err("open breaker must reject calls");
     assert_eq!(err.consecutive_failures, 3);
 
@@ -142,8 +155,14 @@ async fn circuit_breaker_half_open_failed_probe_reopens_and_isolates_stale_permi
         failure_threshold: 2,
         cooldown: Duration::from_millis(30),
     });
-    assert_eq!(breaker.record_failure(), CircuitBreakerState::Closed);
-    assert_eq!(breaker.record_failure(), CircuitBreakerState::Open);
+    assert_eq!(
+        breaker.acquire_permit().unwrap().record_failure(),
+        CircuitBreakerState::Closed
+    );
+    assert_eq!(
+        breaker.acquire_permit().unwrap().record_failure(),
+        CircuitBreakerState::Open
+    );
 
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert_eq!(breaker.state(), CircuitBreakerState::HalfOpen);
@@ -183,7 +202,10 @@ async fn circuit_breaker_half_open_failed_probe_reopens_and_isolates_stale_permi
     let probe = iso.acquire_permit().expect("half-open probe admitted");
     // Late failure from a pre-open non-probe permit must be ignored and must not
     // re-open the breaker or release the active probe slot.
-    assert_eq!(stale_failure.record_failure(), CircuitBreakerState::HalfOpen);
+    assert_eq!(
+        stale_failure.record_failure(),
+        CircuitBreakerState::HalfOpen
+    );
     assert_eq!(iso.state(), CircuitBreakerState::HalfOpen);
     assert!(
         iso.acquire_permit().is_err(),
@@ -193,4 +215,105 @@ async fn circuit_breaker_half_open_failed_probe_reopens_and_isolates_stale_permi
     probe.record_success();
     assert_eq!(iso.state(), CircuitBreakerState::Closed);
     assert_eq!(iso.consecutive_failures(), 0);
+}
+
+#[derive(Clone, Copy)]
+enum ProbeOutcome {
+    DropUncommittedOnCancelOrPanic,
+    FailProbe,
+    SucceedProbe,
+}
+
+struct CircuitBreakerTransitionCase {
+    name: &'static str,
+    probe_sequence: &'static [ProbeOutcome],
+    expected_final_state: CircuitBreakerState,
+}
+
+const CIRCUIT_BREAKER_TRANSITION_CASES: &[CircuitBreakerTransitionCase] = &[
+    CircuitBreakerTransitionCase {
+        name: "half_open_dropped_probe_returns_slot_so_next_probe_closes_breaker",
+        probe_sequence: &[
+            ProbeOutcome::DropUncommittedOnCancelOrPanic,
+            ProbeOutcome::DropUncommittedOnCancelOrPanic,
+            ProbeOutcome::SucceedProbe,
+        ],
+        expected_final_state: CircuitBreakerState::Closed,
+    },
+    CircuitBreakerTransitionCase {
+        name: "half_open_dropped_probe_followed_by_failed_probe_reopens_breaker",
+        probe_sequence: &[
+            ProbeOutcome::DropUncommittedOnCancelOrPanic,
+            ProbeOutcome::FailProbe,
+        ],
+        expected_final_state: CircuitBreakerState::Open,
+    },
+];
+
+#[test]
+fn circuit_breaker_half_open_dropped_probe_does_not_permanently_wedge_table() {
+    let mut failures = Vec::new();
+    for case in CIRCUIT_BREAKER_TRANSITION_CASES {
+        let breaker = CircuitBreaker::new(CircuitBreakerConfig {
+            failure_threshold: 2,
+            cooldown: Duration::from_millis(25),
+        });
+        assert_eq!(
+            breaker.acquire_permit().unwrap().record_failure(),
+            CircuitBreakerState::Closed
+        );
+        assert_eq!(
+            breaker.acquire_permit().unwrap().record_failure(),
+            CircuitBreakerState::Open
+        );
+
+        std::thread::sleep(Duration::from_millis(35));
+        if breaker.state() != CircuitBreakerState::HalfOpen {
+            failures.push(format!("{}: expected HalfOpen after cooldown", case.name));
+            continue;
+        }
+
+        for (idx, &step) in case.probe_sequence.iter().enumerate() {
+            let Ok(permit) = breaker.acquire_permit() else {
+                failures.push(format!(
+                    "{}: step {idx} failed to acquire HalfOpen probe permit (breaker wedged!)",
+                    case.name
+                ));
+                break;
+            };
+            match step {
+                ProbeOutcome::DropUncommittedOnCancelOrPanic => {
+                    // Simulates mid-probe cancellation or panic dropping `CircuitPermit`
+                    // without calling `record_success` or `record_failure`.
+                    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _owned_permit = permit;
+                        panic!("simulated half-open probe cancellation/panic");
+                    }));
+                    assert!(caught.is_err());
+                    if breaker.state() != CircuitBreakerState::HalfOpen {
+                        failures.push(format!(
+                            "{}: step {idx} dropping uncommitted probe left HalfOpen state",
+                            case.name
+                        ));
+                    }
+                }
+                ProbeOutcome::FailProbe => {
+                    permit.record_failure();
+                }
+                ProbeOutcome::SucceedProbe => {
+                    permit.record_success();
+                }
+            }
+        }
+
+        if breaker.state() != case.expected_final_state {
+            failures.push(format!(
+                "{}: expected {:?}, got {:?}",
+                case.name,
+                case.expected_final_state,
+                breaker.state()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

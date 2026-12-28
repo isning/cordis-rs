@@ -285,13 +285,18 @@ impl WorkerProjections {
         id: i32,
         context: ForeignContext,
     ) -> Result<Projection, ProjectionError> {
-        if !context.bind_portable_execution_domain(
-            self.portable_domain
-                .get_or_init(cordis_core::__internal::PortableExecutionDomain::reentrant)
-                .clone(),
-        ) {
-            context.validate()?;
-        }
+        context
+            .bind_portable_execution_domain(
+                self.portable_domain
+                    .get_or_init(cordis_core::__internal::PortableExecutionDomain::reentrant)
+                    .clone(),
+            )
+            .map_err(|err| match err {
+                cordis_core::__internal::PortableCapabilityError::StaleGeneration => {
+                    ProjectionError::Core(ForeignHandleError::StaleGeneration)
+                }
+                other => ProjectionError::Core(ForeignHandleError::Core(other.to_string())),
+            })?;
         let fiber = context.fiber_projection()?;
         let root_fiber_id = fiber.root_fiber_id().clone();
         let fiber_id = fiber.fiber_id().clone();
@@ -1607,11 +1612,8 @@ impl WorkerProjections {
                     .map(|(_, entry)| entry.correlation_id())
                     .collect::<Vec<_>>()
             });
-            let dispatch = context.emit_named_filtered::<BunNamedEvent>(
-                name.to_owned(),
-                invoke,
-                selected.as_deref(),
-            );
+            let dispatch =
+                context.emit_named::<BunNamedEvent>(name.to_owned(), invoke, selected.as_deref());
             let mut session = SyncDispatchSession::new(tokio::task::unconstrained(dispatch));
             match session.drive() {
                 Ok(Ok(())) => 0,

@@ -182,7 +182,7 @@ impl ForeignContext {
     pub fn bind_portable_execution_domain(
         &self,
         domain: cordis_core::__internal::PortableExecutionDomain,
-    ) -> bool {
+    ) -> Result<(), cordis_core::__internal::PortableCapabilityError> {
         self.capability.bind_portable_execution_domain(domain)
     }
 
@@ -454,15 +454,6 @@ impl ForeignContext {
             .map_err(|_| ForeignHandleError::StaleGeneration)?
             .map_err(|error| ForeignHandleError::Core(error.to_string()))
     }
-
-    /// Project this exact generation's Event scope for routed dispatch.
-    #[cfg(feature = "experimental-foreign")]
-    pub(crate) fn event_scope(&self) -> Result<cordis_core::event::Scope, ForeignHandleError> {
-        self.capability
-            .enter()
-            .map(|g| g.event_scope())
-            .map_err(|_| ForeignHandleError::StaleGeneration)
-    }
     /// Run an identity-tailed waterfall through this exact generation with
     /// explicit routing.
     pub(crate) async fn waterfall_identity_routed<E>(
@@ -565,25 +556,10 @@ impl ForeignContext {
             .map_err(|_| ForeignHandleError::StaleGeneration)
     }
 
-    /// Deliver a runtime-named notification through the authoritative EventStore.
-    #[cfg(feature = "experimental-foreign")]
-    #[doc(hidden)]
-    pub async fn emit_named<E>(
-        &self,
-        event: String,
-        args: E::Args,
-    ) -> Result<(), ForeignHandleError>
-    where
-        E: Event,
-        E::Args: Clone,
-    {
-        self.emit_named_filtered::<E>(event, args, None).await
-    }
-
     /// Deliver a notification in the order selected by foreign receiver routing.
     #[cfg(feature = "experimental-foreign")]
     #[doc(hidden)]
-    pub async fn emit_named_filtered<E>(
+    pub async fn emit_named<E>(
         &self,
         event: String,
         args: E::Args,
@@ -596,54 +572,7 @@ impl ForeignContext {
         self.capability
             .enter()
             .map_err(|_| ForeignHandleError::StaleGeneration)?
-            .emit_named_filtered::<E>(event, args, selected)
-            .await
-            .map_err(|_| ForeignHandleError::StaleGeneration)?
-            .map_err(|error| ForeignHandleError::Core(error.to_string()))
-    }
-
-    /// Query one runtime-named Event through the authoritative EventStore.
-    #[cfg(feature = "experimental-foreign")]
-    #[doc(hidden)]
-    pub async fn query_named<E>(
-        &self,
-        event: String,
-        routing: Routing,
-        args: E::Args,
-    ) -> Result<QueryOutcome<E::Output>, ForeignHandleError>
-    where
-        E: Event,
-        E::Args: Clone,
-    {
-        self.capability
-            .enter()
-            .map_err(|_| ForeignHandleError::StaleGeneration)?
-            .query_named::<E>(event, routing, args)
-            .await
-            .map_err(|_| ForeignHandleError::StaleGeneration)?
-            .map_err(|error| ForeignHandleError::Core(error.to_string()))
-    }
-
-    /// Run one runtime-named waterfall through the authoritative EventStore.
-    #[cfg(feature = "experimental-foreign")]
-    #[doc(hidden)]
-    pub async fn waterfall_named<E, F, Fut, Err>(
-        &self,
-        event: String,
-        routing: Routing,
-        args: E::Args,
-        tail: F,
-    ) -> Result<E::Output, ForeignHandleError>
-    where
-        E: Event,
-        F: FnOnce(E::Args) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<E::Output, Err>> + Send + 'static,
-        Err: Error + 'static,
-    {
-        self.capability
-            .enter()
-            .map_err(|_| ForeignHandleError::StaleGeneration)?
-            .waterfall_named::<E, F, Fut, Err>(event, routing, args, tail)
+            .emit_named::<E>(event, args, selected)
             .await
             .map_err(|_| ForeignHandleError::StaleGeneration)?
             .map_err(|error| ForeignHandleError::Core(error.to_string()))
@@ -939,9 +868,8 @@ impl ForeignContext {
             + Send
             + Sync
             + 'static,
-        Fut: std::future::Future<
-                Output = Result<Option<cordis_core::event::OpaqueWirePayload>, Err>,
-            > + Send
+        Fut: std::future::Future<Output = Result<Option<cordis_core::event::OpaqueWirePayload>, Err>>
+            + Send
             + 'static,
         Err: std::error::Error + 'static,
     {
@@ -2197,11 +2125,6 @@ pub trait RuntimeDomain: Send + Sync + 'static {
     fn start_async() -> ExecutorFuture<'static, Result<Self, Self::Error>>
     where
         Self: Sized;
-
-    /// Optional Core shutdown hook for graceful teardown ordering.
-    fn shutdown_hook(&self) -> Option<cordis_core::RuntimeDomainShutdown> {
-        None
-    }
 }
 
 struct LazyDomainState<D> {

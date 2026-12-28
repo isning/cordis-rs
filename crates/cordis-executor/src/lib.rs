@@ -65,9 +65,8 @@ pub use async_boundary::{
 pub use dual_lane::{
     AbiTypeReportCache, BoundCodecService, CodecId, CodecNegotiationError, CodecRequest,
     CodecResponse, CodecServiceError, CodecSet, ContractFingerprint, ExecutorCleanupError,
-    NativeAbiContract, RetainedServicePublication,
-    NativeAbiError, NativeAbiPublication, NativeAbiRef, NativeAbiTable, PortableCodecCache,
-    bind_codec_service, bind_codec_service_sync, provide_codec_service,
+    NativeAbiContract, NativeAbiError, NativeAbiPublication, NativeAbiRef, NativeAbiTable,
+    PortableCodecCache, bind_codec_service, bind_codec_service_sync, provide_codec_service,
 };
 
 #[cfg(feature = "experimental-foreign")]
@@ -75,12 +74,11 @@ pub use foreign::{
     DomainLease, ExecutorFuture, ForeignChildSpawnError, ForeignChildSpawnOutcome, ForeignContext,
     ForeignContextError, ForeignEventRegistrationError, ForeignFiberProjection,
     ForeignGenerationHandle, ForeignHandleError, ForeignInstance, ForeignMixinError,
-    ForeignWireDispatchError,
     ForeignMixinProjection, ForeignMixinRegistration, ForeignPlugin, ForeignPluginError,
     ForeignPortableEventRegistrationAttempt, ForeignPortableWaterfallProgress,
-    ForeignPortableWaterfallSuspension, ForeignPortableWaterfallTail, PluginExecutor,
-    LazyRuntimeDomain, PortableEventDispatchError, PortableWaterfallSuspensionError,
-    PreparedForeignDefinition, RuntimeDomain,
+    ForeignPortableWaterfallSuspension, ForeignPortableWaterfallTail, ForeignWireDispatchError,
+    LazyRuntimeDomain, PluginExecutor, PortableEventDispatchError,
+    PortableWaterfallSuspensionError, PreparedForeignDefinition, RuntimeDomain,
 };
 
 #[cfg(feature = "experimental-foreign")]
@@ -118,8 +116,7 @@ pub use c_abi_executor::{
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]
 pub use sandbox::{
     CircuitBreaker, CircuitBreakerConfig, CircuitBreakerOpen, CircuitBreakerState, CircuitPermit,
-    ExecutionGuard, ExecutorMetrics, ExecutorMetricsSnapshot, WasmAllocationMode,
-    WasmResourceLimits,
+    ExecutorMetrics, ExecutorMetricsSnapshot, WasmAllocationMode, WasmResourceLimits,
 };
 
 #[cfg(all(feature = "experimental-foreign", not(target_arch = "wasm32")))]

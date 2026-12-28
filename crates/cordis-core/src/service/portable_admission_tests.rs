@@ -3,6 +3,7 @@ use super::{
     PortableCompletionProbe, PortableContract, PortableExecutionDomain, PortableResultProbe,
     PortableServiceError, PortableValueNode, Service, ServiceName, ValuePacket, portable_endpoint,
 };
+use crate::capability::PortableCapabilityError;
 use crate::context::ForeignContextCapability;
 use crate::{Context, Plugin, PreparedChange, PreparedPlugin};
 use parking_lot::Mutex;
@@ -31,7 +32,10 @@ impl Plugin for Capture {
     async fn apply(&self, context: Context, (): &()) -> Result<(), Infallible> {
         let foreign = ForeignContextCapability::capture(&context)
             .expect("apply generation is open while its Context is captured");
-        assert!(foreign.bind_portable_execution_domain(PortableExecutionDomain::reentrant()));
+        assert_eq!(
+            foreign.bind_portable_execution_domain(PortableExecutionDomain::reentrant()),
+            Ok(())
+        );
         self.0.foreign.lock().push(foreign);
         self.0.native.lock().push(context);
         Ok(())
@@ -82,9 +86,15 @@ async fn execution_domain_binding_is_shared_by_every_capture_of_one_generation()
     let contexts = captures.lock().clone();
     let domain = PortableExecutionDomain::serialized();
 
-    assert!(contexts[0].bind_portable_execution_domain(domain.clone()));
-    assert!(!contexts[1].bind_portable_execution_domain(PortableExecutionDomain::serialized()));
-    assert!(contexts[1].bind_portable_execution_domain(domain));
+    assert_eq!(
+        contexts[0].bind_portable_execution_domain(domain.clone()),
+        Ok(())
+    );
+    assert_eq!(
+        contexts[1].bind_portable_execution_domain(PortableExecutionDomain::serialized()),
+        Err(PortableCapabilityError::ExecutionDomainBindingConflict)
+    );
+    assert_eq!(contexts[1].bind_portable_execution_domain(domain), Ok(()));
 
     let name = ServiceName::new("cordis.test.shared-domain");
     let contract = portable_test_contract("shared");
@@ -126,7 +136,10 @@ async fn binding_through_one_capture_becomes_visible_to_all_generation_captures(
         contexts[0].try_portable(&name, &contract),
         Err(PortableServiceError::ExecutionDomainUnbound)
     ));
-    assert!(contexts[1].bind_portable_execution_domain(PortableExecutionDomain::reentrant()));
+    assert_eq!(
+        contexts[1].bind_portable_execution_domain(PortableExecutionDomain::reentrant()),
+        Ok(())
+    );
     let _publication = contexts[0]
         .provide_portable(
             name.clone(),
@@ -149,7 +162,10 @@ async fn restart_retires_the_old_domain_binding_and_opens_an_unbound_generation(
         .await
         .unwrap();
     let old = captures.lock()[0].clone();
-    assert!(old.bind_portable_execution_domain(PortableExecutionDomain::serialized()));
+    assert_eq!(
+        old.bind_portable_execution_domain(PortableExecutionDomain::serialized()),
+        Ok(())
+    );
 
     fiber.restart().await.unwrap();
     let all = captures.lock().clone();
@@ -157,7 +173,10 @@ async fn restart_retires_the_old_domain_binding_and_opens_an_unbound_generation(
     let name = ServiceName::new("cordis.test.restarted-domain");
     let contract = portable_test_contract("restart");
 
-    assert!(!old.bind_portable_execution_domain(PortableExecutionDomain::serialized()));
+    assert_eq!(
+        old.bind_portable_execution_domain(PortableExecutionDomain::serialized()),
+        Err(PortableCapabilityError::StaleGeneration)
+    );
     assert!(matches!(
         old.try_portable(&name, &contract),
         Err(PortableServiceError::StaleGeneration)
@@ -166,7 +185,10 @@ async fn restart_retires_the_old_domain_binding_and_opens_an_unbound_generation(
         current.try_portable(&name, &contract),
         Err(PortableServiceError::ExecutionDomainUnbound)
     ));
-    assert!(current.bind_portable_execution_domain(PortableExecutionDomain::reentrant()));
+    assert_eq!(
+        current.bind_portable_execution_domain(PortableExecutionDomain::reentrant()),
+        Ok(())
+    );
     let _publication = current
         .provide_portable(
             name,

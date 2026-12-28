@@ -762,7 +762,13 @@ impl InertiaSlot {
         fiber: &Arc<Fiber>,
         change: crate::PreparedChange,
     ) -> std::result::Result<crate::fiber::FiberState, crate::fiber::UpdateError> {
-        self.update_pass_inner(fiber, change, None, None).await
+        self.update_pass_inner(
+            fiber,
+            change,
+            #[cfg(feature = "internal-api")]
+            None,
+        )
+        .await
     }
 
     #[cfg(feature = "internal-api")]
@@ -773,7 +779,7 @@ impl InertiaSlot {
         identity: crate::plugin::ForeignRegistryIdentity,
         inject: Option<crate::InjectSpec>,
     ) -> std::result::Result<crate::fiber::FiberState, crate::fiber::UpdateError> {
-        self.update_pass_inner(fiber, change, Some(identity), inject)
+        self.update_pass_inner(fiber, change, Some((identity, inject)))
             .await
     }
 
@@ -781,8 +787,10 @@ impl InertiaSlot {
         &self,
         fiber: &Arc<Fiber>,
         change: crate::PreparedChange,
-        registry_identity: Option<crate::plugin::ForeignRegistryIdentity>,
-        inject: Option<crate::InjectSpec>,
+        #[cfg(feature = "internal-api")] foreign: Option<(
+            crate::plugin::ForeignRegistryIdentity,
+            Option<crate::InjectSpec>,
+        )>,
     ) -> std::result::Result<crate::fiber::FiberState, crate::fiber::UpdateError> {
         self.claim().await;
         if !fiber.is_alive() {
@@ -805,18 +813,19 @@ impl InertiaSlot {
             .spawn_state
             .commit_change(change)
             .expect("precommit contract check and slot ownership make commit infallible");
-        if let Some(identity) = registry_identity {
+        #[cfg(feature = "internal-api")]
+        if let Some((identity, inject)) = foreign {
             let key = fiber
                 .spawn_state
                 .replace_foreign_registry_identity(identity)
                 .expect("the foreign replacement keeps its Plugin contract");
             root.registry.move_fiber(key, fiber);
-        }
-        if let Some(inject) = inject {
-            let edges = fiber
-                .spawn_state
-                .replace_executor_local_requirements(inject);
-            root.deps.replace(fiber, edges);
+            if let Some(inject) = inject {
+                let edges = fiber
+                    .spawn_state
+                    .replace_executor_local_requirements(inject);
+                root.deps.replace(fiber, edges);
+            }
         }
         let revision = self.recheck_revision();
         let target = fiber.compute_target(&root);
@@ -913,7 +922,14 @@ mod tests {
         } = prepared;
         fiber
             .spawn_state
-            .install(plugin, name, inject, ctx.clone(), registry_key, ctx.clone())
+            .install(crate::fiber::spawn_state::InstalledSpawn {
+                plugin,
+                name,
+                inject,
+                scope: ctx.clone(),
+                plugin_key: registry_key,
+                spawning_ctx: ctx.clone(),
+            })
             .unwrap();
         ctx.root.deps.register(&fiber);
         fiber
@@ -981,7 +997,14 @@ mod tests {
         } = crate::PreparedPlugin::from_input(CountApplies { applies, fail }, ());
         fiber
             .spawn_state
-            .install(plugin, name, inject, ctx.clone(), registry_key, ctx.clone())
+            .install(crate::fiber::spawn_state::InstalledSpawn {
+                plugin,
+                name,
+                inject,
+                scope: ctx.clone(),
+                plugin_key: registry_key,
+                spawning_ctx: ctx.clone(),
+            })
             .unwrap();
         fiber
     }

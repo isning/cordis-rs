@@ -65,9 +65,9 @@ impl ForeignInstance for HostBridgeInstance {
     ) -> cordis_executor::ExecutorFuture<'a, Result<(), Self::Error>> {
         let slot = Arc::clone(&self.slot);
         Box::pin(async move {
-            let _ = context.bind_portable_execution_domain(
+            context.bind_portable_execution_domain(
                 cordis_core::__internal::PortableExecutionDomain::reentrant(),
-            );
+            ).unwrap();
             *slot.lock() = Some(context);
             Ok(())
         })

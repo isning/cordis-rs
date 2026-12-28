@@ -271,57 +271,6 @@ impl CircuitBreaker {
             settled: false,
         })
     }
-
-    /// Checks whether a new execution is permitted right now and reserves the
-    /// `HalfOpen` probe slot if the breaker is half-open. Callers must subsequently
-    /// call [`CircuitBreaker::record_success`] or [`CircuitBreaker::record_failure`].
-    /// Prefer [`CircuitBreaker::acquire_permit`] for async/cancellable calls so
-    /// `HalfOpen` probe slots are released automatically on drop.
-    pub fn allow_execution(&self) -> Result<(), CircuitBreakerOpen> {
-        let mut inner = self.inner.lock();
-        if let Some(opened) = inner.opened_at {
-            let elapsed = opened.elapsed();
-            if elapsed < self.config.cooldown {
-                return Err(CircuitBreakerOpen {
-                    consecutive_failures: inner.consecutive_failures,
-                    retry_after: self.config.cooldown.saturating_sub(elapsed),
-                });
-            }
-            if inner.half_open_probe_in_flight {
-                return Err(CircuitBreakerOpen {
-                    consecutive_failures: inner.consecutive_failures,
-                    retry_after: Duration::from_millis(10),
-                });
-            }
-            inner.half_open_probe_in_flight = true;
-            inner.epoch = inner.epoch.wrapping_add(1);
-        }
-        Ok(())
-    }
-
-    /// Records a successful execution, resetting the breaker to `Closed`.
-    pub fn record_success(&self) {
-        let mut inner = self.inner.lock();
-        inner.consecutive_failures = 0;
-        inner.opened_at = None;
-        inner.half_open_probe_in_flight = false;
-        inner.epoch = inner.epoch.wrapping_add(1);
-    }
-
-    /// Records a trap/panic/timeout failure, tripping the breaker to `Open`
-    /// once `failure_threshold` is reached (or immediately on a failed probe).
-    pub fn record_failure(&self) -> CircuitBreakerState {
-        let mut inner = self.inner.lock();
-        inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
-        inner.half_open_probe_in_flight = false;
-        inner.epoch = inner.epoch.wrapping_add(1);
-        if inner.consecutive_failures >= self.config.failure_threshold.max(1) {
-            inner.opened_at = Some(Instant::now());
-            current_state_locked(&inner, self.config.cooldown)
-        } else {
-            CircuitBreakerState::Closed
-        }
-    }
 }
 
 /// Point-in-time snapshot of the 6 core executor observability metrics.
@@ -409,83 +358,27 @@ impl ExecutorMetrics {
     }
 }
 
-/// Unified RAII execution guard combining [`CircuitPermit`] and shared
-/// [`ExecutorMetrics`] (`AP-37`).
-///
-/// Guarantees that every admitted plugin invocation records call count and
-/// latency, updates the circuit breaker on success/error/trap, and cleanly
-/// releases any half-open probe slot if dropped due to cancellation or panic.
+/// RAII latency guard recording one plugin invocation's call count and elapsed
+/// duration into [`ExecutorMetrics`] on drop (`AP-37`).
 #[derive(Debug)]
-pub struct ExecutionGuard<'a> {
-    permit: Option<CircuitPermit<'a>>,
+pub(crate) struct CallLatencyGuard {
     metrics: std::sync::Arc<ExecutorMetrics>,
     started_at: Instant,
-    recorded: bool,
 }
 
-impl<'a> ExecutionGuard<'a> {
-    /// Creates a metrics-only execution guard without an attached circuit breaker.
-    pub fn metrics_only(metrics: std::sync::Arc<ExecutorMetrics>) -> ExecutionGuard<'static> {
-        ExecutionGuard {
-            permit: None,
+impl CallLatencyGuard {
+    /// Starts timing one plugin invocation bound to `metrics`.
+    pub(crate) fn new(metrics: std::sync::Arc<ExecutorMetrics>) -> Self {
+        Self {
             metrics,
             started_at: Instant::now(),
-            recorded: false,
-        }
-    }
-
-    /// Admits one plugin execution through `breaker` and binds it to `metrics`.
-    pub fn acquire(
-        breaker: &'a CircuitBreaker,
-        metrics: std::sync::Arc<ExecutorMetrics>,
-    ) -> Result<Self, CircuitBreakerOpen> {
-        let permit = breaker.acquire_permit()?;
-        Ok(Self {
-            permit: Some(permit),
-            metrics,
-            started_at: Instant::now(),
-            recorded: false,
-        })
-    }
-
-    /// Completes the execution as a success, updating metrics and closing/resetting the breaker.
-    pub fn finish_ok(mut self) {
-        self.recorded = true;
-        self.metrics.record_call(self.started_at.elapsed());
-        if let Some(permit) = self.permit.take() {
-            permit.record_success();
-        }
-    }
-
-    /// Completes the execution as a structured plugin error (does not trip the trap breaker).
-    pub fn finish_error(mut self) {
-        self.recorded = true;
-        self.metrics.record_call(self.started_at.elapsed());
-        self.metrics.record_error();
-        if let Some(permit) = self.permit.take() {
-            permit.record_success();
-        }
-    }
-
-    /// Completes the execution as a trap, timeout, or panic, tripping the breaker as configured.
-    pub fn finish_trap(mut self) -> CircuitBreakerState {
-        self.recorded = true;
-        self.metrics.record_call(self.started_at.elapsed());
-        self.metrics.record_trap();
-        if let Some(permit) = self.permit.take() {
-            permit.record_failure()
-        } else {
-            CircuitBreakerState::Closed
         }
     }
 }
 
-impl Drop for ExecutionGuard<'_> {
+impl Drop for CallLatencyGuard {
     fn drop(&mut self) {
-        if !self.recorded {
-            self.metrics.record_call(self.started_at.elapsed());
-        }
-        // `self.permit` drops automatically, releasing any half-open probe slot on cancel/panic.
+        self.metrics.record_call(self.started_at.elapsed());
     }
 }
 
@@ -543,23 +436,23 @@ mod tests {
             cooldown: Duration::from_secs(60),
         });
 
-        ExecutionGuard::acquire(&breaker, std::sync::Arc::clone(&metrics))
-            .expect("guard ok")
-            .finish_ok();
-        ExecutionGuard::acquire(&breaker, std::sync::Arc::clone(&metrics))
-            .expect("guard error")
-            .finish_error();
+        breaker
+            .acquire_permit()
+            .expect("permit ok")
+            .record_success();
+        metrics.record_error();
         assert_eq!(
-            ExecutionGuard::acquire(&breaker, std::sync::Arc::clone(&metrics))
-                .expect("guard trap")
-                .finish_trap(),
+            breaker
+                .acquire_permit()
+                .expect("permit trap")
+                .record_failure(),
             CircuitBreakerState::Closed
         );
-        // Dropping an unfinalized guard must record the call exactly once.
-        drop(ExecutionGuard::metrics_only(std::sync::Arc::clone(&metrics)));
+        metrics.record_trap();
+        drop(CallLatencyGuard::new(std::sync::Arc::clone(&metrics)));
 
         let final_snap = metrics.snapshot();
-        assert_eq!(final_snap.calls_total, 6);
+        assert_eq!(final_snap.calls_total, 3);
         assert_eq!(final_snap.errors_total, 1);
         assert_eq!(final_snap.traps_total, 1);
         assert_eq!(final_snap.call_duration_us_total, u64::MAX);

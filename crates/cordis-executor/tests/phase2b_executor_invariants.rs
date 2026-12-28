@@ -11,9 +11,9 @@ use cordis_core::event::{
 use cordis_core::service::{PortableContract, ServiceName};
 use cordis_core::{Context as CoreContext, Plugin, PreparedPlugin};
 use cordis_executor::{
-    AbiTypeReportCache, CodecId, CodecResponse, CodecSet, CordisStreamError, CordisStreamHub, CordisStreamLimits,
-    ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
-    PortableCodecCache, provide_codec_service,
+    AbiTypeReportCache, CodecId, CodecResponse, CodecSet, CordisStreamError, CordisStreamHub,
+    CordisStreamLimits, ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin,
+    PluginExecutor, PortableCodecCache, provide_codec_service,
 };
 use parking_lot::Mutex;
 
@@ -26,15 +26,14 @@ struct CaptureContextInstance {
 impl ForeignInstance for CaptureContextInstance {
     type Error = std::convert::Infallible;
 
-    fn activate(
-        &mut self,
-        context: ForeignContext,
-    ) -> ExecutorFuture<'_, Result<(), Self::Error>> {
+    fn activate(&mut self, context: ForeignContext) -> ExecutorFuture<'_, Result<(), Self::Error>> {
         let slot = Arc::clone(&self.slot);
         Box::pin(async move {
-            let _ = context.bind_portable_execution_domain(
-                cordis_core::__internal::PortableExecutionDomain::reentrant(),
-            );
+            context
+                .bind_portable_execution_domain(
+                    cordis_core::__internal::PortableExecutionDomain::reentrant(),
+                )
+                .unwrap();
             *slot.lock() = Some(context);
             Ok(())
         })
@@ -183,14 +182,22 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
     let event = "inv.toctou.event";
 
     // No wire listeners -> empty intersection identity is 0xFF (all codecs allowed).
-    assert_eq!(root.event_wire_codec_mask(event, &cordis_core::event::Routing::Unscoped).bits(), 0xFF);
+    assert_eq!(
+        root.event_wire_codec_mask(event, &cordis_core::event::Routing::Unscoped)
+            .bits(),
+        0xFF
+    );
 
-    let seen_all = Arc::new(Mutex::new(Vec::<(cordis_core::event::WireCodecId, Vec<u8>)>::new()));
+    let seen_all = Arc::new(Mutex::new(
+        Vec::<(cordis_core::event::WireCodecId, Vec<u8>)>::new(),
+    ));
     let seen_all_cb = Arc::clone(&seen_all);
     let _rkyv_and_polyglot = root
         .on_wire_with(
             event,
-            cordis_core::event::WireCodecMask::from_bits(CodecId::Rkyv.to_bit() | CodecId::Cbor.to_bit() | CodecId::Json.to_bit()),
+            cordis_core::event::WireCodecMask::from_bits(
+                CodecId::Rkyv.to_bit() | CodecId::Cbor.to_bit() | CodecId::Json.to_bit(),
+            ),
             observer(move |_ctx, payload: OpaqueWirePayload| {
                 let seen = Arc::clone(&seen_all_cb);
                 async move {
@@ -204,7 +211,8 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
         .expect("register persistent listener");
 
     assert_eq!(
-        root.event_wire_codec_mask(event, &cordis_core::event::Routing::Unscoped).bits(),
+        root.event_wire_codec_mask(event, &cordis_core::event::Routing::Unscoped)
+            .bits(),
         CodecId::Rkyv.to_bit() | CodecId::Cbor.to_bit() | CodecId::Json.to_bit()
     );
 
@@ -214,7 +222,9 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
     let _once_reg = root
         .on_wire_with(
             event,
-            cordis_core::event::WireCodecMask::from_bits(CodecId::Cbor.to_bit() | CodecId::Json.to_bit()),
+            cordis_core::event::WireCodecMask::from_bits(
+                CodecId::Cbor.to_bit() | CodecId::Json.to_bit(),
+            ),
             observer(move |_ctx, _payload: OpaqueWirePayload| {
                 let hits = Arc::clone(&once_hits_cb);
                 async move {
@@ -227,7 +237,8 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
         .expect("register once listener");
 
     assert_eq!(
-        root.event_wire_codec_mask(event, &cordis_core::event::Routing::Unscoped).bits(),
+        root.event_wire_codec_mask(event, &cordis_core::event::Routing::Unscoped)
+            .bits(),
         CodecId::Cbor.to_bit() | CodecId::Json.to_bit(),
         "EventStore::wire_codec_mask must reflect live intersection with polyglot once listener"
     );
@@ -270,7 +281,8 @@ async fn direct_mixed_bucket_event_codec_mask_and_toctou_fallback_with_once_list
 
     // After `once` listener is consumed, live mask widens back to include RKYV!
     assert_eq!(
-        root.event_wire_codec_mask(event, &cordis_core::event::Routing::Unscoped).bits(),
+        root.event_wire_codec_mask(event, &cordis_core::event::Routing::Unscoped)
+            .bits(),
         CodecId::Rkyv.to_bit() | CodecId::Cbor.to_bit() | CodecId::Json.to_bit()
     );
 
@@ -365,21 +377,25 @@ async fn phased_cordis_stream_enforces_max_concurrent_streams_and_max_frame_byte
 fn library_scoped_type_report_cache_memoizes_and_drops_cleanly() {
     use cordis_plugin_abi::stabby_v1::{AbiStr, AbiTypeReport};
     use cordis_plugin_abi::v1::ContractFingerprint;
-    static REPORT_U64: std::sync::LazyLock<AbiTypeReport> = std::sync::LazyLock::new(|| AbiTypeReport {
-        type_name: AbiStr::from("u64"),
-        fingerprint: ContractFingerprint::from_schema("u64"),
-        size: std::mem::size_of::<u64>(),
-        align: std::mem::align_of::<u64>(),
-    });
-    static REPORT_U32: std::sync::LazyLock<AbiTypeReport> = std::sync::LazyLock::new(|| AbiTypeReport {
-        type_name: AbiStr::from("u32"),
-        fingerprint: ContractFingerprint::from_schema("u32"),
-        size: std::mem::size_of::<u32>(),
-        align: std::mem::align_of::<u32>(),
-    });
+    static REPORT_U64: std::sync::LazyLock<AbiTypeReport> =
+        std::sync::LazyLock::new(|| AbiTypeReport {
+            type_name: AbiStr::from("u64"),
+            fingerprint: ContractFingerprint::from_schema("u64"),
+            size: std::mem::size_of::<u64>(),
+            align: std::mem::align_of::<u64>(),
+        });
+    static REPORT_U32: std::sync::LazyLock<AbiTypeReport> =
+        std::sync::LazyLock::new(|| AbiTypeReport {
+            type_name: AbiStr::from("u32"),
+            fingerprint: ContractFingerprint::from_schema("u32"),
+            size: std::mem::size_of::<u32>(),
+            align: std::mem::align_of::<u32>(),
+        });
     let cache = AbiTypeReportCache::new();
     let fp1 = cache.get_or_compute_static(&REPORT_U64).expect("fp u64");
-    let fp2 = cache.get_or_compute_static(&REPORT_U64).expect("fp u64 cached");
+    let fp2 = cache
+        .get_or_compute_static(&REPORT_U64)
+        .expect("fp u64 cached");
     let fp3 = cache.get_or_compute_static(&REPORT_U32).expect("fp u32");
     assert_eq!(fp1, fp2);
     assert_ne!(fp1, fp3);

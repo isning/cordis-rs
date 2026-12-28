@@ -404,11 +404,13 @@ async fn run_committed_replacement(
     old_publication_edges: Vec<(String, RealmKey)>,
     entry_dependents: Vec<Arc<Fiber>>,
 ) -> std::result::Result<FiberHandle, EraOwnerFailure> {
+    #[cfg(any(test, feature = "internal-api"))]
     let runtime_domain_shutdown = source.runtime_domain_shutdown();
     // Keep shared executor-domain membership continuous across the terminal
     // handoff. Without this bridge, the source can release the final lease
     // before its successor acquires one, allowing an unrelated Harness to
     // retire the still-in-use domain in that gap.
+    #[cfg(any(test, feature = "internal-api"))]
     let mut runtime_domain_handoff = runtime_domain_shutdown
         .as_ref()
         .and_then(crate::plugin::RuntimeDomainShutdown::acquire_member);
@@ -428,13 +430,18 @@ async fn run_committed_replacement(
         spawning_ctx,
         root,
     } = recipe;
+    #[cfg(any(test, feature = "internal-api"))]
     let contract = match plugin_key {
         crate::registry::PluginKey::Typed(contract) => contract,
+        #[cfg(feature = "internal-api")]
         crate::registry::PluginKey::Foreign(contract, _) => contract,
+        #[cfg(test)]
         crate::registry::PluginKey::Anonymous(_) => {
             unreachable!("era recipes are installed only for prepared Plugin Fibers")
         }
     };
+    #[cfg(not(any(test, feature = "internal-api")))]
+    let crate::registry::PluginKey::Typed(contract) = plugin_key;
 
     // The old user Input is destroyed by into_successor. A panic there must
     // not drop the detached owner before the final affected-dependent barrier.
@@ -446,6 +453,7 @@ async fn run_committed_replacement(
         }),
         Err(payload) => {
             converge_final(&root, &old_publication_edges, &source, None).await;
+            #[cfg(any(test, feature = "internal-api"))]
             release_runtime_domain_handoff(&mut runtime_domain_handoff).await;
             return Err(EraOwnerFailure::InputDropPanic(InputDropPanic {
                 payload: Some(payload),
@@ -463,6 +471,7 @@ async fn run_committed_replacement(
             inject,
             contract,
             registry_key: plugin_key,
+            #[cfg(any(test, feature = "internal-api"))]
             runtime_domain_shutdown,
         },
     )
@@ -477,6 +486,7 @@ async fn run_committed_replacement(
             // query so an Incomplete result cannot outrun target changes that
             // landed while successor creation was in flight.
             converge_final(&root, &old_publication_edges, &source, None).await;
+            #[cfg(any(test, feature = "internal-api"))]
             release_runtime_domain_handoff(&mut runtime_domain_handoff).await;
             return Err(EraOwnerFailure::Transaction(EraSwapError::Incomplete(
                 map_spawn_failure(error),
@@ -494,10 +504,12 @@ async fn run_committed_replacement(
         Some(&successor.fiber),
     )
     .await;
+    #[cfg(any(test, feature = "internal-api"))]
     release_runtime_domain_handoff(&mut runtime_domain_handoff).await;
     Ok(successor)
 }
 
+#[cfg(any(test, feature = "internal-api"))]
 async fn release_runtime_domain_handoff(
     handoff: &mut Option<crate::plugin::RuntimeDomainMemberLease>,
 ) {

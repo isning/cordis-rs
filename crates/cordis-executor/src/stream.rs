@@ -275,9 +275,9 @@ impl CoreStreamAnchor {
     ) -> Result<Self, CordisStreamError> {
         let fctx = ForeignContext::try_new(ctx.clone())
             .map_err(|_| CordisStreamError::Capability(PortableCapabilityError::StaleGeneration))?;
-        let _ = fctx.bind_portable_execution_domain(
-            cordis_core::__internal::PortableExecutionDomain::reentrant(),
-        );
+        fctx.capability()
+            .ensure_portable_execution_domain()
+            .map_err(CordisStreamError::Capability)?;
         Self::open_on_foreign_context(&fctx, initial_credit, on_close)
     }
 

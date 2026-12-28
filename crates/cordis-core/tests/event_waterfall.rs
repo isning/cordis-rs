@@ -64,10 +64,7 @@ async fn waterfall_is_an_owned_outer_to_inner_onion_and_veto_skips_tail() {
     let tail_hits = Arc::new(AtomicUsize::new(0));
 
     ctx.on::<Flow, _>(around(|_, value, next: Next<Flow>| async move {
-        Ok::<_, DispatchError>(format!(
-            "outer({})",
-            next.call(value).await?
-        ))
+        Ok::<_, DispatchError>(format!("outer({})", next.call(value).await?))
     }))
     .unwrap();
     ctx.on::<Flow, _>(mapper_sync(|_, value: String| {
@@ -255,7 +252,9 @@ async fn waterfall_contains_tail_panic_and_outer_around_can_recover_downstream_f
     ctx.on::<Flow, _>(around(|_, value, next: Next<Flow>| async move {
         match next.call(value).await {
             Ok(output) => Ok::<_, io::Error>(output),
-            Err(DispatchError::Invocation(error)) => Ok::<_, io::Error>(format!("recovered:{}", error.diagnostic())),
+            Err(DispatchError::Invocation(error)) => {
+                Ok::<_, io::Error>(format!("recovered:{}", error.diagnostic()))
+            }
             Err(other) => panic!("unexpected dispatch error: {other:?}"),
         }
     }))
@@ -381,10 +380,7 @@ async fn prepend_is_outermost_for_waterfall() {
     .unwrap();
     ctx.on_with::<Flow, _>(
         around(|_, value, next: Next<Flow>| async move {
-            Ok::<_, DispatchError>(format!(
-                "p({})",
-                next.call(value).await?
-            ))
+            Ok::<_, DispatchError>(format!("p({})", next.call(value).await?))
         }),
         ListenerOptions::default().prepend(),
     )

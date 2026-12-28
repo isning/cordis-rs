@@ -89,7 +89,10 @@ impl TerminalOccurrence {
         if state.retained.is_some() {
             return;
         }
-        state.contenders = state.contenders.saturating_add(1);
+        state.contenders = state
+            .contenders
+            .checked_add(1)
+            .expect("terminal occurrence contenders counter overflow");
         state.winner.get_or_insert(contender);
     }
 
@@ -101,7 +104,10 @@ impl TerminalOccurrence {
         state.finalizer_started = true;
         if state.winner.is_none() {
             state.winner = Some(default);
-            state.contenders = state.contenders.saturating_add(1);
+            state.contenders = state
+                .contenders
+                .checked_add(1)
+                .expect("terminal occurrence contenders counter overflow");
         }
         true
     }
@@ -445,5 +451,106 @@ impl PortableTerminalReceipt {
             .await
             .map_err(|failure| PortableCapabilityError::Cleanup { failure })?;
         Ok(self.terminal.terminal_outcome())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_harness::{self as harness, cordis_test};
+
+    struct TerminalContenderCase {
+        name: &'static str,
+        requests: &'static [PortableTerminalClaim],
+        finalizer_claim: Option<PortableTerminalClaim>,
+        admission_refused: bool,
+        expected_winner: PortableTerminalClaim,
+        expected_contenders: usize,
+    }
+
+    const TERMINAL_CONTENDER_CASES: &[TerminalContenderCase] = &[
+        TerminalContenderCase {
+            name: "direct_provider_disposal_without_prior_requests",
+            requests: &[],
+            finalizer_claim: Some(PortableTerminalClaim::ProviderDisposal),
+            admission_refused: false,
+            expected_winner: PortableTerminalClaim::ProviderDisposal,
+            expected_contenders: 1,
+        },
+        TerminalContenderCase {
+            name: "caller_cancellation_wins_over_later_provider_and_completed",
+            requests: &[
+                PortableTerminalClaim::CallerCancellation,
+                PortableTerminalClaim::ProviderDisposal,
+                PortableTerminalClaim::Completed,
+            ],
+            finalizer_claim: Some(PortableTerminalClaim::ProviderDisposal),
+            admission_refused: false,
+            expected_winner: PortableTerminalClaim::CallerCancellation,
+            expected_contenders: 3,
+        },
+        TerminalContenderCase {
+            name: "completed_first_among_two_requests",
+            requests: &[
+                PortableTerminalClaim::Completed,
+                PortableTerminalClaim::CallerCancellation,
+            ],
+            finalizer_claim: Some(PortableTerminalClaim::ProviderDisposal),
+            admission_refused: false,
+            expected_winner: PortableTerminalClaim::Completed,
+            expected_contenders: 2,
+        },
+        TerminalContenderCase {
+            name: "admission_refused_without_finalizer_claim",
+            requests: &[],
+            finalizer_claim: None,
+            admission_refused: true,
+            expected_winner: PortableTerminalClaim::AdmissionRefused,
+            expected_contenders: 0,
+        },
+    ];
+
+    cordis_test! {
+        async fn terminal_contender_arbitration_and_checked_count_table_holds() {
+            let mut failures = Vec::new();
+            for case in TERMINAL_CONTENDER_CASES {
+                let terminal = Arc::new(TerminalOccurrence::new());
+                if case.admission_refused {
+                    terminal.mark_admission_refused();
+                }
+                for &req in case.requests {
+                    terminal.request_finalizer(req);
+                }
+                if let Some(claim) = case.finalizer_claim {
+                    if !terminal.claim_finalizer_as(claim) {
+                        failures.push(format!("{}: first claim_finalizer_as returned false", case.name));
+                    }
+                    if terminal.claim_finalizer_as(PortableTerminalClaim::Completed) {
+                        failures.push(format!("{}: second claim_finalizer_as must lose", case.name));
+                    }
+                }
+                terminal.finish_admission(None);
+                terminal.mark_cleaned_now();
+                terminal.request_finalizer(PortableTerminalClaim::CallerCancellation);
+                let receipt = PortableTerminalReceipt { terminal };
+                let settled = receipt
+                    .wait_outcome()
+                    .await
+                    .expect("terminal outcome must settle cleanly");
+                if settled.winner != case.expected_winner
+                    || settled.contenders != case.expected_contenders
+                {
+                    failures.push(format!(
+                        "{}: expected ({:?}, {}), got ({:?}, {})",
+                        case.name,
+                        case.expected_winner,
+                        case.expected_contenders,
+                        settled.winner,
+                        settled.contenders
+                    ));
+                }
+            }
+            assert!(failures.is_empty(), "{}", failures.join("\n"));
+        }
     }
 }

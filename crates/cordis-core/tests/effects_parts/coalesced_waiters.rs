@@ -46,16 +46,6 @@ struct CoalescedPartialCancelCase {
     expected_survivor_panic_msg: Option<&'static str>,
 }
 
-async fn wait_for_observer_count(cell: &CoalescedCallerDriven<CoalescedValue>, target: usize) {
-    for _ in 0..2_000 {
-        if cell.observer_count() == target {
-            return;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(cell.observer_count(), target);
-}
-
 async fn run_coalesced_partial_cancel_table(cases: &[CoalescedPartialCancelCase]) {
     let mut failures = Vec::new();
 
@@ -111,28 +101,39 @@ async fn run_coalesced_partial_cancel_table(cases: &[CoalescedPartialCancelCase]
             ));
         }
 
+        let (surviving_registered_tx, surviving_registered_rx) = tokio::sync::oneshot::channel();
         let surviving_cell = Arc::clone(&coalesced);
         let surviving_task = tokio::spawn(async move {
-            AssertUnwindSafe(
+            let fut = AssertUnwindSafe(
                 surviving_cell
                     .start_or_observe(async { unreachable!("secondary observer never runs work") }),
             )
-            .catch_unwind()
+            .catch_unwind();
+            tokio::pin!(fut);
+            let mut registered_tx = Some(surviving_registered_tx);
+            std::future::poll_fn(|cx| {
+                let poll = fut.as_mut().poll(cx);
+                if let Some(tx) = registered_tx.take() {
+                    let _ = tx.send(());
+                }
+                poll
+            })
             .await
         });
-        wait_for_observer_count(&coalesced, 1).await;
+        surviving_registered_rx
+            .await
+            .expect("surviving observer registers on first poll");
+        assert_eq!(coalesced.observer_count(), 1);
 
         {
             let mut cancelled_waiter =
                 pin!(coalesced.start_or_observe(async {
                     unreachable!("cancelled observer never runs work")
                 }));
-            tokio::select! {
-                _ = &mut cancelled_waiter => unreachable!("owner is still parked at RaceBarrier"),
-                () = async {
-                    tokio::task::yield_now().await;
-                } => {}
-            }
+            assert!(
+                futures::poll!(&mut cancelled_waiter).is_pending(),
+                "owner is still parked at RaceBarrier"
+            );
             if coalesced.observer_count() != 2 {
                 failures.push(format!(
                     "[{}] expected 2 active registered observers before cancel, got {}",

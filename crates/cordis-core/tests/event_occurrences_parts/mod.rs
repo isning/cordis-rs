@@ -494,7 +494,7 @@ cordis_test! {
             );
             let id3 = r3.correlation_id();
             entered
-                .emit_named_filtered::<ForeignNamedProbe>(
+                .emit_named::<ForeignNamedProbe>(
                     "dyn.ep".to_owned(),
                     77,
                     Some(&[stale_id, id3.clone(), id3.clone(), id1.clone()]),

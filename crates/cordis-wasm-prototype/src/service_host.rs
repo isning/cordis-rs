@@ -205,7 +205,7 @@ pub(super) fn portable_packet_request(packet: ValuePacket) -> Result<CoreValuePa
                 ValueNode::Unsigned(value) => Ok(CorePortableValueNode::Unsigned(value)),
                 ValueNode::Float64(value) => Ok(CorePortableValueNode::Float64(value)),
                 ValueNode::Text(value) => Ok(CorePortableValueNode::Text(value)),
-                ValueNode::Bytes(value) => Ok(CorePortableValueNode::Bytes(value)),
+                ValueNode::Bytes(value) => Ok(CorePortableValueNode::Bytes(value.into())),
                 ValueNode::Sequence(value) => Ok(CorePortableValueNode::Sequence(value)),
                 ValueNode::Fields(value) => Ok(CorePortableValueNode::Fields(value)),
                 ValueNode::CaseValue((name, child)) => {
@@ -236,7 +236,7 @@ pub(super) fn portable_response(packet: CoreValuePacket) -> Result<ValuePacket, 
             CorePortableValueNode::Unsigned(value) => Ok(ValueNode::Unsigned(value)),
             CorePortableValueNode::Float64(value) => Ok(ValueNode::Float64(value)),
             CorePortableValueNode::Text(value) => Ok(ValueNode::Text(value)),
-            CorePortableValueNode::Bytes(value) => Ok(ValueNode::Bytes(value)),
+            CorePortableValueNode::Bytes(value) => Ok(ValueNode::Bytes(value.to_vec())),
             CorePortableValueNode::Sequence(value) => Ok(ValueNode::Sequence(value)),
             CorePortableValueNode::Fields(value) => Ok(ValueNode::Fields(value)),
             CorePortableValueNode::Variant(name, child) => Ok(ValueNode::CaseValue((name, child))),
@@ -377,10 +377,7 @@ impl cordis::plugin::portable_service::HostServiceReference for HostState {
         for rep in &owner_reps {
             let owner = self.capability_owners.remove(rep).unwrap();
             self.retire_capability_resource();
-            let transfer = owner.stage_transfer(CoreValuePacket {
-                root: 0,
-                nodes: vec![CorePortableValueNode::Unit],
-            });
+            let transfer = owner.stage_call_transfer();
             envelope = match envelope.attach_transfer(transfer) {
                 Ok(envelope) => envelope,
                 Err(_) => unreachable!("duplicate occurrences were rejected before staging"),
@@ -408,7 +405,7 @@ impl cordis::plugin::portable_service::HostServiceReference for HostState {
                 let mut recovered_receivers = Vec::new();
                 if let Some(recovery) = recovery {
                     let (_, transfers, _, sender_transfers, receiver_transfers) =
-                        recovery.into_all_parts();
+                        recovery.into_parts();
                     for (rep, transfer) in owner_reps.iter().copied().zip(transfers) {
                         let (_, owner) = transfer.rollback();
                         self.capability_owners.insert(rep, owner);

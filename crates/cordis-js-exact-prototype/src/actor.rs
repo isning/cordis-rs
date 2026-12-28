@@ -2587,10 +2587,12 @@ impl ActorClient {
         fiber: ForeignFiberProjection,
         effects: EffectGroup,
     ) -> Result<(), V8ActorError> {
-        assert!(
-            context.bind_portable_execution_domain(self.portable_execution_domain.clone()),
-            "fresh V8 Context already has a portable execution domain"
-        );
+        context
+            .bind_portable_execution_domain(self.portable_execution_domain.clone())
+            .map_err(|err| V8ActorError::Guest {
+                phase: "activate",
+                diagnostic: err.to_string(),
+            })?;
         let (reply, response) = oneshot::channel();
         let barrier = self.next_activation_barrier.lock().take();
         self.commands

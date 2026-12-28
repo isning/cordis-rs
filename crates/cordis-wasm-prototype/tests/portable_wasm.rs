@@ -2978,7 +2978,7 @@ pub(crate) async fn verify_capability_matrix(
         ));
         let (_, mut transfers, borrows, senders, receivers) = recovery
             .expect("pre-commit refusal returns every staged claim")
-            .into_all_parts();
+            .into_parts();
         receipt.prove(
             "typed-refusal",
             "malformed-call-returned-precommit-recovery",

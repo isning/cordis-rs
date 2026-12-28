@@ -503,28 +503,6 @@ impl std::fmt::Display for ExecutorCleanupError {
 
 impl std::error::Error for ExecutorCleanupError {}
 
-/// Strongly typed RAII handle for a retained service publication held by
-/// C-ABI or Core-Wasm executor instances (replacing `Box<dyn Any>`).
-pub enum RetainedServicePublication {
-    /// Multi-lane core service publication.
-    MultiLane(MultiLaneServicePublication),
-    /// Portable-only core service publication.
-    Portable(cordis_core::service::PortableServicePublication),
-    /// Native ABI service publication.
-    NativeAbi(NativeAbiPublication),
-}
-
-impl RetainedServicePublication {
-    /// Explicitly withdraw this retained service publication.
-    pub fn remove(self) -> Result<(), String> {
-        match self {
-            Self::MultiLane(p) => p.remove().map_err(|e| e.to_string()),
-            Self::Portable(p) => { drop(p); Ok(()) }
-            Self::NativeAbi(p) => p.remove().map_err(|e| e.to_string()),
-        }
-    }
-}
-
 /// Active publication handle for a `NativeAbi` endpoint.
 pub struct NativeAbiPublication {
     publication: Option<ExecutorLocalServicePublication>,
@@ -1839,9 +1817,11 @@ mod tests {
             &mut self,
             context: ForeignContext,
         ) -> ExecutorFuture<'_, Result<(), Infallible>> {
-            assert!(context.bind_portable_execution_domain(
-                cordis_core::__internal::PortableExecutionDomain::reentrant()
-            ));
+            context
+                .bind_portable_execution_domain(
+                    cordis_core::__internal::PortableExecutionDomain::reentrant(),
+                )
+                .unwrap();
             self.0.lock().push(context);
             Box::pin(async { Ok(()) })
         }

@@ -154,9 +154,11 @@ impl ForeignInstance for HostBridgeInstance {
     ) -> cordis_executor::ExecutorFuture<'a, Result<(), Self::Error>> {
         let slot = Arc::clone(&self.slot);
         Box::pin(async move {
-            let _ = context.bind_portable_execution_domain(
-                cordis_core::__internal::PortableExecutionDomain::reentrant(),
-            );
+            context
+                .bind_portable_execution_domain(
+                    cordis_core::__internal::PortableExecutionDomain::reentrant(),
+                )
+                .unwrap();
             *slot.lock() = Some(context);
             Ok(())
         })
@@ -454,10 +456,8 @@ fn provider_so_path() -> PathBuf {
 
 fn c_abi_so_path() -> PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        build_executor_fixture("c-abi-rss-fixture", "c_abi_rss_fixture")
-    })
-    .clone()
+    PATH.get_or_init(|| build_executor_fixture("c-abi-rss-fixture", "c_abi_rss_fixture"))
+        .clone()
 }
 
 fn find_host_libstd() -> PathBuf {
@@ -486,10 +486,7 @@ fn read_proc_self_vm_rss_kib() -> u64 {
     let status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
     for line in status.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let num = rest
-                .split_whitespace()
-                .next()
-                .expect("VmRSS numeric value");
+            let num = rest.split_whitespace().next().expect("VmRSS numeric value");
             return num.parse::<u64>().expect("parse VmRSS KiB");
         }
     }
@@ -539,11 +536,7 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
     // =========================================================================
     let store = RuntimeStore::new(tmp.path().join("runtime_store"));
     let host_std = find_host_libstd();
-    let std_name = host_std
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let std_name = host_std.file_name().unwrap().to_string_lossy().into_owned();
     let std_bytes = fs::read(&host_std).expect("read host libstd");
     #[cfg(target_os = "linux")]
     let std_soname = cordis_executor::runtime_store::read_elf_soname(&std_bytes)
@@ -574,8 +567,12 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
         sdk_filename: None,
         url: Some(format!("file://{}", rt_mirror.display())),
     };
-    store.install_verified_bytes(&rt_deps, &rt_bytes).expect("install shared native runtime");
-    let preloaded_rt = store.preload(&rt_deps).expect("preload shared native runtime");
+    store
+        .install_verified_bytes(&rt_deps, &rt_bytes)
+        .expect("install shared native runtime");
+    let preloaded_rt = store
+        .preload(&rt_deps)
+        .expect("preload shared native runtime");
 
     let shared_native_table = Arc::new(NativeAbiTable::new());
     let native_provider_exec = Arc::new(
@@ -660,9 +657,8 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
         epoch_deadline_ticks: Some(200),
         allocation_mode: Default::default(),
     };
-    let wasm_exec = Arc::new(
-        WasmtimeExecutor::with_limits(wasm_limits).expect("create WasmtimeExecutor"),
-    );
+    let wasm_exec =
+        Arc::new(WasmtimeExecutor::with_limits(wasm_limits).expect("create WasmtimeExecutor"));
     let shared_wasm_bytes = build_dedup_wit_component();
     for i in 0..WASM_LIVE_COUNT {
         let svc_name = format!("wasm.s{i:03}");
@@ -739,12 +735,10 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
     )
     .expect("load shared C-ABI fixture once");
     for i in 0..C_ABI_COUNT {
-        let def = CAbiDefinition::from_loaded(
-            format!("gate.cabi.{i:03}"),
-            Arc::clone(&shared_c_abi_lib),
-        )
-        .with_authority(standard_gate_authority(&format!("gate.cabi.{i:03}")))
-        .with_config_bytes(b"{}".to_vec());
+        let def =
+            CAbiDefinition::from_loaded(format!("gate.cabi.{i:03}"), Arc::clone(&shared_c_abi_lib))
+                .with_authority(standard_gate_authority(&format!("gate.cabi.{i:03}")))
+                .with_config_bytes(b"{}".to_vec());
         let prepared = c_abi_exec
             .prepare_plugin(def)
             .expect("prepare C-ABI plugin");
@@ -772,7 +766,10 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
     for seq in 0..(STATIC_COUNT * 4) {
         assert_eq!(static_svc.ping(seq), seq);
     }
-    assert_eq!(static_service_hits.load(Ordering::Relaxed), STATIC_COUNT * 4);
+    assert_eq!(
+        static_service_hits.load(Ordering::Relaxed),
+        STATIC_COUNT * 4
+    );
 
     // 2. High-frequency event fanout across 350 Static observers (10 dispatches = 3,500 deliveries)
     for seq in 0..10usize {
@@ -788,7 +785,10 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
             "sdk.interop.query",
             Routing::Unscoped,
             OpaqueWirePayload {
-                codec: cordis_core::event::WireCodecId::from_bit(cordis_plugin_abi::c_abi_v1::CODEC_JSON).expect("valid JSON codec"),
+                codec: cordis_core::event::WireCodecId::from_bit(
+                    cordis_plugin_abi::c_abi_v1::CODEC_JSON,
+                )
+                .expect("valid JSON codec"),
                 bytes: WireBytes::Shared(Arc::from(&br#"{"text":"ping:42"}"#[..])),
                 origin_tag: None,
             },

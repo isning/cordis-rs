@@ -30,8 +30,8 @@ use thiserror::Error;
 
 use crate::dual_lane::{
     CodecId, CodecRequest, CodecResponse, CodecServiceError, CodecSet, MAX_HOST_HANDLES_PER_PLUGIN,
-    MAX_PORTABLE_PAYLOAD_BYTES, RetainedServicePublication, bind_codec_service, decode_cbor_bounded,
-    default_portable_contract, provide_codec_service,
+    MAX_PORTABLE_PAYLOAD_BYTES, bind_codec_service, decode_cbor_bounded, default_portable_contract,
+    provide_codec_service,
 };
 use crate::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
@@ -487,7 +487,7 @@ where
                 .unwrap_or(serde_json::Value::Null);
             let payload_bytes =
                 serde_json::to_vec(&payload_val).map_err(|_| STATUS_INVALID_ARG)?;
-            let scope = context.event_scope().map_err(|_| STATUS_UNAVAILABLE)?;
+            let scope = context.scope().map_err(|_| STATUS_UNAVAILABLE)?;
             let wire_payload = OpaqueWirePayload {
                 codec: cordis_core::event::WireCodecId::from(CodecId::Json),
                 bytes: WireBytes::Owned(Arc::new(payload_bytes)),
@@ -527,7 +527,7 @@ fn ffi_bytes_ptr(bytes: &[u8]) -> *const u8 {
 struct NativeCAbiHostState {
     context: ForeignContext,
     library: Arc<LoadedCAbiLibrary>,
-    retained: Arc<SyncMutex<Vec<RetainedServicePublication>>>,
+    retained: Arc<SyncMutex<Vec<cordis_core::service::MultiLaneServicePublication>>>,
     cancelled: Arc<AtomicBool>,
     runtime: tokio::runtime::Handle,
     authority: Arc<PluginAuthority>,
@@ -575,7 +575,7 @@ unsafe extern "C" fn native_c_abi_host_call(
         let lib = Arc::clone(&state.library);
         let retained = Arc::clone(&state.retained);
         let authority = Arc::clone(&state.authority);
-        struct PendingPubGuard(Option<RetainedServicePublication>);
+        struct PendingPubGuard(Option<cordis_core::service::MultiLaneServicePublication>);
         impl Drop for PendingPubGuard {
             fn drop(&mut self) {
                 if let Some(pub_guard) = self.0.take() {
@@ -731,7 +731,7 @@ unsafe extern "C" fn native_c_abi_host_call(
                     let _ = publication.remove();
                     return Err(STATUS_UNAVAILABLE);
                 }
-                pending_publication.0 = Some(RetainedServicePublication::MultiLane(publication));
+                pending_publication.0 = Some(publication);
                 Ok(())
             },
         ))) {
@@ -791,7 +791,7 @@ unsafe extern "C" fn native_c_abi_host_call(
 pub struct CAbiInstance {
     definition: CAbiDefinition,
     library: Arc<LoadedCAbiLibrary>,
-    retained: Arc<SyncMutex<Vec<RetainedServicePublication>>>,
+    retained: Arc<SyncMutex<Vec<cordis_core::service::MultiLaneServicePublication>>>,
     live_instances: Arc<AtomicUsize>,
     in_flight_calls: Arc<AtomicUsize>,
     in_flight_notify: Arc<tokio::sync::Notify>,
@@ -819,9 +819,14 @@ impl ForeignInstance for CAbiInstance {
         let in_flight_notify = Arc::clone(&self.in_flight_notify);
 
         Box::pin(async move {
-            context.bind_portable_execution_domain(
-                cordis_core::__internal::PortableExecutionDomain::reentrant(),
-            );
+            context
+                .bind_portable_execution_domain(
+                    cordis_core::__internal::PortableExecutionDomain::reentrant(),
+                )
+                .map_err(|err| CAbiLoadError::Trapped {
+                    name: plugin_name.clone(),
+                    detail: err.to_string(),
+                })?;
 
             let cancelled = Arc::new(AtomicBool::new(false));
             // RAII rollback guard: on early return, error, panic, or async
@@ -829,7 +834,7 @@ impl ForeignInstance for CAbiInstance {
             // retained service publication (`AP-41`, `AP-72`).
             struct CancelActivateGuard {
                 cancelled: Arc<AtomicBool>,
-                retained: Arc<SyncMutex<Vec<RetainedServicePublication>>>,
+                retained: Arc<SyncMutex<Vec<cordis_core::service::MultiLaneServicePublication>>>,
                 armed: bool,
             }
             impl Drop for CancelActivateGuard {

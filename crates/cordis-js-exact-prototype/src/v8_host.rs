@@ -1644,7 +1644,7 @@ pub(crate) fn install_portable_capability_call(
     sender_reps: Vec<u32>,
     receiver_reps: Vec<u32>,
 ) -> Result<(ValuePacket, Vec<PortableCapabilityOwnerProjection>)> {
-    let (packet, owners, borrows, senders, receivers) = call.into_all_parts();
+    let (packet, owners, borrows, senders, receivers) = call.into_parts();
     if owners.len() != owner_reps.len()
         || borrows.len() != borrow_reps.len()
         || senders.len() != sender_reps.len()

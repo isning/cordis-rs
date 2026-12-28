@@ -259,7 +259,9 @@ async fn unchanged_client_modules_publishes_the_original_boot_graph() {
         .expect("service-call failure must not poison the caller or provider");
     assert_eq!(graph_after_failure, graph);
 
-    root.dispose_fiber_graph().await.unwrap();
+    cordis_core::__internal::dispose_fiber_graph(&root)
+        .await
+        .unwrap();
     assert!(matches!(
         executor
             .call_service_json(caller, "clientModules", "graph")

@@ -58,9 +58,11 @@ async fn call_service_json(root: &Context, service: &str) -> serde_json::Value {
             let service = self.service.clone();
             let out = Arc::clone(&self.out);
             Box::pin(async move {
-                let _ = context.bind_portable_execution_domain(
-                    cordis_core::__internal::PortableExecutionDomain::reentrant(),
-                );
+                context
+                    .bind_portable_execution_domain(
+                        cordis_core::__internal::PortableExecutionDomain::reentrant(),
+                    )
+                    .unwrap();
                 let contract = PortableContract::new(
                     "cordis.portable",
                     "codec-v1",
@@ -379,10 +381,9 @@ async fn hot_reload_native_so_in_place_overwrite_reconverges_dependents_without_
 
     let root = Context::new();
     let (perm_store, container_root) = standard_permission_store(base.path());
-    let controller =
-        HotReloadController::new(root.clone(), &staging, HotReloadPolicy::default())
-            .expect("create HotReloadController")
-            .with_permission_store(perm_store, container_root);
+    let controller = HotReloadController::new(root.clone(), &staging, HotReloadPolicy::default())
+        .expect("create HotReloadController")
+        .with_permission_store(perm_store, container_root);
 
     // Mount v1
     let r1 = controller
@@ -488,10 +489,9 @@ async fn hot_reload_wasm_module_drains_stores_and_observes_updated_behavior() {
 
     let root = Context::new();
     let (perm_store, container_root) = standard_permission_store(base.path());
-    let controller =
-        HotReloadController::new(root.clone(), &staging, HotReloadPolicy::default())
-            .expect("create HotReloadController")
-            .with_permission_store(perm_store, container_root);
+    let controller = HotReloadController::new(root.clone(), &staging, HotReloadPolicy::default())
+        .expect("create HotReloadController")
+        .with_permission_store(perm_store, container_root);
 
     let r1 = controller
         .mount("live.wasm", &wasm_path, serde_json::Value::Null, vec![])
@@ -557,9 +557,8 @@ async fn hot_reload_stabby_cdylib_enforces_retain_mapping_across_repeated_reload
     let log_path = base.path().join("stabby_reload.log");
 
     let root = Context::new();
-    let controller =
-        HotReloadController::new(root.clone(), &staging, HotReloadPolicy::default())
-            .expect("create HotReloadController");
+    let controller = HotReloadController::new(root.clone(), &staging, HotReloadPolicy::default())
+        .expect("create HotReloadController");
 
     let r1 = controller
         .mount(

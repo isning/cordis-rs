@@ -74,6 +74,16 @@ pub mod __internal {
 
     pub use crate::fiber::{DependencyDiagnosis, TerminalCleanupFailure};
 
+    /// Dispose the complete current non-root Fiber graph of `context`'s Runtime.
+    pub async fn dispose_fiber_graph(
+        context: &crate::Context,
+    ) -> Result<(), crate::lifecycle::LifecycleRecursion> {
+        context
+            .dispose_fiber_graph_with_outcomes()
+            .await
+            .map(|_| ())
+    }
+
     /// Dispose the current graph and collect failures across a preparatory drain.
     pub async fn dispose_fiber_graph_with_outcomes_after(
         context: &crate::Context,

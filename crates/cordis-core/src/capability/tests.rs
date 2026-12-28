@@ -40,11 +40,7 @@ impl crate::service::PortableServiceEndpoint for StreamCarrierEndpoint {
         let admitted = self.admitted.clone();
         let admitted_receiver = self.admitted_receiver.clone();
         Ok(crate::service::PortableCallReservation::new(move |call| {
-            let call = match call.into_parts() {
-                Ok(_) => panic!("legacy parts must refuse a stream-bearing call"),
-                Err(call) => call,
-            };
-            let (value, owned, borrowed, mut senders, receivers) = call.into_all_parts();
+            let (value, owned, borrowed, mut senders, receivers) = call.into_parts();
             assert!(owned.is_empty());
             assert!(borrowed.is_empty());
             if let Some(sender) = senders.pop() {
@@ -110,11 +106,9 @@ fn issued(context: &Context, calls: Arc<AtomicUsize>) -> PortableCapabilityOwned
         capability.portable_execution_domain(),
         Err(crate::service::PortableServiceError::ExecutionDomainUnbound)
     ) {
-        assert!(
-            capability.bind_portable_execution_domain(
-                crate::service::PortableExecutionDomain::reentrant()
-            )
-        );
+        capability
+            .bind_portable_execution_domain(crate::service::PortableExecutionDomain::reentrant())
+            .unwrap();
     }
     let endpoint: Arc<dyn PortableCapabilityEndpoint> = Arc::new(move |request| {
         let calls = calls.clone();
@@ -130,10 +124,9 @@ fn issued(context: &Context, calls: Arc<AtomicUsize>) -> PortableCapabilityOwned
 
 fn bound(context: &Context) -> ForeignContextCapability {
     let capability = ForeignContextCapability::capture(context).unwrap();
-    assert!(
-        capability
-            .bind_portable_execution_domain(crate::service::PortableExecutionDomain::reentrant())
-    );
+    capability
+        .bind_portable_execution_domain(crate::service::PortableExecutionDomain::reentrant())
+        .unwrap();
     capability
 }
 
@@ -265,7 +258,7 @@ async fn serialized_capability_refuses_same_domain_before_callback_work() {
     let context = Context::new();
     let capability = { ForeignContextCapability::capture(&context).unwrap() };
     let domain = crate::service::PortableExecutionDomain::serialized();
-    assert!(capability.bind_portable_execution_domain(domain));
+    capability.bind_portable_execution_domain(domain).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let endpoint_calls = calls.clone();
     let endpoint: Arc<dyn PortableCapabilityEndpoint> = Arc::new(move |request| {
@@ -301,10 +294,9 @@ async fn serialized_capability_refuses_same_domain_before_callback_work() {
 async fn stale_serialized_generation_wins_over_reentry_for_start_and_stream() {
     let context = Context::new();
     let capability = ForeignContextCapability::capture(&context).unwrap();
-    assert!(
-        capability
-            .bind_portable_execution_domain(crate::service::PortableExecutionDomain::serialized())
-    );
+    capability
+        .bind_portable_execution_domain(crate::service::PortableExecutionDomain::serialized())
+        .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let endpoint_calls = calls.clone();
     let endpoint: Arc<dyn PortableCapabilityEndpoint> = Arc::new(move |request| {
@@ -361,9 +353,12 @@ fn envelope_rejects_duplicate_and_missing_owned_claims() {
         owner_generation: owned.owner_generation.clone(),
         owner_token: owned.owner_token,
     };
+    let id = owned.occurrence();
     let duplicate_envelope = PortableCapabilityEnvelope {
         value: packet(),
+        value_validated: AtomicBool::new(false),
         claims: vec![owned, duplicate],
+        claim_ids: std::collections::BTreeSet::from([id]),
     };
     assert!(matches!(
         duplicate_envelope.validate(),
@@ -371,7 +366,9 @@ fn envelope_rejects_duplicate_and_missing_owned_claims() {
     ));
     let missing = PortableCapabilityEnvelope {
         value: packet(),
+        value_validated: AtomicBool::new(false),
         claims: Vec::new(),
+        claim_ids: std::collections::BTreeSet::new(),
     };
     let failure = match missing.take_one(&contract("counter", 1)) {
         Ok(_) => panic!("missing claim must be refused"),
@@ -578,10 +575,9 @@ async fn portable_event_refuses_same_serialized_domain_before_claiming_once_list
 
     let root = Context::new();
     let provider = crate::__internal::capture_foreign_context(&root).unwrap();
-    assert!(
-        provider
-            .bind_portable_execution_domain(crate::service::PortableExecutionDomain::serialized())
-    );
+    provider
+        .bind_portable_execution_domain(crate::service::PortableExecutionDomain::serialized())
+        .unwrap();
     let contexts = Arc::new(Mutex::new(Vec::new()));
     let consumer = root
         .spawn(PreparedPlugin::from_input(
@@ -644,7 +640,9 @@ async fn portable_event_refuses_a_serialized_cycle_across_two_domains() {
 
     let root = Context::new();
     let caller = crate::__internal::capture_foreign_context(&root).unwrap();
-    assert!(caller.bind_portable_execution_domain(PortableExecutionDomain::serialized()));
+    caller
+        .bind_portable_execution_domain(PortableExecutionDomain::serialized())
+        .unwrap();
     let contexts = Arc::new(Mutex::new(Vec::new()));
     let peer_fiber = root
         .spawn(PreparedPlugin::from_input(
@@ -654,7 +652,8 @@ async fn portable_event_refuses_a_serialized_cycle_across_two_domains() {
         .await
         .unwrap();
     let peer = crate::__internal::capture_foreign_context(&contexts.lock()[0]).unwrap();
-    assert!(peer.bind_portable_execution_domain(PortableExecutionDomain::serialized()));
+    peer.bind_portable_execution_domain(PortableExecutionDomain::serialized())
+        .unwrap();
     let forward = PortableEventContract::new(
         "test/serialized-forward",
         contract("forward-args", 69),
@@ -713,7 +712,9 @@ async fn portable_event_refuses_a_serialized_cycle_across_two_domains() {
         Ok(crate::QueryOutcome::Answer(_))
     ));
     assert!(matches!(
-        peer.enter().unwrap().query_portable(backward, crate::Routing::Unscoped, packet())
+        peer.enter()
+            .unwrap()
+            .query_portable(backward, crate::Routing::Unscoped, packet())
             .await
             .unwrap(),
         Ok(crate::QueryOutcome::Answer(_))
@@ -740,7 +741,8 @@ async fn portable_around_next_cannot_reenter_its_own_serialized_domain() {
         .await
         .unwrap();
     let peer = crate::__internal::capture_foreign_context(&contexts.lock()[0]).unwrap();
-    assert!(peer.bind_portable_execution_domain(PortableExecutionDomain::serialized()));
+    peer.bind_portable_execution_domain(PortableExecutionDomain::serialized())
+        .unwrap();
     let event = PortableEventContract::new(
         "test/serialized-continuation",
         contract("continuation-args", 73),
@@ -921,11 +923,7 @@ async fn portable_call_moves_one_stream_half_and_cross_generation_credit_unblock
     ));
     let (_, recovery) = failure.into_recovery();
     let recovery = recovery.expect("refused call retains move-only recovery");
-    let recovery = match recovery.into_parts() {
-        Ok(_) => panic!("legacy parts must refuse stream recovery"),
-        Err(recovery) => recovery,
-    };
-    let (_, owners, borrows, mut senders, receivers) = recovery.into_all_parts();
+    let (_, owners, borrows, mut senders, receivers) = recovery.into_parts();
     assert!(owners.is_empty());
     assert!(borrows.is_empty());
     assert!(receivers.is_empty());
@@ -961,7 +959,7 @@ async fn portable_call_moves_one_stream_half_and_cross_generation_credit_unblock
     let (_, recovery) = failure.into_recovery();
     let (_, owners, borrows, senders, mut receivers) = recovery
         .expect("refused receiver retains move-only recovery")
-        .into_all_parts();
+        .into_parts();
     assert!(owners.is_empty());
     assert!(borrows.is_empty());
     assert!(senders.is_empty());
@@ -1847,10 +1845,10 @@ async fn call_recovery_preserves_ordered_transfer_and_borrow_claims() {
         .ok()
         .unwrap();
 
-    let (_, transfers, borrows) = PortableCallRecovery::new(envelope)
-        .into_parts()
-        .ok()
-        .expect("owner/borrow recovery has no stream halves");
+    let (_, transfers, borrows, senders, receivers) =
+        PortableCallRecovery::new(envelope).into_parts();
+    assert!(senders.is_empty());
+    assert!(receivers.is_empty());
     assert_eq!(
         transfers
             .iter()

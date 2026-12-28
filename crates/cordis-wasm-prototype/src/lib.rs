@@ -1806,7 +1806,7 @@ async fn invoke_portable_capability_runtime(
     sender_reps: Vec<u32>,
     receiver_reps: Vec<u32>,
 ) -> Result<CoreValuePacket, WasmPortableInvocationError> {
-    let (packet, owners, borrows, senders, receivers) = call.into_all_parts();
+    let (packet, owners, borrows, senders, receivers) = call.into_parts();
     if owners.len() != owner_reps.len()
         || borrows.len() != borrow_reps.len()
         || senders.len() != sender_reps.len()
@@ -2487,10 +2487,9 @@ impl ForeignInstance for WasmInstance {
                 .data()
                 .portable_execution_domain
                 .clone();
-            assert!(
-                context.bind_portable_execution_domain(domain),
-                "fresh Wasm Context already has a portable execution domain"
-            );
+            context
+                .bind_portable_execution_domain(domain)
+                .map_err(|err| WasmError::new(FailureKind::Host, err.to_string()))?;
             *self.lifecycle.lock() = Some(context.clone());
             let store = self
                 .store
@@ -3158,7 +3157,11 @@ mod contract_registration_tests {
 
         let root = Context::new();
         let (fiber, foreign) = captured_context(&root).await;
-        assert!(foreign.bind_portable_execution_domain(PortableExecutionDomain::serialized()));
+        assert!(
+            foreign
+                .bind_portable_execution_domain(PortableExecutionDomain::serialized())
+                .is_ok()
+        );
         let mut state = test_host_state(foreign, WasmObserver::default());
         let control = WasmGenerationControlPort::new();
         let mut receipt = control.arm_capability_terminal_receipt(5, 0).unwrap();
@@ -3244,8 +3247,16 @@ mod contract_registration_tests {
     ) {
         let (provider_fiber, provider) = captured_context(root).await;
         let (consumer_fiber, consumer) = captured_context(root).await;
-        assert!(provider.bind_portable_execution_domain(PortableExecutionDomain::serialized()));
-        assert!(consumer.bind_portable_execution_domain(PortableExecutionDomain::serialized()));
+        assert!(
+            provider
+                .bind_portable_execution_domain(PortableExecutionDomain::serialized())
+                .is_ok()
+        );
+        assert!(
+            consumer
+                .bind_portable_execution_domain(PortableExecutionDomain::serialized())
+                .is_ok()
+        );
         (provider_fiber, provider, consumer_fiber, consumer)
     }
 

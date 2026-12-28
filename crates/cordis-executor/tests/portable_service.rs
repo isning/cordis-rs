@@ -47,9 +47,13 @@ impl ForeignInstance for Instance {
     fn activate(&mut self, context: ForeignContext) -> ExecutorFuture<'_, Result<(), Infallible>> {
         let Self(captures, bind_domain) = self;
         if *bind_domain {
-            assert!(context.bind_portable_execution_domain(
-                cordis_core::__internal::PortableExecutionDomain::reentrant()
-            ));
+            assert!(
+                context
+                    .bind_portable_execution_domain(
+                        cordis_core::__internal::PortableExecutionDomain::reentrant()
+                    )
+                    .is_ok()
+            );
         }
         captures.0.lock().push(context);
         Box::pin(async { Ok(()) })
@@ -123,7 +127,9 @@ async fn core_selects_exact_portable_occurrence_before_invoking_callback() {
             cordis_core::__internal::portable_endpoint(move |mut packet: ValuePacket| {
                 invoked.fetch_add(1, Ordering::SeqCst);
                 async move {
-                    packet.nodes.push(PortableValueNode::Bytes(vec![1, 2, 3].into()));
+                    packet
+                        .nodes
+                        .push(PortableValueNode::Bytes(vec![1, 2, 3].into()));
                     packet.root = 1;
                     Ok(packet)
                 }

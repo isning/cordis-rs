@@ -475,47 +475,73 @@ impl FiberSnapshot {
     }
 }
 
-/// One current occupied Service publication occurrence.
-#[derive(Debug, Clone)]
-pub struct ServiceSnapshot {
+/// Internal representation of [`ServiceSnapshot`].
+#[derive(Clone)]
+pub(crate) struct ServiceSnapshotInner {
     pub(crate) id: ServicePublicationId,
     pub(crate) service: String,
     pub(crate) realm: ServiceRealm,
     pub(crate) provider: FiberId,
     pub(crate) visible: bool,
     #[cfg(feature = "experimental-foreign")]
-    pub(crate) portable: Option<(crate::service::PortableContract, crate::codec::WireCodecMask)>,
-    #[cfg(not(feature = "experimental-foreign"))]
-    #[allow(dead_code)]
-    pub(crate) portable: (),
+    pub(crate) portable: Option<(
+        crate::service::PortableContract,
+        crate::codec::WireCodecMask,
+    )>,
+}
+
+/// One current occupied Service publication occurrence.
+#[derive(Clone)]
+pub struct ServiceSnapshot {
+    pub(crate) inner: ServiceSnapshotInner,
+}
+
+impl std::fmt::Debug for ServiceSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("ServiceSnapshot");
+        s.field("id", &self.inner.id)
+            .field("service", &self.inner.service)
+            .field("realm", &self.inner.realm)
+            .field("provider", &self.inner.provider)
+            .field("visible", &self.inner.visible);
+        #[cfg(feature = "experimental-foreign")]
+        s.field("portable", &self.inner.portable);
+        s.finish()
+    }
 }
 
 impl ServiceSnapshot {
     /// Opaque correlation identity only; it grants no mutation authority.
     pub fn id(&self) -> &ServicePublicationId {
-        &self.id
+        &self.inner.id
     }
     /// Service contract name.
     pub fn service(&self) -> &str {
-        &self.service
+        &self.inner.service
     }
     /// Exact Runtime-local Service realm.
     pub fn realm(&self) -> &ServiceRealm {
-        &self.realm
+        &self.inner.realm
     }
     /// Opaque provider Fiber correlation identity.
     pub fn provider(&self) -> &FiberId {
-        &self.provider
+        &self.inner.provider
     }
     /// Whether the occupied occurrence is currently lookup-visible.
     pub fn visible(&self) -> bool {
-        self.visible
+        self.inner.visible
     }
     /// Returns the published Portable contract and supported wire codec bitmask
     /// if this service occurrence exposes a Portable lane.
     #[cfg(feature = "experimental-foreign")]
-    pub fn portable_descriptor(&self) -> Option<(&crate::service::PortableContract, crate::codec::WireCodecMask)> {
-        self.portable
+    pub fn portable_descriptor(
+        &self,
+    ) -> Option<(
+        &crate::service::PortableContract,
+        crate::codec::WireCodecMask,
+    )> {
+        self.inner
+            .portable
             .as_ref()
             .map(|(contract, mask)| (contract, *mask))
     }
