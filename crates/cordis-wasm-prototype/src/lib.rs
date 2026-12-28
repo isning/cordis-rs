@@ -1707,6 +1707,7 @@ async fn invoke_portable_runtime(
                 code: error.code,
                 message: error.message,
                 receipt: None,
+                status: None,
             })
         })?;
     portable_request(result).map_err(|error| {
@@ -1714,6 +1715,7 @@ async fn invoke_portable_runtime(
             code: "portable/invalid-response".into(),
             message: format!("{error:?}"),
             receipt: None,
+            status: None,
         })
     })
 }
@@ -1839,6 +1841,7 @@ async fn invoke_portable_capability_runtime(
             code: "portable/request-adapter".into(),
             message,
             receipt: None,
+            status: None,
         })
     })?;
     let owner_resources = owner_reps
@@ -1883,6 +1886,7 @@ async fn invoke_portable_capability_runtime(
                 code: error.code,
                 message: error.message,
                 receipt: None,
+                status: None,
             })
         })?;
     portable_request(result).map_err(|error| {
@@ -1890,6 +1894,7 @@ async fn invoke_portable_capability_runtime(
             code: "portable/invalid-response".into(),
             message: format!("{error:?}"),
             receipt: None,
+            status: None,
         })
     })
 }
@@ -3033,7 +3038,7 @@ mod contract_registration_tests {
     fn registration_contract_mismatch_retains_its_event_identity() {
         let error = portable_event_registration_error(
             cordis_executor::ForeignEventRegistrationError::Registration(
-                cordis_core::event::ListenerRegistrationError::RuntimeEventContractMismatch {
+                cordis_core::event::ListenerRegistrationError::EventContractMismatch {
                     event: "cordis.test.lookup".into(),
                 },
             ),
@@ -3700,6 +3705,7 @@ mod contract_registration_tests {
                 code: "fixture/refused".into(),
                 message: "fixture refusal".into(),
                 receipt: None,
+                status: None,
             })),
             Error::ProviderFailure(cordis::plugin::portable_capability::ProviderFailure {
                 code,

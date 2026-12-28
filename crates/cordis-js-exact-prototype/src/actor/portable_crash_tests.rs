@@ -154,6 +154,7 @@ async fn actor_panic_completes_a_real_core_portable_invocation() {
                 code: "portable/js-actor-crash".into(),
                 message: "V8 provider actor crashed".into(),
                 receipt: None,
+                status: None,
             })
         ))
     );

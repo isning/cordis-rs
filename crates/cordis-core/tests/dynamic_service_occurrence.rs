@@ -272,7 +272,7 @@ fn isolate_realm_and_runtime_lifetime_contract_binding_are_exact() {
 async fn exact_dynamic_dependency_converges_on_new_occurrences_without_rebinding_old_refs() {
     let root = Context::new();
     let foreign = capture_foreign_context(&root).unwrap();
-    let name = ServiceName::new("dynamic-dependency".to_owned());
+    let name = ServiceName::new("dynamic-dependency");
     let contract = contract("dependency");
     let applies = Arc::new(AtomicUsize::new(0));
     let consumer = root
@@ -323,7 +323,7 @@ async fn exact_dynamic_dependency_converges_on_new_occurrences_without_rebinding
 async fn provider_and_consumer_generation_teardown_revoke_exact_handles_without_leaks() {
     let root = Context::new();
     let foreign_root = capture_foreign_context(&root).unwrap();
-    let name = ServiceName::new("generation-owned".to_owned());
+    let name = ServiceName::new("generation-owned");
     let contract = contract("generation-owned");
     let values = Arc::new(Mutex::new(Vec::new()));
     let capabilities = Arc::new(Mutex::new(Vec::new()));
@@ -460,7 +460,7 @@ async fn exact_dynamic_dependency_reports_contract_mismatch_instead_of_missing()
 #[test]
 fn native_and_executor_local_contracts_share_one_runtime_binding_table() {
     let native_first = Context::new();
-    let dynamic_name = ServiceName::new(NativeSameName::NAME.to_owned());
+    let dynamic_name = ServiceName::new(NativeSameName::NAME);
     let dynamic_contract = contract("same-name");
     let _native_publication = native_first.provide(Arc::new(NativeSameName)).unwrap();
     let foreign = capture_foreign_context(&native_first).unwrap();

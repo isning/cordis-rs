@@ -690,7 +690,7 @@ impl From<WireCodec> for CodecId {
     }
 }
 
-impl From<CodecId> for cordis_core::WireCodecId {
+impl From<CodecId> for cordis_core::event::WireCodecId {
     #[inline]
     fn from(codec: CodecId) -> Self {
         WireCodec::from(codec).into()
@@ -1231,6 +1231,7 @@ fn decode_request_packet(packet: ValuePacket) -> Result<(CodecRequest, u64), Por
                 code: "cordis/codec-unsupported".into(),
                 message: format!("unknown codec '{codec_str}'"),
                 receipt: None,
+                status: None,
             })?;
             return Ok((
                 CodecRequest {
@@ -1262,6 +1263,7 @@ fn decode_request_packet(packet: ValuePacket) -> Result<(CodecRequest, u64), Por
             code: "cordis/codec-unsupported".into(),
             message: format!("unknown codec '{codec_str}'"),
             receipt: None,
+            status: None,
         })?;
         return Ok((
             CodecRequest {
@@ -1276,6 +1278,7 @@ fn decode_request_packet(packet: ValuePacket) -> Result<(CodecRequest, u64), Por
         code: "cordis/codec-envelope-invalid".into(),
         message: "request packet did not match multi-codec envelope layout".into(),
         receipt: None,
+        status: None,
     })
 }
 
@@ -1361,6 +1364,7 @@ where
                         "service contract fingerprint mismatch: provider={provider_fingerprint:#018x}, caller={caller_fingerprint:#018x}"
                     ),
                     receipt: None,
+                    status: None,
                 });
             }
             if !supported.contains(request.codec) {
@@ -1372,6 +1376,7 @@ where
                         supported.as_slice()
                     ),
                     receipt: None,
+                    status: None,
                 });
             }
             let expected_codec = request.codec;
@@ -1385,6 +1390,7 @@ where
                         expected_codec.as_str()
                     ),
                     receipt: None,
+                    status: None,
                 });
             }
             Ok(encode_response_packet(response))
@@ -1427,10 +1433,10 @@ where
         + Sync
         + 'static,
 {
-    let codec_mask: cordis_core::WireCodecMask = supported_codecs.to_codec_mask().into();
+    let codec_mask: cordis_core::event::WireCodecMask = supported_codecs.to_codec_mask().into();
     let endpoint =
         make_codec_portable_endpoint_with_fingerprint(supported_codecs, contract_fingerprint, handler);
-    let payload = MultiLanePayload::new().with_portable(contract, codec_mask, endpoint);
+    let payload = MultiLanePayload::new().with_portable(contract, codec_mask, None, endpoint);
     context.provide_multi_lane(name, payload).map_err(|err| match err {
         MultiLanePublishError::InactiveContext => PortableServiceError::StaleGeneration,
         MultiLanePublishError::ExecutionDomainUnbound => {

@@ -5,8 +5,8 @@ use super::listener::{
     CallbackValue, ChainError, Listener, ListenerOptions, ListenerRegistration, NextFn,
 };
 use super::store::{
-    ClaimedUnregistration, EventContract, HookEntry, HookKind, HookLane, HookSlice,
-    PreflightSnapshot,
+    ClaimedUnregistration, EventContract, HookEntry, HookKind, HookLane, HookSlice, PreflightLane,
+    PreflightQuery, PreflightSnapshot,
 };
 use super::types::{
     DispatchError, ErasedPayload, Event, EventName, EventOperation, InvocationFailure,
@@ -20,13 +20,12 @@ use std::error::Error;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 #[derive(Clone)]
 struct ListenerObservationMeta {
     id: ListenerRegistrationId,
     event: EventName,
-    contract_event: &'static str,
     role: super::ListenerRole,
     scope: crate::observation::ScopeId,
     options: ListenerOptions,
@@ -44,9 +43,7 @@ fn publish_listener_change(
         crate::observation::RuntimeObservation::ListenerRegistration {
             change,
             listener: meta.id.clone(),
-            event: meta.contract_event,
-            #[cfg(feature = "experimental-foreign")]
-            runtime_event: meta.event.semantic_name(),
+            event: meta.event.semantic_name(),
             role: meta.role,
             scope: meta.scope.clone(),
             options: meta.options,
@@ -54,20 +51,19 @@ fn publish_listener_change(
     );
 }
 
-fn claim_entry<E: Event>(root: &Root, event: &EventName, entry: &HookEntry) -> bool {
+fn claim_entry(root: &Root, event: &EventName, entry: &HookEntry) -> bool {
     let (claimed, unregistration) = root.events.claim_entry(event, entry);
     if !matches!(unregistration, ClaimedUnregistration::None) && root.observations.has_observers() {
-        let (obs_event, contract_event) = match unregistration {
+        let obs_event = match unregistration {
             ClaimedUnregistration::WirePrefix(prefix) => {
-                (EventName::dynamic(prefix.into_string()), WireEvent::NAME)
+                EventName::dynamic(prefix.into_string())
             }
-            ClaimedUnregistration::Exact => (event.clone(), E::NAME),
+            ClaimedUnregistration::Exact => event.clone(),
             ClaimedUnregistration::None => unreachable!(),
         };
         let meta = ListenerObservationMeta {
             id: entry.id.clone(),
             event: obs_event,
-            contract_event,
             role: entry.lane.role(),
             scope: crate::observation::ScopeId::from_layer(
                 &root.scope_membership,
@@ -97,18 +93,19 @@ fn drop_unclaimed_entries(
     }
 }
 
-fn drop_hook_slice(logger: &crate::logger::Logger, hooks: HookSlice) {
-    match Arc::try_unwrap(hooks) {
-        Ok(boxed) => {
-            for entry in boxed.into_vec().into_iter().flatten() {
+fn drop_hook_slice(context: &Context, mut hooks: HookSlice) {
+    if let Some(slice) = Arc::get_mut(&mut hooks) {
+        let mut logger = None;
+        for slot in slice {
+            if let Some(entry) = slot.take() {
+                let log = logger.get_or_insert_with(|| context.logger());
                 crate::contained::contain(
                     "unclaimed event listener snapshot destruction",
-                    Some(logger),
+                    Some(log),
                     || drop(entry),
                 );
             }
         }
-        Err(shared) => drop(shared),
     }
 }
 
@@ -282,21 +279,180 @@ impl LaneSelect {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MixedEntryTarget<'a> {
+    event: &'a EventName,
+    routing: &'a Routing,
+}
+
+#[derive(Clone, Copy)]
+struct WaterfallPlan<'a> {
+    event: &'a EventName,
+    routing: &'a Routing,
+    lane_select: LaneSelect,
+}
+
+struct AdmittedWaterfallStep<Q> {
+    hook: Arc<HookEntry>,
+    exec_lane: CarrierLane,
+    lane_select: LaneSelect,
+    exec_payload: Q,
+    #[cfg(feature = "experimental-foreign")]
+    target_domain: Option<crate::service::PortableExecutionDomain>,
+    #[cfg(feature = "experimental-foreign")]
+    wait_guard: Option<crate::service::PortableWait>,
+}
+
+enum WaterfallAdmission<P, Q> {
+    Admitted(AdmittedWaterfallStep<Q>),
+    Skipped(P),
+}
+
+struct WaterfallHookCtx<'a> {
+    root: &'a Root,
+    event: &'a EventName,
+    logger: &'a crate::logger::Logger,
+    #[cfg(feature = "experimental-foreign")]
+    active_around: &'a Option<AroundDomain>,
+}
+
+fn live_tail_wire_mask(
+    tail: &[Option<Arc<HookEntry>>],
+    routing: &Routing,
+) -> crate::codec::WireCodecMask {
+    let mut mask = crate::codec::WireCodecMask::ALL;
+    for entry in tail.iter().flatten() {
+        if entry.is_eligible(routing)
+            && entry.live.load(std::sync::atomic::Ordering::Acquire)
+            && let HookLane::WireOnly { codec_mask, .. } = &entry.lane
+        {
+            mask = mask.intersection(*codec_mask);
+        }
+    }
+    mask
+}
+
+fn live_waterfall_wire_tail_mask(
+    tail: &[(Weak<HookEntry>, crate::codec::WireCodecMask)],
+) -> crate::codec::WireCodecMask {
+    let mut mask = crate::codec::WireCodecMask::ALL;
+    for (weak, codec_mask) in tail {
+        if weak
+            .upgrade()
+            .is_some_and(|h| h.live.load(std::sync::atomic::Ordering::Acquire))
+        {
+            mask = mask.intersection(*codec_mask);
+        }
+    }
+    mask
+}
+
+fn admit_waterfall_hook<P, Q>(
+    ctx: WaterfallHookCtx<'_>,
+    hook: Arc<HookEntry>,
+    input: P,
+    convert: impl FnOnce(
+        &HookEntry,
+        P,
+    ) -> Result<(CarrierLane, LaneSelect, P, Option<Q>), DispatchError>,
+    unwrap_same: impl FnOnce(P) -> Q,
+) -> Result<WaterfallAdmission<P, Q>, DispatchError> {
+    if !hook.live.load(std::sync::atomic::Ordering::Acquire) {
+        drop_unclaimed_entries(ctx.logger, std::iter::once(hook));
+        return Ok(WaterfallAdmission::Skipped(input));
+    }
+    let (exec_lane, lane_select, input, converted) = match convert(&hook, input) {
+        Ok(res) => res,
+        Err(err) => {
+            drop_unclaimed_entries(ctx.logger, std::iter::once(hook));
+            return Err(err);
+        }
+    };
+    #[cfg(feature = "experimental-foreign")]
+    let target_domain = hook
+        .portable_generation
+        .as_ref()
+        .and_then(crate::fiber::GenerationId::portable_domain)
+        .cloned();
+    #[cfg(feature = "experimental-foreign")]
+    let wait_guard = if let (Some(target), Some(active)) = (&target_domain, ctx.active_around) {
+        let caller = active.lock().clone();
+        match caller
+            .as_ref()
+            .map(|caller| {
+                ctx.root
+                    .capabilities
+                    .wait_graph
+                    .reserve(caller, [target.clone()])
+            })
+            .transpose()
+        {
+            Ok(wait) => wait,
+            Err(()) => {
+                let error = InvocationFailure::portable(super::PortableEventFailure {
+                    code: "execution-domain-reentry-unsupported".into(),
+                    message: DispatchError::PortableExecutionDomainReentry.to_string(),
+                })
+                .correlate(hook.id.clone());
+                drop(converted);
+                drop_unclaimed_entries(ctx.logger, std::iter::once(hook));
+                return Err(DispatchError::Invocation(error));
+            }
+        }
+    } else {
+        None
+    };
+    if !claim_entry(ctx.root, ctx.event, &hook) {
+        #[cfg(feature = "experimental-foreign")]
+        drop(wait_guard);
+        drop(converted);
+        drop_unclaimed_entries(ctx.logger, std::iter::once(hook));
+        return Ok(WaterfallAdmission::Skipped(input));
+    }
+    let exec_payload = match converted {
+        Some(payload) => {
+            drop(input);
+            payload
+        }
+        None => unwrap_same(input),
+    };
+    Ok(WaterfallAdmission::Admitted(AdmittedWaterfallStep {
+        hook,
+        exec_lane,
+        lane_select,
+        exec_payload,
+        #[cfg(feature = "experimental-foreign")]
+        target_domain,
+        #[cfg(feature = "experimental-foreign")]
+        wait_guard,
+    }))
+}
+
 impl Context {
-    /// Return the atomic bitwise-AND wire codec mask across all live `WireOnly`
-    /// and `Dual` listeners registered for `event` (defaulting to `0xFF` when
-    /// no wire-capable listeners are present).
-    pub fn event_wire_codec_mask(&self, event: &str) -> crate::codec::WireCodecMask {
-        self.root.events.wire_codec_mask_by_str(event)
+    /// Return the atomic bitwise-AND wire codec mask across all eligible live
+    /// `WireOnly` and `Dual` listeners registered for `(event, routing)`
+    /// (defaulting to `0xFF` when no wire-capable listeners are present, or
+    /// `WireCodecMask::EMPTY` when `routing` carries a foreign [`crate::Scope`]).
+    pub fn event_wire_codec_mask(
+        &self,
+        event: &str,
+        routing: &Routing,
+    ) -> crate::codec::WireCodecMask {
+        if let Routing::Scoped(scope) = routing
+            && !scope.belongs_to(&self.root.scope_membership)
+        {
+            return crate::codec::WireCodecMask::EMPTY;
+        }
+        self.root.events.wire_codec_mask_by_str(event, routing)
     }
 
     /// Zero-allocation variant of [`Self::event_wire_codec_mask`] for static
     /// typed Event contracts.
-    pub fn wire_codec_mask<E: Event>(&self) -> crate::codec::WireCodecMask {
-        self.root.events.wire_codec_mask_by_str(E::NAME)
+    pub fn wire_codec_mask<E: Event>(&self, routing: &Routing) -> crate::codec::WireCodecMask {
+        self.event_wire_codec_mask(E::NAME, routing)
     }
 
-    fn register_hook<E: Event>(
+    fn register_hook(
         &self,
         event: EventName,
         contract: EventContract,
@@ -310,7 +466,6 @@ impl Context {
         let meta = ListenerObservationMeta {
             id: id.clone(),
             event: event.clone(),
-            contract_event: E::NAME,
             role: lane.role(),
             scope: crate::observation::ScopeId::from_context(self),
             options,
@@ -387,9 +542,9 @@ impl Context {
         })
     }
 
-    fn publish_dispatch_completion<E: Event>(
+    fn publish_dispatch_completion(
         &self,
-        _event: &EventName,
+        event: &EventName,
         operation: EventOperation,
         routing: &Routing,
         outcome: super::DispatchOutcomeKind,
@@ -401,9 +556,7 @@ impl Context {
             .observations
             .publish(crate::observation::RuntimeObservation::DispatchCompleted {
                 operation,
-                event: E::NAME,
-                #[cfg(feature = "experimental-foreign")]
-                runtime_event: _event.semantic_name(),
+                event: event.semantic_name(),
                 routing: crate::observation::ObservationRouting::from_routing(routing),
                 outcome,
             });
@@ -420,7 +573,7 @@ impl Context {
         L: Listener<E>,
     {
         let kind = super::listener::into_hook::<E, L>(listener, self.clone());
-        self.register_hook::<E>(
+        self.register_hook(
             event,
             EventContract::of::<E>(),
             HookLane::NativeOnly(kind),
@@ -488,7 +641,7 @@ impl Context {
         L: Listener<WireEvent>,
     {
         let hook = super::listener::into_hook::<WireEvent, L>(listener, self.clone());
-        self.register_hook::<WireEvent>(
+        self.register_hook(
             EventName::dynamic(event.into()),
             EventContract::Wire,
             HookLane::WireOnly { hook, codec_mask },
@@ -550,14 +703,7 @@ impl Context {
                                 value.map(|v| Box::new(v) as ErasedPayload),
                             )
                         })
-                        .map_err(|err| {
-                            let diagnostic = err.to_string();
-                            let erased: Box<dyn Error> = Box::new(err);
-                            match erased.downcast::<InvocationFailure>() {
-                                Ok(failure) => *failure,
-                                Err(_) => InvocationFailure::returned(diagnostic),
-                            }
-                        })
+                        .map_err(super::listener::normalize_returned)
                 })
             });
         let lane = HookLane::WireOnly {
@@ -570,7 +716,6 @@ impl Context {
         let meta = ListenerObservationMeta {
             id: id.clone(),
             event: EventName::dynamic(prefix.clone()),
-            contract_event: WireEvent::NAME,
             role: lane.role(),
             scope: crate::observation::ScopeId::from_context(self),
             options,
@@ -650,7 +795,7 @@ impl Context {
                 wire: wire_kind.role(),
             });
         }
-        self.register_hook::<E>(
+        self.register_hook(
             EventName::from_static(E::NAME),
             EventContract::dual::<E>(),
             HookLane::Dual {
@@ -674,7 +819,7 @@ impl Context {
         L: Listener<E>,
     {
         let kind = super::listener::into_hook::<E, L>(listener, self.clone());
-        self.register_hook::<E>(
+        self.register_hook(
             EventName::from_static(E::NAME),
             EventContract::of::<E>(),
             HookLane::NativeOnly(kind),
@@ -715,7 +860,7 @@ impl Context {
             HookKind::Around(callback) => callback,
             _ => unreachable!("around adapter always produces an around hook"),
         };
-        self.register_hook::<E>(
+        self.register_hook(
             EventName::foreign::<E>(event),
             EventContract::of::<E>(),
             HookLane::NativeOnly(HookKind::Dynamic { plain, around }),
@@ -774,7 +919,7 @@ impl Context {
             });
         let kind =
             super::listener::into_hook::<super::PortablePacketEvent, _>(callback, self.clone());
-        self.register_hook::<super::PortablePacketEvent>(
+        self.register_hook(
             EventName::dynamic(contract.name().to_owned()),
             EventContract::portable(contract.args().clone(), contract.output().clone()),
             HookLane::NativeOnly(kind),
@@ -813,7 +958,7 @@ impl Context {
         );
         let kind =
             super::listener::into_hook::<super::PortablePacketEvent, _>(callback, self.clone());
-        self.register_hook::<super::PortablePacketEvent>(
+        self.register_hook(
             EventName::dynamic(contract.name().to_owned()),
             EventContract::portable(contract.args().clone(), contract.output().clone()),
             HookLane::NativeOnly(kind),
@@ -840,7 +985,7 @@ impl Context {
             });
         let kind =
             super::listener::into_hook::<super::PortablePacketEvent, _>(callback, self.clone());
-        self.register_hook::<super::PortablePacketEvent>(
+        self.register_hook(
             EventName::dynamic(contract.name().to_owned()),
             EventContract::portable(contract.args().clone(), contract.output().clone()),
             HookLane::NativeOnly(kind),
@@ -894,7 +1039,7 @@ impl Context {
         );
         let kind =
             super::listener::into_hook::<super::PortablePacketEvent, _>(callback, self.clone());
-        self.register_hook::<super::PortablePacketEvent>(
+        self.register_hook(
             EventName::dynamic(contract.name().to_owned()),
             EventContract::portable(contract.args().clone(), contract.output().clone()),
             HookLane::NativeOnly(kind),
@@ -903,58 +1048,30 @@ impl Context {
         )
     }
 
-    fn preflight_core(
-        &self,
-        event: &EventName,
-        contract: &EventContract,
-        routing: &Routing,
-        operation: EventOperation,
-        selection: Option<&[super::ListenerRegistrationId]>,
-        incoming_codec_bit: Option<crate::codec::WireCodecId>,
-    ) -> Result<PreflightSnapshot, DispatchError> {
-        if let Routing::Scoped(scope) = routing
+    fn preflight_core(&self, query: PreflightQuery<'_>) -> Result<PreflightSnapshot, DispatchError> {
+        if let Routing::Scoped(scope) = query.routing
             && !scope.belongs_to(&self.root.scope_membership)
         {
             return Err(DispatchError::ForeignScope);
         }
-        self.root.events.preflight(
-            event,
-            contract,
-            routing,
-            operation,
-            selection,
-            incoming_codec_bit,
-        )
+        self.root.events.preflight(query)
     }
 
     #[cfg(feature = "internal-api")]
-    #[allow(clippy::too_many_arguments)]
     fn preflight_core_in_generation<T>(
         &self,
-        event: &EventName,
-        contract: &EventContract,
-        routing: &Routing,
-        operation: EventOperation,
-        selection: Option<&[super::ListenerRegistrationId]>,
-        incoming_codec_bit: Option<crate::codec::WireCodecId>,
+        query: PreflightQuery<'_>,
         generation: &crate::fiber::GenerationId,
         finalize: impl FnOnce(PreflightSnapshot) -> Result<T, DispatchError>,
     ) -> Result<Result<T, DispatchError>, crate::context::StaleForeignGeneration> {
-        if let Routing::Scoped(scope) = routing
+        if let Routing::Scoped(scope) = query.routing
             && !scope.belongs_to(&self.root.scope_membership)
         {
             return Ok(Err(DispatchError::ForeignScope));
         }
         self.fiber
             .commit_generation_operation(generation, || {
-                let snapshot = self.root.events.preflight(
-                    event,
-                    contract,
-                    routing,
-                    operation,
-                    selection,
-                    incoming_codec_bit,
-                )?;
+                let snapshot = self.root.events.preflight(query)?;
                 finalize(snapshot)
             })
             .map_err(|_| crate::context::StaleForeignGeneration)
@@ -966,7 +1083,30 @@ impl Context {
         routing: &Routing,
         operation: EventOperation,
     ) -> Result<PreflightSnapshot, DispatchError> {
-        self.preflight_core(event, &EventContract::of::<E>(), routing, operation, None, None)
+        self.preflight_core(PreflightQuery {
+            event,
+            contract: &EventContract::of::<E>(),
+            routing,
+            operation,
+            selection: None,
+            lane: PreflightLane::NativeOnly,
+        })
+    }
+
+    fn preflight_mixed<E: Event>(
+        &self,
+        event: &EventName,
+        routing: &Routing,
+        operation: EventOperation,
+    ) -> Result<PreflightSnapshot, DispatchError> {
+        self.preflight_core(PreflightQuery {
+            event,
+            contract: &EventContract::of::<E>(),
+            routing,
+            operation,
+            selection: None,
+            lane: PreflightLane::Mixed,
+        })
     }
 
     fn preflight_wire(
@@ -976,14 +1116,14 @@ impl Context {
         operation: EventOperation,
         incoming_codec_bit: crate::codec::WireCodecId,
     ) -> Result<PreflightSnapshot, DispatchError> {
-        self.preflight_core(
+        self.preflight_core(PreflightQuery {
             event,
-            &EventContract::Wire,
+            contract: &EventContract::Wire,
             routing,
             operation,
-            None,
-            Some(incoming_codec_bit),
-        )
+            selection: None,
+            lane: PreflightLane::Wire(incoming_codec_bit),
+        })
     }
 
     #[cfg(feature = "internal-api")]
@@ -997,12 +1137,14 @@ impl Context {
     ) -> Result<Result<PreflightSnapshot, DispatchError>, crate::context::StaleForeignGeneration>
     {
         self.preflight_core_in_generation(
-            event,
-            &EventContract::of::<E>(),
-            routing,
-            operation,
-            selection,
-            None,
+            PreflightQuery {
+                event,
+                contract: &EventContract::of::<E>(),
+                routing,
+                operation,
+                selection,
+                lane: PreflightLane::NativeOnly,
+            },
             generation,
             Ok,
         )
@@ -1019,12 +1161,14 @@ impl Context {
     ) -> Result<Result<PreflightSnapshot, DispatchError>, crate::context::StaleForeignGeneration>
     {
         self.preflight_core_in_generation(
-            event,
-            &EventContract::Wire,
-            routing,
-            operation,
-            None,
-            Some(incoming_codec_bit),
+            PreflightQuery {
+                event,
+                contract: &EventContract::Wire,
+                routing,
+                operation,
+                selection: None,
+                lane: PreflightLane::Wire(incoming_codec_bit),
+            },
             generation,
             Ok,
         )
@@ -1043,12 +1187,14 @@ impl Context {
         let event_contract =
             EventContract::portable(contract.args().clone(), contract.output().clone());
         let reserved = self.preflight_core_in_generation(
-            &event,
-            &event_contract,
-            routing,
-            operation,
-            None,
-            None,
+            PreflightQuery {
+                event: &event,
+                contract: &event_contract,
+                routing,
+                operation,
+                selection: None,
+                lane: PreflightLane::NativeOnly,
+            },
             generation,
             |snapshot| {
                 let wait = generation
@@ -1074,13 +1220,13 @@ impl Context {
         Ok(reserved.and_then(|(snapshot, wait)| match wait {
             Ok(wait) => Ok(PortableDispatch { snapshot, wait }),
             Err(()) => {
-                drop_hook_slice(&self.logger(), snapshot.hooks);
+                drop_hook_slice(self, snapshot.hooks);
                 Err(DispatchError::PortableExecutionDomainReentry)
             }
         }))
     }
 
-    async fn run_dispatched<E, S, T, Fut>(
+    async fn run_dispatched<S, T, Fut>(
         &self,
         event: &EventName,
         operation: EventOperation,
@@ -1090,18 +1236,17 @@ impl Context {
         run: impl FnOnce(S) -> Fut,
     ) -> Result<T, DispatchError>
     where
-        E: Event,
         Fut: Future<Output = Result<T, DispatchError>>,
     {
         let result = match preflight {
             Ok(snapshot) => run(snapshot).await,
             Err(error) => Err(error),
         };
-        self.publish_dispatch_completion::<E>(event, operation, routing, classify(&result));
+        self.publish_dispatch_completion(event, operation, routing, classify(&result));
         result
     }
 
-    async fn run_waterfall_dispatched<E, S, T, Tail, Fut>(
+    async fn run_waterfall_dispatched<S, T, Tail, Fut>(
         &self,
         event: &EventName,
         routing: &Routing,
@@ -1110,7 +1255,6 @@ impl Context {
         run: impl FnOnce(S, Tail) -> Fut,
     ) -> Result<T, DispatchError>
     where
-        E: Event,
         Fut: Future<Output = Result<T, DispatchError>>,
     {
         let result = match preflight {
@@ -1120,7 +1264,7 @@ impl Context {
                 Err(error)
             }
         };
-        self.publish_dispatch_completion::<E>(
+        self.publish_dispatch_completion(
             event,
             EventOperation::Waterfall,
             routing,
@@ -1278,33 +1422,6 @@ impl Context {
         })
     }
 
-    fn collect_indices(
-        hooks: &HookSlice,
-        routing: &Routing,
-        selection: Option<&[ListenerRegistrationId]>,
-    ) -> Option<Vec<usize>> {
-        selection.map(|ids| {
-            let mut out = Vec::with_capacity(ids.len());
-            let mut seen = (ids.len() > 16)
-                .then(|| std::collections::HashSet::with_capacity(ids.len()));
-            for id in ids {
-                if let Some(idx) = hooks.iter().position(|slot| {
-                    slot.as_ref()
-                        .is_some_and(|entry| &entry.id == id && entry.is_eligible(routing))
-                }) {
-                    let is_new = match seen.as_mut() {
-                        Some(set) => set.insert(idx),
-                        None => !out.contains(&idx),
-                    };
-                    if is_new {
-                        out.push(idx);
-                    }
-                }
-            }
-            out
-        })
-    }
-
     async fn dispatch_query_entry(
         entry: Arc<HookEntry>,
         lane_select: LaneSelect,
@@ -1332,14 +1449,12 @@ impl Context {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn prepare_mixed_entry<E, Enc, EncErr>(
         &self,
-        event: &EventName,
+        target: MixedEntryTarget<'_>,
         hooks: &mut HookSlice,
         idx: usize,
-        routing: &Routing,
-        args: &E::Args,
+        args: Option<&E::Args>,
         encoder: &mut Option<Enc>,
         encoded_wire: &mut Option<OpaqueWirePayload>,
     ) -> Result<Option<Arc<HookEntry>>, DispatchError>
@@ -1351,37 +1466,35 @@ impl Context {
         let Some(entry_ref) = hooks[idx].as_ref() else {
             return Ok(None);
         };
-        if !entry_ref.is_eligible(routing)
+        if !entry_ref.is_eligible(target.routing)
             || !entry_ref.live.load(std::sync::atomic::Ordering::Acquire)
         {
             return Ok(None);
         }
-        if let HookLane::WireOnly { codec_mask, .. } = &entry_ref.lane {
-            let codec_mask = *codec_mask;
-            if encoded_wire.is_none() {
-                let enc = encoder.take().expect("lazy wire encoder runs at most once");
-                let payload = std::panic::catch_unwind(AssertUnwindSafe(|| enc(args)))
-                    .map_err(|panic| {
-                        DispatchError::Invocation(InvocationFailure::panic(panic_message(panic)))
-                    })?
-                    .map_err(|err| {
-                        let failure = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            InvocationFailure::returned(err.to_string())
-                        }))
-                        .unwrap_or_else(|panic| InvocationFailure::panic(panic_message(panic)));
-                        DispatchError::Invocation(failure)
-                    })?;
-                *encoded_wire = Some(payload);
-            }
-            let wire = encoded_wire.as_ref().expect("wire payload encoded");
-            if !codec_mask.contains(wire.codec) {
+        if matches!(entry_ref.lane, HookLane::WireOnly { .. }) && encoded_wire.is_none() {
+            let enc = encoder.take().expect("lazy wire encoder runs at most once");
+            let args = args.expect("args retained before lazy wire encode");
+            let payload = std::panic::catch_unwind(AssertUnwindSafe(|| enc(args)))
+                .map_err(|panic| {
+                    DispatchError::Invocation(InvocationFailure::panic(panic_message(panic)))
+                })?
+                .map_err(|err| {
+                    let failure = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        InvocationFailure::returned(err.to_string())
+                    }))
+                    .unwrap_or_else(|panic| InvocationFailure::panic(panic_message(panic)));
+                    DispatchError::Invocation(failure)
+                })?;
+            let required_mask = live_tail_wire_mask(&hooks[idx..], target.routing);
+            if !required_mask.contains(payload.codec) {
                 return Err(DispatchError::WireCodecUnsupported {
-                    incoming_codec: wire.codec,
-                    bucket_codec_mask: codec_mask,
+                    incoming_codec: payload.codec,
+                    bucket_codec_mask: required_mask,
                 });
             }
+            *encoded_wire = Some(payload);
         }
-        if !claim_entry::<E>(&self.root, event, entry_ref) {
+        if !claim_entry(&self.root, target.event, entry_ref) {
             return Ok(None);
         }
         Ok(Some(take_or_clone_entry(hooks, idx)))
@@ -1393,7 +1506,7 @@ impl Context {
         event: &EventName,
         mut hooks: HookSlice,
         routing: &Routing,
-        selection: Option<&[ListenerRegistrationId]>,
+        selected_indices: Option<Box<[usize]>>,
         lane_select: LaneSelect,
         args: E::Args,
     ) -> Result<(), DispatchError>
@@ -1401,29 +1514,34 @@ impl Context {
         E: Event,
         E::Args: Clone,
     {
-        let logger = self.logger();
-        let selected_indices = Self::collect_indices(&hooks, routing, selection);
-        let len = selected_indices
-            .as_ref()
-            .map_or(hooks.len(), std::vec::Vec::len);
+        let selected_indices = selected_indices.as_deref();
+        let len = selected_indices.map_or(hooks.len(), <[usize]>::len);
+        let last_eligible_pos = (0..len).rev().find(|&pos| {
+            let idx = selected_indices.map_or(pos, |v| v[pos]);
+            hooks[idx].as_ref().is_some_and(|entry| {
+                entry.is_eligible(routing)
+                    && lane_select.kind(&entry.lane).is_some()
+                    && entry.live.load(std::sync::atomic::Ordering::Acquire)
+            })
+        });
         let mut args = Some(args);
 
         for pos in 0..len {
-            let idx = selected_indices.as_ref().map_or(pos, |v| v[pos]);
+            let idx = selected_indices.map_or(pos, |v| v[pos]);
             let Some(entry_ref) = hooks[idx].as_ref() else {
                 continue;
             };
-            if selected_indices.is_none() && !entry_ref.is_eligible(routing) {
+            if !entry_ref.is_eligible(routing) {
                 continue;
             }
             if lane_select.kind(&entry_ref.lane).is_none() {
                 continue;
             }
-            if !claim_entry::<E>(&self.root, event, entry_ref) {
+            if !claim_entry(&self.root, event, entry_ref) {
                 continue;
             }
             let entry = take_or_clone_entry(&mut hooks, idx);
-            let payload = if pos + 1 == len {
+            let payload = if Some(pos) == last_eligible_pos {
                 args.take().expect("args moved on final listener")
             } else {
                 args.as_ref()
@@ -1438,11 +1556,11 @@ impl Context {
             )
             .await
             {
-                drop_hook_slice(&logger, hooks);
+                drop_hook_slice(self, hooks);
                 return Err(DispatchError::Invocation(failure));
             }
         }
-        drop_hook_slice(&logger, hooks);
+        drop_hook_slice(self, hooks);
         Ok(())
     }
 
@@ -1459,7 +1577,6 @@ impl Context {
         E: Event,
         E::Args: Clone,
     {
-        let logger = self.logger();
         let mut claimed = Vec::new();
         for idx in 0..hooks.len() {
             let Some(entry_ref) = hooks[idx].as_ref() else {
@@ -1471,11 +1588,11 @@ impl Context {
             if lane_select.kind(&entry_ref.lane).is_none() {
                 continue;
             }
-            if claim_entry::<E>(&self.root, event, entry_ref) {
+            if claim_entry(&self.root, event, entry_ref) {
                 claimed.push(take_or_clone_entry(&mut hooks, idx));
             }
         }
-        drop_hook_slice(&logger, hooks);
+        drop_hook_slice(self, hooks);
 
         let claimed_len = claimed.len();
         let mut args = Some(args);
@@ -1514,8 +1631,14 @@ impl Context {
         E: Event,
         E::Args: Clone,
     {
-        let logger = self.logger();
         let len = hooks.len();
+        let last_eligible_idx = (0..len).rev().find(|&idx| {
+            hooks[idx].as_ref().is_some_and(|entry| {
+                entry.is_eligible(routing)
+                    && lane_select.kind(&entry.lane).is_some()
+                    && entry.live.load(std::sync::atomic::Ordering::Acquire)
+            })
+        });
         let mut args = Some(args);
         for idx in 0..len {
             let Some(entry_ref) = hooks[idx].as_ref() else {
@@ -1527,11 +1650,11 @@ impl Context {
             if lane_select.kind(&entry_ref.lane).is_none() {
                 continue;
             }
-            if !claim_entry::<E>(&self.root, event, entry_ref) {
+            if !claim_entry(&self.root, event, entry_ref) {
                 continue;
             }
             let entry = take_or_clone_entry(&mut hooks, idx);
-            let payload = if idx + 1 == len {
+            let payload = if Some(idx) == last_eligible_idx {
                 args.take().expect("args moved on final query listener")
             } else {
                 args.as_ref()
@@ -1546,27 +1669,24 @@ impl Context {
                     let output = *output
                         .downcast::<E::Output>()
                         .expect("Event contract guarantees Responder output type");
-                    drop_hook_slice(&logger, hooks);
+                    drop_hook_slice(self, hooks);
                     return Ok(QueryOutcome::Answer(output));
                 }
                 Err(failure) => {
-                    drop_hook_slice(&logger, hooks);
+                    drop_hook_slice(self, hooks);
                     return Err(DispatchError::Invocation(failure));
                 }
             }
         }
-        drop_hook_slice(&logger, hooks);
+        drop_hook_slice(self, hooks);
         Ok(QueryOutcome::Miss)
     }
 
     /// Run an owned Mapper/Around waterfall using explicit routing (single lane).
-    #[allow(clippy::too_many_arguments)]
     async fn waterfall_inner<E, F, Fut, Err>(
         &self,
-        event: &EventName,
+        plan: WaterfallPlan<'_>,
         mut hooks: HookSlice,
-        routing: &Routing,
-        lane_select: LaneSelect,
         args: E::Args,
         tail: F,
         map_tail_error: fn(Err) -> InvocationFailure,
@@ -1577,6 +1697,13 @@ impl Context {
         Fut: Future<Output = Result<E::Output, Err>> + Send + 'static,
         Err: Error + 'static,
     {
+        let event = plan.event;
+        let routing = plan.routing;
+        let lane_select = plan.lane_select;
+        let home_lane = match lane_select {
+            LaneSelect::Native => CarrierLane::Native,
+            LaneSelect::Wire => CarrierLane::Wire,
+        };
         let tail = NextFn(Box::new(move |payload| {
             let args = *payload
                 .downcast::<E::Args>()
@@ -1614,7 +1741,7 @@ impl Context {
             }
             eligible.push(take_or_clone_entry(&mut hooks, idx));
         }
-        drop_hook_slice(&self.logger(), hooks);
+        drop_hook_slice(self, hooks);
 
         #[cfg(feature = "experimental-foreign")]
         let active_around: Option<AroundDomain> = eligible
@@ -1638,44 +1765,42 @@ impl Context {
             next = NextFn(Box::new(move |payload| {
                 Box::pin(async move {
                     let hook = hook.take();
-                    if !claim_entry::<E>(&root, &event, &hook) {
-                        drop_unclaimed_entries(&logger, std::iter::once(hook));
-                        return downstream.call(payload).await;
-                    }
-                    #[cfg(feature = "experimental-foreign")]
-                    let target = hook
-                        .portable_generation
-                        .as_ref()
-                        .and_then(crate::fiber::GenerationId::portable_domain)
-                        .cloned();
-                    #[cfg(feature = "experimental-foreign")]
-                    let wait_guard = if let (Some(target), Some(active)) = (&target, &active_around) {
-                        let caller = active.lock().clone();
-                        match caller
-                            .as_ref()
-                            .map(|caller| {
-                                root.capabilities
-                                    .wait_graph
-                                    .reserve(caller, [target.clone()])
-                            })
-                            .transpose()
-                        {
-                            Ok(wait) => wait,
-                            Err(()) => {
-                                let error =
-                                    InvocationFailure::portable(super::PortableEventFailure {
-                                        code: "execution-domain-reentry-unsupported".into(),
-                                        message: DispatchError::PortableExecutionDomainReentry
-                                            .to_string(),
-                                    })
-                                    .correlate(hook.id.clone());
-                                drop_unclaimed_entries(&logger, std::iter::once(hook));
-                                return Err(ChainError::Invocation(error));
-                            }
+                    let admitted = match admit_waterfall_hook(
+                        WaterfallHookCtx {
+                            root: &root,
+                            event: &event,
+                            logger: &logger,
+                            #[cfg(feature = "experimental-foreign")]
+                            active_around: &active_around,
+                        },
+                        hook,
+                        payload,
+                        |_, p| Ok((home_lane, lane_select, p, None)),
+                        std::convert::identity,
+                    ) {
+                        Ok(WaterfallAdmission::Admitted(step)) => step,
+                        Ok(WaterfallAdmission::Skipped(payload)) => {
+                            return downstream.call(payload).await;
                         }
-                    } else {
-                        None
+                        Err(DispatchError::Invocation(mut failure)) => {
+                            drop_uncalled_downstream(&uncalled, downstream, Some(&mut failure));
+                            return Err(ChainError::Invocation(failure));
+                        }
+                        Err(err) => {
+                            drop_uncalled_downstream(&uncalled, downstream, None);
+                            return Err(ChainError::Dispatch(err));
+                        }
                     };
+                    let AdmittedWaterfallStep {
+                        hook,
+                        exec_lane: _,
+                        lane_select,
+                        exec_payload: payload,
+                        #[cfg(feature = "experimental-foreign")]
+                        target_domain: target,
+                        #[cfg(feature = "experimental-foreign")]
+                        wait_guard,
+                    } = admitted;
                     let is_wire_prefix = matches!(
                         lane_select.kind(&hook.lane).unwrap(),
                         HookKind::WirePrefix { .. }
@@ -1719,9 +1844,6 @@ impl Context {
                             }
                             Ok(_) => unreachable!("Mapper/WirePrefix adapter returns a mapped payload"),
                             Err(mut failure) => {
-                                // A failed Mapper leaves the continuation uncalled.
-                                // Contain each listener snapshot separately, then
-                                // catch destruction of the remaining tail.
                                 drop_uncalled_downstream(&uncalled, downstream, Some(&mut failure));
                                 Err(ChainError::Invocation(failure))
                             }
@@ -1777,8 +1899,8 @@ impl Context {
         EncErr: Error + 'static,
     {
         let event = EventName::from_static(E::NAME);
-        let preflight = self.preflight::<E>(&event, &routing, EventOperation::Emit);
-        self.run_dispatched::<E, _, _, _>(
+        let preflight = self.preflight_mixed::<E>(&event, &routing, EventOperation::Emit);
+        self.run_dispatched(
             &event,
             EventOperation::Emit,
             &routing,
@@ -1829,35 +1951,44 @@ impl Context {
         Enc: FnOnce(&E::Args) -> Result<OpaqueWirePayload, EncErr>,
         EncErr: Error + 'static,
     {
-        let logger = self.logger();
         let len = hooks.len();
         let mut args = Some(args);
         let mut encoder = Some(encode_args);
         let mut encoded_wire: Option<OpaqueWirePayload> = None;
 
         // Pre-validate all eligible live WireOnly hooks before running any earlier
-        // Native/Dual hook or claiming any `.once()` hook (#16b).
+        // Native/Dual hook or claiming any `.once()` hook, and precompute the last
+        // eligible Native/Dual and WireOnly indices for zero-extra-clone delivery.
         let mut required_wire_mask = crate::codec::WireCodecMask::ALL;
-        let mut has_eligible_wire_only = false;
-        for entry in hooks.iter().flatten() {
+        let mut last_native_idx = None;
+        let mut last_wire_idx = None;
+        for (idx, slot) in hooks.iter().enumerate() {
+            let entry = slot
+                .as_ref()
+                .expect("preflight snapshot slots are populated before dispatch");
             if !entry.is_eligible(routing)
                 || !entry.live.load(std::sync::atomic::Ordering::Acquire)
             {
                 continue;
             }
-            if let HookLane::WireOnly { codec_mask, .. } = &entry.lane {
-                has_eligible_wire_only = true;
-                required_wire_mask = required_wire_mask.intersection(*codec_mask);
+            match &entry.lane {
+                HookLane::NativeOnly(_) | HookLane::Dual { .. } => {
+                    last_native_idx = Some(idx);
+                }
+                HookLane::WireOnly { codec_mask, .. } => {
+                    last_wire_idx = Some(idx);
+                    required_wire_mask = required_wire_mask.intersection(*codec_mask);
+                }
             }
         }
-        if has_eligible_wire_only {
+        if last_wire_idx.is_some() {
             let enc = encoder.take().expect("lazy wire encoder runs at most once");
             let payload = match std::panic::catch_unwind(AssertUnwindSafe(|| {
                 enc(args.as_ref().expect("args available before preflight encode"))
             })) {
                 Ok(Ok(payload)) => payload,
                 Ok(Err(err)) => {
-                    drop_hook_slice(&logger, hooks);
+                    drop_hook_slice(self, hooks);
                     let failure = std::panic::catch_unwind(AssertUnwindSafe(|| {
                         InvocationFailure::returned(err.to_string())
                     }))
@@ -1865,7 +1996,7 @@ impl Context {
                     return Err(DispatchError::Invocation(failure));
                 }
                 Err(panic) => {
-                    drop_hook_slice(&logger, hooks);
+                    drop_hook_slice(self, hooks);
                     return Err(DispatchError::Invocation(InvocationFailure::panic(
                         panic_message(panic),
                     )));
@@ -1873,7 +2004,7 @@ impl Context {
             };
             if !required_wire_mask.contains(payload.codec) {
                 let incoming_codec = payload.codec;
-                drop_hook_slice(&logger, hooks);
+                drop_hook_slice(self, hooks);
                 return Err(DispatchError::WireCodecUnsupported {
                     incoming_codec,
                     bucket_codec_mask: required_wire_mask,
@@ -1882,27 +2013,26 @@ impl Context {
             encoded_wire = Some(payload);
         }
 
+        let target = MixedEntryTarget { event, routing };
         for idx in 0..len {
             let entry = match self.prepare_mixed_entry::<E, Enc, EncErr>(
-                event,
+                target,
                 &mut hooks,
                 idx,
-                routing,
-                args.as_ref().expect("args available before final listener"),
+                args.as_ref(),
                 &mut encoder,
                 &mut encoded_wire,
             ) {
                 Ok(Some(entry)) => entry,
                 Ok(None) => continue,
                 Err(error) => {
-                    drop_hook_slice(&logger, hooks);
+                    drop_hook_slice(self, hooks);
                     return Err(error);
                 }
             };
-            let is_last = idx + 1 == len;
             let outcome = match &entry.lane {
                 HookLane::NativeOnly(_) | HookLane::Dual { .. } => {
-                    let payload = if is_last {
+                    let payload = if Some(idx) == last_native_idx {
                         args.take().expect("args moved on final mixed listener")
                     } else {
                         args.as_ref()
@@ -1918,7 +2048,7 @@ impl Context {
                     .await
                 }
                 HookLane::WireOnly { .. } => {
-                    let wire = if is_last {
+                    let wire = if Some(idx) == last_wire_idx {
                         encoded_wire.take().expect("wire payload encoded")
                     } else {
                         encoded_wire.as_ref().expect("wire payload encoded").clone()
@@ -1933,11 +2063,11 @@ impl Context {
                 }
             };
             if let Err(failure) = outcome {
-                drop_hook_slice(&logger, hooks);
+                drop_hook_slice(self, hooks);
                 return Err(DispatchError::Invocation(failure));
             }
         }
-        drop_hook_slice(&logger, hooks);
+        drop_hook_slice(self, hooks);
         Ok(())
     }
 
@@ -1955,7 +2085,7 @@ impl Context {
     ) -> Result<(), DispatchError> {
         let event = EventName::dynamic(event.into());
         let preflight = self.preflight_wire(&event, &routing, EventOperation::Emit, payload.codec);
-        self.run_dispatched::<WireEvent, _, _, _>(
+        self.run_dispatched(
             &event,
             EventOperation::Emit,
             &routing,
@@ -1966,7 +2096,7 @@ impl Context {
                     &event,
                     snapshot.hooks,
                     &routing,
-                    None,
+                    snapshot.selected_indices,
                     LaneSelect::Wire,
                     payload,
                 )
@@ -1992,7 +2122,7 @@ impl Context {
             generation,
         )?;
         Ok(self
-            .run_dispatched::<WireEvent, _, _, _>(
+            .run_dispatched(
                 &event,
                 EventOperation::Emit,
                 &routing,
@@ -2003,47 +2133,13 @@ impl Context {
                         &event,
                         snapshot.hooks,
                         &routing,
-                        None,
+                        snapshot.selected_indices,
                         LaneSelect::Wire,
                         payload,
                     )
                 },
             )
             .await)
-    }
-
-    /// Deliver a parallel wire-originated notification to `WireOnly` and
-    /// `Dual::wire` listeners (skipping `NativeOnly` listeners).
-    pub async fn emit_parallel_wire(
-        &self,
-        event: impl Into<String>,
-        routing: Routing,
-        payload: OpaqueWirePayload,
-    ) -> Result<(), DispatchError> {
-        let event = EventName::dynamic(event.into());
-        let preflight = self.preflight_wire(
-            &event,
-            &routing,
-            EventOperation::EmitParallel,
-            payload.codec,
-        );
-        self.run_dispatched::<WireEvent, _, _, _>(
-            &event,
-            EventOperation::EmitParallel,
-            &routing,
-            preflight,
-            classify_completed_or_failed,
-            |snapshot| {
-                self.emit_parallel_inner::<WireEvent>(
-                    &event,
-                    snapshot.hooks,
-                    &routing,
-                    LaneSelect::Wire,
-                    payload,
-                )
-            },
-        )
-        .await
     }
 
     async fn emit_with_name<E>(
@@ -2057,7 +2153,7 @@ impl Context {
         E::Args: Clone,
     {
         let preflight = self.preflight::<E>(&event, &routing, EventOperation::Emit);
-        self.run_dispatched::<E, _, _, _>(
+        self.run_dispatched(
             &event,
             EventOperation::Emit,
             &routing,
@@ -2068,7 +2164,7 @@ impl Context {
                     &event,
                     snapshot.hooks,
                     &routing,
-                    None,
+                    snapshot.selected_indices,
                     LaneSelect::Native,
                     args,
                 )
@@ -2081,11 +2177,11 @@ impl Context {
     pub(crate) fn named_emit_candidate<E: Event>(
         &self,
         event: String,
-        epoch: Option<u32>,
+        epoch: Option<std::num::NonZeroU32>,
         index: usize,
         generation: &crate::fiber::GenerationId,
     ) -> Result<
-        Option<(u32, usize, super::ListenerRegistrationId)>,
+        Option<(std::num::NonZeroU32, usize, super::ListenerRegistrationId)>,
         crate::context::StaleForeignGeneration,
     > {
         self.fiber
@@ -2147,7 +2243,7 @@ impl Context {
             generation,
         )?;
         Ok(self
-            .run_dispatched::<E, _, _, _>(
+            .run_dispatched(
                 &event,
                 EventOperation::Emit,
                 &routing,
@@ -2158,7 +2254,7 @@ impl Context {
                         &event,
                         snapshot.hooks,
                         &routing,
-                        selected,
+                        snapshot.selected_indices,
                         LaneSelect::Native,
                         args,
                     )
@@ -2192,7 +2288,7 @@ impl Context {
         E::Args: Clone,
     {
         let preflight = self.preflight::<E>(&event, &routing, EventOperation::EmitParallel);
-        self.run_dispatched::<E, _, _, _>(
+        self.run_dispatched(
             &event,
             EventOperation::EmitParallel,
             &routing,
@@ -2249,8 +2345,8 @@ impl Context {
         DecErr: Error + 'static,
     {
         let event = EventName::from_static(E::NAME);
-        let preflight = self.preflight::<E>(&event, &routing, EventOperation::Query);
-        self.run_dispatched::<E, _, _, _>(
+        let preflight = self.preflight_mixed::<E>(&event, &routing, EventOperation::Query);
+        self.run_dispatched(
             &event,
             EventOperation::Query,
             &routing,
@@ -2303,33 +2399,56 @@ impl Context {
         Dec: FnOnce(OpaqueWirePayload) -> Result<E::Output, DecErr>,
         DecErr: Error + 'static,
     {
-        let logger = self.logger();
         let len = hooks.len();
+        let mut last_native_idx = None;
+        let mut last_wire_idx = None;
+        let mut wire_after_last_native = false;
+        for (idx, slot) in hooks.iter().enumerate() {
+            let entry = slot
+                .as_ref()
+                .expect("preflight snapshot slots are populated before dispatch");
+            if !entry.is_eligible(routing)
+                || !entry.live.load(std::sync::atomic::Ordering::Acquire)
+            {
+                continue;
+            }
+            match &entry.lane {
+                HookLane::NativeOnly(_) | HookLane::Dual { .. } => {
+                    last_native_idx = Some(idx);
+                    wire_after_last_native = false;
+                }
+                HookLane::WireOnly { .. } => {
+                    last_wire_idx = Some(idx);
+                    wire_after_last_native = true;
+                }
+            }
+        }
         let mut args = Some(args);
         let mut encoder = Some(encode_args);
         let mut encoded_wire: Option<OpaqueWirePayload> = None;
 
+        let target = MixedEntryTarget { event, routing };
         for idx in 0..len {
             let entry = match self.prepare_mixed_entry::<E, Enc, EncErr>(
-                event,
+                target,
                 &mut hooks,
                 idx,
-                routing,
-                args.as_ref().expect("args available before final listener"),
+                args.as_ref(),
                 &mut encoder,
                 &mut encoded_wire,
             ) {
                 Ok(Some(entry)) => entry,
                 Ok(None) => continue,
                 Err(error) => {
-                    drop_hook_slice(&logger, hooks);
+                    drop_hook_slice(self, hooks);
                     return Err(error);
                 }
             };
-            let is_last = idx + 1 == len;
             match &entry.lane {
                 HookLane::NativeOnly(_) | HookLane::Dual { .. } => {
-                    let payload = if is_last {
+                    let payload = if Some(idx) == last_native_idx
+                        && (encoded_wire.is_some() || !wire_after_last_native)
+                    {
                         args.take().expect("args moved on final mixed query")
                     } else {
                         args.as_ref()
@@ -2349,17 +2468,17 @@ impl Context {
                             let output = *output
                                 .downcast::<E::Output>()
                                 .expect("Event contract guarantees Responder output type");
-                            drop_hook_slice(&logger, hooks);
+                            drop_hook_slice(self, hooks);
                             return Ok(QueryOutcome::Answer(output));
                         }
                         Err(failure) => {
-                            drop_hook_slice(&logger, hooks);
+                            drop_hook_slice(self, hooks);
                             return Err(DispatchError::Invocation(failure));
                         }
                     }
                 }
                 HookLane::WireOnly { .. } => {
-                    let wire = if is_last {
+                    let wire = if Some(idx) == last_wire_idx {
                         encoded_wire.take().expect("wire payload encoded")
                     } else {
                         encoded_wire.as_ref().expect("wire payload encoded").clone()
@@ -2378,7 +2497,7 @@ impl Context {
                             let wire_output = *output
                                 .downcast::<OpaqueWirePayload>()
                                 .expect("WireEvent guarantees Responder output type");
-                            drop_hook_slice(&logger, hooks);
+                            drop_hook_slice(self, hooks);
                             return match std::panic::catch_unwind(AssertUnwindSafe(|| {
                                 decode_output(wire_output)
                             })) {
@@ -2400,14 +2519,14 @@ impl Context {
                             };
                         }
                         Err(failure) => {
-                            drop_hook_slice(&logger, hooks);
+                            drop_hook_slice(self, hooks);
                             return Err(DispatchError::Invocation(failure));
                         }
                     }
                 }
             }
         }
-        drop_hook_slice(&logger, hooks);
+        drop_hook_slice(self, hooks);
         Ok(QueryOutcome::Miss)
     }
 
@@ -2421,7 +2540,7 @@ impl Context {
     ) -> Result<QueryOutcome<OpaqueWirePayload>, DispatchError> {
         let event = EventName::dynamic(event.into());
         let preflight = self.preflight_wire(&event, &routing, EventOperation::Query, payload.codec);
-        self.run_dispatched::<WireEvent, _, _, _>(
+        self.run_dispatched(
             &event,
             EventOperation::Query,
             &routing,
@@ -2460,7 +2579,7 @@ impl Context {
             generation,
         )?;
         Ok(self
-            .run_dispatched::<WireEvent, _, _, _>(
+            .run_dispatched(
                 &event,
                 EventOperation::Query,
                 &routing,
@@ -2490,7 +2609,7 @@ impl Context {
         E::Args: Clone,
     {
         let preflight = self.preflight::<E>(&event, &routing, EventOperation::Query);
-        self.run_dispatched::<E, _, _, _>(
+        self.run_dispatched(
             &event,
             EventOperation::Query,
             &routing,
@@ -2526,7 +2645,7 @@ impl Context {
             generation,
         )?;
         Ok(self
-            .run_dispatched::<E, _, _, _>(
+            .run_dispatched(
                 &event,
                 EventOperation::Query,
                 &routing,
@@ -2587,8 +2706,8 @@ impl Context {
         Err: Error + 'static,
     {
         let event = EventName::from_static(E::NAME);
-        let preflight = self.preflight::<E>(&event, &routing, EventOperation::Waterfall);
-        self.run_waterfall_dispatched::<E, _, _, _, _>(
+        let preflight = self.preflight_mixed::<E>(&event, &routing, EventOperation::Waterfall);
+        self.run_waterfall_dispatched(
             &event,
             &routing,
             preflight,
@@ -2600,10 +2719,12 @@ impl Context {
                     if snapshot.wire_only_hook_count == 0 {
                         // Homogeneous Native/Dual chain: zero transcoding.
                         self.waterfall_inner::<E, F, Fut, Err>(
-                            event_ref,
+                            WaterfallPlan {
+                                event: event_ref,
+                                routing: routing_ref,
+                                lane_select: LaneSelect::Native,
+                            },
                             snapshot.hooks,
-                            routing_ref,
-                            LaneSelect::Native,
                             args,
                             tail,
                             |error| InvocationFailure::returned(error.to_string()),
@@ -2684,9 +2805,8 @@ impl Context {
             })
         });
 
-        let mut eligible = Vec::new();
-        let mut required_wire_mask = crate::codec::WireCodecMask::ALL;
-        let mut has_eligible_wire_only = false;
+        let mut eligible: Vec<(Option<usize>, Arc<HookEntry>)> = Vec::new();
+        let mut wire_only_slots: Vec<(Weak<HookEntry>, crate::codec::WireCodecMask)> = Vec::new();
         for idx in 0..hooks.len() {
             let Some(entry_ref) = hooks[idx].as_ref() else {
                 continue;
@@ -2694,22 +2814,33 @@ impl Context {
             if !entry_ref.is_eligible(routing) {
                 continue;
             }
-            if entry_ref.live.load(std::sync::atomic::Ordering::Acquire)
-                && let HookLane::WireOnly { codec_mask, .. } = &entry_ref.lane
-            {
-                has_eligible_wire_only = true;
-                required_wire_mask = required_wire_mask.intersection(*codec_mask);
-            }
-            eligible.push(take_or_clone_entry(&mut hooks, idx));
+            let entry = take_or_clone_entry(&mut hooks, idx);
+            let wire_ord = if let HookLane::WireOnly { codec_mask, .. } = &entry.lane {
+                let ord = wire_only_slots.len();
+                wire_only_slots.push((Arc::downgrade(&entry), *codec_mask));
+                Some(ord)
+            } else {
+                None
+            };
+            eligible.push((wire_ord, entry));
         }
-        drop_hook_slice(&self.logger(), hooks);
+        drop_hook_slice(self, hooks);
 
-        let _ = (has_eligible_wire_only, required_wire_mask);
+        let wire_tail: Arc<[(Weak<HookEntry>, crate::codec::WireCodecMask)]> =
+            Arc::from(wire_only_slots);
+        #[cfg(feature = "experimental-foreign")]
+        let active_around: Option<AroundDomain> = eligible
+            .iter()
+            .any(|(_, hook)| hook.portable_generation.is_some())
+            .then(|| Arc::new(Mutex::new(None)));
 
         let uncalled = Arc::new(UncalledWaterfallDiagnostics::default());
         let mut next: CarrierNext = tail_next;
 
-        for hook in eligible.into_iter().rev() {
+        for (wire_ord, hook) in eligible.into_iter().rev() {
+            #[cfg(feature = "experimental-foreign")]
+            let active_around = active_around.clone();
+            let wire_tail = wire_tail.clone();
             let downstream = next;
             let root = self.root.clone();
             let event = event.clone();
@@ -2733,171 +2864,170 @@ impl Context {
                     } else {
                         carrier.origin_tag
                     };
-                    if !hook.live.load(std::sync::atomic::Ordering::Acquire) {
-                        drop_unclaimed_entries(&logger, std::iter::once(hook));
-                        return downstream(carrier).await;
-                    }
-                    let (exec_lane, lane_select, wire_codec_mask) = match &hook.lane {
-                        HookLane::NativeOnly(_) => (CarrierLane::Native, LaneSelect::Native, None),
-                        HookLane::WireOnly { codec_mask, .. } => {
-                            (CarrierLane::Wire, LaneSelect::Wire, Some(*codec_mask))
-                        }
-                        // Dual hooks stay in the current carrier lane with 0 transcoding when
-                        // the incoming wire codec is supported, and fall back to their native
-                        // lane otherwise.
-                        HookLane::Dual { codec_mask, .. } => match carrier.lane {
-                            CarrierLane::Native => (CarrierLane::Native, LaneSelect::Native, None),
-                            CarrierLane::Wire => {
-                                let incoming_codec = carrier
-                                    .payload
-                                    .downcast_ref::<OpaqueWirePayload>()
-                                    .expect("Wire lane carries OpaqueWirePayload")
-                                    .codec;
-                                if codec_mask.contains(incoming_codec) {
-                                    (CarrierLane::Wire, LaneSelect::Wire, Some(*codec_mask))
-                                } else {
+                    let admitted = match admit_waterfall_hook(
+                        WaterfallHookCtx {
+                            root: &root,
+                            event: &event,
+                            logger: &logger,
+                            #[cfg(feature = "experimental-foreign")]
+                            active_around: &active_around,
+                        },
+                        hook,
+                        carrier,
+                        |hook_ref, carrier| {
+                            let (exec_lane, lane_select, wire_codec_mask) = match &hook_ref.lane {
+                                HookLane::NativeOnly(_) => {
                                     (CarrierLane::Native, LaneSelect::Native, None)
+                                }
+                                HookLane::WireOnly { codec_mask, .. } => {
+                                    (CarrierLane::Wire, LaneSelect::Wire, Some(*codec_mask))
+                                }
+                                HookLane::Dual { codec_mask, .. } => match carrier.lane {
+                                    CarrierLane::Native => {
+                                        (CarrierLane::Native, LaneSelect::Native, None)
+                                    }
+                                    CarrierLane::Wire => {
+                                        let incoming_codec = carrier
+                                            .payload
+                                            .downcast_ref::<OpaqueWirePayload>()
+                                            .expect("Wire lane carries OpaqueWirePayload")
+                                            .codec;
+                                        if codec_mask.contains(incoming_codec) {
+                                            (
+                                                CarrierLane::Wire,
+                                                LaneSelect::Wire,
+                                                Some(*codec_mask),
+                                            )
+                                        } else {
+                                            (CarrierLane::Native, LaneSelect::Native, None)
+                                        }
+                                    }
+                                },
+                            };
+                            if let Some(bucket_codec_mask) = wire_codec_mask {
+                                match carrier.lane {
+                                    CarrierLane::Wire => {
+                                        let incoming_codec = carrier
+                                            .payload
+                                            .downcast_ref::<OpaqueWirePayload>()
+                                            .expect("Wire lane carries OpaqueWirePayload")
+                                            .codec;
+                                        if !bucket_codec_mask.contains(incoming_codec) {
+                                            return Err(DispatchError::WireCodecUnsupported {
+                                                incoming_codec,
+                                                bucket_codec_mask,
+                                            });
+                                        }
+                                        Ok((exec_lane, lane_select, carrier, None))
+                                    }
+                                    CarrierLane::Native => {
+                                        let native = carrier
+                                            .payload
+                                            .downcast_ref::<E::Args>()
+                                            .expect("Native carrier carries E::Args");
+                                        let mut wire = match std::panic::catch_unwind(
+                                            AssertUnwindSafe(|| (step_transcoder.encode_args)(native)),
+                                        ) {
+                                            Ok(Ok(wire)) => wire,
+                                            Err(panic) => {
+                                                return Err(DispatchError::Invocation(
+                                                    InvocationFailure::panic(panic_message(panic))
+                                                        .correlate(hook_ref.id.clone()),
+                                                ));
+                                            }
+                                            Ok(Err(f)) => {
+                                                return Err(DispatchError::Invocation(
+                                                    f.correlate(hook_ref.id.clone()),
+                                                ));
+                                            }
+                                        };
+                                        if wire.origin_tag.is_none() {
+                                            wire.origin_tag = carrier_origin_tag;
+                                        }
+                                        let required_mask = match wire_ord {
+                                            Some(ord) => {
+                                                live_waterfall_wire_tail_mask(&wire_tail[ord..])
+                                            }
+                                            None => bucket_codec_mask,
+                                        };
+                                        let incoming_codec = wire.codec;
+                                        if !required_mask.contains(incoming_codec) {
+                                            return Err(DispatchError::WireCodecUnsupported {
+                                                incoming_codec,
+                                                bucket_codec_mask: required_mask,
+                                            });
+                                        }
+                                        Ok((
+                                            exec_lane,
+                                            lane_select,
+                                            carrier,
+                                            Some(Box::new(wire) as ErasedPayload),
+                                        ))
+                                    }
+                                }
+                            } else {
+                                match carrier.lane {
+                                    CarrierLane::Native => {
+                                        Ok((exec_lane, lane_select, carrier, None))
+                                    }
+                                    CarrierLane::Wire => {
+                                        let wire = carrier
+                                            .payload
+                                            .downcast_ref::<OpaqueWirePayload>()
+                                            .expect("Wire carrier carries OpaqueWirePayload")
+                                            .clone();
+                                        let native = match std::panic::catch_unwind(
+                                            AssertUnwindSafe(|| (step_transcoder.decode_args)(wire)),
+                                        ) {
+                                            Ok(Ok(native)) => native,
+                                            Err(panic) => {
+                                                return Err(DispatchError::Invocation(
+                                                    InvocationFailure::panic(panic_message(panic))
+                                                        .correlate(hook_ref.id.clone()),
+                                                ));
+                                            }
+                                            Ok(Err(f)) => {
+                                                return Err(DispatchError::Invocation(
+                                                    f.correlate(hook_ref.id.clone()),
+                                                ));
+                                            }
+                                        };
+                                        Ok((
+                                            exec_lane,
+                                            lane_select,
+                                            carrier,
+                                            Some(Box::new(native) as ErasedPayload),
+                                        ))
+                                    }
                                 }
                             }
                         },
-                    };
-                    // Preserve original carrier lane if `claim_entry` loses a concurrent
-                    // `once`/removal race, while still validating wire codec compatibility
-                    // before claiming a `once` hook so a rejected codec does not consume it.
-                    let exec_payload: ErasedPayload = if let Some(bucket_codec_mask) = wire_codec_mask {
-                        match carrier.lane {
-                            CarrierLane::Wire => {
-                                let incoming_codec = carrier
-                                    .payload
-                                    .downcast_ref::<OpaqueWirePayload>()
-                                    .expect("Wire lane carries OpaqueWirePayload")
-                                    .codec;
-                                if !bucket_codec_mask.contains(incoming_codec) {
-                                    drop_unclaimed_entries(&logger, std::iter::once(hook));
-                                    drop_uncalled_downstream(&uncalled, downstream, None);
-                                    return Err(DispatchError::WireCodecUnsupported {
-                                        incoming_codec,
-                                        bucket_codec_mask,
-                                    });
-                                }
-                                if !claim_entry::<E>(&root, &event, &hook) {
-                                    drop_unclaimed_entries(&logger, std::iter::once(hook));
-                                    return downstream(carrier).await;
-                                }
-                                carrier.payload
-                            }
-                            CarrierLane::Native => {
-                                let wire = {
-                                    let native = carrier
-                                        .payload
-                                        .downcast_ref::<E::Args>()
-                                        .expect("Native carrier carries E::Args");
-                                    match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                        (step_transcoder.encode_args)(native)
-                                    })) {
-                                        Ok(Ok(mut wire)) => {
-                                            if wire.origin_tag.is_none() {
-                                                wire.origin_tag = carrier_origin_tag;
-                                            }
-                                            wire
-                                        }
-                                        Err(panic) => {
-                                            let mut failure = InvocationFailure::panic(
-                                                panic_message(panic),
-                                            )
-                                            .correlate(hook.id.clone());
-                                            drop_unclaimed_entries(&logger, std::iter::once(hook));
-                                            drop_uncalled_downstream(
-                                                &uncalled,
-                                                downstream,
-                                                Some(&mut failure),
-                                            );
-                                            return Err(DispatchError::Invocation(failure));
-                                        }
-                                        Ok(Err(f)) => {
-                                            let mut failure = f.correlate(hook.id.clone());
-                                            drop_unclaimed_entries(&logger, std::iter::once(hook));
-                                            drop_uncalled_downstream(
-                                                &uncalled,
-                                                downstream,
-                                                Some(&mut failure),
-                                            );
-                                            return Err(DispatchError::Invocation(failure));
-                                        }
-                                    }
-                                };
-                                let incoming_codec = wire.codec;
-                                if !bucket_codec_mask.contains(incoming_codec) {
-                                    drop(wire);
-                                    drop_unclaimed_entries(&logger, std::iter::once(hook));
-                                    drop_uncalled_downstream(&uncalled, downstream, None);
-                                    return Err(DispatchError::WireCodecUnsupported {
-                                        incoming_codec,
-                                        bucket_codec_mask,
-                                    });
-                                }
-                                if !claim_entry::<E>(&root, &event, &hook) {
-                                    drop(wire);
-                                    drop_unclaimed_entries(&logger, std::iter::once(hook));
-                                    return downstream(carrier).await;
-                                }
-                                Box::new(wire)
-                            }
+                        |carrier| carrier.payload,
+                    ) {
+                        Ok(WaterfallAdmission::Admitted(step)) => step,
+                        Ok(WaterfallAdmission::Skipped(carrier)) => {
+                            return downstream(carrier).await;
                         }
-                    } else {
-                        match carrier.lane {
-                            CarrierLane::Native => {
-                                if !claim_entry::<E>(&root, &event, &hook) {
-                                    drop_unclaimed_entries(&logger, std::iter::once(hook));
-                                    return downstream(carrier).await;
-                                }
-                                carrier.payload
-                            }
-                            CarrierLane::Wire => {
-                                let native = {
-                                    let wire = carrier
-                                        .payload
-                                        .downcast_ref::<OpaqueWirePayload>()
-                                        .expect("Wire carrier carries OpaqueWirePayload")
-                                        .clone();
-                                    match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                        (step_transcoder.decode_args)(wire)
-                                    })) {
-                                        Ok(Ok(native)) => native,
-                                        Err(panic) => {
-                                            let mut failure = InvocationFailure::panic(
-                                                panic_message(panic),
-                                            )
-                                            .correlate(hook.id.clone());
-                                            drop_unclaimed_entries(&logger, std::iter::once(hook));
-                                            drop_uncalled_downstream(
-                                                &uncalled,
-                                                downstream,
-                                                Some(&mut failure),
-                                            );
-                                            return Err(DispatchError::Invocation(failure));
-                                        }
-                                        Ok(Err(f)) => {
-                                            let mut failure = f.correlate(hook.id.clone());
-                                            drop_unclaimed_entries(&logger, std::iter::once(hook));
-                                            drop_uncalled_downstream(
-                                                &uncalled,
-                                                downstream,
-                                                Some(&mut failure),
-                                            );
-                                            return Err(DispatchError::Invocation(failure));
-                                        }
-                                    }
-                                };
-                                if !claim_entry::<E>(&root, &event, &hook) {
-                                    drop(native);
-                                    drop_unclaimed_entries(&logger, std::iter::once(hook));
-                                    return downstream(carrier).await;
-                                }
-                                Box::new(native)
-                            }
+                        Err(DispatchError::Invocation(mut failure)) => {
+                            drop_uncalled_downstream(&uncalled, downstream, Some(&mut failure));
+                            return Err(DispatchError::Invocation(failure));
+                        }
+                        Err(err) => {
+                            drop_uncalled_downstream(&uncalled, downstream, None);
+                            return Err(err);
                         }
                     };
+
+                    let AdmittedWaterfallStep {
+                        hook,
+                        exec_lane,
+                        lane_select,
+                        exec_payload,
+                        #[cfg(feature = "experimental-foreign")]
+                        target_domain: target,
+                        #[cfg(feature = "experimental-foreign")]
+                        wait_guard,
+                    } = admitted;
 
                     let is_wire_prefix = matches!(
                         lane_select.kind(&hook.lane).unwrap(),
@@ -2919,14 +3049,16 @@ impl Context {
                             debug_assert_eq!(hook.lane.role(), super::ListenerRole::Mapper);
                             None
                         };
-                        match Context::invoke_entry_plain(
+                        let plain_result = Context::invoke_entry_plain(
                             hook,
                             lane_select,
                             event.as_str(),
                             exec_payload,
                         )
-                        .await
-                        {
+                        .await;
+                        #[cfg(feature = "experimental-foreign")]
+                        drop(wait_guard);
+                        match plain_result {
                             Ok(CallbackValue::Mapper(mapped)) => {
                                 downstream(CarrierPayload {
                                     lane: exec_lane,
@@ -2960,69 +3092,89 @@ impl Context {
                             }
                         }
                     } else {
-                        let out_transcoder = step_transcoder.clone();
+                        #[cfg(feature = "experimental-foreign")]
+                        let _around_domain = active_around
+                            .as_ref()
+                            .zip(target.as_ref())
+                            .map(|(active, target)| AroundDomainGuard::enter(active, target.clone()));
                         let registration = hook.id.clone();
-                        let around_next = NextFn(Box::new(move |next_args| {
-                            Box::pin(async move {
-                                let down_out = downstream(CarrierPayload {
-                                    lane: exec_lane,
-                                    payload: next_args,
-                                    origin_tag: carrier_origin_tag,
-                                })
-                                .await
-                                .map_err(ChainError::from)?;
-                                // Lazily transcode output ONLY on lane mismatch returning to Around.
-                                match (down_out.lane, exec_lane) {
-                                    (CarrierLane::Native, CarrierLane::Native)
-                                    | (CarrierLane::Wire, CarrierLane::Wire) => {
-                                        Ok(down_out.payload)
-                                    }
-                                    (CarrierLane::Native, CarrierLane::Wire) => {
-                                        let native = *down_out
-                                            .payload
-                                            .downcast::<E::Output>()
-                                            .expect("Native carrier carries E::Output");
-                                        let wire = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                            (out_transcoder.encode_output)(&native)
-                                        }))
-                                        .map_err(|panic| {
-                                            ChainError::Invocation(
-                                                InvocationFailure::panic(panic_message(panic))
-                                                    .correlate(registration.clone()),
-                                            )
-                                        })?
-                                        .map_err(|f| {
-                                            ChainError::Invocation(f.correlate(registration))
-                                        })?;
-                                        Ok(Box::new(wire) as ErasedPayload)
-                                    }
-                                    (CarrierLane::Wire, CarrierLane::Native) => {
-                                        let wire = *down_out
-                                            .payload
-                                            .downcast::<OpaqueWirePayload>()
-                                            .expect("Wire carrier carries OpaqueWirePayload");
-                                        let native = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                            (out_transcoder.decode_output)(wire)
-                                        }))
-                                        .map_err(|panic| {
-                                            ChainError::Invocation(
-                                                InvocationFailure::panic(panic_message(panic))
-                                                    .correlate(registration.clone()),
-                                            )
-                                        })?
-                                        .map_err(|f| {
-                                            ChainError::Invocation(f.correlate(registration))
-                                        })?;
-                                        Ok(Box::new(native) as ErasedPayload)
-                                    }
-                                }
-                            })
-                        }));
                         let out = Context::invoke_entry_around(
                             hook,
                             lane_select,
                             exec_payload,
-                            around_next,
+                            NextFn(Box::new({
+                                let out_transcoder = step_transcoder.clone();
+                                move |next_args| {
+                                    Box::pin(async move {
+                                        let down_out = downstream(CarrierPayload {
+                                            lane: exec_lane,
+                                            payload: next_args,
+                                            origin_tag: carrier_origin_tag,
+                                        })
+                                        .await
+                                        .map_err(ChainError::from)?;
+                                        // Lazily transcode output ONLY on lane mismatch returning to Around.
+                                        match (down_out.lane, exec_lane) {
+                                            (CarrierLane::Native, CarrierLane::Native)
+                                            | (CarrierLane::Wire, CarrierLane::Wire) => {
+                                                Ok(down_out.payload)
+                                            }
+                                            (CarrierLane::Native, CarrierLane::Wire) => {
+                                                let native = *down_out
+                                                    .payload
+                                                    .downcast::<E::Output>()
+                                                    .expect("Native carrier carries E::Output");
+                                                let wire = std::panic::catch_unwind(
+                                                    AssertUnwindSafe(|| {
+                                                        (out_transcoder.encode_output)(&native)
+                                                    }),
+                                                )
+                                                .map_err(|panic| {
+                                                    ChainError::Invocation(
+                                                        InvocationFailure::panic(panic_message(
+                                                            panic,
+                                                        ))
+                                                        .correlate(registration.clone()),
+                                                    )
+                                                })?
+                                                .map_err(|f| {
+                                                    ChainError::Invocation(
+                                                        f.correlate(registration),
+                                                    )
+                                                })?;
+                                                Ok(Box::new(wire) as ErasedPayload)
+                                            }
+                                            (CarrierLane::Wire, CarrierLane::Native) => {
+                                                let wire = *down_out
+                                                    .payload
+                                                    .downcast::<OpaqueWirePayload>()
+                                                    .expect(
+                                                        "Wire carrier carries OpaqueWirePayload",
+                                                    );
+                                                let native = std::panic::catch_unwind(
+                                                    AssertUnwindSafe(|| {
+                                                        (out_transcoder.decode_output)(wire)
+                                                    }),
+                                                )
+                                                .map_err(|panic| {
+                                                    ChainError::Invocation(
+                                                        InvocationFailure::panic(panic_message(
+                                                            panic,
+                                                        ))
+                                                        .correlate(registration.clone()),
+                                                    )
+                                                })?
+                                                .map_err(|f| {
+                                                    ChainError::Invocation(
+                                                        f.correlate(registration),
+                                                    )
+                                                })?;
+                                                Ok(Box::new(native) as ErasedPayload)
+                                            }
+                                        }
+                                    })
+                                }
+                            })),
                         )
                         .await
                         .map_err(DispatchError::from)?;
@@ -3083,17 +3235,19 @@ impl Context {
             EventOperation::Waterfall,
             payload.codec,
         );
-        self.run_waterfall_dispatched::<WireEvent, _, _, _, _>(
+        self.run_waterfall_dispatched(
             &event,
             &routing,
             preflight,
             tail,
             |snapshot, tail| {
                 self.waterfall_inner::<WireEvent, F, Fut, Err>(
-                    &event,
+                    WaterfallPlan {
+                        event: &event,
+                        routing: &routing,
+                        lane_select: LaneSelect::Wire,
+                    },
                     snapshot.hooks,
-                    &routing,
-                    LaneSelect::Wire,
                     payload,
                     tail,
                     |error| InvocationFailure::returned(error.to_string()),
@@ -3132,17 +3286,19 @@ impl Context {
             }
         };
         Ok(self
-            .run_waterfall_dispatched::<WireEvent, _, _, _, _>(
+            .run_waterfall_dispatched(
                 &event,
                 &routing,
                 snapshot,
                 tail,
                 |snapshot, tail| {
                     self.waterfall_inner::<WireEvent, F, Fut, Err>(
-                        &event,
+                        WaterfallPlan {
+                            event: &event,
+                            routing: &routing,
+                            lane_select: LaneSelect::Wire,
+                        },
                         snapshot.hooks,
-                        &routing,
-                        LaneSelect::Wire,
                         payload,
                         tail,
                         |error| InvocationFailure::returned(error.to_string()),
@@ -3166,17 +3322,19 @@ impl Context {
         Err: Error + 'static,
     {
         let preflight = self.preflight::<E>(&event, &routing, EventOperation::Waterfall);
-        self.run_waterfall_dispatched::<E, _, _, _, _>(
+        self.run_waterfall_dispatched(
             &event,
             &routing,
             preflight,
             tail,
             |snapshot, tail| {
                 self.waterfall_inner::<E, F, Fut, Err>(
-                    &event,
+                    WaterfallPlan {
+                        event: &event,
+                        routing: &routing,
+                        lane_select: LaneSelect::Native,
+                    },
                     snapshot.hooks,
-                    &routing,
-                    LaneSelect::Native,
                     args,
                     tail,
                     |error| InvocationFailure::returned(error.to_string()),
@@ -3215,17 +3373,19 @@ impl Context {
             }
         };
         Ok(self
-            .run_waterfall_dispatched::<E, _, _, _, _>(
+            .run_waterfall_dispatched(
                 &event,
                 &routing,
                 snapshot,
                 tail,
                 |snapshot, tail| {
                     self.waterfall_inner::<E, F, Fut, Err>(
-                        &event,
+                        WaterfallPlan {
+                            event: &event,
+                            routing: &routing,
+                            lane_select: LaneSelect::Native,
+                        },
                         snapshot.hooks,
-                        &routing,
-                        LaneSelect::Native,
                         args,
                         tail,
                         |error| InvocationFailure::returned(error.to_string()),
@@ -3259,7 +3419,7 @@ impl Context {
             generation,
         )?;
         Ok(self
-            .run_dispatched::<super::PortablePacketEvent, _, _, _>(
+            .run_dispatched(
                 &event,
                 EventOperation::Query,
                 &routing,
@@ -3325,7 +3485,7 @@ impl Context {
             }
         };
         Ok(self
-            .run_waterfall_dispatched::<super::PortablePacketEvent, _, _, _, _>(
+            .run_waterfall_dispatched(
                 &event,
                 &routing,
                 hooks,
@@ -3340,26 +3500,28 @@ impl Context {
                     async move {
                         let _keep_wait = _wait;
                         self.waterfall_inner::<super::PortablePacketEvent, _, _, _>(
-                            event_ref,
+                            WaterfallPlan {
+                                event: event_ref,
+                                routing: routing_ref,
+                                lane_select: LaneSelect::Native,
+                            },
                             snapshot.hooks,
-                            routing_ref,
-                            LaneSelect::Native,
                             args,
                             tail,
-                        |failure| match failure {
-                            super::PortableAroundFailure::Domain(failure) => {
-                                InvocationFailure::portable(failure)
-                            }
-                            super::PortableAroundFailure::Invocation(failure) => failure,
-                            super::PortableAroundFailure::RuntimePanic(diagnostic) => {
-                                InvocationFailure::panic(diagnostic)
-                            }
-                            super::PortableAroundFailure::ExecutorLifecycle(diagnostic) => {
-                                InvocationFailure::panic(diagnostic)
-                            }
-                        },
-                    )
-                    .await
+                            |failure| match failure {
+                                super::PortableAroundFailure::Domain(failure) => {
+                                    InvocationFailure::portable(failure)
+                                }
+                                super::PortableAroundFailure::Invocation(failure) => failure,
+                                super::PortableAroundFailure::RuntimePanic(diagnostic) => {
+                                    InvocationFailure::panic(diagnostic)
+                                }
+                                super::PortableAroundFailure::ExecutorLifecycle(diagnostic) => {
+                                    InvocationFailure::panic(diagnostic)
+                                }
+                            },
+                        )
+                        .await
                     }
                 },
             )
@@ -3747,5 +3909,272 @@ mod t106_overlap_tests {
         assert_no_callback(&root, &hits).await;
         println!("T106 overlap close-committed registration-refused");
         println!("T106 overlap registration terminal cleanup=1 stale_callbacks=0 owned_fibers=0");
+    }
+
+    #[test]
+    fn stale_snapshot_entries_are_skipped_by_parallel_emit_and_mixed_query() {
+        use super::{EventName, LaneSelect};
+        use crate::codec::{WireCodecId, WireCodecMask};
+        use crate::event::{
+            EventOperation, ListenerOptions, OpaqueWirePayload, QueryOutcome, WireBytes,
+            observer_sync, responder_sync,
+        };
+        use futures::FutureExt;
+
+        struct CountedArgs(u32, Arc<AtomicUsize>);
+        impl Clone for CountedArgs {
+            fn clone(&self) -> Self {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                Self(self.0, Arc::clone(&self.1))
+            }
+        }
+
+        struct StaleSnapEmit;
+        impl Event for StaleSnapEmit {
+            const NAME: &'static str = "dispatch/stale-snap-emit";
+            type Args = CountedArgs;
+            type Output = ();
+        }
+
+        struct StaleSnapQuery;
+        impl Event for StaleSnapQuery {
+            const NAME: &'static str = "dispatch/stale-snap-query";
+            type Args = CountedArgs;
+            type Output = u32;
+        }
+
+        let make_wire = |v: u32| OpaqueWirePayload {
+            codec: WireCodecId::from_bit(0x01).unwrap(),
+            bytes: WireBytes::Shared(Arc::from(v.to_le_bytes().as_slice())),
+            origin_tag: None,
+        };
+
+        // 1. Stale snapshot entry in `emit_parallel_inner` + `query_mixed_inner` (empty result).
+        let ctx = Context::new();
+        let event_emit = EventName::from_static(T106Event::NAME);
+        let reg_emit = ctx
+            .on_with::<T106Event, _>(
+                observer_sync(|_, ()| -> Result<(), Infallible> {
+                    panic!("unregistered snapshot entry must not execute")
+                }),
+                ListenerOptions::default(),
+            )
+            .unwrap();
+        let emit_snap = ctx
+            .preflight::<T106Event>(&event_emit, &Routing::Unscoped, EventOperation::Emit)
+            .unwrap();
+        assert!(reg_emit.remove());
+        ctx.emit_parallel_inner::<T106Event>(
+            &event_emit,
+            emit_snap.hooks,
+            &Routing::Unscoped,
+            LaneSelect::Native,
+            (),
+        )
+        .now_or_never()
+        .expect("sync completion")
+        .unwrap();
+
+        let event_q = EventName::from_static(StaleSnapQuery::NAME);
+        let reg_q = ctx
+            .on_wire_with(
+                StaleSnapQuery::NAME,
+                WireCodecMask::from_bits(0x01),
+                responder_sync(
+                    |_, _: OpaqueWirePayload| -> Result<Option<OpaqueWirePayload>, Infallible> {
+                        panic!("unregistered snapshot responder must not execute")
+                    },
+                ),
+                ListenerOptions::default(),
+            )
+            .unwrap();
+        let q_snap = ctx
+            .preflight_mixed::<StaleSnapQuery>(&event_q, &Routing::Unscoped, EventOperation::Query)
+            .unwrap();
+        assert!(reg_q.remove());
+        let clones0 = Arc::new(AtomicUsize::new(0));
+        let out = ctx
+            .query_mixed_inner::<StaleSnapQuery, _, Infallible, _, Infallible>(
+                &event_q,
+                q_snap.hooks,
+                &Routing::Unscoped,
+                CountedArgs(7, Arc::clone(&clones0)),
+                |a| Ok(make_wire(a.0)),
+                |_| Ok(0),
+            )
+            .now_or_never()
+            .expect("sync completion")
+            .unwrap();
+        assert_eq!(out, QueryOutcome::Miss);
+        assert_eq!(clones0.load(Ordering::SeqCst), 0);
+
+        // 2. Zero-extra-clone move into final live eligible listener when trailing hooks are
+        //    foreign-lane, sibling-ineligible, or stale in `emit_inner` and `query_inner`.
+        let child_a = ctx.with_child_scope();
+        let child_b = ctx.with_child_scope();
+        let scoped_a = Routing::Scoped(child_a.scope());
+        let event_se = EventName::from_static(StaleSnapEmit::NAME);
+
+        let e_live = ctx
+            .on::<StaleSnapEmit, _>(observer_sync(|_, _: CountedArgs| Ok::<_, Infallible>(())))
+            .unwrap();
+        let e_sib = child_b
+            .on::<StaleSnapEmit, _>(observer_sync(|_, _: CountedArgs| Ok::<_, Infallible>(())))
+            .unwrap();
+        let e_wire = ctx
+            .on_wire_with(
+                StaleSnapEmit::NAME,
+                WireCodecMask::from_bits(0x01),
+                observer_sync(|_, _: OpaqueWirePayload| Ok::<_, Infallible>(())),
+                ListenerOptions::default(),
+            )
+            .unwrap();
+        let e_dead = ctx
+            .on::<StaleSnapEmit, _>(observer_sync(|_, _: CountedArgs| Ok::<_, Infallible>(())))
+            .unwrap();
+        let se_snap = ctx
+            .preflight::<StaleSnapEmit>(&event_se, &scoped_a, EventOperation::Emit)
+            .unwrap();
+        let me_snap = ctx
+            .preflight_mixed::<StaleSnapEmit>(&event_se, &scoped_a, EventOperation::Emit)
+            .unwrap();
+        assert!(e_dead.remove() && e_wire.remove());
+        let clones_se = Arc::new(AtomicUsize::new(0));
+        ctx.emit_inner::<StaleSnapEmit>(
+            &event_se,
+            se_snap.hooks,
+            &scoped_a,
+            None,
+            LaneSelect::Native,
+            CountedArgs(3, Arc::clone(&clones_se)),
+        )
+        .now_or_never()
+        .expect("sync completion")
+        .unwrap();
+        assert_eq!(clones_se.load(Ordering::SeqCst), 0);
+
+        let clones_me = Arc::new(AtomicUsize::new(0));
+        ctx.emit_mixed_inner::<StaleSnapEmit, _, Infallible>(
+            &event_se,
+            me_snap.hooks,
+            &scoped_a,
+            CountedArgs(3, Arc::clone(&clones_me)),
+            |a| Ok(make_wire(a.0)),
+        )
+        .now_or_never()
+        .expect("sync completion")
+        .unwrap();
+        assert_eq!(clones_me.load(Ordering::SeqCst), 0);
+        assert!(e_live.remove() && e_sib.remove());
+
+        // `query_inner` with 2 live eligible responders (clones == 1) vs 1 live + trailing
+        // sibling/wire/stale (clones == 0).
+        let q_miss = ctx
+            .on::<StaleSnapQuery, _>(responder_sync(|_, _: CountedArgs| {
+                Ok::<_, Infallible>(None)
+            }))
+            .unwrap();
+        let q_ans = ctx
+            .on::<StaleSnapQuery, _>(responder_sync(|_, a: CountedArgs| {
+                Ok::<_, Infallible>(Some(a.0 + 1))
+            }))
+            .unwrap();
+        let clones_q2 = Arc::new(AtomicUsize::new(0));
+        let ans2 = ctx
+            .query::<StaleSnapQuery>(Routing::Unscoped, CountedArgs(9, Arc::clone(&clones_q2)))
+            .now_or_never()
+            .expect("sync completion")
+            .unwrap();
+        assert_eq!(ans2, QueryOutcome::Answer(10));
+        assert_eq!(clones_q2.load(Ordering::SeqCst), 1);
+        assert!(q_miss.remove());
+
+        let q_sib = child_b
+            .on::<StaleSnapQuery, _>(responder_sync(|_, _: CountedArgs| {
+                Ok::<_, Infallible>(Some(0))
+            }))
+            .unwrap();
+        let q_wire = ctx
+            .on_wire_with(
+                StaleSnapQuery::NAME,
+                WireCodecMask::from_bits(0x01),
+                responder_sync(|_, _: OpaqueWirePayload| Ok::<_, Infallible>(None)),
+                ListenerOptions::default(),
+            )
+            .unwrap();
+        let q_dead = ctx
+            .on::<StaleSnapQuery, _>(responder_sync(|_, _: CountedArgs| {
+                Ok::<_, Infallible>(Some(0))
+            }))
+            .unwrap();
+        let sq_snap = ctx
+            .preflight::<StaleSnapQuery>(&event_q, &scoped_a, EventOperation::Query)
+            .unwrap();
+        let mq_snap = ctx
+            .preflight_mixed::<StaleSnapQuery>(&event_q, &scoped_a, EventOperation::Query)
+            .unwrap();
+        assert!(q_dead.remove());
+        let clones_sq = Arc::new(AtomicUsize::new(0));
+        let ans_sq = ctx
+            .query_inner::<StaleSnapQuery>(
+                &event_q,
+                sq_snap.hooks,
+                &scoped_a,
+                LaneSelect::Native,
+                CountedArgs(4, Arc::clone(&clones_sq)),
+            )
+            .now_or_never()
+            .expect("sync completion")
+            .unwrap();
+        assert_eq!(ans_sq, QueryOutcome::Answer(5));
+        assert_eq!(clones_sq.load(Ordering::SeqCst), 0);
+
+        // `query_mixed_inner`: [LiveNative(Answer), SiblingNative, Wire(unused), DeadNative]
+        // plus `[Wire(Miss), LiveNative(Answer)]` (0 clones).
+        assert!(q_wire.remove());
+        let clones_mq = Arc::new(AtomicUsize::new(0));
+        let ans_mq = ctx
+            .query_mixed_inner::<StaleSnapQuery, _, Infallible, _, Infallible>(
+                &event_q,
+                mq_snap.hooks,
+                &scoped_a,
+                CountedArgs(6, Arc::clone(&clones_mq)),
+                |a| Ok(make_wire(a.0)),
+                |_| Ok(0),
+            )
+            .now_or_never()
+            .expect("sync completion")
+            .unwrap();
+        assert_eq!(ans_mq, QueryOutcome::Answer(7));
+        assert_eq!(clones_mq.load(Ordering::SeqCst), 0);
+        assert!(q_ans.remove() && q_sib.remove());
+
+        let w_lead = ctx
+            .on_wire_with(
+                StaleSnapQuery::NAME,
+                WireCodecMask::from_bits(0x01),
+                responder_sync(|_, _: OpaqueWirePayload| Ok::<_, Infallible>(None)),
+                ListenerOptions::default(),
+            )
+            .unwrap();
+        let n_tail = ctx
+            .on::<StaleSnapQuery, _>(responder_sync(|_, a: CountedArgs| {
+                Ok::<_, Infallible>(Some(a.0 * 2))
+            }))
+            .unwrap();
+        let clones_wn = Arc::new(AtomicUsize::new(0));
+        let ans_wn = ctx
+            .query_with_wire_codec::<StaleSnapQuery, _, Infallible, _, Infallible>(
+                Routing::Unscoped,
+                CountedArgs(8, Arc::clone(&clones_wn)),
+                |a| Ok(make_wire(a.0)),
+                |_| Ok(0),
+            )
+            .now_or_never()
+            .expect("sync completion")
+            .unwrap();
+        assert_eq!(ans_wn, QueryOutcome::Answer(16));
+        assert_eq!(clones_wn.load(Ordering::SeqCst), 0);
+        assert!(w_lead.remove() && n_tail.remove());
     }
 }

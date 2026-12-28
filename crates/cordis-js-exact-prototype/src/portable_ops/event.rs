@@ -434,19 +434,6 @@ fn register_portable_event_callback(
                     ),
                     receipt: None,
                 },
-                ForeignEventRegistrationError::Registration(
-                    ListenerRegistrationError::RuntimeEventContractMismatch { event },
-                ) => PortableEventErrorProjection {
-                    kind: "contractMismatch",
-                    message: format!(
-                        "event `{event}` is already bound to an incompatible contract"
-                    ),
-                    code: None,
-                    diagnostic: format!(
-                        "event `{event}` is already bound to an incompatible contract"
-                    ),
-                    receipt: None,
-                },
                 other => PortableEventErrorProjection {
                     kind: "registration",
                     message: other.to_string(),

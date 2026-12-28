@@ -141,6 +141,7 @@ mod reentry {
                                 code: "echo/rejected".into(),
                                 message: "local provider rejected the request".into(),
                                 receipt: None,
+                                status: None,
                             })
                         ))
                     );

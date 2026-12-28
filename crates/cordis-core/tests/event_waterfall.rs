@@ -44,10 +44,11 @@ fn waterfall_completions(
     ctx.observe_runtime(observer_sync(move |_, record: RuntimeObservation| {
         if let RuntimeObservation::DispatchCompleted {
             operation: EventOperation::Waterfall,
-            event: Flow::NAME,
+            event,
             outcome,
             ..
         } = record
+            && event == Flow::NAME
         {
             completion_tx.send(outcome).unwrap();
         }

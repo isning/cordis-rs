@@ -17,7 +17,7 @@ use crate::context::{Context, ScopeNode};
 use crate::events::{
     AroundAdapter, InvocationFailure, ListenerOptions, ListenerRegistration,
     ListenerRegistrationError, ListenerRegistrationId, MapperAdapter,
-    fresh_listener_registration_id,
+    fresh_listener_registration_id, normalize_returned,
 };
 use crate::plugin::PreparedChange;
 use futures::FutureExt;
@@ -226,15 +226,6 @@ async fn invoke_around(
         .catch_unwind()
         .await
         .map_err(|panic| InvocationFailure::panic(crate::events::panic_message(panic)))?
-}
-
-fn normalize_returned<Err: Error + 'static>(error: Err) -> InvocationFailure {
-    let diagnostic = error.to_string();
-    let erased: Box<dyn Error> = Box::new(error);
-    match erased.downcast::<InvocationFailure>() {
-        Ok(failure) => *failure,
-        Err(_) => InvocationFailure::returned(diagnostic),
-    }
 }
 
 fn take_input<P: Plugin>(change: PreparedChange) -> P::Input {

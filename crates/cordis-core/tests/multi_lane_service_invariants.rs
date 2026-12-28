@@ -2,7 +2,7 @@
 
 #![cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
 
-use cordis_core::WireCodecMask;
+use cordis_core::event::WireCodecMask;
 
 use cordis_core::__internal::{
     ForeignContextCapability, PortableExecutionDomain, capture_foreign_context, portable_endpoint,
@@ -75,6 +75,7 @@ async fn multi_lane_publication_and_atomic_set_share_occurrence_and_preserve_cod
         .with_portable(
             p_c.clone(),
             WireCodecMask::from_bits(0b0000_0101),
+            None,
             portable_endpoint(|_req: ValuePacket| async move { Ok(int_packet(10)) }),
         );
 
@@ -101,6 +102,7 @@ async fn multi_lane_publication_and_atomic_set_share_occurrence_and_preserve_cod
         .with_portable(
             p_c.clone(),
             WireCodecMask::from_bits(0b0000_0111),
+            None,
             portable_endpoint(|_req: ValuePacket| async move { Ok(int_packet(20)) }),
         );
     publication.set(payload_v2).unwrap();
@@ -417,4 +419,248 @@ fn multi_lane_set_enforces_exact_lane_set_equality() {
         )
         .unwrap();
     assert_eq!(root.try_service::<MultiSvc>().unwrap().0, 20);
+}
+
+
+#[path = "../../../tests/support/harness.rs"]
+mod harness;
+
+harness::cordis_test! {
+async fn multi_lane_portable_fingerprint_monotonicity_and_status_roundtrip_tables_hold() {
+    use cordis_core::service::{PortableFailureStatus, PortableServiceFailure};
+    use std::num::NonZeroU64;
+
+    struct MultiLaneFingerprintCase {
+        label: &'static str,
+        initial_fp: Option<u64>,
+        second_fp: Option<u64>,
+        third_fp: Option<u64>,
+        expect_second_ok: bool,
+        expect_third_ok: bool,
+    }
+
+    const FP_CASES: &[MultiLaneFingerprintCase] = &[
+        MultiLaneFingerprintCase {
+            label: "none_then_none_then_some_latches_monotonically",
+            initial_fp: None,
+            second_fp: None,
+            third_fp: Some(0xABCD_1234),
+            expect_second_ok: true,
+            expect_third_ok: true,
+        },
+        MultiLaneFingerprintCase {
+            label: "some_then_matching_some_compatible",
+            initial_fp: Some(0xABCD_1234),
+            second_fp: Some(0xABCD_1234),
+            third_fp: Some(0xABCD_1234),
+            expect_second_ok: true,
+            expect_third_ok: true,
+        },
+        MultiLaneFingerprintCase {
+            label: "some_then_different_some_rejected",
+            initial_fp: Some(0xABCD_1234),
+            second_fp: Some(0xABCD_9999),
+            third_fp: Some(0xABCD_1234),
+            expect_second_ok: false,
+            expect_third_ok: true,
+        },
+        MultiLaneFingerprintCase {
+            label: "none_then_some_latches_and_rejects_conflicting_third",
+            initial_fp: None,
+            second_fp: Some(0xABCD_1234),
+            third_fp: Some(0xABCD_9999),
+            expect_second_ok: true,
+            expect_third_ok: false,
+        },
+        MultiLaneFingerprintCase {
+            label: "some_then_none_preserves_latched_fp_and_rejects_conflicting_third",
+            initial_fp: Some(0xABCD_1234),
+            second_fp: None,
+            third_fp: Some(0xABCD_9999),
+            expect_second_ok: true,
+            expect_third_ok: false,
+        },
+    ];
+
+    let mut failures = Vec::new();
+    for case in FP_CASES {
+        let root = Context::new();
+        let cap_a = capture_foreign_context(&root).unwrap();
+        assert!(cap_a.bind_portable_execution_domain(PortableExecutionDomain::reentrant()));
+
+        let realm_b = root.with_isolated_service(MultiSvc::NAME);
+        let cap_b = capture_foreign_context(&realm_b).unwrap();
+        let realm_c = root.with_isolated_service(MultiSvc::NAME);
+        let cap_c = capture_foreign_context(&realm_c).unwrap();
+        let name = ServiceName::new(MultiSvc::NAME);
+        let p_c = portable_contract("fp-probe", 0x55);
+        let fp1 = case.initial_fp.and_then(NonZeroU64::new);
+        let fp2 = case.second_fp.and_then(NonZeroU64::new);
+        let fp3 = case.third_fp.and_then(NonZeroU64::new);
+
+        let pub_a = cap_a
+            .provide_multi_lane(
+                name.clone(),
+                MultiLanePayload::new().with_portable(
+                    p_c.clone(),
+                    WireCodecMask::from_bits(0x01),
+                    fp1,
+                    portable_endpoint(|req| async move { Ok(req) }),
+                ),
+            )
+            .unwrap();
+
+        let p_ref = cap_a.try_portable(&name, &p_c).unwrap();
+        if p_ref.contract_fingerprint() != fp1 {
+            failures.push(format!(
+                "{}: initial contract_fingerprint()={:?}, expected={:?}",
+                case.label,
+                p_ref.contract_fingerprint(),
+                fp1
+            ));
+        }
+
+        let second_res = cap_b.provide_multi_lane(
+            name.clone(),
+            MultiLanePayload::new().with_portable(
+                p_c.clone(),
+                WireCodecMask::from_bits(0x01),
+                fp2,
+                portable_endpoint(|req| async move { Ok(req) }),
+            ),
+        );
+        let set_res = pub_a.set(MultiLanePayload::new().with_portable(
+            p_c.clone(),
+            WireCodecMask::from_bits(0x01),
+            fp2,
+            portable_endpoint(|req| async move { Ok(req) }),
+        ));
+
+        if case.expect_second_ok {
+            if second_res.is_err() || set_res.is_err() {
+                failures.push(format!(
+                    "{}: expected second compatibility, got publish={:?} set={:?}",
+                    case.label,
+                    second_res.err(),
+                    set_res.err()
+                ));
+            }
+        } else if !matches!(second_res, Err(MultiLanePublishError::ContractMismatch { .. }))
+            || !matches!(set_res, Err(MultiLaneSetError::ContractMismatch { .. }))
+        {
+            failures.push(format!(
+                "{}: expected second ContractMismatch, got publish={:?} set={:?}",
+                case.label,
+                second_res.err(),
+                set_res.err()
+            ));
+        }
+
+        let third_res = cap_c.provide_multi_lane(
+            name.clone(),
+            MultiLanePayload::new().with_portable(
+                p_c.clone(),
+                WireCodecMask::from_bits(0x01),
+                fp3,
+                portable_endpoint(|req| async move { Ok(req) }),
+            ),
+        );
+        let third_set = pub_a.set(MultiLanePayload::new().with_portable(
+            p_c.clone(),
+            WireCodecMask::from_bits(0x01),
+            fp3,
+            portable_endpoint(|req| async move { Ok(req) }),
+        ));
+
+        if case.expect_third_ok {
+            if third_res.is_err() || third_set.is_err() {
+                failures.push(format!(
+                    "{}: expected third compatibility, got publish={:?} set={:?}",
+                    case.label,
+                    third_res.err(),
+                    third_set.err()
+                ));
+            }
+        } else if !matches!(third_res, Err(MultiLanePublishError::ContractMismatch { .. }))
+            || !matches!(third_set, Err(MultiLaneSetError::ContractMismatch { .. }))
+        {
+            failures.push(format!(
+                "{}: expected third ContractMismatch, got publish={:?} set={:?}",
+                case.label,
+                third_res.err(),
+                third_set.err()
+            ));
+        }
+    }
+
+    // Exhaustive 14-variant PortableFailureStatus table (discriminants 1..=14).
+    const ALL_STATUSES: &[(PortableFailureStatus, u8)] = &[
+        (PortableFailureStatus::InvalidArg, 1),
+        (PortableFailureStatus::NotFound, 2),
+        (PortableFailureStatus::PermissionDenied, 3),
+        (PortableFailureStatus::Timeout, 4),
+        (PortableFailureStatus::Cancelled, 5),
+        (PortableFailureStatus::BackpressureFull, 6),
+        (PortableFailureStatus::QuotaExceeded, 7),
+        (PortableFailureStatus::Draining, 8),
+        (PortableFailureStatus::Internal, 9),
+        (PortableFailureStatus::AbiMismatch, 10),
+        (PortableFailureStatus::Unavailable, 11),
+        (PortableFailureStatus::CodecUnsupported, 12),
+        (PortableFailureStatus::PolledAfterCompletion, 13),
+        (PortableFailureStatus::CodecChanged, 14),
+    ];
+
+    let root = Context::new();
+    let cap = capture_foreign_context(&root).unwrap();
+    assert!(cap.bind_portable_execution_domain(PortableExecutionDomain::reentrant()));
+    let name = ServiceName::new("c1.status.roundtrip");
+    let p_c = portable_contract("status", 0x77);
+    let publication = cap
+        .provide_multi_lane(
+            name.clone(),
+            MultiLanePayload::new().with_portable(
+                p_c.clone(),
+                WireCodecMask::from_bits(0x01),
+                None,
+                portable_endpoint(|req: ValuePacket| async move {
+                    let code_idx = match req.nodes[0] {
+                        PortableValueNode::Signed(v) => v as usize,
+                        _ => 0,
+                    };
+                    let (status, raw) = ALL_STATUSES[code_idx];
+                    Err(PortableServiceFailure {
+                        code: format!("status-{raw}"),
+                        message: "synthetic failure".into(),
+                        receipt: None,
+                        status: Some(status),
+                    })
+                }),
+            ),
+        )
+        .unwrap();
+
+    let p_ref = cap.try_portable(&name, &p_c).unwrap();
+    for (idx, &(expected_status, expected_raw)) in ALL_STATUSES.iter().enumerate() {
+        if (expected_status as u8) != expected_raw {
+            failures.push(format!(
+                "discriminant mismatch for {expected_status:?}: got {}, expected {expected_raw}",
+                expected_status as u8
+            ));
+        }
+        match p_ref.invoke(int_packet(idx as i64)).await {
+            Err(PortableServiceError::Provider(failure)) if failure.status == Some(expected_status) => {}
+            other => failures.push(format!(
+                "status roundtrip idx={idx} got {other:?}, expected {expected_status:?}"
+            )),
+        }
+    }
+    publication.remove().unwrap();
+
+    assert!(
+        failures.is_empty(),
+        "MultiLaneFingerprint / PortableFailureStatus table failed:\n{}",
+        failures.join("\n")
+    );
+}
 }

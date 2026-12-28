@@ -303,10 +303,10 @@ impl Default for LoggerService {
     }
 }
 
-fn release_exporter_snapshot(snapshot: Arc<Vec<ExporterOccurrence>>) {
-    if let Some(entries) = Arc::into_inner(snapshot) {
-        for entry in entries {
-            crate::contained::contain("log exporter drop", None, || drop(entry));
+fn release_exporter_snapshot(mut snapshot: Arc<Vec<ExporterOccurrence>>) {
+    if let Some(entries) = Arc::get_mut(&mut snapshot) {
+        for entry in entries.drain(..) {
+            crate::contained::contain("log exporter drop", None, || drop(entry.exporter));
         }
     }
 }
@@ -358,13 +358,11 @@ impl LoggerService {
                     next.push(entry.clone());
                 }
             }
-            Some(std::mem::replace(&mut *guard, Arc::new(next)))
+            std::mem::replace(&mut *guard, Arc::new(next))
         };
         // Release the old snapshot outside the exporter-store lock with per-entry
         // panic containment so user `Exporter::drop` callbacks cannot deadlock or abort.
-        if let Some(previous) = previous {
-            release_exporter_snapshot(previous);
-        }
+        release_exporter_snapshot(previous);
         true
     }
 

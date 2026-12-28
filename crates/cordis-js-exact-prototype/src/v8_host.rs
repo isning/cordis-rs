@@ -626,6 +626,7 @@ impl PortableInvocationRegistry {
                 code: code.into(),
                 message: message.into(),
                 receipt: None,
+                status: None,
             }));
         }
     }
@@ -790,6 +791,7 @@ impl PortableServiceEndpoint for V8PortableEndpoint {
                     code: "portable/js-provider-unavailable".into(),
                     message: "V8 provider actor is unavailable".into(),
                     receipt: None,
+                    status: None,
                 }),
             );
         }
@@ -812,6 +814,7 @@ impl PortableServiceEndpoint for V8PortableEndpoint {
                         code: "portable/representation-exhausted".into(),
                         message: "V8 capability representation space exhausted".into(),
                         receipt: None,
+                        status: None,
                     })
                 })
                 .collect()
@@ -845,6 +848,7 @@ impl PortableServiceEndpoint for V8PortableEndpoint {
                         code: "portable/js-provider-unavailable".into(),
                         message: "V8 provider actor is unavailable".into(),
                         receipt: None,
+                        status: None,
                     }),
                 );
             }

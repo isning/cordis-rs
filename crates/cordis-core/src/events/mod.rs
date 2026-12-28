@@ -9,16 +9,17 @@ mod listener;
 mod store;
 mod types;
 
+pub use crate::codec::{InvalidWireCodecId, WireCodecId, WireCodecMask};
 pub use crate::context::Scope;
 pub use listener::{
     Listener, ListenerOptions, ListenerRegistration, Next, StatefulCallback, around, mapper,
     mapper_sync, observer, observer_sync, responder, responder_sync, with_state,
 };
 pub use types::{
-    DispatchError, DispatchOutcomeKind, Event, EventOperation, InvocationFailure,
-    InvocationFailureKind, ListenerRegistrationError, ListenerRegistrationId, ListenerRole,
-    OpaqueWirePayload, ParallelFailures, QueryOutcome, Routing, WireBytes, WireEvent,
-    WireTranscoder,
+    DispatchError, DispatchErrorKind, DispatchOutcomeKind, Event, EventOperation,
+    InvocationFailure, InvocationFailureKind, ListenerRegistrationError,
+    ListenerRegistrationErrorKind, ListenerRegistrationId, ListenerRole, OpaqueWirePayload,
+    ParallelFailures, QueryOutcome, Routing, WireBytes, WireEvent, WireTranscoder,
 };
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
 pub use types::{
@@ -27,7 +28,7 @@ pub use types::{
     PortableQueryEndpoint, PortableQueryFailure, PortableQueryFuture,
 };
 
-pub(crate) use listener::{AroundAdapter, MapperAdapter};
+pub(crate) use listener::{AroundAdapter, MapperAdapter, normalize_returned};
 pub(crate) use store::EventStore;
 #[cfg(feature = "internal-api")]
 pub(crate) use types::EventName;

@@ -1517,7 +1517,7 @@ impl WorkerProjections {
                     let (epoch, length, listener) = context
                         .named_emit_candidate::<BunNamedEvent>(
                             name.to_owned(),
-                            (epoch != 0).then_some(epoch),
+                            std::num::NonZeroU32::new(epoch),
                             index as usize,
                         )
                         .ok()??;

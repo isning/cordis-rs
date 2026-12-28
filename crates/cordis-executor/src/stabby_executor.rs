@@ -1315,7 +1315,7 @@ async fn invoke_bridged_event_cb(
                     _library_lease: cb_state._library.clone(),
                 };
                 Ok(Some(OpaqueWirePayload {
-                    codec: cordis_core::WireCodecId::from(env.codec),
+                    codec: cordis_core::event::WireCodecId::from(env.codec),
                     bytes: WireBytes::Owned(Arc::new(owned)),
                     origin_tag: payload.origin_tag,
                 }))
@@ -1353,7 +1353,7 @@ fn register_wire_event_on_foreign(
         callback,
         _library: library,
     });
-    let core_mask = cordis_core::WireCodecMask::from(codec_mask);
+    let core_mask = cordis_core::event::WireCodecMask::from(codec_mask);
     let opts = listener_options_from_flags(flags);
 
     match role {
@@ -1441,7 +1441,7 @@ fn register_wire_event_on_foreign(
                                 };
                                 let bytes = payload.ensure_host_owned().as_slice().to_vec();
                                 let next_payload = OpaqueWirePayload {
-                                    codec: cordis_core::WireCodecId::from(codec),
+                                    codec: cordis_core::event::WireCodecId::from(codec),
                                     bytes: WireBytes::Owned(Arc::new(bytes)),
                                     origin_tag: entry.origin_tag,
                                 };
@@ -1586,6 +1586,7 @@ fn build_portable_endpoint_for_ffi(
                 code: "cordis/stabby-panic".to_owned(),
                 message: err.to_string(),
                 receipt: None,
+                status: None,
             })?;
 
             match with_host_caller_authority(
@@ -1606,6 +1607,7 @@ fn build_portable_endpoint_for_ffi(
                         code: err.code.as_str().to_owned(),
                         message: err.message.as_str().to_owned(),
                         receipt: None,
+                        status: None,
                     })
                 }
                 Ok(AbiOutcome::Panicked(diagnostic)) => {
@@ -1614,12 +1616,14 @@ fn build_portable_endpoint_for_ffi(
                         code: "cordis/stabby-panic".to_owned(),
                         message: diagnostic.as_str().to_owned(),
                         receipt: None,
+                        status: None,
                     })
                 }
                 Err(err) => Err(PortableServiceFailure {
                     code: "cordis/stabby-panic".to_owned(),
                     message: err.to_string(),
                     receipt: None,
+                    status: None,
                 }),
             }
         })
@@ -1734,7 +1738,8 @@ impl NativeBridgeOps for RuntimeNativeBridge {
             );
             payload = payload.with_portable(
                 p_contract,
-                cordis_core::WireCodecMask::from(portable_spec.codec_mask),
+                cordis_core::event::WireCodecMask::from(portable_spec.codec_mask),
+                None,
                 p_endpoint,
             );
         }
@@ -1854,7 +1859,7 @@ impl NativeBridgeOps for RuntimeNativeBridge {
     }
 
     fn event_codec_mask(&self, ctx: &cordis_core::Context, event_name: &str) -> CodecMask {
-        CodecMask::from_bits(ctx.event_wire_codec_mask(event_name).bits() & CodecMask::ALL.bits()).unwrap_or(CodecMask::EMPTY)
+        CodecMask::from_bits(ctx.event_wire_codec_mask(event_name, &Routing::Unscoped).bits() & CodecMask::ALL.bits()).unwrap_or(CodecMask::EMPTY)
     }
 
     fn emit_event(
@@ -1876,7 +1881,7 @@ impl NativeBridgeOps for RuntimeNativeBridge {
                 Routing::Unscoped
             };
             let wire_payload = OpaqueWirePayload {
-                codec: cordis_core::WireCodecId::from(codec),
+                codec: cordis_core::event::WireCodecId::from(codec),
                 bytes: WireBytes::Owned(Arc::new(bytes)),
                 origin_tag,
             };
@@ -1906,7 +1911,7 @@ impl NativeBridgeOps for RuntimeNativeBridge {
                 Routing::Unscoped
             };
             let wire_payload = OpaqueWirePayload {
-                codec: cordis_core::WireCodecId::from(codec),
+                codec: cordis_core::event::WireCodecId::from(codec),
                 bytes: WireBytes::Owned(Arc::new(bytes)),
                 origin_tag,
             };
@@ -1942,7 +1947,7 @@ impl NativeBridgeOps for RuntimeNativeBridge {
                 Routing::Unscoped
             };
             let wire_payload = OpaqueWirePayload {
-                codec: cordis_core::WireCodecId::from(codec),
+                codec: cordis_core::event::WireCodecId::from(codec),
                 bytes: WireBytes::Owned(Arc::new(bytes)),
                 origin_tag,
             };
@@ -2422,7 +2427,8 @@ extern "C" fn host_provide_service(
             );
             payload = payload.with_portable(
                 p_contract,
-                cordis_core::WireCodecMask::from(portable_codec_mask),
+                cordis_core::event::WireCodecMask::from(portable_codec_mask),
+                None,
                 p_endpoint,
             );
         }
@@ -2708,7 +2714,7 @@ extern "C" fn host_event_codec_mask(host_data: *mut c_void, event_name: AbiStr) 
             return CodecMask::EMPTY;
         }
         CodecMask::from_bits(
-            bridge.context.event_wire_codec_mask(ev).bits() & CodecMask::ALL.bits(),
+            bridge.context.event_wire_codec_mask(ev, &Routing::Unscoped).bits() & CodecMask::ALL.bits(),
         )
         .unwrap_or(CodecMask::EMPTY)
     }))
@@ -2752,7 +2758,7 @@ extern "C" fn host_on_wire_prefix(
             _library: Arc::clone(&bridge._library),
         });
         let opts = listener_options_from_flags(flags);
-        let core_mask = cordis_core::WireCodecMask::from(codec_mask);
+        let core_mask = cordis_core::event::WireCodecMask::from(codec_mask);
         let reg = bridge.context.on_wire_prefix_with(
             prefix.as_str().to_owned(),
             core_mask,
@@ -2782,7 +2788,7 @@ extern "C" fn host_on_wire_prefix(
                             let resp = Option::<AbiEnvelope>::from(opt_env).map(|env| {
                                 let bytes = env.payload.ensure_host_owned();
                                 OpaqueWirePayload {
-                                    codec: cordis_core::WireCodecId::from(env.codec),
+                                    codec: cordis_core::event::WireCodecId::from(env.codec),
                                     bytes: cordis_core::event::WireBytes::Shared(Arc::from(
                                         bytes.as_slice(),
                                     )),
@@ -2875,7 +2881,7 @@ fn parse_ffi_wire_event_args(
         event_name: event_name.as_str().to_owned(),
         routing,
         wire_payload: OpaqueWirePayload {
-            codec: cordis_core::WireCodecId::from(codec),
+            codec: cordis_core::event::WireCodecId::from(codec),
             bytes: WireBytes::Owned(Arc::new(payload_vec)),
             origin_tag: origin_tag.into(),
         },
@@ -3979,12 +3985,12 @@ mod tests {
         let _reg = root
             .on_wire_with(
                 "inv.stabby.toctou",
-                cordis_core::WireCodecMask::from(CodecMask::from_codec(WireCodec::Cbor).union(CodecMask::from_codec(WireCodec::Json))),
+                cordis_core::event::WireCodecMask::from(CodecMask::from_codec(WireCodec::Cbor).union(CodecMask::from_codec(WireCodec::Json))),
                 cordis_core::event::observer(
                     move |_ctx, payload: cordis_core::event::OpaqueWirePayload| {
                         let seen = Arc::clone(&seen_cb);
                         async move {
-                            if payload.codec == cordis_core::WireCodecId::from(WireCodec::Json)
+                            if payload.codec == cordis_core::event::WireCodecId::from(WireCodec::Json)
                                 && payload.bytes.as_slice() == br#"{"retried":true}"#
                             {
                                 seen.fetch_add(1, Ordering::SeqCst);
@@ -4034,5 +4040,30 @@ mod tests {
         let before_dispose = ASYNC_EFFECT_RUNS.load(Ordering::SeqCst);
         handle.dispose().await.unwrap();
         assert_eq!(ASYNC_EFFECT_RUNS.load(Ordering::SeqCst), before_dispose + 1);
+    }
+
+    #[test]
+    fn runtime_native_bridge_event_codec_mask_intersects_unscoped_core_mask() {
+        let root = cordis_core::Context::new();
+        let bridge = RuntimeNativeBridge::new(Arc::new(NativeAbiTable::new()));
+        assert_eq!(
+            bridge.event_codec_mask(&root, "bridge/unregistered"),
+            CodecMask::ALL
+        );
+        let reg = root
+            .on_wire_with(
+                "bridge/narrow",
+                cordis_core::event::WireCodecMask::from(CodecMask::from_codec(WireCodec::Json)),
+                cordis_core::event::observer_sync(|_, _: cordis_core::event::OpaqueWirePayload| {
+                    Ok::<_, std::convert::Infallible>(())
+                }),
+                cordis_core::event::ListenerOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            bridge.event_codec_mask(&root, "bridge/narrow"),
+            CodecMask::from_codec(WireCodec::Json)
+        );
+        assert!(reg.remove());
     }
 }

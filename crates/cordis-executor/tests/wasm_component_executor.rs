@@ -4,13 +4,15 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cordis_core::event::{ListenerOptions, OpaqueWirePayload, QueryOutcome, Routing, WireBytes, observer};
+use cordis_core::event::{
+    ListenerOptions, OpaqueWirePayload, QueryOutcome, Routing, WireBytes, observer,
+};
 use cordis_core::service::{PortableContract, ServiceName};
 use cordis_core::{Context, Plugin, PreparedPlugin};
 use cordis_executor::{
     CORDIS_WIT_PACKAGE, CodecId, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin,
-    PluginExecutor, WasmArtifactKind, WasmComponentDefinition, WasmtimeExecutor, bind_codec_service,
-    detect_wasm_artifact_kind,
+    PluginExecutor, WasmArtifactKind, WasmComponentDefinition, WasmtimeExecutor,
+    bind_codec_service, detect_wasm_artifact_kind,
 };
 
 fn standard_test_authority(
@@ -81,6 +83,16 @@ fn build_raw_wit_component(
           (i32.const 2)
           (i32.const 1)
           (i32.const 832))
+
+        ;; 3b. Call context.subscribe_event(ctx, "wasm.map", mapper=2, [JSON=0], callback_id=3, flags=global(1))
+        (call $host_subscribe_event
+          (local.get $ctx)
+          (i32.const 280) (i32.const 8)
+          (i32.const 2)
+          (i32.const 161) (i32.const 1)
+          (i32.const 3)
+          (i32.const 1)
+          (i32.const 920))
 
         ;; 4. Call context.emit_event(ctx, "wasm.started", scoped=0, JSON=0, "{\"started\":true}", origin=None)
         (call $host_emit_event
@@ -260,6 +272,8 @@ fn build_raw_wit_component(
     (data (i32.const 220) "{{\"started\":true}}")
     ;; 260..275: pong json payload (len 15)
     (data (i32.const 260) "{{\"pong\":\"wasm\"}}")
+    ;; 280..288: "wasm.map" (len 8)
+    (data (i32.const 280) "wasm.map")
 
     (func (export "descriptor") (result i32)
       ;; plugin-descriptor at 600:
@@ -382,7 +396,6 @@ fn build_raw_wit_component(
     wat::parse_str(&wat_src).expect("raw WIT Wasm Component WAT must parse")
 }
 
-
 #[derive(Clone, Default)]
 struct HostBridgeExecutor;
 
@@ -456,7 +469,7 @@ async fn wasm_component_lifecycle_services_and_events_cbor_and_json() {
     let saw_started_clone = Arc::clone(&saw_started);
     root.on_wire_with(
         "wasm.started",
-        cordis_core::WireCodecMask::from_bits(0x0F),
+        cordis_core::event::WireCodecMask::from_bits(0x0F),
         observer(move |_ctx, payload: OpaqueWirePayload| {
             let saw_started = Arc::clone(&saw_started_clone);
             async move {
@@ -494,8 +507,14 @@ async fn wasm_component_lifecycle_services_and_events_cbor_and_json() {
         .expect("host bridge fiber activated");
     let host_ctx = captured_ctx.lock().clone().expect("captured context");
 
-    let contract = PortableContract::new("cordis.portable", "codec-v1", "wasm.echo", "1.0.0", [0u8; 32])
-        .expect("valid portable contract");
+    let contract = PortableContract::new(
+        "cordis.portable",
+        "codec-v1",
+        "wasm.echo",
+        "1.0.0",
+        [0u8; 32],
+    )
+    .expect("valid portable contract");
     let svc_name = ServiceName::new("wasm.echo");
 
     // 1. Negotiate CBOR (consumer prefers CBOR over JSON).
@@ -541,7 +560,7 @@ async fn wasm_component_lifecycle_services_and_events_cbor_and_json() {
             "wasm.ping",
             Routing::Scoped(root.scope().clone()),
             OpaqueWirePayload {
-                codec: cordis_core::WireCodecId::from_bit(1).unwrap(),
+                codec: cordis_core::event::WireCodecId::from_bit(1).unwrap(),
                 bytes: WireBytes::Shared(Arc::from(br#"{"ping":1}"#.as_slice())),
                 origin_tag: None,
             },
@@ -554,6 +573,23 @@ async fn wasm_component_lifecycle_services_and_events_cbor_and_json() {
         }
         other => panic!("expected QueryOutcome::Answer, got {other:?}"),
     }
+
+    // 3b. Waterfall Event transformed by Wasm Component mapper (`WitEventRole::Mapper`).
+    let mapped = root
+        .waterfall_wire(
+            "wasm.map",
+            Routing::Scoped(root.scope().clone()),
+            OpaqueWirePayload {
+                codec: cordis_core::event::WireCodecId::from_bit(1).unwrap(),
+                bytes: WireBytes::Shared(Arc::from(br#"{"in":1}"#.as_slice())),
+                origin_tag: Some(77),
+            },
+            |wire| async move { Ok::<_, std::convert::Infallible>(wire) },
+        )
+        .await
+        .expect("event waterfall mapper succeeded");
+    assert_eq!(mapped.bytes.as_slice(), br#"{"pong":"wasm"}"#);
+    assert_eq!(mapped.origin_tag, Some(77));
 
     // 4. Dispose Fiber -> Store dropped cleanly with zero leaks.
     wasm_handle.dispose().await.expect("wasm fiber disposed");
@@ -607,8 +643,8 @@ async fn wasm_component_trap_drops_store_cleanly_with_zero_leaks() {
 
     // 1. Trap during activate -> error returned, zero leaked Stores.
     let trap_activate = build_raw_wit_component(false, true, false);
-    let def1 = WasmComponentDefinition::from_bytes("trap-act", "Trap Activate", trap_activate)
-        .unwrap();
+    let def1 =
+        WasmComponentDefinition::from_bytes("trap-act", "Trap Activate", trap_activate).unwrap();
     let err = root
         .spawn(executor.prepare_plugin(def1).unwrap())
         .await
@@ -634,8 +670,14 @@ async fn wasm_component_trap_drops_store_cleanly_with_zero_leaks() {
         .unwrap();
     let host_ctx = captured_ctx.lock().clone().unwrap();
 
-    let contract = PortableContract::new("cordis.portable", "codec-v1", "wasm.echo", "1.0.0", [0u8; 32])
-        .expect("valid portable contract");
+    let contract = PortableContract::new(
+        "cordis.portable",
+        "codec-v1",
+        "wasm.echo",
+        "1.0.0",
+        [0u8; 32],
+    )
+    .expect("valid portable contract");
     let bound = bind_codec_service(
         &host_ctx,
         &ServiceName::new("wasm.echo"),

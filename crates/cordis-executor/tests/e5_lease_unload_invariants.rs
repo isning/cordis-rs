@@ -223,7 +223,7 @@ async fn real_cdylib_responder_wire_bytes_owned_survives_provider_disposal() {
             "sdk.interop.query",
             Routing::Unscoped,
             OpaqueWirePayload {
-                codec: cordis_core::WireCodecId::from_bit(1).unwrap(),
+                codec: cordis_core::event::WireCodecId::from_bit(1).unwrap(),
                 bytes: WireBytes::Shared(Arc::from(req_bytes)),
                 origin_tag: None,
             },

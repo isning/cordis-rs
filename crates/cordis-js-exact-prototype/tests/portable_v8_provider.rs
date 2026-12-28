@@ -129,6 +129,7 @@ async fn generated_v8_provider_serves_the_exact_native_consumer_occurrence() {
                 code: "echo/rejected".into(),
                 message: "domain request rejected by first".into(),
                 receipt: None,
+                status: None,
             })
         )),
     );

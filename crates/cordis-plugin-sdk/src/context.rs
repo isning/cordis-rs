@@ -2083,8 +2083,9 @@ impl Context {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             ContextBackend::Static(ctx) => {
                 for attempt in 0..2u8 {
+                    let core_routing = routing.to_core_routing()?;
                     let remote = CodecMask::from_bits(
-                        ctx.event_wire_codec_mask(event_name).bits() & CodecMask::ALL.bits(),
+                        ctx.event_wire_codec_mask(event_name, &core_routing).bits() & CodecMask::ALL.bits(),
                     )
                     .unwrap_or(CodecMask::EMPTY);
                     let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
@@ -2096,11 +2097,10 @@ impl Context {
                     let payload =
                         encode_portable(codec, args).map_err(|e| EventError::new(e.to_string()))?;
                     let wire = cordis_core::event::OpaqueWirePayload {
-                        codec: cordis_core::WireCodecId::from(codec),
+                        codec: cordis_core::event::WireCodecId::from(codec),
                         bytes: cordis_core::event::WireBytes::Shared(Arc::from(payload.as_slice())),
                         origin_tag: Some(origin_tag),
                     };
-                    let core_routing = routing.to_core_routing()?;
                     match ctx.emit_wire(event_name, core_routing, wire).await {
                         Ok(()) => return Ok(()),
                         Err(cordis_core::event::DispatchError::WireCodecUnsupported { .. })
@@ -2202,8 +2202,9 @@ impl Context {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             ContextBackend::Static(ctx) => {
                 for attempt in 0..2u8 {
+                    let core_routing = routing.to_core_routing()?;
                     let remote = CodecMask::from_bits(
-                        ctx.event_wire_codec_mask(event_name).bits() & CodecMask::ALL.bits(),
+                        ctx.event_wire_codec_mask(event_name, &core_routing).bits() & CodecMask::ALL.bits(),
                     )
                     .unwrap_or(CodecMask::EMPTY);
                     let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
@@ -2215,11 +2216,10 @@ impl Context {
                     let payload =
                         encode_portable(codec, args).map_err(|e| EventError::new(e.to_string()))?;
                     let wire = cordis_core::event::OpaqueWirePayload {
-                        codec: cordis_core::WireCodecId::from(codec),
+                        codec: cordis_core::event::WireCodecId::from(codec),
                         bytes: cordis_core::event::WireBytes::Shared(Arc::from(payload.as_slice())),
                         origin_tag: Some(origin_tag),
                     };
-                    let core_routing = routing.to_core_routing()?;
                     match ctx.query_wire(event_name, core_routing, wire).await {
                         Ok(QueryOutcome::Answer(resp)) => {
                             let resp_codec = WireCodec::try_from(resp.codec)
@@ -2347,8 +2347,9 @@ impl Context {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             ContextBackend::Static(ctx) => {
                 for attempt in 0..2u8 {
+                    let core_routing = routing.to_core_routing()?;
                     let remote = CodecMask::from_bits(
-                        ctx.event_wire_codec_mask(event_name).bits() & CodecMask::ALL.bits(),
+                        ctx.event_wire_codec_mask(event_name, &core_routing).bits() & CodecMask::ALL.bits(),
                     )
                     .unwrap_or(CodecMask::EMPTY);
                     let codec = select_event_codec(local_codecs, remote).ok_or_else(|| {
@@ -2360,12 +2361,12 @@ impl Context {
                     let payload =
                         encode_portable(codec, value).map_err(|e| EventError::new(e.to_string()))?;
                     let wire = cordis_core::event::OpaqueWirePayload {
-                        codec: cordis_core::WireCodecId::from(codec),
+                        codec: cordis_core::event::WireCodecId::from(codec),
                         bytes: cordis_core::event::WireBytes::Shared(Arc::from(payload.as_slice())),
                         origin_tag: Some(origin_tag),
                     };
                     match ctx
-                        .waterfall_wire(event_name, routing.to_core_routing()?, wire, |w| async move {
+                        .waterfall_wire(event_name, core_routing, wire, |w| async move {
                             Ok::<_, std::convert::Infallible>(w)
                         })
                         .await
@@ -2613,7 +2614,7 @@ impl Context {
                 let reg = ctx
                     .on_wire_with(
                         event_name,
-                        cordis_core::WireCodecMask::from(local_codecs),
+                        cordis_core::event::WireCodecMask::from(local_codecs),
                         cordis_core::event::responder(
                             move |_ctx, payload: cordis_core::event::OpaqueWirePayload| {
                                 let raw = Arc::clone(&raw);
@@ -2629,7 +2630,7 @@ impl Context {
                                         Some((out_codec, out_bytes)) => {
                                             Ok::<Option<cordis_core::event::OpaqueWirePayload>, PluginError>(
                                                 Some(cordis_core::event::OpaqueWirePayload {
-                                                    codec: cordis_core::WireCodecId::from(out_codec),
+                                                    codec: cordis_core::event::WireCodecId::from(out_codec),
                                                     bytes: cordis_core::event::WireBytes::Shared(
                                                         Arc::from(out_bytes.as_slice()),
                                                     ),
@@ -2715,7 +2716,7 @@ impl Context {
                 let reg = ctx
                     .on_wire_with(
                         event_name,
-                        cordis_core::WireCodecMask::from(local_codecs),
+                        cordis_core::event::WireCodecMask::from(local_codecs),
                         cordis_core::event::mapper(
                             move |_ctx, payload: cordis_core::event::OpaqueWirePayload| {
                                 let raw = Arc::clone(&raw);
@@ -2731,7 +2732,7 @@ impl Context {
                                         Some((out_codec, out_bytes)) => {
                                             Ok::<cordis_core::event::OpaqueWirePayload, PluginError>(
                                                 cordis_core::event::OpaqueWirePayload {
-                                                    codec: cordis_core::WireCodecId::from(out_codec),
+                                                    codec: cordis_core::event::WireCodecId::from(out_codec),
                                                     bytes: cordis_core::event::WireBytes::Shared(
                                                         Arc::from(out_bytes.as_slice()),
                                                     ),
@@ -2809,7 +2810,7 @@ impl Context {
                 let reg = ctx
                     .on_wire_with(
                         event_name,
-                        cordis_core::WireCodecMask::from(local_codecs),
+                        cordis_core::event::WireCodecMask::from(local_codecs),
                         cordis_core::event::around(
                             move |_ctx,
                                   payload: cordis_core::event::OpaqueWirePayload,
@@ -2832,7 +2833,7 @@ impl Context {
                                             Box::pin(async move {
                                                 let encoded = encode_portable(codec, &next_val)?;
                                                 let wire = cordis_core::event::OpaqueWirePayload {
-                                                    codec: cordis_core::WireCodecId::from(codec),
+                                                    codec: cordis_core::event::WireCodecId::from(codec),
                                                     bytes: cordis_core::event::WireBytes::Shared(
                                                         Arc::from(encoded.as_slice()),
                                                     ),
@@ -2857,7 +2858,7 @@ impl Context {
                                     let final_bytes = encode_portable(codec, &final_val)?;
                                     Ok::<cordis_core::event::OpaqueWirePayload, PluginError>(
                                         cordis_core::event::OpaqueWirePayload {
-                                            codec: cordis_core::WireCodecId::from(codec),
+                                            codec: cordis_core::event::WireCodecId::from(codec),
                                             bytes: cordis_core::event::WireBytes::Shared(Arc::from(
                                                 final_bytes.as_slice(),
                                             )),
@@ -3117,7 +3118,7 @@ impl Context {
                 let reg = ctx
                     .on_wire_with(
                         event_name,
-                        cordis_core::WireCodecMask::from(codecs),
+                        cordis_core::event::WireCodecMask::from(codecs),
                         cordis_core::event::observer(
                             move |_ctx, payload: cordis_core::event::OpaqueWirePayload| {
                                 let handler = Arc::clone(&handler);
@@ -3235,7 +3236,7 @@ impl Context {
                 let reg = ctx
                     .on_wire_prefix_with(
                         prefix,
-                        cordis_core::WireCodecMask::from(codecs),
+                        cordis_core::event::WireCodecMask::from(codecs),
                         move |_ctx, name: &str, payload: cordis_core::event::OpaqueWirePayload| {
                             let handler = Arc::clone(&handler);
                             let name = name.to_owned();
@@ -3252,7 +3253,7 @@ impl Context {
                                     Some((out_codec, out_bytes)) => {
                                         Ok::<Option<cordis_core::event::OpaqueWirePayload>, PluginError>(
                                             Some(cordis_core::event::OpaqueWirePayload {
-                                                codec: cordis_core::WireCodecId::from(out_codec),
+                                                codec: cordis_core::event::WireCodecId::from(out_codec),
                                                 bytes: cordis_core::event::WireBytes::Shared(
                                                     Arc::from(out_bytes.as_slice()),
                                                 ),
@@ -3381,7 +3382,7 @@ impl Context {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             ContextBackend::Static(ctx) => {
                 let wire = cordis_core::event::OpaqueWirePayload {
-                    codec: cordis_core::WireCodecId::from(codec),
+                    codec: cordis_core::event::WireCodecId::from(codec),
                     bytes: cordis_core::event::WireBytes::Shared(Arc::from(payload.as_slice())),
                     origin_tag,
                 };
@@ -3436,7 +3437,7 @@ impl Context {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             ContextBackend::Static(ctx) => {
                 let wire = cordis_core::event::OpaqueWirePayload {
-                    codec: cordis_core::WireCodecId::from(codec),
+                    codec: cordis_core::event::WireCodecId::from(codec),
                     bytes: cordis_core::event::WireBytes::Shared(Arc::from(payload.as_slice())),
                     origin_tag,
                 };
@@ -3510,7 +3511,7 @@ impl Context {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             ContextBackend::Static(ctx) => {
                 let wire = cordis_core::event::OpaqueWirePayload {
-                    codec: cordis_core::WireCodecId::from(codec),
+                    codec: cordis_core::event::WireCodecId::from(codec),
                     bytes: cordis_core::event::WireBytes::Shared(Arc::from(payload.as_slice())),
                     origin_tag,
                 };
@@ -3669,7 +3670,8 @@ impl Context {
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             ContextBackend::Static(ctx) => CodecMask::from_bits(
-                ctx.event_wire_codec_mask(event_name).bits() & CodecMask::ALL.bits(),
+                ctx.event_wire_codec_mask(event_name, &cordis_core::event::Routing::Unscoped).bits()
+                    & CodecMask::ALL.bits(),
             )
             .unwrap_or(CodecMask::EMPTY),
             #[cfg(not(target_arch = "wasm32"))]

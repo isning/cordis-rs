@@ -106,3 +106,64 @@ async fn suspension_is_refused_until_progress_then_completion_is_one_shot() {
     assert!(session.drive().unwrap().is_ok());
     assert_eq!(session.drive().unwrap_err(), SyncDispatchError::Completed);
 }
+
+
+#[test]
+fn sync_dispatch_boundary_table_enforces_repeated_pending_and_panic_completion_latch() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::pin::Pin;
+    use std::task::{Context as TaskContext, Poll};
+
+    enum StubFutureMode {
+        ImmediateReady(u32),
+        StuckPending,
+        PanicsOnce,
+    }
+
+    struct StubFuture {
+        mode: StubFutureMode,
+        polls: usize,
+    }
+
+    impl std::future::Future for StubFuture {
+        type Output = u32;
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<u32> {
+            self.polls += 1;
+            match self.mode {
+                StubFutureMode::ImmediateReady(v) => Poll::Ready(v),
+                StubFutureMode::StuckPending => Poll::Pending,
+                StubFutureMode::PanicsOnce => {
+                    assert_eq!(self.polls, 1, "panicked future must never be polled a second time");
+                    panic!("sync-dispatch-guest-panic");
+                }
+            }
+        }
+    }
+
+    let mut ready_session = SyncDispatchSession::new(StubFuture {
+        mode: StubFutureMode::ImmediateReady(42),
+        polls: 0,
+    });
+    assert_eq!(ready_session.drive(), Ok(42));
+    assert_eq!(ready_session.drive(), Err(SyncDispatchError::Completed));
+    assert_eq!(ready_session.drive(), Err(SyncDispatchError::Completed));
+
+    let mut pending_session = SyncDispatchSession::new(StubFuture {
+        mode: StubFutureMode::StuckPending,
+        polls: 0,
+    });
+    assert_eq!(pending_session.drive(), Err(SyncDispatchError::Pending));
+    assert_eq!(pending_session.drive(), Err(SyncDispatchError::Pending));
+
+    let mut panic_session = SyncDispatchSession::new(StubFuture {
+        mode: StubFutureMode::PanicsOnce,
+        polls: 0,
+    });
+    let caught = catch_unwind(AssertUnwindSafe(|| panic_session.drive()));
+    assert!(caught.is_err(), "first drive propagates unwind");
+    assert_eq!(
+        panic_session.drive(),
+        Err(SyncDispatchError::Completed),
+        "caught unwind must leave session latched as Completed"
+    );
+}

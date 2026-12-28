@@ -117,6 +117,7 @@ pub(super) fn reserve(
                             code: "portable/representation-exhausted".into(),
                             message: "Bun capability handle space exhausted".into(),
                             receipt: None,
+                            status: None,
                         })
                 })
                 .collect::<Result<Vec<_>, _>>()

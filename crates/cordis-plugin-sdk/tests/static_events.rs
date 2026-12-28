@@ -274,9 +274,7 @@ async fn scoped_vs_unscoped_routing_preserves_ancestor_and_tenant_isolation() {
 
 #[tokio::test]
 async fn portable_responder_mapper_around_prefix_query_and_raw_wire_work() {
-    use cordis_plugin_sdk::{
-        CodecMask, QueryOutcome, WireCodec, decode_portable, encode_portable,
-    };
+    use cordis_plugin_sdk::{CodecMask, QueryOutcome, WireCodec, decode_portable, encode_portable};
 
     let root = CoreContext::new();
     let ctx = Context::from_core(root.clone());
@@ -301,7 +299,13 @@ async fn portable_responder_mapper_around_prefix_query_and_raw_wire_work() {
 
     let raw_in = encode_portable(WireCodec::Json, &9i64).expect("encode");
     let raw_out = ctx
-        .query_wire_raw("demo/query", Routing::Unscoped, WireCodec::Json, raw_in, Some(42))
+        .query_wire_raw(
+            "demo/query",
+            Routing::Unscoped,
+            WireCodec::Json,
+            raw_in,
+            Some(42),
+        )
         .await
         .expect("query_wire_raw");
     match raw_out {
@@ -380,6 +384,139 @@ async fn portable_responder_mapper_around_prefix_query_and_raw_wire_work() {
         }
         QueryOutcome::Miss => panic!("expected prefix query answer"),
     }
+
+    // Verify 0xFF unregistered intersection and narrowed single-codec (Json-only) negotiation
+    // across `event_wire_codec_mask`, `emit_portable`, `query_portable`, and `waterfall_portable`.
+    assert_eq!(
+        ctx.event_wire_codec_mask("demo/unregistered"),
+        CodecMask::ALL
+    );
+    ctx.emit_portable(
+        "demo/unregistered",
+        Routing::Unscoped,
+        &5i64,
+        CodecMask::ALL,
+    )
+    .await
+    .expect("unregistered emit_portable");
+    assert_eq!(
+        ctx.query_portable::<_, i64>(
+            "demo/unregistered",
+            Routing::Unscoped,
+            &5i64,
+            CodecMask::ALL
+        )
+        .await
+        .expect("unregistered query_portable"),
+        QueryOutcome::Miss
+    );
+    assert_eq!(
+        ctx.waterfall_portable(
+            "demo/unregistered",
+            Routing::Unscoped,
+            &5i64,
+            CodecMask::ALL
+        )
+        .await
+        .expect("unregistered waterfall_portable"),
+        5
+    );
+
+    let json_only = CodecMask::from_codec(WireCodec::Json);
+    let json_emit_seen = Arc::new(Mutex::new(Vec::<(i64, Option<u64>)>::new()));
+    let json_emit_seen_c = Arc::clone(&json_emit_seen);
+    let _json_obs = root
+        .on_wire_with(
+            "demo/json-emit",
+            cordis_core::event::WireCodecMask::from(json_only),
+            cordis_core::event::observer_sync(
+                move |_, p: cordis_core::event::OpaqueWirePayload| {
+                    assert_eq!(
+                        p.codec,
+                        cordis_core::event::WireCodecId::from(WireCodec::Json)
+                    );
+                    let val: i64 = decode_portable(
+                        WireCodec::Json,
+                        &cordis_plugin_sdk::AbiBytes::from_slice(p.bytes.as_slice()),
+                    )
+                    .unwrap();
+                    json_emit_seen_c.lock().push((val, p.origin_tag));
+                    Ok::<_, std::convert::Infallible>(())
+                },
+            ),
+            cordis_core::event::ListenerOptions::default().global(),
+        )
+        .unwrap();
+    assert_eq!(ctx.event_wire_codec_mask("demo/json-emit"), json_only);
+    ctx.emit_portable("demo/json-emit", Routing::Unscoped, &11i64, CodecMask::ALL)
+        .await
+        .expect("json-only emit_portable");
+    assert_eq!(json_emit_seen.lock().len(), 1);
+    assert_eq!(json_emit_seen.lock()[0].0, 11);
+    assert!(
+        ctx.emit_portable(
+            "demo/json-emit",
+            Routing::Unscoped,
+            &11i64,
+            CodecMask::from_codec(WireCodec::Cbor),
+        )
+        .await
+        .is_err()
+    );
+
+    let raw_emit_bytes = encode_portable(WireCodec::Json, &19i64).expect("encode raw emit");
+    ctx.emit_wire_raw(
+        "demo/json-emit",
+        Routing::Unscoped,
+        WireCodec::Json,
+        raw_emit_bytes,
+        Some(888),
+    )
+    .await
+    .expect("json-only emit_wire_raw");
+    assert_eq!(json_emit_seen.lock().len(), 2);
+    assert_eq!(json_emit_seen.lock()[1], (19, Some(888)));
+    assert!(
+        ctx.emit_wire_raw(
+            "demo/json-emit",
+            Routing::Unscoped,
+            WireCodec::Cbor,
+            cordis_plugin_sdk::AbiBytes::empty(),
+            None,
+        )
+        .await
+        .is_err()
+    );
+
+    let _json_resp = ctx
+        .on_portable_responder::<i64, i64, _, _>(
+            "demo/json-q",
+            json_only,
+            ListenerOptions::default(),
+            |x| async move { Ok(Some(x + 3)) },
+        )
+        .expect("json responder");
+    assert_eq!(
+        ctx.query_portable::<_, i64>("demo/json-q", Routing::Unscoped, &12i64, CodecMask::ALL)
+            .await
+            .expect("json-only query_portable"),
+        QueryOutcome::Answer(15)
+    );
+
+    let _json_map = ctx
+        .on_portable_mapper::<i64, _, _>(
+            "demo/json-wf",
+            json_only,
+            ListenerOptions::default(),
+            |x| async move { Ok(x + 9) },
+        )
+        .expect("json mapper");
+    assert_eq!(
+        ctx.waterfall_portable("demo/json-wf", Routing::Unscoped, &4i64, CodecMask::ALL)
+            .await
+            .expect("json-only waterfall_portable"),
+        13
+    );
 
     drop(root);
 }

@@ -285,6 +285,7 @@ fn unavailable_provider() -> PortableServiceFailure {
         code: "portable/js-provider-unavailable".into(),
         message: "Bun provider generation is unavailable".into(),
         receipt: None,
+        status: None,
     }
 }
 
@@ -320,6 +321,7 @@ impl BunPortableEndpoint {
                     code: "portable/js-provider-invalid-packet".into(),
                     message: error.to_string(),
                     receipt: None,
+                    status: None,
                 })?;
             let (outcome, result) = tokio::sync::oneshot::channel();
             let id = {
@@ -377,6 +379,7 @@ fn service_outcome(
             code: "portable/js-provider-invalid-outcome".into(),
             message: "Bun Service provider did not return a packet".into(),
             receipt: None,
+            status: None,
         })
     })
 }
@@ -792,6 +795,7 @@ unsafe extern "C" fn finish_portable_provider_call(id: i32, outcome: *const c_ch
                         code,
                         message,
                         receipt,
+                        status: None,
                     }
                     .into())
                 }),
@@ -820,6 +824,7 @@ unsafe extern "C" fn finish_portable_provider_call(id: i32, outcome: *const c_ch
                 code: "portable/js-provider-invalid-outcome".into(),
                 message: "Bun provider returned an invalid portable outcome".into(),
                 receipt: None,
+                status: None,
             }
             .into())
         });
@@ -976,8 +981,7 @@ unsafe extern "C" fn register_portable_event(
                     other => {
                         let kind = match other {
                             ForeignEventRegistrationError::Registration(
-                                ListenerRegistrationError::EventContractMismatch { .. }
-                                | ListenerRegistrationError::RuntimeEventContractMismatch { .. },
+                                ListenerRegistrationError::EventContractMismatch { .. },
                             ) => "contractMismatch",
                             _ => "registration",
                         };

@@ -17,7 +17,8 @@ pub(super) struct PortableAdmissionTarget {
     pub(super) provider_generation: crate::fiber::GenerationId,
     pub(super) domain: PortableExecutionDomain,
     pub(super) endpoint: Arc<dyn PortableServiceEndpoint>,
-    pub(super) codec_mask: crate::codec::WireCodecMask,
+    pub(super) codec_mask: crate::event::WireCodecMask,
+    pub(super) contract_fingerprint: Option<core::num::NonZeroU64>,
 }
 
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
@@ -436,7 +437,8 @@ pub struct PortableServiceRef {
     pub(super) contract: PortableContract,
     pub(super) occurrence: ServiceOccurrenceId,
     pub(super) consumer_domain: PortableExecutionDomain,
-    pub(super) codec_mask: crate::codec::WireCodecMask,
+    pub(super) codec_mask: crate::event::WireCodecMask,
+    pub(super) contract_fingerprint: Option<core::num::NonZeroU64>,
 }
 
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
@@ -469,8 +471,14 @@ impl PortableServiceRef {
     /// `cordis-core` does not interpret individual bits and never exposes codec
     /// metadata on public `RuntimeObservation::ServiceVisibility`.
     #[doc(hidden)]
-    pub fn codec_mask(&self) -> crate::codec::WireCodecMask {
+    pub fn codec_mask(&self) -> crate::event::WireCodecMask {
         self.codec_mask
+    }
+
+    /// Optional non-zero schema fingerprint advertised by the provider's portable lane.
+    #[doc(hidden)]
+    pub fn contract_fingerprint(&self) -> Option<core::num::NonZeroU64> {
+        self.contract_fingerprint
     }
 
     /// Validate the request, invoke the exact current provider callback, and validate the response.
@@ -1038,6 +1046,7 @@ impl PortableServiceRef {
                                 code: "portable-claims-unsupported".into(),
                                 message: "value-only endpoint cannot admit stream halves".into(),
                                 receipt: None,
+                                status: None,
                             });
                         }
                     };
@@ -1094,7 +1103,9 @@ pub struct PortableLane {
     /// Exact portable contract identity.
     pub contract: PortableContract,
     /// Opaque wire-codec bitmask (`cordis-core` does not interpret bits).
-    pub codec_mask: crate::codec::WireCodecMask,
+    pub codec_mask: crate::event::WireCodecMask,
+    /// Optional non-zero schema fingerprint advertised by a typed portable provider.
+    pub contract_fingerprint: Option<core::num::NonZeroU64>,
     /// Portable service callback endpoint.
     pub endpoint: Arc<dyn PortableServiceEndpoint>,
 }
@@ -1146,17 +1157,19 @@ impl MultiLanePayload {
         self
     }
 
-    /// Attach a portable ABI lane with an opaque `codec_mask`.
+    /// Attach a portable ABI lane with an opaque `codec_mask` and optional schema fingerprint.
     #[cfg(feature = "experimental-foreign")]
     pub fn with_portable(
         mut self,
         contract: PortableContract,
-        codec_mask: crate::codec::WireCodecMask,
+        codec_mask: crate::event::WireCodecMask,
+        contract_fingerprint: Option<core::num::NonZeroU64>,
         endpoint: Arc<dyn PortableServiceEndpoint>,
     ) -> Self {
         self.portable = Some(PortableLane {
             contract,
             codec_mask,
+            contract_fingerprint,
             endpoint,
         });
         self
@@ -1418,6 +1431,7 @@ impl Context {
                 Some(Box::new(PortableLaneSlot {
                     contract: lane.contract,
                     codec_mask: lane.codec_mask,
+                    contract_fingerprint: lane.contract_fingerprint,
                     domain,
                     endpoint: lane.endpoint,
                 }))

@@ -191,7 +191,7 @@ impl Plugin for NativeProvider {
                     return Err(PortableServiceFailure {
                         code: "echo/native-refused".into(),
                         message: "native provider rejected the request".into(),
-                        receipt: None,
+                        receipt: None, status: None,
                     });
                 }
                 Ok::<_, PortableServiceFailure>(GeneratedEchoResponse {

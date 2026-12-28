@@ -788,7 +788,7 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
             "sdk.interop.query",
             Routing::Unscoped,
             OpaqueWirePayload {
-                codec: cordis_core::WireCodecId::from_bit(cordis_plugin_abi::c_abi_v1::CODEC_JSON).expect("valid JSON codec"),
+                codec: cordis_core::event::WireCodecId::from_bit(cordis_plugin_abi::c_abi_v1::CODEC_JSON).expect("valid JSON codec"),
                 bytes: WireBytes::Shared(Arc::from(&br#"{"text":"ping:42"}"#[..])),
                 origin_tag: None,
             },

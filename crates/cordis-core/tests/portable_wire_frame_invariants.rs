@@ -838,7 +838,7 @@ async fn mixed_emit_prevalidates_eligible_wire_codecs_and_contains_encoder_panic
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use cordis_core::codec::{WireCodecId, WireCodecMask};
+    use cordis_core::event::{WireCodecId, WireCodecMask};
     use cordis_core::event::{
         DispatchError, Event, ListenerOptions, OpaqueWirePayload, Routing, observer,
     };

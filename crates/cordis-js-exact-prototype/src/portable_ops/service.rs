@@ -433,6 +433,7 @@ pub(crate) fn op_context_portable_provider_finish(
             code,
             message,
             receipt: receipt.map(TryInto::try_into).transpose()?,
+            status: None,
         }),
     };
     let std::collections::btree_map::Entry::Vacant(entry) =

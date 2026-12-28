@@ -24,7 +24,7 @@
 //!
 //! [`Context::run`]: crate::Context::run
 
-pub mod codec;
+mod codec;
 mod context;
 pub mod effect;
 #[cfg(feature = "experimental-foreign")]
@@ -378,18 +378,18 @@ pub mod lifecycle {
     pub use crate::update::{UpdateListener, UpdateNext};
 }
 
-pub use codec::{InvalidWireCodecId, WireCodecId, WireCodecMask};
 pub use context::{Context, RootConfig};
 /// Optional application-selected erasure convenience; framework failures use operation-specific families.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// Typed Event contracts, routing, listener roles, and dispatch errors.
 pub mod event {
     pub use crate::events::{
-        DispatchError, DispatchOutcomeKind, Event, EventOperation, InvocationFailure,
-        InvocationFailureKind, Listener, ListenerOptions, ListenerRegistration,
-        ListenerRegistrationError, ListenerRegistrationId, ListenerRole, Next, OpaqueWirePayload,
-        ParallelFailures, QueryOutcome, Routing, Scope, StatefulCallback, WireBytes, WireEvent,
-        WireTranscoder, around, mapper, mapper_sync, observer, observer_sync, responder,
+        DispatchError, DispatchErrorKind, DispatchOutcomeKind, Event, EventOperation,
+        InvalidWireCodecId, InvocationFailure, InvocationFailureKind, Listener, ListenerOptions,
+        ListenerRegistration, ListenerRegistrationError, ListenerRegistrationErrorKind,
+        ListenerRegistrationId, ListenerRole, Next, OpaqueWirePayload, ParallelFailures,
+        QueryOutcome, Routing, Scope, StatefulCallback, WireBytes, WireCodecId, WireCodecMask,
+        WireEvent, WireTranscoder, around, mapper, mapper_sync, observer, observer_sync, responder,
         responder_sync, with_state,
     };
     #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]

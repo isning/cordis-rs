@@ -38,12 +38,14 @@ impl cordis::plugin::portable_capability::Host for HostState {
                         code: "portable/wasm-generation-stale".into(),
                         message: "Wasm provider generation is no longer active".into(),
                         receipt: None,
+                        status: None,
                     })?;
                     let request =
                         portable_response(request).map_err(|message| PortableServiceFailure {
                             code: "portable/request-adapter".into(),
                             message,
                             receipt: None,
+                            status: None,
                         })?;
                     match actor.invoke_portable(callback, request).await {
                         Ok(response) => Ok(response),

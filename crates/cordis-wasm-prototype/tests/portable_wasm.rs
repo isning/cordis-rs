@@ -520,7 +520,7 @@ impl Plugin for Provider {
                     return Err(PortableServiceFailure {
                         code: "echo/refused".into(),
                         message: "requested Wasm domain failure".into(),
-                        receipt: None,
+                        receipt: None, status: None,
                     });
                 }
                 Ok(GeneratedEchoResponse {
@@ -651,7 +651,7 @@ impl Plugin for NativeMatrixProvider {
                     .map_err(|error| PortableServiceFailure {
                         code: "matrix/native-capability".into(),
                         message: format!("{error:?}"),
-                        receipt: None,
+                        receipt: None, status: None,
                     })?;
                 if request.text == "trigger-double" {
                     reference
@@ -660,7 +660,7 @@ impl Plugin for NativeMatrixProvider {
                         .map_err(|error| PortableServiceFailure {
                             code: "matrix/native-capability-extra".into(),
                             message: format!("{error:?}"),
-                            receipt: None,
+                            receipt: None, status: None,
                         })?;
                 }
                 let expected = matrix_callback_packet(&request.text);
@@ -677,7 +677,7 @@ impl Plugin for NativeMatrixProvider {
                         .map_err(|error| PortableServiceFailure {
                             code: "matrix/native-stream".into(),
                             message: format!("{error:?}"),
-                            receipt: None,
+                            receipt: None, status: None,
                         })?;
                 let mut streamed = Vec::new();
                 let mut zero_credit_checkpoints = 0;
@@ -688,7 +688,7 @@ impl Plugin for NativeMatrixProvider {
                             checkpoint.map_err(|error| PortableServiceFailure {
                                 code: "matrix/native-checkpoint".into(),
                                 message: error.to_string(),
-                                receipt: None,
+                                receipt: None, status: None,
                             })?;
                             zero_credit_checkpoints += 1;
                         }
@@ -699,12 +699,12 @@ impl Plugin for NativeMatrixProvider {
                     receiver.grant(1).map_err(|error| PortableServiceFailure {
                         code: "matrix/native-credit".into(),
                         message: format!("{error:?}"),
-                        receipt: None,
+                        receipt: None, status: None,
                     })?;
                     sending.await.map_err(|error| PortableServiceFailure {
                         code: "matrix/native-send".into(),
                         message: format!("{error:?}"),
-                        receipt: None,
+                        receipt: None, status: None,
                     })?;
                     let packet = receiver
                         .recv()
@@ -712,7 +712,7 @@ impl Plugin for NativeMatrixProvider {
                         .map_err(|error| PortableServiceFailure {
                             code: "matrix/native-recv".into(),
                             message: format!("{error:?}"),
-                            receipt: None,
+                            receipt: None, status: None,
                         })?
                         .expect("ordered streamed item");
                     let Some(PortableValueNode::Text(item)) = packet.nodes.first() else {
@@ -727,7 +727,7 @@ impl Plugin for NativeMatrixProvider {
                     .map_err(|error| PortableServiceFailure {
                         code: "matrix/native-close".into(),
                         message: format!("{error:?}"),
-                        receipt: None,
+                        receipt: None, status: None,
                     })?;
                 owner
                     .release()
@@ -735,7 +735,7 @@ impl Plugin for NativeMatrixProvider {
                     .map_err(|error| PortableServiceFailure {
                         code: "matrix/native-release".into(),
                         message: format!("{error:?}"),
-                        receipt: None,
+                        receipt: None, status: None,
                     })?;
                 retained.observation.lock().unwrap().replace(MatrixProtocolObservation {
                     owner_transfers: 1,

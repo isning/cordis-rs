@@ -89,6 +89,7 @@ fn cancelled_provider() -> PortableServiceFailure {
         code: "portable/js-provider-cancelled".into(),
         message: "V8 provider invocation was cancelled".into(),
         receipt: None,
+        status: None,
     }
 }
 
@@ -264,6 +265,7 @@ pub(super) fn drive_parkable_portable_provider_callback(
                             code: "portable/js-domain-closing".into(),
                             message: "V8 compatibility domain refused the nested turn".into(),
                             receipt: None,
+                            status: None,
                         }),
                     );
                     continue;
@@ -309,6 +311,7 @@ pub(super) fn drive_parkable_portable_provider_callback(
                         code: "portable/js-provider".into(),
                         message: format!("{error:#}"),
                         receipt: None,
+                        status: None,
                     })
                 });
                 if let Err(failure) = &mut nested {
@@ -348,6 +351,7 @@ pub(super) fn drive_parkable_portable_provider_callback(
                         code: "portable/js-nested-capability-recursion".into(),
                         message: "nested claim-bearing V8 recursion is unsupported".into(),
                         receipt: None,
+                        status: None,
                     }),
                 );
             }

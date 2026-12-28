@@ -34,6 +34,7 @@ impl crate::service::PortableServiceEndpoint for StreamCarrierEndpoint {
                 code: "test/refused".into(),
                 message: "refuse before Core commit".into(),
                 receipt: None,
+                status: None,
             });
         }
         let admitted = self.admitted.clone();

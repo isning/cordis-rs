@@ -51,11 +51,13 @@ impl PortableServiceEndpoint for WasmPortableEndpoint {
                 code: "portable/wasm-generation-stale".into(),
                 message: "Wasm provider generation is no longer active".into(),
                 receipt: None,
+                status: None,
             })?;
             let request = portable_response(request).map_err(|message| PortableServiceFailure {
                 code: "portable/request-adapter".into(),
                 message,
                 receipt: None,
+                status: None,
             })?;
             match actor.invoke_portable(callback, request).await {
                 Ok(response) => Ok(response),
@@ -83,6 +85,7 @@ impl PortableServiceEndpoint for WasmPortableEndpoint {
                         code: "portable/representation-exhausted".into(),
                         message: "Wasm capability representation space exhausted".into(),
                         receipt: None,
+                        status: None,
                     })
                 })
                 .collect()
@@ -99,6 +102,7 @@ impl PortableServiceEndpoint for WasmPortableEndpoint {
                     code: "portable/wasm-generation-stale".into(),
                     message: "Wasm provider generation is no longer active".into(),
                     receipt: None,
+                    status: None,
                 })?;
                 let invocation_id =
                     actor
@@ -107,6 +111,7 @@ impl PortableServiceEndpoint for WasmPortableEndpoint {
                             code: "portable/invocation-exhausted".into(),
                             message: error.to_string(),
                             receipt: None,
+                            status: None,
                         })?;
                 let sender = actor
                     .sender
@@ -116,6 +121,7 @@ impl PortableServiceEndpoint for WasmPortableEndpoint {
                         code: "portable/wasm-generation-stale".into(),
                         message: "Wasm provider generation is no longer callable".into(),
                         receipt: None,
+                        status: None,
                     })?;
                 let (reply, receive) = tokio::sync::oneshot::channel();
                 let Some(lease) = actor.drain.begin() else {
@@ -123,6 +129,7 @@ impl PortableServiceEndpoint for WasmPortableEndpoint {
                         code: "portable/wasm-interrupted".into(),
                         message: hard_interrupt_error().to_string(),
                         receipt: None,
+                        status: None,
                     });
                 };
                 actor.observe_invocation(invocation_id, WasmActorInvocationObservation::Sending);
@@ -144,6 +151,7 @@ impl PortableServiceEndpoint for WasmPortableEndpoint {
                             code: "portable/wasm-interrupted".into(),
                             message: hard_interrupt_error().to_string(),
                             receipt: None,
+                            status: None,
                         });
                     }
                     result = sender.send(command) => {
@@ -152,6 +160,7 @@ impl PortableServiceEndpoint for WasmPortableEndpoint {
                                 code: "portable/wasm-generation-stale".into(),
                                 message: "Wasm provider actor closed before capability commit".into(),
                                 receipt: None,
+                                status: None,
                             });
                         }
                     }
@@ -161,6 +170,7 @@ impl PortableServiceEndpoint for WasmPortableEndpoint {
                     code: "portable/wasm-generation-stale".into(),
                     message: "Wasm provider actor dropped capability reply".into(),
                     receipt: None,
+                    status: None,
                 })? {
                     Ok(value) => Ok(value),
                     Err(WasmPortableInvocationError::Provider(error)) => Err(error),
@@ -351,6 +361,7 @@ impl cordis::plugin::portable_service::HostServiceReference for HostState {
                             code: "portable/capability-borrow".into(),
                             message: error.to_string(),
                             receipt: None,
+                            status: None,
                         })),
                         owners,
                         senders,

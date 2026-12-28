@@ -664,14 +664,14 @@ mod tests {
             WireCodec::Rkyv,
             WireCodec::Postcard,
         ] {
-            let core_id = cordis_core::WireCodecId::from(codec);
+            let core_id = cordis_core::event::WireCodecId::from(codec);
             assert_eq!(WireCodec::try_from(core_id).unwrap(), codec);
         }
 
-        let core_mask = cordis_core::WireCodecMask::from(CodecMask::POLYGLOT);
+        let core_mask = cordis_core::event::WireCodecMask::from(CodecMask::POLYGLOT);
         assert_eq!(CodecMask::try_from(core_mask).unwrap(), CodecMask::POLYGLOT);
 
-        let invalid_core_mask = cordis_core::WireCodecMask::from(0x80u8);
+        let invalid_core_mask = cordis_core::event::WireCodecMask::from(0x80u8);
         assert_eq!(
             CodecMask::try_from(invalid_core_mask).unwrap_err().status,
             AbiStatusCode::CodecUnsupported

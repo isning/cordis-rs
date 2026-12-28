@@ -1,7 +1,7 @@
 //! Issue 31 contract: typed Event roles, explicit Scope routing, and state factories.
 
 mod common;
-
+mod event_roles_parts;
 use cordis_core::event::{
     DispatchError, EventOperation, ListenerOptions, ListenerRole, mapper_sync, observer,
     observer_sync, responder_sync, with_state,
@@ -14,7 +14,6 @@ use std::borrow::Cow;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
 struct Ping;
 impl Event for Ping {
     const NAME: &'static str = "issue31/ping";
@@ -126,8 +125,8 @@ async fn foreign_scope_contract_and_role_preflight_run_before_factory_or_callbac
     assert!(matches!(
         err,
         DispatchError::EventContractMismatch {
-            event: "issue31/ping"
-        }
+            ref event
+        } if event == "issue31/ping"
     ));
     assert_eq!(factories.load(Ordering::SeqCst), 0);
     assert_eq!(callbacks.load(Ordering::SeqCst), 0);
@@ -797,8 +796,8 @@ async fn event_contract_binding_is_runtime_local_and_checks_args_and_output() {
     assert!(matches!(
         output_mismatch,
         DispatchError::EventContractMismatch {
-            event: "issue31/ping"
-        }
+            ref event
+        } if event == "issue31/ping"
     ));
 
     let second = Context::new();
@@ -824,9 +823,9 @@ fn conflicting_registration_contract_fails_without_constructing_state() {
         result,
         Err(
             cordis_core::event::ListenerRegistrationError::EventContractMismatch {
-                event: "issue31/ping"
+                ref event
             }
-        )
+        ) if event == "issue31/ping"
     ));
     assert_eq!(factories.load(Ordering::SeqCst), 0);
 }

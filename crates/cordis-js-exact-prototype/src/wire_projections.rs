@@ -567,8 +567,7 @@ impl From<PortableEventDispatchError> for PortableEventErrorProjection {
             PortableEventDispatchError::Dispatch(error) => {
                 let message = error.to_string();
                 match error {
-                    DispatchError::EventContractMismatch { .. }
-                    | DispatchError::RuntimeEventContractMismatch { .. } => Self {
+                    DispatchError::EventContractMismatch { .. } => Self {
                         kind: "contractMismatch",
                         diagnostic: message.clone(),
                         message,

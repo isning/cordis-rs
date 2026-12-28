@@ -139,7 +139,8 @@ impl crate::context::ForeignContextCapability {
                 executor_local: None,
                 portable: Some(Box::new(PortableLaneSlot {
                     contract: contract.clone(),
-                    codec_mask: crate::codec::WireCodecMask::EMPTY,
+                    codec_mask: crate::event::WireCodecMask::EMPTY,
+                    contract_fingerprint: None,
                     domain,
                     endpoint,
                 })),
@@ -217,6 +218,7 @@ impl crate::context::ForeignContextCapability {
             occurrence,
             consumer_domain,
             codec_mask: target.codec_mask,
+            contract_fingerprint: target.contract_fingerprint,
         })
     }
 

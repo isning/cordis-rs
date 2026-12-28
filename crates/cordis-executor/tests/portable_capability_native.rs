@@ -38,7 +38,7 @@ impl cordis_core::service::PortableServiceEndpoint for RejectOnceEndpoint {
             Err(PortableServiceFailure {
                 code: "destination-refused".into(),
                 message: "retry".into(),
-                receipt: None,
+                receipt: None, status: None,
             })
         } else {
             let calls = self.calls.clone();

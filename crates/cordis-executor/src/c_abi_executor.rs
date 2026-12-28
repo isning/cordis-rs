@@ -454,7 +454,7 @@ where
 
             let contract = default_portable_contract(service).map_err(|_| STATUS_INVALID_ARG)?;
 
-            let svc_name = ServiceName::new(service.to_owned());
+            let svc_name = ServiceName::new(service);
             let bound = bind_codec_service(context, &svc_name, &contract, &preferred)
                 .await
                 .map_err(|err| codec_service_error_to_status(&err))?;
@@ -489,7 +489,7 @@ where
                 serde_json::to_vec(&payload_val).map_err(|_| STATUS_INVALID_ARG)?;
             let scope = context.event_scope().map_err(|_| STATUS_UNAVAILABLE)?;
             let wire_payload = OpaqueWirePayload {
-                codec: cordis_core::WireCodecId::from(CodecId::Json),
+                codec: cordis_core::event::WireCodecId::from(CodecId::Json),
                 bytes: WireBytes::Owned(Arc::new(payload_bytes)),
                 origin_tag: None,
             };
@@ -661,6 +661,7 @@ unsafe extern "C" fn native_c_abi_host_call(
                                     code: "cordis/c-abi-trap".into(),
                                     message: "C service dispatch panicked".into(),
                                     receipt: None,
+                                    status: None,
                                 })?;
 
                                 if status != STATUS_OK {
@@ -670,6 +671,7 @@ unsafe extern "C" fn native_c_abi_host_call(
                                             "C service dispatch returned status {status}"
                                         ),
                                         receipt: None,
+                                        status: None,
                                     });
                                 }
 
@@ -687,6 +689,7 @@ unsafe extern "C" fn native_c_abi_host_call(
                                             "C service dispatch returned invalid buffer (ptr={resp_ptr:p}, len={resp_len})"
                                         ),
                                         receipt: None,
+                                        status: None,
                                     });
                                 }
 
@@ -713,6 +716,7 @@ unsafe extern "C" fn native_c_abi_host_call(
                                 code: "cordis/c-abi-join".into(),
                                 message: format!("C service dispatch task failed: {err}"),
                                 receipt: None,
+                                status: None,
                             })??;
 
                             Ok(CodecResponse {
