@@ -75,22 +75,7 @@ use crate::wasi_permissions::{
     validate_descriptor_permissions_json, with_host_caller_authority,
 };
 
-mod wit_bindings {
-    #![allow(missing_docs)]
-    cordis_plugin_abi::with_cordis_plugin_wit!(wasmtime::component::bindgen, {
-        world: "plugin",
-        imports: { default: async | trappable },
-        exports: { default: async },
-        with: {
-            "cordis:plugin/host.registration": super::WasmRegistration,
-            "cordis:plugin/host.service-realm": super::WasmServiceRealm,
-            "cordis:plugin/host.scope": super::WasmScope,
-            "cordis:plugin/host.stream-tx": super::WasmStreamTx,
-            "cordis:plugin/host.stream-rx": super::WasmStreamRx,
-            "cordis:plugin/host.context": super::WasmContextResource,
-        },
-    });
-}
+use cordis_wit_bindings as wit_bindings;
 
 use wit_bindings::cordis::plugin::host::{
     self as wit_host, RealmMapping as WitRealmMapping, StreamPair as WitStreamPair,
@@ -641,6 +626,9 @@ fn read_verified_cwasm_cache_file(path: &Path) -> CwasmReadOutcome {
 }
 
 fn ensure_cwasm_cache_dir_impl(dir: &Path) -> Result<(), WasmLoadError> {
+    if std::fs::symlink_metadata(dir).is_ok() {
+        return validate_cwasm_cache_dir_impl(dir);
+    }
     safe_fs::ensure_private_dir(dir).map_err(WasmLoadError::Io)?;
     validate_cwasm_cache_dir_impl(dir)
 }
@@ -1128,6 +1116,7 @@ fn build_component_store(
             table.set_max_capacity(limits.max_resource_table_entries.max(1));
             table
         },
+        cordis_handles: CordisResourceTables::new(limits.max_resource_table_entries),
         mirrored_epoch: Arc::clone(&mirrored_epoch),
         soft_yield_ticks,
         hard_deadline_epoch: u64::MAX,
@@ -1388,8 +1377,7 @@ async fn ensure_live_component_store<'a>(
 
         let root_ctx_res = store
             .data_mut()
-            .resource_table
-            .push(WasmContextResource {
+            .push_context(WasmContextResource {
                 realm_key: 0,
                 context: restore.bp().context.clone(),
                 is_root: true,
@@ -1461,6 +1449,82 @@ async fn ensure_live_component_store<'a>(
     }
 }
 
+struct HandleTable<T> {
+    next_rep: u32,
+    entries: std::collections::BTreeMap<u32, T>,
+    free_reps: Vec<u32>,
+}
+
+impl<T> HandleTable<T> {
+    fn new() -> Self {
+        Self {
+            next_rep: 1,
+            entries: std::collections::BTreeMap::new(),
+            free_reps: Vec::new(),
+        }
+    }
+
+    fn insert(&mut self, value: T) -> u32 {
+        let rep = if let Some(recycled) = self.free_reps.pop() {
+            recycled
+        } else {
+            let id = self.next_rep;
+            self.next_rep = self
+                .next_rep
+                .checked_add(1)
+                .expect("handle rep space exhausted");
+            id
+        };
+        let prev = self.entries.insert(rep, value);
+        debug_assert!(prev.is_none(), "allocated duplicate handle rep {rep}");
+        rep
+    }
+
+    fn get(&self, rep: u32) -> Result<&T, &'static str> {
+        self.entries
+            .get(&rep)
+            .ok_or("invalid or dropped host resource handle")
+    }
+
+    fn get_mut(&mut self, rep: u32) -> Result<&mut T, &'static str> {
+        self.entries
+            .get_mut(&rep)
+            .ok_or("invalid or dropped host resource handle")
+    }
+
+    fn remove(&mut self, rep: u32) -> Option<T> {
+        let removed = self.entries.remove(&rep)?;
+        self.free_reps.push(rep);
+        Some(removed)
+    }
+}
+
+struct CordisResourceTables {
+    max_entries: usize,
+    live_custom_entries: usize,
+    registrations: HandleTable<WasmRegistration>,
+    service_realms: HandleTable<WasmServiceRealm>,
+    scopes: HandleTable<WasmScope>,
+    stream_txs: HandleTable<WasmStreamTx>,
+    stream_rxs: HandleTable<WasmStreamRx>,
+    contexts: HandleTable<WasmContextResource>,
+}
+
+impl CordisResourceTables {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            live_custom_entries: 0,
+            registrations: HandleTable::new(),
+            service_realms: HandleTable::new(),
+            scopes: HandleTable::new(),
+            stream_txs: HandleTable::new(),
+            stream_rxs: HandleTable::new(),
+            contexts: HandleTable::new(),
+        }
+    }
+}
+
 struct WasmStoreState {
     generation_id: u64,
     context: ForeignContext,
@@ -1486,6 +1550,7 @@ struct WasmStoreState {
     store_limits: StoreLimits,
     wasi_ctx: WasiCtx,
     resource_table: ResourceTable,
+    cordis_handles: CordisResourceTables,
     mirrored_epoch: Arc<AtomicU64>,
     soft_yield_ticks: u64,
     hard_deadline_epoch: u64,
@@ -1494,6 +1559,188 @@ struct WasmStoreState {
 }
 
 impl WasmStoreState {
+    fn sync_wasi_resource_capacity(&mut self) {
+        let remaining = self
+            .cordis_handles
+            .max_entries
+            .saturating_sub(self.cordis_handles.live_custom_entries);
+        self.resource_table.set_max_capacity(remaining);
+    }
+
+    fn try_reserve_custom_slot(&mut self) -> Result<(), &'static str> {
+        let wasi_live = self.resource_table.iter_mut().count();
+        let total = wasi_live.saturating_add(self.cordis_handles.live_custom_entries);
+        if total >= self.cordis_handles.max_entries {
+            return Err("joint resource table entry quota exceeded");
+        }
+        self.cordis_handles.live_custom_entries += 1;
+        self.sync_wasi_resource_capacity();
+        Ok(())
+    }
+
+    fn release_custom_slot(&mut self) {
+        self.cordis_handles.live_custom_entries =
+            self.cordis_handles.live_custom_entries.saturating_sub(1);
+        self.sync_wasi_resource_capacity();
+    }
+
+    fn push_registration(
+        &mut self,
+        value: WasmRegistration,
+    ) -> Result<Resource<wit_host::Registration>, &'static str> {
+        self.try_reserve_custom_slot()?;
+        let rep = self.cordis_handles.registrations.insert(value);
+        Ok(Resource::new_own(rep))
+    }
+
+    fn get_registration(
+        &self,
+        res: &Resource<wit_host::Registration>,
+    ) -> Result<&WasmRegistration, &'static str> {
+        self.cordis_handles.registrations.get(res.rep())
+    }
+
+    fn remove_registration(
+        &mut self,
+        res: Resource<wit_host::Registration>,
+    ) -> Option<WasmRegistration> {
+        if !res.owned() {
+            return None;
+        }
+        let removed = self.cordis_handles.registrations.remove(res.rep())?;
+        self.release_custom_slot();
+        Some(removed)
+    }
+
+    fn push_service_realm(
+        &mut self,
+        value: WasmServiceRealm,
+    ) -> Result<Resource<wit_host::ServiceRealm>, &'static str> {
+        self.try_reserve_custom_slot()?;
+        let rep = self.cordis_handles.service_realms.insert(value);
+        Ok(Resource::new_own(rep))
+    }
+
+    fn get_service_realm(
+        &self,
+        res: &Resource<wit_host::ServiceRealm>,
+    ) -> Result<&WasmServiceRealm, &'static str> {
+        self.cordis_handles.service_realms.get(res.rep())
+    }
+
+    fn remove_service_realm(
+        &mut self,
+        res: Resource<wit_host::ServiceRealm>,
+    ) -> Option<WasmServiceRealm> {
+        if !res.owned() {
+            return None;
+        }
+        let removed = self.cordis_handles.service_realms.remove(res.rep())?;
+        self.release_custom_slot();
+        Some(removed)
+    }
+
+    fn push_scope(&mut self, value: WasmScope) -> Result<Resource<wit_host::Scope>, &'static str> {
+        self.try_reserve_custom_slot()?;
+        let rep = self.cordis_handles.scopes.insert(value);
+        Ok(Resource::new_own(rep))
+    }
+
+    fn get_scope(&self, res: &Resource<wit_host::Scope>) -> Result<&WasmScope, &'static str> {
+        self.cordis_handles.scopes.get(res.rep())
+    }
+
+    fn remove_scope(&mut self, res: Resource<wit_host::Scope>) -> Option<WasmScope> {
+        if !res.owned() {
+            return None;
+        }
+        let removed = self.cordis_handles.scopes.remove(res.rep())?;
+        self.release_custom_slot();
+        Some(removed)
+    }
+
+    fn push_stream_tx(
+        &mut self,
+        value: WasmStreamTx,
+    ) -> Result<Resource<wit_host::StreamTx>, &'static str> {
+        self.try_reserve_custom_slot()?;
+        let rep = self.cordis_handles.stream_txs.insert(value);
+        Ok(Resource::new_own(rep))
+    }
+
+    fn get_stream_tx(
+        &self,
+        res: &Resource<wit_host::StreamTx>,
+    ) -> Result<&WasmStreamTx, &'static str> {
+        self.cordis_handles.stream_txs.get(res.rep())
+    }
+
+    fn remove_stream_tx(&mut self, res: Resource<wit_host::StreamTx>) -> Option<WasmStreamTx> {
+        if !res.owned() {
+            return None;
+        }
+        let removed = self.cordis_handles.stream_txs.remove(res.rep())?;
+        self.release_custom_slot();
+        Some(removed)
+    }
+
+    fn push_stream_rx(
+        &mut self,
+        value: WasmStreamRx,
+    ) -> Result<Resource<wit_host::StreamRx>, &'static str> {
+        self.try_reserve_custom_slot()?;
+        let rep = self.cordis_handles.stream_rxs.insert(value);
+        Ok(Resource::new_own(rep))
+    }
+
+    fn get_stream_rx(
+        &self,
+        res: &Resource<wit_host::StreamRx>,
+    ) -> Result<&WasmStreamRx, &'static str> {
+        self.cordis_handles.stream_rxs.get(res.rep())
+    }
+
+    fn get_stream_rx_mut(
+        &mut self,
+        res: &Resource<wit_host::StreamRx>,
+    ) -> Result<&mut WasmStreamRx, &'static str> {
+        self.cordis_handles.stream_rxs.get_mut(res.rep())
+    }
+
+    fn remove_stream_rx(&mut self, res: Resource<wit_host::StreamRx>) -> Option<WasmStreamRx> {
+        if !res.owned() {
+            return None;
+        }
+        let removed = self.cordis_handles.stream_rxs.remove(res.rep())?;
+        self.release_custom_slot();
+        Some(removed)
+    }
+
+    fn push_context(
+        &mut self,
+        value: WasmContextResource,
+    ) -> Result<Resource<wit_host::Context>, &'static str> {
+        self.try_reserve_custom_slot()?;
+        let rep = self.cordis_handles.contexts.insert(value);
+        Ok(Resource::new_own(rep))
+    }
+
+    fn get_context(
+        &self,
+        res: &Resource<wit_host::Context>,
+    ) -> Result<&WasmContextResource, &'static str> {
+        self.cordis_handles.contexts.get(res.rep())
+    }
+
+    fn remove_context(&mut self, res: Resource<wit_host::Context>) -> Option<WasmContextResource> {
+        if !res.owned() {
+            return None;
+        }
+        let removed = self.cordis_handles.contexts.remove(res.rep())?;
+        self.release_custom_slot();
+        Some(removed)
+    }
+
     async fn run_without_exec_permit<F, T>(&mut self, fut: F) -> wasmtime::Result<T>
     where
         F: std::future::Future<Output = T>,
@@ -1996,7 +2243,7 @@ fn collect_wit_portable_services(
 }
 struct WireEventDispatchInput<'a> {
     event_name: &'a str,
-    target_scope: Option<Resource<WasmScope>>,
+    target_scope: Option<Resource<wit_host::Scope>>,
     codec: WitCodec,
     payload: Vec<u8>,
     origin_tag: Option<u64>,
@@ -2043,7 +2290,7 @@ impl WasmStoreState {
     fn push_derived_context(
         &mut self,
         derived: ForeignContext,
-    ) -> Result<Resource<WasmContextResource>, WitPluginError> {
+    ) -> Result<Resource<wit_host::Context>, WitPluginError> {
         if cordis_core::__internal::fetch_increment_below_usize(
             &self.plugin_derived_context_count,
             MAX_HOST_HANDLES_PER_PLUGIN,
@@ -2068,7 +2315,7 @@ impl WasmStoreState {
             executor_derived_context_count: Arc::clone(&self.executor_derived_context_count),
             codec_cache: Arc::clone(&self.codec_cache),
         };
-        self.resource_table.push(res).map_err(|e| {
+        self.push_context(res).map_err(|e| {
             plugin_status_err(
                 AbiStatusCode::QuotaExceeded,
                 format!("failed to allocate context resource: {e}"),
@@ -2078,14 +2325,13 @@ impl WasmStoreState {
 
     fn resolve_target_routing(
         &self,
-        target_scope: Option<Resource<WasmScope>>,
+        target_scope: Option<Resource<wit_host::Scope>>,
     ) -> Result<Routing, WitPluginError> {
         match target_scope {
             None => Ok(Routing::Unscoped),
             Some(scope_res) => {
                 let entry = self
-                    .resource_table
-                    .get(&scope_res)
+                    .get_scope(&scope_res)
                     .map_err(|err| plugin_status_err(AbiStatusCode::InvalidArg, err.to_string()))?;
                 if entry.generation_id != self.generation_id {
                     return Err(plugin_status_err(
@@ -2276,9 +2522,9 @@ impl Drop for WasmStoreState {
 impl wit_host::Host for WasmStoreState {
     async fn new_service_realm(
         &mut self,
-    ) -> wasmtime::Result<Result<Resource<WasmServiceRealm>, WitPluginError>> {
+    ) -> wasmtime::Result<Result<Resource<wit_host::ServiceRealm>, WitPluginError>> {
         match self.context.new_service_realm() {
-            Ok(realm) => match self.resource_table.push(WasmServiceRealm { realm }) {
+            Ok(realm) => match self.push_service_realm(WasmServiceRealm { realm }) {
                 Ok(res) => Ok(Ok(res)),
                 Err(err) => Ok(Err(plugin_status_err(
                     AbiStatusCode::QuotaExceeded,
@@ -2295,9 +2541,9 @@ impl wit_host::Host for WasmStoreState {
 impl wit_host::HostRegistration for WasmStoreState {
     async fn unregister(
         &mut self,
-        self_: Resource<WasmRegistration>,
+        self_: Resource<wit_host::Registration>,
     ) -> wasmtime::Result<Result<(), WitPluginError>> {
-        let kind = match self.resource_table.get(&self_) {
+        let kind = match self.get_registration(&self_) {
             Ok(reg) => match reg.kind {
                 RegistrationKind::Service(id) => RegistrationKind::Service(id),
                 RegistrationKind::Event(id) => RegistrationKind::Event(id),
@@ -2313,8 +2559,8 @@ impl wit_host::HostRegistration for WasmStoreState {
         Ok(self.unregister_kind(&kind))
     }
 
-    async fn drop(&mut self, rep: Resource<WasmRegistration>) -> wasmtime::Result<()> {
-        if let Ok(reg) = self.resource_table.delete(rep) {
+    async fn drop(&mut self, rep: Resource<wit_host::Registration>) -> wasmtime::Result<()> {
+        if let Some(reg) = self.remove_registration(rep) {
             let _ = self.unregister_kind(&reg.kind);
         }
         Ok(())
@@ -2322,15 +2568,15 @@ impl wit_host::HostRegistration for WasmStoreState {
 }
 
 impl wit_host::HostServiceRealm for WasmStoreState {
-    async fn drop(&mut self, rep: Resource<WasmServiceRealm>) -> wasmtime::Result<()> {
-        let _ = self.resource_table.delete(rep);
+    async fn drop(&mut self, rep: Resource<wit_host::ServiceRealm>) -> wasmtime::Result<()> {
+        let _ = self.remove_service_realm(rep);
         Ok(())
     }
 }
 
 impl wit_host::HostScope for WasmStoreState {
-    async fn drop(&mut self, rep: Resource<WasmScope>) -> wasmtime::Result<()> {
-        let _ = self.resource_table.delete(rep);
+    async fn drop(&mut self, rep: Resource<wit_host::Scope>) -> wasmtime::Result<()> {
+        let _ = self.remove_scope(rep);
         Ok(())
     }
 }
@@ -2338,7 +2584,7 @@ impl wit_host::HostScope for WasmStoreState {
 impl wit_host::HostStreamTx for WasmStoreState {
     async fn send(
         &mut self,
-        self_: Resource<WasmStreamTx>,
+        self_: Resource<wit_host::StreamTx>,
         codec: WitCodec,
         payload: Vec<u8>,
     ) -> wasmtime::Result<Result<(), WitPluginError>> {
@@ -2348,7 +2594,7 @@ impl wit_host::HostStreamTx for WasmStoreState {
                 "plugin generation is closed",
             )));
         }
-        let tx_handle = match self.resource_table.get(&self_) {
+        let tx_handle = match self.get_stream_tx(&self_) {
             Ok(tx) => tx.handle,
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -2405,9 +2651,9 @@ impl wit_host::HostStreamTx for WasmStoreState {
 
     async fn close(
         &mut self,
-        self_: Resource<WasmStreamTx>,
+        self_: Resource<wit_host::StreamTx>,
     ) -> wasmtime::Result<Result<(), WitPluginError>> {
-        let tx_handle = match self.resource_table.get(&self_) {
+        let tx_handle = match self.get_stream_tx(&self_) {
             Ok(tx) => tx.handle,
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -2419,8 +2665,8 @@ impl wit_host::HostStreamTx for WasmStoreState {
         Ok(self.close_stream_handle(tx_handle))
     }
 
-    async fn drop(&mut self, rep: Resource<WasmStreamTx>) -> wasmtime::Result<()> {
-        if let Ok(tx) = self.resource_table.delete(rep) {
+    async fn drop(&mut self, rep: Resource<wit_host::StreamTx>) -> wasmtime::Result<()> {
+        if let Some(tx) = self.remove_stream_tx(rep) {
             let _ = self.close_stream_handle(tx.handle);
         }
         Ok(())
@@ -2430,7 +2676,7 @@ impl wit_host::HostStreamTx for WasmStoreState {
 impl wit_host::HostStreamRx for WasmStoreState {
     async fn recv(
         &mut self,
-        self_: Resource<WasmStreamRx>,
+        self_: Resource<wit_host::StreamRx>,
     ) -> wasmtime::Result<Result<Option<WitStreamFrame>, WitPluginError>> {
         if self.stream_cancelled.load(Ordering::Acquire) || self.context.validate().is_err() {
             return Ok(Err(plugin_status_err(
@@ -2438,7 +2684,7 @@ impl wit_host::HostStreamRx for WasmStoreState {
                 "plugin generation is closed",
             )));
         }
-        let rx_handle = match self.resource_table.get(&self_) {
+        let rx_handle = match self.get_stream_rx(&self_) {
             Ok(rx) if rx.exported => {
                 return Ok(Err(plugin_status_err(
                     AbiStatusCode::InvalidArg,
@@ -2486,7 +2732,7 @@ impl wit_host::HostStreamRx for WasmStoreState {
 
     async fn grant(
         &mut self,
-        self_: Resource<WasmStreamRx>,
+        self_: Resource<wit_host::StreamRx>,
         credit: u32,
     ) -> wasmtime::Result<Result<(), WitPluginError>> {
         if self.stream_cancelled.load(Ordering::Acquire) || self.context.validate().is_err() {
@@ -2495,7 +2741,7 @@ impl wit_host::HostStreamRx for WasmStoreState {
                 "plugin generation is closed",
             )));
         }
-        let rx_handle = match self.resource_table.get(&self_) {
+        let rx_handle = match self.get_stream_rx(&self_) {
             Ok(rx) if rx.exported => {
                 return Ok(Err(plugin_status_err(
                     AbiStatusCode::InvalidArg,
@@ -2518,9 +2764,9 @@ impl wit_host::HostStreamRx for WasmStoreState {
 
     async fn close(
         &mut self,
-        self_: Resource<WasmStreamRx>,
+        self_: Resource<wit_host::StreamRx>,
     ) -> wasmtime::Result<Result<(), WitPluginError>> {
-        let rx_handle = match self.resource_table.get(&self_) {
+        let rx_handle = match self.get_stream_rx(&self_) {
             Ok(rx) if rx.exported => {
                 return Ok(Err(plugin_status_err(
                     AbiStatusCode::InvalidArg,
@@ -2540,7 +2786,7 @@ impl wit_host::HostStreamRx for WasmStoreState {
 
     async fn export(
         &mut self,
-        self_: Resource<WasmStreamRx>,
+        self_: Resource<wit_host::StreamRx>,
     ) -> wasmtime::Result<Result<(u64, u64), WitPluginError>> {
         if self.stream_cancelled.load(Ordering::Acquire) || self.context.validate().is_err() {
             return Ok(Err(plugin_status_err(
@@ -2548,7 +2794,7 @@ impl wit_host::HostStreamRx for WasmStoreState {
                 "plugin generation is closed",
             )));
         }
-        let rx_handle = match self.resource_table.get(&self_) {
+        let rx_handle = match self.get_stream_rx(&self_) {
             Ok(rx) if rx.exported => {
                 return Ok(Err(plugin_status_err(
                     AbiStatusCode::InvalidArg,
@@ -2580,14 +2826,14 @@ impl wit_host::HostStreamRx for WasmStoreState {
             log.new_streams.remove(&rx_handle);
             log.new_exports.insert(rx_handle, token);
         }
-        if let Ok(rx) = self.resource_table.get_mut(&self_) {
+        if let Ok(rx) = self.get_stream_rx_mut(&self_) {
             rx.exported = true;
         }
         Ok(Ok((rx_handle, token)))
     }
 
-    async fn drop(&mut self, rep: Resource<WasmStreamRx>) -> wasmtime::Result<()> {
-        if let Ok(rx) = self.resource_table.delete(rep)
+    async fn drop(&mut self, rep: Resource<wit_host::StreamRx>) -> wasmtime::Result<()> {
+        if let Some(rx) = self.remove_stream_rx(rep)
             && !rx.exported
         {
             let _ = self.close_stream_handle(rx.handle);
@@ -2597,18 +2843,18 @@ impl wit_host::HostStreamRx for WasmStoreState {
 }
 
 impl wit_host::HostContext for WasmStoreState {
-    async fn generation(&mut self, _self_: Resource<WasmContextResource>) -> wasmtime::Result<u64> {
+    async fn generation(&mut self, _self_: Resource<wit_host::Context>) -> wasmtime::Result<u64> {
         Ok(self.generation_id)
     }
 
     async fn provide_service(
         &mut self,
-        self_: Resource<WasmContextResource>,
+        self_: Resource<wit_host::Context>,
         service_name: String,
         contract_fingerprint: Option<u64>,
         codecs: Vec<WitCodec>,
         callback_id: u32,
-    ) -> wasmtime::Result<Result<Resource<WasmRegistration>, WitPluginError>> {
+    ) -> wasmtime::Result<Result<Resource<wit_host::Registration>, WitPluginError>> {
         if let Err(reason) = validate_identifier_256(&service_name) {
             return Ok(Err(plugin_status_err(AbiStatusCode::InvalidArg, reason)));
         }
@@ -2616,7 +2862,7 @@ impl wit_host::HostContext for WasmStoreState {
             Ok(fp) => fp,
             Err(err) => return Ok(Err(err)),
         };
-        let (realm_key, target_ctx) = match self.resource_table.get(&self_) {
+        let (realm_key, target_ctx) = match self.get_context(&self_) {
             Ok(c) => (c.realm_key, c.context.clone()),
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -2657,7 +2903,7 @@ impl wit_host::HostContext for WasmStoreState {
             };
             if let Some((pub_id, prev_cb, prev_epoch)) = rebound_id {
                 log.rebound_publications.push((pub_id, prev_cb, prev_epoch));
-                return match self.resource_table.push(WasmRegistration {
+                return match self.push_registration(WasmRegistration {
                     kind: RegistrationKind::Service(pub_id),
                 }) {
                     Ok(res) => Ok(Ok(res)),
@@ -2718,7 +2964,7 @@ impl wit_host::HostContext for WasmStoreState {
                         publication: pub_guard,
                     },
                 );
-                match self.resource_table.push(WasmRegistration {
+                match self.push_registration(WasmRegistration {
                     kind: RegistrationKind::Service(pub_id),
                 }) {
                     Ok(res) => {
@@ -2747,7 +2993,7 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn service_codec_mask(
         &mut self,
-        self_: Resource<WasmContextResource>,
+        self_: Resource<wit_host::Context>,
         service_name: String,
     ) -> wasmtime::Result<Result<u8, WitPluginError>> {
         if let Err(reason) = validate_identifier_256(&service_name) {
@@ -2756,7 +3002,7 @@ impl wit_host::HostContext for WasmStoreState {
         if let Err(err) = self.require_capability("service:call", &service_name) {
             return Ok(Err(err));
         }
-        let target_ctx = match self.resource_table.get(&self_) {
+        let target_ctx = match self.get_context(&self_) {
             Ok(c) => c.context.clone(),
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -2785,9 +3031,9 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn list_portable_services(
         &mut self,
-        self_: Resource<WasmContextResource>,
+        self_: Resource<wit_host::Context>,
     ) -> wasmtime::Result<Result<Vec<WitPortableServiceEntry>, WitPluginError>> {
-        let target_ctx = match self.resource_table.get(&self_) {
+        let target_ctx = match self.get_context(&self_) {
             Ok(c) => c.context.clone(),
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -2801,10 +3047,10 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn observe_portable_services(
         &mut self,
-        self_: Resource<WasmContextResource>,
+        self_: Resource<wit_host::Context>,
         callback_id: u32,
-    ) -> wasmtime::Result<Result<Resource<WasmRegistration>, WitPluginError>> {
-        let (realm_key, target_ctx) = match self.resource_table.get(&self_) {
+    ) -> wasmtime::Result<Result<Resource<wit_host::Registration>, WitPluginError>> {
+        let (realm_key, target_ctx) = match self.get_context(&self_) {
             Ok(c) => (c.realm_key, c.context.clone()),
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -2830,7 +3076,7 @@ impl wit_host::HostContext for WasmStoreState {
             };
             if let Some((obs_id, prev_cb, prev_epoch)) = rebound_id {
                 log.rebound_observers.push((obs_id, prev_cb, prev_epoch));
-                return match self.resource_table.push(WasmRegistration {
+                return match self.push_registration(WasmRegistration {
                     kind: RegistrationKind::PortableObserver(obs_id),
                 }) {
                     Ok(res) => Ok(Ok(res)),
@@ -2933,7 +3179,7 @@ impl wit_host::HostContext for WasmStoreState {
                         },
                     },
                 );
-                match self.resource_table.push(WasmRegistration {
+                match self.push_registration(WasmRegistration {
                     kind: RegistrationKind::PortableObserver(obs_id),
                 }) {
                     Ok(res) => {
@@ -2963,7 +3209,7 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn call_service(
         &mut self,
-        self_: Resource<WasmContextResource>,
+        self_: Resource<wit_host::Context>,
         service_name: String,
         contract_fingerprint: Option<u64>,
         codec: WitCodec,
@@ -2992,7 +3238,7 @@ impl wit_host::HostContext for WasmStoreState {
                 ),
             )));
         }
-        let (realm_key, target_ctx) = match self.resource_table.get(&self_) {
+        let (realm_key, target_ctx) = match self.get_context(&self_) {
             Ok(c) => (c.realm_key, c.context.clone()),
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -3042,20 +3288,20 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn subscribe_event(
         &mut self,
-        self_: Resource<WasmContextResource>,
+        self_: Resource<wit_host::Context>,
         event_name: String,
         role: WitEventRole,
         codecs: Vec<WitCodec>,
         callback_id: u32,
         flags: WitListenerFlags,
-    ) -> wasmtime::Result<Result<Resource<WasmRegistration>, WitPluginError>> {
+    ) -> wasmtime::Result<Result<Resource<wit_host::Registration>, WitPluginError>> {
         if let Err(reason) = validate_identifier_256(&event_name) {
             return Ok(Err(plugin_status_err(AbiStatusCode::InvalidArg, reason)));
         }
         if let Err(err) = self.require_capability("event:subscribe", &event_name) {
             return Ok(Err(err));
         }
-        let (realm_key, target_ctx) = match self.resource_table.get(&self_) {
+        let (realm_key, target_ctx) = match self.get_context(&self_) {
             Ok(c) => (c.realm_key, c.context.clone()),
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -3113,7 +3359,7 @@ impl wit_host::HostContext for WasmStoreState {
             if let Some((listener_id, prev_cb, prev_epoch)) = rebound_id {
                 log.rebound_listeners
                     .push((listener_id, prev_cb, prev_epoch));
-                return match self.resource_table.push(WasmRegistration {
+                return match self.push_registration(WasmRegistration {
                     kind: RegistrationKind::Event(listener_id),
                 }) {
                     Ok(res) => Ok(Ok(res)),
@@ -3238,7 +3484,7 @@ impl wit_host::HostContext for WasmStoreState {
                         registration,
                     },
                 );
-                match self.resource_table.push(WasmRegistration {
+                match self.push_registration(WasmRegistration {
                     kind: RegistrationKind::Event(id),
                 }) {
                     Ok(res) => {
@@ -3267,12 +3513,12 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn subscribe_event_prefix(
         &mut self,
-        self_: Resource<WasmContextResource>,
+        self_: Resource<wit_host::Context>,
         prefix: String,
         codecs: Vec<WitCodec>,
         callback_id: u32,
         flags: WitListenerFlags,
-    ) -> wasmtime::Result<Result<Resource<WasmRegistration>, WitPluginError>> {
+    ) -> wasmtime::Result<Result<Resource<wit_host::Registration>, WitPluginError>> {
         if !prefix.is_empty()
             && let Err(reason) = validate_identifier_256(&prefix)
         {
@@ -3285,7 +3531,7 @@ impl wit_host::HostContext for WasmStoreState {
         } else if let Err(err) = self.require_capability("event:subscribe", &prefix) {
             return Ok(Err(err));
         }
-        let (realm_key, target_ctx) = match self.resource_table.get(&self_) {
+        let (realm_key, target_ctx) = match self.get_context(&self_) {
             Ok(c) => (c.realm_key, c.context.clone()),
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -3339,7 +3585,7 @@ impl wit_host::HostContext for WasmStoreState {
             if let Some((listener_id, prev_cb, prev_epoch)) = rebound_id {
                 log.rebound_listeners
                     .push((listener_id, prev_cb, prev_epoch));
-                return match self.resource_table.push(WasmRegistration {
+                return match self.push_registration(WasmRegistration {
                     kind: RegistrationKind::Event(listener_id),
                 }) {
                     Ok(res) => Ok(Ok(res)),
@@ -3426,7 +3672,7 @@ impl wit_host::HostContext for WasmStoreState {
                         registration,
                     },
                 );
-                match self.resource_table.push(WasmRegistration {
+                match self.push_registration(WasmRegistration {
                     kind: RegistrationKind::Event(id),
                 }) {
                     Ok(res) => {
@@ -3455,14 +3701,14 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn event_codec_mask(
         &mut self,
-        self_: Resource<WasmContextResource>,
+        self_: Resource<wit_host::Context>,
         event_name: String,
-        target_scope: Option<Resource<WasmScope>>,
+        target_scope: Option<Resource<wit_host::Scope>>,
     ) -> wasmtime::Result<u8> {
         if validate_identifier_256(&event_name).is_err() {
             return Ok(CodecMask::EMPTY.bits());
         }
-        let Ok(ctx_entry) = self.resource_table.get(&self_) else {
+        let Ok(ctx_entry) = self.get_context(&self_) else {
             return Ok(CodecMask::EMPTY.bits());
         };
         let target_ctx = ctx_entry.context.clone();
@@ -3487,14 +3733,14 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn emit_event(
         &mut self,
-        self_: Resource<WasmContextResource>,
+        self_: Resource<wit_host::Context>,
         event_name: String,
-        target_scope: Option<Resource<WasmScope>>,
+        target_scope: Option<Resource<wit_host::Scope>>,
         codec: WitCodec,
         payload: Vec<u8>,
         origin_tag: Option<u64>,
     ) -> wasmtime::Result<Result<(), WitPluginError>> {
-        let base_ctx = match self.resource_table.get(&self_) {
+        let base_ctx = match self.get_context(&self_) {
             Ok(c) => c.context.clone(),
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -3532,14 +3778,14 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn query_event(
         &mut self,
-        self_: Resource<WasmContextResource>,
+        self_: Resource<wit_host::Context>,
         event_name: String,
-        target_scope: Option<Resource<WasmScope>>,
+        target_scope: Option<Resource<wit_host::Scope>>,
         codec: WitCodec,
         payload: Vec<u8>,
         origin_tag: Option<u64>,
     ) -> wasmtime::Result<Result<Option<WitEventEnvelope>, WitPluginError>> {
-        let base_ctx = match self.resource_table.get(&self_) {
+        let base_ctx = match self.get_context(&self_) {
             Ok(c) => c.context.clone(),
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -3581,14 +3827,14 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn waterfall_event(
         &mut self,
-        self_: Resource<WasmContextResource>,
+        self_: Resource<wit_host::Context>,
         event_name: String,
-        target_scope: Option<Resource<WasmScope>>,
+        target_scope: Option<Resource<wit_host::Scope>>,
         codec: WitCodec,
         payload: Vec<u8>,
         origin_tag: Option<u64>,
     ) -> wasmtime::Result<Result<WitEventEnvelope, WitPluginError>> {
-        let base_ctx = match self.resource_table.get(&self_) {
+        let base_ctx = match self.get_context(&self_) {
             Ok(c) => c.context.clone(),
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -3629,13 +3875,13 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn with_isolated_service(
         &mut self,
-        self_: Resource<WasmContextResource>,
+        self_: Resource<wit_host::Context>,
         service_name: String,
-    ) -> wasmtime::Result<Result<Resource<WasmContextResource>, WitPluginError>> {
+    ) -> wasmtime::Result<Result<Resource<wit_host::Context>, WitPluginError>> {
         if let Err(reason) = validate_identifier_256(&service_name) {
             return Ok(Err(plugin_status_err(AbiStatusCode::InvalidArg, reason)));
         }
-        let base_ctx = match self.resource_table.get(&self_) {
+        let base_ctx = match self.get_context(&self_) {
             Ok(c) => c.context.clone(),
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -3654,10 +3900,10 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn with_service_realms(
         &mut self,
-        self_: Resource<WasmContextResource>,
+        self_: Resource<wit_host::Context>,
         mappings: Vec<WitRealmMapping>,
-    ) -> wasmtime::Result<Result<Resource<WasmContextResource>, WitPluginError>> {
-        let base_ctx = match self.resource_table.get(&self_) {
+    ) -> wasmtime::Result<Result<Resource<wit_host::Context>, WitPluginError>> {
+        let base_ctx = match self.get_context(&self_) {
             Ok(c) => c.context.clone(),
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -3671,7 +3917,7 @@ impl wit_host::HostContext for WasmStoreState {
             if let Err(reason) = validate_identifier_256(&m.service_name) {
                 return Ok(Err(plugin_status_err(AbiStatusCode::InvalidArg, reason)));
             }
-            let realm = match self.resource_table.get(&m.realm) {
+            let realm = match self.get_service_realm(&m.realm) {
                 Ok(r) => r.realm.clone(),
                 Err(err) => {
                     return Ok(Err(plugin_status_err(
@@ -3696,9 +3942,9 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn scope(
         &mut self,
-        self_: Resource<WasmContextResource>,
-    ) -> wasmtime::Result<Result<Resource<WasmScope>, WitPluginError>> {
-        let base_ctx = match self.resource_table.get(&self_) {
+        self_: Resource<wit_host::Context>,
+    ) -> wasmtime::Result<Result<Resource<wit_host::Scope>, WitPluginError>> {
+        let base_ctx = match self.get_context(&self_) {
             Ok(c) => c.context.clone(),
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -3709,7 +3955,7 @@ impl wit_host::HostContext for WasmStoreState {
         };
         let generation_id = self.generation_id;
         match base_ctx.scope() {
-            Ok(scope) => match self.resource_table.push(WasmScope {
+            Ok(scope) => match self.push_scope(WasmScope {
                 scope,
                 generation_id,
             }) {
@@ -3727,9 +3973,9 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn with_child_scope(
         &mut self,
-        self_: Resource<WasmContextResource>,
-    ) -> wasmtime::Result<Result<Resource<WasmContextResource>, WitPluginError>> {
-        let base_ctx = match self.resource_table.get(&self_) {
+        self_: Resource<wit_host::Context>,
+    ) -> wasmtime::Result<Result<Resource<wit_host::Context>, WitPluginError>> {
+        let base_ctx = match self.get_context(&self_) {
             Ok(c) => c.context.clone(),
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -3748,14 +3994,13 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn log(
         &mut self,
-        self_: Resource<WasmContextResource>,
+        self_: Resource<wit_host::Context>,
         level: WitLogLevel,
         target: String,
         message: String,
     ) -> wasmtime::Result<()> {
         let ctx = self
-            .resource_table
-            .get(&self_)
+            .get_context(&self_)
             .map(|c| c.context.clone())
             .unwrap_or_else(|_| self.context.clone());
         let base_logger = ctx.logger();
@@ -3775,7 +4020,7 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn caller_plugin_id(
         &mut self,
-        _self_: Resource<WasmContextResource>,
+        _self_: Resource<wit_host::Context>,
     ) -> wasmtime::Result<Option<String>> {
         Ok(self
             .active_caller
@@ -3785,7 +4030,7 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn caller_has_permission(
         &mut self,
-        _self_: Resource<WasmContextResource>,
+        _self_: Resource<wit_host::Context>,
         permission_id: String,
     ) -> wasmtime::Result<bool> {
         Ok(self.active_caller.as_ref().is_some_and(|caller| {
@@ -3797,7 +4042,7 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn container_dir(
         &mut self,
-        _self_: Resource<WasmContextResource>,
+        _self_: Resource<wit_host::Context>,
         kind: WitContainerDirKind,
     ) -> wasmtime::Result<Result<String, WitPluginError>> {
         if let Err(err) = self.require_domain_capability("fs:read") {
@@ -3819,7 +4064,7 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn stream_open(
         &mut self,
-        self_: Resource<WasmContextResource>,
+        self_: Resource<wit_host::Context>,
         initial_credit: u32,
     ) -> wasmtime::Result<Result<WitStreamPair, WitPluginError>> {
         if self.stream_cancelled.load(Ordering::Acquire) || self.context.validate().is_err() {
@@ -3828,7 +4073,7 @@ impl wit_host::HostContext for WasmStoreState {
                 "plugin generation is closed",
             )));
         }
-        let target_ctx = match self.resource_table.get(&self_) {
+        let target_ctx = match self.get_context(&self_) {
             Ok(c) => c.context.clone(),
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -3867,7 +4112,7 @@ impl wit_host::HostContext for WasmStoreState {
                     open.insert(tx_handle);
                     open.insert(rx_handle);
                 }
-                let tx = match self.resource_table.push(WasmStreamTx { handle: tx_handle }) {
+                let tx = match self.push_stream_tx(WasmStreamTx { handle: tx_handle }) {
                     Ok(r) => r,
                     Err(err) => {
                         {
@@ -3883,13 +4128,13 @@ impl wit_host::HostContext for WasmStoreState {
                         )));
                     }
                 };
-                let rx = match self.resource_table.push(WasmStreamRx {
+                let rx = match self.push_stream_rx(WasmStreamRx {
                     handle: rx_handle,
                     exported: false,
                 }) {
                     Ok(r) => r,
                     Err(err) => {
-                        let _ = self.resource_table.delete(tx);
+                        let _ = self.remove_stream_tx(tx);
                         {
                             let mut open = self.open_streams.lock();
                             open.remove(&tx_handle);
@@ -3915,10 +4160,10 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn attach_stream_rx(
         &mut self,
-        _self_: Resource<WasmContextResource>,
+        _self_: Resource<wit_host::Context>,
         rx_handle: u64,
         transfer_token: u64,
-    ) -> wasmtime::Result<Result<Resource<WasmStreamRx>, WitPluginError>> {
+    ) -> wasmtime::Result<Result<Resource<wit_host::StreamRx>, WitPluginError>> {
         if self.stream_cancelled.load(Ordering::Acquire) || self.context.validate().is_err() {
             let _ = self
                 .stream_registry
@@ -3954,7 +4199,7 @@ impl wit_host::HostContext for WasmStoreState {
         }
         self.in_transit_exports.lock().remove(&rx_handle);
         self.open_streams.lock().insert(rx_handle);
-        match self.resource_table.push(WasmStreamRx {
+        match self.push_stream_rx(WasmStreamRx {
             handle: rx_handle,
             exported: false,
         }) {
@@ -3981,7 +4226,7 @@ impl wit_host::HostContext for WasmStoreState {
 
     async fn rollback_stream_rx(
         &mut self,
-        _self_: Resource<WasmContextResource>,
+        _self_: Resource<wit_host::Context>,
         rx_handle: u64,
         transfer_token: u64,
     ) -> wasmtime::Result<Result<(), WitPluginError>> {
@@ -3998,8 +4243,8 @@ impl wit_host::HostContext for WasmStoreState {
         }
     }
 
-    async fn drop(&mut self, rep: Resource<WasmContextResource>) -> wasmtime::Result<()> {
-        let _ = self.resource_table.delete(rep);
+    async fn drop(&mut self, rep: Resource<wit_host::Context>) -> wasmtime::Result<()> {
+        let _ = self.remove_context(rep);
         Ok(())
     }
 }
@@ -5418,8 +5663,7 @@ impl ForeignInstance for WasmComponentInstance {
 
             let root_ctx_res = store
                 .data_mut()
-                .resource_table
-                .push(WasmContextResource {
+                .push_context(WasmContextResource {
                     realm_key: 0,
                     context: context.clone(),
                     is_root: true,
@@ -6891,8 +7135,7 @@ mod cwasm_cache_dir_tests {
             ));
             let query_ctx_rep = query_store
                 .data_mut()
-                .resource_table
-                .push(WasmContextResource {
+                .push_context(WasmContextResource {
                     realm_key: 0,
                     context: fctx.clone(),
                     is_root: true,

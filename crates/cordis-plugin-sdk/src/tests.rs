@@ -3,7 +3,18 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context as TaskContext, Poll};
 
+fn block_on_ready<F: Future>(fut: F) -> F::Output {
+    let mut fut = core::pin::pin!(fut);
+    let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(out) => out,
+        Poll::Pending => panic!("future unexpectedly returned Poll::Pending in block_on_ready"),
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
 struct NeverReady;
+#[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
 impl Future for NeverReady {
     type Output = ();
     fn poll(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
@@ -11,6 +22,7 @@ impl Future for NeverReady {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
 #[test]
 fn wasm_executor_detects_pending_deadlock() {
     let exec = WasmExecutor::new();
@@ -18,6 +30,7 @@ fn wasm_executor_detects_pending_deadlock() {
     assert_eq!(err.code.as_deref(), Some("cordis/wasm-pending-deadlock"));
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
 #[test]
 fn wasm_executor_drives_ready_and_spawned_tasks() {
     let exec = WasmExecutor::new();
@@ -99,7 +112,7 @@ fn service_return_error_mapping() {
     assert!(svc_err.unwrap_err().to_string().contains("svc fail"));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "wasm-guest-sim"))]
 #[test]
 fn wasm_executor_cross_thread_waker_wake() {
     let exec = WasmExecutor::new();
@@ -182,8 +195,7 @@ fn stabby_apply_trampoline_catches_prepare_panic() {
         cordis_plugin_abi::stabby_v1::AbiHostContext::NULL,
         AbiBytes::from_slice(b"null"),
     );
-    let exec = WasmExecutor::new();
-    let outcome = exec.block_on(fut).expect("future should resolve");
+    let outcome = block_on_ready(fut);
     match outcome {
         cordis_plugin_abi::v1::AbiOutcome::Panicked(msg) => {
             assert!(msg.as_str().contains("boom inside prepare"));
@@ -889,7 +901,6 @@ fn stabby_stream_service_and_null_host_error_arms_table() {
         const PORTABLE_CODECS: CodecMask = CodecMask::from_codec(WireCodec::Rkyv);
     }
 
-    let exec = WasmExecutor::new();
     for mode in [
         StubMode::OkEmpty,
         StubMode::OkJsonOnly,
@@ -904,14 +915,12 @@ fn stabby_stream_service_and_null_host_error_arms_table() {
         let ctx = Context::from_stabby(host.clone());
         assert!(ctx.service::<DummyPortableSvc>().is_err());
         let mask_out = ctx.portable_service_codec_mask("svc");
-        let dyn_call = exec
-            .block_on(ctx.call_dynamic_portable(
-                "svc",
-                "m",
-                WireCodec::Json,
-                AbiBytes::from_slice(b"{}"),
-            ))
-            .unwrap();
+        let dyn_call = block_on_ready(ctx.call_dynamic_portable(
+            "svc",
+            "m",
+            WireCodec::Json,
+            AbiBytes::from_slice(b"{}"),
+        ));
         let realm_res = ctx.new_service_realm();
         let iso_res = ctx.with_isolated_service("svc");
         let data_res = ctx.data_dir();
@@ -921,6 +930,7 @@ fn stabby_stream_service_and_null_host_error_arms_table() {
         ctx.log(LogLevel::Warn, "", "warn");
         ctx.log(LogLevel::Info, "target", "info");
         ctx.log(LogLevel::Debug, "target", "dbg");
+        #[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
         assert!(
             ctx.subscribe_wasm_event(
                 "ev",
@@ -934,12 +944,12 @@ fn stabby_stream_service_and_null_host_error_arms_table() {
 
         let tx =
             crate::stream::CordisStreamTx::<u32>::from_stabby(host.clone(), 1, WireCodec::Json);
-        let send_res = exec.block_on(tx.send(7)).unwrap();
+        let send_res = block_on_ready(tx.send(7));
         let close_tx_res = tx.close();
         let rx =
             crate::stream::CordisStreamRx::<u32>::from_stabby(host.clone(), 2, WireCodec::Rkyv);
-        let recv_res = exec.block_on(rx.recv()).unwrap();
-        let arch_res = exec.block_on(rx.recv_archived()).unwrap();
+        let recv_res = block_on_ready(rx.recv());
+        let arch_res = block_on_ready(rx.recv_archived());
         let grant_res = rx.grant(NonZeroU32::new(1).unwrap());
         let close_rx_res = rx.close();
 
@@ -962,14 +972,13 @@ fn stabby_stream_service_and_null_host_error_arms_table() {
                 };
                 let other_scope = Context::from_stabby(other_host).scope().unwrap();
                 assert!(
-                    exec.block_on(ctx.emit_wire_raw(
+                    block_on_ready(ctx.emit_wire_raw(
                         "ev",
                         crate::Routing::Scoped(other_scope),
                         WireCodec::Json,
                         AbiBytes::EMPTY,
                         None,
                     ))
-                    .unwrap()
                     .is_err()
                 );
                 #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
@@ -984,25 +993,23 @@ fn stabby_stream_service_and_null_host_error_arms_table() {
                         CodecMask::EMPTY
                     );
                     assert!(
-                        exec.block_on(static_ctx.call_dynamic_portable(
+                        block_on_ready(static_ctx.call_dynamic_portable(
                             "svc",
                             "m",
                             WireCodec::Json,
                             AbiBytes::EMPTY,
                         ))
-                        .unwrap()
                         .is_err()
                     );
                     let static_scope = static_ctx.scope().unwrap();
                     assert!(
-                        exec.block_on(ctx.emit_wire_raw(
+                        block_on_ready(ctx.emit_wire_raw(
                             "ev",
                             crate::Routing::Scoped(static_scope),
                             WireCodec::Json,
                             AbiBytes::EMPTY,
                             None,
                         ))
-                        .unwrap()
                         .is_err()
                     );
                 }
@@ -1038,20 +1045,24 @@ fn stabby_stream_service_and_null_host_error_arms_table() {
         CodecMask::EMPTY
     );
     assert!(
-        exec.block_on(null_ctx.call_dynamic_portable("svc", "m", WireCodec::Json, AbiBytes::EMPTY))
-            .unwrap()
-            .is_err()
+        block_on_ready(null_ctx.call_dynamic_portable(
+            "svc",
+            "m",
+            WireCodec::Json,
+            AbiBytes::EMPTY
+        ))
+        .is_err()
     );
     assert!(null_ctx.new_service_realm().is_err());
     assert!(null_ctx.data_dir().is_err());
     null_ctx.log(LogLevel::Info, "t", "noop");
     let null_tx =
         crate::stream::CordisStreamTx::<u32>::from_stabby(null_host.clone(), 1, WireCodec::Json);
-    assert!(exec.block_on(null_tx.send(1)).unwrap().is_err());
+    assert!(block_on_ready(null_tx.send(1)).is_err());
     assert!(null_tx.close().is_err());
     let null_rx = crate::stream::CordisStreamRx::<u32>::from_stabby(null_host, 1, WireCodec::Rkyv);
-    assert!(exec.block_on(null_rx.recv()).unwrap().is_err());
-    assert!(exec.block_on(null_rx.recv_archived()).unwrap().is_err());
+    assert!(block_on_ready(null_rx.recv()).is_err());
+    assert!(block_on_ready(null_rx.recv_archived()).is_err());
     assert!(null_rx.grant(NonZeroU32::new(1).unwrap()).is_err());
     assert!(null_rx.close().is_err());
 }

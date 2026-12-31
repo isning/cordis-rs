@@ -959,6 +959,108 @@ pub(crate) fn decode_serde_config<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// Encodes `value` into a 16-byte aligned [`AbiBytes`] buffer using a pure-`serde`
+/// codec (`Json`, `Cbor`, or `Postcard`) under [`BoundaryLimits::DEFAULT`].
+///
+/// Rejects `WireCodec::Rkyv` with [`AbiStatusCode::CodecUnsupported`].
+pub fn encode_serde_portable<T: Serialize>(codec: WireCodec, value: &T) -> PluginResult<AbiBytes> {
+    let limits = BoundaryLimits::DEFAULT;
+    struct BoundedPostcardFlavor {
+        writer: AbiBytesWriter,
+    }
+    impl postcard::ser_flavors::Flavor for BoundedPostcardFlavor {
+        type Output = AbiBytes;
+        fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+            self.writer
+                .try_write_bytes(data)
+                .map_err(|_| postcard::Error::SerializeBufferFull)
+        }
+        fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+            self.writer
+                .try_write_bytes(&[data])
+                .map_err(|_| postcard::Error::SerializeBufferFull)
+        }
+        fn finalize(self) -> postcard::Result<Self::Output> {
+            Ok(self.writer.finish())
+        }
+    }
+
+    match codec {
+        WireCodec::Rkyv => Err(PluginError::with_status(
+            AbiStatusCode::CodecUnsupported,
+            "encode_serde_portable does not support WireCodec::Rkyv",
+        )),
+        WireCodec::Cbor => {
+            let mut writer = AbiBytesWriter::with_capacity_and_limit(128, limits.max_payload_bytes);
+            if let Err(e) = ciborium::ser::into_writer(value, &mut writer) {
+                let status = if writer.limit_exceeded() {
+                    AbiStatusCode::QuotaExceeded
+                } else {
+                    AbiStatusCode::InvalidArg
+                };
+                return Err(PluginError::with_status(
+                    status,
+                    format!("CBOR encode failed: {e}"),
+                ));
+            }
+            Ok(writer.finish())
+        }
+        WireCodec::Json => {
+            let mut writer = AbiBytesWriter::with_capacity_and_limit(128, limits.max_payload_bytes);
+            if let Err(e) = serde_json::to_writer(&mut writer, value) {
+                let status = if writer.limit_exceeded() {
+                    AbiStatusCode::QuotaExceeded
+                } else {
+                    AbiStatusCode::InvalidArg
+                };
+                return Err(PluginError::with_status(
+                    status,
+                    format!("JSON encode failed: {e}"),
+                ));
+            }
+            Ok(writer.finish())
+        }
+        WireCodec::Postcard => postcard::serialize_with_flavor(
+            value,
+            BoundedPostcardFlavor {
+                writer: AbiBytesWriter::with_capacity_and_limit(128, limits.max_payload_bytes),
+            },
+        )
+        .map_err(|e| {
+            let status = if matches!(e, postcard::Error::SerializeBufferFull) {
+                AbiStatusCode::QuotaExceeded
+            } else {
+                AbiStatusCode::InvalidArg
+            };
+            PluginError::with_status(status, format!("postcard encode failed: {e}"))
+        }),
+    }
+}
+
+/// Decodes a `DeserializeOwned` value from `bytes` using a pure-`serde` codec
+/// (`Json`, `Cbor`, or `Postcard`) under [`BoundaryLimits::DEFAULT`].
+///
+/// Rejects `WireCodec::Rkyv` with [`AbiStatusCode::CodecUnsupported`].
+pub fn decode_serde_portable<T: serde::de::DeserializeOwned>(
+    codec: WireCodec,
+    bytes: &[u8],
+) -> PluginResult<T> {
+    if codec == WireCodec::Rkyv {
+        return Err(PluginError::with_status(
+            AbiStatusCode::CodecUnsupported,
+            "decode_serde_portable does not support WireCodec::Rkyv",
+        ));
+    }
+    decode_serde_config(codec, bytes)
+}
+
+/// Returns the pure-`serde` codec mask obtained by removing `WireCodec::Rkyv`.
+#[inline]
+pub(crate) fn mask_serde_codecs(mask: CodecMask) -> CodecMask {
+    let serde_bits = WireCodec::Json.bit() | WireCodec::Cbor.bit() | WireCodec::Postcard.bit();
+    CodecMask::from_bits(mask.bits() & serde_bits).unwrap_or(CodecMask::EMPTY)
+}
+
 /// Validates an `rkyv`-encoded [`AbiBytes`] payload in place and returns a
 /// zero-copy [`ArchivedView<T>`] without allocating or deserializing `T`.
 pub fn decode_archived<T>(codec: WireCodec, bytes: &AbiBytes) -> PluginResult<ArchivedView<T>>
@@ -1093,6 +1195,20 @@ pub trait PortableTransportExt {
     ) -> BoxFuture<'static, PluginResult<(WireCodec, AbiBytes)>>
     where
         Req: Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>;
+
+    /// Encodes `request` using a pure-`serde` codec intersected with
+    /// `local_codecs` (never negotiating `WireCodec::Rkyv`) and invokes
+    /// `method` asynchronously.
+    fn invoke_async_with_serde_codecs<Req>(
+        &self,
+        service: &str,
+        fingerprint: ContractFingerprint,
+        local_codecs: CodecMask,
+        method: &str,
+        request: &Req,
+    ) -> BoxFuture<'static, PluginResult<(WireCodec, AbiBytes)>>
+    where
+        Req: serde::Serialize;
 }
 
 impl<T: PortableTransport + ?Sized> PortableTransportExt for T {
@@ -1125,6 +1241,29 @@ impl<T: PortableTransport + ?Sized> PortableTransportExt for T {
             Err(e) => return Box::pin(async move { Err(e) }),
         };
         let payload = match encode_portable(codec, request) {
+            Ok(p) => p,
+            Err(e) => return Box::pin(async move { Err(e) }),
+        };
+        self.invoke_raw_async(service, fingerprint, codec, method, payload)
+    }
+
+    fn invoke_async_with_serde_codecs<Req>(
+        &self,
+        service: &str,
+        fingerprint: ContractFingerprint,
+        local_codecs: CodecMask,
+        method: &str,
+        request: &Req,
+    ) -> BoxFuture<'static, PluginResult<(WireCodec, AbiBytes)>>
+    where
+        Req: serde::Serialize,
+    {
+        let serde_mask = mask_serde_codecs(local_codecs);
+        let codec = match self.negotiate_codec_with_mask(service, fingerprint, serde_mask) {
+            Ok(c) => c,
+            Err(e) => return Box::pin(async move { Err(e) }),
+        };
+        let payload = match encode_serde_portable(codec, request) {
             Ok(p) => p,
             Err(e) => return Box::pin(async move { Err(e) }),
         };
@@ -1274,6 +1413,264 @@ where
         bytes: &AbiBytes,
     ) -> PluginResult<WireResult<T, PluginError>> {
         decode_portable::<WireResult<T, PluginError>>(codec, bytes)
+    }
+}
+
+/// Autoref-specialized pure-`serde` return-value encoder used by
+/// `#[cordis_service(portable, serde)]` (and pure-`serde` stream returns).
+#[doc(hidden)]
+pub struct SerdeReturnEncoder<T>(core::marker::PhantomData<fn() -> T>);
+
+impl<T> SerdeReturnEncoder<T> {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(core::marker::PhantomData)
+    }
+}
+
+impl<T> Default for SerdeReturnEncoder<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> SerdeReturnEncoder<crate::CordisStreamRx<T>>
+where
+    T: Send + 'static + Serialize,
+{
+    pub fn encode_return(
+        &self,
+        ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        result: PluginResult<crate::CordisStreamRx<T>>,
+    ) -> PluginResult<AbiBytes> {
+        let (wire, guard) = match result {
+            Ok(rx) => {
+                let (handle, guard) = rx.into_abi_guarded_with_ctx_serde(ctx, codec)?;
+                (WireResult::Ok(handle), Some(guard))
+            }
+            Err(err) => (WireResult::Err(err), None),
+        };
+        let encoded = encode_serde_portable(codec, &wire)?;
+        if let Some(guard) = guard {
+            guard.commit();
+        }
+        Ok(encoded)
+    }
+}
+
+impl<A, T> SerdeReturnEncoder<(A, crate::CordisStreamRx<T>)>
+where
+    A: Serialize,
+    T: Send + 'static + Serialize,
+{
+    pub fn encode_return(
+        &self,
+        ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        result: PluginResult<(A, crate::CordisStreamRx<T>)>,
+    ) -> PluginResult<AbiBytes> {
+        let (wire, guard) = match result {
+            Ok((meta, rx)) => {
+                let (handle, guard) = rx.into_abi_guarded_with_ctx_serde(ctx, codec)?;
+                (WireResult::Ok((meta, handle)), Some(guard))
+            }
+            Err(err) => (WireResult::Err(err), None),
+        };
+        let encoded = encode_serde_portable(codec, &wire)?;
+        if let Some(guard) = guard {
+            guard.commit();
+        }
+        Ok(encoded)
+    }
+}
+
+impl<T, B> SerdeReturnEncoder<(crate::CordisStreamRx<T>, B)>
+where
+    T: Send + 'static + Serialize,
+    B: Serialize,
+{
+    pub fn encode_return(
+        &self,
+        ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        result: PluginResult<(crate::CordisStreamRx<T>, B)>,
+    ) -> PluginResult<AbiBytes> {
+        let (wire, guard) = match result {
+            Ok((rx, meta)) => {
+                let (handle, guard) = rx.into_abi_guarded_with_ctx_serde(ctx, codec)?;
+                (WireResult::Ok((handle, meta)), Some(guard))
+            }
+            Err(err) => (WireResult::Err(err), None),
+        };
+        let encoded = encode_serde_portable(codec, &wire)?;
+        if let Some(guard) = guard {
+            guard.commit();
+        }
+        Ok(encoded)
+    }
+}
+
+/// Fallback trait for [`SerdeReturnEncoder`] covering all ordinary `serde` types.
+#[doc(hidden)]
+pub trait SerdeReturnEncoderFallback<T> {
+    fn encode_return(
+        &self,
+        ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        result: PluginResult<T>,
+    ) -> PluginResult<AbiBytes>;
+}
+
+impl<T> SerdeReturnEncoderFallback<T> for &SerdeReturnEncoder<T>
+where
+    T: Serialize,
+{
+    fn encode_return(
+        &self,
+        _ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        result: PluginResult<T>,
+    ) -> PluginResult<AbiBytes> {
+        let wire: WireResult<T, PluginError> = match result {
+            Ok(v) => WireResult::Ok(v),
+            Err(e) => WireResult::Err(e),
+        };
+        encode_serde_portable(codec, &wire)
+    }
+}
+
+/// Autoref-specialized pure-`serde` return-value decoder used by
+/// `#[cordis_service(portable, serde)]` client proxies.
+#[doc(hidden)]
+pub struct SerdeReturnDecoder<T>(core::marker::PhantomData<fn() -> T>);
+
+impl<T> SerdeReturnDecoder<T> {
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(core::marker::PhantomData)
+    }
+}
+
+impl<T> Default for SerdeReturnDecoder<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Send + 'static> SerdeReturnDecoder<crate::CordisStreamRx<T>> {
+    pub fn decode_return(
+        &self,
+        ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        bytes: &AbiBytes,
+    ) -> PluginResult<WireResult<crate::CordisStreamRx<T>, PluginError>> {
+        match decode_serde_portable::<WireResult<crate::AbiStreamRxHandle, PluginError>>(
+            codec,
+            bytes.as_slice(),
+        )? {
+            WireResult::Ok(handle) => {
+                let ctx = ctx.ok_or_else(|| {
+                    PluginError::with_status(
+                        AbiStatusCode::Unavailable,
+                        "cannot materialize CordisStreamRx without an active Context on PortableTransport",
+                    )
+                })?;
+                let rx =
+                    <crate::CordisStreamRx<T> as crate::CordisFfiTransfer>::from_abi(handle, ctx)?;
+                Ok(WireResult::Ok(rx))
+            }
+            WireResult::Err(err) => Ok(WireResult::Err(err)),
+        }
+    }
+}
+
+impl<A, T> SerdeReturnDecoder<(A, crate::CordisStreamRx<T>)>
+where
+    A: serde::de::DeserializeOwned,
+    T: Send + 'static,
+{
+    pub fn decode_return(
+        &self,
+        ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        bytes: &AbiBytes,
+    ) -> PluginResult<WireResult<(A, crate::CordisStreamRx<T>), PluginError>> {
+        match decode_serde_portable::<WireResult<(A, crate::AbiStreamRxHandle), PluginError>>(
+            codec,
+            bytes.as_slice(),
+        )? {
+            WireResult::Ok((meta, handle)) => {
+                let ctx = ctx.ok_or_else(|| {
+                    PluginError::with_status(
+                        AbiStatusCode::Unavailable,
+                        "cannot materialize CordisStreamRx without an active Context on PortableTransport",
+                    )
+                })?;
+                let rx =
+                    <crate::CordisStreamRx<T> as crate::CordisFfiTransfer>::from_abi(handle, ctx)?;
+                Ok(WireResult::Ok((meta, rx)))
+            }
+            WireResult::Err(err) => Ok(WireResult::Err(err)),
+        }
+    }
+}
+
+impl<T, B> SerdeReturnDecoder<(crate::CordisStreamRx<T>, B)>
+where
+    T: Send + 'static,
+    B: serde::de::DeserializeOwned,
+{
+    pub fn decode_return(
+        &self,
+        ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        bytes: &AbiBytes,
+    ) -> PluginResult<WireResult<(crate::CordisStreamRx<T>, B), PluginError>> {
+        match decode_serde_portable::<WireResult<(crate::AbiStreamRxHandle, B), PluginError>>(
+            codec,
+            bytes.as_slice(),
+        )? {
+            WireResult::Ok((handle, meta)) => {
+                let ctx = ctx.ok_or_else(|| {
+                    PluginError::with_status(
+                        AbiStatusCode::Unavailable,
+                        "cannot materialize CordisStreamRx without an active Context on PortableTransport",
+                    )
+                })?;
+                let rx =
+                    <crate::CordisStreamRx<T> as crate::CordisFfiTransfer>::from_abi(handle, ctx)?;
+                Ok(WireResult::Ok((rx, meta)))
+            }
+            WireResult::Err(err) => Ok(WireResult::Err(err)),
+        }
+    }
+}
+
+/// Fallback trait for [`SerdeReturnDecoder`] covering all ordinary `serde` types.
+#[doc(hidden)]
+pub trait SerdeReturnDecoderFallback<T> {
+    fn decode_return(
+        &self,
+        ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        bytes: &AbiBytes,
+    ) -> PluginResult<WireResult<T, PluginError>>;
+}
+
+impl<T> SerdeReturnDecoderFallback<T> for &SerdeReturnDecoder<T>
+where
+    T: serde::de::DeserializeOwned,
+{
+    fn decode_return(
+        &self,
+        _ctx: Option<&crate::Context>,
+        codec: WireCodec,
+        bytes: &AbiBytes,
+    ) -> PluginResult<WireResult<T, PluginError>> {
+        decode_serde_portable::<WireResult<T, PluginError>>(codec, bytes.as_slice())
     }
 }
 

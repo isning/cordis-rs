@@ -482,7 +482,6 @@ async fn service_publication_handle_set_republishes_through_native_bridge() {
 #[test]
 fn unbridged_direct_publication_and_static_bridged_stream_fail_closed_table() {
     use cordis_plugin_abi::v1::{AbiStatusCode, WireCodec};
-    use cordis_plugin_sdk::WasmExecutor;
     use cordis_plugin_sdk::ffi_transfer::{AbiStreamRxHandle, CordisFfiTransfer};
     use cordis_plugin_sdk::stream::CordisStreamRx;
     use core::num::NonZeroU32;
@@ -526,12 +525,19 @@ fn unbridged_direct_publication_and_static_bridged_stream_fail_closed_table() {
         )
         .expect("materialize StaticBridged stream rx")
     };
-    let exec = WasmExecutor::new();
+    fn block_on_ready<F: core::future::Future>(fut: F) -> F::Output {
+        let mut fut = core::pin::pin!(fut);
+        let mut cx = core::task::Context::from_waker(std::task::Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            core::task::Poll::Ready(out) => out,
+            core::task::Poll::Pending => panic!("unexpected Poll::Pending"),
+        }
+    }
     assert_eq!(
-        exec.block_on(make_rx().recv()).unwrap().unwrap_err().status,
+        block_on_ready(make_rx().recv()).unwrap_err().status,
         AbiStatusCode::Unavailable as u32
     );
-    let Err(arch_err) = exec.block_on(make_rx().recv_archived()).unwrap() else {
+    let Err(arch_err) = block_on_ready(make_rx().recv_archived()) else {
         panic!("recv_archived fails without bridge");
     };
     assert_eq!(arch_err.status, AbiStatusCode::Unavailable as u32);

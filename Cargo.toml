@@ -4,6 +4,7 @@ members = [
     "crates/cordis",
     "crates/cordis-core",
     "crates/cordis-executor",
+    "crates/cordis-wit-bindings",
     "crates/cordis-plugin-abi",
     "crates/cordis-plugin-macros",
     "crates/cordis-plugin-sdk",
@@ -55,6 +56,7 @@ repository = "https://github.com/dshbox/cordis-rs"
 [workspace.dependencies]
 cordis-core = { path = "crates/cordis-core", version = "0.6.1" }
 cordis-executor = { path = "crates/cordis-executor", version = "0.6.1" }
+cordis-wit-bindings = { path = "crates/cordis-wit-bindings", version = "0.6.1" }
 cordis-plugin-sdk = { path = "crates/cordis-plugin-sdk", version = "0.6.1" }
 cordis-plugin-abi = { path = "crates/cordis-plugin-abi", version = "0.6.1" }
 cordis-plugin-macros = { path = "crates/cordis-plugin-macros", version = "0.6.1" }

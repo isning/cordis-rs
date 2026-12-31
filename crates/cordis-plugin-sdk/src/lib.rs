@@ -20,7 +20,9 @@ pub mod ffi_transfer;
 pub mod permissions;
 pub mod portable_codec;
 pub mod stream;
+#[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
 pub mod wasm_host;
+#[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
 pub mod wit_guest;
 
 /// Heap-allocated `Send` future type alias used across SDK traits and macros.
@@ -35,7 +37,9 @@ pub use context::{
     Context, CordisService, DynamicServiceHandle, EventSubscription, PortableNext, ScopeHandle,
     ServicePublicationHandle, ServiceRealmHandle, TaskHandle,
 };
-pub use entry::{CordisPluginEntry, WasmGuestPlugin};
+pub use entry::CordisPluginEntry;
+#[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
+pub use entry::WasmGuestPlugin;
 pub use error::{ConfigError, EventError, PluginError, PluginResult, ServiceError};
 pub use event::{Event, ListenerOptions, QueryOutcome, Routing, select_event_codec};
 pub use ffi_transfer::{AbiSlice, AbiStreamRxHandle, CordisFfiTransfer, ServiceReturn};
@@ -48,9 +52,11 @@ pub use permissions::{
 };
 pub use portable_codec::{
     AbiBytesWriter, AlignedBytes, PortableDispatch, PortableRkyvSerializer, PortableTransport,
-    PortableTransportExt, WireResult, decode_archived, decode_portable, encode_portable,
+    PortableTransportExt, WireResult, decode_archived, decode_portable, decode_serde_portable,
+    encode_portable, encode_serde_portable,
 };
 pub use stream::{CordisStreamRx, CordisStreamTx, DisarmEffectOnDrop};
+#[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
 pub use wasm_host::{
     MAX_WASM_GUEST_CALLBACKS, OpaqueSlotLease, TypedHandleSlab, WasmCloseReason,
     WasmContextResource, WasmEventRole, WasmExecutor, WasmHostOps, WasmListenerFlags,
@@ -107,7 +113,8 @@ pub mod __private {
     pub use crate::permissions::with_optional_context_caller;
     pub use crate::portable_codec::{
         PortableReturnDecoder, PortableReturnDecoderFallback, PortableReturnEncoder,
-        PortableReturnEncoderFallback,
+        PortableReturnEncoderFallback, SerdeReturnDecoder, SerdeReturnDecoderFallback,
+        SerdeReturnEncoder, SerdeReturnEncoderFallback,
     };
     #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
     pub use cordis_core;
@@ -236,7 +243,7 @@ pub mod prelude {
         LogLevel, PluginConfig, PluginError, PluginResult, PortableNext, QueryOutcome, Routing,
         ScopeHandle, ServiceError, ServicePublicationHandle, ServiceRealmHandle, ServiceReturn,
         TaskHandle, WireCodec, cordis_data, cordis_plugin, cordis_require_permission,
-        cordis_service, export_plugin,
+        cordis_service, decode_serde_portable, encode_serde_portable, export_plugin,
     };
 
     #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]

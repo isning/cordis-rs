@@ -46,7 +46,7 @@ PY
 commands=(
   "RUSTUP_TOOLCHAIN=$miri_toolchain cargo miri test --locked ${offline_args[*]} -p cordis-plugin-abi --lib --no-default-features -- --skip tests::native_tests::abi_future_contains_poll_and_double_drop_panics"
   "MIRIFLAGS=\"$MIRIFLAGS -Zmiri-ignore-leaks\" RUSTUP_TOOLCHAIN=$miri_toolchain cargo miri test --locked ${offline_args[*]} -p cordis-plugin-abi --lib --no-default-features -- tests::native_tests::abi_future_contains_poll_and_double_drop_panics --exact"
-  "RUSTUP_TOOLCHAIN=$miri_toolchain cargo miri test --locked ${offline_args[*]} -p cordis-plugin-sdk --lib"
+  "RUSTUP_TOOLCHAIN=$miri_toolchain cargo miri test --locked ${offline_args[*]} -p cordis-plugin-sdk --lib --features wasm-guest-sim"
 )
 if [ "$has_embedded_bun_core" = "1" ]; then
   commands+=(
@@ -91,7 +91,7 @@ RUSTUP_TOOLCHAIN="$miri_toolchain" cargo miri test --locked "${offline_args[@]}"
   -- tests::native_tests::abi_future_contains_poll_and_double_drop_panics --exact
 
 RUSTUP_TOOLCHAIN="$miri_toolchain" cargo miri test --locked "${offline_args[@]}" \
-  -p cordis-plugin-sdk --lib
+  -p cordis-plugin-sdk --lib --features wasm-guest-sim
 
 if [ "$has_embedded_bun_core" = "1" ]; then
   RUSTUP_TOOLCHAIN="$miri_toolchain" cargo miri test --locked "${offline_args[@]}" \

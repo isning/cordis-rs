@@ -43,8 +43,9 @@ pub fn with_optional_context_caller<'a, F: Future + Send + 'a>(
     ctx: Option<&crate::context::Context>,
     future: F,
 ) -> impl Future<Output = F::Output> + Send + 'a {
-    let resolved = ctx
-        .and_then(crate::context::Context::capture_caller_context)
-        .or_else(current_caller_context);
+    let resolved = match ctx {
+        Some(c) => c.capture_caller_context(),
+        None => current_caller_context(),
+    };
     with_optional_caller_context(resolved, future)
 }

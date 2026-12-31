@@ -1,17 +1,24 @@
 //! Unified plugin entrypoint trait ([`CordisPluginEntry`]), Wasm guest adapter
 //! ([`WasmGuestPlugin`]), and single `export_plugin!(MyPlugin);` macro (`AP-23`).
 
+#[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
 use core::marker::PhantomData;
+#[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
 use std::sync::Arc;
 
 use cordis_plugin_abi::bytes::AbiBytes;
-use cordis_plugin_abi::v1::{AbiStatusCode, BoundaryLimits, WireCodec};
+use cordis_plugin_abi::v1::AbiStatusCode;
+#[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
+use cordis_plugin_abi::v1::{BoundaryLimits, WireCodec};
 use serde::de::DeserializeOwned;
 
 use crate::BoxFuture;
 use crate::config::PluginConfig;
 use crate::context::Context;
-use crate::error::{ConfigError, PluginError, PluginResult};
+#[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
+use crate::error::PluginError;
+use crate::error::{ConfigError, PluginResult};
+#[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
 use crate::wasm_host::{
     WasmCloseReason, WasmContextResource, WasmExecutor, WasmPluginDescriptor, WasmPluginRuntime,
     WasmPortableServiceEntry,
@@ -206,6 +213,7 @@ where
 // Wasm Component guest adapter (target-agnostic so testable natively too)
 // ---------------------------------------------------------------------------
 
+#[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GuestLifecycleState {
     Uninitialized,
@@ -216,18 +224,21 @@ enum GuestLifecycleState {
 /// Guest-side adapter turning any [`CordisPluginEntry`] into a Wasm Component
 /// guest lifecycle controller (`cordis:plugin@0.4.0`) backed by
 /// [`WasmPluginRuntime`] and [`WasmExecutor`].
+#[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
 pub struct WasmGuestPlugin<P: CordisPluginEntry> {
     runtime: Arc<WasmPluginRuntime>,
     lifecycle: crate::sync_lock::FastMutex<GuestLifecycleState>,
     _marker: PhantomData<fn() -> P>,
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
 impl<P: CordisPluginEntry> Default for WasmGuestPlugin<P> {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
 impl<P: CordisPluginEntry> WasmGuestPlugin<P> {
     /// Creates a new [`WasmGuestPlugin`] adapter.
     #[must_use]

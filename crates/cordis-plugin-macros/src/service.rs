@@ -328,6 +328,8 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
         expr
     };
 
+    let is_pure_serde_portable = is_pure_serde_portable(args.portable, &args.codecs);
+
     // Object-safe erased trait for local Rust implementation.
     let lt_a: syn::Lifetime = syn::parse_quote!('a);
     let erased_methods = methods.iter().map(|m| {
@@ -392,10 +394,23 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
 
         if m.is_async {
             let portable_arm = if args.portable {
+                let (invoke_fn, ret_decoder_fallback, ret_decoder) = if is_pure_serde_portable {
+                    (
+                        quote! { invoke_async_with_serde_codecs },
+                        quote! { SerdeReturnDecoderFallback },
+                        quote! { SerdeReturnDecoder },
+                    )
+                } else {
+                    (
+                        quote! { invoke_async_with_codecs },
+                        quote! { PortableReturnDecoderFallback },
+                        quote! { PortableReturnDecoder },
+                    )
+                };
                 quote! {
                     __Backend::Portable(__cordis_transport) => {
                         let __cordis_req_tuple = (#(#arg_idents,)*);
-                        let __cordis_resp_bytes = #sdk::portable_codec::PortableTransportExt::invoke_async_with_codecs(
+                        let __cordis_resp_bytes = #sdk::portable_codec::PortableTransportExt::#invoke_fn(
                             ::core::convert::AsRef::as_ref(__cordis_transport),
                             Self::SERVICE_NAME,
                             Self::CONTRACT_FINGERPRINT,
@@ -406,9 +421,9 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                         .await;
                         match __cordis_resp_bytes {
                             ::core::result::Result::Ok((__cordis_codec, __cordis_bytes)) => {
-                                use #sdk::__private::PortableReturnDecoderFallback as _;
+                                use #sdk::__private::#ret_decoder_fallback as _;
                                 let __cordis_ctx = __cordis_transport.host_context();
-                                match (&#sdk::__private::PortableReturnDecoder::<
+                                match (&#sdk::__private::#ret_decoder::<
                                     <#ret_type as #sdk::ServiceReturn>::Ok,
                                 >::new())
                                 .decode_return(__cordis_ctx.as_ref(), __cordis_codec, &__cordis_bytes)
@@ -477,17 +492,32 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             let pos_idents: Vec<syn::Ident> = (0..arg_types.len())
                 .map(|i| format_ident!("__cordis_p{i}"))
                 .collect();
+            let decode_expr = if is_pure_serde_portable {
+                quote! { #sdk::portable_codec::decode_serde_portable(codec, payload.as_slice())? }
+            } else {
+                quote! { #sdk::portable_codec::decode_portable(codec, &payload)? }
+            };
+            let (ret_encoder_fallback, ret_encoder) = if is_pure_serde_portable {
+                (
+                    quote! { SerdeReturnEncoderFallback },
+                    quote! { SerdeReturnEncoder },
+                )
+            } else {
+                (
+                    quote! { PortableReturnEncoderFallback },
+                    quote! { PortableReturnEncoder },
+                )
+            };
             quote! {
                 #method_name_str => {
-                    let (#(#pos_idents,)*): (#(#arg_types,)*) =
-                        #sdk::portable_codec::decode_portable(codec, &payload)?;
+                    let (#(#pos_idents,)*): (#(#arg_types,)*) = #decode_expr;
                     let __cordis_raw = #sdk::__private::with_optional_context_caller(
                         __cordis_ctx.as_ref(),
                         inner.#ident(#(#pos_idents),*),
                     )
                     .await;
-                    use #sdk::__private::PortableReturnEncoderFallback as _;
-                    (&#sdk::__private::PortableReturnEncoder::<
+                    use #sdk::__private::#ret_encoder_fallback as _;
+                    (&#sdk::__private::#ret_encoder::<
                         <#ret_type as #sdk::ServiceReturn>::Ok,
                     >::new())
                     .encode_return(
@@ -728,4 +758,40 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     };
 
     final_tokens.into()
+}
+
+fn is_pure_serde_portable(portable: bool, codecs: &[LitStr]) -> bool {
+    portable && !codecs.is_empty() && !codecs.iter().any(|c| c.value() == "rkyv")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_pure_serde_portable;
+    use proc_macro2::Span;
+    use syn::LitStr;
+
+    fn lits(items: &[&str]) -> Vec<LitStr> {
+        items
+            .iter()
+            .map(|s| LitStr::new(s, Span::call_site()))
+            .collect()
+    }
+
+    #[test]
+    fn pure_serde_detection_truth_table() {
+        assert!(!is_pure_serde_portable(false, &[]));
+        assert!(!is_pure_serde_portable(false, &lits(&["json"])));
+        assert!(!is_pure_serde_portable(true, &[]));
+        assert!(!is_pure_serde_portable(true, &lits(&["rkyv"])));
+        assert!(!is_pure_serde_portable(
+            true,
+            &lits(&["json", "cbor", "rkyv"])
+        ));
+        assert!(is_pure_serde_portable(true, &lits(&["json"])));
+        assert!(is_pure_serde_portable(true, &lits(&["json", "cbor"])));
+        assert!(is_pure_serde_portable(
+            true,
+            &lits(&["json", "cbor", "postcard"])
+        ));
+    }
 }

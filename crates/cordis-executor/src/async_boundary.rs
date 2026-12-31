@@ -346,19 +346,42 @@ impl<T> Drop for HostDrivenFuture<T> {
 static NEXT_SCOPE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 tokio::task_local! {
-    static ACTIVE_SCOPE_IDS: InlineStack<u64, 8>;
+    static ACTIVE_SCOPE_IDS: (InlineStack<u64, 8>, Arc<std::sync::atomic::AtomicU64>);
 }
 
 fn current_task_scope_depth(scope_id: u64) -> usize {
     ACTIVE_SCOPE_IDS
-        .try_with(|ids| ids.count_matching(|&id| id == scope_id))
+        .try_with(|(ids, _)| ids.count_matching(|&id| id == scope_id))
         .unwrap_or(0)
 }
 
+fn mark_current_task_self_draining(scope_id: u64) {
+    let _ = ACTIVE_SCOPE_IDS.try_with(|(ids, draining_id)| {
+        if ids.count_matching(|&id| id == scope_id) > 0 {
+            draining_id.store(scope_id, std::sync::atomic::Ordering::Release);
+        }
+    });
+}
+
+fn is_current_task_self_draining(scope_id: u64) -> bool {
+    ACTIVE_SCOPE_IDS
+        .try_with(|(_, draining_id)| {
+            draining_id.load(std::sync::atomic::Ordering::Acquire) == scope_id
+        })
+        .unwrap_or(false)
+}
+
 async fn with_active_scope<F: Future>(scope_id: u64, future: F) -> F::Output {
-    let mut ids = ACTIVE_SCOPE_IDS.try_with(Clone::clone).unwrap_or_default();
+    let (mut ids, draining_id) = ACTIVE_SCOPE_IDS
+        .try_with(|(ids, d)| (ids.clone(), Arc::clone(d)))
+        .unwrap_or_else(|_| {
+            (
+                InlineStack::default(),
+                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            )
+        });
     ids.push(scope_id);
-    ACTIVE_SCOPE_IDS.scope(ids, future).await
+    ACTIVE_SCOPE_IDS.scope((ids, draining_id), future).await
 }
 
 #[derive(Debug, Default)]
@@ -399,6 +422,7 @@ impl ScopeInner {
     }
 
     async fn close_and_drain(&self) {
+        mark_current_task_self_draining(self.id);
         {
             let mut state = self.state.lock();
             state.closing = true;
@@ -587,20 +611,30 @@ where
     F: Future<Output = Result<T, BoundaryError>>,
 {
     let safe_future = PanicSafeFuture::new(phase, future);
+    tokio::pin!(safe_future);
     let cancelled = inner.cancel_notify.notified();
     tokio::pin!(cancelled);
     cancelled.as_mut().enable();
-    if inner.state.lock().closing {
+    if inner.state.lock().closing && !is_current_task_self_draining(inner.id) {
         return Err(BoundaryError::Cancelled);
     }
-    tokio::select! {
-        biased;
-        _ = &mut cancelled => Err(BoundaryError::Cancelled),
-        polled = safe_future => match polled {
-            Ok(inner_result) => inner_result,
-            Err(boundary_err) => Err(boundary_err),
-        },
-    }
+    std::future::poll_fn(|cx| {
+        if !is_current_task_self_draining(inner.id) && cancelled.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(BoundaryError::Cancelled));
+        }
+        match safe_future.as_mut().poll(cx) {
+            Poll::Ready(Ok(inner_result)) => Poll::Ready(inner_result),
+            Poll::Ready(Err(boundary_err)) => Poll::Ready(Err(boundary_err)),
+            Poll::Pending => {
+                if !is_current_task_self_draining(inner.id) && inner.state.lock().closing {
+                    Poll::Ready(Err(BoundaryError::Cancelled))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    })
+    .await
 }
 
 #[cfg(test)]

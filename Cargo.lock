@@ -1149,6 +1149,7 @@ dependencies = [
  "cordis-permissions",
  "cordis-plugin-abi",
  "cordis-plugin-sdk",
+ "cordis-wit-bindings",
  "libc",
  "libloading 0.8.9",
  "object 0.36.7",
@@ -1334,6 +1335,14 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "trybuild",
+]
+
+[[package]]
+name = "cordis-wit-bindings"
+version = "0.6.1"
+dependencies = [
+ "cordis-plugin-abi",
+ "wasmtime",
 ]
 
 [[package]]

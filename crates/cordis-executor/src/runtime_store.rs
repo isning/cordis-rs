@@ -204,8 +204,8 @@ impl PreloadedCache {
             self.next_sweep_len = self
                 .entries
                 .len()
-                .max(Self::INITIAL_SWEEP_LEN)
-                .saturating_mul(2);
+                .saturating_mul(2)
+                .max(Self::INITIAL_SWEEP_LEN);
         }
         self.entries.insert(key, weak);
     }
