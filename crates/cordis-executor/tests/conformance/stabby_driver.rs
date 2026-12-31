@@ -9,10 +9,8 @@ mod stabby_driver_events;
 #[path = "stabby_driver_streams_isolation.rs"]
 mod stabby_driver_streams_isolation;
 
-use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::ffi::c_void;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -56,40 +54,10 @@ impl StabbyV4Driver {
     }
 }
 
-pub(super) fn build_stabby_fixture(dir_name: &str, crate_stem: &str) -> PathBuf {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("fixtures")
-        .join(dir_name)
-        .join("Cargo.toml");
-    let target_root = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .or_else(|| option_env!("CARGO_TARGET_TMPDIR").map(PathBuf::from))
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/stabby-fixtures")
-        });
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = Command::new(cargo)
-        .args(["build", "--offline", "--locked", "--manifest-path"])
-        .arg(&manifest)
-        .arg("--target-dir")
-        .arg(&target_root)
-        .status()
-        .expect("invoke cargo build for stabby fixture");
-    assert!(
-        status.success(),
-        "building stabby fixture `{dir_name}` failed"
-    );
+pub(super) fn build_stabby_fixture(_dir_name: &str, crate_stem: &str) -> PathBuf {
+    use crate::fixtures;
 
-    let mut target_dir = target_root;
-    if let Some(build_target) = std::env::var_os("CARGO_BUILD_TARGET")
-        && !build_target.is_empty()
-    {
-        target_dir.push(build_target);
-    }
-    target_dir.push("debug");
-    let path = target_dir.join(format!("{DLL_PREFIX}{crate_stem}{DLL_SUFFIX}"));
-    assert!(path.exists(), "expected cdylib at {}", path.display());
-    path
+    fixtures::fixture_dylib_path(crate_stem)
 }
 
 pub(super) fn lifecycle_so_path() -> PathBuf {

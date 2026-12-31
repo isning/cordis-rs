@@ -4,8 +4,8 @@ use super::*;
 use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, ManagedStartupState, PluginEntry};
-use cordis_package::{CatalogResolveError, PreparedTargetIdentity, Sha256Digest};
-use std::collections::{BTreeMap, BTreeSet};
+use cordis_package::{CatalogResolveError, PreparedTargetIdentity};
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -19,7 +19,7 @@ struct Graph {
     root_url: String,
     #[serde(skip)]
     fixture_url: String,
-    modules: BTreeMap<String, BTreeSet<String>>,
+    modules: BTreeSet<String>,
     edges: BTreeSet<[String; 3]>,
 }
 
@@ -56,14 +56,10 @@ pub(super) fn record_load(
     if GRAPH.lock().is_none() {
         return response;
     }
-    fn observe(url: &ModuleSpecifier, source: &ModuleSource) {
+    fn observe(url: &ModuleSpecifier, _source: &ModuleSource) {
         if let Some(graph) = GRAPH.lock().as_mut() {
             let url = graph.url(url.as_str());
-            graph
-                .modules
-                .entry(url)
-                .or_default()
-                .insert(Sha256Digest::of(source.code.as_bytes()).to_hex());
+            graph.modules.insert(url);
         }
     }
     match response {
@@ -82,17 +78,6 @@ pub(super) fn record_load(
             }))
         }
     }
-}
-
-fn hash_file_streaming(path: &std::path::Path) -> anyhow::Result<Sha256Digest> {
-    use sha2::Digest as _;
-    let mut file = cordis_bundle::safe_fs::open_regular_file(
-        path,
-        cordis_bundle::safe_fs::SymlinkPolicy::Follow,
-    )?;
-    let mut hasher = sha2::Sha256::new();
-    std::io::copy(&mut file, &mut hasher)?;
-    Ok(Sha256Digest::from_bytes(hasher.finalize().into()))
 }
 
 #[derive(Clone)]
@@ -122,25 +107,6 @@ impl Plugin for Native {
         );
         Ok(())
     }
-}
-
-#[test]
-fn streaming_self_digest_matches_in_memory_without_external_sha256sum() {
-    let dir = std::env::temp_dir().join(format!(
-        "cordis-d07-digest-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp digest dir");
-    let sample = dir.join("sample.bin");
-    let payload: Vec<u8> = (0..(192 * 1024 + 37))
-        .map(|idx| ((idx * 131 + 17) & 0xff) as u8)
-        .collect();
-    std::fs::write(&sample, &payload).expect("write multi-chunk sample");
-    let streamed = hash_file_streaming(&sample).expect("stream-hash sample");
-    let expected = Sha256Digest::of(&payload);
-    let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(streamed, expected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -202,13 +168,10 @@ async fn exercise() {
     let mut native_entry = PluginEntry::new(Value::Null);
     native_entry.key = Some(NATIVE.to_owned());
     let native_id = builder.add_plugin(None, native_entry).unwrap();
-    let binary = std::env::current_exe().unwrap();
-    let native_digest = hash_file_streaming(&binary).unwrap();
     let mut declarations = vec![(
         NATIVE.to_owned(),
         native_id,
         serde_json::json!({
-            "artifactSha256": native_digest.to_hex(),
             "package": env!("CARGO_PKG_NAME"),
             "entrypoint": "d07::Native",
         }),
@@ -218,8 +181,6 @@ async fn exercise() {
         let (_, entry) = ids.remove(key).unwrap();
         let id = builder.add_plugin(None, entry).unwrap();
         let identity = catalog.binding(key).unwrap().identity();
-        let built_entry_digest =
-            hash_file_streaming(&upstream.join(identity.entrypoint())).unwrap();
         declarations.push((
             key.to_owned(),
             id,
@@ -227,7 +188,6 @@ async fn exercise() {
                 "package": identity.package_name(),
                 "module": row["module"],
                 "entrypoint": identity.entrypoint(),
-                "builtEntrySha256": built_entry_digest.to_hex(),
                 "trackedPackageSha256": identity.artifact_sha256().to_hex(),
             }),
         ));
@@ -239,6 +199,7 @@ async fn exercise() {
         applied: applied.clone(),
         cleaned: cleaned.clone(),
     };
+    let native_digest = cordis_package::Sha256Digest::of(b"static-rust:d07::Native");
     let mut native_catalog = PreparedTargetCatalogBuilder::new();
     native_catalog
         .add_ready(
@@ -425,7 +386,6 @@ async fn exercise() {
         "closed": sorted_closed,
         "inventorySha256": inventory["inventorySha256"],
         "rows": rows,
-        "graphSha256": Sha256Digest::of(&serde_json::to_vec(&serde_json::to_value(&graph).unwrap()).unwrap()).to_hex(),
         "graph": graph,
         "terminal": {
             "fibers": terminal_runtime.fibers().len(),

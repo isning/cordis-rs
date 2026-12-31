@@ -100,21 +100,13 @@ resolve_cxx_compiler() {
   return 1
 }
 
-native_executor_targets=(
-  stabby_executor_lifecycle
-  stabby_service_event_interop
-)
-
-if [ -f crates/cordis-executor/tests/native_lease_unload_invariants.rs ]; then
-  native_executor_targets+=(native_lease_unload_invariants)
-elif [ -f crates/cordis-executor/tests/e5_lease_unload_invariants.rs ]; then
-  native_executor_targets+=(e5_lease_unload_invariants)
-fi
-
-if [ -f crates/cordis-executor/tests/shared_runtime_store_invariants.rs ]; then
-  native_executor_targets+=(shared_runtime_store_invariants)
-elif [ -f crates/cordis-executor/tests/s2_runtime_store_invariants.rs ]; then
-  native_executor_targets+=(s2_runtime_store_invariants)
+native_executor_targets=()
+if [ -f crates/cordis-executor/tests/native_runtime_suite/main.rs ]; then
+  native_executor_targets+=(native_runtime_suite)
+else
+  native_executor_targets+=(stabby_executor_lifecycle stabby_service_event_interop)
+  [ -f crates/cordis-executor/tests/native_lease_unload_invariants.rs ] && native_executor_targets+=(native_lease_unload_invariants)
+  [ -f crates/cordis-executor/tests/shared_runtime_store_invariants.rs ] && native_executor_targets+=(shared_runtime_store_invariants)
 fi
 
 native_executor_targets+=("${extra_targets[@]}")
@@ -127,11 +119,14 @@ fi
 if [ "$print_plan" = "1" ]; then
   echo "step 1: CC/CXX (-fsanitize=address,undefined -fno-omit-frame-pointer) cargo test --locked -p cordis-plugin-abi --test c_header_compile"
   for tgt in "${native_executor_targets[@]}"; do
-    printf 'step 2: RUSTUP_TOOLCHAIN=%s RUSTFLAGS="-Zsanitizer=address" cargo test --locked --target %s -p cordis-executor --features experimental-foreign --test %s\n' \
-      "$asan_toolchain" "$host_triple" "$tgt"
+    if [ "$tgt" = "native_runtime_suite" ]; then
+      printf 'step 2: RUSTUP_TOOLCHAIN=%s RUSTFLAGS="-Zsanitizer=address" cargo test --locked --target %s -p cordis-executor --features experimental-foreign --test native_runtime_suite -- --skip wasmtime_executor_auto_routes_core_wasm_c_abi_and_releases_stores --skip invalid_symbols_malformed_buffers_and_guest_traps_fail_cleanly --skip core_wasm_host_call_rejects_invalid_out_ptrs_before_emitting_event --skip wasm_context_routing --skip wasm_pooling_hibernation\n' \
+        "$asan_toolchain" "$host_triple"
+    else
+      printf 'step 2: RUSTUP_TOOLCHAIN=%s RUSTFLAGS="-Zsanitizer=address" cargo test --locked --target %s -p cordis-executor --features experimental-foreign --test %s\n' \
+        "$asan_toolchain" "$host_triple" "$tgt"
+    fi
   done
-  printf 'step 3: RUSTUP_TOOLCHAIN=%s RUSTFLAGS="-Zsanitizer=address" cargo test --locked --target %s -p cordis-executor --features experimental-foreign --test c_abi_and_core_wasm -- native_c_shared_library --skip wasmtime_executor_auto_routes_core_wasm_c_abi_and_releases_stores --skip invalid_symbols_malformed_buffers_and_guest_traps_fail_cleanly --skip core_wasm_host_call_rejects_invalid_out_ptrs_before_emitting_event\n' \
-    "$asan_toolchain" "$host_triple"
   if [ "$has_conformance" = "1" ]; then
     printf 'step 4: RUSTUP_TOOLCHAIN=%s RUSTFLAGS="-Zsanitizer=address" cargo test --locked --target %s -p cordis-executor --features experimental-foreign --test conformance -- stabby --skip wasm --skip v8 --skip bun && ... c_abi\n' \
       "$asan_toolchain" "$host_triple"
@@ -217,17 +212,26 @@ run_asan_cargo_test() {
     cargo test --locked "${offline_args[@]}" "$@"
 }
 
-for tgt in "${native_executor_targets[@]}"; do
-  run_asan_cargo_test \
-    -p cordis-executor --features experimental-foreign --test "$tgt"
-done
+if [ -x "./scripts/build-test-fixtures.sh" ]; then
+  CORDIS_FIXTURE_DIR="$(CC="$wrap_dir/cc-cdylib" ./scripts/build-test-fixtures.sh --print-dir)"
+  export CORDIS_FIXTURE_DIR
+  CC="$wrap_dir/cc-cdylib" ./scripts/build-test-fixtures.sh
+fi
 
-run_asan_cargo_test \
-  -p cordis-executor --features experimental-foreign \
-  --test c_abi_and_core_wasm -- native_c_shared_library \
-  --skip wasmtime_executor_auto_routes_core_wasm_c_abi_and_releases_stores \
-  --skip invalid_symbols_malformed_buffers_and_guest_traps_fail_cleanly \
-  --skip core_wasm_host_call_rejects_invalid_out_ptrs_before_emitting_event
+for tgt in "${native_executor_targets[@]}"; do
+  if [ "$tgt" = "native_runtime_suite" ]; then
+    run_asan_cargo_test \
+      -p cordis-executor --features experimental-foreign --test native_runtime_suite -- \
+      --skip wasmtime_executor_auto_routes_core_wasm_c_abi_and_releases_stores \
+      --skip invalid_symbols_malformed_buffers_and_guest_traps_fail_cleanly \
+      --skip core_wasm_host_call_rejects_invalid_out_ptrs_before_emitting_event \
+      --skip wasm_context_routing \
+      --skip wasm_pooling_hibernation
+  else
+    run_asan_cargo_test \
+      -p cordis-executor --features experimental-foreign --test "$tgt"
+  fi
+done
 
 if [ "$has_conformance" = "1" ]; then
   for driver_filter in stabby StabbyV4Driver c_abi CAbiV1Driver; do

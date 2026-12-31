@@ -24,6 +24,27 @@ members = [
     "examples/logging_exporters",
     "examples/chat_capstone",
 ]
+default-members = [
+    "crates/cordis",
+    "crates/cordis-core",
+    "crates/cordis-timer",
+    "crates/cordis-permissions-contract",
+    "crates/cordis-permissions",
+    "crates/cordis-bundle",
+    "crates/cordis-package",
+    "crates/cordis-plugin-abi",
+    "crates/cordis-plugin-macros",
+    "crates/cordis-plugin-sdk",
+    "crates/cordis-loader",
+    "crates/cordis-cli",
+    "examples/common",
+    "examples/hello_plugin",
+    "examples/gateway",
+    "examples/worker_daemon",
+    "examples/scopes_tenants",
+    "examples/logging_exporters",
+    "examples/chat_capstone",
+]
 
 [workspace.package]
 version = "0.6.1"
@@ -83,3 +104,15 @@ missing_docs = { level = "warn" }
 await_holding_lock = { level = "deny" }
 dbg_macro = { level = "deny" }
 todo = { level = "deny" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+
+[profile.test.package."*"]
+debug = false

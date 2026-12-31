@@ -43,7 +43,7 @@
       "profileId": "native-rust",
       "evidenceKind": "rust-contract",
       "ownerPath": "crates/cordis-executor/tests/portable_service.rs",
-      "testName": "t105_provider_drift_rejects_old_settlement",
+      "testName": "provider_drift_rejects_old_settlement",
       "expectedTrace": "semantic endpoint without private topology",
       "terminalOutcome": "callback occurrence joins provider generation",
       "status": "mapped-unverified",

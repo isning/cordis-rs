@@ -1802,6 +1802,14 @@ pub(crate) fn locate_bundle_file(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+#[path = "../../../tests/support/fixtures.rs"]
+mod fixtures;
+
+#[cfg(test)]
+#[path = "../../../tests/support/harness.rs"]
+mod harness;
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
@@ -1814,13 +1822,8 @@ mod tests {
     use crate::hot_reload::{HotReloadController, HotReloadPolicy};
     use crate::plan::PluginEntry;
 
-    struct RestoreCwd(PathBuf);
-
-    impl Drop for RestoreCwd {
-        fn drop(&mut self) {
-            let _ = std::env::set_current_dir(&self.0);
-        }
-    }
+    use super::{fixtures, harness};
+    use harness::cordis_test;
 
     fn sha256_prefixed(bytes: &[u8]) -> String {
         let mut h = Sha256::new();
@@ -1848,67 +1851,13 @@ mod tests {
     }
 
     fn compile_minimal_c_abi_lib(dir: &Path, stem: &str) -> PathBuf {
-        let c_src = r#"
-#include <stdint.h>
-#include <stddef.h>
-#include <stdlib.h>
-#ifdef _WIN32
-#define CORDIS_EXPORT __declspec(dllexport)
-#else
-#define CORDIS_EXPORT
-#endif
-CORDIS_EXPORT uint8_t *cordis_alloc(size_t size) { return (uint8_t *)malloc(size ? size : 1); }
-CORDIS_EXPORT void cordis_free(uint8_t *ptr, size_t size) { (void)size; free(ptr); }
-CORDIS_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg_ptr, size_t cfg_len) {
-    (void)raw_ctx; (void)cfg_ptr; (void)cfg_len;
-    return 0;
-}
-"#;
-        let src_path = dir.join(format!("{stem}.c"));
+        let src = fixtures::fixture_dylib_path("minimal_c_abi_noop");
         let lib_path = dir.join(format!(
             "{}{stem}{}",
             std::env::consts::DLL_PREFIX,
             std::env::consts::DLL_SUFFIX
         ));
-        std::fs::write(&src_path, c_src).expect("write C source");
-        let cc_env = std::env::var_os("CC");
-        let use_msvc = match cc_env.as_deref() {
-            Some(cc) => Path::new(cc)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    name.eq_ignore_ascii_case("cl")
-                        || name.eq_ignore_ascii_case("cl.exe")
-                        || name.eq_ignore_ascii_case("clang-cl")
-                        || name.eq_ignore_ascii_case("clang-cl.exe")
-                }),
-            None => cfg!(target_env = "msvc"),
-        };
-        let cc = cc_env.unwrap_or_else(|| if use_msvc { "cl.exe" } else { "cc" }.into());
-        let mut cmd = Command::new(&cc);
-        if use_msvc {
-            let obj_path = src_path.with_extension("obj");
-            if let Some(parent) = lib_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                cmd.current_dir(parent);
-            }
-            cmd.args(["/nologo", "/LD", "/O2"])
-                .arg(format!("/Fo:{}", obj_path.display()))
-                .arg(format!("/Fe:{}", lib_path.display()))
-                .arg(&src_path);
-        } else {
-            cmd.arg("-shared");
-            if !cfg!(windows) {
-                cmd.arg("-fPIC");
-            }
-            cmd.args(["-O2", "-o"]).arg(&lib_path).arg(&src_path);
-        }
-        let out = cmd.output().expect("invoke C compiler");
-        assert!(
-            out.status.success(),
-            "C compiler failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        std::fs::copy(&src, &lib_path).expect("copy prebuilt minimal_c_abi_noop fixture");
         lib_path
     }
 
@@ -1925,45 +1874,7 @@ CORDIS_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg_ptr,
             .collect()
     }
 
-    #[tokio::test]
-    async fn relative_cordis_bundle_json_parent_resolves_to_current_dir() {
-        let dir = tempfile::TempDir::new().expect("create tempdir");
-        let wasm_bytes = minimal_core_wasm();
-        let wasm_rel = "plugin.wasm";
-        std::fs::write(dir.path().join(wasm_rel), &wasm_bytes).expect("write wasm");
-
-        let manifest = serde_json::json!({
-            "bundle_schema": 1,
-            "plugin_id": "rel.bundle.demo",
-            "version": "1.0.0",
-            "host_compat": ">=0.6.0, <1.0.0",
-            "permissions": {
-                "schema_version": 1,
-                "defines": [],
-                "required": [],
-                "optional": []
-            },
-            "artifacts": [
-                {
-                    "target": "wasm",
-                    "abi": "core-wasm-v1",
-                    "triple": "wasm32-unknown-unknown",
-                    "entry": wasm_rel,
-                    "artifact_digest": sha256_prefixed(&wasm_bytes)
-                }
-            ]
-        });
-        std::fs::write(
-            dir.path().join("cordis.bundle.json"),
-            serde_json::to_vec_pretty(&manifest).expect("serialize manifest"),
-        )
-        .expect("write cordis.bundle.json");
-
-        let staging_dir = tempfile::TempDir::new().expect("create staging tempdir");
-        let orig_cwd = std::env::current_dir().expect("get cwd");
-        let _restore = RestoreCwd(orig_cwd);
-        std::env::set_current_dir(dir.path()).expect("set cwd to bundle dir");
-
+    async fn check_relative_cordis_bundle_json(staging_dir: &Path) {
         let rel_bundle = Path::new("cordis.bundle.json");
         assert_eq!(rel_bundle.parent(), Some(Path::new("")));
 
@@ -1979,18 +1890,81 @@ CORDIS_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg_ptr,
         drop(prepared);
 
         // 2. HotReloadController::mount must also resolve relative "cordis.bundle.json"
-        let controller = HotReloadController::new(
-            Context::new(),
-            staging_dir.path(),
-            HotReloadPolicy::default(),
-        )
-        .expect("create controller");
+        let controller =
+            HotReloadController::new(Context::new(), staging_dir, HotReloadPolicy::default())
+                .expect("create controller");
         let receipt = controller
             .mount("rel.bundle.demo", rel_bundle, serde_json::json!({}), vec![])
             .await
             .expect("mount relative cordis.bundle.json");
         assert_eq!(receipt.artifact_kind, ArtifactKind::CoreWasmModule);
         controller.shutdown_all().await.expect("shutdown_all");
+    }
+
+    cordis_test! {
+        async fn relative_cordis_bundle_json_parent_resolves_to_current_dir() {
+            const CHILD_ENV: &str = "CORDIS_SUBPROC_REL_BUNDLE";
+            const STAGING_ENV: &str = "CORDIS_SUBPROC_REL_BUNDLE_STAGING";
+            if std::env::var_os(CHILD_ENV).is_some() {
+                let staging_dir = PathBuf::from(
+                    std::env::var_os(STAGING_ENV).expect("staging dir env must be set"),
+                );
+                check_relative_cordis_bundle_json(&staging_dir).await;
+                return;
+            }
+
+            let dir = tempfile::TempDir::new().expect("create tempdir");
+            let wasm_bytes = minimal_core_wasm();
+            let wasm_rel = "plugin.wasm";
+            std::fs::write(dir.path().join(wasm_rel), &wasm_bytes).expect("write wasm");
+
+            let manifest = serde_json::json!({
+                "bundle_schema": 1,
+                "plugin_id": "rel.bundle.demo",
+                "version": "1.0.0",
+                "host_compat": ">=0.6.0, <1.0.0",
+                "permissions": {
+                    "schema_version": 1,
+                    "defines": [],
+                    "required": [],
+                    "optional": []
+                },
+                "artifacts": [
+                    {
+                        "target": "wasm",
+                        "abi": "core-wasm-v1",
+                        "triple": "wasm32-unknown-unknown",
+                        "entry": wasm_rel,
+                        "artifact_digest": sha256_prefixed(&wasm_bytes)
+                    }
+                ]
+            });
+            std::fs::write(
+                dir.path().join("cordis.bundle.json"),
+                serde_json::to_vec_pretty(&manifest).expect("serialize manifest"),
+            )
+            .expect("write cordis.bundle.json");
+
+            let staging_dir = tempfile::TempDir::new().expect("create staging tempdir");
+            let output = Command::new(std::env::current_exe().expect("current exe"))
+                .args([
+                    "--exact",
+                    "routing::tests::relative_cordis_bundle_json_parent_resolves_to_current_dir",
+                    "--nocapture",
+                ])
+                .current_dir(dir.path())
+                .env(CHILD_ENV, "1")
+                .env(STAGING_ENV, staging_dir.path())
+                .output()
+                .expect("spawn relative bundle subprocess");
+            assert!(
+                output.status.success(),
+                "isolated relative bundle test exited {:?}:\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]

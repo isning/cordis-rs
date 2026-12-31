@@ -14,10 +14,10 @@ const owners = [
   {pkg:'cordis-core',target:'lib',test:'capability::tests::t111_restart_closes_generation_at_capability_issue_admission'},
   {pkg:'cordis-core',target:'lib',test:'capability::tests::t111_dispose_closes_generation_at_capability_issue_admission'},
   {pkg:'cordis-core',target:'dynamic_service_occurrence',test:'t111_retained_host_publication_refuses_replaced_and_disposed_generation'},
-  {pkg:'cordis-executor',target:'portable_capability_native',test:'t111_retained_host_issue_refuses_after_restart_and_disposal'},
+  {pkg:'cordis-executor',target:'portable_capability_native',test:'retained_host_issue_refuses_after_restart_and_disposal'},
   {pkg:'cordis-executor',target:'portable_event',test:'stale_generation_refuses_suspension_before_starting_guest_work'},
-  {pkg:'cordis-executor',target:'portable_capability_native',test:'t111_retained_future_joins_exact_provider_terminal_barrier'},
-  {pkg:'cordis-executor',target:'portable_capability_native',test:'t111_consumer_retirement_refuses_every_retained_stream_operation'},
+  {pkg:'cordis-executor',target:'portable_capability_native',test:'retained_future_joins_exact_provider_terminal_barrier'},
+  {pkg:'cordis-executor',target:'portable_capability_native',test:'consumer_retirement_refuses_every_retained_stream_operation'},
   {pkg:'cordis-wasm-prototype',target:'shared_engine_store',test:'restart_replaces_only_its_generation_and_stales_old_authority'},
   {pkg:'cordis-wasm-prototype',target:'portable_wasm',test:'provider_restart_stales_retained_wasm_stream_halves_without_rebinding'},
 ]

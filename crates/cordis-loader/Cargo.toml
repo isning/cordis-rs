@@ -64,25 +64,11 @@ trybuild = { workspace = true }
 wat = { workspace = true }
 
 [[test]]
-name = "polyglot_conformance_matrix"
+name = "loader_polyglot_suite"
+path = "tests/loader_polyglot_suite/main.rs"
 required-features = ["polyglot-routing"]
 
 [[test]]
-name = "dynamic_hot_reload"
-required-features = ["polyglot-routing"]
-
-[[test]]
-name = "hot_reload_drain"
-required-features = ["polyglot-routing"]
-
-[[test]]
-name = "host_permissions_and_bundles"
-required-features = ["polyglot-routing"]
-
-[[test]]
-name = "thousand_plugin_rss_gate"
-required-features = ["polyglot-routing"]
-
-[[test]]
-name = "catalog_load_plan"
+name = "loader_catalog_suite"
+path = "tests/loader_catalog_suite/main.rs"
 required-features = ["package-catalog"]

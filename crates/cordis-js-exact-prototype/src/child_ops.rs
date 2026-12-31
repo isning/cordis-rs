@@ -289,7 +289,7 @@ fn start_child(
                     Some(existing) => existing,
                     None => {
                         let Ok(realm) = context.new_service_realm() else {
-                            return 0;
+                            return Ok(0);
                         };
                         domain.child_realms.insert(
                             key,

@@ -238,10 +238,11 @@ impl From<PortableCapabilityError> for PortableErrorProjection {
     }
 }
 
-#[derive(Serialize)]
-#[serde(tag = "status", rename_all = "camelCase")]
+#[cfg(all(target_os = "linux", feature = "bun-catalog"))]
 pub(super) type BunCapabilityHandleProjection = PortableCapabilityHandleProjection;
 
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
 pub(super) enum PortableCapabilityHandleProjection {
     Ok { handle: std::num::NonZeroU32 },
     Error { error: PortableErrorProjection },

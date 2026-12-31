@@ -4,7 +4,7 @@
 
 use crate::common::ordinary_fiber_count;
 use crate::harness::{self, cordis_test};
-use crate::{ApplyFailure, BarrierSlot, Effectful, RegistrationSlot, spawn_settled};
+use crate::effects::{ApplyFailure, BarrierSlot, Effectful, RegistrationSlot, spawn_settled};
 use cordis_core::effect::{EffectFailureKind, EffectRegistrationError};
 use cordis_core::event::observer_sync;
 use cordis_core::lifecycle::SpawnError;

@@ -35,10 +35,7 @@ cordis_test!(
 async fn assert_node_profile_interrupt_retires(source: &str) {
     let domain = V8CompatibilityDomainId::new("fixture/t059-interrupt").unwrap();
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
-            domain.clone(),
-            V8EnvironmentProfile::WebT059,
-        )
+        V8ActorExecutor::start_compatibility_domain(domain.clone(), cordis_js_exact_prototype::V8CompatibilityDomainOptions::new().with_environment(V8EnvironmentProfile::WebT059))
         .unwrap(),
     );
     let fixture = FixtureRoot::new("interrupt");

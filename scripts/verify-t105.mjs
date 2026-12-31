@@ -9,7 +9,7 @@ const logPath = `${directory}/focused.log`
 const receiptPath = `${directory}/receipt.json`
 let sourceRevision = 'unresolved'
 let assertions
-const cases = [{phase: 'drift', test: 't105_provider_drift_rejects_old_settlement', package: 'cordis-executor', suite: 'portable_service'}]
+const cases = [{phase: 'drift', test: 'provider_drift_rejects_old_settlement', package: 'cordis-executor', suite: 'portable_service'}]
 cases.push({phase: 'settlement', test: 'service::portable_admission_tests::t105_provider_drift_preserves_accepted_settlement', package: 'cordis-core'})
 const terminalFacts = ['operation=settlement old=105 replacement=205 stale=StaleOccurrence cleanup=1 services=0 ordinary_fibers=0', 'operation=drift drop_ready_at_dispose_return=true stale=StaleOccurrence cleanup=1 replacement=success services=0 ordinary_fibers=0']
 let selectedCases = cases

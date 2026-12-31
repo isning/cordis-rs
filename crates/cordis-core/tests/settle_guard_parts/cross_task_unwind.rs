@@ -4,7 +4,7 @@
 
 use crate::common::bounded;
 use crate::harness::{self, RaceBarrier, cordis_test};
-use crate::{OPERATIONS, Observation, assert_recursion, observe};
+use crate::settle_guard::{OPERATIONS, Observation, assert_recursion, observe};
 use cordis_core::lifecycle::{LifecycleOperation, LifecycleRecursion, ReadyError};
 use cordis_core::{Context, FiberHandle, FiberState, Plugin, PreparedPlugin};
 use parking_lot::Mutex;

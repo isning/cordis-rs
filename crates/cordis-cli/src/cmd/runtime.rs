@@ -1,18 +1,11 @@
 //! `cordis runtime` — manage the shared native runtime store (`gc`, `fetch`).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fs;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cordis_bundle::{
-    FetchError, HttpRuntimeFetcher, LocalMirrorFetcher, RuntimeDeps, RuntimeStore, UrlAccessPolicy,
-};
-use cordis_permissions::{
-    NetConnectTarget, PermissionChecker, PermissionGrant, PermissionPolicyConfig, PermissionPreset,
-};
-use cordis_permissions_contract::PermissionEntitlements;
+use cordis_bundle::{RuntimeDeps, RuntimeFetcher, RuntimeStore};
 
 use crate::cmd::{load_manifest_or_bundle, split_long_flag, take_opt_value};
 
@@ -271,33 +264,16 @@ fn run_fetch(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    if allowed_hosts.is_empty() {
-        for deps in &deps_list {
-            if let Some(ref url) = deps.url
-                && let Some(host_port) = extract_url_host_port(url)?
-            {
-                allowed_hosts.push(host_port);
-            }
-        }
-    } else {
-        for raw in &allowed_hosts {
-            if cordis_permissions::parse_host_rule(raw).is_none() {
-                return Err(format!(
-                    "invalid --allow-host rule '{raw}': expected host, host:port, [ipv6], or [ipv6]:port (no schemes, wildcards, userinfo, or port 0)"
-                ));
-            }
-        }
-    }
+    let fetcher = build_runtime_fetcher(
+        &deps_list,
+        mirror_root,
+        allowed_hosts,
+        allow_private_ips,
+        allow_insecure_http,
+    )?;
 
-    let policy = PermissionUrlPolicy::new(&allowed_hosts, allow_private_ips, allow_insecure_http)?;
-    let mut fetcher =
-        HttpRuntimeFetcher::new(Arc::new(policy)).allow_insecure_http(allow_insecure_http);
-    if let Some(mirror) = mirror_root {
-        fetcher = fetcher.with_local_mirror(LocalMirrorFetcher::new(mirror));
-    }
-
-    let store = RuntimeStore::new(store_root.unwrap_or_else(default_store_root))
-        .with_fetcher(Arc::new(fetcher));
+    let store =
+        RuntimeStore::new(store_root.unwrap_or_else(default_store_root)).with_fetcher(fetcher);
 
     for deps in deps_list {
         let dir = store
@@ -313,110 +289,220 @@ fn run_fetch(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// [`UrlAccessPolicy`] adapter backed by [`PermissionChecker::check_net_connect`].
-struct PermissionUrlPolicy {
-    checker: PermissionChecker,
+#[cfg(feature = "http-fetch")]
+fn build_runtime_fetcher(
+    deps_list: &[&RuntimeDeps],
+    mirror_root: Option<PathBuf>,
+    allowed_hosts: Vec<String>,
+    allow_private_ips: bool,
+    allow_insecure_http: bool,
+) -> Result<Arc<dyn RuntimeFetcher>, String> {
+    http_fetch::build_http_fetcher(
+        deps_list,
+        mirror_root,
+        allowed_hosts,
+        allow_private_ips,
+        allow_insecure_http,
+    )
 }
 
-impl PermissionUrlPolicy {
-    fn new(
-        allowed_hosts: &[String],
+#[cfg(not(feature = "http-fetch"))]
+fn build_runtime_fetcher(
+    deps_list: &[&RuntimeDeps],
+    mirror_root: Option<PathBuf>,
+    allowed_hosts: Vec<String>,
+    allow_private_ips: bool,
+    allow_insecure_http: bool,
+) -> Result<Arc<dyn RuntimeFetcher>, String> {
+    if !allowed_hosts.is_empty() || allow_private_ips || allow_insecure_http {
+        return Err(
+            "remote HTTP/HTTPS options (--allow-host, --allow-private-ips, --allow-insecure-http) \
+             require building cordis-cli with `--features http-fetch`"
+                .to_owned(),
+        );
+    }
+    for deps in deps_list {
+        if let Some(ref url) = deps.url {
+            let trimmed = url.trim();
+            if !trimmed
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+            {
+                return Err(format!(
+                    "remote runtime URL '{trimmed}' requires building cordis-cli with `--features http-fetch`"
+                ));
+            }
+        }
+    }
+    let mirror = mirror_root.ok_or_else(|| {
+        "cordis runtime fetch without --features http-fetch requires --mirror-root for file:// mirror URLs"
+            .to_owned()
+    })?;
+    Ok(Arc::new(cordis_bundle::LocalMirrorFetcher::new(mirror)))
+}
+
+#[cfg(feature = "http-fetch")]
+mod http_fetch {
+    use std::collections::BTreeSet;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use cordis_bundle::{
+        FetchError, HttpRuntimeFetcher, LocalMirrorFetcher, RuntimeDeps, RuntimeFetcher,
+        UrlAccessPolicy,
+    };
+    use cordis_permissions::{
+        NetConnectTarget, PermissionChecker, PermissionGrant, PermissionPolicyConfig,
+        PermissionPreset,
+    };
+    use cordis_permissions_contract::PermissionEntitlements;
+
+    pub(super) fn build_http_fetcher(
+        deps_list: &[&RuntimeDeps],
+        mirror_root: Option<PathBuf>,
+        mut allowed_hosts: Vec<String>,
         allow_private_ips: bool,
         allow_insecure_http: bool,
-    ) -> Result<Self, String> {
-        let host_set: BTreeSet<String> = allowed_hosts.iter().cloned().collect();
-        let entitlements = PermissionEntitlements::default();
-        let mut deny = BTreeSet::new();
-        if !allow_insecure_http {
-            deny.insert("net:http".to_owned());
+    ) -> Result<Arc<dyn RuntimeFetcher>, String> {
+        if allowed_hosts.is_empty() {
+            for deps in deps_list {
+                if let Some(ref url) = deps.url
+                    && let Some(host_port) = extract_url_host_port(url)?
+                {
+                    allowed_hosts.push(host_port);
+                }
+            }
+        } else {
+            for raw in &allowed_hosts {
+                if cordis_permissions::parse_host_rule(raw).is_none() {
+                    return Err(format!(
+                        "invalid --allow-host rule '{raw}': expected host, host:port, [ipv6], or [ipv6]:port (no schemes, wildcards, userinfo, or port 0)"
+                    ));
+                }
+            }
         }
-        let policy = PermissionPolicyConfig {
-            preset: PermissionPreset::Standard,
-            allow_hosts: host_set,
-            allow_private_net: allow_private_ips,
-            deny,
-            ..PermissionPolicyConfig::default()
-        };
-        let grant =
-            PermissionGrant::compile("cordis.cli.runtime", &entitlements, None, &policy, None)
-                .map_err(|e| format!("failed to compile runtime fetch permission policy: {e}"))?;
-        Ok(Self {
-            checker: PermissionChecker::new(grant),
-        })
-    }
-}
 
-impl UrlAccessPolicy for PermissionUrlPolicy {
-    fn check_connect(
-        &self,
-        host: &str,
-        port: u16,
-        is_https: bool,
-        addrs: &[SocketAddr],
-    ) -> Result<(), FetchError> {
-        if addrs.is_empty() {
-            return Err(FetchError::Denied {
-                url: format!("{host}:{port}"),
-                reason: "DNS resolution returned no addresses".to_owned(),
-            });
+        let policy =
+            PermissionUrlPolicy::new(&allowed_hosts, allow_private_ips, allow_insecure_http)?;
+        let mut fetcher =
+            HttpRuntimeFetcher::new(Arc::new(policy)).allow_insecure_http(allow_insecure_http);
+        if let Some(mirror) = mirror_root {
+            fetcher = fetcher.with_local_mirror(LocalMirrorFetcher::new(mirror));
         }
-        for addr in addrs {
-            let target = NetConnectTarget::new(host)
-                .with_port(port)
-                .with_resolved_ip(addr.ip())
-                .with_https(is_https);
-            self.checker
-                .check_net_connect(target)
-                .map_err(|e| FetchError::Denied {
+        Ok(Arc::new(fetcher))
+    }
+
+    /// [`UrlAccessPolicy`] adapter backed by [`PermissionChecker::check_net_connect`].
+    struct PermissionUrlPolicy {
+        checker: PermissionChecker,
+    }
+
+    impl PermissionUrlPolicy {
+        fn new(
+            allowed_hosts: &[String],
+            allow_private_ips: bool,
+            allow_insecure_http: bool,
+        ) -> Result<Self, String> {
+            let host_set: BTreeSet<String> = allowed_hosts.iter().cloned().collect();
+            let entitlements = PermissionEntitlements::default();
+            let mut deny = BTreeSet::new();
+            if !allow_insecure_http {
+                deny.insert("net:http".to_owned());
+            }
+            let policy = PermissionPolicyConfig {
+                preset: PermissionPreset::Standard,
+                allow_hosts: host_set,
+                allow_private_net: allow_private_ips,
+                deny,
+                ..PermissionPolicyConfig::default()
+            };
+            let grant = PermissionGrant::compile(
+                "cordis.cli.runtime",
+                &entitlements,
+                None,
+                &policy,
+                None,
+            )
+            .map_err(|e| format!("failed to compile runtime fetch permission policy: {e}"))?;
+            Ok(Self {
+                checker: PermissionChecker::new(grant),
+            })
+        }
+    }
+
+    impl UrlAccessPolicy for PermissionUrlPolicy {
+        fn check_connect(
+            &self,
+            host: &str,
+            port: u16,
+            is_https: bool,
+            addrs: &[SocketAddr],
+        ) -> Result<(), FetchError> {
+            if addrs.is_empty() {
+                return Err(FetchError::Denied {
                     url: format!("{host}:{port}"),
-                    reason: e.to_string(),
-                })?;
+                    reason: "DNS resolution returned no addresses".to_owned(),
+                });
+            }
+            for addr in addrs {
+                let target = NetConnectTarget::new(host)
+                    .with_port(port)
+                    .with_resolved_ip(addr.ip())
+                    .with_https(is_https);
+                self.checker
+                    .check_net_connect(target)
+                    .map_err(|e| FetchError::Denied {
+                        url: format!("{host}:{port}"),
+                        reason: e.to_string(),
+                    })?;
+            }
+            Ok(())
         }
-        Ok(())
-    }
-}
-
-/// Extracts a canonical `host:port` or `[ipv6]:port` allowlist rule from an
-/// `http://` or `https://` runtime URL, pinning the effective port (defaulting
-/// to 80/443). Returns `Ok(None)` for `file://` mirror URLs so outbound network
-/// stays deny-all. Fails closed on malformed URLs or `userinfo@host`.
-fn extract_url_host_port(url: &str) -> Result<Option<String>, String> {
-    let trimmed = url.trim();
-    if trimmed
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
-    {
-        return Ok(None);
-    }
-    let (rest, default_port) = if trimmed
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-    {
-        (&trimmed[8..], 443u16)
-    } else if trimmed
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-    {
-        (&trimmed[7..], 80u16)
-    } else {
-        return Err(format!("unsupported runtime URL scheme in '{trimmed}'"));
-    };
-
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.is_empty() || authority.contains('@') {
-        return Err(format!(
-            "invalid runtime URL authority in '{trimmed}' (empty or contains userinfo)"
-        ));
     }
 
-    let (host, parsed_port) = cordis_permissions::parse_host_rule(authority)
-        .ok_or_else(|| format!("invalid runtime URL host/port in '{trimmed}'"))?;
-    let effective_port = parsed_port.unwrap_or(default_port);
-    let canonical = if host.contains(':') {
-        format!("[{host}]:{effective_port}")
-    } else {
-        format!("{host}:{effective_port}")
-    };
-    Ok(Some(canonical))
+    /// Extracts a canonical `host:port` or `[ipv6]:port` allowlist rule from an
+    /// `http://` or `https://` runtime URL, pinning the effective port (defaulting
+    /// to 80/443). Returns `Ok(None)` for `file://` mirror URLs so outbound network
+    /// stays deny-all. Fails closed on malformed URLs or `userinfo@host`.
+    fn extract_url_host_port(url: &str) -> Result<Option<String>, String> {
+        let trimmed = url.trim();
+        if trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+        {
+            return Ok(None);
+        }
+        let (rest, default_port) = if trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        {
+            (&trimmed[8..], 443u16)
+        } else if trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            (&trimmed[7..], 80u16)
+        } else {
+            return Err(format!("unsupported runtime URL scheme in '{trimmed}'"));
+        };
+
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if authority.is_empty() || authority.contains('@') {
+            return Err(format!(
+                "invalid runtime URL authority in '{trimmed}' (empty or contains userinfo)"
+            ));
+        }
+
+        let (host, parsed_port) = cordis_permissions::parse_host_rule(authority)
+            .ok_or_else(|| format!("invalid runtime URL host/port in '{trimmed}'"))?;
+        let effective_port = parsed_port.unwrap_or(default_port);
+        let canonical = if host.contains(':') {
+            format!("[{host}]:{effective_port}")
+        } else {
+            format!("{host}:{effective_port}")
+        };
+        Ok(Some(canonical))
+    }
 }

@@ -4,7 +4,7 @@
 
 use crate::common::bounded;
 use crate::harness::{self, cordis_test};
-use crate::{
+use crate::settle_guard::{
     MUTATING_OPERATIONS, OPERATIONS, Observation, assert_recursion, assert_success, observe,
 };
 use cordis_core::lifecycle::LifecycleOperation;

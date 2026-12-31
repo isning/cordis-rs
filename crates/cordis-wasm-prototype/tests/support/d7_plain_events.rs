@@ -259,8 +259,7 @@ pub(crate) fn register_plain_event_matrix(
                 let native_output = Arc::new(Mutex::new(None));
                 let output = native_output.clone();
                 let (provider_id, provider_fiber) = provider.add(
-                    catalog,
-                    plan,
+                    (catalog, plan),
                     &parent,
                     &format!("{key}/provider"),
                     move |fiber| {
@@ -299,8 +298,7 @@ pub(crate) fn register_plain_event_matrix(
                     (answer_id, Some(fiber))
                 };
                 let (consumer_id, consumer_fiber) = consumer.add(
-                    catalog,
-                    plan,
+                    (catalog, plan),
                     &consumer_parent,
                     &format!("{key}/consumer"),
                     move |fiber| {

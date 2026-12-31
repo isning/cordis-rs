@@ -7,6 +7,9 @@
 //! zero-FD-delta postcondition).
 #![cfg(feature = "experimental-foreign")]
 
+#[path = "../../../../tests/support/fixtures.rs"]
+pub(crate) mod fixtures;
+
 #[path = "../../../../tests/support/harness.rs"]
 mod harness;
 

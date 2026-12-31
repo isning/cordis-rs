@@ -1,0 +1,2 @@
+extern void _ZN3std3sys12thread_local11destructors10linux_like8register17h0123456789abcdefE(void);
+void trigger_rust_tls(void) { _ZN3std3sys12thread_local11destructors10linux_like8register17h0123456789abcdefE(); }

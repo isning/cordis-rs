@@ -370,46 +370,21 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn audits_real_compiled_elf_shared_libraries_clean_vs_forbidden() {
-        use std::process::Command;
-
-        let dir = tempfile::tempdir().expect("tempdir");
+        mod fixtures {
+            include!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../tests/support/fixtures.rs"
+            ));
+        }
 
         // 1. Clean ELF shared library with no TLS destructors.
-        let clean_c = dir.path().join("clean.c");
-        let clean_so = dir.path().join("libclean.so");
-        std::fs::write(
-            &clean_c,
-            "int cordis_clean_add(int a, int b) { return a + b; }\n",
-        )
-        .expect("write clean.c");
-        let status = Command::new("cc")
-            .args(["-shared", "-fPIC", "-O2", "-o"])
-            .arg(&clean_so)
-            .arg(&clean_c)
-            .status()
-            .expect("invoke cc for clean.so");
-        assert!(status.success(), "cc clean.so failed");
-
+        let clean_so = fixtures::fixture_dylib_path("tls_clean");
         let report = audit_binary_file(&clean_so).expect("clean ELF .so must pass TLS audit");
         assert_eq!(report.format, "elf");
         assert!(report.inspected_symbols > 0);
 
         // 2. Dirty ELF shared library referencing `pthread_key_create`.
-        let dirty_pthread_c = dir.path().join("dirty_pthread.c");
-        let dirty_pthread_so = dir.path().join("libdirty_pthread.so");
-        std::fs::write(
-            &dirty_pthread_c,
-            "#include <pthread.h>\nint reg_key(void) { pthread_key_t k; return pthread_key_create(&k, 0); }\n",
-        )
-        .expect("write dirty_pthread.c");
-        let status = Command::new("cc")
-            .args(["-shared", "-fPIC", "-O2", "-o"])
-            .arg(&dirty_pthread_so)
-            .arg(&dirty_pthread_c)
-            .status()
-            .expect("invoke cc for dirty_pthread.so");
-        assert!(status.success(), "cc dirty_pthread.so failed");
-
+        let dirty_pthread_so = fixtures::fixture_dylib_path("tls_dirty_pthread");
         let err = audit_binary_file(&dirty_pthread_so)
             .expect_err("ELF .so importing pthread_key_create must fail TLS audit");
         match err {
@@ -426,21 +401,7 @@ mod tests {
         }
 
         // 3. Dirty ELF shared library referencing a mangled Rust `std::sys::thread_local::destructors::linux_like::register` symbol.
-        let dirty_rust_c = dir.path().join("dirty_rust_tls.c");
-        let dirty_rust_so = dir.path().join("libdirty_rust_tls.so");
-        std::fs::write(
-            &dirty_rust_c,
-            "extern void _ZN3std3sys12thread_local11destructors10linux_like8register17h0123456789abcdefE(void);\n\
-             void trigger_rust_tls(void) { _ZN3std3sys12thread_local11destructors10linux_like8register17h0123456789abcdefE(); }\n",
-        )
-        .expect("write dirty_rust_tls.c");
-        let status = Command::new("cc")
-            .args(["-shared", "-fPIC", "-O2", "-o"])
-            .arg(&dirty_rust_so)
-            .arg(&dirty_rust_c)
-            .status()
-            .expect("invoke cc for dirty_rust_tls.so");
-        assert!(status.success(), "cc dirty_rust_tls.so failed");
+        let dirty_rust_so = fixtures::fixture_dylib_path("tls_dirty_rust");
 
         let err = audit_binary_file(&dirty_rust_so)
             .expect_err("ELF .so referencing Rust TLS destructor must fail TLS audit");

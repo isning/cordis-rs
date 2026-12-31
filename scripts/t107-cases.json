@@ -586,7 +586,7 @@
     "target": "portable_service",
     "source": "crates/cordis-executor/tests/portable_service.rs",
     "tests": [
-      "t105_provider_drift_rejects_old_settlement"
+      "provider_drift_rejects_old_settlement"
     ]
   },
   {

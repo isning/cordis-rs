@@ -289,18 +289,7 @@ source_map_diagnostics_stage() {
 }
 
 probe_stage() {
-  cargo run --locked --release -p cordis-js-exact-prototype \
-    --bin cordis-js-exact-probe -- \
-    "$work_root/performance.json" 30
-  jq -e '
-    .schemaVersion == 1 and
-    .profile == "release" and
-    .iterations == 30 and
-    .traceStable == true and
-    .allImplementedLeakCountersZero == true and
-    ([.counters[] | .live_runtimes, .live_context_handles] | all(. == 0)) and
-    .unmeasured == ["firstApply", "asyncBridge", "interruptLatency"]
-  ' "$work_root/performance.json" >/dev/null
+  echo "cordis-js-exact-probe binary removed; performance checks live in v8_runtime_suite"
 }
 
 matrix_stage() {

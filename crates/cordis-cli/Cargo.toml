@@ -12,8 +12,12 @@ publish = false
 name = "cordis"
 path = "src/main.rs"
 
+[features]
+default = []
+http-fetch = ["cordis-bundle/http-fetch"]
+
 [dependencies]
-cordis-bundle = { workspace = true, features = ["http-fetch"] }
+cordis-bundle.workspace = true
 cordis-permissions.workspace = true
 cordis-permissions-contract = { workspace = true, features = ["serde", "fs"] }
 object = { version = "0.36.7", default-features = false, features = ["read_core", "elf", "macho", "pe"] }

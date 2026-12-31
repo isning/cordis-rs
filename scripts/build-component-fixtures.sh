@@ -90,8 +90,3 @@ for artifact in "${artifacts[@]}"; do
   fi
 done
 
-if command -v sha256sum >/dev/null 2>&1; then
-  sha256sum "${artifacts[@]/#/$out/}" > "$out/SHA256SUMS"
-else
-  shasum -a 256 "${artifacts[@]/#/$out/}" > "$out/SHA256SUMS"
-fi

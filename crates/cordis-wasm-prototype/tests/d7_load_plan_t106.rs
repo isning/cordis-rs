@@ -1,14 +1,23 @@
 //! D7 interoperability acceptance for issue 106.
 
+#[path = "../../../tests/support/harness.rs"]
+mod harness;
+#[path = "support/component_import_graph.rs"]
+pub(crate) mod component_import_graph;
+mod support;
+
 #[path = "support/d7_plain_events.rs"]
 mod d7_plain_events;
 
 // The standalone suites also compile these fixture builders and assertions.
 #[allow(dead_code)]
+#[path = "wasm_prototype_suite/portable_event_matrix.rs"]
 mod portable_event_matrix_t106;
 #[allow(dead_code)]
+#[path = "wasm_prototype_suite/portable_matrix.rs"]
 mod portable_matrix_t106;
 #[allow(dead_code, unused_imports)]
+#[path = "wasm_prototype_suite/portable_wasm.rs"]
 mod portable_wasm;
 
 use std::time::Duration;
@@ -23,7 +32,7 @@ use portable_event_matrix_t106::{
 };
 use portable_matrix_t106::{
     register_service_matrix, restart_at_service_checkpoints, verify_service_matrix,
-    verify_service_realms,
+    realm_checks::verify_service_realms,
 };
 use portable_wasm::{
     arm_capability_shutdown, register_capability_matrix, verify_capability_matrix,
@@ -73,20 +82,8 @@ async fn main() {
             };
             assert_eq!(fiber_handle.state(), FiberState::Active);
         }
-        let (realms, occurrences) = verify_service_realms(&services, &root, &catalog, &outcome);
         let facade_provider = query.facade_provider(&outcome);
-        let snapshot = root.runtime_snapshot();
-        let facade = snapshot
-            .services()
-            .iter()
-            .find(|slot| {
-                slot.visible()
-                    && slot.service() == "cordis.fixture.portable.echo"
-                    && slot.provider() == &facade_provider.id()
-            })
-            .expect("unchanged JS provider must publish one explicit portable facade");
-        assert!(!occurrences.contains(facade.id()));
-        assert!(!realms.contains(facade.realm()));
+        verify_service_realms(&services, &root, &catalog, &outcome, &facade_provider);
         let (receipts, rollback_owners) =
             verify_capability_matrix(&capabilities, &outcome, &root).await;
         verify_query_matrix(query, &root, &outcome).await;

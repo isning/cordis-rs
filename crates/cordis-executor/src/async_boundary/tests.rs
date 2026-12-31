@@ -330,7 +330,7 @@ async fn scope_close_and_drain_reentrant_depth_and_join_panic_contracts_hold() {
     let drain_done = Arc::new(AtomicBool::new(false));
     let drain_done_bg = Arc::clone(&drain_done);
     let scope_bg = f_out.scope.clone();
-    let mut drain_fut = Box::pin(scope_bg.close_and_drain());
+    let mut drain_fut = Box::pin(async move { scope_bg.close_and_drain().await });
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(10), &mut drain_fut)
             .await

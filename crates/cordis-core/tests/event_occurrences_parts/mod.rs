@@ -1,8 +1,7 @@
 //! Four-section table and SplitMix64 reference-model verification for flat `EventBucket`,
 //! prefix wire hook ordering, fail-closed `event_wire_codec_mask`, and `NonZeroU32` epoch tracking.
 
-#[path = "../../../../tests/support/harness.rs"]
-mod harness;
+pub(crate) use crate::harness;
 
 use cordis_core::Context;
 use cordis_core::event::{

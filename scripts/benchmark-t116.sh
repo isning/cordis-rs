@@ -49,12 +49,12 @@ phase=toolchain
     exit 2
 }
 "$compiler" -vV > "$output/compiler.txt"
-args=(--locked --release -p cordis-js-exact-prototype --features test-support --test t116_performance)
+args=(--locked --release -p cordis-js-exact-prototype --features test-support --test v8_runtime_suite)
 phase=build
 cargo test "${args[@]}" --no-run > "$output/build.log" 2>&1
 phase=probe
 # Bound a stalled guest or cleanup. The last started stage is flushed to probe.log.
-timeout --kill-after=5s 120s cargo test "${args[@]}" -- --ignored --exact t116_performance --nocapture \
+timeout --kill-after=5s 120s cargo test "${args[@]}" -- --exact t116_performance --nocapture \
     --test-threads=1 > "$output/probe.log" 2>&1
 if ! grep -Fxq 'test t116_performance ... ok' "$output/probe.log" ||
    ! grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;' "$output/probe.log"; then

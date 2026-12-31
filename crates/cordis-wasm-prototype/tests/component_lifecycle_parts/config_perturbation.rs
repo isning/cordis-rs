@@ -1,12 +1,11 @@
 //! 4-section 1:1 field perturbation suite for `WasmPluginConfig` (all 7 fields)
 //! and multi-error `WasmInstance::close` teardown folding.
 
-#[path = "../../../../tests/support/harness.rs"]
-mod harness;
+use crate::harness;
 
 use super::{RUST, config, context_donor, support};
 use crate::harness::cordis_test;
-use cordis_core::{Context, Plugin as _};
+use cordis_core::Context;
 use cordis_executor::{ForeignInstance, PluginExecutor};
 use cordis_wasm_prototype::{
     FailureKind, ValueNode, ValuePacket, WasmEngine, WasmExecutor, WasmGenerationControlPort,
@@ -86,7 +85,7 @@ const CONFIG_PERTURBATION_CASES: &[WasmPluginConfigPerturbationCase] = &[
         mutate: |cfg| {
             cfg.initial_config = ValuePacket {
                 root: 0,
-                nodes: vec![ValueNode::CaseValue(("broken".into(), 99))],
+                nodes: vec![ValueNode::CaseValue(("broken".into(), Some(99)))],
                 resources: Vec::new(),
             };
         },

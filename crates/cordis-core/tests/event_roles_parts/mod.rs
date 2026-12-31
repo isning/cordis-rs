@@ -1,8 +1,7 @@
 //! Four-section mixed-lane clone-accounting, dynamic live-tail wire codec mask,
 //! and serialized portable waterfall reentrancy verification.
 
-#[path = "../../../../tests/support/harness.rs"]
-pub(crate) mod harness;
+pub(crate) use crate::harness;
 
 use cordis_core::Context;
 use cordis_core::event::{

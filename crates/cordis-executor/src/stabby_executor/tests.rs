@@ -1834,55 +1834,14 @@ async fn stabby_host_c_abi_and_codec_cache_quota_payload_and_rebind_contracts_ho
     pub2.remove().unwrap();
 
     // 4. CAbiExecutor end-to-end C shared library service dispatch bounds & status propagation.
-    let tmp = tempfile::tempdir().unwrap();
-    let c_src = tmp.path().join("c_abi_modes.c");
-    let c_so = tmp.path().join("libc_abi_modes.so");
-    let op_provide = cordis_plugin_abi::c_abi_v1::OP_PROVIDE_SERVICE;
-    let c_code = r##"
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-
-typedef uint32_t (*host_call_fn)(void*, uint32_t, const uint8_t*, size_t, uint8_t**, size_t*);
-typedef struct { host_call_fn host_call; void* user_data; } host_ctx_t;
-
-uint8_t* cordis_alloc(size_t size) { return (uint8_t*)malloc(size ? size : 1); }
-void cordis_free(uint8_t* ptr, size_t size) { (void)size; free(ptr); }
-
-uint32_t cordis_service_dispatch(
-    const uint8_t* svc_ptr, size_t svc_len, uint8_t codec,
-    const uint8_t* req_ptr, size_t req_len, uint8_t** resp_ptr, size_t* resp_len
-) {
-    (void)svc_ptr; (void)svc_len; (void)codec;
-    uint8_t mode = (req_len > 0 && req_ptr) ? req_ptr[0] : 0;
-    if (mode == 'E') return 3;
-    if (mode == 'N') { *resp_ptr = NULL; *resp_len = 4; return 0; }
-    if (mode == 'O') { *resp_ptr = (uint8_t*)malloc(1); *resp_len = 70000000ULL; return 0; }
-    if (mode == 'Z') { *resp_ptr = (uint8_t*)malloc(1); *resp_len = 0; return 0; }
-    uint8_t* out = (uint8_t*)malloc(2);
-    out[0] = '{'; out[1] = '}';
-    *resp_ptr = out;
-    *resp_len = 2;
-    return 0;
-}
-
-uint32_t cordis_plugin_entry(void* raw_ctx, const uint8_t* cfg, size_t cfg_len) {
-    (void)cfg; (void)cfg_len;
-    host_ctx_t* ctx = (host_ctx_t*)raw_ctx;
-    const char* reg = "{\"service\":\"c.abi.plugin.modes\",\"codecs\":[\"json\"]}";
-    uint8_t* out = NULL; size_t out_len = 0;
-    uint32_t rc = ctx->host_call(ctx->user_data, __OP_PROVIDE__, (const uint8_t*)reg, strlen(reg), &out, &out_len);
-    if (out) free(out);
-    return rc;
-}
-"##.replace("__OP_PROVIDE__", &op_provide.to_string());
-    std::fs::write(&c_src, c_code).unwrap();
-    let cc_ok = std::process::Command::new("cc")
-        .args(["-shared", "-fPIC", "-O2", "-o"])
-        .arg(&c_so)
-        .arg(&c_src)
-        .status()
-        .is_ok_and(|s| s.success());
+    mod fixtures {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/support/fixtures.rs"
+        ));
+    }
+    let c_so = fixtures::fixture_dylib_path("c_abi_plugin_modes");
+    let cc_ok = c_so.is_file();
     if cc_ok {
         let c_exec = crate::c_abi_executor::CAbiExecutor::new();
         let c_def: crate::c_abi_executor::CAbiDefinition =

@@ -184,8 +184,6 @@ pub(super) async fn spawn_foreign_host(
     (handle, ctx)
 }
 
-/// Builds a multi-purpose `cordis:plugin@0.4.0` Wasm Component driven by `config`:
-
 impl BackendConformanceDriver for WasmComponent040Driver {
     fn backend_name(&self) -> &'static str {
         "wasm-0.4.0"
@@ -240,7 +238,7 @@ impl BackendConformanceDriver for WasmComponent040Driver {
             handle
                 .update(
                     executor
-                        .prepare_change("wasm.conf.lc", cordis_core::InjectSpec::none(), next_def)
+                        .prepare_change(next_def)
                         .unwrap(),
                 )
                 .await

@@ -9,7 +9,7 @@ fn codec_error(code: &str, message: &str) -> NativePortableCodecError {
     }
 }
 
-include!("../../cordis-js-exact-prototype/fixtures/portable/generated_echo.rs");
+include!("../../../cordis-js-exact-prototype/fixtures/portable/generated_echo.rs");
 
 pub(crate) async fn assert_echo(root: &Context) {
     let reference = root.try_native::<GeneratedEcho>().unwrap();

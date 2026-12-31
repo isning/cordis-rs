@@ -369,7 +369,7 @@ impl IsolationAndCallerTlsConformance for WasmComponent040Driver {
             let slab_b = cordis_plugin_sdk::wasm_host::TypedHandleSlab::<u32>::new();
             let lease_a = slab_a.insert(42);
             assert!(
-                slab_b.get(&lease_a).is_err(),
+                slab_b.with(&lease_a, |&v| v).is_err(),
                 "TypedHandleSlab must reject cross-table OpaqueSlotLease with InvalidArg"
             );
 

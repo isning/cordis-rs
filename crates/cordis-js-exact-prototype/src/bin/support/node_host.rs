@@ -126,6 +126,15 @@ fn open_host_files(
     files: &serde_json::Value,
     plugin_config: &mut serde_json::Value,
 ) -> Result<Vec<std::fs::File>> {
+    open_host_files_in(Path::new("."), files, plugin_config)
+}
+
+#[cfg(unix)]
+fn open_host_files_in(
+    base_dir: &Path,
+    files: &serde_json::Value,
+    plugin_config: &mut serde_json::Value,
+) -> Result<Vec<std::fs::File>> {
     let files = files
         .as_object()
         .context("CONFIG_JSON.files must be an object")?;
@@ -138,13 +147,18 @@ fn open_host_files(
             !config.contains_key(key),
             "file key collides with plugin config"
         );
-        let path = Path::new(path.as_str().context("file path must be a string")?);
+        let raw_path = Path::new(path.as_str().context("file path must be a string")?);
+        let path = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            base_dir.join(raw_path)
+        };
         let file_name = path
             .file_name()
             .context("file path must include a terminal filename")?;
         let parent = match path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
+            _ => base_dir,
         };
         let dir = cordis_bundle::safe_fs::open_dir_nofollow(parent)
             .with_context(|| format!("open host file parent `{}`", parent.display()))?;
@@ -230,11 +244,8 @@ mod tests {
         opened[0].read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"ping");
 
-        // Relative leaf filename without parent component resolves against `.`.
-        let cwd_prev = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&dir).unwrap();
-        let rel_res = open_host_files(&json!({ "rel": "rel.dat" }), &mut json!({}));
-        std::env::set_current_dir(cwd_prev).unwrap();
+        // Relative leaf filename resolves against explicit base directory without mutating cwd.
+        let rel_res = open_host_files_in(&dir, &json!({ "rel": "rel.dat" }), &mut json!({}));
         assert!(rel_res.is_ok());
 
         // Reject symlink leaf (`O_NOFOLLOW`).

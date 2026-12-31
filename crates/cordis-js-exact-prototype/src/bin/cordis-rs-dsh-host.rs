@@ -1,7 +1,11 @@
 //! Rust-owned DSH Host with a build-selected JavaScript backend.
 
+#[cfg(test)]
+#[path = "../../../../tests/support/harness.rs"]
+mod harness;
+
 #[cfg(all(unix, feature = "v8"))]
-#[path = "../../tests/dsh_static_client_t067.rs"]
+#[path = "../../tests/dsh_host_suite/dsh_static_client.rs"]
 mod acceptance;
 #[cfg(all(
     unix,

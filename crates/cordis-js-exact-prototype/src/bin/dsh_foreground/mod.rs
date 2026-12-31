@@ -24,7 +24,6 @@ use cordis_loader::{EntryId, ManagedStartupState, plan::PluginEntry};
 use serde_json::json;
 use serde_json::{Map, Value};
 #[cfg(feature = "v8")]
-use sha2::{Digest, Sha256};
 #[cfg(feature = "v8")]
 use std::sync::Arc;
 use std::time::Duration;
@@ -473,17 +472,7 @@ async fn start(
             );
             "active"
         };
-        let path = declaration["runtime"]["modulePath"]
-            .as_str()
-            .context("built entry path")?;
-        let mut entry_file = cordis_bundle::safe_fs::open_regular_file(
-            &upstream.join(path),
-            cordis_bundle::safe_fs::SymlinkPolicy::Follow,
-        )?;
-        let mut hasher = Sha256::new();
-        std::io::copy(&mut entry_file, &mut hasher)?;
-        let digest = hasher.finalize();
-        let mut row = json!({"declaration": declaration, "builtEntrySha256": format!("{digest:x}"), "state": state});
+        let mut row = json!({"declaration": declaration, "state": state});
         if declaration["enablement"] == "conditional" {
             row["condition"] = json!(!disabled);
         }

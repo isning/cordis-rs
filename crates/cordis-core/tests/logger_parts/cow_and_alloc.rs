@@ -3,8 +3,7 @@
 //! panicking-`Drop` exporter isolation, and `CountingAlloc` zero-allocation
 //! empty-exporter hot path.
 
-#[path = "../../../../tests/support/harness.rs"]
-pub(crate) mod harness;
+use crate::harness;
 
 use std::convert::Infallible;
 use std::sync::Arc;

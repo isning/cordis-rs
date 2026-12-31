@@ -48,8 +48,8 @@ criterion = { workspace = true }
 workspace = true
 
 [[test]]
-name = "runtime_binding"
-path = "tests/runtime_binding.rs"
+name = "core_internal_api"
+path = "tests/core_internal_api/main.rs"
 required-features = ["internal-api"]
 
 [[test]]
@@ -63,23 +63,8 @@ path = "tests/loom_inertia.rs"
 required-features = ["loom-tests"]
 
 [[test]]
-name = "effect_group"
-path = "tests/effect_group.rs"
-required-features = ["experimental-foreign"]
-
-[[test]]
-name = "sync_dispatch"
-path = "tests/sync_dispatch.rs"
-required-features = ["experimental-foreign"]
-
-[[test]]
-name = "spawn_outcomes"
-path = "tests/spawn_outcomes.rs"
-required-features = ["internal-api"]
-
-[[test]]
-name = "perf_contracts"
-path = "tests/perf_contracts.rs"
+name = "core_experimental_foreign"
+path = "tests/core_experimental_foreign/main.rs"
 required-features = ["experimental-foreign"]
 
 [[bench]]

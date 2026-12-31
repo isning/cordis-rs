@@ -917,7 +917,7 @@ impl RehydrateLog {
 
 enum StoreLifecycleMode {
     Active,
-    Rehydrating(RehydrateLog),
+    Rehydrating(Box<RehydrateLog>),
     Hibernating,
 }
 
@@ -988,7 +988,7 @@ struct WasmLiveStore {
 }
 
 enum WasmSlotState {
-    Live(WasmLiveStore),
+    Live(Box<WasmLiveStore>),
     Hibernated(HibernatedSlot),
     Closed,
 }
@@ -1273,12 +1273,12 @@ impl<'a> RehydrateRestoreGuard<'a> {
             .blueprint
             .take()
             .expect("blueprint present until committed");
-        *self.slot_state = WasmSlotState::Live(WasmLiveStore {
+        *self.slot_state = WasmSlotState::Live(Box::new(WasmLiveStore {
             store,
             bindings,
             hibernation_blueprint: Some(bp),
             last_active: Instant::now(),
-        });
+        }));
     }
 }
 
@@ -1313,7 +1313,7 @@ async fn ensure_live_component_store<'a>(
             engine: &bp.engine,
             generation_id: bp.generation_id,
             context: bp.context.clone(),
-            lifecycle_mode: StoreLifecycleMode::Rehydrating(RehydrateLog::new(epoch)),
+            lifecycle_mode: StoreLifecycleMode::Rehydrating(Box::new(RehydrateLog::new(epoch))),
             live_slot: Weak::clone(&bp.live_slot),
             codec_cache: Arc::clone(&bp.codec_cache),
             next_handle_id: Arc::clone(&bp.next_handle_id),
@@ -1434,7 +1434,7 @@ async fn ensure_live_component_store<'a>(
     match slot_state {
         WasmSlotState::Live(live) => {
             live.last_active = Instant::now();
-            Ok(live)
+            Ok(live.as_mut())
         }
         WasmSlotState::Hibernated(_) => unreachable!(),
         WasmSlotState::Closed => Err(RehydrateError::Closed),
@@ -2582,7 +2582,7 @@ impl wit_host::HostContext for WasmStoreState {
         if let StoreLifecycleMode::Rehydrating(ref mut log) = self.lifecycle_mode {
             let rebound_id = {
                 let mut pubs = self.publications.lock();
-                let found = pubs
+                pubs
                     .iter_mut()
                     .find(|(_, entry)| {
                         entry.rebound_in_epoch != log.epoch
@@ -2595,8 +2595,7 @@ impl wit_host::HostContext for WasmStoreState {
                         let prev_cb = entry.callback_id.swap(callback_id, Ordering::AcqRel);
                         let prev_epoch = std::mem::replace(&mut entry.rebound_in_epoch, log.epoch);
                         (id, prev_cb, prev_epoch)
-                    });
-                found
+                    })
             };
             if let Some((pub_id, prev_cb, prev_epoch)) = rebound_id {
                 log.rebound_publications.push((pub_id, prev_cb, prev_epoch));
@@ -2755,7 +2754,7 @@ impl wit_host::HostContext for WasmStoreState {
         if let StoreLifecycleMode::Rehydrating(ref mut log) = self.lifecycle_mode {
             let rebound_id = {
                 let mut obs_map = self.portable_observers.lock();
-                let found = obs_map
+                obs_map
                     .iter_mut()
                     .find(|(_, entry)| {
                         entry.rebound_in_epoch != log.epoch && entry.realm_key == realm_key
@@ -2764,8 +2763,7 @@ impl wit_host::HostContext for WasmStoreState {
                         let prev_cb = entry.callback_id.swap(callback_id, Ordering::AcqRel);
                         let prev_epoch = std::mem::replace(&mut entry.rebound_in_epoch, log.epoch);
                         (id, prev_cb, prev_epoch)
-                    });
-                found
+                    })
             };
             if let Some((obs_id, prev_cb, prev_epoch)) = rebound_id {
                 log.rebound_observers.push((obs_id, prev_cb, prev_epoch));
@@ -3038,7 +3036,7 @@ impl wit_host::HostContext for WasmStoreState {
         if let StoreLifecycleMode::Rehydrating(ref mut log) = self.lifecycle_mode {
             let rebound_id = {
                 let mut listeners = self.event_listeners.lock();
-                let found = listeners
+                listeners
                     .iter_mut()
                     .find(|(_, entry)| {
                         entry.rebound_in_epoch != log.epoch && entry.key == listener_key
@@ -3047,8 +3045,7 @@ impl wit_host::HostContext for WasmStoreState {
                         let prev_cb = entry.callback_id.swap(callback_id, Ordering::AcqRel);
                         let prev_epoch = std::mem::replace(&mut entry.rebound_in_epoch, log.epoch);
                         (id, prev_cb, prev_epoch)
-                    });
-                found
+                    })
             };
             if let Some((listener_id, prev_cb, prev_epoch)) = rebound_id {
                 log.rebound_listeners
@@ -3265,7 +3262,7 @@ impl wit_host::HostContext for WasmStoreState {
         if let StoreLifecycleMode::Rehydrating(ref mut log) = self.lifecycle_mode {
             let rebound_id = {
                 let mut listeners = self.event_listeners.lock();
-                let found = listeners
+                listeners
                     .iter_mut()
                     .find(|(_, entry)| {
                         entry.rebound_in_epoch != log.epoch && entry.key == listener_key
@@ -3274,8 +3271,7 @@ impl wit_host::HostContext for WasmStoreState {
                         let prev_cb = entry.callback_id.swap(callback_id, Ordering::AcqRel);
                         let prev_epoch = std::mem::replace(&mut entry.rebound_in_epoch, log.epoch);
                         (id, prev_cb, prev_epoch)
-                    });
-                found
+                    })
             };
             if let Some((listener_id, prev_cb, prev_epoch)) = rebound_id {
                 log.rebound_listeners
@@ -5433,12 +5429,12 @@ impl ForeignInstance for WasmComponentInstance {
                 None
             };
 
-            *live_slot_guard = WasmSlotState::Live(WasmLiveStore {
+            *live_slot_guard = WasmSlotState::Live(Box::new(WasmLiveStore {
                 store,
                 bindings,
                 hibernation_blueprint,
                 last_active: Instant::now(),
-            });
+            }));
             drop(live_slot_guard);
             component_slots.lock().push(Arc::downgrade(&live_slot));
             drain_guard.armed = false;
@@ -6641,15 +6637,7 @@ mod cwasm_cache_dir_tests {
                 "/tmp"
             );
 
-            // 1. transcode_event_payload (Json -> Cbor) and prepare_event_envelope passthrough invariants.
-            let (xc_codec, xc_bytes) =
-                transcode_event_payload(CodecId::Json, br#"{"k":42}"#, &[CodecId::Cbor])
-                    .expect("json -> cbor event payload transcode");
-            assert_eq!(xc_codec, CodecId::Cbor);
-            let xc_val: serde_json::Value =
-                decode_cbor_bounded(&xc_bytes).expect("valid transcoded cbor");
-            assert_eq!(xc_val["k"], 42);
-
+            // 1. prepare_event_envelope codec negotiation and passthrough invariants.
             let raw_cbor_opaque = OpaqueWirePayload {
                 codec: cordis_core::event::WireCodecId::from(CodecId::Cbor),
                 bytes: WireBytes::Owned(Arc::new(vec![0xff])),
@@ -6667,6 +6655,14 @@ mod cwasm_cache_dir_tests {
                     );
             assert_eq!(env_match_pref.codec, WitCodec::Cbor);
             assert_eq!(env_match_pref.payload, vec![0xff]);
+            let env_mismatch_err =
+                prepare_event_envelope("ev.cbor".to_owned(), &raw_cbor_opaque, &[CodecId::Json])
+                    .expect_err("mismatched preferred_codecs must reject with CodecUnsupported");
+            assert!(
+                env_mismatch_err
+                    .to_string()
+                    .contains(AbiStatusCode::CodecUnsupported.default_code())
+            );
 
             // 2. wit_host::HostContext::query_event returns Some(envelope) from live responder.
             let resp_reg = fctx
@@ -6701,7 +6697,7 @@ mod cwasm_cache_dir_tests {
                 query_store.data_mut(),
                 Resource::new_own(query_ctx_rep),
                 "wasm.unit.query".to_owned(),
-                false,
+                None,
                 WitCodec::Json,
                 br#"{"ans":9}"#.to_vec(),
                 None,

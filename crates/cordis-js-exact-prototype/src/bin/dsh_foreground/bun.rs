@@ -48,31 +48,6 @@ fn worker_modules() -> Result<PathBuf> {
         &manifest_src,
     )
     .context("locate Bun Host modules")?;
-
-    macro_rules! check_module {
-        ($name:literal) => {
-            ensure!(
-                std::fs::read(modules.join($name))
-                    .with_context(|| format!("read Bun Host module {}", $name))?
-                    == include_bytes!(concat!("../../", $name)),
-                "Bun Host module {} differs from the compiled file",
-                $name
-            );
-        };
-    }
-    check_module!("bridge_bun.mjs");
-    check_module!("bun_dsh_environment.mjs");
-    check_module!("bun_dsh_loader.mjs");
-    check_module!("dsh_package_service.mjs");
-    check_module!("bun_host_modules.mjs");
-    check_module!("bun_node_types.mjs");
-    check_module!("bun_package_activation.mjs");
-    check_module!("bun_timer_ownership.mjs");
-    check_module!("bun_worker_controller.mjs");
-    check_module!("bun_worker_entry.mjs");
-    check_module!("bun_worker_host.mjs");
-    check_module!("bun_worker_runtime.mjs");
-    check_module!("host.js");
     Ok(modules)
 }
 

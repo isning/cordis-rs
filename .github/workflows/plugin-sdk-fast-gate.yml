@@ -74,6 +74,13 @@ jobs:
       - name: Install wasm32-unknown-unknown target
         run: rustup target add wasm32-unknown-unknown --toolchain "$RUSTUP_TOOLCHAIN"
 
+      - name: Build canonical test fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture_dir="$(./scripts/build-test-fixtures.sh | tail -n1)"
+          echo "CORDIS_FIXTURE_DIR=${fixture_dir}" >> "$GITHUB_ENV"
+
       - name: Run unified Plugin SDK, ABI, permissions, bundle, executor, Wasm, JS, loader & CLI tests
         run: |
           cargo test --locked \
@@ -89,7 +96,7 @@ jobs:
             -p cordis-loader \
             -p cordis-cli \
             --features "${{ env.CORDIS_SDK_FAST_FEATURES }}"
-          cargo test --locked -p cordis-js-exact-prototype --test js_permissions_sandbox
+          cargo test --locked -p cordis-js-exact-prototype --test v8_core_suite js_permissions_sandbox
 
       - name: Strict Clippy & wasm32 boundary gate (-D warnings)
         run: |
@@ -114,4 +121,4 @@ jobs:
             -- -D warnings
           # Narrow `-A deprecated` exemption limited to the V8 prototype target
           # while upstream `v8` crate deprecation migrations are tracked separately.
-          cargo clippy --locked --no-deps -p cordis-js-exact-prototype --features v8 --lib --test js_permissions_sandbox -- -D warnings -A deprecated
+          cargo clippy --locked --no-deps -p cordis-js-exact-prototype --features v8 --lib --test v8_core_suite -- -D warnings -A deprecated

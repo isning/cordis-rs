@@ -286,8 +286,7 @@ where
     }
     if len <= 8 {
         let mut seen: [Option<T>; 8] = std::array::from_fn(|_| None);
-        let mut used = 0;
-        for item in items {
+        for (used, item) in items.into_iter().enumerate() {
             if seen[..used]
                 .iter()
                 .flatten()
@@ -296,7 +295,6 @@ where
                 return true;
             }
             seen[used] = Some(item);
-            used += 1;
         }
         return false;
     }
@@ -616,7 +614,7 @@ mod tests {
             name: "valid_case_value_referencing_child_unit",
             packet: || ValuePacket {
                 root: 0,
-                nodes: vec![ValueNode::CaseValue(("ok".into(), 1)), ValueNode::Unit],
+                nodes: vec![ValueNode::CaseValue(("ok".into(), Some(1))), ValueNode::Unit],
                 resources: Vec::new(),
             },
             expect_ok: true,
@@ -625,7 +623,7 @@ mod tests {
             name: "case_value_out_of_bounds_target_rejected",
             packet: || ValuePacket {
                 root: 0,
-                nodes: vec![ValueNode::CaseValue(("dangling".into(), 7))],
+                nodes: vec![ValueNode::CaseValue(("dangling".into(), Some(7)))],
                 resources: Vec::new(),
             },
             expect_ok: false,
@@ -634,7 +632,7 @@ mod tests {
             name: "case_value_self_cycle_rejected",
             packet: || ValuePacket {
                 root: 0,
-                nodes: vec![ValueNode::CaseValue(("loop".into(), 0))],
+                nodes: vec![ValueNode::CaseValue(("loop".into(), Some(0)))],
                 resources: Vec::new(),
             },
             expect_ok: false,
@@ -645,8 +643,8 @@ mod tests {
                 root: 0,
                 nodes: vec![
                     ValueNode::Unit,
-                    ValueNode::CaseValue(("a".into(), 2)),
-                    ValueNode::CaseValue(("b".into(), 1)),
+                    ValueNode::CaseValue(("a".into(), Some(2))),
+                    ValueNode::CaseValue(("b".into(), Some(1))),
                 ],
                 resources: Vec::new(),
             },
@@ -726,8 +724,8 @@ mod tests {
             });
             let tx_a = owner_a.stage_call_transfer();
             let tx_b = owner_b.stage_call_transfer();
-            two_envelope = two_envelope.attach_transfer(tx_a).unwrap();
-            two_envelope = two_envelope.attach_transfer(tx_b).unwrap();
+            two_envelope = two_envelope.attach_transfer(tx_a).ok().expect("attach tx_a");
+            two_envelope = two_envelope.attach_transfer(tx_b).ok().expect("attach tx_b");
 
             // Needs 2 reps at u32::MAX - 1 -> overflows u32::MAX and MUST burn 0 reps!
             let err = match endpoint.reserve_call(&two_envelope) {

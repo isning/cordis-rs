@@ -86,7 +86,7 @@ export async function replayWasmAllocation(root, outputRoot, sourceTree) {
     'build.jsonl': sha256(build),
     'build.log': await digest(resolve(directory, 'build.log')),
   }
-  const args = [testId, '--ignored', '--exact', '--nocapture']
+  const args = [testId, '--exact', '--nocapture']
   for (const [log, constrained] of [['constrained.log', true], ['unconstrained.log', false]]) {
     if (constrained) {
       run('prlimit', [`--as=${addressSpaceBytes}:${addressSpaceBytes}`, '--', executable, ...args],

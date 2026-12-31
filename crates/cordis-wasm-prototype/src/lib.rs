@@ -3166,7 +3166,7 @@ pub fn validate_packet(packet: &ValuePacket) -> Result<(), WasmError> {
                     edges[index].push(packet_reference(*target, packet.nodes.len())?);
                 }
             }
-            ValueNode::CaseValue((_, target)) => {
+            ValueNode::CaseValue((_, Some(target))) => {
                 edges[index].push(packet_reference(*target, packet.nodes.len())?);
             }
             ValueNode::Attachment(resource)
@@ -4155,9 +4155,9 @@ pub(crate) mod contract_registration_tests {
     }
 
     #[cfg(not(miri))]
-    crate::test_harness::cordis_test! {
+    use crate::test_harness as harness;
+    harness::cordis_test! {
         async fn multi_generation_invocation_receipts_and_empty_waterfall_guard_hold() {
-            use crate::test_harness as harness;
             let _ = std::any::type_name::<harness::FdLeakGuard>();
             let root = Context::new();
             let reg_a = root

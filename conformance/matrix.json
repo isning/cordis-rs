@@ -4811,7 +4811,7 @@
       "ownerId": "native-contract",
       "evidenceKind": "rust-contract",
       "targetTestIds": [
-        "t105_provider_drift_rejects_old_settlement"
+        "provider_drift_rejects_old_settlement"
       ],
       "expectedTrace": "semantic endpoint without private topology",
       "terminalAssertion": "callback occurrence joins provider generation",

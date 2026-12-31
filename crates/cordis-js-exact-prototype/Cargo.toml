@@ -78,32 +78,7 @@ sha2 = "0.10"
 sys_traits = { version = "0.1.29", features = ["libc", "real"], optional = true }
 
 [dev-dependencies]
-sha1 = "0.10"
 tokio = { workspace = true, features = ["time"] }
-
-[[test]]
-name = "portable_v8"
-required-features = ["v8", "test-support"]
-
-[[test]]
-name = "portable_v8_provider"
-required-features = ["v8", "test-support"]
-
-[[test]]
-name = "portable_event_v8"
-required-features = ["v8", "test-support"]
-
-[[test]]
-name = "t129_v8_park_lifecycle"
-required-features = ["v8", "test-support"]
-
-[[test]]
-name = "t094_rust_provider_v8_consumer"
-required-features = ["v8", "test-support"]
-
-[[test]]
-name = "t095_v8_provider_rust_consumer"
-required-features = ["v8", "test-support"]
 
 [build-dependencies]
 deno_napi = { version = "=0.191.0", optional = true }
@@ -119,205 +94,25 @@ name = "cordis-rs-dsh-host"
 path = "src/bin/cordis-rs-dsh-host.rs"
 required-features = ["foreground"]
 
-[[test]]
-name = "dsh_complete_graph_t064"
-required-features = ["dsh-host"]
-
-[[test]]
-name = "dsh_static_client_t067"
-required-features = ["dsh-host"]
-
-[[test]]
-name = "http_t060"
-required-features = ["v8", "test-support"]
-
-[[test]]
-name = "dsh_first_plugin_t063"
-required-features = ["dsh-host"]
-
-[[test]]
-name = "dsh_client_boot_t066"
-required-features = ["dsh-host"]
-
-[[test]]
-name = "environment_t055"
-required-features = ["v8", "test-support"]
-
-[[test]]
-name = "package_graph_t056"
-required-features = ["v8", "test-support"]
-
-[[test]]
-name = "crypto_t057"
-required-features = ["v8", "test-support"]
-
-[[test]]
-name = "filesystem_t058"
-required-features = ["v8", "test-support"]
-
-[[test]]
-name = "node_t059"
-required-features = ["v8", "test-support"]
-
 [lints]
 workspace = true
 
 [[test]]
-name = "t116_performance"
+name = "v8_core_suite"
+path = "tests/v8_core_suite/main.rs"
+required-features = ["v8"]
+
+[[test]]
+name = "v8_runtime_suite"
+path = "tests/v8_runtime_suite/main.rs"
 required-features = ["v8", "test-support"]
 
-[[bin]]
-name = "cordis-js-exact-probe"
-required-features = ["v8"]
-
-[[bin]]
-name = "t056-closure-snapshot"
-required-features = ["v8"]
-
-[[bin]]
-name = "t057-closure-snapshot"
-required-features = ["v8"]
-
-[[bin]]
-name = "t058-closure-snapshot"
-required-features = ["v8"]
+[[test]]
+name = "dsh_host_suite"
+path = "tests/dsh_host_suite/main.rs"
+required-features = ["dsh-host"]
 
 [[test]]
-name = "around_next_differential"
-required-features = ["v8"]
-
-[[test]]
-name = "bail_waterfall_differential"
-required-features = ["v8"]
-
-[[test]]
-name = "child_registry"
-required-features = ["v8"]
-
-[[test]]
-name = "child_self_dispose"
-required-features = ["v8"]
-
-[[test]]
-name = "child_update_replace"
-required-features = ["v8"]
-
-[[test]]
-name = "component_shapes"
-required-features = ["v8"]
-
-[[test]]
-name = "config_standard_schema"
-required-features = ["v8"]
-
-[[test]]
-name = "context_construction"
-required-features = ["v8"]
-
-[[test]]
-name = "context_differential"
-required-features = ["v8"]
-
-[[test]]
-name = "context_proxy"
-required-features = ["v8"]
-
-[[test]]
-name = "error_shapes_differential"
-required-features = ["v8"]
-
-[[test]]
-name = "event_errors_differential"
-required-features = ["v8"]
-
-[[test]]
-name = "event_modes_differential"
-required-features = ["v8"]
-
-[[test]]
-name = "full_public_surface"
-required-features = ["v8"]
-
-[[test]]
-name = "function_plugin"
-required-features = ["v8"]
-
-[[test]]
-name = "iterator_effects_differential"
-required-features = ["v8"]
-
-[[test]]
-name = "lifecycle_cleanup_differential"
-required-features = ["v8"]
-
-[[test]]
-name = "listener_routing_differential"
-required-features = ["v8"]
-
-[[test]]
-name = "mixin_configured_inject"
-required-features = ["v8"]
-
-[[test]]
-name = "nested_mutation_differential"
-required-features = ["v8"]
-
-[[test]]
-name = "portable_capability_v8"
-required-features = ["v8"]
-
-[[test]]
-name = "promise_effects_differential"
-required-features = ["v8"]
-
-[[test]]
-name = "service_object_identity"
-required-features = ["v8"]
-
-[[test]]
-name = "service_reentry"
-required-features = ["v8"]
-
-[[test]]
-name = "service_value_shapes"
-required-features = ["v8"]
-
-[[test]]
-name = "service_withdrawal_replacement"
-required-features = ["v8"]
-
-[[test]]
-name = "source_map_diagnostics"
-required-features = ["v8"]
-
-[[test]]
-name = "v8_actor_lifecycle"
-required-features = ["v8"]
-
-[[test]]
-name = "v8_domain_lease"
-required-features = ["v8"]
-
-[[test]]
-name = "virtual_cordis_module"
-required-features = ["v8"]
-
-[[test]]
-name = "websocket_t061"
-required-features = ["v8"]
-
-[[test]]
-name = "js_permissions_sandbox"
-required-features = ["v8"]
-
-[[test]]
-name = "bun_ffi_boundary_safety"
+name = "bun_ffi_suite"
+path = "tests/bun_ffi_suite/main.rs"
 required-features = ["bun-catalog"]
-
-[[test]]
-name = "v8_isolation_and_handles"
-required-features = ["v8", "test-support"]
-
-[[test]]
-name = "loader_guest_config"
-required-features = ["v8", "test-support"]
