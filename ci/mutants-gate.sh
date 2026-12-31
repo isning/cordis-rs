@@ -546,11 +546,31 @@ def package_features(pkg: str, crate_dir: str) -> str:
         "cordis-bundle": ["http-fetch"],
     }
     feats = list(table.get(pkg, []))
-    if pkg == "cordis-permissions-contract":
-        ct = open(os.path.join(crate_dir, "Cargo.toml"), "r", encoding="utf-8").read()
-        if "fs =" in ct or "fs=" in ct:
-            feats.append("fs")
-    return ",".join(feats)
+    ct = open(os.path.join(crate_dir, "Cargo.toml"), "r", encoding="utf-8").read()
+    if pkg == "cordis-permissions-contract" and ("fs =" in ct or "fs=" in ct):
+        feats.append("fs")
+    if pkg == "cordis-cli" and ("http-fetch =" in ct or "http-fetch=" in ct):
+        feats.append("http-fetch")
+    if pkg == "cordis-plugin-sdk" and ("wasm-guest-sim =" in ct or "wasm-guest-sim=" in ct):
+        feats.append("wasm-guest-sim")
+    if pkg == "cordis-backend-v8" and ("node-compat =" in ct or "node-compat=" in ct):
+        feats.extend(["node-compat", "test-support"])
+    if pkg == "cordis-dsh-host":
+        feats.extend(["v8", "bun-catalog"])
+    return ",".join(dict.fromkeys(feats))
+
+
+def package_test_packages(pkg: str, pkg_dirs: dict[str, str]) -> str:
+    cross_map: dict[str, list[str]] = {
+        "cordis-foreign": ["cordis-conformance"],
+        "cordis-js-wire": ["cordis-backend-v8", "cordis-backend-bun", "cordis-dsh-host"],
+        "cordis-wit-bindings": ["cordis-backend-wasm", "cordis-conformance"],
+        "cordis-backend-native": ["cordis-conformance"],
+        "cordis-backend-wasm": ["cordis-conformance"],
+        "cordis-backend-v8": ["cordis-conformance"],
+    }
+    present = [tp for tp in cross_map.get(pkg, []) if tp in pkg_dirs]
+    return ",".join(present)
 
 
 def resolve_enabled_features(ct_data: dict, active_csv: str) -> set[str]:
@@ -569,9 +589,22 @@ def resolve_enabled_features(ct_data: dict, active_csv: str) -> set[str]:
     return enabled
 
 
+def target_uses_trybuild(entry_path: str) -> bool:
+    if "trybuild" in open(entry_path, "r", encoding="utf-8").read():
+        return True
+    if os.path.basename(entry_path) == "main.rs":
+        suite_dir = os.path.dirname(entry_path)
+        for sub in glob.glob(os.path.join(suite_dir, "**", "*.rs"), recursive=True):
+            if "trybuild" in open(sub, "r", encoding="utf-8").read():
+                return True
+    return False
+
+
 def package_non_trybuild_test_targets(crate_dir: str, active_csv: str) -> str:
-    test_files = sorted(glob.glob(os.path.join(crate_dir, "tests", "*.rs")))
-    has_trybuild = any("trybuild" in open(tf, "r", encoding="utf-8").read() for tf in test_files)
+    top_rs = glob.glob(os.path.join(crate_dir, "tests", "*.rs"))
+    sub_mains = glob.glob(os.path.join(crate_dir, "tests", "*", "main.rs"))
+    test_files = sorted(set(top_rs + sub_mains))
+    has_trybuild = any(target_uses_trybuild(tf) for tf in test_files)
     if not has_trybuild:
         return ""
     ct_data = tomllib.loads(open(os.path.join(crate_dir, "Cargo.toml"), "r", encoding="utf-8").read())
@@ -580,16 +613,26 @@ def package_non_trybuild_test_targets(crate_dir: str, active_csv: str) -> str:
     path_to_name: dict[str, str] = {}
     for entry in ct_data.get("test", []):
         tname = entry.get("name", "")
-        tpath = entry.get("path", f"tests/{tname}.rs")
+        default_rel = (
+            f"tests/{tname}/main.rs"
+            if os.path.exists(os.path.join(crate_dir, "tests", tname, "main.rs"))
+            else f"tests/{tname}.rs"
+        )
+        tpath = entry.get("path", default_rel)
         req_by_name[tname] = set(entry.get("required-features", []))
         path_to_name[os.path.normpath(os.path.join(crate_dir, tpath))] = tname
 
     selected: list[str] = []
     for tf in test_files:
-        if "trybuild" in open(tf, "r", encoding="utf-8").read():
+        if target_uses_trybuild(tf):
             continue
         norm_tf = os.path.normpath(tf)
-        tname = path_to_name.get(norm_tf, os.path.splitext(os.path.basename(tf))[0])
+        inferred = (
+            os.path.basename(os.path.dirname(tf))
+            if os.path.basename(tf) == "main.rs"
+            else os.path.splitext(os.path.basename(tf))[0]
+        )
+        tname = path_to_name.get(norm_tf, inferred)
         if req_by_name.get(tname, set()).issubset(enabled):
             selected.append(tname)
     return ",".join(sorted(set(selected)))
@@ -602,7 +645,8 @@ with open(plan_tsv_path, "w", encoding="utf-8") as plan_f:
             pf.writelines(pkg_patches[pkg])
         feats = package_features(pkg, pkg_dirs[pkg])
         skips = package_non_trybuild_test_targets(pkg_dirs[pkg], feats)
-        plan_f.write(f"{pkg}|{patch_path}|{feats}|{skips}\n")
+        test_pkgs = package_test_packages(pkg, pkg_dirs)
+        plan_f.write(f"{pkg}|{patch_path}|{feats}|{skips}|{test_pkgs}\n")
 PY
 
 if [ ! -s "$plan_tsv" ]; then
@@ -660,13 +704,19 @@ cleanup_all() {
 }
 trap cleanup_all EXIT
 
-while IFS='|' read -r pkg pkg_diff feats skips; do
+if [ "$dry_run" != "1" ] && [ -x "./scripts/build-test-fixtures.sh" ]; then
+  CORDIS_FIXTURE_DIR="$(./scripts/build-test-fixtures.sh --print-dir)"
+  export CORDIS_FIXTURE_DIR
+  ./scripts/build-test-fixtures.sh
+fi
+
+while IFS='|' read -r pkg pkg_diff feats skips test_pkgs; do
   [ -z "$pkg" ] && continue
   active_feats="$feats"
   if [ "$dry_run" != "1" ] && [ -z "$mutants_runner" ] && command -v cargo >/dev/null 2>&1; then
     if [ -n "$active_feats" ] && ! cargo check --locked -p "$pkg" --tests --features "$active_feats" >/dev/null 2>&1; then
-      printf 'mutants-gate: optional feature set `%s` on `%s` did not compile; falling back to default features\n' "$active_feats" "$pkg" >&2
-      active_feats=""
+      printf 'mutants-gate: FAILED — configured feature set `%s` on `%s` failed to compile\n' "$active_feats" "$pkg" >&2
+      exit 2
     fi
     if ! cargo check --locked -p "$pkg" --tests ${active_feats:+--features "$active_feats"} >/dev/null 2>&1; then
       ensure_base_wt
@@ -698,6 +748,12 @@ while IFS='|' read -r pkg pkg_diff feats skips; do
   )
   if [ -n "$active_feats" ]; then
     cmd+=(--features "$active_feats")
+  fi
+  if [ -n "${test_pkgs:-}" ]; then
+    IFS=',' read -r -a tpkg_arr <<<"$test_pkgs"
+    for tp in "${tpkg_arr[@]}"; do
+      [ -n "$tp" ] && cmd+=(--test-package "$tp")
+    done
   fi
   if [ -n "$skips" ]; then
     cmd+=(--cargo-test-arg --lib)

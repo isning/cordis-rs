@@ -66,15 +66,34 @@ if [ "${#lcov_files[@]}" -eq 0 ]; then
     echo "coverage-gate: cargo-llvm-cov not installed and no --lcov file supplied" >&2
     exit 1
   fi
-  mkdir -p target/llvm-cov
-  lane1_features="cordis-bundle/http-fetch,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-executor/experimental-foreign,cordis-loader/polyglot-routing,cordis-wasm-prototype/test-support,cordis-js-exact-prototype/dsh-host,cordis-js-exact-prototype/test-support"
-  if grep -Fq 'fs =' crates/cordis-permissions-contract/Cargo.toml 2>/dev/null; then
-    lane1_features="cordis-permissions-contract/fs,${lane1_features}"
+  if [ -x "./scripts/build-test-fixtures.sh" ]; then
+    CORDIS_FIXTURE_DIR="$(./scripts/build-test-fixtures.sh --print-dir)"
+    export CORDIS_FIXTURE_DIR
+    ./scripts/build-test-fixtures.sh
   fi
+  mkdir -p target/llvm-cov
+  feat_list=(
+    "cordis-bundle/http-fetch"
+    "cordis-plugin-sdk/host-static"
+    "cordis-plugin-sdk/shared-runtime"
+    "cordis-loader/polyglot-routing"
+  )
+  grep -Fq 'fs =' crates/cordis-permissions-contract/Cargo.toml 2>/dev/null && feat_list+=("cordis-permissions-contract/fs")
+  grep -Fq 'http-fetch' crates/cordis-cli/Cargo.toml 2>/dev/null && feat_list+=("cordis-cli/http-fetch")
+  grep -Fq 'wasm-guest-sim' crates/cordis-plugin-sdk/Cargo.toml 2>/dev/null && feat_list+=("cordis-plugin-sdk/wasm-guest-sim")
+  [ -f crates/cordis-executor/Cargo.toml ] && feat_list+=("cordis-executor/experimental-foreign" "cordis-executor/embedded-bun")
+  [ -f crates/cordis-wasm-prototype/Cargo.toml ] && feat_list+=("cordis-wasm-prototype/test-support")
+  [ -f crates/cordis-js-exact-prototype/Cargo.toml ] && feat_list+=("cordis-js-exact-prototype/dsh-host" "cordis-js-exact-prototype/test-support")
+  [ -f crates/cordis-backend-v8/Cargo.toml ] && feat_list+=("cordis-backend-v8/node-compat" "cordis-backend-v8/test-support")
+  [ -f crates/cordis-dsh-host/Cargo.toml ] && feat_list+=("cordis-dsh-host/v8" "cordis-dsh-host/bun-catalog")
+  lane1_features="$(IFS=,; echo "${feat_list[*]}")"
   cargo llvm-cov clean --workspace
   cargo llvm-cov --no-report --locked --no-fail-fast --workspace --features "$lane1_features"
-  cargo llvm-cov --no-report --locked --no-fail-fast -p cordis-js-exact-prototype --no-default-features --features "bun-catalog,test-support" || true
-  cargo llvm-cov --no-report --locked --no-fail-fast -p cordis-executor --features embedded-bun --lib
+  if [ -f crates/cordis-js-exact-prototype/Cargo.toml ]; then
+    cargo llvm-cov --no-report --locked --no-fail-fast -p cordis-js-exact-prototype --no-default-features --features "bun-catalog,test-support" || true
+  elif [ -f crates/cordis-dsh-host/Cargo.toml ]; then
+    cargo llvm-cov --no-report --locked --no-fail-fast -p cordis-dsh-host --no-default-features --features "bun-catalog" || true
+  fi
   cargo llvm-cov report --branch --lcov --output-path target/llvm-cov/merged.lcov
   lcov_files+=("target/llvm-cov/merged.lcov")
 fi

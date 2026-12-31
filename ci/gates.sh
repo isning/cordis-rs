@@ -35,7 +35,18 @@ export RUSTUP_TOOLCHAIN="$canonical_rust"
 logdir=target/gates
 mkdir -p "$logdir"
 
-all_gates=(toolchain fmt clippy vocab test doc examples latest)
+fast_inner_loop="${CORDIS_FAST_INNER_LOOP:-0}"
+if [ "${1:-}" = "--fast" ]; then
+  fast_inner_loop=1
+  shift
+fi
+if [ "$fast_inner_loop" = "1" ]; then
+  all_gates=(toolchain fmt clippy vocab test doc examples)
+  ws_flag=()
+else
+  all_gates=(toolchain fmt clippy vocab test doc examples latest)
+  ws_flag=(--workspace)
+fi
 is_gate() {
   local candidate=$1 gate
   for gate in "${all_gates[@]}"; do
@@ -71,17 +82,31 @@ gate_toolchain() { ci/toolchain-contract.sh; }
 
 gate_fmt()    { cargo fmt --all --check; }
 
-gate_clippy() { cargo clippy --locked --workspace --all-targets -- -D warnings; }
-
-gate_vocab()  {
-  ci/harness-vocab-scan.sh \
-    && ci/guard-protected-paths.sh --ticket "$run_id" \
-    && ci/policy-scan.sh
+ensure_test_fixtures() {
+  if [ -x "./scripts/build-test-fixtures.sh" ]; then
+    CORDIS_FIXTURE_DIR="$(./scripts/build-test-fixtures.sh --print-dir)"
+    export CORDIS_FIXTURE_DIR
+    ./scripts/build-test-fixtures.sh || return 1
+  fi
 }
 
-gate_test()   { ci/internal-api-contract.sh && timeout --kill-after=5s "${GATES_TEST_TIMEOUT:-300}" cargo test --locked --workspace; }
+gate_clippy() { cargo clippy --locked "${ws_flag[@]}" --all-targets -- -D warnings; }
 
-gate_doc()    { ci/readme-version-contract.sh && RUSTDOCFLAGS='-D warnings' cargo doc --locked --workspace --no-deps; }
+gate_vocab()  {
+  local ps_args=()
+  [ "$fast_inner_loop" = "1" ] && ps_args+=(--skip-bench)
+  ci/harness-vocab-scan.sh \
+    && ci/guard-protected-paths.sh --ticket "$run_id" \
+    && ci/policy-scan.sh "${ps_args[@]}"
+}
+
+gate_test()   {
+  ensure_test_fixtures \
+    && ci/internal-api-contract.sh \
+    && timeout --kill-after=5s "${GATES_TEST_TIMEOUT:-300}" cargo test --locked "${ws_flag[@]}"
+}
+
+gate_doc()    { ci/readme-version-contract.sh && RUSTDOCFLAGS='-D warnings' cargo doc --locked "${ws_flag[@]}" --no-deps; }
 
 gate_latest() { RUSTUP_TOOLCHAIN=stable cargo check --locked --workspace --all-targets; }
 
@@ -89,7 +114,7 @@ gate_examples() {
   # Build first so the per-example timeout measures run time, not cold
   # compile (same rationale as the CI job). Examples are headless and
   # self-terminating; stdin stays closed so the gate never depends on a TTY.
-  cargo build --locked --workspace || return
+  cargo build --locked "${ws_flag[@]}" || return
   # The example list stays hardcoded and hand-updated in ci.yml; deriving it
   # here keeps one source of truth. Deriving zero
   # names is an error — an empty list would pass the gate vacuously.

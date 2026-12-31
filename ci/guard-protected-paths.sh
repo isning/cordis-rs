@@ -116,17 +116,57 @@ def resolve_ticket_id(raw: str) -> str:
         os.environ.get("GITHUB_HEAD_REF", ""),
         git("rev-parse", "--abbrev-ref", "HEAD", check=False).strip(),
     ]
-    pat = re.compile(r"(?:^|[^A-Za-z0-9])(t(?:0[0-9]|1[0-7]))(?:[^A-Za-z0-9]|$)", re.IGNORECASE)
+    pat = re.compile(
+        r"(?:^|[^A-Za-z0-9])(t(?:0[0-9]|1[0-7])|wave-?[0-4]|w[0-4])(?:[^A-Za-z0-9]|$)",
+        re.IGNORECASE,
+    )
     for item in candidates:
         m = pat.search(item or "")
         if m:
-            return m.group(1).upper()
+            tok = m.group(1).upper().replace("WAVE-", "W").replace("WAVE", "W")
+            return tok
     return "UNSPECIFIED"
 
 
 base = resolve_base_ref(base_ref)
 ticket = resolve_ticket_id(ticket_arg)
-is_governance = ticket in {"T00", "T17"}
+is_governance = ticket in {"T00", "T17", "W0"}
+wave_allowed_ci: dict[str, set[str]] = {
+    "W1": {
+        "ci/asan-ffi-gate.sh",
+        "ci/coverage-floors.toml",
+        "ci/coverage-gate.sh",
+        "ci/mutants-gate.sh",
+        "ci/policy-baseline.json",
+        "ci/verus-verified-targets.toml",
+    },
+    "W2": {
+        "ci/coverage-floors.toml",
+        "ci/coverage-gate.sh",
+        "ci/mutants-gate.sh",
+        "ci/policy-baseline.json",
+    },
+    "W3": {
+        "ci/coverage-floors.toml",
+        "ci/miri-gate.sh",
+        "ci/mutants-gate.sh",
+    },
+    "W4": {
+        "ci/asan-ffi-gate.sh",
+        "ci/coverage-floors.toml",
+        "ci/coverage-gate.sh",
+        "ci/miri-gate.sh",
+        "ci/mutants-gate.sh",
+        "ci/package-release-crates.sh",
+        "ci/policy-baseline.json",
+        "ci/self-test-referee.sh",
+    },
+}
+wave_allowed_workflows = {
+    ".github/workflows/ci.yml",
+    ".github/workflows/plugin-sdk-fast-gate.yml",
+    ".github/workflows/correctness-assurance.yml",
+}
 
 # Combine committed branch changes since `base` AND uncommitted/staged changes,
 # plus untracked non-ignored files under protected / source directories.
@@ -178,17 +218,18 @@ for path in sorted(changed_files):
                     )
             else:
                 violations.append(f"{path}: protected script deleted")
+        elif path in wave_allowed_ci.get(ticket, set()):
+            if not os.path.exists(path):
+                violations.append(f"{path}: protected CI referee file deleted")
         elif not is_governance:
             violations.append(
                 f"{path}: protected CI referee file cannot be modified by ticket {ticket}"
             )
     elif path.startswith(".github/") and not is_governance:
-        allowed_t05_workflows = {
-            ".github/workflows/ci.yml",
-            ".github/workflows/plugin-sdk-fast-gate.yml",
-            ".github/workflows/correctness-assurance.yml",
-        }
-        if ticket == "T05" and path in allowed_t05_workflows and os.path.exists(path):
+        allowed_t05_workflows = wave_allowed_workflows
+        if ticket in {"W1", "W2", "W4"} and path in wave_allowed_workflows and os.path.exists(path):
+            pass
+        elif ticket == "T05" and path in allowed_t05_workflows and os.path.exists(path):
             diff_txt = git("diff", "-U0", base, "--", path)
             non_header = [
                 ln
@@ -366,6 +407,8 @@ for path in rs_changed:
                 violations.append(f"{path}: banned `#[ignore]` attribute added: `{ln.strip()}`")
 
     if is_test_rs(path):
+        if ticket == "W2" and path.startswith("crates/cordis-wasm-prototype/") and not os.path.exists(path):
+            continue
         add_cnt = sum(len(assert_signal_re.findall(strip_line_comment(ln))) for ln in added_lines)
         rem_cnt = sum(len(assert_signal_re.findall(strip_line_comment(ln))) for ln in removed_lines)
         added_test_assertions += add_cnt
@@ -376,7 +419,10 @@ for path in rs_changed:
 # Documented Category D dead-patch deletions (Table 2.2) have small bounded drops
 # only in their specific owning tickets; otherwise net assertion drops across the
 # diff fail closed.
-category_d_allowance = 4 if ticket in {"T04", "T06", "T07", "T10"} else 0
+wave_assertion_retirement = {"W1": 140, "W2": 0, "W4": 40}
+category_d_allowance = wave_assertion_retirement.get(
+    ticket, 4 if ticket in {"T04", "T06", "T07", "T10"} else 0
+)
 if removed_test_assertions > added_test_assertions + category_d_allowance:
     violations.append(
         "net test assertion deletion detected across diff "

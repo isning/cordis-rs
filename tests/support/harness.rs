@@ -842,6 +842,51 @@ where
 /// ```
 macro_rules! cordis_test {
     (
+        paused:
+        $(
+            $(#[$meta:meta])*
+            $vis:vis async fn $name:ident() $body:block
+        )+
+    ) => {
+        $(
+            $(#[$meta])*
+            #[test]
+            $vis fn $name() {
+                let timeout = harness::resolve_watchdog_timeout(
+                    harness::DEFAULT_WATCHDOG_TIMEOUT_MS,
+                );
+                harness::with_serialized_fd_guard(
+                    stringify!($name),
+                    || {
+                        let rt = ::tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .start_paused(true)
+                            .build()
+                            .expect("build cordis_test! paused warmup runtime");
+                        rt.block_on(async {});
+                        drop(rt);
+                    },
+                    || {
+                        harness::run_watched_pass(
+                            stringify!($name),
+                            "current_thread(start_paused)",
+                            timeout,
+                            move || {
+                                let rt = ::tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .start_paused(true)
+                                    .build()
+                                    .expect("build cordis_test! paused tokio runtime");
+                                rt.block_on(async move $body);
+                                drop(rt);
+                            },
+                        );
+                    },
+                );
+            }
+        )+
+    };
+    (
         $(
             $(#[$meta:meta])*
             $vis:vis async fn $name:ident() $body:block
@@ -937,3 +982,28 @@ macro_rules! cordis_test {
 }
 
 pub(crate) use cordis_test;
+
+/// Builds an auxiliary multi-thread Tokio runtime for cross-runtime origin/observer
+/// shutdown survival tests without adding a hard `tokio` dependency to pure-`std` crates.
+macro_rules! aux_multi_thread_runtime {
+    ($workers:expr) => {
+        ::tokio::runtime::Builder::new_multi_thread()
+            .worker_threads($workers)
+            .enable_all()
+            .build()
+            .expect("build auxiliary multi-thread tokio runtime")
+    };
+}
+pub(crate) use aux_multi_thread_runtime;
+
+/// Builds an auxiliary current-thread Tokio runtime for cross-runtime observer tests
+/// without adding a hard `tokio` dependency to pure-`std` crates.
+macro_rules! aux_current_thread_runtime {
+    () => {
+        ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build auxiliary current-thread tokio runtime")
+    };
+}
+pub(crate) use aux_current_thread_runtime;
