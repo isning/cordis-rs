@@ -4,6 +4,7 @@
 #[path = "../../../../tests/support/harness.rs"]
 mod harness;
 
+mod wasi_host_passthrough;
 mod wasm_component_executor;
 mod wasm_hibernation_and_rehydrate_invariants;
 mod wasm_quotas_and_circuit_breaker;

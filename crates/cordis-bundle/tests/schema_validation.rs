@@ -9,14 +9,14 @@ use cordis_bundle::{
     AbiHashInputs, ArtifactEntry, ArtifactKind, BUNDLE_SCHEMA_VERSION, BundleManifest,
     DEFAULT_WASM_MEMORY_CAP_BYTES, HOST_TARGET_TRIPLE, HostCompatReq, MAX_WASM_LINEAR_MEMORY_BYTES,
     MIN_WASM_MEMORY_CAP_BYTES, RuntimeDeps, SafeRelPath, SdkMetaCrateEntry, SdkMetaManifest,
-    Sha256Digest, TargetTriple, WASM_GUEST_STACK_SIZE_BYTES, WasmBundleExtension,
+    Sha256Digest, TargetTriple, WASM_GUEST_STACK_SIZE_BYTES, WasmBundleExtension, sha256_of,
 };
 use cordis_permissions_contract::PermissionEntitlements;
 
 // === 1. Runner & Rig ===
 
 fn sample_digest(tag: &[u8]) -> Sha256Digest {
-    Sha256Digest::from_bytes(tag)
+    sha256_of(tag)
 }
 
 fn baseline_manifest() -> BundleManifest {
@@ -32,7 +32,7 @@ fn baseline_manifest() -> BundleManifest {
             abi: "wasm-component-v1".to_owned(),
             triple: TargetTriple::parse("wasm32-wasip2").unwrap(),
             entry: SafeRelPath::parse("artifacts/mod.wasm").unwrap(),
-            artifact_digest: sample_digest(b"wasm-v1"),
+            artifact_digest: Some(sample_digest(b"wasm-v1")),
             required_caps: vec!["cordis:plugin/host@0.4.0".to_owned()],
             runtime_deps: None,
         }],
@@ -315,7 +315,7 @@ const MANIFEST_JSON_CASES: &[ManifestJsonCase] = &[
     },
 ];
 
-// === 4. `primary_digest`, `AbiHashInputs` 5-Field Sensitivity & `SdkMetaManifest` / `RuntimeDeps` ===
+// === 4. `primary_digest`, `AbiHashInputs` 4-Field Sensitivity & `SdkMetaManifest` / `RuntimeDeps` ===
 
 #[test]
 fn bundle_manifest_wasm_ext_abi_hash_and_runtime_meta_perturbations_hold() {
@@ -334,7 +334,7 @@ fn bundle_manifest_wasm_ext_abi_hash_and_runtime_meta_perturbations_hold() {
         abi: "wasm-component-v1".to_owned(),
         triple: TargetTriple::parse("wasm32-wasip2").unwrap(),
         entry: SafeRelPath::parse("artifacts/mod_v2.wasm").unwrap(),
-        artifact_digest: sample_digest(b"wasm-v2"),
+        artifact_digest: Some(sample_digest(b"wasm-v2")),
         required_caps: vec!["cordis:plugin/host@0.4.0".to_owned()],
         runtime_deps: None,
     };
@@ -343,7 +343,7 @@ fn bundle_manifest_wasm_ext_abi_hash_and_runtime_meta_perturbations_hold() {
         abi: "stabby-v1".to_owned(),
         triple: TargetTriple::parse("x86_64-unknown-linux-gnu").unwrap(),
         entry: SafeRelPath::parse("artifacts/libmod.so").unwrap(),
-        artifact_digest: sample_digest(b"native-linux"),
+        artifact_digest: Some(sample_digest(b"native-linux")),
         required_caps: Vec::new(),
         runtime_deps: None,
     };
@@ -370,7 +370,6 @@ fn bundle_manifest_wasm_ext_abi_hash_and_runtime_meta_perturbations_hold() {
         std_svh: "svh00112233".to_owned(),
         target_triple: TargetTriple::parse(HOST_TARGET_TRIPLE).unwrap(),
         panic_mode: "unwind".to_owned(),
-        sdk_lockfile_sha256: "f".repeat(64),
     };
     let base_hash = base_inputs.compute_abi_hash();
     assert_eq!(base_hash.len(), 16);
@@ -383,9 +382,7 @@ fn bundle_manifest_wasm_ext_abi_hash_and_runtime_meta_perturbations_hold() {
     f3.target_triple = TargetTriple::parse("aarch64-unknown-linux-musl").unwrap();
     let mut f4 = base_inputs.clone();
     f4.panic_mode = "abort".to_owned();
-    let mut f5 = base_inputs.clone();
-    f5.sdk_lockfile_sha256 = "e".repeat(64);
-    for (idx, perturbed) in [f1, f2, f3, f4, f5].iter().enumerate() {
+    for (idx, perturbed) in [f1, f2, f3, f4].iter().enumerate() {
         assert_ne!(
             perturbed.compute_abi_hash(),
             base_hash,
@@ -439,4 +436,44 @@ fn bundle_manifest_wasm_ext_abi_hash_and_runtime_meta_perturbations_hold() {
     let mut bad_deps_val = serde_json::to_value(&deps).unwrap();
     bad_deps_val["extra_dep"] = serde_json::json!(false);
     assert!(serde_json::from_value::<RuntimeDeps>(bad_deps_val).is_err());
+}
+
+#[test]
+fn primary_digest_returns_none_when_any_artifact_is_unsealed() {
+    let mut m = BundleManifest {
+        bundle_schema: cordis_bundle::BUNDLE_SCHEMA_VERSION,
+        plugin_id: "org.example.unsealed".to_owned(),
+        version: "0.1.0".to_owned(),
+        host_compat: cordis_bundle::DEFAULT_HOST_COMPAT
+            .parse()
+            .expect("host_compat"),
+        permissions: Default::default(),
+        locales: Default::default(),
+        extensions: Default::default(),
+        artifacts: vec![ArtifactEntry {
+            kind: ArtifactKind::Wasm,
+            abi: "wasm-component-v1".to_owned(),
+            triple: TargetTriple::parse("wasm32-wasip2").expect("triple"),
+            entry: cordis_bundle::SafeRelPath::parse("plugin.wasm").expect("entry"),
+            artifact_digest: None,
+            required_caps: Vec::new(),
+            runtime_deps: None,
+        }],
+    };
+    assert_eq!(m.primary_digest(), None);
+
+    m.artifacts.push(ArtifactEntry {
+        kind: ArtifactKind::Wasm,
+        abi: "core-wasm-v1".to_owned(),
+        triple: TargetTriple::parse("wasm32-unknown-unknown").expect("triple"),
+        entry: cordis_bundle::SafeRelPath::parse("core.wasm").expect("entry"),
+        artifact_digest: Some(sample_digest(b"sealed-sibling")),
+        required_caps: Vec::new(),
+        runtime_deps: None,
+    });
+    assert_eq!(
+        m.primary_digest(),
+        None,
+        "mixed sealed + unsealed bundle must return None"
+    );
 }

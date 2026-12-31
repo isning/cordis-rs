@@ -2,7 +2,6 @@
 //! background convergence across non-Tokio caller cancellation and `era_swap`
 //! `AbandonSlotOnDrop` unwind safety across pre-claim and post-claim destructor panics.
 
-
 use std::convert::Infallible;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -10,12 +9,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context as TaskContext, Poll, Waker};
 
+use crate::harness::{self, boundary, cordis_test};
 use cordis_core::lifecycle::{EraSwapError, LifecycleOperation};
 use cordis_core::{
     Context, FiberHandle, FiberState, InjectSpec, Plugin, PreparedChange, PreparedPlugin,
     RootConfig, Service,
 };
-use crate::harness::{self, boundary, cordis_test};
 use parking_lot::Mutex;
 
 // ============================================================================

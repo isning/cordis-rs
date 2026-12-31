@@ -3,7 +3,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
-inventory="$(cargo test --locked -p cordis-wasm-prototype --features test-support --test portable_wasm -- --list)"
+inventory="$(cargo test --locked -p cordis-executor --features experimental-foreign --test portable_wasm -- --list)"
 for name in \
   one_catalog_load_plan_owns_all_nine_generated_capability_cells \
   generated_wasm_stream_waiting_sender_joins_provider_disposal \
@@ -17,7 +17,7 @@ done
 log="$repo_root/target/t098/manifest.log"
 next_log="$repo_root/target/t098/next.log"
 mkdir -p "$(dirname "$log")"
-cargo test --locked -p cordis-wasm-prototype --features test-support --test portable_wasm \
+cargo test --locked -p cordis-executor --features experimental-foreign --test portable_wasm \
   one_catalog_load_plan_owns_all_nine_generated_capability_cells -- --exact --nocapture 2>&1 | tee "$log"
 cargo test --locked -p cordis-executor --features experimental-foreign --test portable_event \
   native_around_uses_one_core_owned_single_use_next_capability -- --exact --nocapture 2>&1 | tee "$next_log"
@@ -33,21 +33,21 @@ const receipt = JSON.parse(lines[0].slice(prefix.length))
 const identity = path => ({path,sha256:crypto.createHash('sha256').update(fs.readFileSync(path)).digest('hex')})
 const schema = 'crates/cordis-executor/fixtures/portable/contracts.schema.mjs'
 const echoGenerator = 'crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs'
-const witGenerator = 'crates/cordis-wasm-prototype/scripts/generate-portable-abi-wit.mjs'
-const wasmGenerator = 'crates/cordis-wasm-prototype/scripts/generate-portable-echo-wasm.mjs'
+const witGenerator = 'crates/cordis-executor/scripts/generate-portable-abi-wit.mjs'
+const wasmGenerator = 'crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs'
 const eventGenerator = 'crates/cordis-executor/scripts/generate-portable-event.mjs'
-const wit = 'crates/cordis-wasm-prototype/wit/world.wit'
+const wit = 'crates/cordis-plugin-abi/wit/cordis-plugin.wit'
 const echoContract = 'crates/cordis-js-exact-prototype/fixtures/portable/echo.contract.json'
 const lookupContract = 'crates/cordis-executor/fixtures/portable/lookup.event.json'
 const rustBinding = 'crates/cordis-js-exact-prototype/fixtures/portable/generated_echo.rs'
 const v8Binding = 'crates/cordis-js-exact-prototype/fixtures/portable/generated-echo.mjs'
-const component = 'crates/cordis-wasm-prototype/tests/fixtures/rust-guest.component.wasm'
+const component = 'crates/cordis-executor/tests/fixtures/rust-guest.component.wasm'
 const guestInputs = [
-  'crates/cordis-wasm-prototype/fixtures/rust-guest/Cargo.lock',
-  'crates/cordis-wasm-prototype/fixtures/rust-guest/Cargo.toml',
-  'crates/cordis-wasm-prototype/fixtures/rust-guest/src/generated_echo.rs',
-  'crates/cordis-wasm-prototype/fixtures/rust-guest/src/generated_lookup_event.rs',
-  'crates/cordis-wasm-prototype/fixtures/rust-guest/src/lib.rs',
+  'crates/cordis-executor/fixtures/rust-guest/Cargo.lock',
+  'crates/cordis-executor/fixtures/rust-guest/Cargo.toml',
+  'crates/cordis-executor/fixtures/rust-guest/src/generated_echo.rs',
+  'crates/cordis-executor/fixtures/rust-guest/src/generated_lookup_event.rs',
+  'crates/cordis-executor/fixtures/rust-guest/src/lib.rs',
 ]
 const expected = {
   rust:{...identity(rustBinding),generator:`node ${echoGenerator} --check`,sourceChain:[schema,echoGenerator,rustBinding].map(identity)},
@@ -66,7 +66,7 @@ for name in \
   generated_wasm_stream_restart_stales_old_sender_without_rebinding \
   generated_wasm_stream_caller_cancel_releases_waiting_send \
   harness_shutdown_joins_zero_credit_sender; do
-  cargo test --locked -p cordis-wasm-prototype --features test-support --test portable_wasm "$name" -- --exact
+  cargo test --locked -p cordis-executor --features experimental-foreign --test portable_wasm "$name" -- --exact
 done
 cargo test --locked -p cordis-core --features 'internal-api experimental-foreign' --lib \
   capability::tests::portable_call_moves_one_stream_half_and_cross_generation_credit_unblocks_send -- --exact
@@ -74,10 +74,10 @@ cargo test --locked -p cordis-executor --features experimental-foreign \
   --test portable_capability_native caller_cancel_and_provider_teardown_have_one_terminal_winner -- --exact
 
 node crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs --check
-node crates/cordis-wasm-prototype/scripts/generate-portable-echo-wasm.mjs --check
-node crates/cordis-wasm-prototype/scripts/generate-portable-abi-wit.mjs --check
-expected_guest_sources=$'crates/cordis-wasm-prototype/fixtures/rust-guest/src/generated_echo.rs\ncrates/cordis-wasm-prototype/fixtures/rust-guest/src/generated_lookup_event.rs\ncrates/cordis-wasm-prototype/fixtures/rust-guest/src/lib.rs'
-actual_guest_sources="$(find crates/cordis-wasm-prototype/fixtures/rust-guest/src -maxdepth 1 -type f -print | sort)"
+node crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs --check
+node crates/cordis-executor/scripts/generate-portable-abi-wit.mjs --check
+expected_guest_sources=$'crates/cordis-executor/fixtures/rust-guest/src/generated_echo.rs\ncrates/cordis-executor/fixtures/rust-guest/src/generated_lookup_event.rs\ncrates/cordis-executor/fixtures/rust-guest/src/lib.rs'
+actual_guest_sources="$(find crates/cordis-executor/fixtures/rust-guest/src -maxdepth 1 -type f -print | sort)"
 [[ "$actual_guest_sources" == "$expected_guest_sources" ]] || {
   echo 'T098 Rust guest source inventory differs' >&2
   diff -u <(printf '%s\n' "$expected_guest_sources") <(printf '%s\n' "$actual_guest_sources") || true

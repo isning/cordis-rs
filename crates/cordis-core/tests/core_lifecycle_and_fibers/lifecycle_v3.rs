@@ -2,7 +2,6 @@
 
 use crate::harness::{self, cordis_test};
 
-
 use cordis_core::effect::EffectRegistrationError;
 use cordis_core::lifecycle::{PluginFailureKind, ReadyError, WaitStateError};
 use cordis_core::{Context, FiberState, InjectSpec, Plugin, PreparedPlugin, Service};

@@ -10,7 +10,7 @@
     {
       "id": "conformance:profiles.json",
       "path": "conformance/profiles.json",
-      "sha256": "613856f48f77de73e9371b68072ba52fe35afd48461df4050bbf2210eb99ed76"
+      "sha256": "15515129f4e8d8f9251ec4d072d6184b6c664b7640f3dd2201a7cc218112c860"
     },
     {
       "id": "conformance:platforms.json",
@@ -30,7 +30,7 @@
     {
       "id": "conformance:negative-cases.json",
       "path": "conformance/negative-cases.json",
-      "sha256": "c8b5e4f6635ed1f242df121d514abfb295ebffb64474260a646261bb47aae87d"
+      "sha256": "04526efd3e39c788ea02f8d46a3d21160ab4beec5c9a44bd121b8fb0145b8e1e"
     },
     {
       "id": "conformance:performance.json",
@@ -40,7 +40,7 @@
     {
       "id": "conformance:semantic-cases.json",
       "path": "conformance/semantic-cases.json",
-      "sha256": "bdb1bc4968a1720e25c4acb7fd69f95fc9d01004215f587daeeacee103db4c74"
+      "sha256": "e4dfd2c55b7b51f520b897f6ec54a350f46f8948328269b0ab5e137043736824"
     },
     {
       "id": "crates:cordis-js-exact-prototype:artifacts:exact-conformance-matrix.json",

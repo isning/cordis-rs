@@ -23,7 +23,7 @@ use cordis_loader::outcome::EntryOutcome;
 use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, PluginEntry};
-use cordis_package::{PreparedTargetIdentity, Sha256Digest, TargetFailure};
+use cordis_package::{PreparedTargetIdentity, TargetFailure};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::convert::Infallible;
@@ -125,9 +125,9 @@ fn identity(key: &str, artifact: &[u8], executor: &str) -> PreparedTargetIdentit
         key,
         "@cordis/t095-generated-portable",
         None,
-        Sha256Digest::of(artifact),
+        cordis_package::sha256_of(artifact),
         key,
-        Sha256Digest::of(artifact),
+        cordis_package::sha256_of(artifact),
         executor,
         "cordis-portable@1",
         "generated-portable",
@@ -461,10 +461,10 @@ cordis_test! {
             "ticket": "T095",
             "authority": "core-service-event-stores",
             "artifacts": {
-                "serviceProvider": Sha256Digest::of(include_bytes!("../../fixtures/portable/generated-echo.mjs")).to_hex(),
-                "eventProvider": Sha256Digest::of(include_bytes!("../../fixtures/portable/generated-lookup.mjs")).to_hex(),
-                "serviceConsumer": Sha256Digest::of(include_bytes!("../../fixtures/portable/generated_echo.rs")).to_hex(),
-                "eventConsumer": Sha256Digest::of(include_bytes!("../../../cordis-executor/fixtures/portable/generated_lookup.rs")).to_hex()
+                "serviceProvider": cordis_package::sha256_of(include_bytes!("../../fixtures/portable/generated-echo.mjs")).to_hex(),
+                "eventProvider": cordis_package::sha256_of(include_bytes!("../../fixtures/portable/generated-lookup.mjs")).to_hex(),
+                "serviceConsumer": cordis_package::sha256_of(include_bytes!("../../fixtures/portable/generated_echo.rs")).to_hex(),
+                "eventConsumer": cordis_package::sha256_of(include_bytes!("../../../cordis-executor/fixtures/portable/generated_lookup.rs")).to_hex()
             },
             "serviceResponse": {"text": service_response.text, "bytes": service_response.bytes},
             "eventQueryResult": event_answer,

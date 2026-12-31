@@ -1,8 +1,7 @@
 //! Issue 31 contract: typed Event roles, explicit Scope routing, and state factories.
 
-
-use crate::harness;
 use crate::common;
+use crate::harness;
 #[path = "../event_roles_parts/mod.rs"]
 mod event_roles_parts;
 use cordis_core::event::{
@@ -690,7 +689,6 @@ impl Plugin for ClaimedClosePlugin {
         Ok(())
     }
 }
-
 
 #[path = "event_roles_part2.rs"]
 mod part_2;

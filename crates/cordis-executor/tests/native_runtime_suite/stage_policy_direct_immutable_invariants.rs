@@ -7,14 +7,13 @@
 //! - Dropping the loaded `StabbyExecutor` NEVER deletes or modifies the original
 //!   immutable library file on disk.
 
-
 use crate::harness;
 use harness::cordis_test;
 
 use std::collections::HashSet;
+use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::ffi::OsString;
 use std::io;
-use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 

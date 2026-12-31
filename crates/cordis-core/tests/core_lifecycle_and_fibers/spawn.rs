@@ -671,6 +671,5 @@ cordis_test! {
     }
 }
 
-
 #[path = "spawn_part1.rs"]
 mod part_1;

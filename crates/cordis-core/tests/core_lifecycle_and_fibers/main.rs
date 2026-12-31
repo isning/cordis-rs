@@ -1,9 +1,9 @@
 //! Consolidated integration test suite `core_lifecycle_and_fibers`.
 
-#[path = "../../../../tests/support/harness.rs"]
-pub(crate) mod harness;
 #[path = "../common/mod.rs"]
 pub(crate) mod common;
+#[path = "../../../../tests/support/harness.rs"]
+pub(crate) mod harness;
 #[path = "../support/race_barrier.rs"]
 pub(crate) mod race_barrier;
 

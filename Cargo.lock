@@ -1204,9 +1204,11 @@ dependencies = [
  "sha2",
  "sourcemap",
  "sys_traits",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "wat",
 ]
 
 [[package]]
@@ -1240,6 +1242,7 @@ dependencies = [
 name = "cordis-package"
 version = "0.6.1"
 dependencies = [
+ "cordis-permissions-contract",
  "oxc_allocator",
  "oxc_module_lexer",
  "oxc_parser",
@@ -1331,24 +1334,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "trybuild",
-]
-
-[[package]]
-name = "cordis-wasm-prototype"
-version = "0.6.1"
-dependencies = [
- "cordis-core",
- "cordis-executor",
- "cordis-js-exact-prototype",
- "cordis-loader",
- "cordis-package",
- "examples-common",
- "parking_lot",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "wasmtime",
- "wasmtime-wasi",
 ]
 
 [[package]]

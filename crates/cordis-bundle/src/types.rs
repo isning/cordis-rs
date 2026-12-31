@@ -199,108 +199,14 @@ impl<'de> Deserialize<'de> for SafeRelPath {
     }
 }
 
-/// Validated lowercase 64-hex SHA-256 content digest.
-///
-/// Serializes as `"sha256:<64-lowercase-hex>"` by default (matching `cordis.bundle.json`'s
-/// `artifact_digest` format) with zero intermediate `String` allocation. Use [`serde_bare_hex`]
-/// for bare 64-hex fields such as `runtime_deps.bundle_sha256`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Sha256Digest(String);
+pub use cordis_permissions_contract::{
+    HexStr64, Sha256Digest, Sha256DigestParseError, serde_bare_hex,
+};
 
-impl Sha256Digest {
-    /// Computes the SHA-256 digest of `bytes`.
-    #[must_use]
-    pub fn from_bytes(bytes: &[u8]) -> Self {
-        let digest = Sha256::digest(bytes);
-        Self::from_digest_output(&digest)
-    }
-
-    pub(crate) fn from_digest_output(digest: &[u8]) -> Self {
-        Self(lower_hex_string::<64>(digest))
-    }
-
-    /// Parses a bare 64-lowercase-hex SHA-256 digest.
-    pub fn parse_hex(raw: &str) -> Result<Self, TypeValidationError> {
-        if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            return Err(TypeValidationError::InvalidDigest {
-                value: raw.to_owned(),
-                reason: "expected 64 lowercase hex characters".to_owned(),
-            });
-        }
-        Ok(Self(raw.to_owned()))
-    }
-
-    /// Parses a `"sha256:<64-lowercase-hex>"` digest string.
-    pub fn parse_prefixed(raw: &str) -> Result<Self, TypeValidationError> {
-        let hex =
-            raw.strip_prefix("sha256:")
-                .ok_or_else(|| TypeValidationError::InvalidDigest {
-                    value: raw.to_owned(),
-                    reason: "expected `sha256:<64-lowercase-hex>` prefix".to_owned(),
-                })?;
-        Self::parse_hex(hex)
-    }
-
-    /// Returns the bare 64-lowercase-hex digest string.
-    #[must_use]
-    pub fn as_hex(&self) -> &str {
-        &self.0
-    }
-
-    /// Returns the `"sha256:<64-lowercase-hex>"` representation.
-    #[must_use]
-    pub fn to_prefixed_string(&self) -> String {
-        format!("sha256:{}", self.0)
-    }
-}
-
-impl fmt::Display for Sha256Digest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "sha256:{}", self.0)
-    }
-}
-
-impl FromStr for Sha256Digest {
-    type Err = TypeValidationError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse_prefixed(s)
-    }
-}
-
-impl Serialize for Sha256Digest {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for Sha256Digest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse_prefixed(&raw).map_err(serde::de::Error::custom)
-    }
-}
-
-/// Serde adapter for serializing and deserializing [`Sha256Digest`] as bare 64-lowercase-hex.
-pub mod serde_bare_hex {
-    use super::Sha256Digest;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    /// Serializes a [`Sha256Digest`] as a bare 64-lowercase-hex string.
-    pub fn serialize<S: Serializer>(
-        digest: &Sha256Digest,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(digest.as_hex())
-    }
-
-    /// Deserializes a bare 64-lowercase-hex string into a [`Sha256Digest`].
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Sha256Digest, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        Sha256Digest::parse_hex(&raw).map_err(serde::de::Error::custom)
-    }
+/// Computes the SHA-256 [`Sha256Digest`] of `bytes`.
+#[must_use]
+pub fn sha256_of(bytes: &[u8]) -> Sha256Digest {
+    Sha256Digest::from_raw(Sha256::digest(bytes).into())
 }
 
 /// Validated SemVer host compatibility requirement (`host_compat`).

@@ -39,7 +39,7 @@ fn prepares_unchanged_cycle_dynamic_and_tla_sources_once() {
 
     let scenario = graph.module("./scenarios/modules.mjs").unwrap();
     assert_eq!(
-        scenario.source_sha256().to_string(),
+        scenario.source_sha256().to_hex(),
         "a0a636a2b58d17274990fe9901ec29a4b8f401fb44259f109e5565d742ce280a"
     );
     assert_eq!(
@@ -63,7 +63,7 @@ fn prepares_unchanged_cycle_dynamic_and_tla_sources_once() {
 
     let tla = graph.module("./modules/tla.mjs").unwrap();
     assert_eq!(
-        tla.source_sha256().to_string(),
+        tla.source_sha256().to_hex(),
         "7f7e6f387feeb00c18569cd7d0d078da2fa9db79aa4f4862a568b78e32bebdee"
     );
     assert_eq!(
@@ -76,7 +76,7 @@ fn prepares_unchanged_cycle_dynamic_and_tla_sources_once() {
         .unwrap();
     assert_eq!(graph.graph_sha256(), second.graph_sha256());
     assert_eq!(
-        graph.graph_sha256().to_string(),
+        graph.graph_sha256().to_hex(),
         "b2672ac14b1ede922a517228a5c990d21cdf71af1bedde7cf72ac0989ef232a0"
     );
     assert_eq!(graph.modules(), second.modules());
@@ -96,7 +96,7 @@ fn selects_the_existing_exact_export_and_preserves_external_edges() {
     assert_eq!(graph.modules().len(), 1);
     let module = graph.module("./lib/index.js").unwrap();
     assert_eq!(
-        module.source_sha256().to_string(),
+        module.source_sha256().to_hex(),
         "c09e3471a0d5381d4dd2f540cd1f7b95f7cee4b72dea593e9dc28acd4ded0811"
     );
     assert_eq!(module.edges().len(), 7);

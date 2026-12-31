@@ -1,10 +1,9 @@
 //! A user Input destructor can mutate a Service after old-era disposal.
 
-
+use crate::harness::{self, cordis_test};
 use cordis_core::{
     Context, FiberState, InjectSpec, Plugin, PreparedChange, PreparedPlugin, Service,
 };
-use crate::harness::{self, cordis_test};
 use parking_lot::Mutex;
 use std::convert::Infallible;
 use std::sync::Arc;

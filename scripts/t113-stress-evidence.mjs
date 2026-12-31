@@ -1,4 +1,4 @@
-export const stressCommand = ['test', '--locked', '-p', 'cordis-wasm-prototype', '--features', 'test-support',
+export const stressCommand = ['test', '--locked', '-p', 'cordis-executor', '--features', 'test-support',
   '--test', 't097_v8_wasm_bidirectional', '--', '--test-threads=1', '--show-output']
 export const legacyStressCommand = [...stressCommand.slice(0, -1), '--nocapture']
 

@@ -293,7 +293,7 @@ impl ModuleGraphBuilder {
                 id.clone(),
                 PreparedModule {
                     id,
-                    source_sha256: Sha256Digest::of(&source),
+                    source_sha256: crate::sha256_of(&source),
                     source,
                     edges,
                 },
@@ -587,15 +587,25 @@ fn graph_digest(
     modules: &BTreeMap<ModuleId, PreparedModule>,
 ) -> Sha256Digest {
     let mut digest = Sha256::new();
+    let mut hex_buf = [0u8; 64];
     hash_field(&mut digest, b"cordis-package-module-graph-v1");
     hash_field(&mut digest, package_name.as_bytes());
-    hash_field(&mut digest, manifest_sha256.to_string().as_bytes());
+    hash_field(
+        &mut digest,
+        manifest_sha256.encode_hex_stack(&mut hex_buf).as_bytes(),
+    );
     hash_field(&mut digest, entry.as_str().as_bytes());
     hash_field(&mut digest, &(modules.len() as u64).to_be_bytes());
     for (id, module) in modules {
         hash_field(&mut digest, b"module");
         hash_field(&mut digest, id.as_str().as_bytes());
-        hash_field(&mut digest, module.source_sha256.to_string().as_bytes());
+        hash_field(
+            &mut digest,
+            module
+                .source_sha256
+                .encode_hex_stack(&mut hex_buf)
+                .as_bytes(),
+        );
         hash_field(&mut digest, &(module.edges.len() as u64).to_be_bytes());
         for edge in &module.edges {
             hash_field(&mut digest, b"edge");
@@ -619,7 +629,7 @@ fn graph_digest(
             }
         }
     }
-    Sha256Digest(digest.finalize().into())
+    Sha256Digest::from_raw(digest.finalize().into())
 }
 
 fn hash_field(digest: &mut Sha256, value: &[u8]) {

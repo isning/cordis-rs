@@ -5,11 +5,11 @@ use crate::common;
 #[path = "../effects_parts/mod.rs"]
 mod effects_parts;
 
+use crate::harness::{self, cordis_test};
 use common::{bounded, ordinary_fiber_count};
 use cordis_core::effect::{EffectRegistration, TaskRegistrationError};
 use cordis_core::logger::BufferExporter;
 use cordis_core::{BoxError, Context, FiberHandle, FiberState, Level, Plugin, PreparedPlugin};
-use crate::harness::{self, cordis_test};
 use parking_lot::Mutex;
 use std::convert::Infallible;
 use std::future::Future;

@@ -2,7 +2,7 @@
 //! `BigInt` & key-order-independent `configsDeepEqual`, `restoreConfig` prototype/depth/cycle
 //! guards, and 512-entry `O(1)` catalog operations.
 
-
+use crate::harness::{self, cordis_test};
 use cordis_core::{Context, FiberHandle, Plugin, PreparedPlugin};
 use cordis_executor::ForeignPlugin;
 use cordis_js_exact_prototype::{
@@ -11,7 +11,6 @@ use cordis_js_exact_prototype::{
     V8PackageModulePlugin,
 };
 use deno_core::ModuleSpecifier;
-use crate::harness::{self, cordis_test};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;

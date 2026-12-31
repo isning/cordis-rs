@@ -9,6 +9,11 @@
 
 #![warn(missing_docs)]
 
+#[cfg(not(verus))]
+pub use cordis_permissions_contract::{
+    CallerContext, current_caller_context, with_caller_context, with_optional_caller_context,
+};
+
 #[cfg(verus)]
 use vstd::prelude::*;
 
@@ -510,8 +515,9 @@ pub struct PermissionPolicyConfig {
 pub struct PermissionLockEntry {
     /// Canonical plugin ID (required in serialized lockfiles).
     pub plugin_id: String,
-    /// Content digest (`sha256:<64-lowercase-hex>`) or SemVer version of the approved plugin.
-    pub artifact_digest: String,
+    /// Optional content digest (`sha256:<64-lowercase-hex>`) of the approved sealed plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_digest: Option<cordis_permissions_contract::Sha256Digest>,
     /// Approved permission IDs.
     #[serde(default)]
     pub approved_permissions: BTreeSet<String>,
@@ -532,16 +538,12 @@ pub struct PermissionLockEntry {
     pub allow_private_listen: bool,
 }
 
+/// Returns `true` when upgrading from a sealed (`Some(digest)`) lock entry to an
+/// unsealed (`None`) entry, which must fail closed and require reapproval.
+#[must_use]
 #[cfg(not(verus))]
-fn is_valid_lock_artifact_digest(digest: &str) -> bool {
-    if let Some(hex) = digest.strip_prefix("sha256:") {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-    } else {
-        validate_semver_version(digest).is_ok()
-    }
+pub fn is_unsealed_downgrade(old: &PermissionLockEntry, new: &PermissionLockEntry) -> bool {
+    old.artifact_digest.is_some() && new.artifact_digest.is_none()
 }
 
 #[cfg(not(verus))]
@@ -588,15 +590,6 @@ impl PermissionLockEntry {
             plugin_id: self.plugin_id.clone(),
             reason: reason.to_owned(),
         })?;
-        if !is_valid_lock_artifact_digest(&self.artifact_digest) {
-            return Err(PermissionError::InvalidManifest {
-                plugin_id: self.plugin_id.clone(),
-                reason: format!(
-                    "invalid artifact_digest '{}': expected sha256:<64-lowercase-hex> or valid semver",
-                    self.artifact_digest
-                ),
-            });
-        }
         for perm in &self.approved_permissions {
             validate_declared_permission_id(perm).map_err(|reason| {
                 PermissionError::InvalidManifest {
@@ -646,22 +639,25 @@ pub struct PermissionUpgradeDiff {
     pub escalated_private_ips: bool,
     /// True if inbound private/loopback listen access escalated from `false` to `true`.
     pub escalated_private_listen: bool,
+    /// True if a sealed lock entry (`Some(digest)`) downgraded to unsealed (`None`).
+    pub downgraded_to_unsealed: bool,
 }
 
 #[cfg(not(verus))]
 impl PermissionUpgradeDiff {
     /// Returns `true` if the candidate requests any capability not subsumed
-    /// by the previously approved baseline.
+    /// by the previously approved baseline or downgrades from sealed to unsealed.
     #[must_use]
     pub fn requires_reapproval(&self) -> bool {
-        upgrade_requires_reapproval_core(
-            self.added_permissions.len(),
-            self.added_hosts.len(),
-            self.added_env.len(),
-            self.added_paths.len(),
-            self.escalated_private_ips,
-            self.escalated_private_listen,
-        )
+        self.downgraded_to_unsealed
+            || upgrade_requires_reapproval_core(
+                self.added_permissions.len(),
+                self.added_hosts.len(),
+                self.added_env.len(),
+                self.added_paths.len(),
+                self.escalated_private_ips,
+                self.escalated_private_listen,
+            )
     }
 }
 
@@ -846,6 +842,7 @@ pub fn diff_lock_entries(
             added_paths: req_paths,
             escalated_private_ips: requested.allow_private_ips,
             escalated_private_listen: requested.allow_private_listen,
+            downgraded_to_unsealed: false,
         };
     };
 
@@ -890,6 +887,7 @@ pub fn diff_lock_entries(
         added_paths,
         escalated_private_ips: !prev.allow_private_ips && requested.allow_private_ips,
         escalated_private_listen: !prev.allow_private_listen && requested.allow_private_listen,
+        downgraded_to_unsealed: is_unsealed_downgrade(prev, requested),
     }
 }
 
@@ -898,11 +896,10 @@ pub fn diff_lock_entries(
 #[cfg(not(verus))]
 pub fn lock_entry_from_entitlements(
     plugin_id: impl Into<String>,
-    artifact_digest: impl Into<String>,
+    artifact_digest: Option<cordis_permissions_contract::Sha256Digest>,
     entitlements: &PermissionEntitlements,
 ) -> Result<PermissionLockEntry, PermissionError> {
     let plugin_id = plugin_id.into();
-    let artifact_digest = artifact_digest.into();
     validate_plugin_id(&plugin_id).map_err(|reason| PermissionError::InvalidManifest {
         plugin_id: plugin_id.clone(),
         reason: reason.to_owned(),
@@ -1872,6 +1869,7 @@ impl PermissionGrant {
             added_paths,
             escalated_private_ips: !prev.allow_private_net && next.allow_private_net,
             escalated_private_listen: !prev.allow_private_listen && next.allow_private_listen,
+            downgraded_to_unsealed: false,
         }
     }
 

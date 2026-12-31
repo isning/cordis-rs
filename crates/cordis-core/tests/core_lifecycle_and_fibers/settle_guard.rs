@@ -8,6 +8,7 @@ use crate::common;
 #[path = "../settle_guard_parts/mod.rs"]
 mod settle_guard_parts;
 
+use crate::harness::{self, cordis_test};
 use common::bounded;
 use cordis_core::effect::EffectRegistration;
 use cordis_core::lifecycle::{
@@ -17,7 +18,6 @@ use cordis_core::lifecycle::{
 use cordis_core::{
     Context, FiberHandle, FiberId, FiberState, Plugin, PreparedChange, PreparedPlugin,
 };
-use crate::harness::{self, cordis_test};
 use parking_lot::Mutex;
 use std::convert::Infallible;
 use std::future::Future;

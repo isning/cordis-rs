@@ -144,7 +144,6 @@ fn cli_perms_diff_blocks_privilege_escalation_with_exit_code_2() {
   "plugins": {
     "demo.bot": {
       "plugin_id": "demo.bot",
-      "artifact_digest": "0.1.0",
       "approved_permissions": ["fs.read"],
       "approved_hosts": [],
       "approved_env": [],
@@ -346,8 +345,10 @@ fn cli_build_emits_multi_target_bundle_and_enforces_dual_track_compat() {
     let artifacts = bundle_val["artifacts"].as_array().unwrap();
     assert_eq!(artifacts.len(), 2);
     for art in artifacts {
-        let digest = art["artifact_digest"].as_str().unwrap();
-        assert!(digest.starts_with("sha256:") && digest.len() == 71);
+        assert!(
+            art.get("artifact_digest").is_none(),
+            "default dev build must be unsealed"
+        );
         let rel = art["entry"].as_str().unwrap();
         assert!(dist_dir.join(rel).exists());
     }
@@ -531,10 +532,8 @@ fn cordis_new_c_real_compile_bundle_and_inspect() {
     assert_eq!(artifacts[0]["target"], "native");
     assert_eq!(artifacts[0]["abi"], "c-abi-v1");
     assert!(
-        artifacts[0]["artifact_digest"]
-            .as_str()
-            .unwrap()
-            .starts_with("sha256:")
+        artifacts[0].get("artifact_digest").is_none(),
+        "default dev build must be unsealed"
     );
 
     // 3. `cordis plugin inspect` succeeds on the real compiled bundle
@@ -1281,7 +1280,6 @@ fn cli_perms_diff_displays_localized_reasons_for_target_only_escalations() {
   "plugins": {
     "demo.targets": {
       "plugin_id": "demo.targets",
-      "artifact_digest": "0.1.0",
       "approved_permissions": ["net:connect", "env:read", "fs:read"],
       "approved_hosts": ["old.example.com:443"],
       "approved_env": ["OLD_VAR"],
@@ -1448,7 +1446,6 @@ fn cli_perms_diff_matches_whitespace_padded_fs_targets() {
   "plugins": {
     "demo.fspad": {
       "plugin_id": "demo.fspad",
-      "artifact_digest": "0.1.0",
       "approved_permissions": ["fs:read", "fs:write"],
       "approved_hosts": [],
       "approved_env": [],

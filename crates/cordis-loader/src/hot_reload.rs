@@ -3,7 +3,6 @@
 //! shared-library unload policies.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -15,7 +14,6 @@ use cordis_executor::{
 };
 use cordis_permissions::{PermissionChecker, PermissionGrant, PermissionLockEntry};
 use parking_lot::{Mutex as SyncMutex, RwLock};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::{Notify, Semaphore};
 
@@ -428,16 +426,8 @@ impl ArtifactStagingDir {
         source_path: &Path,
         bytes: &[u8],
     ) -> Result<StagedArtifact, HotReloadError> {
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        let digest = hasher.finalize();
-        let mut sha256_hex = String::with_capacity(64);
-        for b in digest {
-            let _ = write!(&mut sha256_hex, "{b:02x}");
-        }
-        let short_hash = &sha256_hex[..16];
-
         let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let sha256_hex = format!("p{}-g{generation}", std::process::id());
         let sanitized_key: String = logical_key
             .chars()
             .map(|c| {
@@ -475,11 +465,9 @@ impl ArtifactStagingDir {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let final_name = if attempt == 0 {
-                format!("{sanitized_key}-p{pid}-g{generation}-{nonce:x}-{short_hash}.{ext}")
+                format!("{sanitized_key}-p{pid}-g{generation}-{nonce:x}.{ext}")
             } else {
-                format!(
-                    "{sanitized_key}-p{pid}-g{generation}-{nonce:x}-r{attempt}-{short_hash}.{ext}"
-                )
+                format!("{sanitized_key}-p{pid}-g{generation}-{nonce:x}-r{attempt}.{ext}")
             };
             let candidate = self.root.join(&final_name);
             match tmp.persist_noclobber(&candidate) {
@@ -1693,7 +1681,7 @@ fn resolve_bundle_if_applicable_blocking(
 
     let lock_baseline = lock_entry_from_entitlements(
         &manifest.plugin_id,
-        selected.artifact.artifact_digest.to_string(),
+        selected.artifact.artifact_digest,
         &manifest.permissions,
     )
     .map_err(PermissionHostError::Compile)?;
@@ -1709,7 +1697,7 @@ fn resolve_bundle_if_applicable_blocking(
             let store = store_lock.read();
             Arc::new(store.evaluate_hot_reload_upgrade_with_grant(
                 &manifest.plugin_id,
-                selected.artifact.artifact_digest.to_string(),
+                selected.artifact.artifact_digest,
                 &manifest.permissions,
                 Some(dirs),
                 previous_baseline,

@@ -9,7 +9,6 @@ const root = new URL('../', import.meta.url)
 const sourceUrl = new URL('fixtures/portable/lookup.event.json', root)
 const outputUrl = new URL('fixtures/portable/generated_lookup.rs', root)
 const jsOutputUrl = new URL('../cordis-js-exact-prototype/fixtures/portable/generated-lookup.mjs', root)
-const wasmOutputUrl = new URL('../cordis-wasm-prototype/fixtures/rust-guest/src/generated_lookup_event.rs', root)
 const source = {
   schemaVersion: PORTABLE_SCHEMA_VERSION,
   abi: { event: portableAbi.event },
@@ -625,9 +624,6 @@ const artifacts = [
 // The backend introduction commits add their own generated fixtures.
 if (existsSync(new URL('../cordis-js-exact-prototype/Cargo.toml', root))) {
   artifacts.push([jsOutputUrl, jsOutput])
-}
-if (existsSync(new URL('../cordis-wasm-prototype/Cargo.toml', root))) {
-  artifacts.push([wasmOutputUrl, wasmOutput])
 }
 
 const check = process.argv.includes('--check')

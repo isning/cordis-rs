@@ -417,14 +417,11 @@ mod http_fetch {
                 deny,
                 ..PermissionPolicyConfig::default()
             };
-            let grant = PermissionGrant::compile(
-                "cordis.cli.runtime",
-                &entitlements,
-                None,
-                &policy,
-                None,
-            )
-            .map_err(|e| format!("failed to compile runtime fetch permission policy: {e}"))?;
+            let grant =
+                PermissionGrant::compile("cordis.cli.runtime", &entitlements, None, &policy, None)
+                    .map_err(|e| {
+                        format!("failed to compile runtime fetch permission policy: {e}")
+                    })?;
             Ok(Self {
                 checker: PermissionChecker::new(grant),
             })

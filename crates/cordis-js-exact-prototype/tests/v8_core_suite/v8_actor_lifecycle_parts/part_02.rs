@@ -118,7 +118,7 @@ fn selected_fixture_digest() -> Sha256Digest {
         bytes.extend_from_slice(&(source.len() as u64).to_be_bytes());
         bytes.extend_from_slice(source);
     }
-    Sha256Digest::of(&bytes)
+    cordis_package::sha256_of(&bytes)
 }
 
 async fn wait_for_admitted_then_removed(

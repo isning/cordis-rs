@@ -1,11 +1,10 @@
 //! Table-driven spawn outcome parity suite comparing ordinary `Context::spawn`
 //! against `__internal::spawn_prepared_retaining_initial_failure`.
 
-
+use crate::harness::{self, cordis_test};
 use cordis_core::__internal::{RetainedSpawnOutcome, spawn_prepared_retaining_initial_failure};
 use cordis_core::lifecycle::{PluginFailureKind, SpawnError};
 use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
-use crate::harness::{self, cordis_test};
 use parking_lot::Mutex;
 use std::convert::Infallible;
 use std::sync::Arc;

@@ -34,21 +34,21 @@ const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex
 const identity = path => ({path,sha256:hash(path)})
 const schema = 'crates/cordis-executor/fixtures/portable/contracts.schema.mjs'
 const echoGenerator = 'crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs'
-const witGenerator = 'crates/cordis-wasm-prototype/scripts/generate-portable-abi-wit.mjs'
-const wasmGenerator = 'crates/cordis-wasm-prototype/scripts/generate-portable-echo-wasm.mjs'
+const witGenerator = 'crates/cordis-executor/scripts/generate-portable-abi-wit.mjs'
+const wasmGenerator = 'crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs'
 const eventGenerator = 'crates/cordis-executor/scripts/generate-portable-event.mjs'
 const echoContract = 'crates/cordis-js-exact-prototype/fixtures/portable/echo.contract.json'
 const lookupContract = 'crates/cordis-executor/fixtures/portable/lookup.event.json'
-const wit = 'crates/cordis-wasm-prototype/wit/world.wit'
+const wit = 'crates/cordis-plugin-abi/wit/cordis-plugin.wit'
 const rustBinding = 'crates/cordis-js-exact-prototype/fixtures/portable/generated_echo.rs'
 const v8Binding = 'crates/cordis-js-exact-prototype/fixtures/portable/generated-echo.mjs'
-const component = 'crates/cordis-wasm-prototype/tests/fixtures/rust-guest.component.wasm'
+const component = 'crates/cordis-executor/tests/fixtures/rust-guest.component.wasm'
 const guestInputs = [
-  'crates/cordis-wasm-prototype/fixtures/rust-guest/Cargo.lock',
-  'crates/cordis-wasm-prototype/fixtures/rust-guest/Cargo.toml',
-  'crates/cordis-wasm-prototype/fixtures/rust-guest/src/generated_echo.rs',
-  'crates/cordis-wasm-prototype/fixtures/rust-guest/src/generated_lookup_event.rs',
-  'crates/cordis-wasm-prototype/fixtures/rust-guest/src/lib.rs',
+  'crates/cordis-executor/fixtures/rust-guest/Cargo.lock',
+  'crates/cordis-executor/fixtures/rust-guest/Cargo.toml',
+  'crates/cordis-executor/fixtures/rust-guest/src/generated_echo.rs',
+  'crates/cordis-executor/fixtures/rust-guest/src/generated_lookup_event.rs',
+  'crates/cordis-executor/fixtures/rust-guest/src/lib.rs',
 ]
 const expectedProvenance = {
   ticket:'T098',authority:'core-capability-occurrences',

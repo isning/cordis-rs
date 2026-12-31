@@ -318,7 +318,6 @@ async fn started_operation_await_cancel_drop_and_restart_share_core_terminal_tru
 }
 }
 
-
 harness::cordis_test! {
 async fn retained_host_issue_refuses_after_restart_and_disposal() {
     let root = Context::new();

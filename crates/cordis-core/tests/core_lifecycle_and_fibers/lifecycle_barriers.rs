@@ -2,7 +2,6 @@
 
 use crate::harness::{self, cordis_test};
 
-
 use cordis_core::lifecycle::{LifecycleOperation, PluginFailureKind, RestartError};
 use cordis_core::{
     Context, FiberState, InjectSpec, Plugin, PreparedChange, PreparedPlugin, Service, UpdateOutcome,
@@ -662,7 +661,6 @@ fn committed_era_swap_survives_origin_runtime_shutdown() {
     assert_ne!(successor.id(), source_id);
     assert_eq!(applies.load(Ordering::SeqCst), 2);
 }
-
 
 #[path = "lifecycle_barriers_part1.rs"]
 mod part_1;

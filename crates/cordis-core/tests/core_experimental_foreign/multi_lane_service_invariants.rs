@@ -1,6 +1,5 @@
 //! Forward and invariant tests for C1 multi-lane ServiceSlot, RwLock store, and Fiber inverted index.
 
-
 use crate::harness;
 
 use cordis_core::event::WireCodecMask;
@@ -426,7 +425,6 @@ fn multi_lane_set_enforces_exact_lane_set_equality() {
         .unwrap();
     assert_eq!(root.try_service::<MultiSvc>().unwrap().0, 20);
 }
-
 
 harness::cordis_test! {
 async fn multi_lane_portable_fingerprint_monotonicity_and_status_roundtrip_tables_hold() {

@@ -154,7 +154,11 @@ fn hot_reload_lockfile_persists_and_blocks_privilege_escalation() {
     let d2 = format!("sha256:{}", "2".repeat(64));
     let d3 = format!("sha256:{}", "3".repeat(64));
     store
-        .approve_and_persist("demo.reload", &d1, &v1_entitlements)
+        .approve_and_persist(
+            "demo.reload",
+            Some(cordis_bundle::Sha256Digest::parse_prefixed(&d1).unwrap()),
+            &v1_entitlements,
+        )
         .expect("approve v1");
     assert!(lock_path.exists());
 
@@ -163,7 +167,12 @@ fn hot_reload_lockfile_persists_and_blocks_privilege_escalation() {
 
     // Same-or-subset entitlements hot-reload succeeds.
     let ok_checker = reopened
-        .evaluate_hot_reload_upgrade("demo.reload", &d2, &v1_entitlements, Some(dirs.clone()))
+        .evaluate_hot_reload_upgrade(
+            "demo.reload",
+            Some(cordis_bundle::Sha256Digest::parse_prefixed(&d2).unwrap()),
+            &v1_entitlements,
+            Some(dirs.clone()),
+        )
         .expect("same-permission hot reload should succeed");
     assert!(ok_checker.check_permission("fs.read").is_ok());
 
@@ -186,7 +195,12 @@ fn hot_reload_lockfile_persists_and_blocks_privilege_escalation() {
     };
 
     let err = reopened
-        .evaluate_hot_reload_upgrade("demo.reload", &d3, &v2_escalated, Some(dirs))
+        .evaluate_hot_reload_upgrade(
+            "demo.reload",
+            Some(cordis_bundle::Sha256Digest::parse_prefixed(&d3).unwrap()),
+            &v2_escalated,
+            Some(dirs),
+        )
         .expect_err("escalated hot reload must be blocked");
     match err {
         PermissionHostError::PrivilegeEscalationBlocked { plugin_id, diff } => {
@@ -438,7 +452,7 @@ cordis_test! {
             .expect("parse host policy");
         let mut store = HostPermissionStore::open(&lock_path, cfg).expect("open store");
         store
-            .approve_and_persist("demo.gated-reload", &wasm_digest, &v1_entitlements)
+            .approve_and_persist("demo.gated-reload", Some(cordis_bundle::Sha256Digest::parse_prefixed(&wasm_digest).unwrap()), &v1_entitlements)
             .expect("approve v1");
         let shared_store = Arc::new(RwLock::new(store));
 
@@ -498,7 +512,7 @@ cordis_test! {
         // 4. After explicit host approval persisted to lockfile, hot reload succeeds to generation 2.
         shared_store
             .write()
-            .approve_and_persist("demo.gated-reload", &wasm_digest, &v2_escalated)
+            .approve_and_persist("demo.gated-reload", Some(cordis_bundle::Sha256Digest::parse_prefixed(&wasm_digest).unwrap()), &v2_escalated)
             .expect("approve v2");
         let receipt_v2 = controller
             .reload("demo.gated-reload", None)
@@ -615,7 +629,6 @@ cordis_test! {
         controller.shutdown_all().await.expect("shutdown");
     }
 }
-
 
 #[path = "host_permissions_and_bundles_extra.rs"]
 mod extra;

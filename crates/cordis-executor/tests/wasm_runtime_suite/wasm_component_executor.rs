@@ -1,4 +1,3 @@
-
 #[path = "wasm_component_executor_parts/close_barrier.rs"]
 mod close_barrier;
 use crate::harness;
@@ -50,6 +49,14 @@ use parking_lot::Mutex;
 /// - `require_net_cap`: whether `descriptor()` declares `net:http` as required.
 /// - `trap_in_activate`: whether `activate()` executes `unreachable`.
 /// - `trap_in_service`: whether `invoke-service()` executes `unreachable`.
+pub(crate) fn build_raw_wit_component_for_suite(
+    require_net_cap: bool,
+    trap_in_activate: bool,
+    trap_in_service: bool,
+) -> Vec<u8> {
+    build_raw_wit_component(require_net_cap, trap_in_activate, trap_in_service)
+}
+
 fn build_raw_wit_component(
     require_net_cap: bool,
     trap_in_activate: bool,
@@ -426,6 +433,7 @@ impl ForeignInstance for HostBridgeInstance {
     }
 
     fn close(self) -> cordis_executor::ExecutorFuture<'static, Result<(), Self::Error>> {
+        *self.slot.lock() = None;
         Box::pin(async { Ok(()) })
     }
 }
@@ -506,11 +514,11 @@ async fn wasm_component_lifecycle_services_and_events_cbor_and_json() {
 
     // Capture a host ForeignContext to invoke the Wasm Component's Portable Service.
     let captured_ctx = Arc::new(Mutex::new(None));
-    let _host_fiber = root
+    let host_fiber = root
         .spawn(prepare_host_bridge(Arc::clone(&captured_ctx)))
         .await
         .expect("host bridge fiber activated");
-    let host_ctx = captured_ctx.lock().clone().expect("captured context");
+    let host_ctx = captured_ctx.lock().take().expect("captured context");
 
     let contract = PortableContract::new(
         "cordis.portable",
@@ -597,6 +605,7 @@ async fn wasm_component_lifecycle_services_and_events_cbor_and_json() {
     // 4. Dispose Fiber -> Store dropped cleanly with zero leaks.
     wasm_handle.dispose().await.expect("wasm fiber disposed");
     assert_eq!(executor.live_store_count(), 0);
+    host_fiber.dispose().await.expect("host bridge disposed");
 }
 }
 
@@ -669,11 +678,11 @@ async fn wasm_component_trap_drops_store_cleanly_with_zero_leaks() {
     assert_eq!(executor.live_store_count(), 1);
 
     let captured_ctx = Arc::new(Mutex::new(None));
-    let _host_fiber = root
+    let host_fiber = root
         .spawn(prepare_host_bridge(Arc::clone(&captured_ctx)))
         .await
         .unwrap();
-    let host_ctx = captured_ctx.lock().clone().unwrap();
+    let host_ctx = captured_ctx.lock().take().unwrap();
 
     let contract = PortableContract::new(
         "cordis.portable",
@@ -707,5 +716,6 @@ async fn wasm_component_trap_drops_store_cleanly_with_zero_leaks() {
 
     handle.dispose().await.expect("dispose after trap succeeds");
     assert_eq!(executor.live_store_count(), 0);
+    host_fiber.dispose().await.expect("host bridge disposed");
 }
 }

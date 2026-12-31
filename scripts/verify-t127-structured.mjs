@@ -8,9 +8,9 @@ const sources = {
   foreign: read('crates/cordis-executor/src/foreign.rs'),
   v8Host: read('crates/cordis-js-exact-prototype/src/host.js'),
   v8Bridge: read('crates/cordis-js-exact-prototype/src/v8_host.rs') + read('crates/cordis-js-exact-prototype/src/portable_ops/event.rs'),
-  wasmBridge: read('crates/cordis-wasm-prototype/src/lib.rs') + read('crates/cordis-wasm-prototype/src/event_host.rs'),
-  guest: read('crates/cordis-wasm-prototype/fixtures/rust-guest/src/lib.rs'),
-  matrix: read('crates/cordis-wasm-prototype/tests/portable_event_matrix_t106.rs'),
+  wasmBridge: read('crates/cordis-executor/src/wasm_executor.rs') + read('crates/cordis-executor/src/wasm_executor.rs'),
+  guest: read('crates/cordis-executor/fixtures/rust-guest/src/lib.rs'),
+  matrix: read('crates/cordis-loader/tests/loader_polyglot_suite/polyglot_conformance_matrix.rs'),
 }
 
 function requireText(source, text, label) {

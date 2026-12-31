@@ -99,7 +99,7 @@ cordis_test!(
             .expect("spawn host bridge");
         let host_ctx = captured_host
             .lock()
-            .clone()
+            .take()
             .expect("captured host ForeignContext");
 
         let barrier = RaceBarrier::new("core_wasm_mid_call_close_barrier");

@@ -8,10 +8,10 @@ use std::io;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
-pub use cordis_permissions_contract::SymlinkPolicy;
 use cordis_permissions_contract::{
     BoundedReadError, confined_path_equal, confined_path_strip_prefix, join_slash_segments,
 };
+pub use cordis_permissions_contract::{FileStamp, SymlinkPolicy};
 #[cfg(not(unix))]
 use cordis_permissions_contract::{confined_path_starts_with, is_symlink_or_reparse};
 use thiserror::Error;
@@ -229,6 +229,16 @@ pub fn read_regular_file_bounded(
     policy: SymlinkPolicy,
 ) -> Result<Vec<u8>, SafeFsError> {
     cordis_permissions_contract::read_regular_file_bounded(path, max_bytes, policy)
+        .map_err(SafeFsError::from)
+}
+
+/// Opens `path` according to `policy`, captures its [`FileStamp`], and reads up to `max_bytes`.
+pub fn read_regular_file_bounded_with_stamp(
+    path: &Path,
+    max_bytes: u64,
+    policy: SymlinkPolicy,
+) -> Result<(Vec<u8>, Option<FileStamp>), SafeFsError> {
+    cordis_permissions_contract::read_regular_file_bounded_with_stamp(path, max_bytes, policy)
         .map_err(SafeFsError::from)
 }
 

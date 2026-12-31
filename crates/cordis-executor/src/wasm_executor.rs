@@ -219,6 +219,8 @@ pub struct WasmComponentDefinition {
     id: String,
     name: String,
     wasm_bytes: Arc<[u8]>,
+    file_stamp: Option<cordis_bundle::FileStamp>,
+    content_digest: OnceLock<cordis_bundle::Sha256Digest>,
     artifact_kind: WasmArtifactKind,
     config_codec: CodecId,
     config_bytes: Vec<u8>,
@@ -248,6 +250,8 @@ impl WasmComponentDefinition {
             id: id.into(),
             name: name.into(),
             wasm_bytes: Arc::from(bytes),
+            file_stamp: None,
+            content_digest: OnceLock::new(),
             artifact_kind,
             config_codec: CodecId::Json,
             config_bytes: b"{}".to_vec(),
@@ -261,13 +265,14 @@ impl WasmComponentDefinition {
     }
 
     /// Create a new Wasm plugin definition by reading a bounded regular `.wasm`
-    /// file from disk without following symlinks.
+    /// file from disk without following symlinks, capturing its [`cordis_bundle::FileStamp`]
+    /// without eagerly computing SHA-256.
     pub fn from_file(
         id: impl Into<String>,
         name: impl Into<String>,
         path: impl AsRef<Path>,
     ) -> Result<Self, WasmLoadError> {
-        let bytes = safe_fs::read_regular_file_bounded(
+        let (bytes, file_stamp) = safe_fs::read_regular_file_bounded_with_stamp(
             path.as_ref(),
             MAX_CWASM_CACHE_BYTES,
             safe_fs::SymlinkPolicy::NoFollow,
@@ -276,7 +281,22 @@ impl WasmComponentDefinition {
             safe_fs::SafeFsError::Io { source, .. } => WasmLoadError::Io(source),
             other => WasmLoadError::Engine(format!("wasm artifact rejected: {other}")),
         })?;
-        Self::from_bytes(id, name, bytes)
+        let mut def = Self::from_bytes(id, name, bytes)?;
+        def.file_stamp = file_stamp;
+        Ok(def)
+    }
+
+    /// Lazily compute and memoize the SHA-256 content digest of the artifact bytes.
+    pub fn content_digest(&self) -> cordis_bundle::Sha256Digest {
+        *self
+            .content_digest
+            .get_or_init(|| cordis_bundle::sha256_of(&self.wasm_bytes))
+    }
+
+    /// Return whether the lazy SHA-256 content digest has already been computed.
+    #[doc(hidden)]
+    pub fn has_computed_content_digest(&self) -> bool {
+        self.content_digest.get().is_some()
     }
 
     /// Return the detected [`WasmArtifactKind`] (`Component` or `CoreModule`).
@@ -555,11 +575,11 @@ impl std::hash::Hasher for Sha256StdHasher {
     }
 }
 
-fn content_hash_bytes(wasm_bytes: &[u8]) -> [u8; 32] {
-    sha2::Sha256::digest(wasm_bytes).into()
-}
-
-fn cwasm_cache_key(engine: &Engine, kind: WasmArtifactKind, wasm_bytes: &[u8]) -> [u8; 32] {
+fn cwasm_cache_key(
+    engine: &Engine,
+    kind: WasmArtifactKind,
+    wasm_digest: cordis_bundle::Sha256Digest,
+) -> [u8; 32] {
     let mut hasher = Sha256StdHasher(sha2::Sha256::new());
     match kind {
         WasmArtifactKind::Component => hasher.0.update(b"cordis:cwasm:component:v1\0"),
@@ -567,7 +587,7 @@ fn cwasm_cache_key(engine: &Engine, kind: WasmArtifactKind, wasm_bytes: &[u8]) -
     }
     engine.precompile_compatibility_hash().hash(&mut hasher);
     hasher.0.update(b"\0");
-    hasher.0.update(wasm_bytes);
+    hasher.0.update(wasm_digest.as_raw());
     hasher.0.finalize().into()
 }
 
@@ -666,25 +686,24 @@ impl<K: Eq + std::hash::Hash, V> WeakMapCache<K, V> {
         self.entries.get(key).and_then(Weak::upgrade)
     }
 
+    fn sweep(&mut self) {
+        self.entries.retain(|_, w| w.strong_count() > 0);
+        let floor = self.entries.len().max(Self::INITIAL_SWEEP_LEN);
+        if self.entries.capacity() > floor.saturating_mul(4) {
+            self.entries.shrink_to(floor.saturating_mul(2));
+        }
+        self.next_sweep_len = floor.saturating_mul(2);
+    }
+
     fn insert(&mut self, key: K, weak: Weak<V>) {
         if self.entries.len() >= self.next_sweep_len {
-            self.entries.retain(|_, w| w.strong_count() > 0);
-            self.next_sweep_len = self
-                .entries
-                .len()
-                .max(Self::INITIAL_SWEEP_LEN)
-                .saturating_mul(2);
+            self.sweep();
         }
         self.entries.insert(key, weak);
     }
 
     fn live_count(&mut self) -> usize {
-        self.entries.retain(|_, w| w.strong_count() > 0);
-        self.next_sweep_len = self
-            .entries
-            .len()
-            .max(Self::INITIAL_SWEEP_LEN)
-            .saturating_mul(2);
+        self.sweep();
         self.entries.len()
     }
 }
@@ -822,6 +841,7 @@ pub struct WasmStreamTx {
 /// Host-side representation of the WIT `stream-rx` resource.
 pub struct WasmStreamRx {
     handle: u64,
+    exported: bool,
 }
 
 /// Host-side representation of the WIT `context` resource.
@@ -1105,7 +1125,7 @@ fn build_component_store(
         wasi_ctx,
         resource_table: {
             let mut table = ResourceTable::new();
-            table.set_max_capacity(limits.max_resource_table_entries.max(16));
+            table.set_max_capacity(limits.max_resource_table_entries.max(1));
             table
         },
         mirrored_epoch: Arc::clone(&mirrored_epoch),
@@ -1462,7 +1482,7 @@ struct WasmStoreState {
     limits: WasmResourceLimits,
     metrics: Arc<ExecutorMetrics>,
     authority: Arc<PluginAuthority>,
-    active_caller: Option<Arc<PluginAuthority>>,
+    active_caller: Option<cordis_permissions::CallerContext>,
     store_limits: StoreLimits,
     wasi_ctx: WasiCtx,
     resource_table: ResourceTable,
@@ -1543,7 +1563,7 @@ impl WasmComponentInvoker {
         &self,
         callback_slot: &AtomicU32,
         request: CodecRequest,
-        caller: Option<Arc<PluginAuthority>>,
+        caller: Option<cordis_permissions::CallerContext>,
     ) -> Result<CodecResponse, PortableServiceFailure> {
         let _call_guard = CallLatencyGuard::new(Arc::clone(&self.metrics));
         let Some(slot) = self.live_slot.upgrade() else {
@@ -1631,14 +1651,17 @@ impl WasmComponentInvoker {
         };
         let prev_caller = std::mem::replace(&mut live.store.data_mut().active_caller, caller);
         live.store.data_mut().active_exec_permit = exec_permit.take();
-        let invoke_result = with_host_caller_authority(
+        let invoke_result = cordis_permissions::with_optional_caller_context(
             None,
-            with_active_wasm_slot(
-                slot_id,
-                live.bindings.cordis_plugin_guest().call_invoke_service(
-                    &mut live.store,
-                    callback_id,
-                    &envelope,
+            with_host_caller_authority(
+                None,
+                with_active_wasm_slot(
+                    slot_id,
+                    live.bindings.cordis_plugin_guest().call_invoke_service(
+                        &mut live.store,
+                        callback_id,
+                        &envelope,
+                    ),
                 ),
             ),
         )
@@ -1688,7 +1711,10 @@ impl WasmComponentInvoker {
                 self.metrics.record_error();
                 *slot_guard.guard = WasmSlotState::Closed;
                 slot_guard.disarm();
-                Err(core_psf(AbiStatusCode::Internal, trap.to_string()))
+                Err(core_psf(
+                    AbiStatusCode::Internal,
+                    format!("wasm-trap: {trap:#}"),
+                ))
             }
         }
     }
@@ -1748,18 +1774,23 @@ impl WasmComponentInvoker {
         }
         let callback_id = callback_slot.load(Ordering::Acquire);
         live.store.data_mut().active_exec_permit = exec_permit.take();
-        let event_result = with_host_caller_authority(
+        let prev_ev_caller = live.store.data_mut().active_caller.take();
+        let event_result = cordis_permissions::with_optional_caller_context(
             None,
-            with_active_wasm_slot(
-                slot_id,
-                live.bindings.cordis_plugin_guest().call_invoke_event(
-                    &mut live.store,
-                    callback_id,
-                    env,
+            with_host_caller_authority(
+                None,
+                with_active_wasm_slot(
+                    slot_id,
+                    live.bindings.cordis_plugin_guest().call_invoke_event(
+                        &mut live.store,
+                        callback_id,
+                        env,
+                    ),
                 ),
             ),
         )
         .await;
+        live.store.data_mut().active_caller = prev_ev_caller;
         live.store.data_mut().active_exec_permit = None;
         match event_result {
             Ok(Ok(reply)) => {
@@ -2408,6 +2439,12 @@ impl wit_host::HostStreamRx for WasmStoreState {
             )));
         }
         let rx_handle = match self.resource_table.get(&self_) {
+            Ok(rx) if rx.exported => {
+                return Ok(Err(plugin_status_err(
+                    AbiStatusCode::InvalidArg,
+                    "stream receiver already exported",
+                )));
+            }
             Ok(rx) => rx.handle,
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -2459,6 +2496,12 @@ impl wit_host::HostStreamRx for WasmStoreState {
             )));
         }
         let rx_handle = match self.resource_table.get(&self_) {
+            Ok(rx) if rx.exported => {
+                return Ok(Err(plugin_status_err(
+                    AbiStatusCode::InvalidArg,
+                    "stream receiver already exported",
+                )));
+            }
             Ok(rx) => rx.handle,
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -2478,6 +2521,12 @@ impl wit_host::HostStreamRx for WasmStoreState {
         self_: Resource<WasmStreamRx>,
     ) -> wasmtime::Result<Result<(), WitPluginError>> {
         let rx_handle = match self.resource_table.get(&self_) {
+            Ok(rx) if rx.exported => {
+                return Ok(Err(plugin_status_err(
+                    AbiStatusCode::InvalidArg,
+                    "stream receiver already exported",
+                )));
+            }
             Ok(rx) => rx.handle,
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -2500,6 +2549,12 @@ impl wit_host::HostStreamRx for WasmStoreState {
             )));
         }
         let rx_handle = match self.resource_table.get(&self_) {
+            Ok(rx) if rx.exported => {
+                return Ok(Err(plugin_status_err(
+                    AbiStatusCode::InvalidArg,
+                    "stream receiver already exported",
+                )));
+            }
             Ok(rx) => rx.handle,
             Err(err) => {
                 return Ok(Err(plugin_status_err(
@@ -2525,12 +2580,16 @@ impl wit_host::HostStreamRx for WasmStoreState {
             log.new_streams.remove(&rx_handle);
             log.new_exports.insert(rx_handle, token);
         }
-        let _ = self.resource_table.delete(self_);
+        if let Ok(rx) = self.resource_table.get_mut(&self_) {
+            rx.exported = true;
+        }
         Ok(Ok((rx_handle, token)))
     }
 
     async fn drop(&mut self, rep: Resource<WasmStreamRx>) -> wasmtime::Result<()> {
-        if let Ok(rx) = self.resource_table.delete(rep) {
+        if let Ok(rx) = self.resource_table.delete(rep)
+            && !rx.exported
+        {
             let _ = self.close_stream_handle(rx.handle);
         }
         Ok(())
@@ -2582,8 +2641,7 @@ impl wit_host::HostContext for WasmStoreState {
         if let StoreLifecycleMode::Rehydrating(ref mut log) = self.lifecycle_mode {
             let rebound_id = {
                 let mut pubs = self.publications.lock();
-                pubs
-                    .iter_mut()
+                pubs.iter_mut()
                     .find(|(_, entry)| {
                         entry.rebound_in_epoch != log.epoch
                             && entry.realm_key == realm_key
@@ -2633,7 +2691,12 @@ impl wit_host::HostContext for WasmStoreState {
             move |request: CodecRequest| {
                 let invoker = invoker.clone();
                 let cb = Arc::clone(&callback_for_closure);
-                let caller = current_host_caller_authority();
+                let caller = current_host_caller_authority()
+                    .map(|auth| cordis_permissions::CallerContext {
+                        plugin_id: auth.plugin_id().to_owned(),
+                        checker: auth,
+                    })
+                    .or_else(cordis_permissions::current_caller_context);
                 Box::pin(async move { invoker.invoke_service(&cb, request, caller).await })
             },
         );
@@ -3717,7 +3780,7 @@ impl wit_host::HostContext for WasmStoreState {
         Ok(self
             .active_caller
             .as_ref()
-            .map(|caller| caller.plugin_id().to_owned()))
+            .map(|caller| caller.plugin_id.clone()))
     }
 
     async fn caller_has_permission(
@@ -3725,10 +3788,11 @@ impl wit_host::HostContext for WasmStoreState {
         _self_: Resource<WasmContextResource>,
         permission_id: String,
     ) -> wasmtime::Result<bool> {
-        Ok(self
-            .active_caller
-            .as_ref()
-            .is_some_and(|caller| caller.checker().check_scoped_permission(&permission_id)))
+        Ok(self.active_caller.as_ref().is_some_and(|caller| {
+            caller
+                .checker
+                .has_permission(&caller.plugin_id, &permission_id)
+        }))
     }
 
     async fn container_dir(
@@ -3819,7 +3883,10 @@ impl wit_host::HostContext for WasmStoreState {
                         )));
                     }
                 };
-                let rx = match self.resource_table.push(WasmStreamRx { handle: rx_handle }) {
+                let rx = match self.resource_table.push(WasmStreamRx {
+                    handle: rx_handle,
+                    exported: false,
+                }) {
                     Ok(r) => r,
                     Err(err) => {
                         let _ = self.resource_table.delete(tx);
@@ -3887,7 +3954,10 @@ impl wit_host::HostContext for WasmStoreState {
         }
         self.in_transit_exports.lock().remove(&rx_handle);
         self.open_streams.lock().insert(rx_handle);
-        match self.resource_table.push(WasmStreamRx { handle: rx_handle }) {
+        match self.resource_table.push(WasmStreamRx {
+            handle: rx_handle,
+            exported: false,
+        }) {
             Ok(res) => {
                 if let StoreLifecycleMode::Rehydrating(ref mut log) = self.lifecycle_mode {
                     log.new_exports.remove(&rx_handle);
@@ -5649,6 +5719,7 @@ struct ArtifactCodecFns<T> {
 fn load_or_compile_artifact_sync<T>(
     engine: &Engine,
     kind: WasmArtifactKind,
+    wasm_digest: cordis_bundle::Sha256Digest,
     wasm_bytes: &[u8],
     cwasm_cache_dir: Option<&Path>,
     cwasm_stats: &CwasmCacheStats,
@@ -5660,10 +5731,11 @@ fn load_or_compile_artifact_sync<T>(
         serialize,
     } = codec;
     let cache_path = cwasm_cache_dir.map(|cache_dir| {
-        let key = cwasm_cache_key(engine, kind, wasm_bytes);
+        let key = cwasm_cache_key(engine, kind, wasm_digest);
         cache_dir.join(format!("{}.cwasm", hex_encode_32(&key)))
     });
 
+    let mut read_rejected = false;
     if let (Some(cache_dir), Some(cache_path)) = (cwasm_cache_dir, cache_path.as_ref()) {
         match validate_cwasm_cache_dir_impl(cache_dir) {
             Ok(()) => match read_verified_cwasm_cache_file(cache_path) {
@@ -5675,6 +5747,7 @@ fn load_or_compile_artifact_sync<T>(
                         }
                         Err(_) => {
                             cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
+                            read_rejected = true;
                         }
                     }
                 }
@@ -5683,6 +5756,7 @@ fn load_or_compile_artifact_sync<T>(
                 }
                 CwasmReadOutcome::Rejected => {
                     cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
+                    read_rejected = true;
                 }
             },
             Err(WasmLoadError::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
@@ -5690,6 +5764,7 @@ fn load_or_compile_artifact_sync<T>(
             }
             Err(_) => {
                 cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
+                read_rejected = true;
             }
         }
     }
@@ -5700,6 +5775,7 @@ fn load_or_compile_artifact_sync<T>(
     if let (Some(cache_dir), Some(cache_path)) = (cwasm_cache_dir, cache_path.as_ref())
         && let Ok(serialized) = serialize(&artifact)
         && write_cwasm_atomic(cache_dir, cache_path, &serialized).is_err()
+        && !read_rejected
     {
         cwasm_stats.rejections.fetch_add(1, Ordering::Relaxed);
     }
@@ -5715,6 +5791,8 @@ pub struct WasmtimeExecutor {
     engine: Arc<Engine>,
     component_linker: Arc<Linker<WasmStoreState>>,
     core_linker: Arc<CoreLinker<CoreWasmStoreState>>,
+    component_l1_cache: Arc<SyncMutex<WeakMapCache<cordis_bundle::FileStamp, Component>>>,
+    module_l1_cache: Arc<SyncMutex<WeakMapCache<cordis_bundle::FileStamp, Module>>>,
     component_cache: Arc<SyncMutex<WeakMapCache<[u8; 32], Component>>>,
     module_cache: Arc<SyncMutex<WeakMapCache<[u8; 32], Module>>>,
     in_flight_compiles: InFlightCompileMap,
@@ -5791,6 +5869,8 @@ impl WasmtimeExecutor {
             engine,
             component_linker,
             core_linker,
+            component_l1_cache: Arc::new(SyncMutex::new(WeakMapCache::new())),
+            module_l1_cache: Arc::new(SyncMutex::new(WeakMapCache::new())),
             component_cache: Arc::new(SyncMutex::new(WeakMapCache::new())),
             module_cache: Arc::new(SyncMutex::new(WeakMapCache::new())),
             in_flight_compiles: Arc::new(SyncMutex::new(HashMap::new())),
@@ -5936,19 +6016,69 @@ impl WasmtimeExecutor {
         &self,
         wasm_bytes: Arc<[u8]>,
     ) -> Result<Arc<Component>, WasmLoadError> {
-        self.get_or_compile_component_with_disk_cache(wasm_bytes, true)
+        self.get_or_compile_component_with_disk_cache(None, wasm_bytes, None, true)
             .await
+    }
+
+    /// Compile or fetch a [`Component`] from the L1 (`FileStamp`) / L2 (`Sha256Digest`) caches
+    /// for a [`WasmComponentDefinition`], bypassing the optional `.cwasm` disk cache.
+    #[doc(hidden)]
+    pub async fn get_or_compile_definition_component(
+        &self,
+        definition: &WasmComponentDefinition,
+    ) -> Result<Arc<Component>, WasmLoadError> {
+        self.get_or_compile_component_with_disk_cache(
+            definition.file_stamp.as_ref(),
+            Arc::clone(&definition.wasm_bytes),
+            Some(&definition.content_digest),
+            false,
+        )
+        .await
+    }
+
+    /// Compile or fetch a core [`Module`] from the L1 (`FileStamp`) / L2 (`Sha256Digest`) caches
+    /// for a [`WasmComponentDefinition`], bypassing the optional `.cwasm` disk cache.
+    #[doc(hidden)]
+    pub async fn get_or_compile_definition_module(
+        &self,
+        definition: &WasmComponentDefinition,
+    ) -> Result<Arc<Module>, WasmLoadError> {
+        self.get_or_compile_module_with_disk_cache(
+            definition.file_stamp.as_ref(),
+            Arc::clone(&definition.wasm_bytes),
+            Some(&definition.content_digest),
+            false,
+        )
+        .await
     }
 
     async fn get_or_compile_component_with_disk_cache(
         &self,
+        file_stamp: Option<&cordis_bundle::FileStamp>,
         wasm_bytes: Arc<[u8]>,
+        lazy_digest: Option<&OnceLock<cordis_bundle::Sha256Digest>>,
         use_disk_cache: bool,
     ) -> Result<Arc<Component>, WasmLoadError> {
-        let hash = content_hash_bytes(&wasm_bytes);
+        // L1 FileStamp fast path: zero SHA-256 computation on warm file hit.
+        // Drop L1 lock immediately before touching in_flight_compiles or L2.
+        if let Some(stamp) = file_stamp
+            && let Some(existing) = self.component_l1_cache.lock().get(stamp)
+        {
+            return Ok(existing);
+        }
+        let digest = match lazy_digest {
+            Some(cell) => *cell.get_or_init(|| cordis_bundle::sha256_of(&wasm_bytes)),
+            None => cordis_bundle::sha256_of(&wasm_bytes),
+        };
+        let hash = *digest.as_raw();
         let key: CompileKey = (WasmArtifactKind::Component, hash);
         loop {
             if let Some(existing) = self.component_cache.lock().get(&hash) {
+                if let Some(stamp) = file_stamp {
+                    self.component_l1_cache
+                        .lock()
+                        .insert(stamp.clone(), Arc::downgrade(&existing));
+                }
                 return Ok(existing);
             }
             enum FlightRole {
@@ -5958,6 +6088,11 @@ impl WasmtimeExecutor {
             let role = {
                 let mut flights = self.in_flight_compiles.lock();
                 if let Some(existing) = self.component_cache.lock().get(&hash) {
+                    if let Some(stamp) = file_stamp {
+                        self.component_l1_cache
+                            .lock()
+                            .insert(stamp.clone(), Arc::downgrade(&existing));
+                    }
                     return Ok(existing);
                 }
                 if let Some(in_flight) = flights.get(&key) {
@@ -5982,7 +6117,14 @@ impl WasmtimeExecutor {
                     notified.as_mut().enable();
                     if let Some(outcome) = state.done.lock().clone() {
                         return match outcome {
-                            Ok(CompiledWasmArtifact::Component(c)) => Ok(c),
+                            Ok(CompiledWasmArtifact::Component(c)) => {
+                                if let Some(stamp) = file_stamp {
+                                    self.component_l1_cache
+                                        .lock()
+                                        .insert(stamp.clone(), Arc::downgrade(&c));
+                                }
+                                Ok(c)
+                            }
                             Ok(CompiledWasmArtifact::CoreModule(_)) => unreachable!(),
                             Err(err) => Err(err.into_load_error()),
                         };
@@ -5990,7 +6132,14 @@ impl WasmtimeExecutor {
                     notified.await;
                     if let Some(outcome) = state.done.lock().clone() {
                         return match outcome {
-                            Ok(CompiledWasmArtifact::Component(c)) => Ok(c),
+                            Ok(CompiledWasmArtifact::Component(c)) => {
+                                if let Some(stamp) = file_stamp {
+                                    self.component_l1_cache
+                                        .lock()
+                                        .insert(stamp.clone(), Arc::downgrade(&c));
+                                }
+                                Ok(c)
+                            }
                             Ok(CompiledWasmArtifact::CoreModule(_)) => unreachable!(),
                             Err(err) => Err(err.into_load_error()),
                         };
@@ -6007,6 +6156,7 @@ impl WasmtimeExecutor {
                         load_or_compile_artifact_sync(
                             &engine,
                             WasmArtifactKind::Component,
+                            digest,
                             &bytes,
                             cache_dir.as_deref(),
                             &stats,
@@ -6023,12 +6173,20 @@ impl WasmtimeExecutor {
                     .await;
                     let result = match join_res {
                         Ok(Ok(compiled)) => {
-                            let mut cache = self.component_cache.lock();
-                            let canonical = if let Some(existing) = cache.get(&hash) {
-                                existing
-                            } else {
-                                cache.insert(hash, Arc::downgrade(&compiled));
-                                compiled
+                            let canonical = {
+                                let mut cache = self.component_cache.lock();
+                                let canonical = if let Some(existing) = cache.get(&hash) {
+                                    existing
+                                } else {
+                                    cache.insert(hash, Arc::downgrade(&compiled));
+                                    compiled
+                                };
+                                if let Some(stamp) = file_stamp {
+                                    self.component_l1_cache
+                                        .lock()
+                                        .insert(stamp.clone(), Arc::downgrade(&canonical));
+                                }
+                                canonical
                             };
                             guard.finish(Ok(CompiledWasmArtifact::Component(Arc::clone(
                                 &canonical,
@@ -6060,19 +6218,35 @@ impl WasmtimeExecutor {
         &self,
         wasm_bytes: Arc<[u8]>,
     ) -> Result<Arc<Module>, WasmLoadError> {
-        self.get_or_compile_module_with_disk_cache(wasm_bytes, true)
+        self.get_or_compile_module_with_disk_cache(None, wasm_bytes, None, true)
             .await
     }
 
     async fn get_or_compile_module_with_disk_cache(
         &self,
+        file_stamp: Option<&cordis_bundle::FileStamp>,
         wasm_bytes: Arc<[u8]>,
+        lazy_digest: Option<&OnceLock<cordis_bundle::Sha256Digest>>,
         use_disk_cache: bool,
     ) -> Result<Arc<Module>, WasmLoadError> {
-        let hash = content_hash_bytes(&wasm_bytes);
+        if let Some(stamp) = file_stamp
+            && let Some(existing) = self.module_l1_cache.lock().get(stamp)
+        {
+            return Ok(existing);
+        }
+        let digest = match lazy_digest {
+            Some(cell) => *cell.get_or_init(|| cordis_bundle::sha256_of(&wasm_bytes)),
+            None => cordis_bundle::sha256_of(&wasm_bytes),
+        };
+        let hash = *digest.as_raw();
         let key: CompileKey = (WasmArtifactKind::CoreModule, hash);
         loop {
             if let Some(existing) = self.module_cache.lock().get(&hash) {
+                if let Some(stamp) = file_stamp {
+                    self.module_l1_cache
+                        .lock()
+                        .insert(stamp.clone(), Arc::downgrade(&existing));
+                }
                 return Ok(existing);
             }
             enum FlightRole {
@@ -6082,6 +6256,11 @@ impl WasmtimeExecutor {
             let role = {
                 let mut flights = self.in_flight_compiles.lock();
                 if let Some(existing) = self.module_cache.lock().get(&hash) {
+                    if let Some(stamp) = file_stamp {
+                        self.module_l1_cache
+                            .lock()
+                            .insert(stamp.clone(), Arc::downgrade(&existing));
+                    }
                     return Ok(existing);
                 }
                 if let Some(in_flight) = flights.get(&key) {
@@ -6106,7 +6285,14 @@ impl WasmtimeExecutor {
                     notified.as_mut().enable();
                     if let Some(outcome) = state.done.lock().clone() {
                         return match outcome {
-                            Ok(CompiledWasmArtifact::CoreModule(m)) => Ok(m),
+                            Ok(CompiledWasmArtifact::CoreModule(m)) => {
+                                if let Some(stamp) = file_stamp {
+                                    self.module_l1_cache
+                                        .lock()
+                                        .insert(stamp.clone(), Arc::downgrade(&m));
+                                }
+                                Ok(m)
+                            }
                             Ok(CompiledWasmArtifact::Component(_)) => unreachable!(),
                             Err(err) => Err(err.into_load_error()),
                         };
@@ -6114,7 +6300,14 @@ impl WasmtimeExecutor {
                     notified.await;
                     if let Some(outcome) = state.done.lock().clone() {
                         return match outcome {
-                            Ok(CompiledWasmArtifact::CoreModule(m)) => Ok(m),
+                            Ok(CompiledWasmArtifact::CoreModule(m)) => {
+                                if let Some(stamp) = file_stamp {
+                                    self.module_l1_cache
+                                        .lock()
+                                        .insert(stamp.clone(), Arc::downgrade(&m));
+                                }
+                                Ok(m)
+                            }
                             Ok(CompiledWasmArtifact::Component(_)) => unreachable!(),
                             Err(err) => Err(err.into_load_error()),
                         };
@@ -6131,6 +6324,7 @@ impl WasmtimeExecutor {
                         load_or_compile_artifact_sync(
                             &engine,
                             WasmArtifactKind::CoreModule,
+                            digest,
                             &bytes,
                             cache_dir.as_deref(),
                             &stats,
@@ -6150,12 +6344,20 @@ impl WasmtimeExecutor {
                     .await;
                     let result = match join_res {
                         Ok(Ok(compiled)) => {
-                            let mut cache = self.module_cache.lock();
-                            let canonical = if let Some(existing) = cache.get(&hash) {
-                                existing
-                            } else {
-                                cache.insert(hash, Arc::downgrade(&compiled));
-                                compiled
+                            let canonical = {
+                                let mut cache = self.module_cache.lock();
+                                let canonical = if let Some(existing) = cache.get(&hash) {
+                                    existing
+                                } else {
+                                    cache.insert(hash, Arc::downgrade(&compiled));
+                                    compiled
+                                };
+                                if let Some(stamp) = file_stamp {
+                                    self.module_l1_cache
+                                        .lock()
+                                        .insert(stamp.clone(), Arc::downgrade(&canonical));
+                                }
+                                canonical
                             };
                             guard.finish(Ok(CompiledWasmArtifact::CoreModule(Arc::clone(
                                 &canonical,
@@ -6276,7 +6478,9 @@ impl PluginExecutor for WasmtimeExecutor {
                 WasmArtifactKind::Component => CompiledWasmArtifact::Component(
                     executor
                         .get_or_compile_component_with_disk_cache(
+                            definition.file_stamp.as_ref(),
                             Arc::clone(&definition.wasm_bytes),
+                            Some(&definition.content_digest),
                             use_disk_cache,
                         )
                         .await?,
@@ -6284,7 +6488,9 @@ impl PluginExecutor for WasmtimeExecutor {
                 WasmArtifactKind::CoreModule => CompiledWasmArtifact::CoreModule(
                     executor
                         .get_or_compile_module_with_disk_cache(
+                            definition.file_stamp.as_ref(),
                             Arc::clone(&definition.wasm_bytes),
+                            Some(&definition.content_digest),
                             use_disk_cache,
                         )
                         .await?,
@@ -6583,8 +6789,11 @@ mod cwasm_cache_dir_tests {
                     .data()
                     .is_capability_granted("service:call", "svc.ok")
             );
-            ok_store.data_mut().active_caller =
-                Some(make_auth("test.caller", &["demo:allowed"], None));
+            let caller_auth = make_auth("test.caller", &["demo:allowed"], None);
+            ok_store.data_mut().active_caller = Some(cordis_permissions::CallerContext {
+                plugin_id: caller_auth.plugin_id().to_owned(),
+                checker: caller_auth,
+            });
             assert!(
                 wit_host::HostContext::caller_has_permission(
                     ok_store.data_mut(),

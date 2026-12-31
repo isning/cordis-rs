@@ -2557,6 +2557,620 @@ pub fn read_regular_file_bounded(
     read_open_file_bounded(&mut file, path, max_bytes)
 }
 
+/// TOCTOU-free file identity and modification stamp captured via `fstat` on an
+/// already-opened regular file handle.
+#[cfg(all(not(verus), feature = "fs", not(target_arch = "wasm32")))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FileStamp {
+    /// Device identifier (`st_dev`).
+    #[cfg(unix)]
+    pub dev: u64,
+    /// Inode number (`st_ino`).
+    #[cfg(unix)]
+    pub ino: u64,
+    /// File byte length (`st_size`).
+    #[cfg(unix)]
+    pub len: u64,
+    /// Modification time in nanoseconds since the Unix epoch.
+    #[cfg(unix)]
+    pub mtime_nsec: i128,
+    /// Status-change time in nanoseconds since the Unix epoch.
+    #[cfg(unix)]
+    pub ctime_nsec: i128,
+}
+
+#[cfg(all(not(verus), feature = "fs", not(target_arch = "wasm32")))]
+impl FileStamp {
+    /// Captures a [`FileStamp`] from an already-opened [`std::fs::File`] without
+    /// performing an additional path lookup.
+    pub fn from_file(path: &Path, file: &std::fs::File) -> std::io::Result<Option<Self>> {
+        let _ = path;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = file.metadata()?;
+            Ok(Some(Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: meta.len(),
+                mtime_nsec: i128::from(meta.mtime()) * 1_000_000_000
+                    + i128::from(meta.mtime_nsec()),
+                ctime_nsec: i128::from(meta.ctime()) * 1_000_000_000
+                    + i128::from(meta.ctime_nsec()),
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+            Ok(None)
+        }
+    }
+}
+
+/// Opens `path` according to `policy`, captures its [`FileStamp`] via `fstat`
+/// on the opened handle, and reads its contents up to `max_bytes`.
+#[cfg(all(not(verus), feature = "fs", not(target_arch = "wasm32")))]
+pub fn read_regular_file_bounded_with_stamp(
+    path: &Path,
+    max_bytes: u64,
+    policy: SymlinkPolicy,
+) -> Result<(Vec<u8>, Option<FileStamp>), BoundedReadError> {
+    let mut file = open_regular_file(path, policy)?;
+    let stamp = FileStamp::from_file(path, &file).map_err(|source| BoundedReadError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let bytes = read_open_file_bounded(&mut file, path, max_bytes)?;
+    Ok((bytes, stamp))
+}
+
+// ============================================================================
+// SHA-256 Digest Value Type (Level 0, zero sha2 dependency, wasm32-ready)
+// ============================================================================
+
+#[cfg(not(verus))]
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[cfg(not(verus))]
+const SHA256_PREFIX: &str = "sha256:";
+
+/// Error returned when parsing a [`Sha256Digest`] from bare or prefixed lowercase hex.
+#[cfg(not(verus))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sha256DigestParseError;
+
+#[cfg(not(verus))]
+impl fmt::Display for Sha256DigestParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid SHA-256 digest: expected lowercase 64-character hex")
+    }
+}
+
+#[cfg(not(verus))]
+impl std::error::Error for Sha256DigestParseError {}
+
+/// Stack-allocated 64-byte lowercase ASCII hexadecimal representation of a [`Sha256Digest`].
+#[cfg(not(verus))]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HexStr64([u8; 64]);
+
+#[cfg(not(verus))]
+impl HexStr64 {
+    /// Returns the borrowed 64-character lowercase ASCII hex slice.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        // SAFETY: `HexStr64` is constructed exclusively from `HEX_LOWER` ASCII bytes.
+        std::str::from_utf8(&self.0).expect("HexStr64 contains only ASCII hex bytes")
+    }
+}
+
+#[cfg(not(verus))]
+impl std::ops::Deref for HexStr64 {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+#[cfg(not(verus))]
+impl AsRef<str> for HexStr64 {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+#[cfg(not(verus))]
+impl AsRef<Path> for HexStr64 {
+    #[inline]
+    fn as_ref(&self) -> &Path {
+        Path::new(self.as_str())
+    }
+}
+
+#[cfg(not(verus))]
+impl AsRef<std::ffi::OsStr> for HexStr64 {
+    #[inline]
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        std::ffi::OsStr::new(self.as_str())
+    }
+}
+
+#[cfg(not(verus))]
+impl fmt::Display for HexStr64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[cfg(not(verus))]
+impl fmt::Debug for HexStr64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+#[cfg(not(verus))]
+impl PartialEq<str> for HexStr64 {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+#[cfg(not(verus))]
+impl PartialEq<&str> for HexStr64 {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+#[cfg(not(verus))]
+impl PartialEq<String> for HexStr64 {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+#[cfg(all(not(verus), feature = "serde"))]
+impl serde::Serialize for HexStr64 {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+#[cfg(not(verus))]
+#[inline]
+fn decode_lower_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// Level-0 typed SHA-256 digest stored as raw 32 bytes.
+///
+/// Canonical `Display` / `Debug` / `FromStr` / `serde` format is
+/// `"sha256:<64-lowercase-hex>"`. Use [`Self::parse_hex`] / [`Self::encode_hex_stack`]
+/// / [`serde_bare_hex`] when bare 64-character lowercase hex is required.
+#[cfg(not(verus))]
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Sha256Digest([u8; 32]);
+
+#[cfg(not(verus))]
+impl Sha256Digest {
+    /// Constructs a [`Sha256Digest`] from raw digest bytes.
+    #[inline]
+    pub const fn from_raw(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns a reference to the raw 32-byte digest array.
+    #[inline]
+    pub const fn as_raw(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Alias for [`Self::as_raw`].
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Encodes the digest as 64 lowercase ASCII hex bytes into `buf` with zero heap allocation.
+    #[inline]
+    pub fn encode_hex_stack<'a>(&self, buf: &'a mut [u8; 64]) -> &'a str {
+        for (i, &byte) in self.0.iter().enumerate() {
+            buf[i * 2] = HEX_LOWER[(byte >> 4) as usize];
+            buf[i * 2 + 1] = HEX_LOWER[(byte & 0x0f) as usize];
+        }
+        std::str::from_utf8(buf).expect("HEX_LOWER contains only ASCII bytes")
+    }
+
+    /// Returns a stack-allocated [`HexStr64`] containing the lowercase hex encoding.
+    #[inline]
+    pub fn as_hex(&self) -> HexStr64 {
+        let mut buf = [0u8; 64];
+        let _ = self.encode_hex_stack(&mut buf);
+        HexStr64(buf)
+    }
+
+    /// Returns the 64-character lowercase hexadecimal string.
+    #[inline]
+    pub fn to_hex(self) -> String {
+        let mut buf = [0u8; 64];
+        self.encode_hex_stack(&mut buf).to_owned()
+    }
+
+    /// Returns the canonical `"sha256:<64-lowercase-hex>"` string.
+    #[inline]
+    pub fn to_prefixed_string(self) -> String {
+        let mut buf = [0u8; 64];
+        let hex = self.encode_hex_stack(&mut buf);
+        let mut out = String::with_capacity(SHA256_PREFIX.len() + 64);
+        out.push_str(SHA256_PREFIX);
+        out.push_str(hex);
+        out
+    }
+
+    /// Parses strictly 64 lowercase ASCII hexadecimal digits (`0-9`, `a-f`).
+    pub fn parse_hex(s: &str) -> Result<Self, Sha256DigestParseError> {
+        let bytes = s.as_bytes();
+        if bytes.len() != 64 {
+            return Err(Sha256DigestParseError);
+        }
+        let mut out = [0u8; 32];
+        for (i, dst) in out.iter_mut().enumerate() {
+            let hi = decode_lower_hex_nibble(bytes[i * 2]).ok_or(Sha256DigestParseError)?;
+            let lo = decode_lower_hex_nibble(bytes[i * 2 + 1]).ok_or(Sha256DigestParseError)?;
+            *dst = (hi << 4) | lo;
+        }
+        Ok(Self(out))
+    }
+
+    /// Parses strictly `"sha256:<64-lowercase-hex>"`.
+    pub fn parse_prefixed(s: &str) -> Result<Self, Sha256DigestParseError> {
+        let hex = s
+            .strip_prefix(SHA256_PREFIX)
+            .ok_or(Sha256DigestParseError)?;
+        Self::parse_hex(hex)
+    }
+}
+
+#[cfg(not(verus))]
+impl fmt::Display for Sha256Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut buf = [0u8; 64];
+        f.write_str(SHA256_PREFIX)?;
+        f.write_str(self.encode_hex_stack(&mut buf))
+    }
+}
+
+#[cfg(not(verus))]
+impl fmt::Debug for Sha256Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+#[cfg(not(verus))]
+impl FromStr for Sha256Digest {
+    type Err = Sha256DigestParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_prefixed(s)
+    }
+}
+
+#[cfg(all(not(verus), feature = "serde"))]
+impl serde::Serialize for Sha256Digest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+#[cfg(all(not(verus), feature = "serde"))]
+impl<'de> serde::Deserialize<'de> for Sha256Digest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PrefixedVisitor;
+
+        impl serde::de::Visitor<'_> for PrefixedVisitor {
+            type Value = Sha256Digest;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a sha256:<64-lowercase-hex> digest string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Sha256Digest::parse_prefixed(v).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(PrefixedVisitor)
+    }
+}
+
+/// Serde helper module for serializing/deserializing [`Sha256Digest`] as bare
+/// 64-character lowercase hexadecimal without the `"sha256:"` prefix.
+#[cfg(all(not(verus), feature = "serde"))]
+pub mod serde_bare_hex {
+    use std::fmt;
+
+    use super::Sha256Digest;
+
+    /// Serializes a [`Sha256Digest`] as bare 64-character lowercase hex.
+    pub fn serialize<S: serde::Serializer>(
+        digest: &Sha256Digest,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut buf = [0u8; 64];
+        serializer.serialize_str(digest.encode_hex_stack(&mut buf))
+    }
+
+    /// Deserializes a [`Sha256Digest`] from bare 64-character lowercase hex.
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Sha256Digest, D::Error> {
+        struct BareHexVisitor;
+
+        impl serde::de::Visitor<'_> for BareHexVisitor {
+            type Value = Sha256Digest;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a 64-character lowercase hex SHA-256 digest")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Sha256Digest::parse_hex(v).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(BareHexVisitor)
+    }
+
+    /// Serde helper for `Option<Sha256Digest>` as bare 64-character lowercase hex.
+    pub mod option {
+        use serde::Deserialize as _;
+
+        use super::Sha256Digest;
+
+        /// Serializes an optional [`Sha256Digest`] as bare 64-character lowercase hex or null.
+        pub fn serialize<S: serde::Serializer>(
+            digest: &Option<Sha256Digest>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            match digest {
+                Some(d) => super::serialize(d, serializer),
+                None => serializer.serialize_none(),
+            }
+        }
+
+        /// Deserializes an optional [`Sha256Digest`] from bare 64-character lowercase hex or null.
+        pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Sha256Digest>, D::Error> {
+            struct BareHexWrapper(Sha256Digest);
+
+            impl<'de> serde::Deserialize<'de> for BareHexWrapper {
+                fn deserialize<D: serde::Deserializer<'de>>(
+                    deserializer: D,
+                ) -> Result<Self, D::Error> {
+                    super::deserialize(deserializer).map(Self)
+                }
+            }
+
+            Option::<BareHexWrapper>::deserialize(deserializer).map(|opt| opt.map(|w| w.0))
+        }
+    }
+}
+
+// ============================================================================
+// Poll-Scoped Non-Drop Caller & Container TLS Context (zero __cxa_thread_atexit)
+// ============================================================================
+
+/// Caller identity and permission checker bound to the current async service
+/// invocation task.
+#[cfg(not(verus))]
+#[derive(Clone)]
+pub struct CallerContext {
+    /// Canonical plugin ID of the caller.
+    pub plugin_id: String,
+    /// Host permission checker backing `ctx.caller_has_permission(...)`.
+    pub checker: std::sync::Arc<dyn CallerPermissionCheck>,
+}
+
+#[cfg(not(verus))]
+thread_local! {
+    static ACTIVE_CALLER: std::cell::Cell<Option<std::ptr::NonNull<CallerContext>>> =
+        const { std::cell::Cell::new(None) };
+    static ACTIVE_CONTAINER_DIRS: std::cell::Cell<Option<std::ptr::NonNull<ContainerDirs>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(not(verus))]
+struct TlsRestoreGuard<V: Copy + 'static> {
+    key: &'static std::thread::LocalKey<std::cell::Cell<Option<V>>>,
+    prev: Option<V>,
+}
+
+#[cfg(not(verus))]
+impl<V: Copy + 'static> TlsRestoreGuard<V> {
+    #[inline]
+    fn enter(
+        key: &'static std::thread::LocalKey<std::cell::Cell<Option<V>>>,
+        value: Option<V>,
+    ) -> Self {
+        let prev = key.with(|cell| cell.replace(value));
+        Self { key, prev }
+    }
+}
+
+#[cfg(not(verus))]
+impl<V: Copy + 'static> Drop for TlsRestoreGuard<V> {
+    #[inline]
+    fn drop(&mut self) {
+        self.key.with(|cell| cell.set(self.prev));
+    }
+}
+
+/// Future wrapper that binds a `Copy` pointer to an owned value inside a
+/// non-`Drop` TLS cell for the duration of each `poll()`.
+#[cfg(not(verus))]
+pub struct ScopedTlsFuture<T: 'static, F> {
+    key: &'static std::thread::LocalKey<std::cell::Cell<Option<std::ptr::NonNull<T>>>>,
+    value: Box<T>,
+    inner: F,
+}
+
+// SAFETY: `value` is a `Box<T>` where `T: Send + Sync` and is never aliased mutably.
+#[cfg(not(verus))]
+unsafe impl<T: Send + Sync + 'static, F: Send> Send for ScopedTlsFuture<T, F> {}
+
+#[cfg(not(verus))]
+impl<T: 'static, F: std::future::Future> std::future::Future for ScopedTlsFuture<T, F> {
+    type Output = F::Output;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        // SAFETY: `value` is heap-allocated inside `Box<T>` (stable address) and
+        // `inner` is structurally pinned.
+        let this = unsafe { self.get_unchecked_mut() };
+        let ptr = std::ptr::NonNull::from(&*this.value);
+        let _guard = TlsRestoreGuard::enter(this.key, Some(ptr));
+        let inner = unsafe { std::pin::Pin::new_unchecked(&mut this.inner) };
+        inner.poll(cx)
+    }
+}
+
+#[cfg(not(verus))]
+struct ScopedOptionalTlsFuture<T: 'static, F> {
+    key: &'static std::thread::LocalKey<std::cell::Cell<Option<std::ptr::NonNull<T>>>>,
+    value: Option<Box<T>>,
+    inner: F,
+}
+
+// SAFETY: `value` is an `Option<Box<T>>` where `T: Send + Sync` and is never aliased mutably.
+#[cfg(not(verus))]
+unsafe impl<T: Send + Sync + 'static, F: Send> Send for ScopedOptionalTlsFuture<T, F> {}
+
+#[cfg(not(verus))]
+impl<T: 'static, F: std::future::Future> std::future::Future for ScopedOptionalTlsFuture<T, F> {
+    type Output = F::Output;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        // SAFETY: `value` is heap-allocated inside `Box<T>` (stable address) and
+        // `inner` is structurally pinned.
+        let this = unsafe { self.get_unchecked_mut() };
+        let ptr = this.value.as_deref().map(std::ptr::NonNull::from);
+        let _guard = TlsRestoreGuard::enter(this.key, ptr);
+        let inner = unsafe { std::pin::Pin::new_unchecked(&mut this.inner) };
+        inner.poll(cx)
+    }
+}
+
+/// Executes `future` with `caller` bound as the active caller context.
+#[cfg(not(verus))]
+pub fn with_caller_context<F: std::future::Future>(
+    caller: CallerContext,
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    ScopedTlsFuture {
+        key: &ACTIVE_CALLER,
+        value: Box::new(caller),
+        inner: future,
+    }
+}
+
+/// Executes `future` with `caller` bound on every poll, explicitly clearing
+/// `ACTIVE_CALLER` to `None` during polling when `caller` is `None`.
+#[cfg(not(verus))]
+pub fn with_optional_caller_context<F: std::future::Future>(
+    caller: Option<CallerContext>,
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    ScopedOptionalTlsFuture {
+        key: &ACTIVE_CALLER,
+        value: caller.map(Box::new),
+        inner: future,
+    }
+}
+
+/// Executes `future` with `dirs` bound as the active plugin container directories.
+#[cfg(not(verus))]
+pub fn with_container_dirs<F: std::future::Future>(
+    dirs: ContainerDirs,
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    ScopedTlsFuture {
+        key: &ACTIVE_CONTAINER_DIRS,
+        value: Box::new(dirs),
+        inner: future,
+    }
+}
+
+/// Returns a clone of the active host-stamped [`CallerContext`], preserving
+/// both the caller plugin ID and its [`CallerPermissionCheck`] backend.
+#[cfg(not(verus))]
+#[must_use]
+pub fn current_caller_context() -> Option<CallerContext> {
+    ACTIVE_CALLER.with(|cell| {
+        cell.get()
+            // SAFETY: Pointer is valid for the duration of the enclosing poll/call.
+            .map(|ptr| unsafe { ptr.as_ref().clone() })
+    })
+}
+
+/// Returns the active host-stamped caller plugin ID if inside a caller-attributed call.
+#[cfg(not(verus))]
+#[must_use]
+pub fn current_caller_plugin_id() -> Option<String> {
+    ACTIVE_CALLER.with(|cell| {
+        cell.get()
+            // SAFETY: Pointer is valid for the duration of the enclosing poll/call.
+            .map(|ptr| unsafe { ptr.as_ref().plugin_id.clone() })
+    })
+}
+
+/// Returns `Some(allowed)` when an active TLS caller context is bound, or `None`
+/// when no TLS caller override is active.
+#[cfg(not(verus))]
+#[must_use]
+pub fn try_current_caller_has_permission(permission_id: &str) -> Option<bool> {
+    ACTIVE_CALLER.with(|cell| {
+        cell.get().map(|ptr| {
+            // SAFETY: Pointer is valid for the duration of the enclosing poll/call.
+            let ctx = unsafe { ptr.as_ref() };
+            ctx.checker.has_permission(&ctx.plugin_id, permission_id)
+        })
+    })
+}
+
+/// Returns `true` if the active host-stamped caller holds `permission_id` (fail-closed).
+#[cfg(not(verus))]
+#[must_use]
+pub fn current_caller_has_permission(permission_id: &str) -> bool {
+    try_current_caller_has_permission(permission_id).unwrap_or(false)
+}
+
+/// Returns the active plugin's scoped container directories, if mounted.
+#[cfg(not(verus))]
+#[must_use]
+pub fn current_container_dirs() -> Option<ContainerDirs> {
+    ACTIVE_CONTAINER_DIRS.with(|cell| {
+        cell.get()
+            // SAFETY: Pointer is valid for the duration of the enclosing poll/call.
+            .map(|ptr| unsafe { ptr.as_ref().clone() })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,14 +1,12 @@
 //! Four-section contract, fail-closed rollback, reference-model, and zero-alloc
 //! verification suite for `MixinStore` (`ForeignContextCapability::{register_mixin, resolve_mixin}`).
 
-
-
+use crate::harness::{self, CountingAlloc, SplitMix64, cordis_test};
 use cordis_core::__internal::{
     ForeignContextCapability, ForeignMixinError, StaleForeignGeneration, capture_foreign_context,
 };
 use cordis_core::service::ServiceName;
 use cordis_core::{Context, Plugin, PreparedPlugin};
-use crate::harness::{self, CountingAlloc, SplitMix64, cordis_test};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::convert::Infallible;

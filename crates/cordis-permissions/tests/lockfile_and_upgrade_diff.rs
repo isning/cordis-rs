@@ -381,9 +381,9 @@ const LOCKFILE_JSON_CASES: &[LockfileJsonCase] = &[
         true,
     ),
     json_case(
-        "valid_lockfile_with_semver_source_manifest_version",
+        "semver_artifact_digest_rejected_when_typed",
         r#"{"schema_version":1,"plugins":{"demo.src":{"plugin_id":"demo.src","artifact_digest":"1.2.3"}}}"#,
-        true,
+        false,
     ),
     json_case(
         "missing_schema_version_rejected_fail_closed",
@@ -407,22 +407,22 @@ const LOCKFILE_JSON_CASES: &[LockfileJsonCase] = &[
     ),
     json_case(
         "unknown_lock_entry_field_rejected",
-        r#"{"schema_version":1,"plugins":{"demo.ok":{"plugin_id":"demo.ok","artifact_digest":"1.0.0","unexpected":1}}}"#,
+        r#"{"schema_version":1,"plugins":{"demo.ok":{"plugin_id":"demo.ok","artifact_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","unexpected":1}}}"#,
         false,
     ),
     json_case(
         "missing_plugin_id_in_entry_rejected",
-        r#"{"schema_version":1,"plugins":{"demo.ok":{"artifact_digest":"1.0.0"}}}"#,
+        r#"{"schema_version":1,"plugins":{"demo.ok":{"artifact_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}"#,
         false,
     ),
     json_case(
-        "missing_artifact_digest_in_entry_rejected",
+        "omitted_artifact_digest_in_entry_allowed_as_unsealed",
         r#"{"schema_version":1,"plugins":{"demo.ok":{"plugin_id":"demo.ok"}}}"#,
-        false,
+        true,
     ),
     json_case(
         "mismatched_map_key_and_entry_plugin_id_rejected",
-        r#"{"schema_version":1,"plugins":{"demo.a":{"plugin_id":"demo.b","artifact_digest":"1.0.0"}}}"#,
+        r#"{"schema_version":1,"plugins":{"demo.a":{"plugin_id":"demo.b","artifact_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}"#,
         false,
     ),
     json_case(
@@ -437,12 +437,12 @@ const LOCKFILE_JSON_CASES: &[LockfileJsonCase] = &[
     ),
     json_case(
         "wildcard_approved_host_in_entry_rejected",
-        r#"{"schema_version":1,"plugins":{"demo.ok":{"plugin_id":"demo.ok","artifact_digest":"1.0.0","approved_hosts":["*.example.com"]}}}"#,
+        r#"{"schema_version":1,"plugins":{"demo.ok":{"plugin_id":"demo.ok","artifact_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","approved_hosts":["*.example.com"]}}}"#,
         false,
     ),
     json_case(
         "traversal_in_approved_paths_rejected",
-        r#"{"schema_version":1,"plugins":{"demo.ok":{"plugin_id":"demo.ok","artifact_digest":"1.0.0","approved_paths":[{"mode":"read","path":"../escape"}]}}}"#,
+        r#"{"schema_version":1,"plugins":{"demo.ok":{"plugin_id":"demo.ok","artifact_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","approved_paths":[{"mode":"read","path":"../escape"}]}}}"#,
         false,
     ),
 ];
@@ -466,7 +466,9 @@ fn verus_spec_anchors_lockfile_validation_and_8_field_lock_entry_perturbations_h
     // 1:1 perturbation across all 8 fields of `PermissionLockEntry` + port-subsumption narrowing.
     let base_entry = PermissionLockEntry {
         plugin_id: "org.example.probe".to_owned(),
-        artifact_digest: hex64('a'),
+        artifact_digest: Some(
+            cordis_permissions_contract::Sha256Digest::parse_prefixed(&hex64('a')).expect("hex64"),
+        ),
         approved_permissions: BTreeSet::from([
             "net:connect".to_owned(),
             "net:listen".to_owned(),
@@ -495,7 +497,9 @@ fn verus_spec_anchors_lockfile_validation_and_8_field_lock_entry_perturbations_h
     // `Write(shared)` -> `Read(shared)`, digest rotation `a` -> `b`) requires NO reapproval!
     let narrowed = PermissionLockEntry {
         plugin_id: "org.example.probe".to_owned(),
-        artifact_digest: hex64('b'),
+        artifact_digest: Some(
+            cordis_permissions_contract::Sha256Digest::parse_prefixed(&hex64('b')).expect("hex64"),
+        ),
         approved_permissions: BTreeSet::from([
             "net:connect".to_owned(),
             "net:listen".to_owned(),
@@ -543,9 +547,14 @@ fn verus_spec_anchors_lockfile_validation_and_8_field_lock_entry_perturbations_h
         }],
         optional: vec![],
     };
-    let derived_priv =
-        lock_entry_from_entitlements("org.example.probe", hex64('c'), &private_listen_ent)
-            .expect("valid lock_entry_from_entitlements");
+    let derived_priv = lock_entry_from_entitlements(
+        "org.example.probe",
+        Some(
+            cordis_permissions_contract::Sha256Digest::parse_prefixed(&hex64('c')).expect("hex64"),
+        ),
+        &private_listen_ent,
+    )
+    .expect("valid lock_entry_from_entitlements");
     assert!(derived_priv.allow_private_listen);
     assert!(!derived_priv.allow_private_ips);
 
@@ -558,14 +567,26 @@ fn verus_spec_anchors_lockfile_validation_and_8_field_lock_entry_perturbations_h
         }],
         optional: vec![],
     };
-    let derived_pub =
-        lock_entry_from_entitlements("org.example.probe", hex64('d'), &public_listen_ent)
-            .expect("valid public listen lock entry");
+    let derived_pub = lock_entry_from_entitlements(
+        "org.example.probe",
+        Some(
+            cordis_permissions_contract::Sha256Digest::parse_prefixed(&hex64('d')).expect("hex64"),
+        ),
+        &public_listen_ent,
+    )
+    .expect("valid public listen lock entry");
     assert!(!derived_pub.allow_private_listen);
-    assert!(
-        lock_entry_from_entitlements("org.example.probe", "sha256:bad", &public_listen_ent)
-            .is_err()
-    );
+    // Unsealed (`None`) lock entry is valid and omits `artifact_digest` in JSON.
+    let unsealed = lock_entry_from_entitlements("org.example.probe", None, &public_listen_ent)
+        .expect("unsealed lock entry allowed");
+    assert_eq!(unsealed.artifact_digest, None);
+    let unsealed_json = serde_json::to_string(&unsealed).expect("serialize unsealed");
+    assert!(!unsealed_json.contains("artifact_digest"));
+    // Sealed -> unsealed downgrade fails closed and requires reapproval.
+    let downgrade = lockfile.diff_upgrade("org.example.probe", &unsealed);
+    assert!(downgrade.downgraded_to_unsealed);
+    assert!(downgrade.requires_reapproval());
+    assert!(cordis_permissions_contract::Sha256Digest::parse_prefixed("sha256:bad").is_err());
 }
 
 // === 4. `SplitMix64` `diff_upgrade` vs `PermissionChecker` Completeness Property Check ===
@@ -635,7 +656,9 @@ fn random_lock_entry(rng: &mut SplitMix64, roots: &[PathBuf; 2]) -> PermissionLo
 
     PermissionLockEntry {
         plugin_id: "org.example.prop".to_owned(),
-        artifact_digest: hex64('e'),
+        artifact_digest: Some(
+            cordis_permissions_contract::Sha256Digest::parse_prefixed(&hex64('e')).expect("hex64"),
+        ),
         approved_permissions,
         approved_hosts,
         approved_env,

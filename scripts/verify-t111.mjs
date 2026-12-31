@@ -18,8 +18,8 @@ const owners = [
   {pkg:'cordis-executor',target:'portable_event',test:'stale_generation_refuses_suspension_before_starting_guest_work'},
   {pkg:'cordis-executor',target:'portable_capability_native',test:'retained_future_joins_exact_provider_terminal_barrier'},
   {pkg:'cordis-executor',target:'portable_capability_native',test:'consumer_retirement_refuses_every_retained_stream_operation'},
-  {pkg:'cordis-wasm-prototype',target:'shared_engine_store',test:'restart_replaces_only_its_generation_and_stales_old_authority'},
-  {pkg:'cordis-wasm-prototype',target:'portable_wasm',test:'provider_restart_stales_retained_wasm_stream_halves_without_rebinding'},
+  {pkg:'cordis-executor',target:'shared_engine_store',test:'restart_replaces_only_its_generation_and_stales_old_authority'},
+  {pkg:'cordis-executor',target:'portable_wasm',test:'provider_restart_stales_retained_wasm_stream_halves_without_rebinding'},
 ]
 const mutations = [
   {pkg:'cordis-core',target:'lib',test:'capability::tests::t111_mutation_accepting_stale_issue_is_detected'},
@@ -43,12 +43,12 @@ const requiredInputs = [
   'crates/cordis-executor/src/portable_native.rs',
   'crates/cordis-executor/tests/portable_capability_native.rs',
   'crates/cordis-executor/tests/portable_event.rs',
-  'crates/cordis-wasm-prototype/tests/shared_engine_store.rs',
-  'crates/cordis-wasm-prototype/tests/portable_wasm.rs',
-  'crates/cordis-wasm-prototype/src/lib.rs',
-  'crates/cordis-wasm-prototype/src/capability_host.rs',
-  'crates/cordis-wasm-prototype/src/event_host.rs',
-  'crates/cordis-wasm-prototype/src/service_host.rs',
+  'crates/cordis-executor/tests/wasm_runtime_suite/wasm_hibernation_and_rehydrate_invariants.rs',
+  'crates/cordis-executor/tests/wasm_runtime_suite/wasm_sdk_dual_build.rs',
+  'crates/cordis-executor/src/wasm_executor.rs',
+  'crates/cordis-executor/src/wasm_executor.rs',
+  'crates/cordis-executor/src/wasm_executor.rs',
+  'crates/cordis-executor/src/wasm_executor.rs',
 ]
 const boundaryFacts = (suffix) => ['restart', 'dispose'].map(boundary => `T111 boundary=${boundary} ${suffix}`)
 const factsByOwner = [
@@ -120,7 +120,7 @@ if (import.meta.main && process.argv[2] === '--validate') {
       receipt.phase = owner.test
       const log = `${dir}/${owner.target}-${owner.test.replaceAll(/[^a-zA-Z0-9_-]/g,'_')}.log`
       const fd = fs.openSync(log,'w')
-      const features = ({ 'cordis-core': 'internal-api,experimental-foreign', 'cordis-executor': 'experimental-foreign', 'cordis-wasm-prototype': 'test-support' })[owner.pkg]
+      const features = ({ 'cordis-core': 'internal-api,experimental-foreign', 'cordis-executor': 'experimental-foreign', 'cordis-executor': 'experimental-foreign' })[owner.pkg]
       const target = owner.target === 'lib' ? ['--lib'] : ['--test',owner.target]
       try {
         await runSupervised('cargo',['test','--offline','--locked','-p',owner.pkg,'--features',features,...target,owner.test,'--','--exact','--nocapture'],{logFd:fd,timeoutMs:180000,terminationGraceMs:1000,killWaitMs:5000})

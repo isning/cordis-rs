@@ -1,7 +1,7 @@
 //! Heap-allocation and asymptotic scaling contracts (`N = 64` vs `N = 1024`)
 //! for `cordis-core` hot paths and `O(log N)` lifecycle/capability containers.
 
-
+use crate::harness::{self, CountingAlloc, SplitMix64, cordis_test};
 use cordis_core::__internal::{
     PortableCallEnvelope, PortableCapabilityEndpoint, PortableExecutionDomain,
     capture_foreign_context,
@@ -9,7 +9,6 @@ use cordis_core::__internal::{
 use cordis_core::event::{ListenerOptions, mapper_sync};
 use cordis_core::service::{PortableContract, PortableValueNode, ServiceName, ValuePacket};
 use cordis_core::{Context, Plugin, PreparedPlugin};
-use crate::harness::{self, CountingAlloc, SplitMix64, cordis_test};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Instant;

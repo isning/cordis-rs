@@ -39,9 +39,9 @@ verify_fixtures() {
 
 verify_tests() {
   cd "$repo_root"
-  node crates/cordis-wasm-prototype/scripts/generate-portable-echo-wasm.mjs --check || return $?
+  node crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs --check || return $?
   node crates/cordis-executor/scripts/generate-portable-event.mjs --check || return $?
-  cargo test --locked -p cordis-wasm-prototype --features test-support \
+  cargo test --locked -p cordis-executor --features experimental-foreign \
     --test component_loader \
     --test shared_engine_store \
     --test component_lifecycle \
@@ -52,22 +52,22 @@ verify_tests() {
     --test portable_matrix_t106 \
     --test portable_event_wasm \
     -- --test-threads=1 || return $?
-  cargo test --locked -p cordis-wasm-prototype --lib \
+  cargo test --locked -p cordis-executor --features experimental-foreign --lib \
     contract_registration_tests::generated_guest_registration_projects_disposed_snapshot_as_wit_stale_generation \
     -- --exact || return $?
-  cargo test --locked -p cordis-wasm-prototype --lib \
+  cargo test --locked -p cordis-executor --features experimental-foreign --lib \
     contract_registration_tests::capability_errors_preserve_core_semantic_identity_at_wit \
     -- --exact || return $?
-  cargo test --locked -p cordis-wasm-prototype --lib \
+  cargo test --locked -p cordis-executor --features experimental-foreign --lib \
     explicit_wit_ -- --test-threads=1 || return $?
-  cargo test --locked -p cordis-wasm-prototype --lib \
+  cargo test --locked -p cordis-executor --features experimental-foreign --lib \
     terminal_ -- --test-threads=1 || return $?
 }
 
 verify_report() {
   cd "$repo_root"
   local inventory
-  inventory="$(cargo test --locked -p cordis-wasm-prototype --features test-support \
+  inventory="$(cargo test --locked -p cordis-executor --features experimental-foreign \
     --test component_loader \
     --test shared_engine_store \
     --test component_lifecycle \
@@ -148,7 +148,7 @@ verify_report() {
   rg -n \
     'PortableInvocationOrigin|admit_invocation|downcast_ref::<[^>]*Invocation' \
     crates/cordis-core crates/cordis-executor crates/cordis-js-exact-prototype \
-    crates/cordis-wasm-prototype || search_status=$?
+    crates/cordis-executor || search_status=$?
   if [[ "$search_status" -eq 0 ]]; then
     echo "verify-wasm-stage: endpoint-visible invocation topology escaped Core" >&2
     return 1
@@ -170,7 +170,7 @@ verify_self_test() {
     return 1
   fi
   local report_log="$repo_root/target/wasm-stage/${run_id}-negative/report.log"
-  grep -Fxq 'crates/cordis-wasm-prototype/tests/fixtures/rust-guest.component.wasm: FAILED'     "$report_log"
+  grep -Fxq 'crates/cordis-executor/tests/fixtures/rust-guest.component.wasm: FAILED'     "$report_log"
 }
 
 case "$stage" in

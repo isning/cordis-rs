@@ -588,6 +588,5 @@ async fn cancelled_suspend_cancels_and_joins_without_poisoning_the_generation() 
 }
 }
 
-
 #[path = "portable_event_parts/part_02.rs"]
 mod part_02;

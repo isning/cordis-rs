@@ -110,8 +110,9 @@ pub struct ArtifactEntry {
     pub triple: TargetTriple,
     /// Relative path to the built artifact binary inside the bundle directory.
     pub entry: SafeRelPath,
-    /// Content hash in `"sha256:<64-lowercase-hex>"` format.
-    pub artifact_digest: Sha256Digest,
+    /// Content hash in `"sha256:<64-lowercase-hex>"` format, or `None` when unsealed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_digest: Option<Sha256Digest>,
     /// Required host ABI capabilities for this artifact.
     #[serde(default)]
     pub required_caps: Vec<String>,
@@ -363,26 +364,29 @@ impl BundleManifest {
         });
     }
 
-    /// Computes a deterministic combined [`Sha256Digest`] across `artifacts` for lockfile recording,
-    /// returning `None` when `artifacts` is empty.
+    /// Computes a deterministic combined [`Sha256Digest`] across `artifacts` for lockfile recording.
+    ///
+    /// Returns `None` when `artifacts` is empty or when **any** artifact is unsealed
+    /// (`artifact_digest` is `None`).
     #[must_use]
     pub fn primary_digest(&self) -> Option<Sha256Digest> {
         match self.artifacts.as_slice() {
             [] => None,
-            [single] => Some(single.artifact_digest.clone()),
+            [single] => single.artifact_digest,
             many => {
-                let mut sorted: Vec<&ArtifactEntry> = many.iter().collect();
-                sorted.sort_by(|a, b| {
-                    (&a.kind, &a.triple, &a.abi, &a.entry, &a.artifact_digest).cmp(&(
-                        &b.kind,
-                        &b.triple,
-                        &b.abi,
-                        &b.entry,
-                        &b.artifact_digest,
-                    ))
+                let mut sealed: Vec<(&ArtifactEntry, Sha256Digest)> =
+                    Vec::with_capacity(many.len());
+                for art in many {
+                    let digest = art.artifact_digest?;
+                    sealed.push((art, digest));
+                }
+                sealed.sort_by(|(a, da), (b, db)| {
+                    (&a.kind, &a.triple, &a.abi, &a.entry, da)
+                        .cmp(&(&b.kind, &b.triple, &b.abi, &b.entry, db))
                 });
                 let mut hasher = Sha256::new();
-                for art in sorted {
+                let mut hex_buf = [0u8; 64];
+                for (art, digest) in sealed {
                     hasher.update(art.kind.as_str().as_bytes());
                     hasher.update(b"\0");
                     hasher.update(art.triple.as_str().as_bytes());
@@ -391,11 +395,11 @@ impl BundleManifest {
                     hasher.update(b"\0");
                     hasher.update(art.entry.as_str().as_bytes());
                     hasher.update(b"\0sha256:");
-                    hasher.update(art.artifact_digest.as_hex().as_bytes());
+                    hasher.update(digest.encode_hex_stack(&mut hex_buf).as_bytes());
                     hasher.update(b"\n");
                 }
                 let digest = hasher.finalize();
-                Some(Sha256Digest::from_digest_output(&digest))
+                Some(Sha256Digest::from_raw(digest.into()))
             }
         }
     }

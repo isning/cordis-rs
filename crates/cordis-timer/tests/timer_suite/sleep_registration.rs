@@ -2,14 +2,13 @@
 //! (`ZeroPeriod -> InactiveContext -> TimerUnavailable -> DeadlineOutOfRange`),
 //! generation-admission rollback (`cleanup.abandon()`), and paused-clock pinning.
 
-
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::harness::{self, cordis_test};
 use cordis_core::{Context, FiberHandle, Plugin, PreparedPlugin};
 use cordis_timer::{TimerCancelled, TimerExt, TimerRegistrationError};
-use crate::harness::{self, cordis_test};
 use parking_lot::Mutex;
 use tokio::runtime as tokio_rt;
 use tokio_rt::Builder as TokioBuilder;

@@ -12,7 +12,11 @@
 //! reads live `/proc/self/status` `VmRSS` on Linux, asserts steady-state `VmRSS < 100 MB`
 //! (`102,400 KiB`), and prints the exact measured `VmRSS` in MiB.
 
-use crate::harness::{self, cordis_test};
+#[path = "../../../tests/support/fixtures.rs"]
+pub(crate) mod fixtures;
+#[path = "../../../tests/support/harness.rs"]
+pub(crate) mod harness;
+use crate::harness::cordis_test;
 
 use std::borrow::Cow;
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
@@ -163,6 +167,7 @@ impl ForeignInstance for HostBridgeInstance {
     }
 
     fn close(self) -> cordis_executor::ExecutorFuture<'static, Result<(), Self::Error>> {
+        *self.slot.lock() = None;
         Box::pin(async { Ok(()) })
     }
 }
@@ -188,7 +193,7 @@ impl PluginExecutor for HostBridgeExecutor {
     }
 }
 
-#[path = "../thousand_plugin_rss_gate_parts/wat_fixture.rs"]
+#[path = "thousand_plugin_rss_gate_parts/wat_fixture.rs"]
 mod wat_fixture;
 use wat_fixture::build_dedup_wit_component;
 
@@ -269,7 +274,7 @@ cordis_test! {
             .spawn(PreparedPlugin::from_input(bridge_plugin, bridge_input))
             .await
             .expect("spawn host bridge");
-        let foreign_ctx = bridge_slot.lock().clone().expect("captured ForeignContext");
+        let foreign_ctx = bridge_slot.lock().take().expect("captured ForeignContext");
 
         let mut handles = Vec::with_capacity(TOTAL_PLUGINS);
         let static_service_hits = Arc::new(AtomicUsize::new(0));
@@ -309,7 +314,6 @@ cordis_test! {
             std_svh: "gate-shared".to_owned(),
             target_triple: cordis_bundle::TargetTriple::host(),
             panic_mode: "unwind".to_owned(),
-            sdk_lockfile_sha256: "f".repeat(64),
         }
         .compute_abi_hash();
         let mut rt_arch = RuntimeArchive::new(&abi_hash).unwrap();

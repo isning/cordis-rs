@@ -12,7 +12,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 
 use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
@@ -31,61 +30,11 @@ pub use graph::{
     ModuleGraphTerminalState, ModuleId, ModuleTarget, PreparedModule, PreparedModuleGraph,
 };
 
-/// A validated SHA-256 content identity.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Sha256Digest([u8; 32]);
+pub use cordis_permissions_contract::{HexStr64, Sha256Digest, Sha256DigestParseError};
 
-impl Sha256Digest {
-    /// Construct a [`Sha256Digest`] from a raw 32-byte SHA-256 digest.
-    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    /// Hash the exact bytes supplied by the package source.
-    pub fn of(bytes: &[u8]) -> Self {
-        Self(Sha256::digest(bytes).into())
-    }
-
-    /// Return the lower-case hexadecimal representation.
-    pub fn to_hex(self) -> String {
-        let mut output = String::with_capacity(64);
-        for byte in self.0 {
-            use fmt::Write as _;
-            write!(output, "{byte:02x}").expect("writing into a String cannot fail");
-        }
-        output
-    }
-}
-
-impl fmt::Debug for Sha256Digest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Sha256Digest").field(&self.to_hex()).finish()
-    }
-}
-
-impl fmt::Display for Sha256Digest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_hex())
-    }
-}
-
-impl FromStr for Sha256Digest {
-    type Err = PackageError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(PackageError::InvalidContentIdentity);
-        }
-        let mut bytes = [0; 32];
-        for (index, byte) in bytes.iter_mut().enumerate() {
-            let offset = index * 2;
-            let chunk = &value.as_bytes()[offset..offset + 2];
-            let text = std::str::from_utf8(chunk).expect("ASCII hex is valid UTF-8");
-            *byte =
-                u8::from_str_radix(text, 16).map_err(|_| PackageError::InvalidContentIdentity)?;
-        }
-        Ok(Self(bytes))
-    }
+/// Hash the exact bytes supplied by the package source using SHA-256.
+pub fn sha256_of(bytes: &[u8]) -> Sha256Digest {
+    Sha256Digest::from_raw(Sha256::digest(bytes).into())
 }
 
 /// Exact source identities for one prepared package declaration.
@@ -455,7 +404,7 @@ impl PackageReader {
             .collect();
         Ok(PreparedPackage {
             identity: PackageIdentity {
-                manifest_sha256: Sha256Digest::of(bytes),
+                manifest_sha256: sha256_of(bytes),
                 content_sha256,
             },
             name,

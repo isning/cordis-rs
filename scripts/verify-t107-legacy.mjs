@@ -19,7 +19,7 @@ for (const suite of suites) {
     'cordis-core': 'internal-api experimental-foreign',
     'cordis-executor': 'experimental-foreign',
     'cordis-js-exact-prototype': 'test-support',
-    'cordis-wasm-prototype': 'test-support',
+    'cordis-executor': 'experimental-foreign',
   }[suite.package]
   const baseArgs = ['test', '--locked', '-p', suite.package, '--test', suite.target]
   if (features) baseArgs.push('--features', features)

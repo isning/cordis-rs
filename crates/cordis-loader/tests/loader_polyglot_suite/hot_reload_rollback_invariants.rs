@@ -9,9 +9,8 @@
 //!   `RetainMapping` (including standalone `cdylib`s gated by missing
 //!   `ABI_FLAG_SAFE_UNLOAD`).
 
-
-use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use crate::harness::{self, cordis_test};
+use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;

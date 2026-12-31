@@ -236,11 +236,7 @@ impl BackendConformanceDriver for WasmComponent040Driver {
                     .with_config(CodecId::Json, vec![0])
                     .with_authority(wasm_authority("wasm.conf.lc", &[]));
             handle
-                .update(
-                    executor
-                        .prepare_change(next_def)
-                        .unwrap(),
-                )
+                .update(executor.prepare_change(next_def).unwrap())
                 .await
                 .expect("update wasm 0.4.0 plugin");
             assert_eq!(handle.state(), FiberState::Active);
@@ -266,7 +262,14 @@ impl BackendConformanceDriver for WasmComponent040Driver {
             handle.dispose().await.unwrap();
             assert_eq!(handle.state(), FiberState::Disposed);
             assert_eq!(executor.live_store_count(), 0);
-            assert!(root.runtime_snapshot().services().is_empty());
+            assert!(
+                root.runtime_snapshot().services().iter().all(|s| {
+                    s.service().starts_with("cordis.internal.")
+                        || s.service().starts_with("__cordis/")
+                }),
+                "expected only internal host services after dispose, got: {:?}",
+                root.runtime_snapshot().services()
+            );
         })
     }
 

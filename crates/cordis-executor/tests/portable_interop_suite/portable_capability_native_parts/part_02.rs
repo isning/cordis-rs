@@ -570,4 +570,3 @@ async fn provider_restart_stales_the_old_occurrence_without_rebinding() {
     consumer.dispose().await.unwrap();
 }
 }
-

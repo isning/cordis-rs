@@ -1,6 +1,5 @@
 //! Executor-local dynamic Service occurrence conformance.
 
-
 use cordis_core::__internal::{ForeignContextCapability, capture_foreign_context};
 use cordis_core::service::{
     ExecutorLocalContract, ExecutorLocalLookupError, ExecutorLocalPublishError,

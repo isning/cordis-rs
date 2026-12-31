@@ -690,6 +690,5 @@ cordis_test! {
     }
 }
 
-
 #[path = "update_control_part1.rs"]
 mod part_1;

@@ -1,7 +1,6 @@
 //! Forward and invariant tests for C4 generation-validated Scope and ServiceRealm
 //! derivation on `ForeignContextCapability`.
 
-
 use crate::harness::{self, cordis_test};
 
 use cordis_core::__internal::{

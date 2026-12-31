@@ -6,7 +6,7 @@ use std::str::FromStr as _;
 
 use cordis_bundle::{
     DEFAULT_HOST_COMPAT, HOST_TARGET_TRIPLE, HostCompatReq, SafeRelPath, Sha256Digest,
-    TargetTriple, encode_lower_hex, validate_abi_hash,
+    TargetTriple, encode_lower_hex, sha256_of, validate_abi_hash,
 };
 
 // === 1. Runner & Rig ===
@@ -427,7 +427,7 @@ fn encode_lower_hex_sha256_digest_and_abi_hash_boundaries_hold() {
     encode_lower_hex(&[0x00, 0x5a, 0xa5, 0xff], &mut buf);
     assert_eq!(&buf, b"005aa5ff");
 
-    let digest = Sha256Digest::from_bytes(b"cordis-t06-payload");
+    let digest = sha256_of(b"cordis-t06-payload");
     assert_eq!(digest.as_hex().len(), 64);
     let prefixed = digest.to_prefixed_string();
     assert_eq!(prefixed, digest.to_string());

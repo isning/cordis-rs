@@ -540,7 +540,6 @@ def package_features(pkg: str, crate_dir: str) -> str:
         "cordis-core": ["experimental-foreign"],
         "cordis-executor": ["experimental-foreign", "embedded-bun"],
         "cordis-loader": ["polyglot-routing"],
-        "cordis-wasm-prototype": ["test-support"],
         "cordis-js-exact-prototype": ["dsh-host", "test-support"],
         "cordis-plugin-sdk": ["host-static", "shared-runtime"],
         "cordis-bundle": ["http-fetch"],

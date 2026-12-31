@@ -52,7 +52,11 @@ pub fn fixture_dylib_path(stem: &str) -> PathBuf {
 fn workspace_root() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for ancestor in manifest_dir.ancestors() {
-        if ancestor.join("scripts").join("build-test-fixtures.sh").is_file() {
+        if ancestor
+            .join("scripts")
+            .join("build-test-fixtures.sh")
+            .is_file()
+        {
             return ancestor.to_path_buf();
         }
     }
@@ -74,8 +78,9 @@ fn resolve_fixture_dir(root: &Path) -> PathBuf {
     let rustflags = std::env::var("RUSTFLAGS").unwrap_or_default();
     let profile = if [cc.as_str(), cflags.as_str(), rustflags.as_str()]
         .into_iter()
-        .any(|v| v.contains("sanitize=address") || v.contains("sanitizer=address") || v.contains("asan"))
-    {
+        .any(|v| {
+            v.contains("sanitize=address") || v.contains("sanitizer=address") || v.contains("asan")
+        }) {
         "asan"
     } else {
         "default"

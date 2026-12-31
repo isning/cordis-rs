@@ -226,9 +226,16 @@ fn fingerprint(bindings: &[PreparedTargetBinding]) -> CatalogFingerprint {
         ] {
             field(&mut digest, value.as_bytes());
         }
-        field(&mut digest, identity.artifact_sha256().to_hex().as_bytes());
+        let mut hex_buf = [0u8; 64];
+        field(
+            &mut digest,
+            identity
+                .artifact_sha256()
+                .encode_hex_stack(&mut hex_buf)
+                .as_bytes(),
+        );
         match identity.module_graph_sha256() {
-            Some(graph) => field(&mut digest, graph.to_hex().as_bytes()),
+            Some(graph) => field(&mut digest, graph.encode_hex_stack(&mut hex_buf).as_bytes()),
             None => field(&mut digest, b"entry-source-unavailable"),
         }
         match &binding.state {
@@ -240,7 +247,7 @@ fn fingerprint(bindings: &[PreparedTargetBinding]) -> CatalogFingerprint {
             }
         }
     }
-    CatalogFingerprint::from_digest(Sha256Digest::from_bytes(digest.finalize().into()))
+    CatalogFingerprint::from_digest(Sha256Digest::from_raw(digest.finalize().into()))
 }
 
 fn field(digest: &mut Sha256, value: &[u8]) {

@@ -14,7 +14,6 @@
 //! alive, creation advances only as that future is polled, and dropping the
 //! future hands the committed creation to framework completion.
 
-
 use cordis_core::lifecycle::FiberRole;
 use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
 use std::convert::Infallible;

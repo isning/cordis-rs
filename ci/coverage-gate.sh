@@ -82,7 +82,6 @@ if [ "${#lcov_files[@]}" -eq 0 ]; then
   grep -Fq 'http-fetch' crates/cordis-cli/Cargo.toml 2>/dev/null && feat_list+=("cordis-cli/http-fetch")
   grep -Fq 'wasm-guest-sim' crates/cordis-plugin-sdk/Cargo.toml 2>/dev/null && feat_list+=("cordis-plugin-sdk/wasm-guest-sim")
   [ -f crates/cordis-executor/Cargo.toml ] && feat_list+=("cordis-executor/experimental-foreign" "cordis-executor/embedded-bun")
-  [ -f crates/cordis-wasm-prototype/Cargo.toml ] && feat_list+=("cordis-wasm-prototype/test-support")
   [ -f crates/cordis-js-exact-prototype/Cargo.toml ] && feat_list+=("cordis-js-exact-prototype/dsh-host" "cordis-js-exact-prototype/test-support")
   [ -f crates/cordis-backend-v8/Cargo.toml ] && feat_list+=("cordis-backend-v8/node-compat" "cordis-backend-v8/test-support")
   [ -f crates/cordis-dsh-host/Cargo.toml ] && feat_list+=("cordis-dsh-host/v8" "cordis-dsh-host/bun-catalog")

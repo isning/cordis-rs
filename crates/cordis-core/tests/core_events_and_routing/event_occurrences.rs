@@ -1,8 +1,7 @@
 //! Issue 32 contract: exact listener occurrences, removal claims, and once consumption.
 
-
-use event_occurrences_parts::harness;
 use crate::common;
+use event_occurrences_parts::harness;
 #[path = "../event_occurrences_parts/mod.rs"]
 mod event_occurrences_parts;
 use cordis_core::event::{
@@ -667,7 +666,6 @@ impl Drop for RemoveOnDrop {
         }
     }
 }
-
 
 #[path = "event_occurrences_part1.rs"]
 mod part_1;

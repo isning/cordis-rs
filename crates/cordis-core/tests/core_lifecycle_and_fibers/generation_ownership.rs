@@ -694,6 +694,5 @@ cordis_test! {
     }
 }
 
-
 #[path = "generation_ownership_part1.rs"]
 mod part_1;

@@ -705,6 +705,5 @@ cordis_test! {
     }
 }
 
-
 #[path = "configuration_part1.rs"]
 mod part_1;

@@ -1223,48 +1223,68 @@ fn decode_response_packet(packet: ValuePacket) -> Result<CodecResponse, CodecSer
 /// Build a multi-codec [`PortableServiceEndpoint`] that validates the optional
 /// [`ContractFingerprint`], checks the incoming codec against
 /// `supported_codecs`, and enforces response codec parity.
-pub(crate) fn make_codec_portable_endpoint<F>(
-    supported_codecs: CodecSet,
+fn codec_id_to_wire_u8(codec: CodecId) -> u8 {
+    WireCodec::from(codec) as u8
+}
+
+fn codec_id_from_wire_u8(raw: u8) -> Option<CodecId> {
+    if raw == WireCodec::Json as u8 {
+        Some(CodecId::Json)
+    } else if raw == WireCodec::Cbor as u8 {
+        Some(CodecId::Cbor)
+    } else if raw == WireCodec::Rkyv as u8 {
+        Some(CodecId::Rkyv)
+    } else if raw == WireCodec::Postcard as u8 {
+        Some(CodecId::Postcard)
+    } else {
+        None
+    }
+}
+
+struct CodecPortableEndpoint<F> {
+    supported: CodecSet,
     provider_fingerprint: Option<ContractFingerprint>,
     handler: F,
-) -> Arc<dyn PortableServiceEndpoint>
+}
+
+impl<F> PortableServiceEndpoint for CodecPortableEndpoint<F>
 where
     F: Fn(CodecRequest) -> ExecutorFuture<'static, Result<CodecResponse, PortableServiceFailure>>
         + Send
         + Sync
         + 'static,
 {
-    let supported = Arc::new(supported_codecs);
-    let handler = Arc::new(handler);
-    cordis_core::__internal::portable_endpoint(move |packet: ValuePacket| {
-        let supported = Arc::clone(&supported);
-        let handler = Arc::clone(&handler);
-        async move {
-            let (request, caller_fingerprint) = decode_request_packet(packet)?;
-            if let (Some(prov_fp), Some(call_fp)) = (provider_fingerprint, caller_fingerprint)
-                && prov_fp != call_fp
-            {
-                return Err(core_psf(
-                    AbiStatusCode::AbiMismatch,
-                    format!(
-                        "service contract fingerprint mismatch: provider={:#018x}, caller={:#018x}",
-                        prov_fp.as_u64(),
-                        call_fp.as_u64()
-                    ),
-                ));
-            }
-            if !supported.contains(request.codec) {
-                return Err(core_psf(
-                    AbiStatusCode::CodecUnsupported,
-                    format!(
-                        "provider does not support codec '{}' (supported: {:?})",
-                        request.codec.as_str(),
-                        supported.as_slice()
-                    ),
-                ));
-            }
-            let expected_codec = request.codec;
-            let response = handler(request).await?;
+    fn invoke(&self, packet: ValuePacket) -> cordis_core::service::PortableServiceFuture {
+        let (request, caller_fingerprint) = match decode_request_packet(packet) {
+            Ok(decoded) => decoded,
+            Err(err) => return Box::pin(std::future::ready(Err(err))),
+        };
+        if let (Some(prov_fp), Some(call_fp)) = (self.provider_fingerprint, caller_fingerprint)
+            && prov_fp != call_fp
+        {
+            return Box::pin(std::future::ready(Err(core_psf(
+                AbiStatusCode::AbiMismatch,
+                format!(
+                    "service contract fingerprint mismatch: provider={:#018x}, caller={:#018x}",
+                    prov_fp.as_u64(),
+                    call_fp.as_u64()
+                ),
+            ))));
+        }
+        if !self.supported.contains(request.codec) {
+            return Box::pin(std::future::ready(Err(core_psf(
+                AbiStatusCode::CodecUnsupported,
+                format!(
+                    "provider does not support codec '{}' (supported: {:?})",
+                    request.codec.as_str(),
+                    self.supported.as_slice()
+                ),
+            ))));
+        }
+        let expected_codec = request.codec;
+        let fut = (self.handler)(request);
+        Box::pin(async move {
+            let response = fut.await?;
             if response.codec != expected_codec {
                 return Err(core_psf(
                     AbiStatusCode::AbiMismatch,
@@ -1276,7 +1296,72 @@ where
                 ));
             }
             Ok(encode_response_packet(response))
+        })
+    }
+
+    fn invoke_frame(
+        &self,
+        frame: cordis_core::service::PortableWireFrame,
+    ) -> cordis_core::service::PortableFrameFuture {
+        let Some(codec) = codec_id_from_wire_u8(frame.codec) else {
+            return Box::pin(std::future::ready(Err(core_psf(
+                AbiStatusCode::CodecUnsupported,
+                format!("unknown wire codec byte {}", frame.codec),
+            ))));
+        };
+        if !self.supported.contains(codec) {
+            return Box::pin(std::future::ready(Err(core_psf(
+                AbiStatusCode::CodecUnsupported,
+                format!(
+                    "provider does not support codec '{}' (supported: {:?})",
+                    codec.as_str(),
+                    self.supported.as_slice()
+                ),
+            ))));
         }
+        let request = CodecRequest {
+            codec,
+            method: frame.method.into_owned(),
+            payload: frame.payload.as_slice().to_vec(),
+        };
+        let fut = (self.handler)(request);
+        Box::pin(async move {
+            let response = fut.await?;
+            if response.codec != codec {
+                return Err(core_psf(
+                    AbiStatusCode::AbiMismatch,
+                    format!(
+                        "handler returned codec '{}' for '{}' request",
+                        response.codec.as_str(),
+                        codec.as_str()
+                    ),
+                ));
+            }
+            Ok(cordis_core::service::PortableWireFrame {
+                method: std::borrow::Cow::Borrowed(""),
+                codec: codec_id_to_wire_u8(response.codec),
+                payload: cordis_core::event::WireBytes::Shared(Arc::from(response.payload)),
+                transfer_count: 0,
+            })
+        })
+    }
+}
+
+pub(crate) fn make_codec_portable_endpoint<F>(
+    supported_codecs: CodecSet,
+    provider_fingerprint: Option<ContractFingerprint>,
+    handler: F,
+) -> Arc<dyn PortableServiceEndpoint>
+where
+    F: Fn(CodecRequest) -> ExecutorFuture<'static, Result<CodecResponse, PortableServiceFailure>>
+        + Send
+        + Sync
+        + 'static,
+{
+    Arc::new(CodecPortableEndpoint {
+        supported: supported_codecs,
+        provider_fingerprint,
+        handler,
     })
 }
 
@@ -1352,10 +1437,61 @@ impl BoundCodecService {
         contract_fingerprint: Option<ContractFingerprint>,
     ) -> Result<Vec<u8>, CodecServiceError> {
         let codec = self.negotiated_codec;
+        let method_str = method.into();
+        if contract_fingerprint.is_none() {
+            let wire_payload = cordis_core::event::WireBytes::Shared(Arc::from(payload));
+            let frame = cordis_core::service::PortableWireFrame {
+                method: std::borrow::Cow::Owned(method_str.clone()),
+                codec: codec_id_to_wire_u8(codec),
+                payload: wire_payload.clone(),
+                transfer_count: 0,
+            };
+            match self.service_ref.invoke_frame(frame).await {
+                Ok(resp_frame) => {
+                    let Some(actual) = codec_id_from_wire_u8(resp_frame.codec) else {
+                        return Err(CodecServiceError::MalformedEnvelope {
+                            reason: format!(
+                                "unknown response wire codec byte {}",
+                                resp_frame.codec
+                            ),
+                        });
+                    };
+                    if actual != codec {
+                        return Err(CodecServiceError::ResponseCodecMismatch {
+                            expected: codec,
+                            actual,
+                        });
+                    }
+                    return Ok(resp_frame.payload.as_slice().to_vec());
+                }
+                Err(PortableServiceError::Provider(ref failure))
+                    if failure.code == "portable-wire-frame-unsupported" =>
+                {
+                    let packet = encode_request_packet(
+                        CodecRequest {
+                            codec,
+                            method: method_str,
+                            payload: wire_payload.as_slice().to_vec(),
+                        },
+                        None,
+                    );
+                    let raw_response = self.service_ref.invoke(packet).await?;
+                    let response = decode_response_packet(raw_response)?;
+                    if response.codec != codec {
+                        return Err(CodecServiceError::ResponseCodecMismatch {
+                            expected: codec,
+                            actual: response.codec,
+                        });
+                    }
+                    return Ok(response.payload);
+                }
+                Err(err) => return Err(CodecServiceError::from(err)),
+            }
+        }
         let packet = encode_request_packet(
             CodecRequest {
                 codec,
-                method: method.into(),
+                method: method_str,
                 payload,
             },
             contract_fingerprint,

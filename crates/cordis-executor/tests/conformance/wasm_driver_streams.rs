@@ -465,9 +465,7 @@ impl StreamConformance for WasmComponent040Driver {
 
             producer.await.unwrap();
             let eof = bridge.ops().stream_recv(&cons_ctx, rx_handle).await;
-            assert!(
-                matches!(eof, AbiOutcome::Ok(ref opt) if opt.is_none())
-            );
+            assert!(matches!(eof, AbiOutcome::Ok(ref opt) if opt.is_none()));
             let _ = bridge.ops().stream_close(&cons_ctx, rx_handle);
 
             cons_fiber.dispose().await.unwrap();

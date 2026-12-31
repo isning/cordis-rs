@@ -9,7 +9,7 @@ const mutations = [
   ['shared_engine_store', 't110_mutation_retaining_failed_store_is_detected'],
   ['trusted_profile_t090', 't110_mutation_poisoning_shared_engine_peer_is_detected'],
 ]
-const inputs = ['scripts/verify-t110.mjs','scripts/t110-owner-tests.json','scripts/test-t110-receipt.mjs','scripts/t107-process-supervisor.mjs','scripts/exact-conformance-evidence.mjs','docs/prototypes/t110-wasm-store-isolation.md','crates/cordis-wasm-prototype/src/lib.rs','crates/cordis-wasm-prototype/src/capability_host.rs','crates/cordis-wasm-prototype/src/event_host.rs','crates/cordis-wasm-prototype/src/service_host.rs','crates/cordis-wasm-prototype/tests/shared_engine_store.rs','crates/cordis-wasm-prototype/tests/trusted_profile_t090.rs','crates/cordis-wasm-prototype/tests/component_lifecycle.rs']
+const inputs = ['scripts/verify-t110.mjs','scripts/t110-owner-tests.json','scripts/test-t110-receipt.mjs','scripts/t107-process-supervisor.mjs','scripts/exact-conformance-evidence.mjs','docs/prototypes/t110-wasm-store-isolation.md','crates/cordis-executor/src/wasm_executor.rs','crates/cordis-executor/src/wasm_executor.rs','crates/cordis-executor/src/wasm_executor.rs','crates/cordis-executor/src/wasm_executor.rs','crates/cordis-executor/tests/wasm_runtime_suite/wasm_hibernation_and_rehydrate_invariants.rs','crates/cordis-executor/tests/wasm_runtime_suite/wasm_quotas_and_circuit_breaker.rs','crates/cordis-executor/tests/wasm_runtime_suite/wasm_component_executor.rs']
 const facts = ['T110 trap peer_restart=1 store_drops=3 resources=0 ordinary_fibers=0 services=0','T110 interrupt target_disposed=1 peer_restart=1 resources=0 ordinary_fibers=0']
 const ids = ['T110/A1/989a7c90d8ef','T110/A2/043847ce0a83','T110/A3/e92953dc9b01']
 const hash = text => createHash('sha256').update(text).digest('hex')
@@ -60,7 +60,7 @@ else if (process.argv[2] !== '--import') {
       receipt.phase=`owner:${suite}:${test}`; save()
       const path=`${dir}/${test}.log`, fd=fs.openSync(path,'w')
       const features=kind==='mutations'?['--features','test-support']:[]
-      try { await runSupervised('cargo',['test','--offline','--locked','-p','cordis-wasm-prototype',...features,'--test',suite,test,'--','--exact','--show-output'],{logFd:fd,timeoutMs:300000,terminationGraceMs:1000}) }
+      try { await runSupervised('cargo',['test','--offline','--locked','-p','cordis-executor',...features,'--test',suite,test,'--','--exact','--show-output'],{logFd:fd,timeoutMs:300000,terminationGraceMs:1000}) }
       finally {fs.closeSync(fd)}
       const log=fs.readFileSync(path,'utf8')
       receipt[kind].push({suite,test,log,sha256:hash(log)})

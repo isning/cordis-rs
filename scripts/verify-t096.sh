@@ -4,7 +4,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
-inventory="$(cargo test --locked -p cordis-wasm-prototype --features test-support \
+inventory="$(cargo test --locked -p cordis-executor --features experimental-foreign \
   --test t096_rust_wasm_bidirectional -- --list)"
 test "$(grep -c ': test$' <<<"$inventory")" -eq 1
 grep -Fxq \
@@ -13,7 +13,7 @@ grep -Fxq \
 
 receipt_log="$repo_root/target/t096/receipt.log"
 mkdir -p "$(dirname "$receipt_log")"
-cargo test --locked -p cordis-wasm-prototype --features test-support \
+cargo test --locked -p cordis-executor --features experimental-foreign \
   --test t096_rust_wasm_bidirectional \
   generated_native_and_component_adapters_interoperate_both_directions \
   -- --exact --nocapture 2>&1 | tee "$receipt_log"
@@ -78,8 +78,8 @@ NODE
 
 node crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs --check
 node crates/cordis-executor/scripts/generate-portable-event.mjs --check
-node crates/cordis-wasm-prototype/scripts/generate-portable-echo-wasm.mjs --check
-node crates/cordis-wasm-prototype/scripts/generate-portable-abi-wit.mjs --check
+node crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs --check
+node crates/cordis-executor/scripts/generate-portable-abi-wit.mjs --check
 
 if [[ "${CORDIS_T096_REBUILD_FIXTURE:-0}" == "1" ]]; then
   bash scripts/build-component-fixtures.sh rust --verify

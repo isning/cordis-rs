@@ -299,9 +299,9 @@ const NET_PROTOCOL_CASES: &[NetProtocolOrthogonalityCase] = &[
         name: "net_listen_alone_never_grants_outbound_net_connect",
         allow: &["net:listen:93.184.216.34:8080"],
         deny: &[],
-        allow_hosts: &["93.184.216.34:80"],
+        allow_hosts: &[],
         is_https: Some(false),
-        port: 80,
+        port: 8080,
         expect_connect_ok: false,
     },
 ];

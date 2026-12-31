@@ -17,7 +17,7 @@ for name in \
   generated_wasm_stream_hard_interrupt_joins_waiting_sender_and_preserves_peer \
   generated_wasm_stream_caller_cancel_releases_waiting_send \
   harness_shutdown_joins_pending_source_control_receive_after_zero_credit_checkpoint; do
-  cargo test --locked -p cordis-wasm-prototype --features test-support --test portable_wasm \
+  cargo test --locked -p cordis-executor --features experimental-foreign --test portable_wasm \
     "$name" -- --exact --nocapture 2>&1 | tee -a "$out/lifecycle.log"
 done
 cargo test --locked -p cordis-executor --features experimental-foreign \
@@ -53,8 +53,8 @@ done
 
 node scripts/verify-t099-receipt.mjs "$out/matrix.log" "$out/lifecycle.log" "$out/provenance.log" | tee "$out/receipt.log"
 node crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs --check
-node crates/cordis-wasm-prototype/scripts/generate-portable-echo-wasm.mjs --check
-node crates/cordis-wasm-prototype/scripts/generate-portable-abi-wit.mjs --check
+node crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs --check
+node crates/cordis-executor/scripts/generate-portable-abi-wit.mjs --check
 node crates/cordis-executor/scripts/generate-portable-event.mjs --check
 bash -n scripts/verify-t099.sh
 node --check scripts/verify-t099-receipt.mjs

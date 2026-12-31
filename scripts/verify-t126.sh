@@ -16,7 +16,7 @@ assert_test_inventory() {
   done
 }
 
-matrix_inventory="$(cargo test --locked -p cordis-wasm-prototype \
+matrix_inventory="$(cargo test --locked -p cordis-executor --features experimental-foreign \
   --test portable_event_matrix_t106 -- --list)"
 assert_test_inventory "$matrix_inventory" \
   one_loader_graph_exercises_all_nine_real_event_query_adapter_cells \
@@ -45,7 +45,7 @@ assert_test_inventory "$v8_inventory" \
   v8_listener_control_is_stale_after_restart_and_replacement_is_distinct_and_usable \
   same_domain_v8_around_reentry_is_refused_instead_of_deadlocking
 
-wasm_inventory="$(cargo test --locked -p cordis-wasm-prototype \
+wasm_inventory="$(cargo test --locked -p cordis-executor --features experimental-foreign \
   --features test-support --test portable_event_wasm -- --list)"
 assert_test_inventory "$wasm_inventory" \
   active_generated_wasm_waterfall_caller_cancellation_drains_its_suspension \
@@ -58,7 +58,7 @@ assert_test_inventory "$wasm_inventory" \
   hard_interrupt_reclaims_an_in_flight_wasm_continuation_and_tail \
   cancelling_wasm_query_releases_event_work_and_store_generation
 
-cargo test --locked -p cordis-wasm-prototype \
+cargo test --locked -p cordis-executor --features experimental-foreign \
   --test portable_event_matrix_t106 \
   one_loader_graph_exercises_all_nine_real_event_query_adapter_cells \
   -- --exact --test-threads=1
@@ -138,64 +138,64 @@ cargo test --locked -p cordis-js-exact-prototype --features test-support \
   same_domain_v8_around_reentry_is_refused_instead_of_deadlocking \
   -- --exact --test-threads=1
 
-cargo test --locked -p cordis-wasm-prototype \
+cargo test --locked -p cordis-executor --features experimental-foreign \
   --test portable_event_matrix_t106 \
   one_loader_graph_exercises_all_nine_real_around_adapter_cells \
   -- --exact --test-threads=1
 
-cargo test --locked -p cordis-wasm-prototype --features test-support \
+cargo test --locked -p cordis-executor --features experimental-foreign \
   --test portable_event_wasm \
   active_generated_wasm_waterfall_caller_cancellation_drains_its_suspension \
   -- --exact --test-threads=1
 
-cargo test --locked -p cordis-wasm-prototype --features test-support \
+cargo test --locked -p cordis-executor --features experimental-foreign \
   --test portable_event_wasm \
   active_generated_wasm_waterfall_restart_joins_the_suspended_generation \
   -- --exact --test-threads=1
 
-cargo test --locked -p cordis-wasm-prototype --features test-support \
+cargo test --locked -p cordis-executor --features experimental-foreign \
   --test portable_event_wasm \
   active_generated_wasm_waterfall_dispose_joins_the_suspended_generation \
   -- --exact --test-threads=1
 
-cargo test --locked -p cordis-wasm-prototype --features test-support \
+cargo test --locked -p cordis-executor --features experimental-foreign \
   --test portable_event_wasm \
   active_generated_wasm_waterfall_hard_interrupt_joins_the_suspended_generation \
   -- --exact --test-threads=1
 
-cargo test --locked -p cordis-wasm-prototype --features test-support \
+cargo test --locked -p cordis-executor --features experimental-foreign \
   --test portable_event_wasm \
   active_generated_wasm_waterfall_shutdown_joins_the_suspended_generation \
   -- --exact --test-threads=1
 
-cargo test --locked -p cordis-wasm-prototype --features test-support \
+cargo test --locked -p cordis-executor --features experimental-foreign \
   --test portable_event_wasm \
   wasm_around_listener_uses_core_next_once_and_releases_its_continuation \
   -- --exact --test-threads=1
 
-cargo test --locked -p cordis-wasm-prototype --features test-support \
+cargo test --locked -p cordis-executor --features experimental-foreign \
   --test portable_event_wasm \
   caller_cancellation_reclaims_the_wasm_continuation_without_disposing_its_generation \
   -- --exact --test-threads=1
 
-cargo test --locked -p cordis-wasm-prototype --features test-support \
+cargo test --locked -p cordis-executor --features experimental-foreign \
   --test portable_event_wasm \
   hard_interrupt_reclaims_an_in_flight_wasm_continuation_and_tail \
   -- --exact --test-threads=1
 
-cargo test --locked -p cordis-wasm-prototype --features test-support \
+cargo test --locked -p cordis-executor --features experimental-foreign \
   --test portable_event_wasm \
   cancelling_wasm_query_releases_event_work_and_store_generation \
   -- --exact --test-threads=1
 
 rg -q 'portable_event_waterfall_next_already_used' \
-  crates/cordis-wasm-prototype/tests/portable_event_matrix_t106.rs
+  crates/cordis-loader/tests/loader_polyglot_suite/polyglot_conformance_matrix.rs
 rg -Uq 'assert_eq!\(\s*receipt\.codec_failure\.receipt,\s*receipt\.replacement_provider_id\s*\)' \
-  crates/cordis-wasm-prototype/tests/portable_event_matrix_t106.rs
+  crates/cordis-loader/tests/loader_polyglot_suite/polyglot_conformance_matrix.rs
 rg -Uq 'assert_eq!\(\s*receipt\.panic_failure\.receipt,\s*receipt\.replacement_provider_id\s*\)' \
-  crates/cordis-wasm-prototype/tests/portable_event_matrix_t106.rs
+  crates/cordis-loader/tests/loader_polyglot_suite/polyglot_conformance_matrix.rs
 rg -q 'old_control_stale' \
-  crates/cordis-wasm-prototype/tests/portable_event_matrix_t106.rs
+  crates/cordis-loader/tests/loader_polyglot_suite/polyglot_conformance_matrix.rs
 
 bash scripts/verify-t127.sh bindings
 

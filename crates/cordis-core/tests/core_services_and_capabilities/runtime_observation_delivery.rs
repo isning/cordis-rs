@@ -351,7 +351,6 @@ async fn observer_capture_destruction_can_reenter_observer_registration() {
 }
 }
 
-
 harness::cordis_test! {
 async fn unified_observation_event_field_table_covers_native_wire_and_prefix() {
     use cordis_core::event::{

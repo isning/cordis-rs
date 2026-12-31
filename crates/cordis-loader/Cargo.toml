@@ -72,3 +72,8 @@ required-features = ["polyglot-routing"]
 name = "loader_catalog_suite"
 path = "tests/loader_catalog_suite/main.rs"
 required-features = ["package-catalog"]
+
+[[test]]
+name = "thousand_plugin_rss_gate"
+path = "tests/thousand_plugin_rss_gate.rs"
+required-features = ["polyglot-routing"]

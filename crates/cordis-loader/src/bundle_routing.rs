@@ -106,8 +106,9 @@ pub struct HostBundleArtifact {
     pub triple: String,
     /// Relative path to the artifact file within the bundle directory.
     pub entry: String,
-    /// Content hash (`"sha256:<64-hex>"`).
-    pub artifact_digest: String,
+    /// Content hash (`"sha256:<64-hex>"`), or `None` for unsealed local dev artifacts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_digest: Option<Sha256Digest>,
     /// Required host capabilities for this artifact.
     #[serde(default)]
     pub required_caps: Vec<String>,
@@ -123,7 +124,7 @@ impl From<&ArtifactEntry> for HostBundleArtifact {
             abi: entry.abi.clone(),
             triple: entry.triple.as_str().to_owned(),
             entry: entry.entry.as_str().to_owned(),
-            artifact_digest: entry.artifact_digest.to_prefixed_string(),
+            artifact_digest: entry.artifact_digest,
             required_caps: entry.required_caps.clone(),
             runtime_deps: entry.runtime_deps.clone(),
         }
@@ -263,14 +264,12 @@ impl HostBundleManifest {
                 .map_err(|e| BundleRoutingError::Invalid(e.to_string()))?;
             let entry = SafeRelPath::parse(&art.entry)
                 .map_err(|e| BundleRoutingError::Invalid(e.to_string()))?;
-            let artifact_digest = Sha256Digest::parse_prefixed(&art.artifact_digest)
-                .map_err(|e| BundleRoutingError::Invalid(e.to_string()))?;
             artifacts.push(ArtifactEntry {
                 kind,
                 abi: art.abi.clone(),
                 triple,
                 entry,
-                artifact_digest,
+                artifact_digest: art.artifact_digest,
                 required_caps: art.required_caps.clone(),
                 runtime_deps: art.runtime_deps.clone(),
             });
@@ -373,13 +372,15 @@ impl HostBundleManifest {
         let bytes =
             safe_fs::read_open_file_bounded(&mut file, &resolved_path, MAX_BUNDLE_ARTIFACT_BYTES)
                 .map_err(map_safe_fs_err)?;
-        let actual_digest = Sha256Digest::from_bytes(&bytes).to_prefixed_string();
-        if actual_digest != chosen.artifact_digest {
-            return Err(BundleRoutingError::DigestMismatch {
-                entry: chosen.entry.clone(),
-                expected: chosen.artifact_digest.clone(),
-                actual: actual_digest,
-            });
+        if let Some(expected) = chosen.artifact_digest {
+            let actual = cordis_bundle::sha256_of(&bytes);
+            if actual != expected {
+                return Err(BundleRoutingError::DigestMismatch {
+                    entry: chosen.entry.clone(),
+                    expected: expected.to_prefixed_string(),
+                    actual: actual.to_prefixed_string(),
+                });
+            }
         }
 
         Ok(SelectedBundleArtifact {

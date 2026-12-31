@@ -80,6 +80,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut abi_override: Option<String> = None;
     let mut target_triple_override: Option<String> = None;
     let mut release = false;
+    let mut seal = false;
     let mut out_dir: Option<PathBuf> = None;
     let mut prebuilt_artifact: Option<PathBuf> = None;
     let mut host_compat_raw = DEFAULT_HOST_COMPAT.to_owned();
@@ -141,6 +142,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     Some(take_opt_value(args, &mut i, inline, "--target-triple")?);
             }
             "--release" if inline.is_none() => release = true,
+            "--seal" if inline.is_none() => seal = true,
             "-o" | "--out" => {
                 out_dir = Some(PathBuf::from(take_opt_value(
                     args, &mut i, inline, "--out",
@@ -376,13 +378,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
         copy_locales_into_bundle(manifest_root, &out_dir, locales_rel)?;
     }
 
-    let sha256 = Sha256Digest::from_bytes(&artifact_bytes);
+    let artifact_digest = if release || seal {
+        Some(cordis_bundle::sha256_of(&artifact_bytes))
+    } else {
+        None
+    };
     let new_entry = ArtifactEntry {
         kind: target,
         abi: abi.clone(),
         triple: target_triple.clone(),
         entry: artifact_rel,
-        artifact_digest: sha256.clone(),
+        artifact_digest,
         required_caps: Vec::new(),
         runtime_deps,
     };
@@ -460,7 +466,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         target_triple,
         abi,
         bundle_path.display(),
-        sha256
+        artifact_digest.map_or_else(|| "unsealed".to_owned(), |d| d.to_string())
     );
     Ok(())
 }
@@ -574,34 +580,46 @@ fn resolve_shared_runtime(
     };
     let store = RuntimeStore::new(&store_root);
 
-    let abi_hash = opts.abi_hash.clone().ok_or_else(|| {
-        format!(
-            "--{} requires --abi-hash <16-hex> (runtime metadata is never fabricated)",
-            match mode {
-                SharedRuntimeMode::SharedRuntime => "shared-runtime",
-                SharedRuntimeMode::SharedStd => "shared-std",
-            }
-        )
-    })?;
-    validate_abi_hash(&abi_hash).map_err(|e| format!("invalid --abi-hash '{abi_hash}': {e}"))?;
+    let (abi_hash, bundle_sha256, discovered_meta) =
+        if opts.abi_hash.is_none() && opts.bundle_sha256.is_none() {
+            let (abi, sha, meta, _dir) = store
+                .discover_unique_sdk_meta(host_triple, target_triple)
+                .map_err(|e| e.to_string())?;
+            (abi, sha, Some(meta))
+        } else {
+            let abi_hash = opts.abi_hash.clone().ok_or_else(|| {
+                format!(
+                    "--{} requires --abi-hash <16-hex> (runtime metadata is never fabricated)",
+                    match mode {
+                        SharedRuntimeMode::SharedRuntime => "shared-runtime",
+                        SharedRuntimeMode::SharedStd => "shared-std",
+                    }
+                )
+            })?;
+            validate_abi_hash(&abi_hash)
+                .map_err(|e| format!("invalid --abi-hash '{abi_hash}': {e}"))?;
 
-    let bundle_sha256_raw = opts.bundle_sha256.clone().ok_or_else(|| {
-        format!(
-            "--{} requires --bundle-sha256 <64-hex> (runtime metadata is never fabricated)",
-            match mode {
-                SharedRuntimeMode::SharedRuntime => "shared-runtime",
-                SharedRuntimeMode::SharedStd => "shared-std",
-            }
-        )
-    })?;
-    let bundle_sha256 = Sha256Digest::parse_hex(&bundle_sha256_raw)
-        .map_err(|e| format!("invalid --bundle-sha256 '{bundle_sha256_raw}': {e}"))?;
+            let bundle_sha256_raw = opts.bundle_sha256.clone().ok_or_else(|| {
+                format!(
+                    "--{} requires --bundle-sha256 <64-hex> (runtime metadata is never fabricated)",
+                    match mode {
+                        SharedRuntimeMode::SharedRuntime => "shared-runtime",
+                        SharedRuntimeMode::SharedStd => "shared-std",
+                    }
+                )
+            })?;
+            let bundle_sha256 = Sha256Digest::parse_hex(&bundle_sha256_raw)
+                .map_err(|e| format!("invalid --bundle-sha256 '{bundle_sha256_raw}': {e}"))?;
+            (abi_hash, bundle_sha256, None)
+        };
 
     let store_dir = store.runtime_dir(&abi_hash, &bundle_sha256);
     let sdk_meta_dir = store.sdk_meta_dir(&abi_hash, &bundle_sha256, host_triple, target_triple);
     let sdk_meta_manifest_path = sdk_meta_dir.join("manifest.json");
 
-    let loaded_meta: Option<SdkMetaManifest> = if sdk_meta_manifest_path.is_file() {
+    let loaded_meta: Option<SdkMetaManifest> = if discovered_meta.is_some() {
+        discovered_meta
+    } else if sdk_meta_manifest_path.is_file() {
         let bytes = safe_fs::read_regular_file_bounded(
             &sdk_meta_manifest_path,
             MAX_BUNDLE_MANIFEST_BYTES,

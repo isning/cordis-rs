@@ -10,7 +10,8 @@ use cordis_js_exact_prototype::{
 };
 use futures::future::join_all;
 
-const INVENTORY: &[u8] = include_bytes!("../../../../docs/research/cordis-rs/dsh-web-inventory.json");
+const INVENTORY: &[u8] =
+    include_bytes!("../../../../docs/research/cordis-rs/dsh-web-inventory.json");
 
 fn verified_inventory() -> std::borrow::Cow<'static, [u8]> {
     match std::env::var_os("CORDIS_T065_VERIFIED_INVENTORY") {

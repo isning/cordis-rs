@@ -8,7 +8,10 @@ use serde_json::Value;
 use std::sync::Arc;
 
 fn oracle() -> Value {
-    serde_json::from_str(include_str!("../../artifacts/official-nested-mutation.json")).unwrap()
+    serde_json::from_str(include_str!(
+        "../../artifacts/official-nested-mutation.json"
+    ))
+    .unwrap()
 }
 
 fn assert_no_guest_resources(executor: &V8ActorExecutor) {

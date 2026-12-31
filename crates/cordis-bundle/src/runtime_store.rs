@@ -86,8 +86,6 @@ pub struct AbiHashInputs {
     pub target_triple: TargetTriple,
     /// Panic strategy (`unwind` or `abort`).
     pub panic_mode: String,
-    /// SHA-256 hex digest of the `cordis-plugin-sdk` lockfile inputs.
-    pub sdk_lockfile_sha256: String,
 }
 
 impl AbiHashInputs {
@@ -103,8 +101,6 @@ impl AbiHashInputs {
         hasher.update(self.target_triple.as_str().as_bytes());
         hasher.update(b"\0");
         hasher.update(self.panic_mode.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(self.sdk_lockfile_sha256.as_bytes());
         let digest = hasher.finalize();
         crate::types::lower_hex_string::<16>(&digest[..8])
     }
@@ -263,7 +259,7 @@ impl RuntimeDeps {
     pub fn cache_key(&self) -> RuntimeCacheKey {
         RuntimeCacheKey {
             abi_hash: self.abi_hash.clone(),
-            bundle_sha256: self.bundle_sha256.clone(),
+            bundle_sha256: self.bundle_sha256,
             filename: self.filename.clone(),
             sdk_filename: self.sdk_filename.clone(),
             sdk_soname: self.sdk_soname.clone(),
@@ -348,7 +344,7 @@ impl RuntimeArchive {
         for (_, bytes) in sorted {
             out.extend_from_slice(bytes);
         }
-        let sha = Sha256Digest::from_bytes(&out);
+        let sha = crate::types::sha256_of(&out);
         Ok((out, sha))
     }
 
@@ -581,6 +577,90 @@ impl RuntimeStore {
             .join(format!("{host_triple}__{target_triple}"))
     }
 
+    /// Scans installed runtimes under `<root>/runtimes/<abi_hash>/<bundle_sha256>/sdk-meta/<host>__<target>`
+    /// and selects the unique valid `sdk-meta` manifest matching `(host_triple, target_triple)`.
+    ///
+    /// Fails closed when 0 or more than 1 valid manifests match.
+    pub fn discover_unique_sdk_meta(
+        &self,
+        host_triple: &TargetTriple,
+        target_triple: &TargetTriple,
+    ) -> Result<(String, Sha256Digest, SdkMetaManifest, PathBuf), RuntimeStoreError> {
+        let runtimes_root = self.root.join("runtimes");
+        let abi_entries = match fs::read_dir(&runtimes_root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(RuntimeStoreError::InvalidDescriptor(format!(
+                    "no valid sdk-meta manifest found under '{}' for {host_triple}__{target_triple} (refusing to silently fall back)",
+                    runtimes_root.display()
+                )));
+            }
+            Err(err) => return Err(RuntimeStoreError::Io(err)),
+        };
+
+        let mut matches: Vec<(String, Sha256Digest, SdkMetaManifest, PathBuf)> = Vec::new();
+        for abi_entry in abi_entries {
+            let abi_entry = abi_entry?;
+            let abi_name = abi_entry.file_name();
+            let Some(abi_hash) = abi_name.to_str() else {
+                continue;
+            };
+            if validate_abi_hash(abi_hash).is_err() || !abi_entry.file_type()?.is_dir() {
+                continue;
+            }
+            for sha_entry in fs::read_dir(abi_entry.path())? {
+                let sha_entry = sha_entry?;
+                let sha_name = sha_entry.file_name();
+                let Some(sha_str) = sha_name.to_str() else {
+                    continue;
+                };
+                let Ok(bundle_sha256) = Sha256Digest::parse_hex(sha_str) else {
+                    continue;
+                };
+                if !sha_entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let sdk_meta_dir =
+                    self.sdk_meta_dir(abi_hash, &bundle_sha256, host_triple, target_triple);
+                let manifest_path = sdk_meta_dir.join("manifest.json");
+                if !manifest_path.is_file() {
+                    continue;
+                }
+                let bytes = safe_fs::read_regular_file_bounded(
+                    &manifest_path,
+                    crate::schema::MAX_BUNDLE_MANIFEST_BYTES,
+                    safe_fs::SymlinkPolicy::NoFollow,
+                )?;
+                let meta: SdkMetaManifest = serde_json::from_slice(&bytes).map_err(|e| {
+                    RuntimeStoreError::InvalidDescriptor(format!(
+                        "failed to parse sdk-meta manifest '{}': {e}",
+                        manifest_path.display()
+                    ))
+                })?;
+                if meta.validate_for_host(host_triple).is_err()
+                    || meta.target_triple != *target_triple
+                    || meta.abi_hash != abi_hash
+                    || meta.bundle_sha256 != bundle_sha256
+                {
+                    continue;
+                }
+                matches.push((abi_hash.to_owned(), bundle_sha256, meta, sdk_meta_dir));
+            }
+        }
+
+        match matches.len() {
+            1 => Ok(matches.pop().expect("len == 1")),
+            0 => Err(RuntimeStoreError::InvalidDescriptor(format!(
+                "no valid sdk-meta manifest found under '{}' for {host_triple}__{target_triple} (refusing to silently fall back)",
+                runtimes_root.display()
+            ))),
+            n => Err(RuntimeStoreError::InvalidDescriptor(format!(
+                "multiple ({n}) valid sdk-meta manifests found under '{}' for {host_triple}__{target_triple}; pass --abi-hash and --bundle-sha256 explicitly (refusing to silently fall back)",
+                runtimes_root.display()
+            ))),
+        }
+    }
+
     /// Unified directory completeness and ELF `DT_SONAME` integrity predicate for `deps`.
     ///
     /// Verifies that `<store_dir>` exists and contains confined regular files for both
@@ -602,11 +682,11 @@ impl RuntimeStore {
         bytes: &[u8],
     ) -> Result<PathBuf, RuntimeStoreError> {
         deps.validate()?;
-        let actual = Sha256Digest::from_bytes(bytes);
+        let actual = crate::types::sha256_of(bytes);
         if actual != deps.bundle_sha256 {
             return Err(RuntimeStoreError::Sha256Mismatch {
-                expected: deps.bundle_sha256.as_hex().to_owned(),
-                actual: actual.as_hex().to_owned(),
+                expected: deps.bundle_sha256.to_hex(),
+                actual: actual.to_hex(),
             });
         }
 
@@ -755,13 +835,13 @@ impl RuntimeStore {
         let Some(ref url) = deps.url else {
             return Err(RuntimeStoreError::NotFound {
                 abi_hash: deps.abi_hash.clone(),
-                bundle_sha256: deps.bundle_sha256.as_hex().to_owned(),
+                bundle_sha256: deps.bundle_sha256.to_hex(),
             });
         };
         let Some(ref fetcher) = self.fetcher else {
             return Err(RuntimeStoreError::NotFound {
                 abi_hash: deps.abi_hash.clone(),
-                bundle_sha256: deps.bundle_sha256.as_hex().to_owned(),
+                bundle_sha256: deps.bundle_sha256.to_hex(),
             });
         };
         let fetched = fetcher.fetch(url, self.max_fetch_bytes)?;

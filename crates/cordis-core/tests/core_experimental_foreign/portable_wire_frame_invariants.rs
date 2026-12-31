@@ -1,7 +1,6 @@
 //! Forward and invariant tests for C3 flat `PortableWireFrame` and abortable
 //! inline `CallSlot`.
 
-
 use crate::harness;
 
 use cordis_core::__internal::{

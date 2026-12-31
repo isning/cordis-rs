@@ -6,10 +6,10 @@
 #[path = "../effect_group_parts/mod.rs"]
 mod effect_group_parts;
 
+use crate::harness::{self, RaceBarrier, cordis_test};
 use cordis_core::effect::EffectFailureKind;
 use cordis_core::effect_group::{EffectGroup, EffectGroupRegistrationError, EffectGroupStrategy};
 use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
-use crate::harness::{self, RaceBarrier, cordis_test};
 use parking_lot::Mutex;
 use std::convert::Infallible;
 use std::io;

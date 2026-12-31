@@ -2,8 +2,6 @@
 //! containment, and reentrant callback lock-freedom suite for `bun_runtime`
 //! and `bun_runtime::claims` (`cordis-js-exact-prototype`).
 
-
-
 #![cfg(all(feature = "bun-catalog", target_os = "linux"))]
 
 #[path = "../../../../tests/support/harness.rs"]

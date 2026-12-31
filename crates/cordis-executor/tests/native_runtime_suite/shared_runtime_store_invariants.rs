@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
-use cordis_bundle::{SafeRelPath, Sha256Digest, TargetTriple};
+use cordis_bundle::{SafeRelPath, TargetTriple};
 use cordis_core::{Context as CoreContext, FiberState};
 use cordis_executor::{
     AbiHashInputs, NativeAbiTable, NativeUnloadPolicy, RuntimeArchive, RuntimeDeps, RuntimeStore,
@@ -78,7 +78,6 @@ fn non_circular_abi_hash_and_sdk_meta_archive_roundtrip() {
         std_svh: "1122334455667788".to_owned(),
         target_triple: TargetTriple::parse("x86_64-unknown-linux-gnu").unwrap(),
         panic_mode: "unwind".to_owned(),
-        sdk_lockfile_sha256: "a".repeat(64),
     };
     let inputs_b = AbiHashInputs {
         std_svh: "8877665544332211".to_owned(),
@@ -109,14 +108,14 @@ fn non_circular_abi_hash_and_sdk_meta_archive_roundtrip() {
     assert_eq!(bundle_sha256.as_hex().len(), 64);
     assert_eq!(
         bundle_sha256.as_hex(),
-        Sha256Digest::from_bytes(&archive_bytes).as_hex()
+        cordis_bundle::sha256_of(&archive_bytes).as_hex()
     );
 
     let dev_meta = SdkMetaManifest {
         host_triple: TargetTriple::parse("x86_64-unknown-linux-gnu").unwrap(),
         target_triple: TargetTriple::parse("x86_64-unknown-linux-gnu").unwrap(),
         abi_hash: abi_a.clone(),
-        bundle_sha256: bundle_sha256.clone(),
+        bundle_sha256,
         rustc_version: inputs_a.rustc_version.clone(),
         std_soname: "libstd-1122334455667788.so".to_owned(),
         sdk_soname: Some(format!("libcordis_plugin_sdk-{abi_a}.so")),
@@ -196,7 +195,7 @@ fn runtime_deps_auto_fetch_sha256_verification_soname_tamper_rejection_and_gc() 
 
     let deps_a = RuntimeDeps {
         abi_hash: abi_a.to_owned(),
-        bundle_sha256: sha_a.clone(),
+        bundle_sha256: sha_a,
         soname: "libstd-a.so".to_owned(),
         filename: SafeRelPath::parse("libstd-a.so").unwrap(),
         sdk_soname: Some(format!("libcordis_plugin_sdk-{abi_a}.so")),
@@ -207,7 +206,7 @@ fn runtime_deps_auto_fetch_sha256_verification_soname_tamper_rejection_and_gc() 
     };
     let deps_b = RuntimeDeps {
         abi_hash: abi_b.to_owned(),
-        bundle_sha256: sha_b.clone(),
+        bundle_sha256: sha_b,
         soname: "libstd-b.so".to_owned(),
         filename: SafeRelPath::parse("libstd-b.so").unwrap(),
         sdk_soname: None,
@@ -257,7 +256,7 @@ fn runtime_deps_auto_fetch_sha256_verification_soname_tamper_rejection_and_gc() 
 
     // GC keeping only A reclaims B while preserving A.
     let mut referenced = HashSet::new();
-    referenced.insert(sha_a.as_hex().to_owned());
+    referenced.insert(sha_a.to_hex());
     let gc = store.gc(&referenced).expect("gc");
     assert_eq!(gc.preserved, vec![format!("{abi_a}/{}", sha_a.as_hex())]);
     assert_eq!(gc.removed, vec![format!("{abi_b}/{}", sha_b.as_hex())]);
@@ -296,7 +295,6 @@ cordis_test!(
             std_svh: "hash-a".to_owned(),
             target_triple: TargetTriple::host(),
             panic_mode: "unwind".to_owned(),
-            sdk_lockfile_sha256: "1".repeat(64),
         }
         .compute_abi_hash();
         let abi_b = AbiHashInputs {
@@ -304,7 +302,6 @@ cordis_test!(
             std_svh: "hash-b".to_owned(),
             target_triple: TargetTriple::host(),
             panic_mode: "unwind".to_owned(),
-            sdk_lockfile_sha256: "2".repeat(64),
         }
         .compute_abi_hash();
         assert_ne!(abi_a, abi_b);
@@ -343,7 +340,7 @@ cordis_test!(
 
         let deps_a = RuntimeDeps {
             abi_hash: abi_a.clone(),
-            bundle_sha256: sha_a.clone(),
+            bundle_sha256: sha_a,
             soname: expected_soname.clone(),
             filename: SafeRelPath::parse(&libstd_filename).unwrap(),
             sdk_soname: None,
@@ -352,7 +349,7 @@ cordis_test!(
         };
         let deps_b = RuntimeDeps {
             abi_hash: abi_b.clone(),
-            bundle_sha256: sha_b.clone(),
+            bundle_sha256: sha_b,
             soname: expected_soname,
             filename: SafeRelPath::parse(&libstd_filename).unwrap(),
             sdk_soname: None,

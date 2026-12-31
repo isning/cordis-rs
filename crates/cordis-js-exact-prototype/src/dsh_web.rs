@@ -12,8 +12,7 @@ use cordis_loader::package_catalog::{PreparedTargetCatalog, PreparedTargetCatalo
 use cordis_loader::plan::{EntryId, InjectEntry, LoadPlan, LoadPlanBuilder, PluginEntry};
 use cordis_loader::resolver::PluginRequest;
 use cordis_package::{
-    CatalogResolveError, PreparedTargetIdentity, Sha256Digest, TargetFailure,
-    TargetPhase,
+    CatalogResolveError, PreparedTargetIdentity, Sha256Digest, TargetFailure, TargetPhase,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -306,7 +305,7 @@ fn stream_regular_file_sha256(path: &Path, max_bytes: u64) -> anyhow::Result<Sha
         "entry source `{}` grew past maximum {max_bytes} bytes while hashing",
         path.display()
     );
-    Ok(Sha256Digest::from_bytes(hasher.finalize().into()))
+    Ok(Sha256Digest::from_raw(hasher.finalize().into()))
 }
 
 impl DshWebComposition {
@@ -614,13 +613,13 @@ impl DshWebComposition {
                             )
                         })?;
                     version = parsed["version"].as_str().map(str::to_owned);
-                    let manifest_hex = Sha256Digest::of(&manifest_bytes).to_hex();
-                    let entry_digest = Sha256Digest::of(&entry_bytes);
+                    let manifest_hex = cordis_package::sha256_of(&manifest_bytes).to_hex();
+                    let entry_digest = cordis_package::sha256_of(&entry_bytes);
                     // Profile packages have no pinned Git inventory. Bind the
                     // selected manifest and entry digests as the local input.
                     let local_identity =
                         format!("profile-entry-v1:{manifest_hex}:{}", entry_digest.to_hex());
-                    artifact = Sha256Digest::of(local_identity.as_bytes());
+                    artifact = cordis_package::sha256_of(local_identity.as_bytes());
                     let recorded = route
                         .entry
                         .to_str()
@@ -640,7 +639,7 @@ impl DshWebComposition {
                             crate::MAX_JS_MANIFEST_BYTES as u64,
                             cordis_bundle::safe_fs::SymlinkPolicy::Follow,
                         )?;
-                        let actual = Sha256Digest::of(&manifest_bytes).to_hex();
+                        let actual = cordis_package::sha256_of(&manifest_bytes).to_hex();
                         if actual != *expected_manifest {
                             anyhow::bail!(
                                 "manifest hash mismatch: expected {expected_manifest}, found {actual}"
@@ -679,17 +678,17 @@ impl DshWebComposition {
                 }
                 Ok(entry_digest) => {
                     let identity = PreparedTargetIdentity::new(
-            &entry.id,
-            &entry.package,
-            version.as_deref(),
-            artifact,
-            &recorded_entrypoint,
-            entry_digest,
-            coordinates.actor,
-            coordinates.adapter,
-            coordinates.compatibility,
-            coordinates.profile,
-        )?;
+                        &entry.id,
+                        &entry.package,
+                        version.as_deref(),
+                        artifact,
+                        &recorded_entrypoint,
+                        entry_digest,
+                        coordinates.actor,
+                        coordinates.adapter,
+                        coordinates.compatibility,
+                        coordinates.profile,
+                    )?;
                     let target = PackageTarget {
                         #[cfg(feature = "v8")]
                         root: package_root,
@@ -1004,7 +1003,7 @@ mod tests {
         let sample_file = hash_dir.join("entry.js");
         std::fs::write(&sample_file, b"export default 42;\n").unwrap();
         let digest = stream_regular_file_sha256(&sample_file, 64).expect("bounded sha256");
-        assert_eq!(digest, Sha256Digest::of(b"export default 42;\n"));
+        assert_eq!(digest, cordis_package::sha256_of(b"export default 42;\n"));
         let oversize = stream_regular_file_sha256(&sample_file, 4).unwrap_err();
         assert!(
             oversize.to_string().contains("exceeds maximum"),

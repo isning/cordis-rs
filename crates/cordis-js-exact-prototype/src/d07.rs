@@ -199,7 +199,7 @@ async fn exercise() {
         applied: applied.clone(),
         cleaned: cleaned.clone(),
     };
-    let native_digest = cordis_package::Sha256Digest::of(b"static-rust:d07::Native");
+    let native_digest = cordis_package::sha256_of(b"static-rust:d07::Native");
     let mut native_catalog = PreparedTargetCatalogBuilder::new();
     native_catalog
         .add_ready(

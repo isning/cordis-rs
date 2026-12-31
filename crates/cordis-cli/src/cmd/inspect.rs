@@ -67,6 +67,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 art.abi,
                 cordis_permissions_contract::sanitize_localized_display(art.entry.as_str()),
                 art.artifact_digest
+                    .map_or_else(|| "unsealed".to_owned(), |d| d.to_string())
             );
             if let Some(ref deps) = art.runtime_deps {
                 println!(

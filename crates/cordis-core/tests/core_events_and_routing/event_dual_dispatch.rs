@@ -1,7 +1,6 @@
 //! Forward & invariant tests for C2: per-EventName mixed buckets, WireBytes,
 //! 3-way HookLane, dual-dispatch seams, and atomic bucket_wire_codec_mask.
 
-
 use cordis_core::Context;
 use cordis_core::event::{
     DispatchError, Event, ListenerOptions, ListenerRegistrationError, OpaqueWirePayload,

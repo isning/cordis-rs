@@ -13,7 +13,10 @@ use serde_json::Value;
 use std::sync::Arc;
 
 fn oracle() -> Value {
-    serde_json::from_str(include_str!("../../artifacts/official-promise-effects.json")).unwrap()
+    serde_json::from_str(include_str!(
+        "../../artifacts/official-promise-effects.json"
+    ))
+    .unwrap()
 }
 
 fn prepared(executor: &Arc<V8ActorExecutor>, mode: V8PromiseEffectMode) -> PreparedPlugin {

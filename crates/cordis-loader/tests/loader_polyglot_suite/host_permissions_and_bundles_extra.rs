@@ -760,4 +760,3 @@ cordis_test! {
         controller.shutdown_all().await.expect("shutdown_all");
     }
 }
-

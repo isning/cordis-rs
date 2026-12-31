@@ -72,6 +72,9 @@ impl HarnessShutdown {
     /// Commit framework-owned reverse-order teardown and await its receipt.
     #[doc(hidden)]
     pub async fn run(self) -> HarnessShutdownReceipt {
+        if self.members.is_empty() && self.domains.is_empty() {
+            return self.run_owned().await;
+        }
         let binding = self
             .members
             .first()

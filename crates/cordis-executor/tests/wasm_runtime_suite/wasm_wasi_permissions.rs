@@ -368,7 +368,7 @@ fn net_listen_is_decoupled_from_outbound_connect_and_private_net() {
     };
     let lock = cordis_permissions::lock_entry_from_entitlements(
         "demo.listen",
-        format!("sha256:{}", "a".repeat(64)),
+        Some(cordis_permissions::Sha256Digest::parse_hex(&"a".repeat(64)).unwrap()),
         &entitlements,
     )
     .unwrap();
@@ -668,9 +668,9 @@ fn outbound_only_plugin_allows_implicit_ephemeral_bind_but_blocks_explicit_liste
     ));
 }
 
-#[path = "wasm_wasi_permissions_parts/udp_parity.rs"]
-mod udp_parity;
 #[path = "wasm_wasi_permissions_parts/listen_grants.rs"]
 mod listen_grants;
+#[path = "wasm_wasi_permissions_parts/udp_parity.rs"]
+mod udp_parity;
 #[path = "wasm_wasi_permissions_parts/wasi_policy_tables.rs"]
 mod wasi_policy_tables;

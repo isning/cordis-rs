@@ -131,7 +131,7 @@ async fn pinned_unmodified_dsh_commands_host_plugin_runs() {
 
     let receipt = json!({
         "dsh_commit": "fcc0ad462172522aaf5c93a7b2e01f6b9f0b0159",
-        "evidence_sha256": cordis_package::Sha256Digest::of(include_bytes!("../../fixtures/dsh/t059-verification.json")).to_hex(),
+        "evidence_sha256": cordis_package::sha256_of(include_bytes!("../../fixtures/dsh/t059-verification.json")).to_hex(),
         "hard_interrupt": {
             "live_instances": hard_interrupt.live_instances(),
             "live_isolate_handles": hard_interrupt.live_isolate_handles(),
@@ -140,8 +140,8 @@ async fn pinned_unmodified_dsh_commands_host_plugin_runs() {
             "unjoined_actor_threads": hard_interrupt.unjoined_actor_threads(),
         },
         "host_plugin": "@deepseek-ai/dsh-commands",
-        "host_plugin_manifest_sha256": cordis_package::Sha256Digest::of(&manifest).to_hex(),
-        "host_plugin_source_sha256": cordis_package::Sha256Digest::of(&source).to_hex(),
+        "host_plugin_manifest_sha256": cordis_package::sha256_of(&manifest).to_hex(),
+        "host_plugin_source_sha256": cordis_package::sha256_of(&source).to_hex(),
         "normal_lifecycle": {
             "applied": initial_trace["applied"],
             "disposed": fiber_disposed && service_withdrawn,

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-crate="$repo_root/crates/cordis-wasm-prototype"
+crate="$repo_root/crates/cordis-executor"
 out="${CORDIS_COMPONENT_OUT:-$repo_root/.scratch/wasm-components}"
 cargo_home="${CORDIS_CARGO_HOME:-$repo_root/.scratch/cargo}"
 stage="${1:-all}"

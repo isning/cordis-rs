@@ -330,7 +330,6 @@ mod tests {
             std_svh: "deadbeef12345678".to_owned(),
             target_triple: host.clone(),
             panic_mode: "unwind".to_owned(),
-            sdk_lockfile_sha256: "a".repeat(64),
         }
         .compute_abi_hash();
         SdkMetaManifest {

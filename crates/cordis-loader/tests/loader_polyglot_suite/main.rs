@@ -11,6 +11,5 @@ mod dynamic_hot_reload;
 mod host_permissions_and_bundles;
 mod hot_reload_drain;
 mod hot_reload_rollback_invariants;
-mod polyglot_conformance_matrix;
-mod thousand_plugin_rss_gate;
 mod permissions_host_persistence;
+mod polyglot_conformance_matrix;

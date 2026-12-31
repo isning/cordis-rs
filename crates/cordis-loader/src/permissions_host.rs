@@ -258,10 +258,10 @@ impl HostPermissionStore {
     pub fn approve_and_persist(
         &mut self,
         plugin_id: &str,
-        artifact_digest: impl Into<String>,
+        artifact_digest: Option<cordis_bundle::Sha256Digest>,
         entitlements: &PermissionEntitlements,
     ) -> Result<PermissionLockEntry, PermissionHostError> {
-        let entry = lock_entry_from_entitlements(plugin_id, artifact_digest.into(), entitlements)?;
+        let entry = lock_entry_from_entitlements(plugin_id, artifact_digest, entitlements)?;
         let previous = self
             .lockfile
             .plugins
@@ -281,7 +281,7 @@ impl HostPermissionStore {
     pub fn evaluate_hot_reload_upgrade(
         &self,
         plugin_id: &str,
-        artifact_digest: impl Into<String>,
+        artifact_digest: Option<cordis_bundle::Sha256Digest>,
         entitlements: &PermissionEntitlements,
         container_dirs: Option<ContainerDirs>,
     ) -> Result<PermissionChecker, PermissionHostError> {
@@ -298,7 +298,7 @@ impl HostPermissionStore {
     pub fn evaluate_hot_reload_upgrade_with_baseline(
         &self,
         plugin_id: &str,
-        artifact_digest: impl Into<String>,
+        artifact_digest: Option<cordis_bundle::Sha256Digest>,
         entitlements: &PermissionEntitlements,
         container_dirs: Option<ContainerDirs>,
         previous_baseline: Option<&PermissionLockEntry>,
@@ -318,14 +318,13 @@ impl HostPermissionStore {
     pub fn evaluate_hot_reload_upgrade_with_grant(
         &self,
         plugin_id: &str,
-        artifact_digest: impl Into<String>,
+        artifact_digest: Option<cordis_bundle::Sha256Digest>,
         entitlements: &PermissionEntitlements,
         container_dirs: Option<ContainerDirs>,
         previous_baseline: Option<&PermissionLockEntry>,
         previous_grant: Option<&PermissionGrant>,
     ) -> Result<PermissionChecker, PermissionHostError> {
-        let requested =
-            lock_entry_from_entitlements(plugin_id, artifact_digest.into(), entitlements)?;
+        let requested = lock_entry_from_entitlements(plugin_id, artifact_digest, entitlements)?;
         let existing_lock = self.lockfile.plugins.get(plugin_id);
         if let Some(entry) = existing_lock {
             if entry.plugin_id != plugin_id {
@@ -342,6 +341,16 @@ impl HostPermissionStore {
             entry.validate()?;
         }
         let has_lock_entry = existing_lock.is_some();
+        if let Some(prev) = existing_lock.or(previous_baseline)
+            && cordis_permissions::is_unsealed_downgrade(prev, &requested)
+        {
+            return Err(PermissionHostError::Compile(
+                PermissionError::InvalidManifest {
+                    plugin_id: plugin_id.to_owned(),
+                    reason: "unsealed downgrade rejected: previously sealed artifact_digest cannot be replaced with unsealed (None)".to_owned(),
+                },
+            ));
+        }
         let diff =
             cordis_permissions::diff_lock_entries(existing_lock.or(previous_baseline), &requested);
         if diff.requires_reapproval() {

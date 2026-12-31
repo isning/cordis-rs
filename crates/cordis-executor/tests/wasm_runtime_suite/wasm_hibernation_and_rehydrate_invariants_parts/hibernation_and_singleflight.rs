@@ -544,7 +544,8 @@ cordis_test!(
                 HibernationFaultKind::MultiErrorTeardownAggregatesAllFailures => {
                     let executor = WasmtimeExecutor::new().expect("executor");
                     let root = CoreContext::new();
-                    let (host_fiber, host_ctx) = capture_foreign_context(&root).await;
+                    let (host_fiber, host_ctx) =
+                        super::capture_unbound_foreign_context(&root).await;
 
                     let wasm = build_hibernation_fault_component(3);
                     let def =
@@ -660,7 +661,7 @@ cordis_test!(
             WasmArtifactKind::Component
         );
         let bad_def = WasmComponentDefinition::from_bytes("bad.magic", "bad.magic", b"not-wasm");
-        assert!(matches!(bad_def, Err(WasmLoadError::Engine(_))));
+        assert!(matches!(bad_def, Err(WasmLoadError::InvalidBinary(_))));
     }
 );
 
@@ -693,8 +694,9 @@ cordis_test!(
                     .expect("concurrent single-flight compile")
             }));
         }
+        let mut compiled = Vec::with_capacity(8);
         for join in joins {
-            let _compiled = join.await.expect("join concurrent compile");
+            compiled.push(join.await.expect("join concurrent compile"));
         }
 
         assert_eq!(
@@ -703,6 +705,7 @@ cordis_test!(
             "8 concurrent cold compiles of identical Wasm bytes must execute Cranelift exactly once"
         );
         assert_eq!(executor.cached_component_count(), 1);
+        drop(compiled);
 
         // A brand-new executor sharing `cache_dir` must hit the atomic `.cwasm` file
         // with zero fresh compiles.

@@ -17,33 +17,33 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-inventory="$(cargo test --locked -p cordis-wasm-prototype --features test-support \
+inventory="$(cargo test --locked -p cordis-executor --features experimental-foreign \
   --test portable_matrix_t106 -- --list)"
 test "$(grep -c ': test$' <<<"$inventory")" -eq 1
 grep -Fxq 'all_nine_cells_share_one_catalog_plan_runtime_and_semantic_assertion_set: test' \
   <<<"$inventory"
-cargo test --locked -p cordis-wasm-prototype --features test-support \
+cargo test --locked -p cordis-executor --features experimental-foreign \
   --test portable_matrix_t106 \
   all_nine_cells_share_one_catalog_plan_runtime_and_semantic_assertion_set \
   -- --exact --nocapture 2>&1 | tee "$receipt_log"
 node scripts/verify-t100-receipt.mjs "$receipt_log"
 
 node crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs --check
-node crates/cordis-wasm-prototype/scripts/generate-portable-echo-wasm.mjs --check
-node crates/cordis-wasm-prototype/scripts/generate-portable-abi-wit.mjs --check
+node crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs --check
+node crates/cordis-executor/scripts/generate-portable-abi-wit.mjs --check
 CORDIS_COMPONENT_OUT="$component_out" \
   bash scripts/build-component-fixtures.sh rust --verify
 sha256sum -c - <<'HASHES'
 092d386dfd04baa3f2edd95ed9f1301d39aef0d7b86255be5c4210795883a444  crates/cordis-executor/fixtures/portable/contracts.schema.mjs
 c30fee12a94739d58589dadd3d1f98483de5efb646d9c5893b2d5128bade9ff7  crates/cordis-js-exact-prototype/fixtures/portable/generated_echo.rs
 af2985ce527c5fa45d56bbeb253253dd2582113b9b1729d61e273b29660aeca6  crates/cordis-js-exact-prototype/fixtures/portable/generated-echo.mjs
-e384f25a454c83b0ea4d51248df1f36d71addc8d2de39953077ac6306626c73f  crates/cordis-wasm-prototype/wit/world.wit
-8cc23fd02080d5f2b81ed0c30305d6783778d896dc5a9514ed036b104d297687  crates/cordis-wasm-prototype/tests/fixtures/rust-guest.component.wasm
+e384f25a454c83b0ea4d51248df1f36d71addc8d2de39953077ac6306626c73f  crates/cordis-plugin-abi/wit/cordis-plugin.wit
+8cc23fd02080d5f2b81ed0c30305d6783778d896dc5a9514ed036b104d297687  crates/cordis-executor/tests/fixtures/rust-guest.component.wasm
 HASHES
 grep -Fq 'portable_service_contract_mismatch' \
   crates/cordis-js-exact-prototype/src/actor/guest_config.rs
 grep -Fq 'command == "portable-consume-mismatch"' \
-  crates/cordis-wasm-prototype/fixtures/rust-guest/src/lib.rs
+  crates/cordis-executor/fixtures/rust-guest/src/lib.rs
 node <<'NODE'
 const fs = require('node:fs')
 const slice = (path, start, end) => {
@@ -54,7 +54,7 @@ const slice = (path, start, end) => {
   return source.slice(from, to)
 }
 const native = slice(
-  'crates/cordis-wasm-prototype/tests/portable_matrix_t106.rs',
+  'crates/cordis-loader/tests/loader_polyglot_suite/polyglot_conformance_matrix.rs',
   'impl Plugin for NativeMismatch',
   'impl Plugin for NativeConsumer',
 )
@@ -70,7 +70,7 @@ if (!v8.includes('resolvePortable(context') || v8.includes('.invoke(')) {
   throw new Error('V8 mismatch must remain lookup-only before value work')
 }
 const wasm = slice(
-  'crates/cordis-wasm-prototype/fixtures/rust-guest/src/lib.rs',
+  'crates/cordis-executor/fixtures/rust-guest/src/lib.rs',
   'command == "portable-consume-mismatch"',
   'command == "portable-consume"',
 )
@@ -83,11 +83,11 @@ if (!wasm.includes('portable_service::Error::ContractMismatch(service)') ||
   throw new Error('Component mismatch must preserve the generated typed error as a structured receipt')
 }
 const matrix = fs.readFileSync(
-  'crates/cordis-wasm-prototype/tests/portable_matrix_t106.rs',
+  'crates/cordis-loader/tests/loader_polyglot_suite/polyglot_conformance_matrix.rs',
   'utf8',
 )
 const javascriptEvidence = slice(
-  'crates/cordis-wasm-prototype/tests/portable_matrix_t106.rs',
+  'crates/cordis-loader/tests/loader_polyglot_suite/polyglot_conformance_matrix.rs',
   'async fn javascript_consumer_evidence(',
   'fn wasm_output(',
 )

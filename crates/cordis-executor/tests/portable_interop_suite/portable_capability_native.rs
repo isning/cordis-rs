@@ -648,7 +648,6 @@ async fn abandoned_stage_and_source_restart_retire_the_exact_occurrence() {
 }
 }
 
-
 #[path = "portable_capability_native_parts/generated_envelope_claims.rs"]
 mod generated_envelope_claims;
 #[path = "portable_capability_native_parts/part_02.rs"]

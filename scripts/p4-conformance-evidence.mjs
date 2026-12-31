@@ -5,9 +5,9 @@ import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 
 export const p4Owner = 'interop-stage'
-export const p4Path = 'crates/cordis-wasm-prototype/tests/d7_load_plan_t106.rs'
+export const p4Path = 'crates/cordis-loader/tests/loader_polyglot_suite/polyglot_conformance_matrix.rs'
 export const p4Test = 'd7_load_plan_t106'
-export const p4Command = ['cargo', 'test', '--locked', '-p', 'cordis-wasm-prototype', '--features', 'test-support', '--test', p4Test]
+export const p4Command = ['cargo', 'test', '--locked', '-p', 'cordis-executor', '--features', 'test-support', '--test', p4Test]
 export const p4Scopes = ['native', 'js', 'wasm'].map((backend) => ({
   caseId: `requirement/P4/${backend}`,
   profileId: { native: 'native-rust', js: 'js-minimal-exact', wasm: 'wasm-trusted' }[backend],

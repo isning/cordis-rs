@@ -12,6 +12,7 @@ repository.workspace = true
 readme = "README.md"
 
 [dependencies]
+cordis-permissions-contract = { workspace = true, features = ["serde"] }
 oxc_allocator = { workspace = true }
 oxc_module_lexer = { workspace = true }
 oxc_parser = { workspace = true }

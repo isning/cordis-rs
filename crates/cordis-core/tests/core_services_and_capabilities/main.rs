@@ -1,9 +1,9 @@
 //! Consolidated integration test suite `core_services_and_capabilities`.
 
-#[path = "../../../../tests/support/harness.rs"]
-pub(crate) mod harness;
 #[path = "../common/mod.rs"]
 pub(crate) mod common;
+#[path = "../../../../tests/support/harness.rs"]
+pub(crate) mod harness;
 
 mod configuration;
 mod context;

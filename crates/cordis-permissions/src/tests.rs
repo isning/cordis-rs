@@ -636,13 +636,19 @@ fn compiled_host_rules_reject_wildcards_and_malformed_hosts_fail_closed() {
         ],
         optional: vec![],
     };
-    let digest = format!("sha256:{}", "a".repeat(64));
-    assert!(lock_entry_from_entitlements("Bad.Id", &digest, &rich_ent).is_err());
+    let digest = Some(
+        cordis_permissions_contract::Sha256Digest::parse_prefixed(&format!(
+            "sha256:{}",
+            "a".repeat(64)
+        ))
+        .expect("valid digest"),
+    );
+    assert!(lock_entry_from_entitlements("Bad.Id", digest, &rich_ent).is_err());
     let mut bad_ver_ent = rich_ent.clone();
     bad_ver_ent.schema_version = 2;
-    assert!(lock_entry_from_entitlements("org.example.ok", &digest, &bad_ver_ent).is_err());
+    assert!(lock_entry_from_entitlements("org.example.ok", digest, &bad_ver_ent).is_err());
     let rich_lock =
-        lock_entry_from_entitlements("org.example.ok", &digest, &rich_ent).expect("rich lock");
+        lock_entry_from_entitlements("org.example.ok", digest, &rich_ent).expect("rich lock");
     assert!(rich_lock.allow_private_ips);
 
     // Trusted preset compiling `rich_ent` with absolute `FsWrite` target.
@@ -683,7 +689,7 @@ fn compiled_host_rules_reject_wildcards_and_malformed_hosts_fail_closed() {
     // `diff_lock_entries` subsuming `net:connect` via non-empty `approved_hosts`.
     let mut prev_hosts_only = PermissionLockEntry {
         plugin_id: "org.example.ok".to_owned(),
-        artifact_digest: digest.clone(),
+        artifact_digest: digest,
         approved_hosts: BTreeSet::from(["api.example.com:443".to_owned()]),
         ..Default::default()
     };

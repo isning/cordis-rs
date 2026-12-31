@@ -78,7 +78,7 @@ cordis_test! {
         .unwrap();
         let entry = root.join("run-official.mjs");
         assert_eq!(
-            Sha256Digest::of(&std::fs::read(&entry).unwrap()).to_hex(),
+            cordis_package::sha256_of(&std::fs::read(&entry).unwrap()).to_hex(),
             ENTRY_DIGEST
         );
 
@@ -171,9 +171,9 @@ cordis_test! {
             "broken-js",
             "broken-js",
             Some("1.0.0"),
-            Sha256Digest::of(b"artifact"),
+            cordis_package::sha256_of(b"artifact"),
             "./index.mjs",
-            Sha256Digest::of(b"graph"),
+            cordis_package::sha256_of(b"graph"),
             "v8",
             "cordis-js-v8@1",
             "cordis@4.0.0-rc.13-exact",
@@ -355,9 +355,9 @@ fn target_identity(key: &str) -> PreparedTargetIdentity {
         key,
         format!("@test/{key}"),
         Some("1.0.0"),
-        Sha256Digest::of(format!("artifact:{key}").as_bytes()),
+        cordis_package::sha256_of(format!("artifact:{key}").as_bytes()),
         "./index.mjs",
-        Sha256Digest::of(format!("graph:{key}").as_bytes()),
+        cordis_package::sha256_of(format!("graph:{key}").as_bytes()),
         "v8",
         "cordis-js-v8@1",
         "cordis@4.0.0-rc.13-exact",

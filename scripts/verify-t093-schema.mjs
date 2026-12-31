@@ -28,10 +28,10 @@ const files = [
   'crates/cordis-js-exact-prototype/fixtures/portable/generated-echo.mjs',
   'crates/cordis-js-exact-prototype/fixtures/portable/generated-lookup.mjs',
   'crates/cordis-js-exact-prototype/fixtures/portable/generated_echo.rs',
-  'crates/cordis-wasm-prototype/fixtures/rust-guest/src/generated_echo.rs',
-  'crates/cordis-wasm-prototype/fixtures/rust-guest/src/generated_lookup_event.rs',
-  'crates/cordis-wasm-prototype/wit/world.wit',
-  'crates/cordis-wasm-prototype/tests/fixtures/rust-guest.component.wasm',
+  'crates/cordis-executor/fixtures/rust-guest/src/generated_echo.rs',
+  'crates/cordis-executor/fixtures/rust-guest/src/generated_lookup_event.rs',
+  'crates/cordis-plugin-abi/wit/cordis-plugin.wit',
+  'crates/cordis-executor/tests/fixtures/rust-guest.component.wasm',
 ]
 const hashes = {}
 for (const file of files) {

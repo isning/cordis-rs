@@ -449,9 +449,7 @@ impl EventListenerConformance for WasmComponent040Driver {
                     None,
                 )
                 .await;
-            assert!(
-                matches!(miss, AbiOutcome::Ok(ref opt) if opt.is_none())
-            );
+            assert!(matches!(miss, AbiOutcome::Ok(ref opt) if opt.is_none()));
 
             let wf = bridge
                 .ops()

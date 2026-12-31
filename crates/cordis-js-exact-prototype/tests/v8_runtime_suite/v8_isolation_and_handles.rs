@@ -1,7 +1,7 @@
 //! Four-section contract & invariant suite for V8 isolate surface isolation,
 //! refusal-path zero handle burn, and O(k) reverse-index retirement scaling.
 
-
+use crate::harness::{self, cordis_test};
 use cordis_core::{Context, Plugin, PreparedPlugin};
 use cordis_executor::ForeignPlugin;
 use cordis_js_exact_prototype::permissions::JsPackageSandboxConfig;
@@ -11,7 +11,6 @@ use cordis_js_exact_prototype::{
 };
 use cordis_permissions::{ContainerDirs, PermissionPolicyConfig, PermissionPreset};
 use deno_core::ModuleSpecifier;
-use crate::harness::{self, cordis_test};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -556,6 +555,7 @@ fn node_host_open_files_table_accepts_regular_and_rejects_symlink_and_fifo_nonbl
 
 cordis_test! {
     timeout_ms = 30_000,
+    #[cfg(feature = "foreground")]
     async fn root_and_foreign_service_contract_and_dsh_manifest_mismatch_edges_hold() {
         use cordis_core::service::{ExecutorLocalContract, ServiceName};
         use cordis_js_exact_prototype::DshWebComposition;

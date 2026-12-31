@@ -1,7 +1,6 @@
 //! Public package metadata reader behavior against real and adversarial manifests.
 
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 
 use cordis_package::{
     ExportTarget, PackageError, PackageKind, PackageReader, PackageSource, Sha256Digest,
@@ -46,7 +45,7 @@ fn reads_unmodified_cordis_package_metadata() {
         Some("./lib/index.js")
     );
     assert_eq!(
-        package.identity().manifest_sha256().to_string(),
+        package.identity().manifest_sha256().to_hex(),
         "da3939f1925372b6258726f5041c241a38413e39baffa5b852dc207e7d83cd29"
     );
     assert_eq!(
@@ -92,7 +91,7 @@ fn preserves_existing_cordis_and_dsh_declarations_without_interpreting_them() {
     assert!(!cordis.exports().is_declared());
     assert!(cordis.exports().root().is_none());
     assert_eq!(
-        cordis.identity().manifest_sha256().to_string(),
+        cordis.identity().manifest_sha256().to_hex(),
         "4fbe48960a343b7787dc8182e7a43f060ce443aded378eed9cf51bccc8c6d033"
     );
 
@@ -106,7 +105,7 @@ fn preserves_existing_cordis_and_dsh_declarations_without_interpreting_them() {
         4
     );
     assert_eq!(
-        dsh.identity().manifest_sha256().to_string(),
+        dsh.identity().manifest_sha256().to_hex(),
         "f495cfc8eaffd9c88f8cb77c4a84b262cf1ffae4aa513789c5ebac2fc526047f"
     );
     assert_eq!(
@@ -302,7 +301,7 @@ fn rejects_package_paths_that_escape_or_bypass_the_package_boundary() {
 #[test]
 fn keeps_manifest_identity_separate_from_package_content_identity() {
     let content =
-        Sha256Digest::from_str("abababababababababababababababababababababababababababababababab")
+        Sha256Digest::parse_hex("abababababababababababababababababababababababababababababababab")
             .expect("valid SHA-256");
     let compact = br#"{"name":"same","main":"index.js"}"#;
     let spaced = br#"{ "name": "same", "main": "index.js" }"#;
@@ -321,7 +320,7 @@ fn keeps_manifest_identity_separate_from_package_content_identity() {
     );
     assert_eq!(compact_package.name(), spaced_package.name());
     assert_eq!(compact_package.main_entry(), spaced_package.main_entry());
-    assert!(Sha256Digest::from_str("not-a-digest").is_err());
+    assert!(Sha256Digest::parse_hex("not-a-digest").is_err());
 }
 
 #[test]

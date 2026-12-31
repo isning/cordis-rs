@@ -599,7 +599,6 @@ impl Plugin for BlockingCleanupEra {
     }
 }
 
-
 #[path = "era_replacement_part1.rs"]
 mod part_1;
 #[path = "era_replacement_part2.rs"]

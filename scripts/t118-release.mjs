@@ -11,7 +11,7 @@ const matrixPath = 'conformance/matrix.json'
 const planPath = 'docs/production/dependency-plan.json'
 const exactPath = 'crates/cordis-js-exact-prototype/artifacts/exact-conformance-matrix.json'
 const inventoryPath = 'docs/research/cordis-rs/dsh-web-inventory.json'
-const witDirectory = 'crates/cordis-wasm-prototype/wit'
+const witDirectory = 'crates/cordis-plugin-abi/wit'
 const witPaths = ['world.wit', 'event-registration.wit'].map(file => `${witDirectory}/${file}`)
 const parse = bytes => JSON.parse(bytes.toString('utf8'))
 

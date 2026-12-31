@@ -1,5 +1,5 @@
-use crate::harness;
 use super::*;
+use crate::harness;
 
 cordis_test! {
     async fn cancelled_precommit_dispose_waiter_leaves_the_fiber_live() {

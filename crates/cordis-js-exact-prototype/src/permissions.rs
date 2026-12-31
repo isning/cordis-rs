@@ -1262,11 +1262,7 @@ mod tests {
         let net_policy = PermissionPolicyConfig {
             preset: PermissionPreset::Restricted,
             allow: ["net:https".to_owned()].into_iter().collect(),
-            allow_hosts: [
-                "*:443".to_owned(),
-            ]
-            .into_iter()
-            .collect(),
+            allow_hosts: ["*:443".to_owned()].into_iter().collect(),
             ..Default::default()
         };
         let net_grant = PermissionGrant::compile(
@@ -1288,11 +1284,13 @@ mod tests {
             "{hex_err}"
         );
         assert!(
-            validate_and_check_net_connect_policy(&net_checker, "https", "0x.0.0.example:443").is_ok(),
+            validate_and_check_net_connect_policy(&net_checker, "https", "0x.0.0.example:443")
+                .is_ok(),
             "bare `0x` label with zero hex digits is an ordinary DNS label, not hex IPv4"
         );
         assert!(
-            validate_and_check_net_connect_policy(&net_checker, "https", "0xzz.0.0.example:443").is_ok(),
+            validate_and_check_net_connect_policy(&net_checker, "https", "0xzz.0.0.example:443")
+                .is_ok(),
             "non-hexdigit `0xzz` label is an ordinary DNS label, not hex IPv4"
         );
     }

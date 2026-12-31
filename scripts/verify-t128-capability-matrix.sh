@@ -16,7 +16,7 @@ require_test() {
 verify_inventory() {
   cd "$repo_root"
   local wasm_inventory v8_inventory native_inventory core_inventory
-  wasm_inventory="$(cargo test --locked -p cordis-wasm-prototype --features test-support \
+  wasm_inventory="$(cargo test --locked -p cordis-executor --features experimental-foreign \
     --test portable_wasm -- --list)"
   v8_inventory="$(cargo test --locked -p cordis-js-exact-prototype --features test-support \
     --test portable_capability_v8 -- --list)"
@@ -74,23 +74,23 @@ verify_inventory() {
 verify_bindings() {
   cd "$repo_root"
   node crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs --check
-  node crates/cordis-wasm-prototype/scripts/generate-portable-echo-wasm.mjs --check
+  node crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs --check
   bash scripts/build-component-fixtures.sh rust --verify
 }
 
 verify_tests() {
   cd "$repo_root"
-  cargo test --locked -p cordis-wasm-prototype --features test-support \
+  cargo test --locked -p cordis-executor --features experimental-foreign \
     --test portable_wasm \
     generated_capability_adapters_complete_all_nine_provider_consumer_cells \
     -- --exact
   local manifest_log="$repo_root/target/t128-capability-manifest.log"
-  cargo test --locked -p cordis-wasm-prototype --features test-support \
+  cargo test --locked -p cordis-executor --features experimental-foreign \
     --test portable_wasm \
     one_catalog_load_plan_owns_all_nine_generated_capability_cells \
     -- --exact --nocapture 2>&1 | tee "$manifest_log"
   node scripts/verify-t128-manifest.mjs "$manifest_log"
-  cargo test --locked -p cordis-wasm-prototype --features test-support \
+  cargo test --locked -p cordis-executor --features experimental-foreign \
     --test portable_wasm \
     wasm_source_callback_ledger_rejects_extra_or_wrong_entry \
     -- --exact
@@ -98,37 +98,37 @@ verify_tests() {
     --features 'internal-api experimental-foreign' --lib \
     capability::tests::portable_call_moves_one_stream_half_and_cross_generation_credit_unblocks_send \
     -- --exact
-  cargo test --locked -p cordis-wasm-prototype --features test-support \
+  cargo test --locked -p cordis-executor --features experimental-foreign \
     --test portable_wasm \
     generated_wasm_stream_waiting_sender_joins_provider_disposal \
     -- --exact
-  cargo test --locked -p cordis-wasm-prototype --features test-support \
+  cargo test --locked -p cordis-executor --features experimental-foreign \
     --test portable_wasm \
     generated_wasm_stream_hard_interrupt_joins_waiting_sender_and_preserves_peer \
     -- --exact
-  cargo test --locked -p cordis-wasm-prototype --features test-support \
+  cargo test --locked -p cordis-executor --features experimental-foreign \
     --test portable_wasm \
     generated_wasm_stream_restart_stales_old_sender_without_rebinding \
     -- --exact
-  cargo test --locked -p cordis-wasm-prototype --features test-support \
+  cargo test --locked -p cordis-executor --features experimental-foreign \
     --test portable_wasm \
     generated_wasm_stream_caller_cancel_releases_waiting_send \
     -- --exact
-  cargo test --locked -p cordis-wasm-prototype --features test-support \
+  cargo test --locked -p cordis-executor --features experimental-foreign \
     --test portable_wasm \
     generated_wasm_stream_controller_restart_and_interrupt_require_fresh_bootstrap \
     -- --exact
   for name in \
     generated_rust_stream_controller_restart_and_interrupt_require_fresh_bootstrap \
     generated_v8_stream_controller_restart_and_interrupt_require_fresh_bootstrap; do
-    cargo test --locked -p cordis-wasm-prototype --features test-support \
+    cargo test --locked -p cordis-executor --features experimental-foreign \
       --test portable_wasm "$name" -- --exact
   done
-  cargo test --locked -p cordis-wasm-prototype --features test-support \
+  cargo test --locked -p cordis-executor --features experimental-foreign \
     --test portable_wasm \
     harness_shutdown_joins_zero_credit_sender \
     -- --exact
-  cargo test --locked -p cordis-wasm-prototype --features test-support \
+  cargo test --locked -p cordis-executor --features experimental-foreign \
     --test portable_wasm \
     harness_shutdown_joins_pending_source_control_receive_after_zero_credit_checkpoint \
     -- --exact
@@ -139,7 +139,7 @@ verify_tests() {
     generated_wasm_cleanup_trap_reaches_the_core_terminal_receipt \
     hard_interrupt_closes_generated_operation_state \
     hard_interrupt_closes_generated_zero_credit_stream_state; do
-    cargo test --locked -p cordis-wasm-prototype --features test-support \
+    cargo test --locked -p cordis-executor --features experimental-foreign \
       --test portable_wasm "$name" -- --exact
   done
   for name in \

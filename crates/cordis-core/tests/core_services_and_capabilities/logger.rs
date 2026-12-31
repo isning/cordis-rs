@@ -6,7 +6,6 @@
 
 use crate::harness;
 
-
 use crate::common;
 
 use common::deadlock_watchdog;
@@ -654,7 +653,6 @@ fn logging_does_not_create_service_visibility_or_missing_edges() {
     assert_eq!(after.services().len(), before_services);
     assert_eq!(after.fibers()[0].missing_services(), before_missing);
 }
-
 
 #[path = "logger_part1.rs"]
 mod part_1;

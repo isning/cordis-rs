@@ -15,13 +15,14 @@ use cordis_bundle::fetcher::DEFAULT_MAX_FETCH_BYTES;
 use parking_lot::Mutex;
 use thiserror::Error;
 
+pub use cordis_bundle::Sha256Digest;
 pub use cordis_bundle::fetcher::RuntimeFetcher;
 pub use cordis_bundle::runtime_store::{
     AbiHashInputs, GcReport, RUNTIME_ARCHIVE_MAGIC, RUNTIME_ARCHIVE_VERSION, RuntimeArchive,
     RuntimeCacheKey, RuntimeDeps, SdkMetaCrateEntry, SdkMetaManifest, read_elf_soname,
     verify_elf_soname,
 };
-pub use cordis_bundle::types::{SafeRelPath, Sha256Digest, TargetTriple};
+pub use cordis_bundle::types::{SafeRelPath, TargetTriple};
 
 /// Errors returned by [`RuntimeStore`] operations in `cordis-executor`.
 #[derive(Debug, Error)]
@@ -115,7 +116,7 @@ impl PreloadedRuntime {
 
     /// Returns the 64-hex `bundle_sha256` for this runtime lease.
     #[must_use]
-    pub fn bundle_sha256(&self) -> &str {
+    pub fn bundle_sha256(&self) -> cordis_bundle::HexStr64 {
         self.bundle_sha256.as_hex()
     }
 
@@ -415,7 +416,7 @@ fn preload_from_dir(
 
     Ok(PreloadedRuntime {
         abi_hash: deps.abi_hash.clone(),
-        bundle_sha256: deps.bundle_sha256.clone(),
+        bundle_sha256: deps.bundle_sha256,
         store_dir,
         std_filename: deps.filename.clone(),
         sdk_filename: deps.sdk_filename.clone(),
@@ -516,7 +517,7 @@ mod tests {
     ) -> PreloadedRuntime {
         PreloadedRuntime {
             abi_hash: "0123456789abcdef".to_owned(),
-            bundle_sha256: Sha256Digest::from_bytes(b"runtime-bundle"),
+            bundle_sha256: cordis_bundle::sha256_of(b"runtime-bundle"),
             store_dir,
             std_filename: SafeRelPath::parse("libstd.so").unwrap(),
             sdk_filename: Some(SafeRelPath::parse("libcordis_plugin_sdk.so").unwrap()),
@@ -630,7 +631,7 @@ mod tests {
         let mut cache = PreloadedCache::new();
         let live_key = RuntimeDeps {
             abi_hash: "0123456789abcdef".to_owned(),
-            bundle_sha256: Sha256Digest::from_bytes(&[250]),
+            bundle_sha256: cordis_bundle::sha256_of(&[250]),
             soname: "libstd.so".to_owned(),
             filename: SafeRelPath::parse("libstd.so").unwrap(),
             url: None,
@@ -644,7 +645,7 @@ mod tests {
         for i in 0..15u8 {
             let key = RuntimeDeps {
                 abi_hash: "0123456789abcdef".to_owned(),
-                bundle_sha256: Sha256Digest::from_bytes(&[i]),
+                bundle_sha256: cordis_bundle::sha256_of(&[i]),
                 soname: "libstd.so".to_owned(),
                 filename: SafeRelPath::parse("libstd.so").unwrap(),
                 url: None,

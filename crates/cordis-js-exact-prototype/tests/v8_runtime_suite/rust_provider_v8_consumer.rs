@@ -23,7 +23,7 @@ use cordis_loader::outcome::EntryOutcome;
 use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, PluginEntry};
-use cordis_package::{PreparedTargetIdentity, Sha256Digest, TargetFailure};
+use cordis_package::{PreparedTargetIdentity, TargetFailure};
 use serde_json::json;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -93,9 +93,9 @@ fn identity(key: &str, artifact: &[u8], executor: &str) -> PreparedTargetIdentit
         key,
         "@cordis/t094-generated-echo",
         None,
-        Sha256Digest::of(artifact),
+        cordis_package::sha256_of(artifact),
         key,
-        Sha256Digest::of(artifact),
+        cordis_package::sha256_of(artifact),
         executor,
         "cordis-portable@1",
         "generated-portable",
@@ -363,7 +363,7 @@ cordis_test! {
         json!({
             "ticket": "T094",
             "authority": "core-service-event-stores",
-            "eventConsumerArtifactSha256": Sha256Digest::of(include_bytes!("../../fixtures/portable/generated-lookup.mjs")).to_hex(),
+            "eventConsumerArtifactSha256": cordis_package::sha256_of(include_bytes!("../../fixtures/portable/generated-lookup.mjs")).to_hex(),
             "serviceResponse": trace["portable"].clone(),
             "eventQueryResult": event_trace["portableEvent"].clone(),
             "providerError": trace["providerError"].clone(),

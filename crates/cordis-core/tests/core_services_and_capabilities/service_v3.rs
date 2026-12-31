@@ -670,6 +670,5 @@ fn direct_lookup_needs_no_inject_membership() {
     assert_eq!(root.try_service::<Counter>().unwrap().0, 42);
 }
 
-
 #[path = "service_v3_part1.rs"]
 mod part_1;

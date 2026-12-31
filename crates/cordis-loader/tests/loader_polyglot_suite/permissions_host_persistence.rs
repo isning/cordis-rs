@@ -75,7 +75,13 @@ fn run_positive_case(case: &HostTomlAndStoreCase) -> Result<(), String> {
     store
         .approve_and_persist(
             "org.example.hoststore",
-            "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            Some(
+                "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+                    .parse()
+                    .map_err(|e: cordis_permissions_contract::Sha256DigestParseError| {
+                        e.to_string()
+                    })?,
+            ),
             &ent,
         )
         .map_err(|e| e.to_string())?;
@@ -196,7 +202,13 @@ fn run_fail_closed_case(case: &HostFailClosedCase) -> Result<(), String> {
             let err = store
                 .approve_and_persist(
                     "org.example.rollback",
-                    "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                    Some(
+                        "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+                            .parse()
+                            .map_err(|e: cordis_permissions_contract::Sha256DigestParseError| {
+                                e.to_string()
+                            })?,
+                    ),
                     &sample_entitlements(),
                 )
                 .expect_err("directory lockfile target must fail");
@@ -278,7 +290,11 @@ fn concurrent_lockfile_readers_observe_only_valid_atomic_snapshots() {
     writer_store
         .approve_and_persist(
             "org.example.snap",
-            "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+            Some(
+                "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+                    .parse()
+                    .expect("digest"),
+            ),
             &sample_entitlements(),
         )
         .expect("initial approve");
@@ -293,10 +309,47 @@ fn concurrent_lockfile_readers_observe_only_valid_atomic_snapshots() {
     });
 
     for idx in 0..16u8 {
-        let digest = format!("sha256:{:064x}", u64::from(idx) + 1);
+        let digest = format!("sha256:{:064x}", u64::from(idx) + 1)
+            .parse()
+            .expect("digest");
         writer_store
-            .approve_and_persist("org.example.snap", digest, &sample_entitlements())
+            .approve_and_persist("org.example.snap", Some(digest), &sample_entitlements())
             .expect("atomic overwrite");
     }
     reader.join().expect("reader join");
+}
+
+#[test]
+fn unsealed_to_unsealed_and_unsealed_to_sealed_allowed_but_sealed_to_unsealed_rejected() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let lock_path = tmp.path().join("permissions.lock");
+    let mut store =
+        HostPermissionStore::open(&lock_path, HostPermissionsConfig::default()).expect("open");
+    let ent = sample_entitlements();
+    let sealed = Some(cordis_bundle::sha256_of(b"sealed-artifact"));
+
+    // None -> None succeeds.
+    store
+        .approve_and_persist("org.example.dev", None, &ent)
+        .expect("approve unsealed");
+    store
+        .evaluate_hot_reload_upgrade("org.example.dev", None, &ent, None)
+        .expect("unsealed -> unsealed reload");
+
+    // None -> Some(d) succeeds.
+    store
+        .evaluate_hot_reload_upgrade("org.example.dev", sealed, &ent, None)
+        .expect("unsealed -> sealed upgrade");
+
+    // Persist sealed digest; subsequent Some(d) -> None MUST fail closed.
+    store
+        .approve_and_persist("org.example.dev", sealed, &ent)
+        .expect("approve sealed");
+    let err = store
+        .evaluate_hot_reload_upgrade("org.example.dev", None, &ent, None)
+        .expect_err("sealed -> unsealed downgrade must be rejected");
+    assert!(
+        err.to_string().contains("unsealed downgrade"),
+        "unexpected error: {err}"
+    );
 }

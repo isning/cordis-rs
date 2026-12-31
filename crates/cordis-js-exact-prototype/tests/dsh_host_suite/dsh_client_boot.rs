@@ -11,7 +11,8 @@ use cordis_js_exact_prototype::{
 };
 use futures::future::join_all;
 
-const INVENTORY: &[u8] = include_bytes!("../../../../docs/research/cordis-rs/dsh-web-inventory.json");
+const INVENTORY: &[u8] =
+    include_bytes!("../../../../docs/research/cordis-rs/dsh-web-inventory.json");
 
 cordis_test! {
     timeout_ms = 60_000,

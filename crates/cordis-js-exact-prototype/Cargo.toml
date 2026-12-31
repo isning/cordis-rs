@@ -79,6 +79,8 @@ sys_traits = { version = "0.1.29", features = ["libc", "real"], optional = true 
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["time"] }
+tempfile.workspace = true
+wat.workspace = true
 
 [build-dependencies]
 deno_napi = { version = "=0.191.0", optional = true }

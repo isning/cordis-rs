@@ -58,7 +58,7 @@ export async function replayWasmAllocation(root, outputRoot, sourceTree) {
     }
   }
   await writeFile(resolve(directory, 'rustc.log'), version, { flag: 'wx' })
-  run('cargo', ['test', '--offline', '--locked', '--target', platform, '-p', 'cordis-wasm-prototype',
+  run('cargo', ['test', '--offline', '--locked', '--target', platform, '-p', 'cordis-executor',
     '--test', 'shared_engine_store', '--no-run', '--message-format=json'],
   'build.jsonl', 'build.log', env, 900_000)
   const build = await readFile(resolve(directory, 'build.jsonl'))
@@ -70,7 +70,7 @@ export async function replayWasmAllocation(root, outputRoot, sourceTree) {
   const artifacts = records.filter(item =>
     item.reason === 'compiler-artifact' && item.executable && item.target.name === 'shared_engine_store')
   if (artifacts.length !== 1 || artifacts[0].target.kind.join() !== 'test'
-      || artifacts[0].target.src_path !== resolve(root, 'crates/cordis-wasm-prototype/tests/shared_engine_store.rs')
+      || artifacts[0].target.src_path !== resolve(root, 'crates/cordis-executor/tests/wasm_runtime_suite/wasm_hibernation_and_rehydrate_invariants.rs')
       || !artifacts[0].profile.test || basename(artifacts[0].executable).match(/^shared_engine_store-[\da-f]+$/) === null) {
     throw new Error('P5 Wasm build lacks the unique shared_engine_store test executable')
   }

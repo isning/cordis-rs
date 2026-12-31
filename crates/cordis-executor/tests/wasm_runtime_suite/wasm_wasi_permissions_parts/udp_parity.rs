@@ -128,4 +128,3 @@ fn udp_receive_and_strict_listen_grant_parity_are_enforced() {
         SocketAddrUse::UdpReceive
     ));
 }
-

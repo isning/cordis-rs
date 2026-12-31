@@ -12,7 +12,7 @@ export async function verifyVersionCoordinates(root, profiles, exact) {
   const wasm = profiles.profiles.find(({ id }) => id === 'wasm-trusted')
   const [lock, wit, stage] = await Promise.all([
     'Cargo.lock',
-    'crates/cordis-wasm-prototype/wit/world.wit',
+    'crates/cordis-plugin-abi/wit/cordis-plugin.wit',
     'docs/prototypes/t092-wasm-stage-gate.md',
   ].map(path => readFile(resolve(root, path), 'utf8')))
   const packageName = wit.match(/^package ([^;]+);$/m)?.[1]

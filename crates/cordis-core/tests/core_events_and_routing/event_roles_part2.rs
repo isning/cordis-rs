@@ -113,6 +113,5 @@ async fn event_contract_binding_is_runtime_local_and_checks_args_and_output() {
 }
 }
 
-
 #[path = "event_roles_part1.rs"]
 mod part_1;

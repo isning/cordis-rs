@@ -2,7 +2,6 @@
 //! lifetime survival after `Root` drop, poll-unwind non-transfer, and checked-CAS
 //! primitives exported across the sibling seam.
 
-
 use std::convert::Infallible;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -11,13 +10,13 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::{Arc, Barrier, Once};
 use std::task::{Context as TaskContext, Poll};
 
+use crate::harness::{self, SplitMix64, boundary, cordis_test};
 use cordis_core::__internal::{
     caller_driven_completion, detach_completion, execution_handle, fetch_checked_add_one_i32,
     fetch_checked_add_one_u32, fetch_checked_add_one_u64, fetch_checked_add_one_usize,
     fetch_increment_below_usize, fetch_saturating_add_u64, shared_execution_handle,
 };
 use cordis_core::{Context, Plugin, PreparedPlugin, RootConfig};
-use crate::harness::{self, SplitMix64, boundary, cordis_test};
 use tokio::runtime as tokio_rt;
 use tokio_rt::{Builder as TokioBuilder, Runtime as TokioRuntime, RuntimeFlavor};
 
@@ -690,7 +689,6 @@ cordis_test! {
         assert!(finished.load(Ordering::SeqCst));
     }
 }
-
 
 #[path = "runtime_binding_part1.rs"]
 mod part_1;

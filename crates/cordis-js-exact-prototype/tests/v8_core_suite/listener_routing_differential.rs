@@ -8,7 +8,10 @@ use serde_json::Value;
 use std::sync::Arc;
 
 fn oracle() -> Value {
-    serde_json::from_str(include_str!("../../artifacts/official-listener-routing.json")).unwrap()
+    serde_json::from_str(include_str!(
+        "../../artifacts/official-listener-routing.json"
+    ))
+    .unwrap()
 }
 
 cordis_test! {

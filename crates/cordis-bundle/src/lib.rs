@@ -23,7 +23,7 @@ pub use runtime_store::{
     SdkMetaManifest, read_elf_soname, verify_elf_soname,
 };
 pub use safe_fs::{
-    ConfinedDir, OwnershipPolicy, SafeFsError, SymlinkPolicy, create_private_dir,
+    ConfinedDir, FileStamp, OwnershipPolicy, SafeFsError, SymlinkPolicy, create_private_dir,
     create_private_temp_dir, create_private_temp_dir_in, ensure_parent_dirs_nofollow,
     ensure_private_dir, mkdir_confined, open_confined_dir, open_confined_file, open_dir_nofollow,
     open_regular_file, read_confined_file_bounded, read_confined_target_bounded,
@@ -39,6 +39,7 @@ pub use schema::{
     validate_semver_version,
 };
 pub use types::{
-    DEFAULT_HOST_COMPAT, HOST_TARGET_TRIPLE, HostCompatReq, SafeRelPath, Sha256Digest,
-    TargetTriple, TypeValidationError, encode_lower_hex, serde_bare_hex, validate_abi_hash,
+    DEFAULT_HOST_COMPAT, HOST_TARGET_TRIPLE, HexStr64, HostCompatReq, SafeRelPath, Sha256Digest,
+    Sha256DigestParseError, TargetTriple, TypeValidationError, encode_lower_hex, serde_bare_hex,
+    sha256_of, validate_abi_hash,
 };

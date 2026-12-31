@@ -17,11 +17,17 @@ fn path_subsumption_and_ip_usability_boundaries_hold() {
     let r1 = temp.path().join("sub_r1");
     std::fs::create_dir_all(&r0).expect("r0");
     std::fs::create_dir_all(&r1).expect("r1");
-    let digest = format!("sha256:{}", "c".repeat(64));
+    let digest = Some(
+        cordis_permissions_contract::Sha256Digest::parse_prefixed(&format!(
+            "sha256:{}",
+            "c".repeat(64)
+        ))
+        .expect("valid digest"),
+    );
 
     let mk_entry = |perms: &[&str], paths: Vec<FsScopeRule>| PermissionLockEntry {
         plugin_id: "org.example.prop".to_owned(),
-        artifact_digest: digest.clone(),
+        artifact_digest: digest,
         approved_permissions: perms.iter().copied().map(str::to_owned).collect(),
         approved_paths: paths.into_iter().collect(),
         ..Default::default()

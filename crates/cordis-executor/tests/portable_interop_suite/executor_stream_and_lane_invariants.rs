@@ -1,6 +1,5 @@
 //! Host executor stream limits, event codec mask intersection, and dual-lane cache invariants.
 
-
 use crate::harness;
 use harness::cordis_test;
 

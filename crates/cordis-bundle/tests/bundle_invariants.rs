@@ -12,13 +12,13 @@ use cordis_bundle::{
     OwnershipPolicy, PublicIpOnlyPolicy, RuntimeArchive, RuntimeDeps, RuntimeFetcher, RuntimeStore,
     RuntimeStoreError, SafeFsError, SafeRelPath, SdkMetaManifest, Sha256Digest, TargetTriple,
     UrlAccessPolicy, WasmBundleExtension, is_non_public_ip, mkdir_confined, open_confined_dir,
-    open_confined_file, read_confined_file_bounded, read_elf_soname, verify_elf_soname,
+    open_confined_file, read_confined_file_bounded, read_elf_soname, sha256_of, verify_elf_soname,
     verify_open_dir_security, verify_open_file_security,
 };
 use cordis_permissions_contract::PermissionEntitlements;
 
 fn valid_sha() -> Sha256Digest {
-    Sha256Digest::from_bytes(b"cordis-bundle-test-payload")
+    sha256_of(b"cordis-bundle-test-payload")
 }
 
 fn minimal_manifest() -> BundleManifest {
@@ -34,7 +34,7 @@ fn minimal_manifest() -> BundleManifest {
             abi: "wasm-component-v1".to_owned(),
             triple: TargetTriple::parse("wasm32-wasip2").unwrap(),
             entry: SafeRelPath::parse("artifacts/plugin.wasm").unwrap(),
-            artifact_digest: valid_sha(),
+            artifact_digest: Some(valid_sha()),
             required_caps: vec!["cordis.abi.v1".to_owned()],
             runtime_deps: None,
         }],
@@ -195,15 +195,15 @@ fn safe_rel_path_and_digest_and_host_compat_invariants() {
         );
     }
 
-    let digest = Sha256Digest::from_bytes(b"hello");
+    let digest = sha256_of(b"hello");
     assert_eq!(digest.as_hex().len(), 64);
     assert!(digest.to_prefixed_string().starts_with("sha256:"));
     assert_eq!(
         Sha256Digest::parse_prefixed(&digest.to_prefixed_string()).unwrap(),
         digest
     );
-    assert!(Sha256Digest::parse_prefixed(digest.as_hex()).is_err());
-    assert!(Sha256Digest::parse_hex(&digest.as_hex().to_uppercase()).is_err());
+    assert!(Sha256Digest::parse_prefixed(&digest.as_hex()).is_err());
+    assert!(Sha256Digest::parse_hex(&digest.as_hex().as_str().to_uppercase()).is_err());
 
     let compat = HostCompatReq::parse(">=0.6.0, <1.0.0").unwrap();
     assert!(compat.matches_str("0.6.1").unwrap());
@@ -347,7 +347,6 @@ fn runtime_store_verifies_sha_soname_sdk_completeness_and_gc() {
         std_svh: "deadbeef01234567".to_owned(),
         target_triple: TargetTriple::host(),
         panic_mode: "unwind".to_owned(),
-        sdk_lockfile_sha256: "a".repeat(64),
     };
     let abi_hash = inputs.compute_abi_hash();
     assert_eq!(abi_hash.len(), 16);
@@ -387,7 +386,7 @@ fn runtime_store_verifies_sha_soname_sdk_completeness_and_gc() {
 
     let deps_std_only = RuntimeDeps {
         abi_hash: abi_hash.clone(),
-        bundle_sha256: bundle_sha.clone(),
+        bundle_sha256: bundle_sha,
         soname: "libstd-test.so".to_owned(),
         filename: SafeRelPath::parse_single_filename("libstd-test.so").unwrap(),
         sdk_soname: None,
@@ -422,7 +421,7 @@ fn runtime_store_verifies_sha_soname_sdk_completeness_and_gc() {
         host_triple: TargetTriple::host(),
         target_triple: TargetTriple::host(),
         abi_hash: abi_hash.clone(),
-        bundle_sha256: bundle_sha.clone(),
+        bundle_sha256: bundle_sha,
         rustc_version: "rustc 1.98.1".to_owned(),
         std_soname: "libstd-test.so".to_owned(),
         sdk_soname: Some("libcordis_sdk_test.so".to_owned()),
@@ -433,7 +432,7 @@ fn runtime_store_verifies_sha_soname_sdk_completeness_and_gc() {
 
     // GC preserves referenced entry and removes unreferenced entry.
     let mut keep = HashSet::new();
-    keep.insert(bundle_sha.as_hex().to_owned());
+    keep.insert(bundle_sha.to_hex());
     let report = store.gc(&keep).unwrap();
     assert_eq!(report.preserved.len(), 1);
     assert!(report.removed.is_empty());
@@ -781,7 +780,7 @@ fn runtime_store_gc_does_not_traverse_or_delete_symlinked_abi_dir() {
     let abi_regular = rt_dir.parent().unwrap().join("non_dir_sentinel");
     fs::write(&top_regular, b"sentinel").unwrap();
     fs::write(&abi_regular, b"sentinel").unwrap();
-    let keep_refs = std::collections::HashSet::from([deps.bundle_sha256.as_hex().to_owned()]);
+    let keep_refs = std::collections::HashSet::from([deps.bundle_sha256.to_hex()]);
     let gc_keep = store
         .gc(&keep_refs)
         .expect("gc skips non-directory regular files");

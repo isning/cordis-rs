@@ -42,7 +42,7 @@ done
 
 harness_stream_body=$(sed -n \
   '/^async fn run_harness_stream_shutdown/,/^#\[tokio::test/p' \
-  crates/cordis-wasm-prototype/tests/portable_wasm.rs)
+  crates/cordis-executor/tests/wasm_runtime_suite/wasm_sdk_dual_build.rs)
 grep -Fq 'wait_for_portable_stream_waiters(1, 0)' <<<"$harness_stream_body"
 if grep -Fq 'tokio::task::yield_now' <<<"$harness_stream_body" \
   || grep -Fq 'while snapshot' <<<"$harness_stream_body"; then
@@ -50,7 +50,7 @@ if grep -Fq 'tokio::task::yield_now' <<<"$harness_stream_body" \
   exit 1
 fi
 
-matrix_inventory=$(cargo test --locked -p cordis-wasm-prototype --features test-support \
+matrix_inventory=$(cargo test --locked -p cordis-executor --features experimental-foreign \
   --test portable_wasm -- --list)
 for name in \
   harness_shutdown_joins_zero_credit_sender \
@@ -76,11 +76,11 @@ cargo test --locked -p cordis-core --lib --features 'internal-api experimental-f
 cargo test --locked -p cordis-core --lib --features 'internal-api experimental-foreign' \
   fiber::era::tests::failed_successor_joins_pending_domain_retirement_before_returning -- --exact
 cargo test --locked -p cordis-loader --test shutdown -- --test-threads=1
-cargo test --locked -p cordis-wasm-prototype --features test-support --test portable_wasm \
+cargo test --locked -p cordis-executor --features experimental-foreign --test portable_wasm \
   harness_shutdown_joins_zero_credit_sender -- --exact
-cargo test --locked -p cordis-wasm-prototype --features test-support --test portable_wasm \
+cargo test --locked -p cordis-executor --features experimental-foreign --test portable_wasm \
   harness_shutdown_joins_pending_source_control_receive_after_zero_credit_checkpoint -- --exact
-cargo test --locked -p cordis-wasm-prototype --features test-support --test portable_wasm \
+cargo test --locked -p cordis-executor --features experimental-foreign --test portable_wasm \
   one_catalog_load_plan_owns_all_nine_generated_capability_cells -- --exact
 cargo test --locked -p cordis-js-exact-prototype --features test-support \
   --test t129_v8_park_lifecycle \

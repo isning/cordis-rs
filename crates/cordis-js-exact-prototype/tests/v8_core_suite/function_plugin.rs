@@ -14,7 +14,10 @@ fn domain() -> V8CompatibilityDomainId {
 }
 
 fn oracle() -> Value {
-    serde_json::from_str(include_str!("../../artifacts/official-function-plugin.json")).unwrap()
+    serde_json::from_str(include_str!(
+        "../../artifacts/official-function-plugin.json"
+    ))
+    .unwrap()
 }
 
 fn prepared(executor: &Arc<V8ActorExecutor>, config: V8GuestConfig, name: &str) -> PreparedPlugin {

@@ -3,6 +3,8 @@
 //! epoch interruption invariant tests for `WasmtimeExecutor`.
 
 use crate::harness;
+#[path = "wasm_hibernation_and_rehydrate_invariants_parts/component_dedup_and_rehydrate.rs"]
+mod component_dedup_and_rehydrate;
 #[path = "wasm_hibernation_and_rehydrate_invariants_parts/hibernation_and_singleflight.rs"]
 mod hibernation_and_singleflight;
 
@@ -69,6 +71,7 @@ impl ForeignInstance for HostBridgeInstance {
         })
     }
     fn close(self) -> cordis_executor::ExecutorFuture<'static, Result<(), Self::Error>> {
+        *self.slot.lock() = None;
         Box::pin(async { Ok(()) })
     }
 }
@@ -92,6 +95,56 @@ impl PluginExecutor for HostBridgeExecutor {
     }
 }
 
+pub(crate) async fn capture_unbound_foreign_context(
+    root: &CoreContext,
+) -> (cordis_core::FiberHandle, ForeignContext) {
+    struct UnboundBridge;
+    struct UnboundInst(Arc<Mutex<Option<ForeignContext>>>);
+    impl ForeignInstance for UnboundInst {
+        type Error = std::convert::Infallible;
+        fn activate<'a>(
+            &'a mut self,
+            context: ForeignContext,
+        ) -> cordis_executor::ExecutorFuture<'a, Result<(), Self::Error>> {
+            let slot = Arc::clone(&self.0);
+            Box::pin(async move {
+                *slot.lock() = Some(context);
+                Ok(())
+            })
+        }
+        fn close(self) -> cordis_executor::ExecutorFuture<'static, Result<(), Self::Error>> {
+            *self.0.lock() = None;
+            Box::pin(async { Ok(()) })
+        }
+    }
+    impl PluginExecutor for UnboundBridge {
+        type Config = CaptureContextDef;
+        type Definition = CaptureContextDef;
+        type Instance = UnboundInst;
+        type Error = std::convert::Infallible;
+        fn prepare(&self, config: Self::Config) -> Result<Self::Definition, Self::Error> {
+            Ok(config)
+        }
+        fn instantiate<'a>(
+            &'a self,
+            definition: Self::Definition,
+        ) -> cordis_executor::ExecutorFuture<'a, Result<Self::Instance, Self::Error>> {
+            Box::pin(async move { Ok(UnboundInst(definition.0)) })
+        }
+    }
+    let slot = Arc::new(Mutex::new(None));
+    let plugin = ForeignPlugin::new("e4-unbound-bridge", Arc::new(UnboundBridge));
+    let input = plugin
+        .prepare(CaptureContextDef(Arc::clone(&slot)))
+        .unwrap();
+    let fiber = root
+        .spawn(PreparedPlugin::from_input(plugin, input))
+        .await
+        .expect("spawn unbound bridge");
+    let ctx = slot.lock().take().expect("captured unbound ForeignContext");
+    (fiber, ctx)
+}
+
 async fn capture_foreign_context(root: &CoreContext) -> (cordis_core::FiberHandle, ForeignContext) {
     let slot = Arc::new(Mutex::new(None));
     let plugin = ForeignPlugin::new("e4-host-bridge", Arc::new(HostBridgeExecutor));
@@ -100,7 +153,7 @@ async fn capture_foreign_context(root: &CoreContext) -> (cordis_core::FiberHandl
         .unwrap();
     let prepared = PreparedPlugin::from_input(plugin, input);
     let fiber = root.spawn(prepared).await.expect("spawn host bridge");
-    let ctx = slot.lock().clone().expect("captured ForeignContext");
+    let ctx = slot.lock().take().expect("captured ForeignContext");
     (fiber, ctx)
 }
 
@@ -557,7 +610,7 @@ async fn cwasm_disk_cache_rejects_insecure_permissions_and_reloads_valid_entries
     );
     assert_eq!(exec_b.cwasm_cache_rejections(), 0);
     // Verify the deserialized component actually executes its service cleanly.
-    let (_bridge_fiber, host_ctx) = capture_foreign_context(&root).await;
+    let (bridge_fiber, host_ctx) = capture_foreign_context(&root).await;
     let contract = PortableContract::new(
         "cordis.portable",
         "codec-v1",
@@ -580,6 +633,7 @@ async fn cwasm_disk_cache_rejects_insecure_permissions_and_reloads_valid_entries
     assert_eq!(reply, vec![0, 1]);
     handle.dispose().await.expect("dispose reloaded plugin");
     assert_eq!(exec_b.live_store_count(), 0);
+    bridge_fiber.dispose().await.expect("dispose bridge fiber");
 
     // 3. Relaxing file permissions on the cached `.cwasm` file must cause Engine C
     //    to reject deserialization and safely fall back to fresh compilation.
@@ -600,188 +654,4 @@ async fn cwasm_disk_cache_rejects_insecure_permissions_and_reloads_valid_entries
     }
 }
 
-async fn content_hash_weak_dedup_shares_compiled_component_and_releases_on_drop() {
-    let executor = WasmtimeExecutor::new().expect("create executor");
-    let bytes: Arc<[u8]> = Arc::from(build_stateful_wit_component("wasm.ded1", true));
-
-    assert_eq!(executor.cached_component_count(), 0);
-
-    let comp1 = executor
-        .get_or_compile_component(Arc::clone(&bytes))
-        .await
-        .expect("first compile");
-    assert_eq!(executor.cached_component_count(), 1);
-
-    let comp2 = executor
-        .get_or_compile_component(Arc::clone(&bytes))
-        .await
-        .expect("second compile should hit Weak<Component> dedup cache");
-    assert!(
-        Arc::ptr_eq(&comp1, &comp2),
-        "identical Wasm bytes must share one compiled Arc<Component>"
-    );
-    assert_eq!(executor.cached_component_count(), 1);
-
-    drop(comp1);
-    assert_eq!(
-        executor.cached_component_count(),
-        1,
-        "component must remain cached while one Arc<Component> is still alive"
-    );
-
-    drop(comp2);
-    assert_eq!(
-        executor.cached_component_count(),
-        0,
-        "Weak<Component> dedup entry must release once all instances drop"
-    );
-}
-
-async fn opt_in_hibernation_and_rehydrate_preserves_host_bindings_while_protecting_stateful_plugins()
- {
-    let executor = WasmtimeExecutor::new().expect("create executor");
-    let root = CoreContext::new();
-
-    // 1. Opt-in hibernatable plugin WITH WIT `rehydrate()` export.
-    let hib_bytes = build_stateful_wit_component("wasm.hib1", true);
-    let hib_def =
-        WasmComponentDefinition::from_bytes("e4.hibernatable", "e4.hibernatable", hib_bytes)
-            .expect("valid hibernatable def")
-            .with_authority(standard_test_authority("e4.hibernatable", &[]))
-            .with_hibernatable(true);
-
-    // 2. Non-hibernatable stateful plugin (default `hibernatable = false`).
-    let stateful_bytes = build_stateful_wit_component("wasm.stf1", true);
-    let stateful_def =
-        WasmComponentDefinition::from_bytes("e4.stateful", "e4.stateful", stateful_bytes)
-            .expect("valid stateful def")
-            .with_authority(standard_test_authority("e4.stateful", &[]));
-
-    // 3. Plugin missing mandatory WIT 0.4.0 `rehydrate()` export MUST fail closed at instantiate time.
-    let no_rehydrate_bytes = build_stateful_wit_component("wasm.nrh1", false);
-    let no_rehydrate_def = WasmComponentDefinition::from_bytes(
-        "e4.no-rehydrate",
-        "e4.no-rehydrate",
-        no_rehydrate_bytes,
-    )
-    .expect("valid no-rehydrate def")
-    .with_authority(standard_test_authority("e4.no-rehydrate", &[]))
-    .with_hibernatable(true);
-
-    let hib_handle = root
-        .spawn(executor.prepare_plugin(hib_def).expect("prepare hib"))
-        .await
-        .expect("spawn hib");
-    let stateful_handle = root
-        .spawn(
-            executor
-                .prepare_plugin(stateful_def)
-                .expect("prepare stateful"),
-        )
-        .await
-        .expect("spawn stateful");
-    let missing_rehydrate_err = root
-        .spawn(
-            executor
-                .prepare_plugin(no_rehydrate_def)
-                .expect("prepare no_rehydrate"),
-        )
-        .await
-        .expect_err("component missing mandatory WIT 0.4.0 rehydrate export must fail closed at instantiate time");
-    assert!(
-        missing_rehydrate_err.to_string().contains("rehydrate")
-            || missing_rehydrate_err.to_string().contains("instantiate")
-            || missing_rehydrate_err.to_string().contains("trapped"),
-        "expected instantiate-time trap for missing rehydrate, got: {missing_rehydrate_err}"
-    );
-
-    assert_eq!(executor.live_store_count(), 2);
-    assert_eq!(executor.hibernated_plugin_count(), 0);
-
-    let (_bridge_fiber, host_ctx) = capture_foreign_context(&root).await;
-    let hib_contract = PortableContract::new(
-        "cordis.portable",
-        "codec-v1",
-        "wasm.hib1",
-        "1.0.0",
-        [0u8; 32],
-    )
-    .expect("valid contract");
-    let stf_contract = PortableContract::new(
-        "cordis.portable",
-        "codec-v1",
-        "wasm.stf1",
-        "1.0.0",
-        [0u8; 32],
-    )
-    .expect("valid contract");
-    let hib_svc = bind_codec_service(
-        &host_ctx,
-        &ServiceName::new("wasm.hib1"),
-        &hib_contract,
-        &CodecSet::new([CodecId::Json]),
-    )
-    .expect("bind hibernatable service");
-    let stateful_svc = bind_codec_service(
-        &host_ctx,
-        &ServiceName::new("wasm.stf1"),
-        &stf_contract,
-        &CodecSet::new([CodecId::Json]),
-    )
-    .expect("bind stateful service");
-
-    // Pre-hibernation calls: both are freshly activated (`rehydrated = 0`, `calls = 1`).
-    assert_eq!(
-        hib_svc.call("ping", b"{}".to_vec()).await.unwrap(),
-        vec![0, 1]
-    );
-    assert_eq!(
-        stateful_svc.call("ping", b"{}".to_vec()).await.unwrap(),
-        vec![0, 1]
-    );
-
-    // Trigger idle hibernation: ONLY the opt-in plugin (`hibernatable = true`) is evicted.
-    let evicted = executor.hibernate_idle_plugins(Duration::ZERO).await;
-    assert_eq!(
-        evicted, 1,
-        "only plugins with hibernatable=true may be hibernated"
-    );
-    assert_eq!(executor.live_store_count(), 1);
-    assert_eq!(executor.hibernated_plugin_count(), 1);
-
-    // Non-hibernatable stateful plugin kept its in-memory state.
-    assert_eq!(
-        stateful_svc.call("ping", b"{}".to_vec()).await.unwrap(),
-        vec![0, 2],
-        "non-hibernatable stateful plugin must NEVER be evicted"
-    );
-
-    // Invoking the hibernated plugin's existing host service binding wakes it via `rehydrate()`.
-    assert_eq!(
-        hib_svc.call("ping", b"{}".to_vec()).await.unwrap(),
-        vec![1, 1],
-        "waking hibernated plugin must invoke rehydrate() and preserve host service bindings"
-    );
-    assert_eq!(executor.live_store_count(), 2);
-    assert_eq!(executor.hibernated_plugin_count(), 0);
-
-    // Subsequent call runs against the now-live rehydrated Store.
-    assert_eq!(
-        hib_svc.call("ping", b"{}".to_vec()).await.unwrap(),
-        vec![1, 2]
-    );
-
-    // Second hibernate -> wake cycle works cleanly as well.
-    assert_eq!(executor.hibernate_idle_plugins(Duration::ZERO).await, 1);
-    assert_eq!(executor.live_store_count(), 1);
-    assert_eq!(
-        hib_svc.call("ping", b"{}".to_vec()).await.unwrap(),
-        vec![1, 1]
-    );
-
-    hib_handle.dispose().await.expect("dispose hib");
-    stateful_handle.dispose().await.expect("dispose stateful");
-    assert_eq!(executor.live_store_count(), 0);
-    assert_eq!(executor.hibernated_plugin_count(), 0);
-}
 }

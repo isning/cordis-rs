@@ -207,12 +207,11 @@ fn save_lockfile_atomic(path: &Path, lockfile: &PermissionLockfile) -> Result<()
         .map_err(|e| format!("failed to persist lockfile '{}': {e}", path.display()))
 }
 
-fn artifact_digest_for_lock(loaded: &LoadedInput) -> String {
+fn artifact_digest_for_lock(loaded: &LoadedInput) -> Option<cordis_bundle::Sha256Digest> {
     loaded
         .bundle
         .as_ref()
         .and_then(cordis_bundle::BundleManifest::primary_digest)
-        .map_or_else(|| loaded.manifest.version.clone(), |d| d.to_string())
 }
 
 fn run_diff_core(opts: &PermsArgs) -> Result<ExitCode, String> {

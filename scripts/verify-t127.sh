@@ -14,7 +14,7 @@ verify_tests() {
   cd "$repo_root"
   cargo test --locked -p cordis-js-exact-prototype --features test-support \
     --test portable_event_v8
-  cargo test --locked -p cordis-wasm-prototype --features test-support \
+  cargo test --locked -p cordis-executor --features experimental-foreign \
     --test portable_event_wasm \
     --test portable_event_matrix_t106 -- --test-threads=1
 }
@@ -22,12 +22,12 @@ verify_tests() {
 verify_report() {
   cd "$repo_root"
   node scripts/verify-t127-structured.mjs
-  rg -F 'own<listener-registration>' crates/cordis-wasm-prototype/wit/world.wit
+  rg -F 'own<listener-registration>' crates/cordis-plugin-abi/wit/cordis-plugin.wit
   rg -F 'resume_invocation' crates/cordis-executor/src/foreign.rs
   rg -F 'v8_listener_control_is_stale_after_restart_and_replacement_is_distinct_and_usable' \
     crates/cordis-js-exact-prototype/tests/portable_event_v8.rs
   rg -F 'wasm_listener_capability_removes_exact_occurrence_and_repeated_remove_is_typed' \
-    crates/cordis-wasm-prototype/tests/portable_event_wasm.rs
+    crates/cordis-executor/tests/wasm_runtime_suite/wasm_component_executor.rs
 }
 
 case "$stage" in

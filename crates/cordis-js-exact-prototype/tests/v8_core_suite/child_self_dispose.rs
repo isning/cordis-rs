@@ -14,7 +14,9 @@ fn domain() -> V8CompatibilityDomainId {
 }
 
 fn oracle() -> Value {
-    serde_json::from_str(include_str!("../../artifacts/official-child-self-dispose.json"))
+    serde_json::from_str(include_str!(
+        "../../artifacts/official-child-self-dispose.json"
+    ))
     .unwrap()
 }
 

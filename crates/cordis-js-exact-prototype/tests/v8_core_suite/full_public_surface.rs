@@ -3,7 +3,6 @@
 
 use crate::harness::{self, cordis_test};
 use cordis_js_exact_prototype::{probe_live_root_resource_ledger, run_r5_public_scenario};
-use cordis_package::Sha256Digest;
 use serde_json::Value;
 
 const PINNED_FILES: &[(&str, &str)] = &[
@@ -99,7 +98,7 @@ cordis_test! {
     for &(path, expected) in PINNED_FILES {
         let bytes = std::fs::read(fixture_root.join(path)).expect("pinned R5 fixture bytes");
         assert_eq!(
-            Sha256Digest::of(&bytes).to_hex(),
+            cordis_package::sha256_of(&bytes).to_hex(),
             expected,
             "fixture drift: {path}"
         );

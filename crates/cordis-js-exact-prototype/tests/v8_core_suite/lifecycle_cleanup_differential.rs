@@ -14,7 +14,10 @@ fn domain() -> V8CompatibilityDomainId {
 }
 
 fn oracle() -> Value {
-    serde_json::from_str(include_str!("../../artifacts/official-lifecycle-cleanup.json")).unwrap()
+    serde_json::from_str(include_str!(
+        "../../artifacts/official-lifecycle-cleanup.json"
+    ))
+    .unwrap()
 }
 
 cordis_test! {
