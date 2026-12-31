@@ -1,4 +1,5 @@
-//! Immutable staging for native dynamic libraries loaded via `libloading`.
+//! Immutable staging and unified RAII dynamic-library handle for native
+//! executors (`StabbyExecutor` and `CAbiExecutor`).
 //!
 //! Loading a caller-supplied `.so`/`.dylib`/`.dll` path directly exposes the
 //! process to two hazards when the caller overwrites or replaces that path
@@ -8,21 +9,21 @@
 //! - Re-calling `dlopen` on the same path can return a cached handle to the
 //!   previous mapping instead of loading the newly written binary.
 //!
-//! Staging copies each library into a unique private temporary directory
-//! (`0o700` on Unix) using atomic `create_new(true)` (without redundant
-//! temporary-file `fsync` / `sync_all()`) and returns a rollback-safe
-//! `Arc<StagedFileLease>` that deletes the staged file and directory only when
-//! the final `Arc` drops and `retain` was not set.
+//! Staging copies each library (or writes in-memory verified bytes) into a
+//! unique private temporary directory (`0o700` on Unix) using atomic
+//! `create_new(true)` and returns a rollback-safe `Arc<StagedFileLease>` that
+//! deletes the staged file and directory only when the final `Arc` drops and
+//! `retain` was not set.
 
 use std::ffi::OsString;
-use std::fs::{DirBuilder, File, OpenOptions};
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-static STAGE_NONCE: AtomicU64 = AtomicU64::new(0);
+use cordis_bundle::safe_fs::{self, SafeFsError, SymlinkPolicy};
+use cordis_plugin_abi::stabby_v1::ABI_FLAG_SAFE_UNLOAD;
 
 /// Policy controlling how a native dynamic library file is prepared before
 /// `dlopen` / `LoadLibrary`.
@@ -30,19 +31,10 @@ static STAGE_NONCE: AtomicU64 = AtomicU64::new(0);
 pub enum StagePolicy {
     /// Copy the library into a unique private staging directory (`0o700` on
     /// Unix) before loading (default).
-    ///
-    /// Prevents `SIGBUS` on in-place overwrite and avoids OS `dlopen` path
-    /// caching during hot reload of mutable build outputs.
     #[default]
     StageCopy,
     /// Load the library directly from its original immutable path without
     /// creating a temporary staging directory or copying bytes.
-    ///
-    /// Intended for hash-addressed read-only stores (e.g. `RuntimeStore`)
-    /// and read-only system package directories. The source path is
-    /// validated to be a regular, non-symlink, read-only file, and the
-    /// returned [`StagedFileLease`] is marked retained so `Drop` never
-    /// deletes the original file.
     DirectImmutable,
 }
 
@@ -56,48 +48,16 @@ fn non_regular_file_error(source: &Path) -> io::Error {
     )
 }
 
-fn open_regular_source_file(source: &Path) -> io::Result<File> {
-    #[cfg(unix)]
-    let src_file = {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        // Open directly with libc::O_NONBLOCK so FIFOs return immediately without
-        // blocking and there is no pre-open metadata TOCTOU window (AP-41).
-        opts.custom_flags(libc::O_NONBLOCK);
-        opts.open(source)?
-    };
-
-    #[cfg(not(unix))]
-    let src_file = {
-        // Check metadata before opening so non-regular files cannot block
-        // `File::open`, and missing files / broken symlinks surface `NotFound`.
-        if !std::fs::metadata(source)?.is_file() {
-            return Err(non_regular_file_error(source));
-        }
-        File::open(source)?
-    };
-
-    if !src_file.metadata()?.is_file() {
-        return Err(non_regular_file_error(source));
+fn safe_fs_to_io(err: SafeFsError) -> io::Error {
+    match err {
+        SafeFsError::Io { source, .. } => source,
+        SafeFsError::NotRegularFile { path } => non_regular_file_error(&path),
+        other => io::Error::new(io::ErrorKind::InvalidInput, other.to_string()),
     }
-    Ok(src_file)
 }
 
 /// Shared, rollback-safe lease over a uniquely staged dynamic library file
 /// (and optional private staging directory).
-///
-/// Held jointly by `HotReloadController` (in its active slot and rollback
-/// scope) and `StabbyLoadedLibrary`:
-/// - If a reload fails before commit, dropping the failed generation's lease
-///   deletes the temporary staged file cleanly while the active generation's
-///   lease keeps the live file intact for rollback.
-/// - On commit under `UnloadOnDrop` (`ABI_FLAG_SAFE_UNLOAD`), once `dlclose`
-///   completes and the final `Arc<StagedFileLease>` drops, `Drop` removes
-///   `path` (and `dir_to_remove` via `remove_dir_all` if set).
-/// - Under `RetainMapping`, `StabbyLoadedLibrary` calls [`Self::retain_on_drop`]
-///   so the still-mapped backing file is never unlinked.
 #[derive(Debug)]
 pub struct StagedFileLease {
     path: PathBuf,
@@ -150,62 +110,6 @@ impl Drop for StagedFileLease {
     }
 }
 
-/// Guard owning a uniquely staged copy of a dynamic library and its private
-/// parent directory via [`StagedFileLease`].
-///
-/// Unless [`Self::retain_on_drop`] is called (for `RetainMapping` loads where
-/// the OS mapping intentionally stays alive for process lifetime), dropping
-/// this guard removes the staged file and its private staging directory.
-/// Callers MUST ensure the corresponding `libloading::Library` is dropped
-/// before this guard is dropped.
-#[allow(dead_code)]
-pub(crate) struct StagedLibrary {
-    lease: Arc<StagedFileLease>,
-}
-
-#[allow(dead_code)]
-impl StagedLibrary {
-    /// Path to the immutable staged copy passed to `libloading::Library::new`.
-    pub(crate) fn path(&self) -> &Path {
-        self.lease.path()
-    }
-
-    /// Retain the staged file on disk when this guard drops so a leaked
-    /// `RetainMapping` library never loses its backing file.
-    pub(crate) fn retain_on_drop(&mut self) {
-        self.lease.retain_on_drop();
-    }
-
-}
-
-/// Validates that `source` refers to an existing regular file and copies it
-/// into a freshly created private staging directory (`0o700` on Unix) with an
-/// atomic `create_new(true)` file creation (no redundant temporary `sync_all`).
-#[allow(dead_code)]
-pub(crate) fn stage_dynamic_library(source: &Path) -> io::Result<StagedLibrary> {
-    let lease = stage_dynamic_library_lease(source)?;
-    Ok(StagedLibrary { lease })
-}
-
-/// Prepares a dynamic library file according to `policy` and returns a shared
-/// [`Arc<StagedFileLease>`].
-///
-/// - [`StagePolicy::StageCopy`]: copies `source` into a private temporary
-///   staging directory (`0o700` on Unix).
-/// - [`StagePolicy::DirectImmutable`]: validates that `source` is a regular,
-///   non-symlink, read-only file and returns a retained lease pointing
-///   directly at `source` without creating any staging directory or copying
-///   bytes.
-pub(crate) fn stage_dynamic_library_lease_with_policy(
-    source: &Path,
-    policy: StagePolicy,
-) -> io::Result<Arc<StagedFileLease>> {
-    match policy {
-        StagePolicy::StageCopy => stage_dynamic_library_lease(source),
-        StagePolicy::DirectImmutable => direct_immutable_library_lease(source),
-    }
-}
-
 fn check_readonly_metadata(source: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
     if !meta.is_file() {
         return Err(non_regular_file_error(source));
@@ -241,8 +145,6 @@ fn check_readonly_metadata(source: &Path, meta: &std::fs::Metadata) -> io::Resul
 }
 
 fn direct_immutable_library_lease(source: &Path) -> io::Result<Arc<StagedFileLease>> {
-    // Always resolve relative paths to an absolute path so `dlopen`/`LoadLibrary`
-    // never treats a bare filename as a system library search name.
     let resolved = if source.is_absolute() {
         source.to_path_buf()
     } else {
@@ -261,20 +163,8 @@ fn direct_immutable_library_lease(source: &Path) -> io::Result<Arc<StagedFileLea
     }
     check_readonly_metadata(source, &sym_meta)?;
 
-    // Open with `O_NOFOLLOW | O_NONBLOCK` on Unix and re-verify metadata +
-    // device/inode identity on the descriptor so symlinks, FIFOs, or
-    // concurrently replaced files are rejected without blocking before `dlopen`.
-    #[cfg(unix)]
-    let src_file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(source)?
-    };
-    #[cfg(not(unix))]
-    let src_file = open_regular_source_file(source)?;
-
+    let src_file =
+        safe_fs::open_regular_file(source, SymlinkPolicy::NoFollow).map_err(safe_fs_to_io)?;
     let fd_meta = src_file.metadata()?;
     check_readonly_metadata(source, &fd_meta)?;
     #[cfg(unix)]
@@ -293,51 +183,16 @@ fn direct_immutable_library_lease(source: &Path) -> io::Result<Arc<StagedFileLea
     drop(src_file);
 
     let lease = StagedFileLease::new(source.to_path_buf(), None);
-    // Never unlink or delete the caller's immutable original file on drop.
     lease.retain_on_drop();
     Ok(lease)
 }
 
-/// Validates that `source` refers to an existing regular file and copies it
-/// into a freshly created private staging directory (`0o700` on Unix),
-/// returning a shared [`Arc<StagedFileLease>`].
-pub(crate) fn stage_dynamic_library_lease(source: &Path) -> io::Result<Arc<StagedFileLease>> {
-    let mut src_file = open_regular_source_file(source)?;
-
-    let pid = std::process::id();
-    let time_part = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let base_tmp = std::env::temp_dir();
-
-    let mut stage_dir = None;
-    for _ in 0..64 {
-        let seq = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
-        let nonce = time_part.wrapping_add(seq);
-        let candidate = base_tmp.join(format!("cordis-exec-stage-{pid}-{nonce:016x}"));
-        let mut builder = DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match builder.create(&candidate) {
-            Ok(()) => {
-                stage_dir = Some(candidate);
-                break;
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-
-    let stage_dir = stage_dir.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "failed to allocate unique staging directory for dynamic library",
-        )
-    })?;
+fn stage_copy_library_lease(source: &Path) -> io::Result<Arc<StagedFileLease>> {
+    let mut src_file =
+        safe_fs::open_regular_file(source, SymlinkPolicy::Follow).map_err(safe_fs_to_io)?;
+    let stage_dir =
+        safe_fs::create_private_temp_dir(&format!("cordis-exec-stage-{}-", std::process::id()))?
+            .keep();
 
     let file_name = source
         .file_name()
@@ -346,8 +201,6 @@ pub(crate) fn stage_dynamic_library_lease(source: &Path) -> io::Result<Arc<Stage
         .unwrap_or_else(|| OsString::from(format!("plugin{}", std::env::consts::DLL_SUFFIX)));
     let staged_path = stage_dir.join(file_name);
 
-    // Construct the lease before opening/copying so any error below cleans up
-    // the partially created file and private directory automatically.
     let lease = StagedFileLease::new(staged_path, Some(stage_dir));
 
     let mut open_opts = OpenOptions::new();
@@ -371,6 +224,78 @@ pub(crate) fn stage_dynamic_library_lease(source: &Path) -> io::Result<Arc<Stage
     Ok(lease)
 }
 
+/// Prepares a dynamic library file according to `policy` and returns a shared
+/// [`Arc<StagedFileLease>`].
+pub fn stage_dynamic_library_lease(
+    source: &Path,
+    policy: StagePolicy,
+) -> io::Result<Arc<StagedFileLease>> {
+    match policy {
+        StagePolicy::StageCopy => stage_copy_library_lease(source),
+        StagePolicy::DirectImmutable => direct_immutable_library_lease(source),
+    }
+}
+
+/// Stages in-memory verified shared-library bytes directly into a freshly
+/// created private read-only (`0o500` on Unix) temporary file governed by an
+/// [`Arc<StagedFileLease>`].
+pub fn stage_dynamic_library_bytes_lease(
+    verified_bytes: &[u8],
+    file_stem: &str,
+) -> io::Result<Arc<StagedFileLease>> {
+    let sanitized: String = file_stem
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stem = if sanitized.is_empty() {
+        "plugin"
+    } else {
+        sanitized.as_str()
+    };
+    let stage_dir =
+        safe_fs::create_private_temp_dir(&format!("cordis-exec-bytes-{}-", std::process::id()))?
+            .keep();
+    let file_name = format!(
+        "{}{}{}",
+        std::env::consts::DLL_PREFIX,
+        stem,
+        std::env::consts::DLL_SUFFIX
+    );
+    let staged_path = stage_dir.join(file_name);
+    let lease = StagedFileLease::new(staged_path, Some(stage_dir));
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o700);
+    }
+    let mut dst_file = open_opts.open(lease.path())?;
+    dst_file.write_all(verified_bytes)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        dst_file.set_permissions(std::fs::Permissions::from_mode(0o500))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = dst_file.metadata()?.permissions();
+        perms.set_readonly(true);
+        dst_file.set_permissions(perms)?;
+    }
+
+    drop(dst_file);
+    Ok(lease)
+}
+
 /// Policy governing whether a loaded native dynamic library (`dlopen` /
 /// `LoadLibrary`) is unloaded on drop or intentionally retained in process
 /// memory (`AP-38`).
@@ -385,31 +310,63 @@ pub enum NativeUnloadPolicy {
     UnloadOnDrop,
 }
 
-/// Shared staging and `dlopen` helper for native executors (`StabbyExecutor`
-/// and `CAbiExecutor`, `AP-38`).
-pub(crate) struct NativeLibraryLoader;
+impl NativeUnloadPolicy {
+    /// Computes the effective unload policy for a plugin reporting
+    /// `descriptor_flags`: [`Self::UnloadOnDrop`] takes effect only when both
+    /// requested by the caller AND [`ABI_FLAG_SAFE_UNLOAD`] is set.
+    #[must_use]
+    pub const fn effective_for_flags(self, descriptor_flags: u32) -> Self {
+        match self {
+            Self::UnloadOnDrop if (descriptor_flags & ABI_FLAG_SAFE_UNLOAD) != 0 => {
+                Self::UnloadOnDrop
+            }
+            _ => Self::RetainMapping,
+        }
+    }
+}
 
-impl NativeLibraryLoader {
-    /// Stages `source` according to `stage_policy`, sets up optional macOS
-    /// runtime symlinks, and loads the dynamic library with OS-appropriate
-    /// flags (`RTLD_NOW | RTLD_LOCAL` on Linux).
-    pub(crate) fn load(
+/// Unified RAII handle owning a `dlopen`ed [`libloading::Library`], its
+/// [`StagedFileLease`], optional [`crate::runtime_store::PreloadedRuntime`],
+/// and [`NativeUnloadPolicy`].
+///
+/// Field drop order + [`Drop`] guarantee `dlclose` runs *before* the staged
+/// file lease or preloaded shared runtime can be released, and
+/// [`NativeUnloadPolicy::RetainMapping`] retains both the OS mapping and its
+/// backing file + preloaded runtime for process lifetime.
+pub(crate) struct LoadedNativeLibraryHandle {
+    library: Option<libloading::Library>,
+    lease: Arc<StagedFileLease>,
+    preloaded_runtime: Option<Arc<crate::runtime_store::PreloadedRuntime>>,
+    unload_policy: NativeUnloadPolicy,
+}
+
+impl LoadedNativeLibraryHandle {
+    /// Stages `source` according to `stage_policy` and opens the native library.
+    pub(crate) fn load_from_path(
         source: &Path,
         stage_policy: StagePolicy,
-        preloaded_runtime: Option<&Arc<crate::runtime_store::PreloadedRuntime>>,
-    ) -> io::Result<(libloading::Library, Arc<StagedFileLease>)> {
-        let lease = stage_dynamic_library_lease_with_policy(source, stage_policy)?;
+        unload_policy: NativeUnloadPolicy,
+        preloaded_runtime: Option<Arc<crate::runtime_store::PreloadedRuntime>>,
+    ) -> io::Result<Self> {
+        let lease = stage_dynamic_library_lease(source, stage_policy)?;
+        Self::load_from_lease(lease, unload_policy, preloaded_runtime)
+    }
 
+    /// Opens an already-staged [`StagedFileLease`] with OS-appropriate `dlopen`
+    /// flags (`RTLD_NOW | RTLD_LOCAL` on Linux).
+    pub(crate) fn load_from_lease(
+        lease: Arc<StagedFileLease>,
+        unload_policy: NativeUnloadPolicy,
+        preloaded_runtime: Option<Arc<crate::runtime_store::PreloadedRuntime>>,
+    ) -> io::Result<Self> {
         #[cfg(target_os = "macos")]
-        if let Some(runtime) = preloaded_runtime
+        if let Some(ref runtime) = preloaded_runtime
             && let Some(stage_dir) = lease.dir_to_remove()
         {
             runtime
                 .stage_macos_symlinks(stage_dir)
                 .map_err(|err| io::Error::other(err.to_string()))?;
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let _ = preloaded_runtime;
 
         let load_path = lease.path();
         #[cfg(target_os = "linux")]
@@ -423,13 +380,11 @@ impl NativeLibraryLoader {
         #[cfg(target_os = "windows")]
         let library: libloading::Library = {
             if preloaded_runtime.is_some() {
-                // LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
                 const FLAGS: u32 = 0x0000_0400 | 0x0000_1000;
                 // SAFETY: `load_path` is a validated staged or immutable library file.
-                let win_lib = unsafe {
-                    libloading::os::windows::Library::load_with_flags(load_path, FLAGS)
-                }
-                .map_err(|err| io::Error::other(err.to_string()))?;
+                let win_lib =
+                    unsafe { libloading::os::windows::Library::load_with_flags(load_path, FLAGS) }
+                        .map_err(|err| io::Error::other(err.to_string()))?;
                 win_lib.into()
             } else {
                 // SAFETY: `load_path` is a validated staged or immutable library file.
@@ -444,114 +399,66 @@ impl NativeLibraryLoader {
                 .map_err(|err| io::Error::other(err.to_string()))?
         };
 
-        Ok((library, lease))
+        Ok(Self {
+            library: Some(library),
+            lease,
+            preloaded_runtime,
+            unload_policy,
+        })
     }
 
-    /// Finalizes library teardown according to `unload_policy`: under
-    /// [`NativeUnloadPolicy::RetainMapping`], retains the staged file and leaks
-    /// the OS mapping intentionally; under [`NativeUnloadPolicy::UnloadOnDrop`],
-    /// drops `library` first so `dlclose` completes before `lease` removes the
-    /// staged file.
-    pub(crate) fn finalize_drop(
-        library: Option<libloading::Library>,
-        lease: &Arc<StagedFileLease>,
-        unload_policy: NativeUnloadPolicy,
-    ) {
-        if let Some(lib) = library {
-            match unload_policy {
+    /// Borrows the underlying `libloading::Library`.
+    #[inline]
+    pub(crate) fn library(&self) -> &libloading::Library {
+        self.library
+            .as_ref()
+            .expect("LoadedNativeLibraryHandle library stays Some until Drop")
+    }
+
+    /// Borrows the backing [`StagedFileLease`].
+    #[inline]
+    pub(crate) fn lease(&self) -> &Arc<StagedFileLease> {
+        &self.lease
+    }
+
+    /// Returns the effective [`NativeUnloadPolicy`].
+    #[inline]
+    pub(crate) fn unload_policy(&self) -> NativeUnloadPolicy {
+        self.unload_policy
+    }
+
+    /// Updates the effective [`NativeUnloadPolicy`] (for example after reading
+    /// [`ABI_FLAG_SAFE_UNLOAD`] from a guest descriptor before returning).
+    #[inline]
+    pub(crate) fn set_unload_policy(&mut self, policy: NativeUnloadPolicy) {
+        self.unload_policy = policy;
+    }
+
+    /// Returns the attached [`crate::runtime_store::PreloadedRuntime`], if any.
+    #[inline]
+    pub(crate) fn preloaded_runtime(&self) -> Option<&Arc<crate::runtime_store::PreloadedRuntime>> {
+        self.preloaded_runtime.as_ref()
+    }
+}
+
+impl Drop for LoadedNativeLibraryHandle {
+    fn drop(&mut self) {
+        if let Some(lib) = self.library.take() {
+            match self.unload_policy {
                 NativeUnloadPolicy::RetainMapping => {
-                    lease.retain_on_drop();
+                    self.lease.retain_on_drop();
+                    if let Some(rt) = self.preloaded_runtime.take() {
+                        std::mem::forget(rt);
+                    }
                     std::mem::forget(lib);
                 }
                 NativeUnloadPolicy::UnloadOnDrop => {
+                    // Drop `lib` (`dlclose`) strictly BEFORE `self.lease` or
+                    // `self.preloaded_runtime` drop.
                     drop(lib);
                 }
             }
         }
-    }
-}
-
-/// Generation-scoped handle arena capping retained host-side handles per
-/// plugin (`AP-38`).
-#[allow(dead_code)]
-pub(crate) struct GenerationHandleArena<T> {
-    next_id: AtomicU64,
-    cap: usize,
-    entries: parking_lot::Mutex<std::collections::HashMap<u64, T>>,
-}
-
-#[allow(dead_code)]
-impl<T> GenerationHandleArena<T> {
-    /// Creates an empty arena enforcing `cap` live entries.
-    pub(crate) fn new(cap: usize) -> Self {
-        Self {
-            next_id: AtomicU64::new(1),
-            cap,
-            entries: parking_lot::Mutex::new(std::collections::HashMap::new()),
-        }
-    }
-
-    /// Inserts `value` and returns its unique non-zero handle ID, or `Err(value)`
-    /// if the arena is at capacity.
-    pub(crate) fn insert(&self, value: T) -> Result<u64, T> {
-        let mut map = self.entries.lock();
-        if map.len() >= self.cap {
-            return Err(value);
-        }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        map.insert(id, value);
-        Ok(id)
-    }
-
-    /// Removes and returns the value stored at `id`, if present.
-    pub(crate) fn remove(&self, id: u64) -> Option<T> {
-        self.entries.lock().remove(&id)
-    }
-
-    /// Drains all remaining entries in deterministic handle order.
-    pub(crate) fn drain_all(&self) -> Vec<T> {
-        let mut map = self.entries.lock();
-        map.drain().map(|(_, v)| v).collect()
-    }
-
-    /// Number of currently live entries.
-    pub(crate) fn len(&self) -> usize {
-        self.entries.lock().len()
-    }
-}
-
-/// Type-safe wrapper pinning a loaded native library `Arc<L>` behind a guest
-/// resource `T` so Rust's field drop order guarantees `guest` is always dropped
-/// BEFORE `_library` (`AP-38`).
-#[allow(dead_code)]
-pub(crate) struct LibraryPinnedGuest<L, T> {
-    guest: T,
-    _library: Arc<L>,
-}
-
-#[allow(dead_code)]
-impl<L, T> LibraryPinnedGuest<L, T> {
-    /// Pins `guest` to `library`, ensuring `guest` drops before `library`.
-    pub(crate) fn new(library: Arc<L>, guest: T) -> Self {
-        Self {
-            guest,
-            _library: library,
-        }
-    }
-
-    /// Borrows the pinned guest resource.
-    pub(crate) fn get(&self) -> &T {
-        &self.guest
-    }
-
-    /// Mutably borrows the pinned guest resource.
-    pub(crate) fn get_mut(&mut self) -> &mut T {
-        &mut self.guest
-    }
-
-    /// Borrows the pinning library handle.
-    pub(crate) fn library(&self) -> &Arc<L> {
-        &self._library
     }
 }
 
@@ -560,7 +467,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stages_regular_file_and_cleans_up_on_drop() {
+    fn stages_regular_file_and_bytes_and_cleans_up_on_drop() {
+        #[cfg(not(miri))]
+        let _fd_guard = crate::test_harness::FdLeakGuard::capture(
+            "stages_regular_file_and_bytes_and_cleans_up_on_drop",
+        );
         let dir = tempfile::tempdir().expect("tempdir");
         let src = dir.path().join("libexample.so");
         std::fs::write(&src, b"dummy-elf-bytes").expect("write source");
@@ -568,8 +479,9 @@ mod tests {
         let staged_path;
         let stage_dir;
         {
-            let staged = stage_dynamic_library(&src).expect("stage library");
-            staged_path = staged.path().to_path_buf();
+            let lease =
+                stage_dynamic_library_lease(&src, StagePolicy::StageCopy).expect("stage library");
+            staged_path = lease.path().to_path_buf();
             stage_dir = staged_path.parent().expect("parent dir").to_path_buf();
             assert_ne!(staged_path, src);
             assert_eq!(
@@ -594,13 +506,48 @@ mod tests {
                 assert_eq!(file_mode, 0o500);
             }
         }
+        assert!(!staged_path.exists());
+        assert!(!stage_dir.exists());
 
-        assert!(!staged_path.exists(), "staged file should be cleaned up");
-        assert!(!stage_dir.exists(), "stage dir should be cleaned up");
+        let bytes_path;
+        let bytes_dir;
+        {
+            let bytes_lease = stage_dynamic_library_bytes_lease(b"in-memory-cdylib", "demo.plugin")
+                .expect("stage bytes");
+            bytes_path = bytes_lease.path().to_path_buf();
+            bytes_dir = bytes_lease.dir_to_remove().unwrap().to_path_buf();
+            assert_eq!(
+                std::fs::read(&bytes_path).expect("read staged bytes"),
+                b"in-memory-cdylib"
+            );
+        }
+        assert!(!bytes_path.exists());
+        assert!(!bytes_dir.exists());
     }
 
     #[test]
-    fn retain_on_drop_keeps_staged_file() {
+    fn retain_on_drop_and_effective_unload_flags_matrix() {
+        #[cfg(not(miri))]
+        let _fd_guard = crate::test_harness::FdLeakGuard::capture(
+            "retain_on_drop_and_effective_unload_flags_matrix",
+        );
+        assert_eq!(
+            NativeUnloadPolicy::RetainMapping.effective_for_flags(0),
+            NativeUnloadPolicy::RetainMapping
+        );
+        assert_eq!(
+            NativeUnloadPolicy::RetainMapping.effective_for_flags(ABI_FLAG_SAFE_UNLOAD),
+            NativeUnloadPolicy::RetainMapping
+        );
+        assert_eq!(
+            NativeUnloadPolicy::UnloadOnDrop.effective_for_flags(0),
+            NativeUnloadPolicy::RetainMapping
+        );
+        assert_eq!(
+            NativeUnloadPolicy::UnloadOnDrop.effective_for_flags(ABI_FLAG_SAFE_UNLOAD),
+            NativeUnloadPolicy::UnloadOnDrop
+        );
+
         let dir = tempfile::tempdir().expect("tempdir");
         let src = dir.path().join("libretained.so");
         std::fs::write(&src, b"retained-bytes").expect("write source");
@@ -608,109 +555,131 @@ mod tests {
         let staged_path;
         let stage_dir;
         {
-            let mut staged = stage_dynamic_library(&src).expect("stage library");
-            staged.retain_on_drop();
-            staged_path = staged.path().to_path_buf();
+            let lease =
+                stage_dynamic_library_lease(&src, StagePolicy::StageCopy).expect("stage library");
+            lease.retain_on_drop();
+            staged_path = lease.path().to_path_buf();
             stage_dir = staged_path.parent().expect("parent dir").to_path_buf();
         }
 
-        assert!(staged_path.exists(), "retained staged file must stay on disk");
-        // Clean up after verifying retention behavior in test.
+        assert!(
+            staged_path.exists(),
+            "retained staged file must stay on disk"
+        );
         let _ = std::fs::remove_file(&staged_path);
         let _ = std::fs::remove_dir(&stage_dir);
     }
 
     #[test]
-    fn shared_lease_deletes_only_when_last_arc_drops() {
+    fn concurrent_shared_leases_delete_only_when_final_arc_drops() {
+        #[cfg(not(miri))]
+        let _fd_guard = crate::test_harness::FdLeakGuard::capture(
+            "concurrent_shared_leases_delete_only_when_final_arc_drops",
+        );
         let dir = tempfile::tempdir().expect("tempdir");
         let src = dir.path().join("libshared.so");
         std::fs::write(&src, b"shared-lease-bytes").expect("write source");
 
-        let lease_a = stage_dynamic_library_lease(&src).expect("stage library lease");
-        let lease_b = Arc::clone(&lease_a);
-        let staged_path = lease_a.path().to_path_buf();
+        let lease =
+            stage_dynamic_library_lease(&src, StagePolicy::StageCopy).expect("stage library lease");
+        let staged_path = lease.path().to_path_buf();
         let stage_dir = staged_path.parent().expect("parent dir").to_path_buf();
 
-        drop(lease_a);
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let c = Arc::clone(&lease);
+            let b = Arc::clone(&barrier);
+            let p = staged_path.clone();
+            threads.push(std::thread::spawn(move || {
+                b.wait();
+                assert!(p.exists());
+                drop(c);
+            }));
+        }
+        barrier.wait();
+        for t in threads {
+            t.join().expect("join");
+        }
         assert!(
             staged_path.exists(),
-            "file must remain while second lease clone is alive"
+            "file must remain while anchor lease is still held"
         );
-
-        drop(lease_b);
-        assert!(
-            !staged_path.exists(),
-            "file must be removed once final lease drops"
-        );
-        assert!(
-            !stage_dir.exists(),
-            "stage dir must be removed once final lease drops"
-        );
+        drop(lease);
+        assert!(!staged_path.exists());
+        assert!(!stage_dir.exists());
     }
 
     #[test]
-    fn rejects_directory_and_missing_path() {
+    fn rejects_directory_missing_and_fifo_without_blocking() {
+        #[cfg(not(miri))]
+        let _fd_guard = crate::test_harness::FdLeakGuard::capture(
+            "rejects_directory_missing_and_fifo_without_blocking",
+        );
         let dir = tempfile::tempdir().expect("tempdir");
-        let dir_err = stage_dynamic_library(dir.path())
-            .err()
-            .expect("directory must fail");
+        let dir_err = stage_dynamic_library_lease(dir.path(), StagePolicy::StageCopy)
+            .expect_err("directory must fail");
         assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
 
         let missing = dir.path().join("does_not_exist.so");
-        let missing_err = stage_dynamic_library(&missing)
-            .err()
-            .expect("missing file must fail");
+        let missing_err = stage_dynamic_library_lease(&missing, StagePolicy::StageCopy)
+            .expect_err("missing file must fail");
         assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("libfifo.so");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("spawn mkfifo");
+            assert!(status.success(), "mkfifo must succeed");
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let fifo_for_thread = fifo.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(
+                    stage_dynamic_library_lease(&fifo_for_thread, StagePolicy::StageCopy)
+                        .map(|_| ()),
+                );
+            });
+
+            let result = rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("stage_dynamic_library_lease must not block on FIFO");
+            let err = result.expect_err("FIFO must be rejected");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 
-    #[cfg(unix)]
     #[test]
-    fn rejects_fifo_without_blocking() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let fifo = dir.path().join("libfifo.so");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .expect("spawn mkfifo");
-        assert!(status.success(), "mkfifo must succeed");
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        let fifo_for_thread = fifo.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(stage_dynamic_library(&fifo_for_thread).map(|_| ()));
-        });
-
-        let result = rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("stage_dynamic_library must not block on FIFO");
-        let err = result.expect_err("FIFO must be rejected");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-    }
-
-    #[test]
-    fn direct_immutable_accepts_readonly_regular_file_and_retains_on_drop() {
+    fn direct_immutable_accepts_readonly_regular_file_and_rejects_symlinks() {
+        #[cfg(not(miri))]
+        let _fd_guard = crate::test_harness::FdLeakGuard::capture(
+            "direct_immutable_accepts_readonly_regular_file_and_rejects_symlinks",
+        );
         let dir = tempfile::tempdir().expect("tempdir");
         let src = dir.path().join("libimmutable.so");
         std::fs::write(&src, b"immutable-bytes").expect("write source");
 
-        // Writable file must be rejected before setting read-only permissions.
-        let writable_err =
-            stage_dynamic_library_lease_with_policy(&src, StagePolicy::DirectImmutable)
-                .expect_err("writable file must be rejected under DirectImmutable");
+        let writable_err = stage_dynamic_library_lease(&src, StagePolicy::DirectImmutable)
+            .expect_err("writable file must be rejected under DirectImmutable");
         assert_eq!(writable_err.kind(), io::ErrorKind::InvalidInput);
 
-        // Directory must be rejected.
-        let dir_err =
-            stage_dynamic_library_lease_with_policy(dir.path(), StagePolicy::DirectImmutable)
-                .expect_err("directory must be rejected under DirectImmutable");
+        let dir_err = stage_dynamic_library_lease(dir.path(), StagePolicy::DirectImmutable)
+            .expect_err("directory must be rejected under DirectImmutable");
         assert_eq!(dir_err.kind(), io::ErrorKind::InvalidInput);
 
-        // Mark read-only and verify direct immutable lease.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o444))
                 .expect("chmod 0444");
+            let link = dir.path().join("liblink.so");
+            std::os::unix::fs::symlink(&src, &link).expect("symlink");
+            let sym_err = stage_dynamic_library_lease(&link, StagePolicy::DirectImmutable)
+                .expect_err("symlink must be rejected under DirectImmutable");
+            assert_eq!(sym_err.kind(), io::ErrorKind::InvalidInput);
         }
         #[cfg(not(unix))]
         {
@@ -719,33 +688,50 @@ mod tests {
             std::fs::set_permissions(&src, perms).expect("set readonly");
         }
 
-        // Symlink to read-only file must still be rejected.
-        #[cfg(unix)]
         {
-            let link = dir.path().join("liblink.so");
-            std::os::unix::fs::symlink(&src, &link).expect("symlink");
-            let sym_err =
-                stage_dynamic_library_lease_with_policy(&link, StagePolicy::DirectImmutable)
-                    .expect_err("symlink must be rejected under DirectImmutable");
-            assert_eq!(sym_err.kind(), io::ErrorKind::InvalidInput);
-        }
-
-        {
-            let lease =
-                stage_dynamic_library_lease_with_policy(&src, StagePolicy::DirectImmutable)
-                    .expect("read-only regular file must succeed");
+            let lease = stage_dynamic_library_lease(&src, StagePolicy::DirectImmutable)
+                .expect("read-only regular file must succeed");
             assert_eq!(lease.path(), src.as_path());
             assert!(lease.dir_to_remove().is_none());
             assert!(lease.is_retained());
         }
 
-        assert!(
-            src.exists(),
-            "DirectImmutable drop must NEVER delete the original immutable file"
-        );
+        assert!(src.exists());
         assert_eq!(
             std::fs::read(&src).expect("read original"),
             b"immutable-bytes"
         );
+    }
+
+    #[test]
+    fn stage_bytes_stem_sanitization_and_set_unload_policy_contracts_hold() {
+        #[cfg(not(miri))]
+        let _fd_guard = crate::test_harness::FdLeakGuard::capture(
+            "stage_bytes_stem_sanitization_and_set_unload_policy_contracts_hold",
+        );
+        let lease = stage_dynamic_library_bytes_lease(b"bytes", "abc_123-xyz/bad:ch")
+            .expect("stage sanitized bytes lease");
+        let fname = lease
+            .path()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("utf8 filename");
+        assert!(
+            fname.contains("abc_123-xyz_bad_ch"),
+            "expected alphanumeric, '_', and '-' preserved and others mapped to '_', got `{fname}`"
+        );
+        drop(lease);
+
+        let mut handle = LoadedNativeLibraryHandle {
+            library: None,
+            lease: StagedFileLease::new(PathBuf::from("/tmp/nonexistent"), None),
+            preloaded_runtime: None,
+            unload_policy: NativeUnloadPolicy::UnloadOnDrop,
+        };
+        assert_eq!(handle.unload_policy(), NativeUnloadPolicy::UnloadOnDrop);
+        handle.set_unload_policy(NativeUnloadPolicy::RetainMapping);
+        assert_eq!(handle.unload_policy(), NativeUnloadPolicy::RetainMapping);
+        handle.set_unload_policy(NativeUnloadPolicy::UnloadOnDrop);
+        assert_eq!(handle.unload_policy(), NativeUnloadPolicy::UnloadOnDrop);
     }
 }

@@ -76,7 +76,12 @@ verify_bindings() {
   node crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs --check
   node crates/cordis-wasm-prototype/scripts/generate-portable-echo-wasm.mjs --check
   bash scripts/build-component-fixtures.sh rust --verify
-  sha256sum -c - <<'HASHES'
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256_check=(sha256sum -c -)
+  else
+    sha256_check=(shasum -a 256 -c -)
+  fi
+  "${sha256_check[@]}" <<'HASHES'
 6e2b38940b6a1b52ffbde6064c26e57db60becd01eead4ce60bf69802581c027  crates/cordis-js-exact-prototype/fixtures/portable/echo.contract.json
 af2985ce527c5fa45d56bbeb253253dd2582113b9b1729d61e273b29660aeca6  crates/cordis-js-exact-prototype/fixtures/portable/generated-echo.mjs
 c30fee12a94739d58589dadd3d1f98483de5efb646d9c5893b2d5128bade9ff7  crates/cordis-js-exact-prototype/fixtures/portable/generated_echo.rs

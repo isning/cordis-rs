@@ -110,7 +110,7 @@ harness::cordis_test! {
     }
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn blocked_observers_run_in_parallel_without_delaying_source_and_keep_attribution() {
     let ctx = Context::new();
     let release = Arc::new(tokio::sync::Notify::new());
@@ -213,7 +213,6 @@ async fn blocked_observers_run_in_parallel_without_delaying_source_and_keep_attr
     release.notify_waiters();
 }
 
-#[tokio::test]
 async fn failing_and_panicking_observers_do_not_veto_and_later_observers_are_attempted() {
     let ctx = Context::new();
     let (delivered, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -243,7 +242,6 @@ async fn failing_and_panicking_observers_do_not_veto_and_later_observers_are_att
     fiber_handle.dispose().await.unwrap();
 }
 
-#[tokio::test]
 async fn registering_generation_close_stops_future_delivery() {
     let ctx = Context::new();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -270,6 +268,7 @@ async fn registering_generation_close_stops_future_delivery() {
         tokio::task::yield_now().await;
     }
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
 }
 
 struct ReentrantObserverCapture {
@@ -315,7 +314,7 @@ impl Plugin for DropObserverCapture {
     }
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn observer_capture_destruction_can_reenter_observer_registration() {
     let root = Context::new();
     let reentered = Arc::new(AtomicUsize::new(0));
@@ -343,7 +342,7 @@ async fn observer_capture_destruction_can_reenter_observer_registration() {
     .expect("observer capture destruction deadlocked");
     assert_eq!(reentered.load(Ordering::SeqCst), 1);
 }
-
+}
 
 #[path = "../../../tests/support/harness.rs"]
 mod harness;

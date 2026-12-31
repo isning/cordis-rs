@@ -28,7 +28,7 @@ impl cordis::plugin::portable_capability::Host for HostState {
         let next_issuance = current_issuance
             .checked_add(1)
             .ok_or_else(|| host_error("capability issuance identity exhausted"))?;
-        let rep = self.allocate_capability_rep()?;
+        self.ensure_capability_rep_capacity(1)?;
         let endpoint_actor = self.actor.clone();
         let endpoint: Arc<dyn cordis_core::__internal::PortableCapabilityEndpoint> =
             Arc::new(move |request: CoreValuePacket| {
@@ -92,6 +92,13 @@ impl cordis::plugin::portable_capability::Host for HostState {
                 Ok(value) => value,
                 Err(error) => return Ok(Err(capability_error(error))),
             };
+        let rep = match self.allocate_capability_rep() {
+            Ok(rep) => rep,
+            Err(error) => {
+                let _ = owner.release().await;
+                return Err(error);
+            }
+        };
         self.capability_issuances.insert(callback, next_issuance);
         if let Some(sender) = self.control.as_ref().and_then(|control| {
             control.take_capability_terminal_receipt(self.generation_id, callback, current_issuance)
@@ -123,6 +130,7 @@ impl cordis::plugin::portable_capability::HostCapabilityOwner for HostState {
         let Some(foreign) = self.foreign.as_ref() else {
             return Err(host_error("host context unavailable"));
         };
+        self.ensure_capability_rep_capacity(1)?;
         let reference = match foreign.borrow_portable_capability(owner) {
             Ok(value) => value,
             Err(error) => return Ok(Err(capability_error(error))),
@@ -191,12 +199,22 @@ impl cordis::plugin::portable_capability::HostCapabilityReference for HostState 
                 ),
             ));
         };
-        let rep = self.allocate_capability_rep()?;
+        self.ensure_capability_rep_capacity(1)?;
         let operation = match reference.start(request).await {
             Ok(value) => value,
             Err(error) => return Ok(Err(capability_error(error))),
         };
-        *self.observer.operation_terminal_receipt.lock() = Some(operation.completion_receipt());
+        let rep = match self.allocate_capability_rep() {
+            Ok(rep) => rep,
+            Err(error) => {
+                let _ = operation.cancel().await;
+                return Err(error);
+            }
+        };
+        self.observer
+            .operation_terminal_receipts
+            .lock()
+            .push(operation.completion_receipt());
         self.capability_operations.insert(rep, operation);
         self.account_capability_resource();
         Ok(Ok(Resource::new_own(rep)))
@@ -221,16 +239,22 @@ impl cordis::plugin::portable_capability::HostCapabilityReference for HostState 
                 ),
             ));
         };
-        let sender_rep = self.allocate_capability_rep()?;
-        let receiver_rep = self.allocate_capability_rep()?;
+        self.ensure_capability_rep_capacity(2)?;
         let (sender, receiver) = match reference.open_stream(initial_credit as usize) {
             Ok(value) => value,
             Err(error) => return Ok(Err(capability_error(error))),
         };
+        let [sender_rep, receiver_rep] = match self.allocate_capability_reps::<2>() {
+            Ok(reps) => reps,
+            Err(error) => {
+                drop(sender);
+                let _ = receiver.close().await;
+                return Err(error);
+            }
+        };
         self.capability_senders.insert(sender_rep, sender);
         self.capability_receivers.insert(receiver_rep, receiver);
-        self.account_capability_resource();
-        self.account_capability_resource();
+        self.account_resources(2);
         Ok(Ok((
             Resource::new_own(sender_rep),
             Resource::new_own(receiver_rep),
@@ -502,15 +526,40 @@ fn capability_contract(
 
 impl HostState {
     pub(super) fn reserve_capability_terminal(&self) -> wasmtime::Result<u32> {
-        let mut pending = self.pending_capability_terminals.lock();
-        pending.retain(|_, task| !task.is_finished());
         #[cfg(test)]
         let limit = self.capability_terminal_identity_limit;
         #[cfg(not(test))]
         let limit = u32::MAX;
-        (1..=limit)
+        if limit == 0 {
+            return Err(host_error(
+                "Wasm capability terminal identity space exhausted",
+            ));
+        }
+        let mut pending = self.pending_capability_terminals.lock();
+        let cursor = self.next_capability_terminal_cursor.load(Ordering::Relaxed);
+        let first_candidate = if cursor >= limit || cursor == 0 {
+            1
+        } else {
+            cursor + 1
+        };
+        if (pending.len() as u64) < u64::from(limit) && !pending.contains_key(&first_candidate) {
+            self.next_capability_terminal_cursor
+                .store(first_candidate, Ordering::Relaxed);
+            return Ok(first_candidate);
+        }
+        pending.retain(|_, task| !task.is_finished());
+        if (pending.len() as u64) >= u64::from(limit) {
+            return Err(host_error(
+                "Wasm capability terminal identity space exhausted",
+            ));
+        }
+        let found = (first_candidate..=limit)
+            .chain(1..first_candidate)
             .find(|identity| !pending.contains_key(identity))
-            .ok_or_else(|| host_error("Wasm capability terminal identity space exhausted"))
+            .ok_or_else(|| host_error("Wasm capability terminal identity space exhausted"))?;
+        self.next_capability_terminal_cursor
+            .store(found, Ordering::Relaxed);
+        Ok(found)
     }
 
     fn begin_capability_terminal<T, F>(
@@ -523,7 +572,10 @@ impl HostState {
         T: Send + 'static,
         F: std::future::Future<Output = T> + Send + 'static,
     {
-        self.resources -= 1;
+        self.resources = self
+            .resources
+            .checked_sub(1)
+            .expect("HostState.resources underflow");
         let lease = PendingCapabilityResource {
             resources: self.observer.resources.clone(),
         };
@@ -558,22 +610,303 @@ impl HostState {
             .map_err(|_| host_error("Wasm capability terminal task ended without a result"))
     }
 
+    pub(super) fn ensure_capability_rep_capacity(&self, needed: u32) -> wasmtime::Result<()> {
+        self.next_capability_rep
+            .load(Ordering::Acquire)
+            .checked_add(needed)
+            .map(|_| ())
+            .ok_or_else(|| host_error("Wasm capability representation space exhausted"))
+    }
+
     fn allocate_capability_rep(&self) -> wasmtime::Result<u32> {
-        cordis_core::__internal::fetch_checked_add_one_u32(
-            &self.next_capability_rep,
-            Ordering::SeqCst,
-        )
-        .map(|previous| previous + 1)
-        .ok_or_else(|| host_error("Wasm capability representation space exhausted"))
+        self.allocate_capability_reps::<1>().map(|[rep]| rep)
+    }
+
+    fn allocate_capability_reps<const N: usize>(&self) -> wasmtime::Result<[u32; N]> {
+        let count =
+            u32::try_from(N).map_err(|_| host_error("Wasm capability batch count overflow"))?;
+        let mut current = self.next_capability_rep.load(Ordering::Relaxed);
+        let base = loop {
+            let end = current
+                .checked_add(count)
+                .ok_or_else(|| host_error("Wasm capability representation space exhausted"))?;
+            match self.next_capability_rep.compare_exchange_weak(
+                current,
+                end,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break current,
+                Err(actual) => current = actual,
+            }
+        };
+        Ok(std::array::from_fn(|offset| {
+            base + u32::try_from(offset + 1).expect("offset within u32")
+        }))
     }
 
     pub(super) fn account_capability_resource(&mut self) {
-        self.resources += 1;
-        self.observer.resources.lock().resources += 1;
+        self.account_resource();
     }
 
     pub(super) fn retire_capability_resource(&mut self) {
-        self.resources -= 1;
-        self.observer.resources.lock().resources -= 1;
+        self.retire_resource();
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use crate::contract_registration_tests::{captured_context, test_host_state};
+    use crate::test_harness::{self as harness, cordis_test};
+    use cordis_core::Context;
+
+    // 1. Case Schema & Runner
+    #[derive(Clone, Copy, Debug)]
+    enum CapacityOp {
+        Issue,
+        Borrow,
+        Start,
+        OpenStream,
+    }
+
+    struct CapabilityCapacityCase {
+        name: &'static str,
+        op: CapacityOp,
+        initial_rep: u32,
+        expect_host_exhausted: bool,
+    }
+
+    // 2. Functional & Boundary Table
+    const CAPACITY_CASES: &[CapabilityCapacityCase] = &[
+        CapabilityCapacityCase {
+            name: "issue_at_max_minus_one_succeeds",
+            op: CapacityOp::Issue,
+            initial_rep: u32::MAX - 1,
+            expect_host_exhausted: false,
+        },
+        CapabilityCapacityCase {
+            name: "issue_at_u32_max_rejects_with_zero_burn",
+            op: CapacityOp::Issue,
+            initial_rep: u32::MAX,
+            expect_host_exhausted: true,
+        },
+        CapabilityCapacityCase {
+            name: "borrow_at_u32_max_rejects_with_zero_burn",
+            op: CapacityOp::Borrow,
+            initial_rep: u32::MAX,
+            expect_host_exhausted: true,
+        },
+        CapabilityCapacityCase {
+            name: "start_at_u32_max_rejects_with_zero_burn",
+            op: CapacityOp::Start,
+            initial_rep: u32::MAX,
+            expect_host_exhausted: true,
+        },
+        CapabilityCapacityCase {
+            name: "open_stream_at_max_minus_one_rejects_with_zero_burn",
+            op: CapacityOp::OpenStream,
+            initial_rep: u32::MAX - 1,
+            expect_host_exhausted: true,
+        },
+        CapabilityCapacityCase {
+            name: "open_stream_at_max_minus_two_succeeds",
+            op: CapacityOp::OpenStream,
+            initial_rep: u32::MAX - 2,
+            expect_host_exhausted: false,
+        },
+    ];
+
+    // 3. Adversarial / Zero-Burn & Multi-Receipt Verification
+    cordis_test! {
+        async fn capability_rep_capacity_table_and_multi_operation_receipts_hold() {
+            let root = Context::new();
+            let (provider_fiber, provider) = captured_context(&root).await;
+            let (consumer_fiber, consumer) = captured_context(&root).await;
+            provider
+                .bind_portable_execution_domain(PortableExecutionDomain::serialized())
+                .unwrap();
+            consumer
+                .bind_portable_execution_domain(PortableExecutionDomain::serialized())
+                .unwrap();
+
+            let core_contract = CorePortableContract::new(
+                "cordis.test",
+                "cap-capacity",
+                "op",
+                "1.0.0",
+                [9; 32],
+            )
+            .unwrap();
+            let wit_contract = cordis::plugin::portable_capability::Contract {
+                namespace: "cordis.test".into(),
+                package_name: "cap-capacity".into(),
+                interface_name: "op".into(),
+                exact_version: "1.0.0".into(),
+                schema_sha256: vec![9; 32],
+            };
+
+            let seed_owner = || {
+                let endpoint: Arc<dyn cordis_core::__internal::PortableCapabilityEndpoint> =
+                    Arc::new(|packet| async move { Ok(packet) });
+                let issued = provider
+                    .issue_portable_capability(core_contract.clone(), endpoint)
+                    .unwrap();
+                let transfer = issued.stage_transfer(CoreValuePacket {
+                    root: 0,
+                    nodes: vec![CorePortableValueNode::Unit],
+                });
+                consumer
+                    .accept_portable_capability_transfer(transfer, &core_contract)
+                    .unwrap_or_else(|failure| panic!("transfer refused: {}", failure.error()))
+                    .1
+            };
+
+            for case in CAPACITY_CASES {
+                let observer = WasmObserver::default();
+                let mut state = test_host_state(consumer.clone(), observer.clone());
+                let owner = seed_owner();
+                let reference = consumer.borrow_portable_capability(&owner).unwrap();
+                state.capability_owners.insert(10, owner);
+                state.capability_references.insert(11, reference);
+                state.account_resources(2);
+                state
+                    .next_capability_rep
+                    .store(case.initial_rep, Ordering::SeqCst);
+
+                let outcome_err = match case.op {
+                    CapacityOp::Issue => cordis::plugin::portable_capability::Host::issue(
+                        &mut state,
+                        Resource::new_borrow(CONTEXT_RESOURCE_REP),
+                        wit_contract.clone(),
+                        1,
+                    )
+                    .await
+                    .err(),
+                    CapacityOp::Borrow => {
+                        cordis::plugin::portable_capability::HostCapabilityOwner::borrow_reference(
+                            &mut state,
+                            Resource::new_borrow(10),
+                        )
+                        .await
+                        .err()
+                    }
+                    CapacityOp::Start => {
+                        cordis::plugin::portable_capability::HostCapabilityReference::start(
+                            &mut state,
+                            Resource::new_borrow(11),
+                            unit_packet(),
+                        )
+                        .await
+                        .err()
+                    }
+                    CapacityOp::OpenStream => {
+                        cordis::plugin::portable_capability::HostCapabilityReference::open_stream(
+                            &mut state,
+                            Resource::new_borrow(11),
+                            2,
+                        )
+                        .await
+                        .err()
+                    }
+                };
+
+                if case.expect_host_exhausted {
+                    assert!(outcome_err.is_some(), "case `{}` must fail closed", case.name);
+                    assert_eq!(
+                        state.next_capability_rep.load(Ordering::SeqCst),
+                        case.initial_rep,
+                        "case `{}` must burn zero representations on refusal",
+                        case.name
+                    );
+                    assert_eq!(observer.resources().resources, 2, "case `{}`", case.name);
+                } else {
+                    assert!(outcome_err.is_none(), "case `{}` must succeed", case.name);
+                }
+
+                // Cleanly retire seeded resources before dropping state.
+                for (_, op) in std::mem::take(&mut state.capability_operations) {
+                    op.cancel().await.unwrap();
+                    state.retire_capability_resource();
+                }
+                for (_, rx) in std::mem::take(&mut state.capability_receivers) {
+                    rx.close().await.unwrap();
+                    state.retire_capability_resource();
+                }
+                let senders = std::mem::take(&mut state.capability_senders).len();
+                let refs = std::mem::take(&mut state.capability_references).len();
+                state.retire_resources(senders + refs);
+                for (_, own) in std::mem::take(&mut state.capability_owners) {
+                    own.release().await.unwrap();
+                    state.retire_capability_resource();
+                }
+                drop(state);
+                assert_eq!(observer.resources(), WasmResourceSnapshot::default());
+            }
+
+            // 4. Multi-operation terminal receipts indexing & O(1) cursor wraparound
+            let observer = WasmObserver::default();
+            let mut state = test_host_state(consumer.clone(), observer.clone());
+            state.capability_terminal_identity_limit = 3;
+            assert_eq!(state.reserve_capability_terminal().unwrap(), 1);
+            assert_eq!(state.reserve_capability_terminal().unwrap(), 2);
+            assert_eq!(state.reserve_capability_terminal().unwrap(), 3);
+            assert_eq!(state.reserve_capability_terminal().unwrap(), 1);
+
+            let owner = seed_owner();
+            let reference = consumer.borrow_portable_capability(&owner).unwrap();
+            state.capability_owners.insert(1, owner);
+            state.capability_references.insert(2, reference);
+            state.account_resources(2);
+            let op_a = cordis::plugin::portable_capability::HostCapabilityReference::start(
+                &mut state,
+                Resource::new_borrow(2),
+                unit_packet(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let op_b = cordis::plugin::portable_capability::HostCapabilityReference::start(
+                &mut state,
+                Resource::new_borrow(2),
+                unit_packet(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(observer.operation_terminal_receipt_count(), 2);
+            assert!(observer.wait_operation_terminal_receipt(2).await.is_none());
+
+            cordis::plugin::portable_capability::HostCapabilityOperation::await_result(
+                &mut state, op_a,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            cordis::plugin::portable_capability::HostCapabilityOperation::cancel(&mut state, op_b)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(observer.wait_operation_terminal_receipt(0).await.unwrap().is_ok());
+            assert!(observer.wait_operation_terminal_receipt(1).await.unwrap().is_ok());
+
+            cordis::plugin::portable_capability::HostCapabilityReference::drop(
+                &mut state,
+                Resource::new_own(2),
+            )
+            .await
+            .unwrap();
+            cordis::plugin::portable_capability::HostCapabilityOwner::release(
+                &mut state,
+                Resource::new_own(1),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            drop(state);
+            assert_eq!(observer.resources(), WasmResourceSnapshot::default());
+            consumer_fiber.dispose().await.unwrap();
+            provider_fiber.dispose().await.unwrap();
+        }
     }
 }

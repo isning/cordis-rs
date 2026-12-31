@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use cordis_js_exact_prototype::{LeakCounters, Measurements, ProbeReport, run_fixture_probe};
 use serde::Serialize;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +30,7 @@ struct Summary {
     module_evaluation_us: Distribution,
     explicit_runtime_create_us: Distribution,
     sync_bridge_us: Distribution,
+    sync_bridge_ns: Distribution,
     cleanup_us: Distribution,
     steady_rss_kib: Distribution,
 }
@@ -52,9 +53,14 @@ async fn main() -> Result<()> {
     );
     let iterations = args
         .next()
-        .map(|value| value.to_string_lossy().parse::<usize>())
-        .transpose()
-        .context("ITERATIONS must be a positive integer")?
+        .map(|value| {
+            value
+                .to_str()
+                .context("ITERATIONS must be valid UTF-8")?
+                .parse::<usize>()
+                .context("ITERATIONS must be a positive integer")
+        })
+        .transpose()?
         .unwrap_or(20);
     anyhow::ensure!(iterations > 0, "ITERATIONS must be positive");
 
@@ -97,13 +103,17 @@ async fn main() -> Result<()> {
         implemented_leak_counters: ["rustRuntime", "rustContextHandle"],
         unavailable_leak_counters: ["arbitraryJsObject", "jsCallback", "resource"],
     };
-    if let Some(parent) = output.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(
-        output,
-        format!("{}\n", serde_json::to_string_pretty(&artifact)?),
-    )?;
+    let target = if output
+        .parent()
+        .is_none_or(|parent| parent.as_os_str().is_empty())
+    {
+        Path::new(".").join(&output)
+    } else {
+        output
+    };
+    cordis_bundle::safe_fs::ensure_parent_dirs_nofollow(&target)?;
+    let payload = format!("{}\n", serde_json::to_string_pretty(&artifact)?);
+    cordis_bundle::safe_fs::write_file_atomic(&target, payload.as_bytes(), 0o600)?;
     Ok(())
 }
 
@@ -130,6 +140,11 @@ fn summarize(reports: &[ProbeReport]) -> Summary {
             reports
                 .iter()
                 .flat_map(|r| r.measurements.sync_bridge_us.iter().copied()),
+        ),
+        sync_bridge_ns: distribution(
+            reports
+                .iter()
+                .flat_map(|r| r.sync_bridge_ns.iter().copied()),
         ),
         cleanup_us: distribution(
             reports

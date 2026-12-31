@@ -1,5 +1,9 @@
+import { plugin } from 'bun'
 import { JSCallback } from 'bun:ffi'
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { readFileSync } from 'node:fs'
+import { dirname, resolve, sep } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const contexts = new AsyncLocalStorage()
 
@@ -31,17 +35,63 @@ const core = Object.freeze({
   },
 })
 
-// Install the same facade prerequisites as the Deno bootstrap, in the
-// Worker that owns these ops and their JavaScript callbacks.
-export async function loadCordisFacade(ops) {
-  if (Object.hasOwn(globalThis, '__cordisOps') || Object.hasOwn(globalThis, '__cordisCore')) {
+const hostJsUrl = new URL('./host.js', import.meta.url)
+const hostJsPath = resolve(fileURLToPath(hostJsUrl))
+const trustedSrcDir = dirname(hostJsPath) + sep
+const trustedScriptsDir = resolve(dirname(hostJsPath), '..', 'scripts') + sep
+const hostBridgePreamble =
+  "import { core as __cordisBridgeCore, ops as __cordisBridgeOps, timerOwnership as __cordisBridgeTimerOwnership } from 'cordis:internal-bridge';\n"
+
+let bridgeExports
+
+function normalizeImporterPath(importer) {
+  if (!importer) return ''
+  if (importer.startsWith('file://')) {
+    try {
+      return resolve(fileURLToPath(importer))
+    } catch {
+      return ''
+    }
+  }
+  return resolve(importer)
+}
+
+function isTrustedBridgeImporter(importer) {
+  const resolved = normalizeImporterPath(importer)
+  return resolved === hostJsPath ||
+    resolved.startsWith(trustedSrcDir) ||
+    resolved.startsWith(trustedScriptsDir)
+}
+
+// Install the private `Bun.plugin` internal bridge (`cordis:internal-bridge`)
+// and inject the lexical bridge bindings into `host.js` in memory without
+// modifying `src/host.js` on disk or exposing any `globalThis.__cordis*` globals.
+export async function loadCordisFacade(ops, timerOwnership) {
+  if (bridgeExports !== undefined) {
     throw new Error('Cordis bridge is already installed in this runtime')
   }
-  Object.defineProperties(globalThis, {
-    __cordisCore: { value: core },
-    __cordisOps: { value: ops },
+  bridgeExports = Object.freeze({ core, ops, timerOwnership })
+  const injectedHostSource = hostBridgePreamble + readFileSync(hostJsPath, 'utf8')
+  plugin({
+    name: 'Cordis Private Internal Bridge',
+    setup(builder) {
+      builder.onResolve({ filter: /^cordis:internal-bridge$/ }, args => {
+        if (!isTrustedBridgeImporter(args.importer)) {
+          throw new Error('unauthorized cordis:internal-bridge import')
+        }
+        return { path: 'cordis:internal-bridge', namespace: 'cordis-internal-bridge' }
+      })
+      builder.onLoad({ filter: /.*/, namespace: 'cordis-internal-bridge' }, () => ({
+        exports: bridgeExports,
+        loader: 'object',
+      }))
+      builder.onLoad({ filter: /[/\\]host\.js$/ }, args => {
+        if (resolve(args.path) !== hostJsPath) return undefined
+        return { contents: injectedHostSource, loader: 'js' }
+      })
+    },
   })
-  return import('./host.js')
+  return import(hostJsUrl.href)
 }
 
 // Decode native metadata only on the Worker that owns the Context lease.
@@ -81,47 +131,85 @@ export function fiberProjectionOps(readMetadata, releaseMetadata, validateGenera
 }
 
 // Core owns publication and lookup. Only the owning Worker retains the values.
-export function serviceProjectionOps(operation, rootService, encodeName) {
+export function serviceProjectionOps(lookupService, provideService, setService, rootService, encodeName) {
   let next = 0
   const values = new Map()
+  const byHandle = new Map()
+
+  function addToken(handle, token, value) {
+    values.set(token, { handle, value })
+    let bucket = byHandle.get(handle)
+    if (!bucket) {
+      bucket = new Set()
+      byHandle.set(handle, bucket)
+    }
+    bucket.add(token)
+  }
+
+  function removeToken(token) {
+    const record = values.get(token)
+    if (!record) return
+    values.delete(token)
+    const bucket = byHandle.get(record.handle)
+    if (bucket) {
+      bucket.delete(token)
+      if (bucket.size === 0) byHandle.delete(record.handle)
+    }
+  }
 
   function lookup(handle, name, strict) {
-    return operation(Number(handle), encodeName(name), strict ? 1 : 0, 0)
+    const packed = BigInt(lookupService(Number(handle), encodeName(name), strict ? 1 : 0))
+    return {
+      tag: Number((packed >> 32n) & 0xffn),
+      token: Number(packed & 0xffffffffn),
+    }
   }
 
   function publish(handle, name, value, replace) {
-    const previous = replace ? lookup(handle, name, false) : 0
-    if (next === 0x7fffffff) throw new RangeError('Bun Service identities exhausted')
-    const token = ++next
-    const status = operation(Number(handle), encodeName(name), replace ? 3 : 2, token)
+    const previous = replace ? lookup(handle, name, false) : undefined
+    if (next === 0xffffffff) throw new RangeError('Bun Service identities exhausted')
+    const token = (next + 1) >>> 0
+    next = token
+    const encoded = encodeName(name)
+    const status = replace
+      ? setService(Number(handle), encoded, token)
+      : provideService(Number(handle), encoded, token)
     if (status === 0) {
-      if (previous > 0) values.delete(previous)
-      values.set(token, { handle, value })
+      if (previous?.tag === 1 && previous.token > 0) removeToken(previous.token)
+      addToken(handle, token, value)
     }
     return status
   }
 
+  function retireBucket(handle, bucket) {
+    byHandle.delete(handle)
+    for (const token of bucket) values.delete(token)
+  }
+
   return {
     ops: {
-      op_foreign_root_service_get: (root, name) => values.get(rootService(root, encodeName(name)))?.value,
+      op_foreign_root_service_get: (root, name) => values.get(rootService(root, encodeName(name)) >>> 0)?.value,
       op_context_service_has(handle, name, strict) {
-        const token = lookup(handle, name, strict)
-        return token > 0 && values.has(token) ? 1 : token < 0 ? -1 : 0
+        const { tag, token } = lookup(handle, name, strict)
+        if (tag === 1) return token > 0 && values.has(token) ? 1 : -1
+        return tag === 0 ? 0 : -1
       },
-      op_context_service_get: (handle, name, strict) => values.get(lookup(handle, name, strict))?.value,
+      op_context_service_get(handle, name, strict) {
+        const { tag, token } = lookup(handle, name, strict)
+        return tag === 1 ? values.get(token)?.value : undefined
+      },
       op_context_service_provide: (handle, name, value) => publish(handle, name, value, false),
       op_context_service_set: (handle, name, value) => publish(handle, name, value, true),
     },
     retireInactive(validate) {
-      for (const [token, owner] of values) {
-        if (!validate(owner.handle)) values.delete(token)
+      for (const [handle, bucket] of [...byHandle.entries()]) {
+        if (!validate(handle)) retireBucket(handle, bucket)
       }
     },
     get liveCount() { return values.size },
     retire(handle) {
-      for (const [token, owner] of values) {
-        if (owner.handle === handle) values.delete(token)
-      }
+      const bucket = byHandle.get(handle)
+      if (bucket) retireBucket(handle, bucket)
     },
   }
 }
@@ -184,14 +272,42 @@ export function effectProjectionOps(open, close, configure, settle, detach) {
   }
 }
 
+const LISTENER_FLAG_GLOBAL = 1 << 0
+const LISTENER_FLAG_PREPEND = 1 << 1
+const LISTENER_FLAG_ONCE = 1 << 2
+
 export function eventProjectionOps(register, candidate, isRegistered, remove, emit, encodeName, decode, release) {
   const listeners = new Map()
+  const byHandle = new Map()
   let frame
+
+  function addListener(token, handle, callback, once) {
+    listeners.set(token, { handle, callback, once })
+    let bucket = byHandle.get(handle)
+    if (!bucket) {
+      bucket = new Set()
+      byHandle.set(handle, bucket)
+    }
+    bucket.add(token)
+  }
+
+  function removeListenerLocal(token) {
+    const record = listeners.get(token)
+    if (!record) return false
+    listeners.delete(token)
+    const bucket = byHandle.get(record.handle)
+    if (bucket) {
+      bucket.delete(token)
+      if (bucket.size === 0) byHandle.delete(record.handle)
+    }
+    return true
+  }
+
   const invoke = new JSCallback(token => {
     const listener = listeners.get(token)
     if (!frame || !listener) return -1
     if (listener.once) {
-      listeners.delete(token)
+      removeListenerLocal(token)
       remove(token)
     }
     try {
@@ -202,13 +318,17 @@ export function eventProjectionOps(register, candidate, isRegistered, remove, em
       return -1
     }
   }, { args: ['i32'], returns: 'i32' })
+
   return {
     ops: {
       op_foreign_event_on(handle, event, callback, prepend, global, once) {
-        const flags = Number(prepend) | (Number(global) << 1) | (Number(once) << 2)
+        const flags =
+          (global ? LISTENER_FLAG_GLOBAL : 0) |
+          (prepend ? LISTENER_FLAG_PREPEND : 0) |
+          (once ? LISTENER_FLAG_ONCE : 0)
         const token = register(Number(handle), encodeName(event), flags)
         if (!token) throw new TypeError('cannot register listener on Bun Context')
-        listeners.set(token, { handle, callback, once })
+        addListener(token, handle, callback, once)
         return token
       },
       op_foreign_event_candidate(handle, event, epoch, index) {
@@ -235,15 +355,18 @@ export function eventProjectionOps(register, candidate, isRegistered, remove, em
       },
       op_event_callback: token => listeners.get(token)?.callback,
       op_event_off(token) {
-        listeners.delete(token)
+        removeListenerLocal(token)
         return remove(token) === 1
       },
     },
     retireInactive(validate) {
-      for (const [token, owner] of listeners) {
-        if (!validate(owner.handle)) {
-          listeners.delete(token)
-          remove(token)
+      for (const [handle, bucket] of [...byHandle.entries()]) {
+        if (!validate(handle)) {
+          byHandle.delete(handle)
+          for (const token of bucket) {
+            listeners.delete(token)
+            remove(token)
+          }
         }
       }
     },
@@ -252,29 +375,37 @@ export function eventProjectionOps(register, candidate, isRegistered, remove, em
     },
     get liveCount() { return listeners.size },
     retire(handle) {
-      for (const [token, owner] of listeners) {
-        if (owner.handle === handle) listeners.delete(token)
-      }
+      const bucket = byHandle.get(handle)
+      if (!bucket) return
+      byHandle.delete(handle)
+      for (const token of bucket) listeners.delete(token)
     },
   }
 }
-
 
 export function childProjectionOps(start, wait, ready, restart, finish, dispose, detach, encode) {
   const admissions = new Map()
   const settlements = new Map()
   const disposals = new Map()
-  const callback = claims => new JSCallback((id, status) => {
+  const admission = new JSCallback((id, tag, projectionId) => {
+    const resolve = admissions.get(id)
+    admissions.delete(id)
+    resolve?.resolve({ tag: tag >>> 0, projectionId: BigInt(projectionId >>> 0) })
+  }, { args: ['i32', 'u8', 'u32'], returns: 'void', threadsafe: true })
+  const statusCallback = claims => new JSCallback((id, status) => {
     const resolve = claims.get(id)
     claims.delete(id)
     resolve?.resolve(status)
   }, { args: ['i32', 'i32'], returns: 'void', threadsafe: true })
-  function activationResult(status) {
-    return status < 0 ? BigInt(-status) : status === 1 ? 'activated' : status === 3 ? 'disposed' : status === 4 ? 'pending' : 'failed'
+  function activationResult({ tag, projectionId }) {
+    if (tag === 5) return projectionId
+    if (tag === 1) return 'activated'
+    if (tag === 3) return 'disposed'
+    if (tag === 4) return 'pending'
+    return 'failed'
   }
-  const admission = callback(admissions)
-  const settlement = callback(settlements)
-  const disposal = callback(disposals)
+  const settlement = statusCallback(settlements)
+  const disposal = statusCallback(disposals)
 
   return {
     ops: {
@@ -290,10 +421,14 @@ export function childProjectionOps(start, wait, ready, restart, finish, dispose,
         if (existing) return activationResult(await existing.promise)
         const claim = Promise.withResolvers()
         admissions.set(id, claim)
-        const status = wait(id, admission.ptr)
-        if (status !== 0) admissions.delete(id)
-        const final = status || await claim.promise
-        return activationResult(final)
+        const packed = BigInt(wait(id, admission.ptr))
+        const tag = Number((packed >> 32n) & 0xffn)
+        const projectionId = packed & 0xffffffffn
+        if (tag !== 0) {
+          admissions.delete(id)
+          return activationResult({ tag, projectionId })
+        }
+        return activationResult(await claim.promise)
       },
       op_context_child_restart_direct: handle => restart(Number(handle)) === 1,
       op_context_child_finish: handle => finish(Number(handle), 1) === 1,

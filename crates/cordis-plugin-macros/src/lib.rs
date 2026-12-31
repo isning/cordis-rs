@@ -16,7 +16,7 @@ mod service;
 use proc_macro::TokenStream;
 
 /// Marks an `async fn` as a Cordis plugin entry, generating a zero-sized
-/// plugin struct implementing [`cordis_plugin_sdk::CordisPluginEntry`] (and
+/// plugin struct implementing `cordis_plugin_sdk::CordisPluginEntry` (and
 /// `cordis_core::Plugin` when `cordis-plugin-sdk/host-static` is active on
 /// non-wasm32 targets).
 ///
@@ -78,13 +78,19 @@ pub(crate) fn sdk_crate_path() -> (proc_macro2::TokenStream, String) {
             if std::env::var("CARGO_CRATE_NAME").as_deref() == Ok("cordis_plugin_sdk") {
                 (quote::quote!(crate), "crate".to_owned())
             } else {
-                (quote::quote!(::cordis_plugin_sdk), "::cordis_plugin_sdk".to_owned())
+                (
+                    quote::quote!(::cordis_plugin_sdk),
+                    "::cordis_plugin_sdk".to_owned(),
+                )
             }
         }
         Ok(proc_macro_crate::FoundCrate::Name(name)) => {
             let ident = proc_macro2::Ident::new(&name, proc_macro2::Span::call_site());
             (quote::quote!(::#ident), format!("::{name}"))
         }
-        Err(_) => (quote::quote!(::cordis_plugin_sdk), "::cordis_plugin_sdk".to_owned()),
+        Err(_) => (
+            quote::quote!(::cordis_plugin_sdk),
+            "::cordis_plugin_sdk".to_owned(),
+        ),
     }
 }

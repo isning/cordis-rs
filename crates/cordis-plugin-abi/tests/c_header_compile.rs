@@ -1,10 +1,228 @@
-//! Compile-and-run C11 & C++17 + ASan/LSan verification for the thin-waist
-//! `cordis_abi.h` header.
+//! Compile-and-run C11 & C++17 + ASan/LSan verification and exhaustive
+//! `HeaderConstantParityCase` 1:1 parity table for `include/cordis_abi.h`.
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
 
-const THIN_WAIST_TEST_SOURCE: &str = r#"
+use cordis_plugin_abi::c_abi_v1;
+use cordis_plugin_abi::v1::{ABI_MAJOR, ABI_MINOR};
+
+// =============================================================================
+// 1. Runner & Rig
+// =============================================================================
+
+struct HeaderConstantParityCase {
+    c_macro: &'static str,
+    expected_u64: u64,
+}
+
+const HEADER_CONSTANT_PARITY_CASES: &[HeaderConstantParityCase] = &[
+    // ABI version
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_ABI_MAJOR",
+        expected_u64: ABI_MAJOR as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_ABI_MINOR",
+        expected_u64: ABI_MINOR as u64,
+    },
+    // All 11 opcodes
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_OP_PROVIDE_SERVICE",
+        expected_u64: c_abi_v1::OP_PROVIDE_SERVICE as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_OP_CALL_SERVICE",
+        expected_u64: c_abi_v1::OP_CALL_SERVICE as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_OP_EMIT_EVENT",
+        expected_u64: c_abi_v1::OP_EMIT_EVENT as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_OP_ON_EVENT",
+        expected_u64: c_abi_v1::OP_ON_EVENT as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_OP_LOG",
+        expected_u64: c_abi_v1::OP_LOG as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_OP_STREAM_OPEN",
+        expected_u64: c_abi_v1::OP_STREAM_OPEN as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_OP_STREAM_SEND",
+        expected_u64: c_abi_v1::OP_STREAM_SEND as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_OP_STREAM_RECV",
+        expected_u64: c_abi_v1::OP_STREAM_RECV as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_OP_STREAM_CLOSE",
+        expected_u64: c_abi_v1::OP_STREAM_CLOSE as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_OP_CALLER_HAS_PERMISSION",
+        expected_u64: c_abi_v1::OP_CALLER_HAS_PERMISSION as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_OP_CONTAINER_DIR",
+        expected_u64: c_abi_v1::OP_CONTAINER_DIR as u64,
+    },
+    // All 15 canonical status codes (0..=14)
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_STATUS_OK",
+        expected_u64: c_abi_v1::STATUS_OK as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_STATUS_INVALID_ARG",
+        expected_u64: c_abi_v1::STATUS_INVALID_ARG as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_STATUS_NOT_FOUND",
+        expected_u64: c_abi_v1::STATUS_NOT_FOUND as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_STATUS_PERMISSION_DENIED",
+        expected_u64: c_abi_v1::STATUS_PERMISSION_DENIED as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_STATUS_TIMEOUT",
+        expected_u64: c_abi_v1::STATUS_TIMEOUT as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_STATUS_CANCELLED",
+        expected_u64: c_abi_v1::STATUS_CANCELLED as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_STATUS_BACKPRESSURE_FULL",
+        expected_u64: c_abi_v1::STATUS_BACKPRESSURE_FULL as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_STATUS_QUOTA_EXCEEDED",
+        expected_u64: c_abi_v1::STATUS_QUOTA_EXCEEDED as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_STATUS_DRAINING",
+        expected_u64: c_abi_v1::STATUS_DRAINING as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_STATUS_INTERNAL",
+        expected_u64: c_abi_v1::STATUS_INTERNAL as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_STATUS_ABI_MISMATCH",
+        expected_u64: c_abi_v1::STATUS_ABI_MISMATCH as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_STATUS_UNAVAILABLE",
+        expected_u64: c_abi_v1::STATUS_UNAVAILABLE as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_STATUS_CODEC_UNSUPPORTED",
+        expected_u64: c_abi_v1::STATUS_CODEC_UNSUPPORTED as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_STATUS_POLLED_AFTER_COMPLETION",
+        expected_u64: c_abi_v1::STATUS_POLLED_AFTER_COMPLETION as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_STATUS_CODEC_CHANGED",
+        expected_u64: c_abi_v1::STATUS_CODEC_CHANGED as u64,
+    },
+    // All 4 codecs + polyglot mask
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_CODEC_JSON",
+        expected_u64: c_abi_v1::CODEC_JSON as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_CODEC_CBOR",
+        expected_u64: c_abi_v1::CODEC_CBOR as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_CODEC_RKYV",
+        expected_u64: c_abi_v1::CODEC_RKYV as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_CODEC_POSTCARD",
+        expected_u64: c_abi_v1::CODEC_POSTCARD as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_CODEC_MASK_POLYGLOT",
+        expected_u64: c_abi_v1::CODEC_MASK_POLYGLOT as u64,
+    },
+    // All 3 container directory kinds
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_CONTAINER_DATA",
+        expected_u64: c_abi_v1::CONTAINER_DATA as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_CONTAINER_CACHE",
+        expected_u64: c_abi_v1::CONTAINER_CACHE as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_CONTAINER_TMP",
+        expected_u64: c_abi_v1::CONTAINER_TMP as u64,
+    },
+    // All 5 log levels
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_LOG_ERROR",
+        expected_u64: c_abi_v1::LOG_ERROR as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_LOG_WARN",
+        expected_u64: c_abi_v1::LOG_WARN as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_LOG_INFO",
+        expected_u64: c_abi_v1::LOG_INFO as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_LOG_DEBUG",
+        expected_u64: c_abi_v1::LOG_DEBUG as u64,
+    },
+    HeaderConstantParityCase {
+        c_macro: "CORDIS_LOG_TRACE",
+        expected_u64: c_abi_v1::LOG_TRACE as u64,
+    },
+];
+
+const DELETED_CAP_MACROS: &[&str] = &[
+    "CORDIS_CAP_RPC",
+    "CORDIS_CAP_EVENTS",
+    "CORDIS_CAP_STREAMS",
+    "CORDIS_CAP_TRACE",
+    "CORDIS_CAP_SANDBOX_FS",
+    "CORDIS_CAP_SANDBOX_NET",
+    "CORDIS_CAP_HOST_ALL",
+];
+
+fn build_thin_waist_test_source() -> String {
+    let mut parity_assertions = String::new();
+    for case in HEADER_CONSTANT_PARITY_CASES {
+        writeln!(
+            &mut parity_assertions,
+            "    assert((uint64_t)({macro_name}) == UINT64_C({val}));",
+            macro_name = case.c_macro,
+            val = case.expected_u64,
+        )
+        .expect("format C assertion");
+    }
+
+    let mut deleted_cap_guards = String::new();
+    for deleted in DELETED_CAP_MACROS {
+        writeln!(
+            &mut deleted_cap_guards,
+            "#ifdef {deleted}\n#error \"{deleted} must not be defined in cordis_abi.h\"\n#endif"
+        )
+        .expect("format #ifdef guard");
+    }
+
+    format!(
+        r#"
 #include "cordis_abi.h"
 /* Verify double-include guard works cleanly */
 #include "cordis_abi.h"
@@ -12,20 +230,22 @@ const THIN_WAIST_TEST_SOURCE: &str = r#"
 #include <stdlib.h>
 #include <string.h>
 
-CORDIS_EXPORT void* cordis_alloc(size_t len) {
-    return malloc(len == 0u ? 1u : len);
-}
+{deleted_cap_guards}
 
-CORDIS_EXPORT void cordis_free(void* ptr, size_t len) {
+CORDIS_EXPORT void* cordis_alloc(size_t len) {{
+    return malloc(len == 0u ? 1u : len);
+}}
+
+CORDIS_EXPORT void cordis_free(void* ptr, size_t len) {{
     (void)len;
     free(ptr);
-}
+}}
 
-static cordis_status_t try_helper(cordis_status_t first, cordis_status_t second) {
+static cordis_status_t try_helper(cordis_status_t first, cordis_status_t second) {{
     CORDIS_TRY(first);
     CORDIS_TRY(second);
     return CORDIS_STATUS_OK;
-}
+}}
 
 static cordis_status_t mock_host_call(
     void* host_ctx,
@@ -34,42 +254,42 @@ static cordis_status_t mock_host_call(
     size_t req_len,
     uint8_t** out_ptr,
     size_t* out_len)
-{
+{{
     int* calls = (int*)host_ctx;
-    if (calls) {
+    if (calls) {{
         *calls += 1;
-    }
-    if (op == CORDIS_OP_PROVIDE_SERVICE) {
-        if (!req_ptr || req_len == 0u) {
+    }}
+    if (op == CORDIS_OP_PROVIDE_SERVICE) {{
+        if (!req_ptr || req_len == 0u) {{
             return CORDIS_STATUS_INVALID_ARG;
-        }
+        }}
         return CORDIS_STATUS_OK;
-    }
-    if (op == CORDIS_OP_CALL_SERVICE) {
+    }}
+    if (op == CORDIS_OP_CALL_SERVICE) {{
         uint8_t* buf = (uint8_t*)cordis_alloc(req_len);
-        if (!buf) {
-            return CORDIS_STATUS_INTERNAL;
-        }
-        if (req_len > 0u) {
+        if (!buf) {{
+            return CORDIS_STATUS_UNAVAILABLE;
+        }}
+        if (req_len > 0u) {{
             memcpy(buf, req_ptr, req_len);
-        }
+        }}
         *out_ptr = buf;
         *out_len = req_len;
         return CORDIS_STATUS_OK;
-    }
+    }}
     return CORDIS_STATUS_NOT_FOUND;
-}
+}}
 
 CORDIS_EXPORT cordis_status_t cordis_plugin_entry(
     void* host_ctx,
     const uint8_t* cfg_ptr,
     size_t cfg_len)
-{
+{{
     (void)cfg_ptr;
     (void)cfg_len;
-    if (!host_ctx) {
+    if (!host_ctx) {{
         return CORDIS_STATUS_INVALID_ARG;
-    }
+    }}
     cordis_thin_host_ctx_t* thin = (cordis_thin_host_ctx_t*)host_ctx;
     cordis_bytes_view_t svc = CORDIS_STR("demo.echo");
     uint8_t* out_ptr = NULL;
@@ -81,7 +301,7 @@ CORDIS_EXPORT cordis_status_t cordis_plugin_entry(
         svc.len,
         &out_ptr,
         &out_len);
-}
+}}
 
 CORDIS_EXPORT cordis_status_t cordis_service_dispatch(
     const uint8_t* svc_ptr,
@@ -91,45 +311,31 @@ CORDIS_EXPORT cordis_status_t cordis_service_dispatch(
     size_t req_len,
     uint8_t** out_ptr,
     size_t* out_len)
-{
-    if (!svc_ptr || svc_len == 0u || !out_ptr || !out_len) {
+{{
+    if (!svc_ptr || svc_len == 0u || !out_ptr || !out_len) {{
         return CORDIS_STATUS_INVALID_ARG;
-    }
-    if (codec != CORDIS_CODEC_JSON && codec != CORDIS_CODEC_CBOR) {
+    }}
+    if (codec != CORDIS_CODEC_JSON && codec != CORDIS_CODEC_CBOR) {{
         return CORDIS_STATUS_CODEC_UNSUPPORTED;
-    }
+    }}
     uint8_t* copy = (uint8_t*)cordis_alloc(req_len);
-    if (!copy) {
-        return CORDIS_STATUS_INTERNAL;
-    }
-    if (req_len > 0u) {
+    if (!copy) {{
+        return CORDIS_STATUS_UNAVAILABLE;
+    }}
+    if (req_len > 0u) {{
         memcpy(copy, req_ptr, req_len);
-    }
+    }}
     *out_ptr = copy;
     *out_len = req_len;
     return CORDIS_STATUS_OK;
-}
+}}
 
-int main(void) {
-    /* Verify ABI version, opcodes, codecs, and 1-to-1 AbiStatusCode values */
-    assert(CORDIS_ABI_MAJOR == 1u);
-    assert(CORDIS_ABI_MINOR == 0u);
-    assert(CORDIS_OP_PROVIDE_SERVICE == 1u);
-    assert(CORDIS_OP_CONTAINER_DIR == 11u);
-    assert(CORDIS_STATUS_OK == 0u);
-    assert(CORDIS_STATUS_INVALID_ARG == 1u);
-    assert(CORDIS_STATUS_NOT_FOUND == 2u);
-    assert(CORDIS_STATUS_PERMISSION_DENIED == 3u);
-    assert(CORDIS_STATUS_UNAVAILABLE == 11u);
-    assert(CORDIS_STATUS_CODEC_UNSUPPORTED == 12u);
-    assert(CORDIS_STATUS_POLLED_AFTER_COMPLETION == 13u);
-    assert(CORDIS_STATUS_CODEC_CHANGED == 14u);
-    assert(CORDIS_CODEC_JSON == 1u);
-    assert(CORDIS_CODEC_CBOR == 2u);
-    assert(CORDIS_CODEC_RKYV == 4u);
-    assert(CORDIS_CODEC_POSTCARD == 8u);
+int main(void) {{
+{parity_assertions}
 
-    /* Verify CORDIS_TRY propagation */
+    /* Verify CORDIS_EMPTY_VIEW and CORDIS_TRY propagation */
+    cordis_bytes_view_t empty_view = CORDIS_EMPTY_VIEW;
+    assert(empty_view.ptr == NULL && empty_view.len == 0u);
     assert(try_helper(CORDIS_STATUS_OK, CORDIS_STATUS_OK) == CORDIS_STATUS_OK);
     assert(try_helper(CORDIS_STATUS_PERMISSION_DENIED, CORDIS_STATUS_OK)
         == CORDIS_STATUS_PERMISSION_DENIED);
@@ -145,7 +351,7 @@ int main(void) {
     assert(host_calls == 1);
 
     /* Round-trip host_call + cordis_service_dispatch + cordis_free under ASan */
-    cordis_bytes_view_t req = CORDIS_STR("{\"ping\":1}");
+    cordis_bytes_view_t req = CORDIS_STR("{{\"ping\":1}}");
     uint8_t* out_ptr = NULL;
     size_t out_len = 0u;
     assert(thin_ctx.host_call(
@@ -162,6 +368,9 @@ int main(void) {
     out_len = 0u;
     cordis_bytes_view_t svc = CORDIS_STR("demo.echo");
     assert(cordis_service_dispatch(
+        svc.ptr, svc.len, CORDIS_CODEC_JSON, req.ptr, req.len, NULL, &out_len)
+        == CORDIS_STATUS_INVALID_ARG);
+    assert(cordis_service_dispatch(
         svc.ptr, svc.len, 99u, req.ptr, req.len, &out_ptr, &out_len)
         == CORDIS_STATUS_CODEC_UNSUPPORTED);
     assert(cordis_service_dispatch(
@@ -171,8 +380,10 @@ int main(void) {
     cordis_free(out_ptr, out_len);
 
     return 0;
+}}
+"#
+    )
 }
-"#;
 
 fn find_c_compiler() -> Option<String> {
     if let Ok(cc) = std::env::var("CC") {
@@ -275,8 +486,44 @@ fn compile_source(
     );
 }
 
+// =============================================================================
+// 2. Positive & Single-Field Perturbation Table + 3. Boundary & Fail-Closed
+// =============================================================================
+
 #[test]
-fn cordis_abi_header_compiles_strict_c11_and_passes_asan() {
+fn cordis_abi_header_text_excludes_deleted_cap_macros_and_defines_every_table_row() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let header_path = manifest_dir.join("include").join("cordis_abi.h");
+    let text = std::fs::read_to_string(&header_path).expect("read cordis_abi.h");
+
+    let mut failures = Vec::new();
+    for deleted in DELETED_CAP_MACROS {
+        if text.contains(deleted) {
+            failures.push(format!(
+                "deleted draft macro `{deleted}` still appears in cordis_abi.h"
+            ));
+        }
+    }
+    if text.contains("CORDIS_CAP_") {
+        failures.push("unexpected `CORDIS_CAP_` token remains in cordis_abi.h".to_owned());
+    }
+    for case in HEADER_CONSTANT_PARITY_CASES {
+        if !text.contains(&format!("#define {}", case.c_macro)) {
+            failures.push(format!(
+                "missing `#define {}` in cordis_abi.h",
+                case.c_macro
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "cordis_abi.h static parity audit failures:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn cordis_abi_header_compiles_strict_c11_parity_table_and_passes_asan() {
     let Some(cc) = find_c_compiler() else {
         return;
     };
@@ -284,8 +531,7 @@ fn cordis_abi_header_compiles_strict_c11_and_passes_asan() {
     let include_dir = manifest_dir.join("include");
     assert!(include_dir.join("cordis_abi.h").exists());
 
-    let tmp_dir =
-        std::env::temp_dir().join(format!("cordis_abi_c11_test_{}", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!("cordis_abi_c11_test_{}", std::process::id()));
     std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
 
     let c_src = tmp_dir.join("plugin_test.c");
@@ -295,7 +541,7 @@ fn cordis_abi_header_compiles_strict_c11_and_passes_asan() {
         "plugin_test"
     });
 
-    std::fs::write(&c_src, THIN_WAIST_TEST_SOURCE).expect("write C test source");
+    std::fs::write(&c_src, build_thin_waist_test_source()).expect("write C test source");
     compile_source(&cc, false, &include_dir, &c_src, &bin_path);
 
     let run = Command::new(&bin_path)
@@ -306,8 +552,12 @@ fn cordis_abi_header_compiles_strict_c11_and_passes_asan() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+// =============================================================================
+// 4. Concurrency / Resource / Complexity Probes (C++17 + ASan/LSan)
+// =============================================================================
+
 #[test]
-fn cordis_abi_header_compiles_strict_cpp17_and_passes_asan() {
+fn cordis_abi_header_compiles_strict_cpp17_parity_table_and_passes_asan() {
     let Some(cxx) = find_cpp_compiler() else {
         return;
     };
@@ -326,7 +576,7 @@ fn cordis_abi_header_compiles_strict_cpp17_and_passes_asan() {
         "plugin_test_cpp"
     });
 
-    std::fs::write(&cpp_src, THIN_WAIST_TEST_SOURCE).expect("write C++ test source");
+    std::fs::write(&cpp_src, build_thin_waist_test_source()).expect("write C++ test source");
     compile_source(&cxx, true, &include_dir, &cpp_src, &bin_path);
 
     let run = Command::new(&bin_path)

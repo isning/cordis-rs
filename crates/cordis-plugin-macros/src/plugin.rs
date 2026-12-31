@@ -174,10 +174,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let (cfg_ty, call_expr) = if inputs.len() == 1 {
         let impl_fn = format_ident!("__cordis_plugin_impl_{}", func.sig.ident);
-        (
-            quote! { () },
-            quote! { #impl_fn(ctx).await },
-        )
+        (quote! { () }, quote! { #impl_fn(ctx).await })
     } else {
         let second = match inputs[1] {
             FnArg::Typed(pat_ty) => &pat_ty.ty,
@@ -188,10 +185,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             }
         };
         let impl_fn = format_ident!("__cordis_plugin_impl_{}", func.sig.ident);
-        (
-            quote! { #second },
-            quote! { #impl_fn(ctx, cfg).await },
-        )
+        (quote! { #second }, quote! { #impl_fn(ctx, cfg).await })
     };
 
     // Validate first argument is not `self`.

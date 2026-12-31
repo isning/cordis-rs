@@ -53,10 +53,63 @@ mod gated;
 mod harness;
 mod update;
 
-#[cfg(test)]
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../../tests/support/harness.rs"]
-pub(crate) mod test_harness;
+mod raw_test_harness;
+
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) fn ensure_core_test_singletons_warmed() {
+    static WARMED: std::sync::Once = std::sync::Once::new();
+    if WARMED.is_completed() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = raw_test_harness::FdLeakGuard::capture("core_singleton_warmup");
+        WARMED.call_once(|| {
+            let _ = crate::runtime::RuntimeBinding::shared_unattached().completion_handle();
+        });
+        std::panic::panic_any(());
+    }));
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) fn run_serialized_core_test(test_name: &'static str, run: impl FnOnce()) {
+    test_harness::with_serialized_fd_guard(test_name, || {}, run);
+}
+
+#[cfg(test)]
+pub(crate) fn test_barrier_wait(barrier: &std::sync::Barrier) {
+    #[cfg(not(target_family = "wasm"))]
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(|| {
+            barrier.wait();
+        });
+        return;
+    }
+    barrier.wait();
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) mod test_harness {
+    pub(crate) use crate::raw_test_harness::{
+        CountingAlloc, DEFAULT_WATCHDOG_TIMEOUT_MS, SplitMix64, cordis_test,
+        resolve_watchdog_timeout, run_watched_pass,
+    };
+
+    pub(crate) fn with_serialized_fd_guard<F>(
+        test_name: &'static str,
+        warmup: impl FnOnce(),
+        run: F,
+    ) where
+        F: FnOnce(),
+    {
+        crate::ensure_core_test_singletons_warmed();
+        crate::raw_test_harness::with_serialized_fd_guard(test_name, warmup, run);
+    }
+}
+
 #[cfg(test)]
 mod vocabulary_inventory;
 
@@ -163,7 +216,8 @@ pub mod __internal {
     #[cfg(feature = "experimental-foreign")]
     pub use crate::context::PortableEventRegistrationAttempt;
     pub use crate::context::{
-        ForeignContextCapability, ForeignFiberProjection, GenerationContext, StaleForeignGeneration,
+        ForeignContextCapability, ForeignFiberProjection, GenerationContext, RootServiceInitError,
+        StaleForeignGeneration,
     };
     pub use crate::effect::CoalescedCallerDriven;
     pub use crate::runtime::{

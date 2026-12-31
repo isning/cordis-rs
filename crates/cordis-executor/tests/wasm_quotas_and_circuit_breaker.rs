@@ -3,6 +3,11 @@
 //! StoreLimits memory cap), zero leaked Stores, ExecutorMetrics, and
 //! CircuitBreaker state transitions.
 
+#[path = "../../../tests/support/harness.rs"]
+mod harness;
+#[path = "wasm_quotas_and_circuit_breaker_parts/limits_perturbation.rs"]
+mod limits_perturbation;
+
 use std::time::Duration;
 
 use cordis_core::Context as CoreContext;

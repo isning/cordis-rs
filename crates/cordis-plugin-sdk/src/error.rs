@@ -13,7 +13,16 @@ pub type PluginResult<T = ()> = Result<T, PluginError>;
 
 /// Structured error returned across Cordis plugin, service, event, and stream APIs.
 #[derive(
-    Clone, Debug, PartialEq, Eq, Error, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Error,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
 )]
 #[error("{message}")]
 pub struct PluginError {
@@ -87,7 +96,11 @@ impl PluginError {
             .code
             .as_deref()
             .unwrap_or_else(|| status.default_code());
-        AbiError::new(status, AbiStr::from_str_slice(code), AbiStr::from_str_slice(&self.message))
+        AbiError::new(
+            status,
+            AbiStr::from_str_slice(code),
+            AbiStr::from_str_slice(&self.message),
+        )
     }
 }
 
@@ -110,9 +123,10 @@ impl From<std::convert::Infallible> for PluginError {
 impl From<ServiceError> for PluginError {
     fn from(err: ServiceError) -> Self {
         match err {
-            ServiceError::NotFound { service } => {
-                Self::with_status(AbiStatusCode::NotFound, format!("service `{service}` not found"))
-            }
+            ServiceError::NotFound { service } => Self::with_status(
+                AbiStatusCode::NotFound,
+                format!("service `{service}` not found"),
+            ),
             ServiceError::CodecUnsupported { service, detail } => Self::with_status(
                 AbiStatusCode::CodecUnsupported,
                 format!("service `{service}` codec unsupported: {detail}"),

@@ -68,8 +68,13 @@ mod reentry {
         for portable in [false, true] {
             let root = Context::new();
             let domain = V8CompatibilityDomainId::new("fixture/service-reentry").unwrap();
-            let executor =
-                Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+            let executor = Arc::new(
+                V8ActorExecutor::start_compatibility_domain(
+                    domain.clone(),
+                    cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+                )
+                .unwrap(),
+            );
             let mut retired: Option<NativePortableServiceRef<GeneratedEcho>> = None;
             for revision in 1..=2 {
                 let provider = root

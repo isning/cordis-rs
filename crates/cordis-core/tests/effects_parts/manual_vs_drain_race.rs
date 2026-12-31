@@ -468,6 +468,7 @@ pub(crate) async fn verify_registration_during_failed_rollback_is_refused() {
         0,
         "no resident attempted Fiber survives the failed creation"
     );
+    *slot.lock() = None;
 }
 
 struct ReentrantOnDrop {

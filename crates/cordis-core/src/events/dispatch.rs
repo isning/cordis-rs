@@ -32,14 +32,14 @@ struct ListenerObservationMeta {
 }
 
 fn publish_listener_change(
-    root: &Root,
+    observations: &crate::observation::ObservationHub,
     change: crate::observation::ListenerChange,
     meta: &ListenerObservationMeta,
 ) {
-    if !root.observations.has_observers() {
+    if !observations.has_observers() {
         return;
     }
-    root.observations.publish(
+    observations.publish(
         crate::observation::RuntimeObservation::ListenerRegistration {
             change,
             listener: meta.id.clone(),
@@ -55,9 +55,7 @@ fn claim_entry(root: &Root, event: &EventName, entry: &HookEntry) -> bool {
     let (claimed, unregistration) = root.events.claim_entry(event, entry);
     if !matches!(unregistration, ClaimedUnregistration::None) && root.observations.has_observers() {
         let obs_event = match unregistration {
-            ClaimedUnregistration::WirePrefix(prefix) => {
-                EventName::dynamic(prefix.into_string())
-            }
+            ClaimedUnregistration::WirePrefix(prefix) => EventName::dynamic(prefix.into_string()),
             ClaimedUnregistration::Exact => event.clone(),
             ClaimedUnregistration::None => unreachable!(),
         };
@@ -72,7 +70,7 @@ fn claim_entry(root: &Root, event: &EventName, entry: &HookEntry) -> bool {
             options: entry.options,
         };
         publish_listener_change(
-            root,
+            &root.observations,
             crate::observation::ListenerChange::Unregistered,
             &meta,
         );
@@ -260,8 +258,7 @@ struct CarrierPayload {
     origin_tag: Option<u64>,
 }
 
-type CarrierFuture =
-    Pin<Box<dyn Future<Output = Result<CarrierPayload, DispatchError>> + Send>>;
+type CarrierFuture = Pin<Box<dyn Future<Output = Result<CarrierPayload, DispatchError>> + Send>>;
 type CarrierNext = Box<dyn FnOnce(CarrierPayload) -> CarrierFuture + Send>;
 
 #[derive(Clone, Copy)]
@@ -488,7 +485,7 @@ impl Context {
             contract,
             hook: Some(hook),
         };
-        let cleanup = listener_cleanup(self.root.clone(), store.clone(), meta.clone());
+        let cleanup = listener_cleanup(self.root.observations.clone(), store.clone(), meta.clone());
         // Test-only handoff before lifecycle admission. No framework lock has
         // been acquired, so a closing generation can win while this call is
         // deterministically paused.
@@ -509,7 +506,7 @@ impl Context {
             slot.arm(&fiber, token);
         }
         publish_listener_change(
-            &self.root,
+            &self.root.observations,
             crate::observation::ListenerChange::Registered,
             &meta,
         );
@@ -522,14 +519,14 @@ impl Context {
             &event,
         );
         let remove_store = store.clone();
-        let remove_root = self.root.clone();
+        let remove_observations = self.root.observations.clone();
         let remove_meta = meta.clone();
         Ok(ListenerRegistration {
             remove: Arc::new(move |registration| {
                 let removed = remove_store.remove(&event, registration);
                 if removed {
                     publish_listener_change(
-                        &remove_root,
+                        &remove_observations,
                         crate::observation::ListenerChange::Unregistered,
                         &remove_meta,
                     );
@@ -692,16 +689,14 @@ impl Context {
         Err: Error + 'static,
     {
         let prefix = prefix.into();
-        let registration = self.clone();
+        let registration = self.axes();
         let callback: super::store::ErasedPrefixWireListener =
-            Arc::new(move |event_name, payload| {
-                let fut = listener(registration.clone(), event_name, payload);
+            Arc::new(move |root, event_name, payload| {
+                let fut = listener(registration.bind(root), event_name, payload);
                 Box::pin(async move {
                     fut.await
                         .map(|value| {
-                            CallbackValue::Responder(
-                                value.map(|v| Box::new(v) as ErasedPayload),
-                            )
+                            CallbackValue::Responder(value.map(|v| Box::new(v) as ErasedPayload))
                         })
                         .map_err(super::listener::normalize_returned)
                 })
@@ -727,13 +722,9 @@ impl Context {
             prefix,
             hook: Some(hook),
         };
-        let cleanup = prefix_listener_cleanup(self.root.clone(), store.clone(), meta.clone());
-        let publication = crate::gated::push_gated_for(
-            &fiber,
-            generation,
-            cleanup,
-            &mut publish,
-        );
+        let cleanup =
+            prefix_listener_cleanup(self.root.observations.clone(), store.clone(), meta.clone());
+        let publication = crate::gated::push_gated_for(&fiber, generation, cleanup, &mut publish);
         let (token, ()) = publication.map_err(|error| match error {
             crate::gated::GatedPublishError::PublishRefused(_) => {
                 unreachable!("prefix wire hook registration does not conflict with contracts")
@@ -746,19 +737,19 @@ impl Context {
             slot.arm(&fiber, token);
         }
         publish_listener_change(
-            &self.root,
+            &self.root.observations,
             crate::observation::ListenerChange::Registered,
             &meta,
         );
         let remove_store = store;
-        let remove_root = self.root.clone();
+        let remove_observations = self.root.observations.clone();
         let remove_meta = meta;
         Ok(ListenerRegistration {
             remove: Arc::new(move |registration| {
                 let removed = remove_store.remove_prefix(registration);
                 if removed {
                     publish_listener_change(
-                        &remove_root,
+                        &remove_observations,
                         crate::observation::ListenerChange::Unregistered,
                         &remove_meta,
                     );
@@ -1048,7 +1039,10 @@ impl Context {
         )
     }
 
-    fn preflight_core(&self, query: PreflightQuery<'_>) -> Result<PreflightSnapshot, DispatchError> {
+    fn preflight_core(
+        &self,
+        query: PreflightQuery<'_>,
+    ) -> Result<PreflightSnapshot, DispatchError> {
         if let Routing::Scoped(scope) = query.routing
             && !scope.belongs_to(&self.root.scope_membership)
         {
@@ -1331,6 +1325,7 @@ impl Context {
     }
 
     async fn invoke_entry_plain(
+        root: &Arc<Root>,
         entry: Arc<HookEntry>,
         lane_select: LaneSelect,
         event_name: &str,
@@ -1342,15 +1337,15 @@ impl Context {
                 .kind(&entry.lane)
                 .expect("selected lane must be present on HookEntry");
             match kind {
-                HookKind::Plain { callback, .. } => callback(payload),
+                HookKind::Plain { callback, .. } => callback(root, payload),
                 HookKind::WirePrefix { callback } => {
                     let wire = *payload
                         .downcast::<OpaqueWirePayload>()
                         .expect("WirePrefix hook receives OpaqueWirePayload");
-                    callback(event_name, wire)
+                    callback(root, event_name, wire)
                 }
                 #[cfg(feature = "experimental-foreign")]
-                HookKind::Dynamic { plain, .. } => plain(payload),
+                HookKind::Dynamic { plain, .. } => plain(root, payload),
                 HookKind::Around(_) => unreachable!("preflight excludes Around from plain invoke"),
             }
         })
@@ -1359,6 +1354,7 @@ impl Context {
     }
 
     async fn invoke_entry_around(
+        root: &Arc<Root>,
         entry: Arc<HookEntry>,
         lane_select: LaneSelect,
         payload: ErasedPayload,
@@ -1371,9 +1367,9 @@ impl Context {
                 .kind(&entry.lane)
                 .expect("selected lane must be present on HookEntry");
             match kind {
-                HookKind::Around(callback) => callback(payload, next),
+                HookKind::Around(callback) => callback(root, payload, next),
                 #[cfg(feature = "experimental-foreign")]
-                HookKind::Dynamic { around, .. } => around(payload, next),
+                HookKind::Dynamic { around, .. } => around(root, payload, next),
                 HookKind::Plain { .. } | HookKind::WirePrefix { .. } => {
                     unreachable!("plain or prefix hook cannot enter invoke_entry_around")
                 }
@@ -1417,12 +1413,15 @@ impl Context {
             }
         };
         result.map_err(|err| match err {
-            ChainError::Invocation(failure) => ChainError::Invocation(failure.correlate(registration)),
+            ChainError::Invocation(failure) => {
+                ChainError::Invocation(failure.correlate(registration))
+            }
             ChainError::Dispatch(dispatch) => ChainError::Dispatch(dispatch),
         })
     }
 
     async fn dispatch_query_entry(
+        root: &Arc<Root>,
         entry: Arc<HookEntry>,
         lane_select: LaneSelect,
         event_name: &str,
@@ -1438,7 +1437,7 @@ impl Context {
             HookKind::Dynamic { .. } => super::ListenerRole::Responder,
             HookKind::Around(_) => unreachable!("preflight excludes Around from query"),
         };
-        let value = Self::invoke_entry_plain(entry, lane_select, event_name, payload).await?;
+        let value = Self::invoke_entry_plain(root, entry, lane_select, event_name, payload).await?;
         match (role, value) {
             (super::ListenerRole::Observer, CallbackValue::Observer) => Ok(None),
             (super::ListenerRole::Responder, CallbackValue::Responder(None)) => Ok(None),
@@ -1540,7 +1539,14 @@ impl Context {
             if !claim_entry(&self.root, event, entry_ref) {
                 continue;
             }
-            let entry = take_or_clone_entry(&mut hooks, idx);
+            let entry = if selected_indices.is_some_and(|v| v[pos + 1..].contains(&idx)) {
+                hooks[idx]
+                    .as_ref()
+                    .expect("hook entry slot present")
+                    .clone()
+            } else {
+                take_or_clone_entry(&mut hooks, idx)
+            };
             let payload = if Some(pos) == last_eligible_pos {
                 args.take().expect("args moved on final listener")
             } else {
@@ -1549,6 +1555,7 @@ impl Context {
                     .clone()
             };
             if let Err(failure) = Self::invoke_entry_plain(
+                &self.root,
                 entry,
                 lane_select,
                 event.as_str(),
@@ -1604,7 +1611,13 @@ impl Context {
                     .expect("args available before final parallel listener")
                     .clone()
             };
-            Self::invoke_entry_plain(entry, lane_select, event.as_str(), Box::new(payload))
+            Self::invoke_entry_plain(
+                &self.root,
+                entry,
+                lane_select,
+                event.as_str(),
+                Box::new(payload),
+            )
         });
         let failures = join_all(invocations)
             .await
@@ -1661,8 +1674,14 @@ impl Context {
                     .expect("args available before final query listener")
                     .clone()
             };
-            match Self::dispatch_query_entry(entry, lane_select, event.as_str(), Box::new(payload))
-                .await
+            match Self::dispatch_query_entry(
+                &self.root,
+                entry,
+                lane_select,
+                event.as_str(),
+                Box::new(payload),
+            )
+            .await
             {
                 Ok(None) => {}
                 Ok(Some(output)) => {
@@ -1708,8 +1727,10 @@ impl Context {
             let args = *payload
                 .downcast::<E::Args>()
                 .expect("Event contract guarantees waterfall tail Args type");
-            let future = std::panic::catch_unwind(AssertUnwindSafe(|| tail(args)))
-                .map_err(|panic| ChainError::Invocation(InvocationFailure::panic(panic_message(panic))));
+            let future =
+                std::panic::catch_unwind(AssertUnwindSafe(|| tail(args))).map_err(|panic| {
+                    ChainError::Invocation(InvocationFailure::panic(panic_message(panic)))
+                });
             Box::pin(async move {
                 let future = future?;
                 let result = AssertUnwindSafe(future)
@@ -1723,7 +1744,9 @@ impl Context {
                     Err(error) => {
                         std::panic::catch_unwind(AssertUnwindSafe(|| map_tail_error(error)))
                             .map_err(|panic| {
-                                ChainError::Invocation(InvocationFailure::panic(panic_message(panic)))
+                                ChainError::Invocation(InvocationFailure::panic(panic_message(
+                                    panic,
+                                )))
                             })
                             .and_then(|failure| Err(ChainError::Invocation(failure)))
                     }
@@ -1797,7 +1820,7 @@ impl Context {
                         lane_select,
                         exec_payload: payload,
                         #[cfg(feature = "experimental-foreign")]
-                        target_domain: target,
+                            target_domain: target,
                         #[cfg(feature = "experimental-foreign")]
                         wait_guard,
                     } = admitted;
@@ -1822,6 +1845,7 @@ impl Context {
                             None
                         };
                         let plain_result = Context::invoke_entry_plain(
+                            &root,
                             hook,
                             lane_select,
                             event.as_str(),
@@ -1842,7 +1866,9 @@ impl Context {
                                     ))
                                     .await
                             }
-                            Ok(_) => unreachable!("Mapper/WirePrefix adapter returns a mapped payload"),
+                            Ok(_) => {
+                                unreachable!("Mapper/WirePrefix adapter returns a mapped payload")
+                            }
                             Err(mut failure) => {
                                 drop_uncalled_downstream(&uncalled, downstream, Some(&mut failure));
                                 Err(ChainError::Invocation(failure))
@@ -1850,11 +1876,15 @@ impl Context {
                         }
                     } else {
                         #[cfg(feature = "experimental-foreign")]
-                        let _around_domain = active_around
-                            .as_ref()
-                            .zip(target.as_ref())
-                            .map(|(active, target)| AroundDomainGuard::enter(active, target.clone()));
-                        Context::invoke_entry_around(hook, lane_select, payload, downstream).await
+                        let _around_domain =
+                            active_around
+                                .as_ref()
+                                .zip(target.as_ref())
+                                .map(|(active, target)| {
+                                    AroundDomainGuard::enter(active, target.clone())
+                                });
+                        Context::invoke_entry_around(&root, hook, lane_select, payload, downstream)
+                            .await
                     }
                 })
             }));
@@ -1966,8 +1996,7 @@ impl Context {
             let entry = slot
                 .as_ref()
                 .expect("preflight snapshot slots are populated before dispatch");
-            if !entry.is_eligible(routing)
-                || !entry.live.load(std::sync::atomic::Ordering::Acquire)
+            if !entry.is_eligible(routing) || !entry.live.load(std::sync::atomic::Ordering::Acquire)
             {
                 continue;
             }
@@ -1984,7 +2013,9 @@ impl Context {
         if last_wire_idx.is_some() {
             let enc = encoder.take().expect("lazy wire encoder runs at most once");
             let payload = match std::panic::catch_unwind(AssertUnwindSafe(|| {
-                enc(args.as_ref().expect("args available before preflight encode"))
+                enc(args
+                    .as_ref()
+                    .expect("args available before preflight encode"))
             })) {
                 Ok(Ok(payload)) => payload,
                 Ok(Err(err)) => {
@@ -2040,6 +2071,7 @@ impl Context {
                             .clone()
                     };
                     Self::invoke_entry_plain(
+                        &self.root,
                         entry,
                         LaneSelect::Native,
                         event.as_str(),
@@ -2054,6 +2086,7 @@ impl Context {
                         encoded_wire.as_ref().expect("wire payload encoded").clone()
                     };
                     Self::invoke_entry_plain(
+                        &self.root,
                         entry,
                         LaneSelect::Wire,
                         event.as_str(),
@@ -2407,8 +2440,7 @@ impl Context {
             let entry = slot
                 .as_ref()
                 .expect("preflight snapshot slots are populated before dispatch");
-            if !entry.is_eligible(routing)
-                || !entry.live.load(std::sync::atomic::Ordering::Acquire)
+            if !entry.is_eligible(routing) || !entry.live.load(std::sync::atomic::Ordering::Acquire)
             {
                 continue;
             }
@@ -2456,6 +2488,7 @@ impl Context {
                             .clone()
                     };
                     match Self::dispatch_query_entry(
+                        &self.root,
                         entry,
                         LaneSelect::Native,
                         event.as_str(),
@@ -2485,6 +2518,7 @@ impl Context {
                     };
                     let registration = entry.id.clone();
                     match Self::dispatch_query_entry(
+                        &self.root,
                         entry,
                         LaneSelect::Wire,
                         event.as_str(),
@@ -2503,13 +2537,14 @@ impl Context {
                             })) {
                                 Ok(Ok(decoded)) => Ok(QueryOutcome::Answer(decoded)),
                                 Ok(Err(err)) => {
-                                    let failure = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                                        InvocationFailure::returned(err.to_string())
-                                    }))
-                                    .unwrap_or_else(|panic| {
-                                        InvocationFailure::panic(panic_message(panic))
-                                    })
-                                    .correlate(registration);
+                                    let failure =
+                                        std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                            InvocationFailure::returned(err.to_string())
+                                        }))
+                                        .unwrap_or_else(|panic| {
+                                            InvocationFailure::panic(panic_message(panic))
+                                        })
+                                        .correlate(registration);
                                     Err(DispatchError::Invocation(failure))
                                 }
                                 Err(panic) => Err(DispatchError::Invocation(
@@ -2707,43 +2742,37 @@ impl Context {
     {
         let event = EventName::from_static(E::NAME);
         let preflight = self.preflight_mixed::<E>(&event, &routing, EventOperation::Waterfall);
-        self.run_waterfall_dispatched(
-            &event,
-            &routing,
-            preflight,
-            tail,
-            |snapshot, tail| {
-                let event_ref = &event;
-                let routing_ref = &routing;
-                async move {
-                    if snapshot.wire_only_hook_count == 0 {
-                        // Homogeneous Native/Dual chain: zero transcoding.
-                        self.waterfall_inner::<E, F, Fut, Err>(
-                            WaterfallPlan {
-                                event: event_ref,
-                                routing: routing_ref,
-                                lane_select: LaneSelect::Native,
-                            },
-                            snapshot.hooks,
-                            args,
-                            tail,
-                            |error| InvocationFailure::returned(error.to_string()),
-                        )
-                        .await
-                    } else {
-                        self.waterfall_mixed_inner::<E, F, Fut, Err>(
-                            event_ref,
-                            snapshot.hooks,
-                            routing_ref,
-                            args,
-                            transcoder,
-                            tail,
-                        )
-                        .await
-                    }
+        self.run_waterfall_dispatched(&event, &routing, preflight, tail, |snapshot, tail| {
+            let event_ref = &event;
+            let routing_ref = &routing;
+            async move {
+                if snapshot.wire_only_hook_count == 0 {
+                    // Homogeneous Native/Dual chain: zero transcoding.
+                    self.waterfall_inner::<E, F, Fut, Err>(
+                        WaterfallPlan {
+                            event: event_ref,
+                            routing: routing_ref,
+                            lane_select: LaneSelect::Native,
+                        },
+                        snapshot.hooks,
+                        args,
+                        tail,
+                        |error| InvocationFailure::returned(error.to_string()),
+                    )
+                    .await
+                } else {
+                    self.waterfall_mixed_inner::<E, F, Fut, Err>(
+                        event_ref,
+                        snapshot.hooks,
+                        routing_ref,
+                        args,
+                        transcoder,
+                        tail,
+                    )
+                    .await
                 }
-            },
-        )
+            }
+        })
         .await
     }
 
@@ -2779,17 +2808,23 @@ impl Context {
                             (tail_transcoder.decode_args)(wire)
                         }))
                         .map_err(|panic| {
-                            DispatchError::Invocation(InvocationFailure::panic(panic_message(panic)))
+                            DispatchError::Invocation(InvocationFailure::panic(panic_message(
+                                panic,
+                            )))
                         })?
                         .map_err(DispatchError::Invocation)?
                     }
                 };
                 let future = std::panic::catch_unwind(AssertUnwindSafe(|| tail(native_args)))
-                    .map_err(|panic| DispatchError::Invocation(InvocationFailure::panic(panic_message(panic))))?;
+                    .map_err(|panic| {
+                        DispatchError::Invocation(InvocationFailure::panic(panic_message(panic)))
+                    })?;
                 let result = AssertUnwindSafe(future)
                     .catch_unwind()
                     .await
-                    .map_err(|panic| DispatchError::Invocation(InvocationFailure::panic(panic_message(panic))))?;
+                    .map_err(|panic| {
+                        DispatchError::Invocation(InvocationFailure::panic(panic_message(panic)))
+                    })?;
                 match result {
                     Ok(output) => Ok(CarrierPayload {
                         lane: CarrierLane::Native,
@@ -2799,7 +2834,9 @@ impl Context {
                     Err(error) => std::panic::catch_unwind(AssertUnwindSafe(|| {
                         InvocationFailure::returned(error.to_string())
                     }))
-                    .map_err(|panic| DispatchError::Invocation(InvocationFailure::panic(panic_message(panic))))
+                    .map_err(|panic| {
+                        DispatchError::Invocation(InvocationFailure::panic(panic_message(panic)))
+                    })
                     .and_then(|f| Err(DispatchError::Invocation(f))),
                 }
             })
@@ -2858,9 +2895,7 @@ impl Context {
                         carrier
                             .payload
                             .downcast_ref::<OpaqueWirePayload>()
-                            .map_or(carrier.origin_tag, |w| {
-                                w.origin_tag.or(carrier.origin_tag)
-                            })
+                            .map_or(carrier.origin_tag, |w| w.origin_tag.or(carrier.origin_tag))
                     } else {
                         carrier.origin_tag
                     };
@@ -2893,11 +2928,7 @@ impl Context {
                                             .expect("Wire lane carries OpaqueWirePayload")
                                             .codec;
                                         if codec_mask.contains(incoming_codec) {
-                                            (
-                                                CarrierLane::Wire,
-                                                LaneSelect::Wire,
-                                                Some(*codec_mask),
-                                            )
+                                            (CarrierLane::Wire, LaneSelect::Wire, Some(*codec_mask))
                                         } else {
                                             (CarrierLane::Native, LaneSelect::Native, None)
                                         }
@@ -2925,22 +2956,25 @@ impl Context {
                                             .payload
                                             .downcast_ref::<E::Args>()
                                             .expect("Native carrier carries E::Args");
-                                        let mut wire = match std::panic::catch_unwind(
-                                            AssertUnwindSafe(|| (step_transcoder.encode_args)(native)),
-                                        ) {
-                                            Ok(Ok(wire)) => wire,
-                                            Err(panic) => {
-                                                return Err(DispatchError::Invocation(
-                                                    InvocationFailure::panic(panic_message(panic))
+                                        let mut wire =
+                                            match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                                (step_transcoder.encode_args)(native)
+                                            })) {
+                                                Ok(Ok(wire)) => wire,
+                                                Err(panic) => {
+                                                    return Err(DispatchError::Invocation(
+                                                        InvocationFailure::panic(panic_message(
+                                                            panic,
+                                                        ))
                                                         .correlate(hook_ref.id.clone()),
-                                                ));
-                                            }
-                                            Ok(Err(f)) => {
-                                                return Err(DispatchError::Invocation(
-                                                    f.correlate(hook_ref.id.clone()),
-                                                ));
-                                            }
-                                        };
+                                                    ));
+                                                }
+                                                Ok(Err(f)) => {
+                                                    return Err(DispatchError::Invocation(
+                                                        f.correlate(hook_ref.id.clone()),
+                                                    ));
+                                                }
+                                            };
                                         if wire.origin_tag.is_none() {
                                             wire.origin_tag = carrier_origin_tag;
                                         }
@@ -2976,22 +3010,25 @@ impl Context {
                                             .downcast_ref::<OpaqueWirePayload>()
                                             .expect("Wire carrier carries OpaqueWirePayload")
                                             .clone();
-                                        let native = match std::panic::catch_unwind(
-                                            AssertUnwindSafe(|| (step_transcoder.decode_args)(wire)),
-                                        ) {
-                                            Ok(Ok(native)) => native,
-                                            Err(panic) => {
-                                                return Err(DispatchError::Invocation(
-                                                    InvocationFailure::panic(panic_message(panic))
+                                        let native =
+                                            match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                                (step_transcoder.decode_args)(wire)
+                                            })) {
+                                                Ok(Ok(native)) => native,
+                                                Err(panic) => {
+                                                    return Err(DispatchError::Invocation(
+                                                        InvocationFailure::panic(panic_message(
+                                                            panic,
+                                                        ))
                                                         .correlate(hook_ref.id.clone()),
-                                                ));
-                                            }
-                                            Ok(Err(f)) => {
-                                                return Err(DispatchError::Invocation(
-                                                    f.correlate(hook_ref.id.clone()),
-                                                ));
-                                            }
-                                        };
+                                                    ));
+                                                }
+                                                Ok(Err(f)) => {
+                                                    return Err(DispatchError::Invocation(
+                                                        f.correlate(hook_ref.id.clone()),
+                                                    ));
+                                                }
+                                            };
                                         Ok((
                                             exec_lane,
                                             lane_select,
@@ -3024,7 +3061,7 @@ impl Context {
                         lane_select,
                         exec_payload,
                         #[cfg(feature = "experimental-foreign")]
-                        target_domain: target,
+                            target_domain: target,
                         #[cfg(feature = "experimental-foreign")]
                         wait_guard,
                     } = admitted;
@@ -3050,6 +3087,7 @@ impl Context {
                             None
                         };
                         let plain_result = Context::invoke_entry_plain(
+                            &root,
                             hook,
                             lane_select,
                             event.as_str(),
@@ -3085,7 +3123,9 @@ impl Context {
                                 })
                                 .await
                             }
-                            Ok(_) => unreachable!("Mapper/WirePrefix adapter returns a mapped payload"),
+                            Ok(_) => {
+                                unreachable!("Mapper/WirePrefix adapter returns a mapped payload")
+                            }
                             Err(mut failure) => {
                                 drop_uncalled_downstream(&uncalled, downstream, Some(&mut failure));
                                 Err(DispatchError::Invocation(failure))
@@ -3093,12 +3133,16 @@ impl Context {
                         }
                     } else {
                         #[cfg(feature = "experimental-foreign")]
-                        let _around_domain = active_around
-                            .as_ref()
-                            .zip(target.as_ref())
-                            .map(|(active, target)| AroundDomainGuard::enter(active, target.clone()));
+                        let _around_domain =
+                            active_around
+                                .as_ref()
+                                .zip(target.as_ref())
+                                .map(|(active, target)| {
+                                    AroundDomainGuard::enter(active, target.clone())
+                                });
                         let registration = hook.id.clone();
                         let out = Context::invoke_entry_around(
+                            &root,
                             hook,
                             lane_select,
                             exec_payload,
@@ -3124,24 +3168,23 @@ impl Context {
                                                     .payload
                                                     .downcast::<E::Output>()
                                                     .expect("Native carrier carries E::Output");
-                                                let wire = std::panic::catch_unwind(
-                                                    AssertUnwindSafe(|| {
-                                                        (out_transcoder.encode_output)(&native)
-                                                    }),
-                                                )
-                                                .map_err(|panic| {
-                                                    ChainError::Invocation(
-                                                        InvocationFailure::panic(panic_message(
-                                                            panic,
-                                                        ))
-                                                        .correlate(registration.clone()),
-                                                    )
-                                                })?
-                                                .map_err(|f| {
-                                                    ChainError::Invocation(
-                                                        f.correlate(registration),
-                                                    )
-                                                })?;
+                                                let wire =
+                                                    std::panic::catch_unwind(AssertUnwindSafe(
+                                                        || (out_transcoder.encode_output)(&native),
+                                                    ))
+                                                    .map_err(|panic| {
+                                                        ChainError::Invocation(
+                                                            InvocationFailure::panic(
+                                                                panic_message(panic),
+                                                            )
+                                                            .correlate(registration.clone()),
+                                                        )
+                                                    })?
+                                                    .map_err(|f| {
+                                                        ChainError::Invocation(
+                                                            f.correlate(registration),
+                                                        )
+                                                    })?;
                                                 Ok(Box::new(wire) as ErasedPayload)
                                             }
                                             (CarrierLane::Wire, CarrierLane::Native) => {
@@ -3151,24 +3194,23 @@ impl Context {
                                                     .expect(
                                                         "Wire carrier carries OpaqueWirePayload",
                                                     );
-                                                let native = std::panic::catch_unwind(
-                                                    AssertUnwindSafe(|| {
-                                                        (out_transcoder.decode_output)(wire)
-                                                    }),
-                                                )
-                                                .map_err(|panic| {
-                                                    ChainError::Invocation(
-                                                        InvocationFailure::panic(panic_message(
-                                                            panic,
-                                                        ))
-                                                        .correlate(registration.clone()),
-                                                    )
-                                                })?
-                                                .map_err(|f| {
-                                                    ChainError::Invocation(
-                                                        f.correlate(registration),
-                                                    )
-                                                })?;
+                                                let native =
+                                                    std::panic::catch_unwind(AssertUnwindSafe(
+                                                        || (out_transcoder.decode_output)(wire),
+                                                    ))
+                                                    .map_err(|panic| {
+                                                        ChainError::Invocation(
+                                                            InvocationFailure::panic(
+                                                                panic_message(panic),
+                                                            )
+                                                            .correlate(registration.clone()),
+                                                        )
+                                                    })?
+                                                    .map_err(|f| {
+                                                        ChainError::Invocation(
+                                                            f.correlate(registration),
+                                                        )
+                                                    })?;
                                                 Ok(Box::new(native) as ErasedPayload)
                                             }
                                         }
@@ -3229,31 +3271,21 @@ impl Context {
         Err: Error + 'static,
     {
         let event = EventName::dynamic(event.into());
-        let preflight = self.preflight_wire(
-            &event,
-            &routing,
-            EventOperation::Waterfall,
-            payload.codec,
-        );
-        self.run_waterfall_dispatched(
-            &event,
-            &routing,
-            preflight,
-            tail,
-            |snapshot, tail| {
-                self.waterfall_inner::<WireEvent, F, Fut, Err>(
-                    WaterfallPlan {
-                        event: &event,
-                        routing: &routing,
-                        lane_select: LaneSelect::Wire,
-                    },
-                    snapshot.hooks,
-                    payload,
-                    tail,
-                    |error| InvocationFailure::returned(error.to_string()),
-                )
-            },
-        )
+        let preflight =
+            self.preflight_wire(&event, &routing, EventOperation::Waterfall, payload.codec);
+        self.run_waterfall_dispatched(&event, &routing, preflight, tail, |snapshot, tail| {
+            self.waterfall_inner::<WireEvent, F, Fut, Err>(
+                WaterfallPlan {
+                    event: &event,
+                    routing: &routing,
+                    lane_select: LaneSelect::Wire,
+                },
+                snapshot.hooks,
+                payload,
+                tail,
+                |error| InvocationFailure::returned(error.to_string()),
+            )
+        })
         .await
     }
 
@@ -3286,25 +3318,19 @@ impl Context {
             }
         };
         Ok(self
-            .run_waterfall_dispatched(
-                &event,
-                &routing,
-                snapshot,
-                tail,
-                |snapshot, tail| {
-                    self.waterfall_inner::<WireEvent, F, Fut, Err>(
-                        WaterfallPlan {
-                            event: &event,
-                            routing: &routing,
-                            lane_select: LaneSelect::Wire,
-                        },
-                        snapshot.hooks,
-                        payload,
-                        tail,
-                        |error| InvocationFailure::returned(error.to_string()),
-                    )
-                },
-            )
+            .run_waterfall_dispatched(&event, &routing, snapshot, tail, |snapshot, tail| {
+                self.waterfall_inner::<WireEvent, F, Fut, Err>(
+                    WaterfallPlan {
+                        event: &event,
+                        routing: &routing,
+                        lane_select: LaneSelect::Wire,
+                    },
+                    snapshot.hooks,
+                    payload,
+                    tail,
+                    |error| InvocationFailure::returned(error.to_string()),
+                )
+            })
             .await)
     }
 
@@ -3322,25 +3348,19 @@ impl Context {
         Err: Error + 'static,
     {
         let preflight = self.preflight::<E>(&event, &routing, EventOperation::Waterfall);
-        self.run_waterfall_dispatched(
-            &event,
-            &routing,
-            preflight,
-            tail,
-            |snapshot, tail| {
-                self.waterfall_inner::<E, F, Fut, Err>(
-                    WaterfallPlan {
-                        event: &event,
-                        routing: &routing,
-                        lane_select: LaneSelect::Native,
-                    },
-                    snapshot.hooks,
-                    args,
-                    tail,
-                    |error| InvocationFailure::returned(error.to_string()),
-                )
-            },
-        )
+        self.run_waterfall_dispatched(&event, &routing, preflight, tail, |snapshot, tail| {
+            self.waterfall_inner::<E, F, Fut, Err>(
+                WaterfallPlan {
+                    event: &event,
+                    routing: &routing,
+                    lane_select: LaneSelect::Native,
+                },
+                snapshot.hooks,
+                args,
+                tail,
+                |error| InvocationFailure::returned(error.to_string()),
+            )
+        })
         .await
     }
 
@@ -3373,25 +3393,19 @@ impl Context {
             }
         };
         Ok(self
-            .run_waterfall_dispatched(
-                &event,
-                &routing,
-                snapshot,
-                tail,
-                |snapshot, tail| {
-                    self.waterfall_inner::<E, F, Fut, Err>(
-                        WaterfallPlan {
-                            event: &event,
-                            routing: &routing,
-                            lane_select: LaneSelect::Native,
-                        },
-                        snapshot.hooks,
-                        args,
-                        tail,
-                        |error| InvocationFailure::returned(error.to_string()),
-                    )
-                },
-            )
+            .run_waterfall_dispatched(&event, &routing, snapshot, tail, |snapshot, tail| {
+                self.waterfall_inner::<E, F, Fut, Err>(
+                    WaterfallPlan {
+                        event: &event,
+                        routing: &routing,
+                        lane_select: LaneSelect::Native,
+                    },
+                    snapshot.hooks,
+                    args,
+                    tail,
+                    |error| InvocationFailure::returned(error.to_string()),
+                )
+            })
             .await)
     }
 
@@ -3558,14 +3572,14 @@ impl Context {
 }
 
 fn listener_cleanup(
-    root: Arc<Root>,
+    observations: Arc<crate::observation::ObservationHub>,
     store: Arc<super::store::EventStore>,
     meta: ListenerObservationMeta,
 ) -> crate::effect::Cleanup {
     crate::effect::sync_cleanup(move || {
         if store.remove(&meta.event, &meta.id) {
             publish_listener_change(
-                &root,
+                &observations,
                 crate::observation::ListenerChange::Unregistered,
                 &meta,
             );
@@ -3574,14 +3588,14 @@ fn listener_cleanup(
 }
 
 fn prefix_listener_cleanup(
-    root: Arc<Root>,
+    observations: Arc<crate::observation::ObservationHub>,
     store: Arc<super::store::EventStore>,
     meta: ListenerObservationMeta,
 ) -> crate::effect::Cleanup {
     crate::effect::sync_cleanup(move || {
         if store.remove_prefix(&meta.id) {
             publish_listener_change(
-                &root,
+                &observations,
                 crate::observation::ListenerChange::Unregistered,
                 &meta,
             );
@@ -3593,6 +3607,8 @@ fn prefix_listener_cleanup(
 mod t106_overlap_tests {
     use super::super::store::{T106ProbePoint, install_t106_probe};
     use crate::event::{Event, ListenerRegistrationError, Routing, observer_sync};
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_harness as harness;
     use crate::{Context, Plugin, PreparedPlugin};
     use parking_lot::Mutex;
     use std::convert::Infallible;
@@ -3607,7 +3623,7 @@ mod t106_overlap_tests {
         type Output = ();
     }
 
-    struct CaptureContext(Arc<Mutex<Option<Context>>>);
+    struct CaptureContext(Mutex<Option<tokio::sync::oneshot::Sender<Context>>>);
 
     impl Plugin for CaptureContext {
         type Config = ();
@@ -3620,7 +3636,9 @@ mod t106_overlap_tests {
         }
 
         async fn apply(&self, ctx: Context, _input: &()) -> Result<(), Infallible> {
-            self.0.lock().replace(ctx);
+            if let Some(tx) = self.0.lock().take() {
+                let _ = tx.send(ctx);
+            }
             Ok(())
         }
     }
@@ -3635,115 +3653,119 @@ mod t106_overlap_tests {
 
     async fn fixture() -> (Context, crate::FiberHandle, Context) {
         let root = Context::new();
-        let captured = Arc::new(Mutex::new(None));
+        let (tx, rx) = tokio::sync::oneshot::channel();
         let fiber = root
             .spawn(PreparedPlugin::from_input(
-                CaptureContext(captured.clone()),
+                CaptureContext(Mutex::new(Some(tx))),
                 (),
             ))
             .await
             .unwrap();
-        let child = captured.lock().take().expect("plugin captured its Context");
+        let child = rx.await.expect("plugin captured its Context");
         (root, fiber, child)
     }
 
-    #[cfg(feature = "experimental-foreign")]
-    #[tokio::test]
-    async fn stale_portable_waterfall_contains_uncalled_tail_destruction() {
-        use crate::event::PortableEventContract;
-        use crate::service::{PortableContract, PortableValueNode, ValuePacket};
+    crate::test_harness::cordis_test! {
+        #[cfg(feature = "experimental-foreign")]
+        async fn stale_portable_waterfall_contains_uncalled_tail_destruction() {
+            use crate::event::PortableEventContract;
+            use crate::service::{PortableContract, PortableValueNode, ValuePacket};
 
-        struct PanicOnDrop;
+            struct PanicOnDrop;
 
-        impl Drop for PanicOnDrop {
-            fn drop(&mut self) {
-                panic!("uncalled portable tail dropped");
+            impl Drop for PanicOnDrop {
+                fn drop(&mut self) {
+                    panic!("uncalled portable tail dropped");
+                }
             }
+
+            let (_root, fiber, child) = fixture().await;
+            let stale = child.fiber().capture_generation().unwrap();
+            let capability = crate::context::ForeignContextCapability::capture(&child).unwrap();
+            fiber.restart().await.unwrap();
+            let packet =
+                PortableContract::new("cordis.test", "event", "packet", "1.0.0", [0; 32]).unwrap();
+            let contract =
+                PortableEventContract::new("stale-waterfall", packet.clone(), packet).unwrap();
+            let capture = PanicOnDrop;
+            let result = child
+                .waterfall_portable_in_generation(
+                    contract.clone(),
+                    Routing::Unscoped,
+                    ValuePacket {
+                        root: 0,
+                        nodes: vec![PortableValueNode::Unit],
+                    },
+                    move |_| {
+                        drop(capture);
+                        async { unreachable!("a stale generation must not run the tail") }
+                    },
+                    &stale,
+                )
+                .await;
+            assert!(result.is_err());
+
+            let _ = contract;
+            assert!(capability.enter().is_err());
+            fiber.dispose().await.unwrap();
+    }
         }
 
-        let (_root, fiber, child) = fixture().await;
-        let stale = child.fiber().capture_generation().unwrap();
-        let capability = crate::context::ForeignContextCapability::capture(&child).unwrap();
-        fiber.restart().await.unwrap();
-        let packet =
-            PortableContract::new("cordis.test", "event", "packet", "1.0.0", [0; 32]).unwrap();
-        let contract =
-            PortableEventContract::new("stale-waterfall", packet.clone(), packet).unwrap();
-        let capture = PanicOnDrop;
-        let result = child
-            .waterfall_portable_in_generation(
-                contract.clone(),
-                Routing::Unscoped,
-                ValuePacket {
-                    root: 0,
-                    nodes: vec![PortableValueNode::Unit],
-                },
-                move |_| {
-                    drop(capture);
-                    async { unreachable!("a stale generation must not run the tail") }
-                },
-                &stale,
-            )
-            .await;
-        assert!(result.is_err());
+    crate::test_harness::cordis_test! {
+        #[cfg(all(feature = "experimental-foreign", feature = "internal-api"))]
+        async fn filtered_emit_refuses_replaced_generation_at_admission() {
+            use crate::event::ListenerOptions;
 
-        let _ = contract;
-        assert!(capability.enter().is_err());
-    }
-
-    #[cfg(all(feature = "experimental-foreign", feature = "internal-api"))]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn filtered_emit_refuses_replaced_generation_at_admission() {
-        use crate::event::ListenerOptions;
-
-        let (root, fiber, child) = fixture().await;
-        let event = "cordis/t106-filtered-overlap";
-        let generation = child.fiber().capture_generation().unwrap();
-        let register = |generation: &crate::fiber::GenerationId| {
-            child
-                .on_dynamic_named_in_generation::<T106Event, _, _, _, _, _, _>(
-                    event.into(),
-                    |_, ()| async { Ok::<_, Infallible>(None) },
-                    |_, (), _| async { Ok::<_, Infallible>(()) },
-                    ListenerOptions::default(),
-                    generation,
-                )
-                .unwrap()
-        };
-        let old = register(&generation);
-        let (_, _, selected) = child
-            .named_emit_candidate::<T106Event>(event.into(), None, 0, &generation)
-            .unwrap()
-            .unwrap();
-        assert_eq!(selected, old.correlation_id());
-
-        let mut probe =
-            install_t106_probe(&root.root.events, T106ProbePoint::BeforeFilteredEmit, event);
-        let emit = {
-            let child = child.clone();
-            tokio::spawn(async move {
+            let (root, fiber, child) = fixture().await;
+            let event = "cordis/t106-filtered-overlap";
+            let generation = child.fiber().capture_generation().unwrap();
+            let register = |generation: &crate::fiber::GenerationId| {
                 child
-                    .emit_named_in_generation::<T106Event>(
+                    .on_dynamic_named_in_generation::<T106Event, _, _, _, _, _, _>(
                         event.into(),
-                        (),
-                        Some(&[selected]),
-                        &generation,
+                        |_, ()| async { Ok::<_, Infallible>(None) },
+                        |_, (), _| async { Ok::<_, Infallible>(()) },
+                        ListenerOptions::default(),
+                        generation,
                     )
-                    .await
-            })
-        };
-        probe.entered().await;
-        fiber.restart().await.unwrap();
-        let replacement_generation = child.fiber().capture_generation().unwrap();
-        let replacement = register(&replacement_generation);
-        probe.release();
-        assert!(emit.await.unwrap().is_err());
-        let (_, _, current) = child
-            .named_emit_candidate::<T106Event>(event.into(), None, 0, &replacement_generation)
-            .unwrap()
-            .unwrap();
-        assert_eq!(current, replacement.correlation_id());
+                    .unwrap()
+            };
+            let old = register(&generation);
+            let (_, _, selected) = child
+                .named_emit_candidate::<T106Event>(event.into(), None, 0, &generation)
+                .unwrap()
+                .unwrap();
+            assert_eq!(selected, old.correlation_id());
+
+            let mut probe =
+                install_t106_probe(&root.root.events, T106ProbePoint::BeforeFilteredEmit, event);
+            let emit = {
+                let child = child.clone();
+                tokio::spawn(async move {
+                    child
+                        .emit_named_in_generation::<T106Event>(
+                            event.into(),
+                            (),
+                            Some(&[selected]),
+                            &generation,
+                        )
+                        .await
+                })
+            };
+            probe.entered().await;
+            fiber.restart().await.unwrap();
+            let replacement_generation = child.fiber().capture_generation().unwrap();
+            let replacement = register(&replacement_generation);
+            probe.release();
+            assert!(emit.await.unwrap().is_err());
+            let (_, _, current) = child
+                .named_emit_candidate::<T106Event>(event.into(), None, 0, &replacement_generation)
+                .unwrap()
+                .unwrap();
+            assert_eq!(current, replacement.correlation_id());
+            fiber.dispose().await.unwrap();
     }
+        }
 
     fn register(
         ctx: &Context,
@@ -3774,7 +3796,7 @@ mod t106_overlap_tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    crate::test_harness::cordis_test! {
     async fn removal_and_cleanup_overlap_at_the_committed_store_boundary() {
         // Manual removal has committed in EventStore but still owns the Hook
         // when generation cleanup concurrently drains its journal entry.
@@ -3834,8 +3856,9 @@ mod t106_overlap_tests {
         println!("T106 overlap cleanup-paused manual-remove-refused");
         println!("T106 overlap removal terminal cleanup=1 stale_callbacks=0 owned_fibers=0");
     }
+    }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    crate::test_harness::cordis_test! {
     async fn registration_and_close_overlap_around_gated_admission() {
         // Registration fully commits, then pauses outside all framework locks.
         // Closing the generation concurrently must drain that occurrence before
@@ -3909,6 +3932,7 @@ mod t106_overlap_tests {
         assert_no_callback(&root, &hits).await;
         println!("T106 overlap close-committed registration-refused");
         println!("T106 overlap registration terminal cleanup=1 stale_callbacks=0 owned_fibers=0");
+    }
     }
 
     #[test]
@@ -4176,5 +4200,68 @@ mod t106_overlap_tests {
         assert_eq!(ans_wn, QueryOutcome::Answer(16));
         assert_eq!(clones_wn.load(Ordering::SeqCst), 0);
         assert!(w_lead.remove() && n_tail.remove());
+    }
+
+    #[test]
+    fn selected_emit_takes_final_occurrence_before_trailing_listener() {
+        use super::{EventName, LaneSelect};
+        use crate::event::{EventOperation, ListenerOptions, observer_sync};
+        use futures::FutureExt;
+
+        struct SelectedEmitProbe;
+        impl Event for SelectedEmitProbe {
+            const NAME: &'static str = "dispatch/selected-emit-probe";
+            type Args = u32;
+            type Output = ();
+        }
+
+        let ctx = Context::new();
+        let event = EventName::from_static(SelectedEmitProbe::NAME);
+        let r0_hold = Arc::new(());
+        let r0_weak = Arc::downgrade(&r0_hold);
+        let _r0 = ctx
+            .on_with::<SelectedEmitProbe, _>(
+                observer_sync(move |_, _: u32| {
+                    let _keep = &r0_hold;
+                    Ok::<_, Infallible>(())
+                }),
+                ListenerOptions::default().once(),
+            )
+            .unwrap();
+        assert_eq!(r0_weak.strong_count(), 1);
+        let tail_hits = Arc::new(AtomicUsize::new(0));
+        let tail_hits_cb = Arc::clone(&tail_hits);
+        let r_tail = ctx
+            .on::<SelectedEmitProbe, _>(observer_sync(move |_, _: u32| {
+                assert_eq!(
+                    r0_weak.strong_count(),
+                    0,
+                    "once entry at pos 1 must be taken from snapshot before trailing listener runs"
+                );
+                tail_hits_cb.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, Infallible>(())
+            }))
+            .unwrap();
+        let r_lead = ctx
+            .on::<SelectedEmitProbe, _>(observer_sync(|_, _: u32| Ok::<_, Infallible>(())))
+            .unwrap();
+
+        let snapshot = ctx
+            .preflight::<SelectedEmitProbe>(&event, &Routing::Unscoped, EventOperation::Emit)
+            .unwrap();
+        ctx.emit_inner::<SelectedEmitProbe>(
+            &event,
+            snapshot.hooks,
+            &Routing::Unscoped,
+            Some(Box::from([2usize, 0usize, 1usize])),
+            LaneSelect::Native,
+            7,
+        )
+        .now_or_never()
+        .expect("sync selected emit")
+        .unwrap();
+
+        assert_eq!(tail_hits.load(Ordering::SeqCst), 1);
+        assert!(r_tail.remove() && r_lead.remove());
     }
 }

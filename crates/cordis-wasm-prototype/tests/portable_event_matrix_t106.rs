@@ -17,11 +17,12 @@ use cordis_js_exact_prototype::{
     V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
 };
 use cordis_loader::outcome::{EntryOutcome, LoadOutcome};
+use cordis_loader::package_catalog::{
+    PreparedTargetCatalogBuilder, PreparedTargetIdentity, PreparedTargetSpec, Sha256Digest,
+    TargetFailure, TargetPhase,
+};
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, PluginEntry};
-use cordis_package::{
-    PreparedTargetCatalogBuilder, PreparedTargetIdentity, Sha256Digest, TargetFailure, TargetPhase,
-};
 use cordis_wasm_prototype::{
     BASE_WORLD, VALUE_PACKET_SCHEMA, ValueNode as WasmValueNode, ValuePacket as WasmValuePacket,
     WASMTIME_VERSION, WasmExecutor, WasmOutputService, WasmPluginConfig, WasmResourceSnapshot,
@@ -31,6 +32,9 @@ use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+fn start_v8(id: V8CompatibilityDomainId) -> Arc<V8ActorExecutor> {
+    Arc::new(V8ActorExecutor::start_compatibility_domain(id, Default::default()).unwrap())
+}
 
 include!("../../cordis-executor/fixtures/portable/generated_lookup.rs");
 
@@ -495,7 +499,9 @@ impl EventExecutor {
             Language::Rust => Self::Rust,
             Language::JavaScript => {
                 let domain = V8CompatibilityDomainId::new(key).unwrap();
-                let executor = V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap();
+                let executor =
+                    V8ActorExecutor::start_compatibility_domain(domain.clone(), Default::default())
+                        .unwrap();
                 Self::JavaScript(Arc::new(executor), domain)
             }
             Language::Wasm => Self::Wasm(wasm.clone()),
@@ -566,18 +572,18 @@ impl EventExecutor {
                 "wasmtime",
             ),
         };
-        PreparedTargetIdentity::new(
-            key,
-            "cordis-event-fixture",
-            Some("1.0.0"),
-            Sha256Digest::of(artifact),
+        PreparedTargetIdentity::new(PreparedTargetSpec {
+            resolve_key: key,
+            package_name: "cordis-event-fixture",
+            package_version: Some("1.0.0"),
+            artifact_sha256: Sha256Digest::of(artifact),
             entrypoint,
-            module,
-            executor,
-            "cordis-portable-event@1",
-            "generated-portable",
-            "trusted-host",
-        )
+            module_graph_sha256: Some(module),
+            executor_id: executor,
+            executor_abi: "cordis-portable-event@1",
+            semantic_profile: "generated-portable",
+            environment_profile: "trusted-host",
+        })
         .unwrap()
     }
 }
@@ -737,8 +743,7 @@ impl Plugin for Cell {
                     self.provider, self.consumer
                 ))
                 .unwrap();
-                let executor =
-                    Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+                let executor = start_v8(domain.clone());
                 let fiber = ctx
                     .spawn(v8(
                         executor.clone(),
@@ -915,20 +920,20 @@ pub(crate) fn assert_v8_zero(executor: &V8ActorExecutor) {
 }
 
 pub(crate) fn identity(key: &str) -> PreparedTargetIdentity {
-    PreparedTargetIdentity::new(
-        key,
-        "cordis-event-matrix",
-        Some("1.0.0"),
-        Sha256Digest::of(include_bytes!(
-            "../../cordis-executor/fixtures/portable/generated_lookup.rs"
-        )),
-        "generated_lookup.rs",
-        component_import_graph::digest(),
-        format!("rust-v8-wasmtime@{WASMTIME_VERSION}"),
-        "cordis-portable-event@1",
-        "generated-portable",
-        "trusted-host",
-    )
+    let art = include_bytes!("../../cordis-executor/fixtures/portable/generated_lookup.rs");
+    let executor_id = format!("rust-v8-wasmtime@{WASMTIME_VERSION}");
+    PreparedTargetIdentity::new(PreparedTargetSpec {
+        resolve_key: key,
+        package_name: "cordis-event-matrix",
+        package_version: Some("1.0.0"),
+        artifact_sha256: Sha256Digest::of(art),
+        entrypoint: "generated_lookup.rs",
+        module_graph_sha256: Some(component_import_graph::digest()),
+        executor_id: &executor_id,
+        executor_abi: "cordis-portable-event@1",
+        semantic_profile: "generated-portable",
+        environment_profile: "trusted-host",
+    })
     .unwrap()
 }
 fn config(cell: usize, p: Language, c: Language, key: &str) -> Value {
@@ -988,7 +993,7 @@ pub(crate) fn register_query_matrix(
     let wasm = Arc::new(WasmExecutor::new().unwrap());
     let mut rows = Vec::new();
     let reentry_domain = V8CompatibilityDomainId::new("fixture/t106-combined-reentry").unwrap();
-    let js = Arc::new(V8ActorExecutor::start_compatibility_domain(reentry_domain.clone()).unwrap());
+    let js = start_v8(reentry_domain.clone());
     let [reentry_provider, reentry_consumer] = add_js_pair(
         catalog,
         plan,
@@ -1255,8 +1260,7 @@ impl Plugin for AroundCell {
                     self.provider, self.consumer
                 ))
                 .unwrap();
-                let executor =
-                    Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+                let executor = start_v8(domain.clone());
                 let fiber = ctx
                     .spawn(v8(
                         executor.clone(),
@@ -1314,8 +1318,7 @@ impl Plugin for AroundCell {
                     self.provider, self.consumer
                 ))
                 .unwrap();
-                let executor =
-                    Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+                let executor = start_v8(domain.clone());
                 let fiber = ctx
                     .spawn(v8(
                         executor.clone(),
@@ -1410,7 +1413,6 @@ impl Plugin for AroundCell {
                     }))
             }
             // The guest returns an error from close unless removing its old
-            // registration reports StaleGeneration.
             Language::Wasm => provider_wasm.as_ref().unwrap().observer().trace()
                 [wasm_trace_start.unwrap()..]
                 .iter()
@@ -1503,9 +1505,7 @@ impl Plugin for AroundCell {
                         self.provider, self.consumer
                     ))
                     .unwrap();
-                    let executor = Arc::new(
-                        V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap(),
-                    );
+                    let executor = start_v8(domain.clone());
                     let config = if suffix == "codec" {
                         V8GuestConfig::portable_event_waterfall_listener_codec(domain)
                     } else {
@@ -1682,18 +1682,18 @@ fn add_js_pair(
         entry.key = Some(key.clone());
         catalog
             .add_ready(
-                PreparedTargetIdentity::new(
-                    &key,
-                    "cordis-js-identity-fixture",
-                    Some("1.0.0"),
-                    Sha256Digest::of(source),
-                    filename,
-                    Sha256Digest::of(source),
-                    "v8",
-                    "cordis-exact-js",
-                    "executor-local",
-                    "trusted-host",
-                )
+                PreparedTargetIdentity::new(PreparedTargetSpec {
+                    resolve_key: &key,
+                    package_name: "cordis-js-identity-fixture",
+                    package_version: Some("1.0.0"),
+                    artifact_sha256: Sha256Digest::of(source),
+                    entrypoint: filename,
+                    module_graph_sha256: Some(Sha256Digest::of(source)),
+                    executor_id: "v8",
+                    executor_abi: "cordis-exact-js",
+                    semantic_profile: "executor-local",
+                    environment_profile: "trusted-host",
+                })
                 .unwrap(),
                 move |request: PluginRequest<'_>| {
                     validate(request, &expected)?;
@@ -1745,7 +1745,7 @@ pub(crate) fn register_around_matrix(
     let wasm = Arc::new(WasmExecutor::new().unwrap());
     let mut rows = Vec::new();
     let domain = V8CompatibilityDomainId::new("fixture/t106-combined-identity").unwrap();
-    let js = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let js = start_v8(domain.clone());
     let [js_provider, js_consumer] = add_js_pair(
         catalog,
         plan,

@@ -2,4 +2,10 @@ error[E0599]: no method named `downcast_ref` found for reference `&ResolverFailu
  --> tests/ui-error57/fail/resolver_failure_is_opaque.rs:2:57
   |
 2 | fn inspect(failure: &ResolverFailure) { let _ = failure.downcast_ref::<std::io::Error>(); }
-  |                                                         ^^^^^^^^^^^^ method not found in `&ResolverFailure`
+  |                                                         ^^^^^^^^^^^^
+  |
+help: there is a method `on_red` with a similar name
+  |
+2 - fn inspect(failure: &ResolverFailure) { let _ = failure.downcast_ref::<std::io::Error>(); }
+2 + fn inspect(failure: &ResolverFailure) { let _ = failure.on_red::<std::io::Error>(); }
+  |

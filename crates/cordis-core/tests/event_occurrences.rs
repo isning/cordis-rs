@@ -1,5 +1,6 @@
 //! Issue 32 contract: exact listener occurrences, removal claims, and once consumption.
 
+use event_occurrences_parts::harness;
 mod common;
 mod event_occurrences_parts;
 use cordis_core::event::{
@@ -35,7 +36,7 @@ impl Event for DropAnswer {
     type Output = PanicOnLastCaptureDrop;
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn duplicate_occurrences_are_independent_and_registration_drop_is_inert() {
     let ctx = Context::new();
     static HITS: AtomicUsize = AtomicUsize::new(0);
@@ -64,7 +65,6 @@ async fn duplicate_occurrences_are_independent_and_registration_drop_is_inert() 
     );
 }
 
-#[tokio::test]
 async fn remove_before_snapshot_claim_skips_but_claim_before_remove_finishes_owned_work() {
     let ctx = Context::new();
     let (block_started_tx, block_started_rx) = tokio::sync::oneshot::channel();
@@ -140,7 +140,6 @@ async fn remove_before_snapshot_claim_skips_but_claim_before_remove_finishes_own
     assert_eq!(owned_hits.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
 async fn once_is_consumed_before_callback_and_panic_never_restores_it() {
     let ctx = Context::new();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -167,6 +166,7 @@ async fn once_is_consumed_before_callback_and_panic_never_restores_it() {
         "the winning once claim already unregistered the occurrence"
     );
 }
+}
 
 struct PanicOnLastCaptureDrop(Arc<AtomicUsize>);
 
@@ -177,7 +177,7 @@ impl Drop for PanicOnLastCaptureDrop {
     }
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn parallel_once_listener_capture_destruction_does_not_skip_claimed_sibling() {
     let ctx = Context::new();
     let drops = Arc::new(AtomicUsize::new(0));
@@ -226,7 +226,6 @@ async fn parallel_once_listener_capture_destruction_does_not_skip_claimed_siblin
     assert_eq!(later_hits.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
 async fn once_around_capture_destruction_is_correlated_invocation_failure() {
     let ctx = Context::new();
     let drops = Arc::new(AtomicUsize::new(0));
@@ -271,7 +270,6 @@ async fn once_around_capture_destruction_is_correlated_invocation_failure() {
     );
 }
 
-#[tokio::test]
 async fn callback_drop_panic_discards_an_answer_even_if_its_drop_also_panics() {
     let ctx = Context::new();
     let callback_drops = Arc::new(AtomicUsize::new(0));
@@ -309,7 +307,6 @@ async fn callback_drop_panic_discards_an_answer_even_if_its_drop_also_panics() {
     assert!(!registration.remove());
 }
 
-#[tokio::test]
 async fn cancelling_dispatch_before_once_claim_leaves_the_occurrence_registered() {
     let ctx = Context::new();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -334,7 +331,6 @@ async fn cancelling_dispatch_before_once_claim_leaves_the_occurrence_registered(
     );
 }
 
-#[tokio::test]
 async fn cancelling_dispatch_after_once_claim_does_not_restore_the_occurrence() {
     let ctx = Context::new();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -373,7 +369,6 @@ async fn cancelling_dispatch_after_once_claim_does_not_restore_the_occurrence() 
     );
 }
 
-#[tokio::test]
 async fn query_short_circuit_and_waterfall_veto_do_not_consume_unreached_once() {
     let query = Context::new();
     let first = query
@@ -445,7 +440,6 @@ async fn query_short_circuit_and_waterfall_veto_do_not_consume_unreached_once() 
     assert!(!mapper.remove());
 }
 
-#[tokio::test]
 async fn scope_skip_does_not_consume_once() {
     let root = Context::new();
     let child = root.with_child_scope();
@@ -473,7 +467,6 @@ async fn scope_skip_does_not_consume_once() {
     assert!(!registration.remove());
 }
 
-#[tokio::test]
 async fn prepend_order_is_semantic_for_notification_query_and_waterfall() {
     struct Notify;
     impl Event for Notify {
@@ -569,7 +562,6 @@ async fn prepend_order_is_semantic_for_notification_query_and_waterfall() {
     assert_eq!(order, ["prepend-c", "prepend-b", "append-a", "append-d"]);
 }
 
-#[tokio::test]
 async fn once_returned_failure_is_not_restored_for_responder_mapper_or_around() {
     let responder = Context::new();
     let responder_hits = Arc::new(AtomicUsize::new(0));
@@ -662,6 +654,7 @@ async fn once_returned_failure_is_not_restored_for_responder_mapper_or_around() 
     );
     assert_eq!(around_hits.load(Ordering::SeqCst), 1);
 }
+}
 
 struct RemoveOnDrop(Option<ListenerRegistration>);
 
@@ -693,7 +686,7 @@ fn listener_removal_drops_user_capture_outside_store_lock() {
     ));
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn remove_wins_against_an_unreached_once_snapshot() {
     let ctx = Context::new();
     let (block_started_tx, block_started_rx) = tokio::sync::oneshot::channel();
@@ -732,6 +725,7 @@ async fn remove_wins_against_an_unreached_once_snapshot() {
     block_release.notify_one();
     dispatch.await.unwrap().unwrap();
     assert_eq!(once_hits.load(Ordering::SeqCst), 0);
+}
 }
 
 struct DrainPlugin {
@@ -774,7 +768,7 @@ impl Plugin for DrainPlugin {
     }
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn generation_close_keeps_occurrence_eligible_until_exact_cleanup_and_stale_cleanup_spares_duplicate()
  {
     let root = Context::new();
@@ -818,6 +812,7 @@ async fn generation_close_keeps_occurrence_eligible_until_exact_cleanup_and_stal
     );
     assert!(duplicate.remove());
 }
+}
 
 struct LoadingPlugin {
     hits: Arc<AtomicUsize>,
@@ -854,7 +849,7 @@ impl Plugin for LoadingPlugin {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+harness::cordis_test! {
 async fn committed_loading_registration_is_immediately_eligible_and_creator_cancellation_cleans_it()
 {
     let root = Context::new();
@@ -904,6 +899,7 @@ async fn committed_loading_registration_is_immediately_eligible_and_creator_canc
         "creator cancellation must drive generation cleanup"
     );
 }
+}
 
 struct DropProbe(Arc<AtomicUsize>);
 
@@ -945,7 +941,7 @@ impl Plugin for RegistrationControlPlugin {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+harness::cordis_test! {
 async fn manual_remove_and_generation_cleanup_arbitrate_one_exact_unregister() {
     for manual_first in [true, false] {
         let root = Context::new();
@@ -988,6 +984,7 @@ async fn manual_remove_and_generation_cleanup_arbitrate_one_exact_unregister() {
     }
     println!("T106 terminal cleanup=1 owned_fibers=0");
 }
+}
 
 // Terminal facts are emitted only after both forced cleanup schedules complete.
 struct CaptureContextPlugin {
@@ -1014,7 +1011,7 @@ impl Plugin for CaptureContextPlugin {
     }
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn closing_first_refuses_registration_without_a_listener_trace() {
     let root = Context::new();
     let slot = Arc::new(Mutex::new(None));
@@ -1043,7 +1040,6 @@ async fn closing_first_refuses_registration_without_a_listener_trace() {
     println!("T106 terminal refused_callbacks=0");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn registration_racing_generation_close_never_strands_an_occurrence() {
     for registration_first in [true, false] {
         let root = Context::new();
@@ -1102,7 +1098,6 @@ async fn registration_racing_generation_close_never_strands_an_occurrence() {
     println!("T106 terminal stale_callbacks=0");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_once_losses_are_neutral_for_responder_mapper_and_around() {
     let responder = Context::new();
     let responder_hits = Arc::new(AtomicUsize::new(0));
@@ -1210,8 +1205,10 @@ async fn concurrent_once_losses_are_neutral_for_responder_mapper_and_around() {
     assert_eq!(around_hits.load(Ordering::SeqCst), 1);
     assert!(matches!(outcomes.as_slice(), [1, 12] | [2, 11]));
 }
+}
+// #[tokio::test] (verify-t106 slice stop marker)
 
-#[tokio::test]
+harness::cordis_test! {
 async fn t106_nested_once_waterfall_consumes_each_continuation_once() {
     let ctx = Context::new();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -1260,4 +1257,5 @@ async fn t106_nested_once_waterfall_consumes_each_continuation_once() {
         "T106 continuation consumption"
     );
     assert!(!registration.remove());
+}
 }

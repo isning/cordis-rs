@@ -68,9 +68,10 @@ fn prepared_config(executor: &Arc<V8ActorExecutor>, config: V8GuestConfig) -> Pr
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn web_environment_preserves_order_url_and_abort_semantics_in_a_real_fiber() {
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );
@@ -127,9 +128,10 @@ async fn web_environment_preserves_order_url_and_abort_semantics_in_a_real_fiber
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn throwing_microtask_uses_the_uncaught_guest_error_channel_not_promise_rejection() {
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );
@@ -164,7 +166,13 @@ export const apply = runMicrotaskFailure;"
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn minimal_profile_fails_at_the_explicit_environment_boundary() {
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
     let config = V8GuestConfig::package_module_plugin(
         domain(),
@@ -197,9 +205,10 @@ async fn literal_inject_package_adapter_awaits_async_disposer_and_reports_reject
       "exports":{".":{"browser":"./lib/browser.js","import":"./lib/index.js","default":"./lib/default.js"}}
     }"#;
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );
@@ -298,9 +307,10 @@ export { apply, inject, name };"#,
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_timer_is_generation_owned_across_restart_failure_and_disposal() {
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );
@@ -382,9 +392,10 @@ async fn pending_timer_is_generation_owned_across_restart_failure_and_disposal()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_global_timers_and_microtasks_close_at_terminal_shutdown() {
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );
@@ -421,9 +432,10 @@ async fn host_global_timers_and_microtasks_close_at_terminal_shutdown() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actor_shutdown_cancels_live_generation_timers_without_polling_time() {
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );
@@ -455,9 +467,10 @@ async fn actor_shutdown_cancels_live_generation_timers_without_polling_time() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hard_interrupt_drops_the_timer_owning_environment_with_the_poisoned_domain() {
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );
@@ -496,9 +509,10 @@ async fn hard_interrupt_drops_the_timer_owning_environment_with_the_poisoned_dom
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreground_abort_retires_v8_during_an_idle_callback() {
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );

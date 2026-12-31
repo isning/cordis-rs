@@ -547,13 +547,10 @@ impl PortableNext {
             .lock()
             .take()
             .ok_or(PortableNextError::AlreadyUsed)?;
-        let output = next
-            .call(args)
-            .await
-            .map_err(|err| match err {
-                DispatchError::Invocation(failure) => PortableNextError::Invocation(failure),
-                other => PortableNextError::Dispatch(other),
-            })?;
+        let output = next.call(args).await.map_err(|err| match err {
+            DispatchError::Invocation(failure) => PortableNextError::Invocation(failure),
+            other => PortableNextError::Dispatch(other),
+        })?;
         output
             .validate()
             .map_err(PortableNextError::InvalidPacket)?;
@@ -987,9 +984,7 @@ mod c2_type_invariant_tests {
             }
         }
 
-        let aligned = Arc::new(Aligned16([
-            1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ]));
+        let aligned = Arc::new(Aligned16([1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         let aligned_ptr = aligned.0.as_ptr();
         let wire_owned = WireBytes::Owned(aligned);
         let wire_owned_clone = wire_owned.clone();

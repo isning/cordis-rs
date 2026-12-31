@@ -57,7 +57,7 @@ const expected = {
 }
 if (JSON.stringify(Object.keys(receipt.bindings).sort()) !== JSON.stringify(['rust','v8','wasm','wit'])) throw new Error('T098 binding provenance inventory differs')
 if (JSON.stringify(receipt.bindings) !== JSON.stringify(expected)) throw new Error('T098 binding provenance differs')
-if (JSON.stringify(receipt.componentBuild) !== JSON.stringify({script:'scripts/build-component-fixtures.sh',sha256:'3a7b471ac7d7d1dd2ec65410c6ee52fb90c51e25c36cf34615f48140efbfba78',nixpkgs:'d4f25a3e562008648d45bcf2d70bcc7422cad84e',narHash:'sha256-x9sADJvoVG0L6RejZB+/BB4YiGZFBZrfTlhF4uBq1tQ='})) throw new Error('T098 pinned Component builder identity differs')
+if (JSON.stringify(receipt.componentBuild) !== JSON.stringify({script:'scripts/build-component-fixtures.sh',sha256:'2d68f5d561e8ceea1661cc991a459a8806571e0160268a56b439797ae181e8d9',nixpkgs:'d4f25a3e562008648d45bcf2d70bcc7422cad84e',narHash:'sha256-x9sADJvoVG0L6RejZB+/BB4YiGZFBZrfTlhF4uBq1tQ='})) throw new Error('T098 pinned Component builder identity differs')
 NODE
 
 for name in \
@@ -83,7 +83,12 @@ actual_guest_sources="$(find crates/cordis-wasm-prototype/fixtures/rust-guest/sr
   diff -u <(printf '%s\n' "$expected_guest_sources") <(printf '%s\n' "$actual_guest_sources") || true
   exit 1
 }
-sha256sum -c - <<'HASHES'
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256_check=(sha256sum -c -)
+else
+  sha256_check=(shasum -a 256 -c -)
+fi
+"${sha256_check[@]}" <<'HASHES'
 092d386dfd04baa3f2edd95ed9f1301d39aef0d7b86255be5c4210795883a444  crates/cordis-executor/fixtures/portable/contracts.schema.mjs
 605ae3d7bbbbeb5f803c8506e5e2f274f0be38e00ee6a84bdeacb9fa041b54ff  crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs
 0df95c0a14b976f2c31ee7aa0f74b3f2a6e34d0a15e4d83ca22ad96021a63590  crates/cordis-wasm-prototype/scripts/generate-portable-echo-wasm.mjs
@@ -100,7 +105,7 @@ e384f25a454c83b0ea4d51248df1f36d71addc8d2de39953077ac6306626c73f  crates/cordis-
 e9373bb7dbee2a0895663ba3f94996adef7405882bd73f9a109b9a8cdbadfd37  crates/cordis-wasm-prototype/fixtures/rust-guest/src/generated_lookup_event.rs
 cad65c739faa74e14410504d52e4c9d8f292a4492258dfb3a484a2c48c24b40e  crates/cordis-wasm-prototype/fixtures/rust-guest/src/lib.rs
 8cc23fd02080d5f2b81ed0c30305d6783778d896dc5a9514ed036b104d297687  crates/cordis-wasm-prototype/tests/fixtures/rust-guest.component.wasm
-3a7b471ac7d7d1dd2ec65410c6ee52fb90c51e25c36cf34615f48140efbfba78  scripts/build-component-fixtures.sh
+2d68f5d561e8ceea1661cc991a459a8806571e0160268a56b439797ae181e8d9  scripts/build-component-fixtures.sh
 HASHES
 grep -Fq 'd4f25a3e562008648d45bcf2d70bcc7422cad84e?narHash=sha256-x9sADJvoVG0L6RejZB%2B%2FBB4YiGZFBZrfTlhF4uBq1tQ%3D' scripts/build-component-fixtures.sh
 if [[ "${CORDIS_T098_REBUILD_FIXTURE:-0}" == "1" ]]; then

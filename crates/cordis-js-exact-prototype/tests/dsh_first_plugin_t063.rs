@@ -19,15 +19,18 @@ async fn first_enabled_unchanged_host_plugin_becomes_active_in_rust_runtime() {
         PathBuf::from(std::env::var_os("CORDIS_T063_DSH_ROOT").expect("CORDIS_T063_DSH_ROOT"));
     let domain = V8CompatibilityDomainId::new("acceptance/t063-first-dsh-plugin").unwrap();
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_host_modules(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
-            [(
-                "@deepseek-ai/cordis".to_owned(),
-                "cordis:host".parse().unwrap(),
-            )]
-            .into_iter()
-            .collect(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059)
+                .with_host_modules(
+                    [(
+                        "@deepseek-ai/cordis".to_owned(),
+                        "cordis:host".parse().unwrap(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                ),
         )
         .unwrap(),
     );
@@ -90,15 +93,18 @@ async fn changed_occurrence_inject_is_retained_as_a_pre_lifecycle_failure() {
         PathBuf::from(std::env::var_os("CORDIS_T063_DSH_ROOT").expect("CORDIS_T063_DSH_ROOT"));
     let domain = V8CompatibilityDomainId::new("acceptance/t063-missing-host-module").unwrap();
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_host_modules(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
-            [(
-                "@deepseek-ai/cordis".to_owned(),
-                "cordis:host".parse().unwrap(),
-            )]
-            .into_iter()
-            .collect(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059)
+                .with_host_modules(
+                    [(
+                        "@deepseek-ai/cordis".to_owned(),
+                        "cordis:host".parse().unwrap(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                ),
         )
         .unwrap(),
     );

@@ -311,6 +311,8 @@ mod tests {
     use crate::context::Context;
     use crate::fiber::Fiber;
     use crate::registry::PluginKey;
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_harness as harness;
     use crate::{Plugin, PreparedPlugin};
     use std::convert::Infallible;
     use std::future::{Future, ready};
@@ -371,7 +373,7 @@ mod tests {
         assert_eq!(state.contract(), None);
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn a_deposited_change_installs_into_the_sealed_state() {
         struct Recorder {
             seen: Arc<parking_lot::Mutex<Vec<u8>>>,
@@ -434,6 +436,7 @@ mod tests {
             vec![9],
             "the installed candidate, not the spawn-time value, reaches apply"
         );
+    }
     }
 
     #[test]

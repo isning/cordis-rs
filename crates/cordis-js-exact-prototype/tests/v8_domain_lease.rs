@@ -34,7 +34,13 @@ async fn spawn_identity(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_real_fibers_share_identity_and_only_the_last_lease_closes_the_domain() {
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
     let first = spawn_identity(&root, &executor, "first").await;
     let second = spawn_identity(&root, &executor, "second").await;
@@ -102,7 +108,13 @@ async fn two_real_fibers_share_identity_and_only_the_last_lease_closes_the_domai
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_uses_a_fresh_generation_lease_without_replacing_module_identity() {
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
     let fiber = spawn_identity(&root, &executor, "restart").await;
     let stale = executor.take_generation_handles().pop().unwrap();
@@ -134,7 +146,13 @@ async fn restart_uses_a_fresh_generation_lease_without_replacing_module_identity
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_activation_and_both_cancellation_windows_release_only_their_generation_lease() {
     const POST_DELIVERY: &str = "fixture/post-delivery";
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
     let (observations, mut observed) = tokio::sync::mpsc::unbounded_channel();
     root.observe_runtime(observer_sync(move |_, record| {
@@ -226,7 +244,11 @@ async fn failed_activation_and_both_cancellation_windows_release_only_their_gene
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_domain_and_stale_owner_lease_fail_closed_without_engine_allocations() {
-    let executor = V8ActorExecutor::start_compatibility_domain(domain()).unwrap();
+    let executor = V8ActorExecutor::start_compatibility_domain(
+        domain(),
+        cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+    )
+    .unwrap();
     let wrong = V8CompatibilityDomainId::new("fixture/wrong-domain").unwrap();
     let error = executor
         .prepare(V8GuestConfig::shared_module_identity(wrong, "wrong"))

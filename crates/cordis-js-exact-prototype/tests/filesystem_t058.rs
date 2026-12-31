@@ -87,8 +87,12 @@ async fn activate(
 ) {
     let domain = V8CompatibilityDomainId::new(format!("fixture/t058-{label}")).unwrap();
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(domain.clone(), profile)
-            .unwrap(),
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(profile),
+        )
+        .unwrap(),
     );
     let base = ForeignPlugin::new(format!("fixture/t058-{label}"), Arc::clone(&executor));
     let fixture = package(source);
@@ -191,9 +195,10 @@ async fn activation_failure_restart_dispose_and_shutdown_leave_no_inflight_ops()
     );
     let domain = V8CompatibilityDomainId::new("fixture/t058-failure").unwrap();
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );
@@ -223,9 +228,10 @@ async fn native_filesystem_failure_balances_inflight_and_preserves_error() {
     );
     let domain = V8CompatibilityDomainId::new("fixture/t058-join-failure").unwrap();
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );
@@ -280,9 +286,10 @@ async fn unchanged_dsh_atomic_write_executes_real_lock_and_replace_workflow() {
     );
     let domain = V8CompatibilityDomainId::new("fixture/t058-real-atomic").unwrap();
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );

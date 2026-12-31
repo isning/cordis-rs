@@ -26,9 +26,13 @@ async function verifyFacade(projections = {}) {
   assert.equal(loaded, 1)
   assert.deepEqual([...callbacks.keys()], ['provider', 'event', 'retirement', 'context'])
   assert.equal(typeof facade.Context, 'function')
+  assert.equal(Object.hasOwn(globalThis, '__cordisCore'), false)
+  assert.equal(Object.hasOwn(globalThis, '__cordisOps'), false)
+  assert.equal(Object.hasOwn(globalThis, '__cordisTimerOwnership'), false)
   await assert.rejects(loadCordisFacade({}), /already installed/)
 
-  const { AsyncVariable, getAsyncContext, setAsyncContext } = globalThis.__cordisCore
+  const { core } = await import('cordis:internal-bridge')
+  const { AsyncVariable, getAsyncContext, setAsyncContext } = core
   const outer = new AsyncVariable()
   const inner = new AsyncVariable()
   const inactive = inner.enterIfActive('ignored')

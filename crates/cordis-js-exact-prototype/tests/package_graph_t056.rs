@@ -21,6 +21,15 @@ use std::{
     time::Duration,
 };
 
+fn compat_arc(id: V8CompatibilityDomainId) -> Arc<V8ActorExecutor> {
+    Arc::new(V8ActorExecutor::start_compatibility_domain(id, Default::default()).unwrap())
+}
+fn compat_env_arc(id: V8CompatibilityDomainId, env: V8EnvironmentProfile) -> Arc<V8ActorExecutor> {
+    let opts =
+        cordis_js_exact_prototype::V8CompatibilityDomainOptions::default().with_environment(env);
+    Arc::new(V8ActorExecutor::start_compatibility_domain(id, opts).unwrap())
+}
+
 struct AcceptanceServer {
     _serial: MutexGuard<'static, ()>,
     origin: String,
@@ -211,7 +220,7 @@ async fn prepared_relative_bare_and_dynamic_graph_activates_as_a_real_fiber() {
         [],
     )
     .unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = compat_arc(domain());
     let base = ForeignPlugin::new("fixture/t056-package-graph", Arc::clone(&executor));
     let definition = Plugin::prepare(
         &base,
@@ -271,7 +280,7 @@ async fn prepared_graph_registry_rejects_same_domain_url_mismatch_but_isolates_a
         [],
     )
     .unwrap();
-    let actor_a = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let actor_a = compat_arc(domain());
     let base_a = ForeignPlugin::new("fixture/graph-a", Arc::clone(&actor_a));
     let definition_a = Plugin::prepare(
         &base_a,
@@ -302,8 +311,7 @@ async fn prepared_graph_registry_rejects_same_domain_url_mismatch_but_isolates_a
         .unwrap();
 
     let other_domain = V8CompatibilityDomainId::new("fixture/t056-other-actor").unwrap();
-    let actor_b =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(other_domain.clone()).unwrap());
+    let actor_b = compat_arc(other_domain.clone());
     let base_b = ForeignPlugin::new("fixture/graph-b", Arc::clone(&actor_b));
     Plugin::prepare(
         &base_b,
@@ -412,13 +420,7 @@ async fn prepared_graph_registry_rejects_same_domain_url_mismatch_but_isolates_a
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn web_t056_installs_standards_data_surface_and_host_fetch() {
-    let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
-            domain(),
-            V8EnvironmentProfile::WebT059,
-        )
-        .unwrap(),
-    );
+    let executor = compat_env_arc(domain(), V8EnvironmentProfile::WebT059);
     let base = ForeignPlugin::new("fixture/t056-web-profile", Arc::clone(&executor));
     let fixture = PackageFixture::new(
         br#"{"name":"profile","type":"module","exports":"./index.js"}"#,
@@ -458,10 +460,7 @@ async fn web_t056_installs_standards_data_surface_and_host_fetch() {
 async fn minimal_rejects_the_t056_data_and_fetch_surface_during_activate() {
     for (label, profile) in [("minimal", V8EnvironmentProfile::Minimal)] {
         let domain = V8CompatibilityDomainId::new(format!("fixture/t056-missing-{label}")).unwrap();
-        let executor = Arc::new(
-            V8ActorExecutor::start_compatibility_domain_with_environment(domain.clone(), profile)
-                .unwrap(),
-        );
+        let executor = compat_env_arc(domain.clone(), profile);
         let base = ForeignPlugin::new(format!("fixture/{label}"), Arc::clone(&executor));
         let definition = Plugin::prepare(
             &base,
@@ -491,13 +490,7 @@ async fn minimal_rejects_the_t056_data_and_fetch_surface_during_activate() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_request_construction_never_opens_fetch_accounting() {
-    let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
-            domain(),
-            V8EnvironmentProfile::WebT059,
-        )
-        .unwrap(),
-    );
+    let executor = compat_env_arc(domain(), V8EnvironmentProfile::WebT059);
     let base = ForeignPlugin::new("fixture/t056-invalid-request", Arc::clone(&executor));
     let fixture = PackageFixture::new(
         br#"{"name":"invalid-request","type":"module","exports":"./index.js"}"#,
@@ -522,13 +515,7 @@ async fn invalid_request_construction_never_opens_fetch_accounting() {
 async fn undici_fetch_uses_host_network_and_standard_response_stream() {
     let server = AcceptanceServer::start();
     let carrier = carrier_package("carrier", &server.origin);
-    let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
-            domain(),
-            V8EnvironmentProfile::WebT059,
-        )
-        .unwrap(),
-    );
+    let executor = compat_env_arc(domain(), V8EnvironmentProfile::WebT059);
     let base = ForeignPlugin::new("fixture/t056-carrier", Arc::clone(&executor));
     let definition = Plugin::prepare(
         &base,
@@ -705,13 +692,7 @@ fn fetch_activity_from(ledger: &serde_json::Value) -> [u64; 3] {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fetch_ledger_is_live_observable_and_generation_cleanup_is_exact() {
     let server = AcceptanceServer::start();
-    let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
-            domain(),
-            V8EnvironmentProfile::WebT059,
-        )
-        .unwrap(),
-    );
+    let executor = compat_env_arc(domain(), V8EnvironmentProfile::WebT059);
     let base = ForeignPlugin::new("fixture/open-body", Arc::clone(&executor));
     let carrier_0 = carrier_package("open-body", &server.origin);
     let definition = Plugin::prepare(
@@ -734,13 +715,7 @@ async fn fetch_ledger_is_live_observable_and_generation_cleanup_is_exact() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn activation_failure_and_actor_shutdown_cancel_open_fetch_resources() {
     let server = AcceptanceServer::start();
-    let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
-            domain(),
-            V8EnvironmentProfile::WebT059,
-        )
-        .unwrap(),
-    );
+    let executor = compat_env_arc(domain(), V8EnvironmentProfile::WebT059);
     let fail_base = ForeignPlugin::new("fixture/open-fail", Arc::clone(&executor));
     let carrier_1 = carrier_package("open-fail", &server.origin);
     let fail_definition = Plugin::prepare(
@@ -779,13 +754,7 @@ async fn activation_failure_and_actor_shutdown_cancel_open_fetch_resources() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hard_interrupt_retires_the_fetch_owning_domain_with_zero_live_ledger() {
     let server = AcceptanceServer::start();
-    let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
-            domain(),
-            V8EnvironmentProfile::WebT059,
-        )
-        .unwrap(),
-    );
+    let executor = compat_env_arc(domain(), V8EnvironmentProfile::WebT059);
     let base = ForeignPlugin::new("fixture/open-loop", Arc::clone(&executor));
     let carrier_3 = carrier_package("open-loop", &server.origin);
     let definition = Plugin::prepare(
@@ -830,13 +799,14 @@ async fn real_dsh_web_and_http_provider_activate_then_fetch_through_host_network
         V8PackageModulePlugin::from_filesystem_package(root.to_string())
     };
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_host_modules(
+        V8ActorExecutor::start_compatibility_domain(
             domain(),
-            V8EnvironmentProfile::WebT059,
-            std::collections::BTreeMap::from([(
-                "@deepseek-ai/cordis".to_owned(),
-                ModuleSpecifier::parse("cordis:host").unwrap(),
-            )]),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059)
+                .with_host_modules(std::collections::BTreeMap::from([(
+                    "@deepseek-ai/cordis".to_owned(),
+                    ModuleSpecifier::parse("cordis:host").unwrap(),
+                )])),
         )
         .unwrap(),
     );
@@ -896,7 +866,8 @@ async fn real_dsh_web_and_http_provider_activate_then_fetch_through_host_network
 #[test]
 fn evaluated_default_function_class_and_named_object_shapes_are_prepared() {
     const MANIFEST: &[u8] = br#"{"name":"shape","type":"module","exports":"./index.js"}"#;
-    let executor = V8ActorExecutor::start_compatibility_domain(domain()).unwrap();
+    let executor =
+        V8ActorExecutor::start_compatibility_domain(domain(), Default::default()).unwrap();
     let cases = [
         (
             "function",
@@ -937,7 +908,8 @@ fn evaluated_default_function_class_and_named_object_shapes_are_prepared() {
 #[test]
 fn package_preflight_prepares_component_metadata_without_running_config() {
     const MANIFEST: &[u8] = br#"{"name":"config-boundary","type":"module","exports":"./index.js"}"#;
-    let executor = V8ActorExecutor::start_compatibility_domain(domain()).unwrap();
+    let executor =
+        V8ActorExecutor::start_compatibility_domain(domain(), Default::default()).unwrap();
     let source = "export const name='config-boundary'; export const inject=[]; export function Config(){throw new Error('Config requires lifecycle Context')} export function apply(){}";
     let base = ForeignPlugin::new("fixture/config-boundary", Arc::new(executor));
     let definition = Plugin::prepare(
@@ -963,7 +935,8 @@ fn package_preflight_prepares_component_metadata_without_running_config() {
 #[test]
 fn package_preflight_retains_required_inject_keys_with_undefined_values() {
     const MANIFEST: &[u8] = br#"{"name":"inject-key","type":"module","exports":"./index.js"}"#;
-    let executor = V8ActorExecutor::start_compatibility_domain(domain()).unwrap();
+    let executor =
+        V8ActorExecutor::start_compatibility_domain(domain(), Default::default()).unwrap();
     let source = "export default class InjectKey { static inject = { timer: undefined }; }";
     let base = ForeignPlugin::new("fixture/inject-key", Arc::new(executor));
     let definition = Plugin::prepare(
@@ -984,7 +957,7 @@ fn package_preflight_retains_required_inject_keys_with_undefined_values() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn package_config_failure_is_classified_at_lifecycle_activation() {
     const MANIFEST: &[u8] = br#"{"name":"config-failure","type":"module","exports":"./index.js"}"#;
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = compat_arc(domain());
     let source = "export const name='config-failure'; export const inject=[]; export const Config={'~standard':{version:1,vendor:'fixture',validate(){throw new Error('controlled lifecycle Config failure')}}}; export function apply(){}";
     let base = ForeignPlugin::new("fixture/config-failure", Arc::clone(&executor));
     let definition = Plugin::prepare(
@@ -1032,7 +1005,7 @@ if (typeof initializer !== 'function') throw new Error('method initializer was n
 export const name = 'inject-decorator-proof'; export const inject = [];
 export function apply() { globalThis.__cordisPackageServiceProbe = () => ({ exact: true }); }
 "#;
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = compat_arc(domain());
     let base = ForeignPlugin::new("fixture/exact-inject-decorator", Arc::clone(&executor));
     let definition = Plugin::prepare(
         &base,

@@ -36,7 +36,6 @@ pub enum Error {
     InvalidPath,
 }
 
-#[cfg(cordis_bun_linked)]
 mod linked;
 
 #[cfg(cordis_bun_linked)]
@@ -124,10 +123,18 @@ impl Vm {
 
 mod child;
 mod projections;
-pub use projections::{Projection, ProjectionError, WorkerProjections, service_contract};
+pub use projections::{
+    BunServiceLookupTag, BunServicePublishStatus, BunServiceSetStatus, Projection, ProjectionError,
+    WorkerProjections, service_contract,
+};
 
 mod worker;
 pub use worker::{WorkerConfig, WorkerDefinition, WorkerError, WorkerExecutor, WorkerInstance};
+
+#[cfg(test)]
+mod child_tests;
+#[cfg(test)]
+mod linked_tests;
 
 impl crate::RuntimeDomain for Domain {
     type Error = Error;

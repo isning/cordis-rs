@@ -50,6 +50,10 @@ mod event_host;
 #[cfg(test)]
 use event_host::portable_event_registration_error;
 
+#[cfg(all(test, not(miri)))]
+#[path = "../../../tests/support/harness.rs"]
+pub(crate) mod test_harness;
+
 wasmtime::component::bindgen!({
     path: "wit",
     world: "plugin-with-event-registration",
@@ -206,6 +210,20 @@ impl WasmError {
         self.message = format!("phase={phase} terminal={terminal}: {}", self.message);
         self
     }
+
+    pub(crate) fn fold_teardown_errors<I>(errors: I) -> Option<Self>
+    where
+        I: IntoIterator<Item = Self>,
+    {
+        let mut iter = errors.into_iter();
+        let mut first = iter.next()?;
+        for next in iter {
+            first
+                .message
+                .push_str(&format!("; {:?}: {}", next.kind, next.message));
+        }
+        Some(first)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -226,11 +244,13 @@ pub struct WasmObserver {
     trace: Arc<Mutex<Vec<String>>>,
     resources: Arc<Mutex<WasmResourceSnapshot>>,
     stores_changed: Arc<tokio::sync::watch::Sender<StoreObservation>>,
-    invocation_receipt: Arc<Mutex<Option<(u32, ListenerRegistrationId)>>>,
-    operation_terminal_receipt: Arc<Mutex<Option<PortableTerminalReceipt>>>,
+    invocation_receipts:
+        Arc<Mutex<BTreeMap<WasmGenerationId, BTreeMap<u32, ListenerRegistrationId>>>>,
+    operation_terminal_receipts: Arc<Mutex<Vec<PortableTerminalReceipt>>>,
     #[cfg(feature = "test-support")]
     stream_send_probe: Arc<Mutex<Option<WasmStreamSendProbe>>>,
-    event_registrations: Arc<Mutex<BTreeMap<WasmGenerationId, Vec<ListenerRegistrationId>>>>,
+    event_registrations:
+        Arc<Mutex<BTreeMap<WasmGenerationId, BTreeMap<u32, ListenerRegistrationId>>>>,
     #[cfg(feature = "test-support")]
     event_registration_representations: Arc<Mutex<BTreeMap<WasmGenerationId, Vec<u32>>>>,
     waterfall_failure: Arc<Mutex<Option<WasmWaterfallFailureObservation>>>,
@@ -273,8 +293,8 @@ impl Default for WasmObserver {
             trace: Arc::new(Mutex::new(Vec::new())),
             resources: Arc::new(Mutex::new(WasmResourceSnapshot::default())),
             stores_changed: Arc::new(stores_changed),
-            invocation_receipt: Arc::new(Mutex::new(None)),
-            operation_terminal_receipt: Arc::new(Mutex::new(None)),
+            invocation_receipts: Arc::new(Mutex::new(BTreeMap::new())),
+            operation_terminal_receipts: Arc::new(Mutex::new(Vec::new())),
             #[cfg(feature = "test-support")]
             stream_send_probe: Arc::default(),
             event_registrations: Arc::new(Mutex::new(BTreeMap::new())),
@@ -360,6 +380,108 @@ pub struct WasmResourceSnapshot {
     pub waterfall_suspensions: usize,
 }
 
+impl WasmResourceSnapshot {
+    pub(crate) fn inc_stores(&mut self) -> usize {
+        self.stores = self
+            .stores
+            .checked_add(1)
+            .expect("WasmResourceSnapshot.stores overflow");
+        self.stores
+    }
+
+    pub(crate) fn dec_stores(&mut self) -> usize {
+        self.stores = self
+            .stores
+            .checked_sub(1)
+            .expect("WasmResourceSnapshot.stores underflow");
+        self.stores
+    }
+
+    pub(crate) fn inc_instances(&mut self) {
+        self.instances = self
+            .instances
+            .checked_add(1)
+            .expect("WasmResourceSnapshot.instances overflow");
+    }
+
+    pub(crate) fn sub_instances(&mut self, count: usize) {
+        self.instances = self
+            .instances
+            .checked_sub(count)
+            .expect("WasmResourceSnapshot.instances underflow");
+    }
+
+    pub(crate) fn inc_futures(&mut self) {
+        self.futures = self
+            .futures
+            .checked_add(1)
+            .expect("WasmResourceSnapshot.futures overflow");
+    }
+
+    pub(crate) fn dec_futures(&mut self) {
+        self.futures = self
+            .futures
+            .checked_sub(1)
+            .expect("WasmResourceSnapshot.futures underflow");
+    }
+
+    pub(crate) fn inc_streams(&mut self) {
+        self.streams = self
+            .streams
+            .checked_add(1)
+            .expect("WasmResourceSnapshot.streams overflow");
+    }
+
+    pub(crate) fn dec_streams(&mut self) {
+        self.streams = self
+            .streams
+            .checked_sub(1)
+            .expect("WasmResourceSnapshot.streams underflow");
+    }
+
+    pub(crate) fn add_handles(&mut self, count: usize) {
+        self.handles = self
+            .handles
+            .checked_add(count)
+            .expect("WasmResourceSnapshot.handles overflow");
+    }
+
+    pub(crate) fn sub_handles(&mut self, count: usize) {
+        self.handles = self
+            .handles
+            .checked_sub(count)
+            .expect("WasmResourceSnapshot.handles underflow");
+    }
+
+    pub(crate) fn add_resources(&mut self, count: usize) {
+        self.resources = self
+            .resources
+            .checked_add(count)
+            .expect("WasmResourceSnapshot.resources overflow");
+    }
+
+    pub(crate) fn sub_resources(&mut self, count: usize) {
+        self.resources = self
+            .resources
+            .checked_sub(count)
+            .expect("WasmResourceSnapshot.resources underflow");
+    }
+
+    pub(crate) fn add_waterfall_suspensions(&mut self, count: usize) {
+        self.waterfall_suspensions = self
+            .waterfall_suspensions
+            .checked_add(count)
+            .expect("WasmResourceSnapshot.waterfall_suspensions overflow");
+    }
+
+    pub(crate) fn sub_waterfall_suspensions(&mut self, count: usize) {
+        self.waterfall_suspensions = self
+            .waterfall_suspensions
+            .checked_sub(count)
+            .expect("WasmResourceSnapshot.waterfall_suspensions underflow");
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WasmWaterfallFailureObservation {
     pub kind: InvocationFailureKind,
@@ -420,37 +542,49 @@ impl WasmObserver {
     }
 
     pub fn invocation_receipts(&self) -> Vec<ListenerRegistrationId> {
-        self.invocation_receipt
+        self.invocation_receipts
             .lock()
-            .as_ref()
-            .map(|(_, identity)| vec![identity.clone()])
-            .unwrap_or_default()
+            .values()
+            .flat_map(|entries| entries.values())
+            .cloned()
+            .collect()
     }
     pub fn invocation_receipt(&self, receipt: u32) -> Option<ListenerRegistrationId> {
-        self.invocation_receipt
+        self.invocation_receipts
             .lock()
-            .as_ref()
-            .filter(|(candidate, _)| *candidate == receipt)
-            .map(|(_, identity)| identity.clone())
+            .values()
+            .rev()
+            .find_map(|entries| entries.get(&receipt).cloned())
+    }
+    pub fn invocation_receipt_for_generation(
+        &self,
+        generation: u64,
+        receipt: u32,
+    ) -> Option<ListenerRegistrationId> {
+        self.invocation_receipts
+            .lock()
+            .get(&WasmGenerationId(generation))
+            .and_then(|entries| entries.get(&receipt).cloned())
     }
     pub fn operation_terminal_receipt_count(&self) -> usize {
-        usize::from(self.operation_terminal_receipt.lock().is_some())
+        self.operation_terminal_receipts.lock().len()
     }
     pub async fn wait_operation_terminal_receipt(
         &self,
         index: usize,
     ) -> Option<Result<(), PortableCapabilityError>> {
-        if index != 0 {
-            return None;
-        }
-        let receipt = self.operation_terminal_receipt.lock().clone()?;
+        let receipt = self
+            .operation_terminal_receipts
+            .lock()
+            .get(index)
+            .cloned()?;
         Some(receipt.wait().await)
     }
     pub fn event_registrations(&self) -> Vec<ListenerRegistrationId> {
         self.event_registrations
             .lock()
             .values()
-            .flatten()
+            .flat_map(|entries| entries.values())
             .cloned()
             .collect()
     }
@@ -515,6 +649,7 @@ pub struct WasmEngine {
 
 struct WasmEngineInner {
     engine: Engine,
+    linker: Linker<HostState>,
     _epoch: EpochProgress,
     generation: AtomicU64,
     observer: WasmObserver,
@@ -528,17 +663,21 @@ struct WasmEngineInner {
     t110_peer_poisoned: AtomicBool,
 }
 
+type BucketedCapabilityReceiptMap = BTreeMap<
+    Option<WasmGenerationId>,
+    BTreeMap<(u32, u32), tokio::sync::oneshot::Sender<PortableTerminalReceipt>>,
+>;
+
 /// Caller-owned port that binds one exact live generation at a time.
 #[derive(Clone, Default)]
 pub struct WasmGenerationControlPort {
     current: Arc<Mutex<Option<WasmGenerationControl>>>,
-    capability_terminal_receipts:
-        Arc<Mutex<BTreeMap<(u32, u32), CapabilityTerminalReceiptHandoff>>>,
-    actor_invocation_probes: Arc<Mutex<Vec<ActorInvocationProbe>>>,
+    capability_terminal_receipts: Arc<Mutex<BucketedCapabilityReceiptMap>>,
+    actor_invocation_probes:
+        Arc<Mutex<BTreeMap<Option<WasmGenerationId>, Vec<ActorInvocationProbe>>>>,
 }
 
 struct ActorInvocationProbe {
-    generation: Option<WasmGenerationId>,
     invocation: Option<u64>,
     sender: tokio::sync::watch::Sender<WasmActorInvocationObservation>,
 }
@@ -550,11 +689,6 @@ pub enum WasmActorInvocationObservation {
     Sending,
     Queued,
     Started,
-}
-
-struct CapabilityTerminalReceiptHandoff {
-    generation: Option<WasmGenerationId>,
-    sender: tokio::sync::oneshot::Sender<PortableTerminalReceipt>,
 }
 
 /// One opaque control capability for a currently live generation.
@@ -665,11 +799,11 @@ impl WasmGenerationControlPort {
         let generation = current.as_ref().map(|control| control.generation);
         let mut receipts = self.capability_terminal_receipts.lock();
         let key = (callback, issuance);
-        if receipts.contains_key(&key) {
+        if receipts.values().any(|bucket| bucket.contains_key(&key)) {
             return None;
         }
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        receipts.insert(key, CapabilityTerminalReceiptHandoff { generation, sender });
+        receipts.entry(generation).or_default().insert(key, sender);
         Some(receiver)
     }
 
@@ -683,15 +817,18 @@ impl WasmGenerationControlPort {
         let current = self.current.lock();
         let generation = current.as_ref().map(|control| control.generation);
         let mut probes = self.actor_invocation_probes.lock();
-        if probes.len() >= 64 {
+        let total_probes: usize = probes.values().map(Vec::len).sum();
+        if total_probes >= 64 {
             return None;
         }
         let (sender, receiver) = tokio::sync::watch::channel(WasmActorInvocationObservation::Armed);
-        probes.push(ActorInvocationProbe {
-            generation,
-            invocation: None,
-            sender,
-        });
+        probes
+            .entry(generation)
+            .or_default()
+            .push(ActorInvocationProbe {
+                invocation: None,
+                sender,
+            });
         Some(receiver)
     }
 
@@ -702,12 +839,12 @@ impl WasmGenerationControlPort {
         observation: WasmActorInvocationObservation,
     ) {
         let mut probes = self.actor_invocation_probes.lock();
-        let Some(probe) = probes.iter_mut().find(|probe| {
-            probe.generation == Some(generation)
-                && match probe.invocation {
-                    None => observation == WasmActorInvocationObservation::Sending,
-                    Some(expected) => expected == invocation,
-                }
+        let Some(bucket) = probes.get_mut(&Some(generation)) else {
+            return;
+        };
+        let Some(probe) = bucket.iter_mut().find(|probe| match probe.invocation {
+            None => observation == WasmActorInvocationObservation::Sending,
+            Some(expected) => expected == invocation,
         }) else {
             return;
         };
@@ -741,14 +878,19 @@ impl WasmGenerationControlPort {
         }
         *current = Some(control);
         let generation = current.as_ref().expect("control was just bound").generation;
-        for receipt in self.capability_terminal_receipts.lock().values_mut() {
-            if receipt.generation.is_none() {
-                receipt.generation = Some(generation);
+        {
+            let mut receipts = self.capability_terminal_receipts.lock();
+            if let Some(unbound) = receipts.remove(&None) {
+                receipts
+                    .entry(Some(generation))
+                    .or_default()
+                    .extend(unbound);
             }
         }
-        for probe in self.actor_invocation_probes.lock().iter_mut() {
-            if probe.generation.is_none() {
-                probe.generation = Some(generation);
+        {
+            let mut probes = self.actor_invocation_probes.lock();
+            if let Some(unbound) = probes.remove(&None) {
+                probes.entry(Some(generation)).or_default().extend(unbound);
             }
         }
         Ok(())
@@ -764,10 +906,10 @@ impl WasmGenerationControlPort {
         }
         self.capability_terminal_receipts
             .lock()
-            .retain(|_, receipt| receipt.generation != Some(generation));
+            .remove(&Some(generation));
         self.actor_invocation_probes
             .lock()
-            .retain(|probe| probe.generation != Some(generation));
+            .remove(&Some(generation));
     }
 
     fn take_capability_terminal_receipt(
@@ -778,13 +920,16 @@ impl WasmGenerationControlPort {
     ) -> Option<tokio::sync::oneshot::Sender<PortableTerminalReceipt>> {
         let mut receipts = self.capability_terminal_receipts.lock();
         let key = (callback, issuance);
+        let sender = receipts
+            .get_mut(&Some(generation))
+            .and_then(|bucket| bucket.remove(&key));
         if receipts
-            .get(&key)
-            .is_some_and(|receipt| receipt.generation == Some(generation))
+            .get(&Some(generation))
+            .is_some_and(BTreeMap::is_empty)
         {
-            return receipts.remove(&key).map(|receipt| receipt.sender);
+            receipts.remove(&Some(generation));
         }
-        None
+        sender
     }
 }
 
@@ -796,7 +941,11 @@ fn actor_invocation_observation_does_not_regress_after_start() {
     let port = WasmGenerationControlPort::new();
     let generation = WasmGenerationId(1);
     let mut receiver = port.arm_actor_invocation_probe().unwrap();
-    port.actor_invocation_probes.lock()[0].generation = Some(generation);
+    {
+        let mut probes = port.actor_invocation_probes.lock();
+        let unbound = probes.remove(&None).unwrap();
+        probes.insert(Some(generation), unbound);
+    }
 
     port.observe_actor_invocation(generation, 1, Sending);
     port.observe_actor_invocation(generation, 1, Started);
@@ -871,6 +1020,10 @@ impl WasmEngine {
         config.wasm_component_model(true);
         config.epoch_interruption(true);
         let engine = Engine::new(&config).map_err(WasmError::engine)?;
+        let mut linker = Linker::<HostState>::new(&engine);
+        Plugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
+            .map_err(WasmError::engine)?;
+        wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(WasmError::engine)?;
         let observer = WasmObserver::default();
         let epoch = EpochProgress::start(engine.clone(), observer.epoch_activity.clone()).map_err(
             |error| WasmError::new(FailureKind::Host, format!("start epoch driver: {error}")),
@@ -878,6 +1031,7 @@ impl WasmEngine {
         Ok(Self {
             inner: Arc::new(WasmEngineInner {
                 engine,
+                linker,
                 _epoch: epoch,
                 generation: AtomicU64::new(0),
                 observer,
@@ -933,8 +1087,25 @@ impl WasmEngine {
         &self.inner.engine
     }
 
-    fn next_generation(&self) -> u64 {
-        self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1
+    fn next_generation(&self) -> Result<u64, WasmError> {
+        let mut current = self.inner.generation.load(Ordering::Relaxed);
+        loop {
+            let next = current.checked_add(1).ok_or_else(|| {
+                WasmError::new(
+                    FailureKind::Host,
+                    "Wasm Engine generation identity overflow",
+                )
+            })?;
+            match self.inner.generation.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(next),
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     fn same(&self, other: &Self) -> bool {
@@ -998,11 +1169,10 @@ impl PluginExecutor for WasmExecutor {
         })?;
         let component =
             Component::from_binary(self.engine.raw(), &config.bytes).map_err(WasmError::engine)?;
-        let mut linker = Linker::<HostState>::new(self.engine.raw());
-        Plugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)
-            .map_err(WasmError::engine)?;
-        wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(WasmError::engine)?;
-        let instance_pre = linker
+        let instance_pre = self
+            .engine
+            .inner
+            .linker
             .instantiate_pre(&component)
             .map_err(WasmError::engine)?;
         let pre = PluginPre::new(instance_pre).map_err(WasmError::engine)?;
@@ -1036,7 +1206,7 @@ impl PluginExecutor for WasmExecutor {
                     "T110 injected shared-Engine peer poison",
                 ));
             }
-            let generation = self.engine.next_generation();
+            let generation = self.engine.next_generation()?;
             let generation_id = WasmGenerationId(generation);
             let observer = self.engine.observer();
             let pending_disposers = Arc::new(Mutex::new(Vec::new()));
@@ -1066,12 +1236,13 @@ impl PluginExecutor for WasmExecutor {
             }
             {
                 let mut resources = observer.resources.lock();
-                resources.stores += 1;
-                observer.publish_live_stores(resources.stores);
+                let live = resources.inc_stores();
+                observer.publish_live_stores(live);
             }
             let actor = Arc::new(GuestActor {
                 sender: Mutex::new(None),
                 terminated: AtomicBool::new(false),
+                teardown_error: Mutex::new(None),
                 next_invocation: AtomicU64::new(0),
                 generation: generation_id,
                 control: definition.declaration.control.clone(),
@@ -1109,6 +1280,7 @@ impl PluginExecutor for WasmExecutor {
                 capability_senders: BTreeMap::new(),
                 capability_receivers: BTreeMap::new(),
                 pending_capability_terminals: Arc::new(Mutex::new(BTreeMap::new())),
+                next_capability_terminal_cursor: AtomicU32::new(0),
                 #[cfg(test)]
                 capability_terminal_identity_limit: u32::MAX,
                 next_invocation_receipt: 0,
@@ -1147,7 +1319,7 @@ impl PluginExecutor for WasmExecutor {
                     .map_err(WasmError::engine)?
             };
             store.data_mut().instance_accounted = true;
-            observer.resources.lock().instances += 1;
+            observer.resources.lock().inc_instances();
             let descriptor = {
                 let _guest_call = GuestCallGuard::new(&observer);
                 bindings
@@ -1223,6 +1395,7 @@ struct HostState {
     capability_senders: BTreeMap<u32, PortableStreamSender>,
     capability_receivers: BTreeMap<u32, PortableStreamReceiver>,
     pending_capability_terminals: Arc<Mutex<BTreeMap<u32, tokio::task::JoinHandle<()>>>>,
+    next_capability_terminal_cursor: AtomicU32,
     #[cfg(test)]
     capability_terminal_identity_limit: u32,
     next_invocation_receipt: u32,
@@ -1238,9 +1411,88 @@ struct HostState {
     portable_event_registration_hook: Option<Arc<PortableEventRegistrationTestHook>>,
 }
 
+impl HostState {
+    pub(crate) fn ensure_registration_handle_capacity(&self) -> wasmtime::Result<()> {
+        self.next_registration
+            .load(Ordering::Acquire)
+            .checked_add(1)
+            .map(|_| ())
+            .ok_or_else(|| host_error("Wasm registration handle identity space exhausted"))
+    }
+
+    pub(crate) fn alloc_registration_handle(&mut self) -> wasmtime::Result<u32> {
+        let id = cordis_core::__internal::fetch_checked_add_one_u32(
+            &self.next_registration,
+            Ordering::SeqCst,
+        )
+        .map(|previous| previous + 1)
+        .ok_or_else(|| host_error("Wasm registration handle identity space exhausted"))?;
+        match self.handles.binary_search(&id) {
+            Ok(_) => unreachable!("monotonic registration handle duplicate {id}"),
+            Err(index) => self.handles.insert(index, id),
+        }
+        self.observer.resources.lock().add_handles(1);
+        Ok(id)
+    }
+
+    pub(crate) fn remove_registration_handle(&mut self, id: u32) {
+        if let Ok(index) = self.handles.binary_search(&id) {
+            self.handles.remove(index);
+            self.observer.resources.lock().sub_handles(1);
+        }
+    }
+
+    pub(crate) fn account_resource(&mut self) {
+        self.account_resources(1);
+    }
+
+    pub(crate) fn account_resources(&mut self, count: usize) {
+        self.resources = self
+            .resources
+            .checked_add(count)
+            .expect("HostState.resources overflow");
+        self.observer.resources.lock().add_resources(count);
+    }
+
+    pub(crate) fn retire_resource(&mut self) {
+        self.retire_resources(1);
+    }
+
+    pub(crate) fn retire_resources(&mut self, count: usize) {
+        self.resources = self
+            .resources
+            .checked_sub(count)
+            .expect("HostState.resources underflow");
+        self.observer.resources.lock().sub_resources(count);
+    }
+
+    pub(crate) fn account_waterfall_suspension(&mut self) {
+        self.resources = self
+            .resources
+            .checked_add(1)
+            .expect("HostState.resources overflow");
+        let mut resources = self.observer.resources.lock();
+        resources.add_resources(1);
+        resources.add_waterfall_suspensions(1);
+    }
+
+    pub(crate) fn retire_waterfall_suspension(&mut self) {
+        self.retire_waterfall_suspensions(1);
+    }
+
+    pub(crate) fn retire_waterfall_suspensions(&mut self, count: usize) {
+        self.resources = self
+            .resources
+            .checked_sub(count)
+            .expect("HostState.resources underflow");
+        let mut resources = self.observer.resources.lock();
+        resources.sub_resources(count);
+        resources.sub_waterfall_suspensions(count);
+    }
+}
+
 struct WasmListenerRegistrationRecord {
     control: Option<cordis_core::event::ListenerRegistration>,
-    registration_id: ListenerRegistrationId,
     accounting_id: u32,
 }
 
@@ -1256,7 +1508,7 @@ struct PendingCapabilityResource {
 
 impl Drop for PendingCapabilityResource {
     fn drop(&mut self) {
-        self.resources.lock().resources -= 1;
+        self.resources.lock().sub_resources(1);
     }
 }
 
@@ -1272,6 +1524,7 @@ impl WasiView for HostState {
 struct GuestActor {
     sender: Mutex<Option<tokio::sync::mpsc::Sender<ActorCommand>>>,
     terminated: AtomicBool,
+    teardown_error: Mutex<Option<WasmError>>,
     next_invocation: AtomicU64,
     generation: WasmGenerationId,
     control: Option<WasmGenerationControlPort>,
@@ -1310,7 +1563,10 @@ impl ActorDrain {
         if state.closed {
             return None;
         }
-        state.pending += 1;
+        state.pending = state
+            .pending
+            .checked_add(1)
+            .expect("ActorDrainState.pending overflow");
         Some(ActorDrainLease {
             drain: Some(self.clone()),
         })
@@ -1318,7 +1574,10 @@ impl ActorDrain {
 
     fn finish(&self) {
         let mut state = self.state.lock();
-        state.pending -= 1;
+        state.pending = state
+            .pending
+            .checked_sub(1)
+            .expect("ActorDrainState.pending underflow");
         if state.pending == 0 {
             self.changed.notify_waiters();
         }
@@ -1359,7 +1618,7 @@ struct ActorStreamLease {
 
 impl ActorStreamLease {
     fn new(observer: &WasmObserver) -> Self {
-        observer.resources.lock().streams += 1;
+        observer.resources.lock().inc_streams();
         Self {
             resources: observer.resources.clone(),
         }
@@ -1368,7 +1627,7 @@ impl ActorStreamLease {
 
 impl Drop for ActorStreamLease {
     fn drop(&mut self) {
-        self.resources.lock().streams -= 1;
+        self.resources.lock().dec_streams();
     }
 }
 
@@ -1384,15 +1643,13 @@ impl GuestRuntime {
             let pending = self.store.data().pending_capability_terminals.clone();
             std::mem::take(&mut *pending.lock())
         };
-        let mut first = None;
+        let mut errors = Vec::new();
         for (_, task) in pending {
             if let Err(error) = task.await {
-                first.get_or_insert_with(|| {
-                    WasmError::new(
-                        FailureKind::Host,
-                        format!("portable terminal task failed: {error}"),
-                    )
-                });
+                errors.push(WasmError::new(
+                    FailureKind::Host,
+                    format!("portable terminal task failed: {error}"),
+                ));
             }
         }
         let (owners, operations, receivers) = {
@@ -1403,8 +1660,7 @@ impl GuestRuntime {
             let passive = state.capability_references.len() + state.capability_senders.len();
             state.capability_references.clear();
             state.capability_senders.clear();
-            state.resources -= passive;
-            state.observer.resources.lock().resources -= passive;
+            state.retire_resources(passive);
             (owners, operations, receivers)
         };
 
@@ -1418,12 +1674,10 @@ impl GuestRuntime {
                 .lock()
                 .push(format!("capability-operation-retire:g{}", state.generation));
             if let Err(error) = result {
-                first.get_or_insert_with(|| {
-                    WasmError::new(
-                        FailureKind::Host,
-                        format!("portable operation teardown failed: {error}"),
-                    )
-                });
+                errors.push(WasmError::new(
+                    FailureKind::Host,
+                    format!("portable operation teardown failed: {error}"),
+                ));
             }
         }
         for (_, receiver) in receivers {
@@ -1441,12 +1695,10 @@ impl GuestRuntime {
                 .lock()
                 .push(format!("capability-receiver-retire:g{}", state.generation));
             if let Err(error) = result {
-                first.get_or_insert_with(|| {
-                    WasmError::new(
-                        FailureKind::Host,
-                        format!("portable stream teardown failed: {error}"),
-                    )
-                });
+                errors.push(WasmError::new(
+                    FailureKind::Host,
+                    format!("portable stream teardown failed: {error}"),
+                ));
             }
         }
         for (_, owner) in owners {
@@ -1468,15 +1720,13 @@ impl GuestRuntime {
                 .lock()
                 .push(format!("capability-owner-retire:g{}", state.generation));
             if let Err(error) = result {
-                first.get_or_insert_with(|| {
-                    WasmError::new(
-                        FailureKind::Host,
-                        format!("portable owner teardown failed: {error}"),
-                    )
-                });
+                errors.push(WasmError::new(
+                    FailureKind::Host,
+                    format!("portable owner teardown failed: {error}"),
+                ));
             }
         }
-        first
+        WasmError::fold_teardown_errors(errors)
     }
 }
 
@@ -1552,7 +1802,10 @@ impl GuestCallGuard {
             if state.active == 0 {
                 activity.changed.notify_one();
             }
-            state.active += 1;
+            state.active = state
+                .active
+                .checked_add(1)
+                .expect("EpochState.active overflow");
         }
         Self {
             activity,
@@ -1563,13 +1816,17 @@ impl GuestCallGuard {
 
 impl Drop for GuestCallGuard {
     fn drop(&mut self) {
-        self.activity.state.lock().active -= 1;
+        let mut state = self.activity.state.lock();
+        state.active = state
+            .active
+            .checked_sub(1)
+            .expect("EpochState.active underflow");
     }
 }
 
 impl GuestFutureGuard {
     fn new(observer: &WasmObserver) -> Self {
-        observer.resources.lock().futures += 1;
+        observer.resources.lock().inc_futures();
         Self {
             resources: observer.resources.clone(),
         }
@@ -1578,7 +1835,7 @@ impl GuestFutureGuard {
 
 impl Drop for GuestFutureGuard {
     fn drop(&mut self) {
-        self.resources.lock().futures -= 1;
+        self.resources.lock().dec_futures();
     }
 }
 
@@ -1655,24 +1912,18 @@ async fn invoke_runtime(
 }
 
 async fn settle_trapped_waterfalls(state: &mut HostState, diagnostic: &str) {
-    if state.next_waterfall_suspension_rep != 0 {
-        *state.observer.waterfall_failure.lock() = Some(WasmWaterfallFailureObservation {
-            kind: InvocationFailureKind::Panic,
-            diagnostic: diagnostic.to_owned(),
-            registration_id: None,
-            code: None,
-            message: None,
-        });
+    let tails = std::mem::take(&mut state.waterfall_suspensions);
+    if tails.is_empty() {
+        return;
     }
-    let tails = {
-        let tails = std::mem::take(&mut state.waterfall_suspensions);
-        let count = tails.len();
-        state.resources = state.resources.saturating_sub(count);
-        let mut resources = state.observer.resources.lock();
-        resources.waterfall_suspensions -= count;
-        resources.resources = resources.resources.saturating_sub(count);
-        tails
-    };
+    state.retire_waterfall_suspensions(tails.len());
+    *state.observer.waterfall_failure.lock() = Some(WasmWaterfallFailureObservation {
+        kind: InvocationFailureKind::Panic,
+        diagnostic: diagnostic.to_owned(),
+        registration_id: None,
+        code: None,
+        message: None,
+    });
     for (_, tail) in tails {
         if let Err(PortableWaterfallSuspensionError::Dispatch(DispatchError::Invocation(failure))) =
             tail.resume_panic(diagnostic.to_owned()).await
@@ -1817,6 +2068,14 @@ async fn invoke_portable_capability_runtime(
             "portable capability reservation shape changed before destination commit",
         )));
     }
+    let packet = portable_response(packet).map_err(|message| {
+        WasmPortableInvocationError::Provider(PortableServiceFailure {
+            code: "portable/request-adapter".into(),
+            message,
+            receipt: None,
+            status: None,
+        })
+    })?;
     {
         let state = runtime.store.data_mut();
         for (rep, owner) in owner_reps.iter().copied().zip(owners) {
@@ -1836,14 +2095,6 @@ async fn invoke_portable_capability_runtime(
             state.account_capability_resource();
         }
     }
-    let packet = portable_response(packet).map_err(|message| {
-        WasmPortableInvocationError::Provider(PortableServiceFailure {
-            code: "portable/request-adapter".into(),
-            message,
-            receipt: None,
-            status: None,
-        })
-    })?;
     let owner_resources = owner_reps
         .iter()
         .copied()
@@ -1924,7 +2175,9 @@ async fn run_actor(
                         result = invoke_runtime(&mut runtime, callback, packet) => result,
                     }
                 };
-                if let Err(error) = &result {
+                if let Err(error) = &result
+                    && error.kind != FailureKind::Guest
+                {
                     settle_trapped_waterfalls(runtime.store.data_mut(), &error.to_string()).await;
                 }
                 let _ = reply.send(result);
@@ -1953,9 +2206,8 @@ async fn run_actor(
                         result = invoke_portable_runtime(&mut runtime, callback, packet) => result,
                     }
                 };
-                if let Err(error) = &result {
-                    settle_trapped_waterfalls(runtime.store.data_mut(), &format!("{error:?}"))
-                        .await;
+                if let Err(WasmPortableInvocationError::Runtime(error)) = &result {
+                    settle_trapped_waterfalls(runtime.store.data_mut(), &error.to_string()).await;
                 }
                 let _ = reply.send(result);
             }
@@ -2002,6 +2254,9 @@ async fn run_actor(
                         result
                     }
                 };
+                if let Err(WasmAroundInvocationError::Runtime(error)) = &result {
+                    settle_trapped_waterfalls(runtime.store.data_mut(), &error.to_string()).await;
+                }
                 let _ = reply.send(result);
             }
             ActorCommand::InvokePortableCapabilities {
@@ -2040,6 +2295,9 @@ async fn run_actor(
                         ) => result,
                     }
                 };
+                if let Err(WasmPortableInvocationError::Runtime(error)) = &result {
+                    settle_trapped_waterfalls(runtime.store.data_mut(), &error.to_string()).await;
+                }
                 let _ = reply.send(result);
             }
             ActorCommand::Shutdown { reply } => {
@@ -2051,7 +2309,11 @@ async fn run_actor(
             }
         }
     }
-    let _ = runtime.drain_portable_capabilities().await;
+    if let Some(error) = runtime.drain_portable_capabilities().await
+        && let Some(actor) = actor.upgrade()
+    {
+        actor.record_teardown_error(error);
+    }
     drop(runtime);
     if let Some(actor) = actor.upgrade() {
         actor.finish();
@@ -2079,6 +2341,18 @@ impl GuestActor {
     fn finish(&self) {
         self.sender.lock().take();
         self.terminated.store(true, Ordering::SeqCst);
+    }
+
+    fn record_teardown_error(&self, error: WasmError) {
+        let mut slot = self.teardown_error.lock();
+        *slot = match slot.take() {
+            Some(existing) => WasmError::fold_teardown_errors([existing, error]),
+            None => Some(error),
+        };
+    }
+
+    fn take_teardown_error(&self) -> Option<WasmError> {
+        self.teardown_error.lock().take()
     }
 
     async fn invoke(&self, callback: u32, packet: ValuePacket) -> Result<ValuePacket, WasmError> {
@@ -2249,6 +2523,10 @@ impl GuestActor {
 impl Drop for HostState {
     fn drop(&mut self) {
         self.observer
+            .invocation_receipts
+            .lock()
+            .remove(&self.generation_id);
+        self.observer
             .event_registrations
             .lock()
             .remove(&self.generation_id);
@@ -2269,12 +2547,12 @@ impl Drop for HostState {
             format!("store-drop:g{}", self.generation),
         ]);
         let mut resources = self.observer.resources.lock();
-        resources.stores -= 1;
-        resources.instances -= usize::from(self.instance_accounted);
-        resources.handles -= self.handles.len();
-        resources.resources -= self.resources;
-        resources.waterfall_suspensions -= self.waterfall_suspensions.len();
-        self.observer.publish_live_stores(resources.stores);
+        let live = resources.dec_stores();
+        resources.sub_instances(usize::from(self.instance_accounted));
+        resources.sub_handles(self.handles.len());
+        resources.sub_resources(self.resources);
+        resources.sub_waterfall_suspensions(self.waterfall_suspensions.len());
+        self.observer.publish_live_stores(live);
         drop(resources);
     }
 }
@@ -2381,6 +2659,7 @@ impl cordis::plugin::effect::Host for HostState {
         let Some(foreign) = self.foreign.as_ref() else {
             return Err(host_error("host context unavailable before activation"));
         };
+        self.ensure_registration_handle_capacity()?;
         let generation = self.generation;
         let pending = self.pending_disposers.clone();
         foreign
@@ -2388,9 +2667,7 @@ impl cordis::plugin::effect::Host for HostState {
                 pending.lock().push((generation, contract, callback));
             })
             .map_err(|error| host_error(error.to_string()))?;
-        let id = self.next_registration.fetch_add(1, Ordering::SeqCst) + 1;
-        self.handles.push(id);
-        self.observer.resources.lock().handles += 1;
+        let id = self.alloc_registration_handle()?;
         Ok(Ok(id))
     }
 }
@@ -2541,8 +2818,7 @@ impl ForeignInstance for WasmInstance {
                 )
                 .at_phase("activation", "rolled-back")
             })?;
-            store.data_mut().resources += 1;
-            self.observer.resources.lock().resources += 1;
+            store.data_mut().account_resource();
             let store = self
                 .store
                 .take()
@@ -2582,7 +2858,7 @@ impl ForeignInstance for WasmInstance {
         Box::pin(async move {
             let lifecycle = self.lifecycle.clone();
             let hard_interrupt_completion = self._hard_interrupt_completion.clone();
-            let mut first_error = None;
+            let mut errors = Vec::new();
             let disposers = std::mem::take(&mut *self.pending_disposers.lock());
             for (owner, contract, callback) in disposers {
                 if let Err(error) = self.actor.invoke(callback, unit_packet()).await {
@@ -2591,13 +2867,18 @@ impl ForeignInstance for WasmInstance {
                             .trace
                             .lock()
                             .push(format!("guest-terminated:g{}", self.generation));
-                        return Ok(());
+                        if let Some(teardown) = self.actor.take_teardown_error() {
+                            errors.push(teardown);
+                        }
+                        drop(lifecycle);
+                        drop(hard_interrupt_completion);
+                        return WasmError::fold_teardown_errors(errors).map_or(Ok(()), Err);
                     }
                     self.observer
                         .trace
                         .lock()
                         .push(format!("guest-disposer-error:g{owner}:c{contract}"));
-                    first_error.get_or_insert(error);
+                    errors.push(error);
                     continue;
                 }
                 self.observer
@@ -2605,13 +2886,34 @@ impl ForeignInstance for WasmInstance {
                     .lock()
                     .push(format!("guest-disposer:g{owner}:c{contract}"));
             }
-            let GuestShutdown::Runtime(runtime) = self.actor.shutdown().await? else {
+            let shutdown = match self.actor.shutdown().await {
+                Ok(shutdown) => shutdown,
+                Err(error) => {
+                    errors.push(error);
+                    if let Some(teardown) = self.actor.take_teardown_error() {
+                        errors.push(teardown);
+                    }
+                    drop(lifecycle);
+                    drop(hard_interrupt_completion);
+                    return Err(WasmError::fold_teardown_errors(errors)
+                        .expect("at least shutdown error was recorded"));
+                }
+            };
+            let GuestShutdown::Runtime(runtime) = shutdown else {
                 self.observer
                     .trace
                     .lock()
                     .push(format!("guest-terminated:g{}", self.generation));
-                return Ok(());
+                if let Some(teardown) = self.actor.take_teardown_error() {
+                    errors.push(teardown);
+                }
+                drop(lifecycle);
+                drop(hard_interrupt_completion);
+                return WasmError::fold_teardown_errors(errors).map_or(Ok(()), Err);
             };
+            if let Some(teardown) = self.actor.take_teardown_error() {
+                errors.push(teardown);
+            }
             let mut runtime = *runtime;
             let generation = runtime.store.data().generation;
             let _guest_call = GuestCallGuard::new(&self.observer);
@@ -2635,19 +2937,17 @@ impl ForeignInstance for WasmInstance {
                     .lock()
                     .push(format!("guest-close:g{generation}")),
                 Ok(Err(error)) => {
-                    first_error.get_or_insert_with(|| {
-                        WasmError::new(
-                            FailureKind::Guest,
-                            format!("{}: {}", error.code, error.message),
-                        )
-                    });
+                    errors.push(WasmError::new(
+                        FailureKind::Guest,
+                        format!("{}: {}", error.code, error.message),
+                    ));
                 }
                 Err(error) => {
                     self.observer
                         .trace
                         .lock()
                         .push(format!("guest-close-error:g{generation}"));
-                    first_error.get_or_insert_with(|| WasmError::engine(error));
+                    errors.push(WasmError::engine(error));
                 }
             }
             if let Err(error) = runtime
@@ -2655,21 +2955,20 @@ impl ForeignInstance for WasmInstance {
                 .resource_drop_async(&mut runtime.store)
                 .await
             {
-                first_error.get_or_insert_with(|| WasmError::engine(error));
+                errors.push(WasmError::engine(error));
             }
-            runtime.store.data_mut().resources -= 1;
-            self.observer.resources.lock().resources -= 1;
+            runtime.store.data_mut().retire_resource();
             self.observer
                 .trace
                 .lock()
                 .push(format!("resource-drop:g{generation}"));
             if let Some(error) = runtime.drain_portable_capabilities().await {
-                first_error.get_or_insert(error);
+                errors.push(error);
             }
             drop(runtime);
             drop(lifecycle);
             drop(hard_interrupt_completion);
-            first_error.map_or(Ok(()), Err)
+            WasmError::fold_teardown_errors(errors).map_or(Ok(()), Err)
         })
     }
 }
@@ -2867,6 +3166,9 @@ pub fn validate_packet(packet: &ValuePacket) -> Result<(), WasmError> {
                     edges[index].push(packet_reference(*target, packet.nodes.len())?);
                 }
             }
+            ValueNode::CaseValue((_, target)) => {
+                edges[index].push(packet_reference(*target, packet.nodes.len())?);
+            }
             ValueNode::Attachment(resource)
                 if usize::try_from(*resource)
                     .ok()
@@ -2931,7 +3233,7 @@ pub fn unit_packet() -> ValuePacket {
 }
 
 #[cfg(test)]
-mod contract_registration_tests {
+pub(crate) mod contract_registration_tests {
     use super::*;
 
     #[tokio::test]
@@ -3094,7 +3396,9 @@ mod contract_registration_tests {
         }
     }
 
-    async fn captured_context(root: &Context) -> (cordis_core::FiberHandle, ForeignContext) {
+    pub(crate) async fn captured_context(
+        root: &Context,
+    ) -> (cordis_core::FiberHandle, ForeignContext) {
         let capture = Arc::new(ContextCapture::default());
         let plugin = ForeignPlugin::new("event-dispatch-capture", capture.clone());
         let input = CorePlugin::prepare(&plugin, ()).unwrap();
@@ -3106,8 +3410,8 @@ mod contract_registration_tests {
         (fiber, context)
     }
 
-    fn test_host_state(foreign: ForeignContext, observer: WasmObserver) -> HostState {
-        observer.resources.lock().stores += 1;
+    pub(crate) fn test_host_state(foreign: ForeignContext, observer: WasmObserver) -> HostState {
+        observer.resources.lock().inc_stores();
         HostState {
             generation: 1,
             generation_id: WasmGenerationId(1),
@@ -3137,6 +3441,7 @@ mod contract_registration_tests {
             capability_senders: BTreeMap::new(),
             capability_receivers: BTreeMap::new(),
             pending_capability_terminals: Arc::new(Mutex::new(BTreeMap::new())),
+            next_capability_terminal_cursor: AtomicU32::new(0),
             capability_terminal_identity_limit: u32::MAX,
             next_invocation_receipt: 0,
             invocation_receipts: BTreeMap::new(),
@@ -3165,12 +3470,11 @@ mod contract_registration_tests {
         let mut state = test_host_state(foreign, WasmObserver::default());
         let control = WasmGenerationControlPort::new();
         let mut receipt = control.arm_capability_terminal_receipt(5, 0).unwrap();
-        control
-            .capability_terminal_receipts
-            .lock()
-            .get_mut(&(5, 0))
-            .unwrap()
-            .generation = Some(state.generation_id);
+        {
+            let mut receipts = control.capability_terminal_receipts.lock();
+            let unbound = receipts.remove(&None).unwrap();
+            receipts.insert(Some(state.generation_id), unbound);
+        }
         state.control = Some(control);
         state.next_capability_rep.store(u32::MAX, Ordering::SeqCst);
 
@@ -3807,5 +4111,122 @@ mod contract_registration_tests {
             [ValueNode::Text(value)] if value == "flow-answer"
         ));
         fiber.dispose().await.unwrap();
+    }
+
+    #[test]
+    fn fold_teardown_errors_preserves_primary_kind_and_appends_secondary_diagnostics() {
+        assert!(WasmError::fold_teardown_errors(Vec::<WasmError>::new()).is_none());
+
+        let single = WasmError::fold_teardown_errors([WasmError::new(
+            FailureKind::Guest,
+            "disposer: failed",
+        )])
+        .expect("single error preserved");
+        assert_eq!(single.kind, FailureKind::Guest);
+        assert_eq!(single.message, "disposer: failed");
+
+        let folded = WasmError::fold_teardown_errors([
+            WasmError::new(FailureKind::Guest, "disposer-7: boom"),
+            WasmError::new(FailureKind::Host, "portable owner teardown failed: stale"),
+            WasmError::new(FailureKind::Trap, "unreachable"),
+        ])
+        .expect("multi-error fold");
+        assert_eq!(folded.kind, FailureKind::Guest);
+        assert_eq!(
+            folded.message,
+            "disposer-7: boom; Host: portable owner teardown failed: stale; Trap: unreachable"
+        );
+    }
+
+    #[test]
+    fn next_generation_cas_fails_closed_at_u64_max() {
+        let engine = WasmEngine::new().expect("create engine");
+        assert_eq!(engine.next_generation().unwrap(), 1);
+        engine
+            .inner
+            .generation
+            .store(u64::MAX - 1, Ordering::SeqCst);
+        assert_eq!(engine.next_generation().unwrap(), u64::MAX);
+        let err = engine
+            .next_generation()
+            .expect_err("overflow must fail closed");
+        assert_eq!(err.kind, FailureKind::Host);
+        assert_eq!(engine.inner.generation.load(Ordering::SeqCst), u64::MAX);
+    }
+
+    #[cfg(not(miri))]
+    crate::test_harness::cordis_test! {
+        async fn multi_generation_invocation_receipts_and_empty_waterfall_guard_hold() {
+            use crate::test_harness as harness;
+            let _ = std::any::type_name::<harness::FdLeakGuard>();
+            let root = Context::new();
+            let reg_a = root
+                .on::<WasmQueryEvent, _>(responder(|_, packet| async move {
+                    Ok::<_, Infallible>(Some(packet))
+                }))
+                .unwrap();
+            let reg_b = root
+                .on::<WasmFlowEvent, _>(mapper(|_, packet| async move {
+                    Ok::<_, Infallible>(packet)
+                }))
+                .unwrap();
+            let id_a = reg_a.correlation_id();
+            let id_b = reg_b.correlation_id();
+
+            let (fiber1, foreign1) = captured_context(&root).await;
+            let (fiber2, foreign2) = captured_context(&root).await;
+            let observer = WasmObserver::default();
+            let mut state1 = test_host_state(foreign1, observer.clone());
+            state1.generation = 10;
+            state1.generation_id = WasmGenerationId(10);
+            let mut state2 = test_host_state(foreign2, observer.clone());
+            state2.generation = 20;
+            state2.generation_id = WasmGenerationId(20);
+
+            state1.invocation_receipts.insert(1, id_a.clone());
+            state1.account_resource();
+            state2.invocation_receipts.insert(1, id_b.clone());
+            state2.account_resource();
+
+            assert_eq!(state1.take_invocation_receipt(Resource::new_own(1)), 1);
+            assert_eq!(state2.take_invocation_receipt(Resource::new_own(1)), 1);
+
+            assert_eq!(
+                observer.invocation_receipt_for_generation(10, 1),
+                Some(id_a.clone())
+            );
+            assert_eq!(
+                observer.invocation_receipt_for_generation(20, 1),
+                Some(id_b.clone())
+            );
+            assert_eq!(observer.invocation_receipt_for_generation(99, 1), None);
+            assert_eq!(observer.invocation_receipts(), vec![id_a, id_b.clone()]);
+
+            // Previously completed waterfall counter with empty live table must NOT pollute waterfall_failure.
+            state1.next_waterfall_suspension_rep = 3;
+            settle_trapped_waterfalls(&mut state1, "unrelated-error").await;
+            assert!(observer.waterfall_failure().is_none());
+
+            // Exhausted registration handle counter fails closed without mutating handles.
+            state1.next_registration.store(u32::MAX, Ordering::SeqCst);
+            assert!(state1.ensure_registration_handle_capacity().is_err());
+            assert!(state1.alloc_registration_handle().is_err());
+            assert!(state1.handles.is_empty());
+
+            drop(state1);
+            assert_eq!(observer.invocation_receipt_for_generation(10, 1), None);
+            assert_eq!(
+                observer.invocation_receipt_for_generation(20, 1),
+                Some(id_b)
+            );
+            drop(state2);
+            assert!(observer.invocation_receipts().is_empty());
+            assert_eq!(observer.resources(), WasmResourceSnapshot::default());
+
+            reg_a.remove();
+            reg_b.remove();
+            fiber1.dispose().await.unwrap();
+            fiber2.dispose().await.unwrap();
+        }
     }
 }

@@ -10,10 +10,9 @@ use cordis_bundle::{
     FetchError, HttpRuntimeFetcher, LocalMirrorFetcher, RuntimeDeps, RuntimeStore, UrlAccessPolicy,
 };
 use cordis_permissions::{
-    NetConnectTarget, PermissionChecker, PermissionGrant, PermissionPolicyConfig,
-    PermissionPreset,
+    NetConnectTarget, PermissionChecker, PermissionGrant, PermissionPolicyConfig, PermissionPreset,
 };
-use cordis_permissions_contract::{ContainerDirs, PermissionEntitlements};
+use cordis_permissions_contract::PermissionEntitlements;
 
 use crate::cmd::{load_manifest_or_bundle, split_long_flag, take_opt_value};
 
@@ -94,7 +93,9 @@ fn run_gc(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             "--store" => {
-                store_root = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--store")?));
+                store_root = Some(PathBuf::from(take_opt_value(
+                    args, &mut i, inline, "--store",
+                )?));
             }
             "--manifests-dir" => {
                 manifests_dirs.push(PathBuf::from(take_opt_value(
@@ -106,10 +107,7 @@ fn run_gc(args: &[String]) -> Result<(), String> {
             }
             "--bundle" => {
                 bundle_paths.push(PathBuf::from(take_opt_value(
-                    args,
-                    &mut i,
-                    inline,
-                    "--bundle",
+                    args, &mut i, inline, "--bundle",
                 )?));
             }
             "--json" if inline.is_none() => {
@@ -216,7 +214,9 @@ fn run_fetch(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             "--store" => {
-                store_root = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--store")?));
+                store_root = Some(PathBuf::from(take_opt_value(
+                    args, &mut i, inline, "--store",
+                )?));
             }
             "--mirror-root" => {
                 mirror_root = Some(PathBuf::from(take_opt_value(
@@ -248,8 +248,8 @@ fn run_fetch(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let bundle_path =
-        bundle_path.ok_or_else(|| "missing <bundle.json> path for cordis runtime fetch".to_owned())?;
+    let bundle_path = bundle_path
+        .ok_or_else(|| "missing <bundle.json> path for cordis runtime fetch".to_owned())?;
     let loaded = load_manifest_or_bundle(&bundle_path)?;
     let bundle = loaded.bundle.ok_or_else(|| {
         format!(
@@ -289,8 +289,7 @@ fn run_fetch(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let policy =
-        PermissionUrlPolicy::new(&allowed_hosts, allow_private_ips, allow_insecure_http)?;
+    let policy = PermissionUrlPolicy::new(&allowed_hosts, allow_private_ips, allow_insecure_http)?;
     let mut fetcher =
         HttpRuntimeFetcher::new(Arc::new(policy)).allow_insecure_http(allow_insecure_http);
     if let Some(mirror) = mirror_root {
@@ -325,7 +324,6 @@ impl PermissionUrlPolicy {
         allow_private_ips: bool,
         allow_insecure_http: bool,
     ) -> Result<Self, String> {
-        let containers = ContainerDirs::new("/tmp", "/tmp", "/tmp");
         let host_set: BTreeSet<String> = allowed_hosts.iter().cloned().collect();
         let entitlements = PermissionEntitlements::default();
         let mut deny = BTreeSet::new();
@@ -339,14 +337,9 @@ impl PermissionUrlPolicy {
             deny,
             ..PermissionPolicyConfig::default()
         };
-        let grant = PermissionGrant::compile(
-            "cordis.cli.runtime",
-            &entitlements,
-            None,
-            &policy,
-            containers,
-        )
-        .map_err(|e| format!("failed to compile runtime fetch permission policy: {e}"))?;
+        let grant =
+            PermissionGrant::compile("cordis.cli.runtime", &entitlements, None, &policy, None)
+                .map_err(|e| format!("failed to compile runtime fetch permission policy: {e}"))?;
         Ok(Self {
             checker: PermissionChecker::new(grant),
         })

@@ -36,7 +36,13 @@ async fn official_context_proxy_statics_and_root_project_core_owned_truth() {
         Sha256Digest::of(include_bytes!("../fixtures/scenarios/context-proxy.mjs")).to_hex();
     assert_eq!(oracle["fixtureSha256"].as_str(), Some(fixture_sha.as_str()));
 
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
     let cases = [
         (V8ComponentShape::Function, "function"),

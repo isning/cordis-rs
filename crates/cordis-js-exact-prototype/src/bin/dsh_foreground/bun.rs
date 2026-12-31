@@ -15,19 +15,38 @@ use std::{
 };
 use tokio::time::timeout;
 
-fn worker_modules() -> Result<PathBuf> {
-    let modules = if let Some(path) = env::var_os("CORDIS_BUN_HOST_MODULES") {
-        PathBuf::from(path)
-    } else {
-        let executable = env::current_exe().context("locate Bun Host executable")?;
-        let installed = executable.with_file_name("bun-host");
-        if installed.try_exists()? {
-            installed
-        } else {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+fn resolve_worker_modules_dir(
+    override_dir: Option<&std::ffi::OsStr>,
+    executable: Option<&Path>,
+    manifest_src: &Path,
+) -> std::io::Result<PathBuf> {
+    if let Some(path) = override_dir {
+        return PathBuf::from(path).canonicalize();
+    }
+    if let Some(exe) = executable {
+        let installed = exe.with_file_name("bun-host");
+        match installed.canonicalize() {
+            Ok(resolved) => return Ok(resolved),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
     }
-    .canonicalize()
+    manifest_src.canonicalize()
+}
+
+fn worker_modules() -> Result<PathBuf> {
+    let override_dir = env::var_os("CORDIS_BUN_HOST_MODULES");
+    let executable = if override_dir.is_none() {
+        Some(env::current_exe().context("locate Bun Host executable")?)
+    } else {
+        None
+    };
+    let manifest_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let modules = resolve_worker_modules_dir(
+        override_dir.as_deref(),
+        executable.as_deref(),
+        &manifest_src,
+    )
     .context("locate Bun Host modules")?;
 
     macro_rules! check_module {
@@ -71,9 +90,11 @@ pub(super) async fn run() -> Result<()> {
     let (environment, rows, disabled, node_types) =
         load_profile_environment(&upstream, true, &mut terminate, &mut interrupt).await?;
     eprintln!("DSH Bun startup phase: start-runtime");
-    let runtime =
-        BunRuntime::start_with_node_types(&modules, node_types.context("Node TypeScript parser")?)
-            .await?;
+    let runtime = BunRuntime::start(
+        &modules,
+        Some(node_types.context("Node TypeScript parser")?),
+    )
+    .await?;
     let root = Context::new();
     let executor = runtime.executor();
     let mut managed = None;
@@ -271,4 +292,59 @@ pub(super) async fn run() -> Result<()> {
         writeln!(output)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_worker_modules_dir;
+
+    #[test]
+    fn resolve_worker_modules_dir_prefers_installed_falls_back_on_not_found_and_propagates_enotdir()
+    {
+        let root = std::env::temp_dir().join(format!(
+            "cordis-bun-modules-resolve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let bin_dir = root.join("bin");
+        let installed = bin_dir.join("bun-host");
+        let manifest_src = root.join("manifest-src");
+        let override_dir = root.join("override-src");
+        std::fs::create_dir_all(&bin_dir).expect("bin_dir");
+        std::fs::create_dir_all(&manifest_src).expect("manifest_src");
+        std::fs::create_dir_all(&override_dir).expect("override_dir");
+
+        let exe = bin_dir.join("cordis-rs-dsh-host");
+
+        // 1. Explicit override takes highest priority.
+        let resolved_override =
+            resolve_worker_modules_dir(Some(override_dir.as_os_str()), Some(&exe), &manifest_src)
+                .expect("override resolves");
+        assert_eq!(resolved_override, override_dir.canonicalize().unwrap());
+
+        // 2. Missing sibling `bun-host` (`NotFound`) falls back to `manifest_src`.
+        let resolved_fallback =
+            resolve_worker_modules_dir(None, Some(&exe), &manifest_src).expect("fallback resolves");
+        assert_eq!(resolved_fallback, manifest_src.canonicalize().unwrap());
+
+        // 3. Installed sibling `bun-host` directory takes precedence over `manifest_src`.
+        std::fs::create_dir_all(&installed).expect("installed dir");
+        let resolved_installed = resolve_worker_modules_dir(None, Some(&exe), &manifest_src)
+            .expect("installed resolves");
+        assert_eq!(resolved_installed, installed.canonicalize().unwrap());
+
+        // 4. Non-`NotFound` filesystem error (`ENOTDIR` when executable parent is a regular file)
+        //    propagates fail-closed instead of silently falling back to `manifest_src`.
+        let regular_file = root.join("not-a-dir");
+        std::fs::write(&regular_file, b"file").expect("regular file");
+        let bogus_exe = regular_file.join("cordis-rs-dsh-host");
+        let err = resolve_worker_modules_dir(None, Some(&bogus_exe), &manifest_src)
+            .expect_err("ENOTDIR must fail closed");
+        assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

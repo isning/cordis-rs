@@ -1,11 +1,10 @@
 //! Executable evidence for the mixed native and pinned T062 Loader plan.
 
 use super::*;
+use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, ManagedStartupState, PluginEntry};
-use cordis_package::{
-    CatalogResolveError, PreparedTargetCatalogBuilder, PreparedTargetIdentity, Sha256Digest,
-};
+use cordis_package::{CatalogResolveError, PreparedTargetIdentity, Sha256Digest};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -85,6 +84,17 @@ pub(super) fn record_load(
     }
 }
 
+fn hash_file_streaming(path: &std::path::Path) -> anyhow::Result<Sha256Digest> {
+    use sha2::Digest as _;
+    let mut file = cordis_bundle::safe_fs::open_regular_file(
+        path,
+        cordis_bundle::safe_fs::SymlinkPolicy::Follow,
+    )?;
+    let mut hasher = sha2::Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(Sha256Digest::from_bytes(hasher.finalize().into()))
+}
+
 #[derive(Clone)]
 struct Native {
     applied: Arc<AtomicUsize>,
@@ -114,6 +124,25 @@ impl Plugin for Native {
     }
 }
 
+#[test]
+fn streaming_self_digest_matches_in_memory_without_external_sha256sum() {
+    let dir = std::env::temp_dir().join(format!(
+        "cordis-d07-digest-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp digest dir");
+    let sample = dir.join("sample.bin");
+    let payload: Vec<u8> = (0..(192 * 1024 + 37))
+        .map(|idx| ((idx * 131 + 17) & 0xff) as u8)
+        .collect();
+    std::fs::write(&sample, &payload).expect("write multi-chunk sample");
+    let streamed = hash_file_streaming(&sample).expect("stream-hash sample");
+    let expected = Sha256Digest::of(&payload);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(streamed, expected);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the pinned built DSH checkout"]
 async fn mixed_pinned_plan() {
@@ -128,16 +157,19 @@ async fn exercise() {
     let entries = inventory["entries"].as_array().unwrap();
     let domain = V8CompatibilityDomainId::new("acceptance/d07").unwrap();
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_host_modules_and_idle_progress(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
-            [(
-                "@deepseek-ai/cordis".to_owned(),
-                "cordis:host".parse().unwrap(),
-            )]
-            .into_iter()
-            .collect(),
-            false,
+            V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059)
+                .with_host_modules(
+                    [(
+                        "@deepseek-ai/cordis".to_owned(),
+                        "cordis:host".parse().unwrap(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                )
+                .with_idle_event_loop_progress(false),
         )
         .unwrap(),
     );
@@ -171,18 +203,7 @@ async fn exercise() {
     native_entry.key = Some(NATIVE.to_owned());
     let native_id = builder.add_plugin(None, native_entry).unwrap();
     let binary = std::env::current_exe().unwrap();
-    let digest = std::process::Command::new("sha256sum")
-        .arg(binary)
-        .output()
-        .unwrap();
-    assert!(digest.status.success());
-    let native_digest: Sha256Digest = std::str::from_utf8(&digest.stdout)
-        .unwrap()
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let native_digest = hash_file_streaming(&binary).unwrap();
     let mut declarations = vec![(
         NATIVE.to_owned(),
         native_id,
@@ -197,7 +218,8 @@ async fn exercise() {
         let (_, entry) = ids.remove(key).unwrap();
         let id = builder.add_plugin(None, entry).unwrap();
         let identity = catalog.binding(key).unwrap().identity();
-        let bytes = std::fs::read(upstream.join(identity.entrypoint())).unwrap();
+        let built_entry_digest =
+            hash_file_streaming(&upstream.join(identity.entrypoint())).unwrap();
         declarations.push((
             key.to_owned(),
             id,
@@ -205,7 +227,7 @@ async fn exercise() {
                 "package": identity.package_name(),
                 "module": row["module"],
                 "entrypoint": identity.entrypoint(),
-                "builtEntrySha256": Sha256Digest::of(&bytes).to_hex(),
+                "builtEntrySha256": built_entry_digest.to_hex(),
                 "trackedPackageSha256": identity.artifact_sha256().to_hex(),
             }),
         ));
@@ -316,9 +338,6 @@ async fn exercise() {
             "instance": route,
         }));
     }
-    // DSH guest disposers can resolve services through their live Context.
-    // Drain their Core-owned effects before Loader withdraws the generations,
-    // using the same shutdown ordering as the foreground Host.
     let outcomes = cordis_core::__internal::dispose_fiber_graph_with_outcomes_after(&root, async {
         let failures = executor.drain_foreground_effects(None, None).await.unwrap();
         assert!(
@@ -417,9 +436,20 @@ async fn exercise() {
             "preDropLedger": terminal.terminal_domain_ledger(),
         },
     });
-    std::fs::write(
-        std::env::var_os("CORDIS_D07_TRACE").unwrap(),
-        serde_json::to_vec_pretty(&receipt).unwrap(),
+    let raw_trace_path = std::path::PathBuf::from(std::env::var_os("CORDIS_D07_TRACE").unwrap());
+    let trace_path = if raw_trace_path
+        .parent()
+        .is_none_or(|parent| parent.as_os_str().is_empty())
+    {
+        std::path::Path::new(".").join(&raw_trace_path)
+    } else {
+        raw_trace_path
+    };
+    cordis_bundle::safe_fs::ensure_parent_dirs_nofollow(&trace_path).unwrap();
+    cordis_bundle::safe_fs::write_file_atomic(
+        &trace_path,
+        &serde_json::to_vec_pretty(&receipt).unwrap(),
+        0o600,
     )
     .unwrap();
 }

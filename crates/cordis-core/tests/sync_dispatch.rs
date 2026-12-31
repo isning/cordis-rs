@@ -107,7 +107,6 @@ async fn suspension_is_refused_until_progress_then_completion_is_one_shot() {
     assert_eq!(session.drive().unwrap_err(), SyncDispatchError::Completed);
 }
 
-
 #[test]
 fn sync_dispatch_boundary_table_enforces_repeated_pending_and_panic_completion_latch() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -133,7 +132,10 @@ fn sync_dispatch_boundary_table_enforces_repeated_pending_and_panic_completion_l
                 StubFutureMode::ImmediateReady(v) => Poll::Ready(v),
                 StubFutureMode::StuckPending => Poll::Pending,
                 StubFutureMode::PanicsOnce => {
-                    assert_eq!(self.polls, 1, "panicked future must never be polled a second time");
+                    assert_eq!(
+                        self.polls, 1,
+                        "panicked future must never be polled a second time"
+                    );
                     panic!("sync-dispatch-guest-panic");
                 }
             }

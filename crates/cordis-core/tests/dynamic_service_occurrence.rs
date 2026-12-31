@@ -268,7 +268,7 @@ fn isolate_realm_and_runtime_lifetime_contract_binding_are_exact() {
     ));
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn exact_dynamic_dependency_converges_on_new_occurrences_without_rebinding_old_refs() {
     let root = Context::new();
     let foreign = capture_foreign_context(&root).unwrap();
@@ -317,9 +317,9 @@ async fn exact_dynamic_dependency_converges_on_new_occurrences_without_rebinding
             .value(),
         Ok(second_value)
     );
+    consumer.dispose().await.unwrap();
 }
 
-#[tokio::test]
 async fn provider_and_consumer_generation_teardown_revoke_exact_handles_without_leaks() {
     let root = Context::new();
     let foreign_root = capture_foreign_context(&root).unwrap();
@@ -418,7 +418,6 @@ async fn provider_and_consumer_generation_teardown_revoke_exact_handles_without_
     assert!(root.runtime_snapshot().services().is_empty());
 }
 
-#[tokio::test]
 async fn exact_dynamic_dependency_reports_contract_mismatch_instead_of_missing() {
     let root = Context::new();
     let foreign = capture_foreign_context(&root).unwrap();
@@ -455,6 +454,8 @@ async fn exact_dynamic_dependency_reports_contract_mismatch_instead_of_missing()
             }
         ]
     );
+    consumer.dispose().await.unwrap();
+}
 }
 
 #[test]
@@ -492,7 +493,7 @@ fn native_and_executor_local_contracts_share_one_runtime_binding_table() {
     ));
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn t111_retained_host_publication_refuses_replaced_and_disposed_generation() {
     let root = Context::new();
     let capabilities = Arc::new(Mutex::new(Vec::new()));
@@ -548,6 +549,7 @@ async fn t111_retained_host_publication_refuses_replaced_and_disposed_generation
     let snapshot = root.runtime_snapshot();
     assert_eq!(snapshot.fibers().len(), 1);
     assert!(snapshot.services().is_empty());
+}
 }
 
 #[path = "../../../tests/support/harness.rs"]

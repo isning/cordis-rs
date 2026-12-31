@@ -2,7 +2,9 @@
 
 fn main() {
     #[cfg(feature = "v8")]
-    deno_napi::print_linker_flags("cordis-rs-node-host");
+    if std::env::var_os("CARGO_CFG_UNIX").is_some() {
+        deno_napi::print_linker_flags("cordis-rs-node-host");
+    }
     // This binary's selected runtime owns the Node-API ABI. Exporting
     // Deno's symbols would preempt Bun's when a native addon is loaded.
     #[cfg(all(not(feature = "v8"), feature = "bun-catalog"))]
@@ -18,7 +20,9 @@ fn main() {
         );
     }
     #[cfg(all(feature = "v8", feature = "foreground"))]
-    deno_napi::print_linker_flags("cordis-rs-dsh-host");
+    if std::env::var_os("CARGO_CFG_UNIX").is_some() {
+        deno_napi::print_linker_flags("cordis-rs-dsh-host");
+    }
 
     #[cfg(feature = "foreground")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
@@ -31,7 +35,12 @@ fn main() {
         println!("cargo:rerun-if-env-changed=CORDIS_DSH_CXX_RUNTIME_LIB");
         if let Ok(dir) = std::env::var("CORDIS_DSH_CXX_RUNTIME_LIB") {
             let dir = std::path::Path::new(&dir);
-            assert!(dir.is_absolute() && dir.join("libstdc++.so.6").is_file());
+            let libstdcxx = dir.join("libstdc++.so.6");
+            assert!(
+                dir.is_absolute() && libstdcxx.is_file(),
+                "CORDIS_DSH_CXX_RUNTIME_LIB must be an absolute directory containing libstdc++.so.6: {}",
+                dir.display()
+            );
             flags.push_str(&format!(",-rpath,{}", dir.display()));
             println!(
                 "cargo:rustc-link-arg-bin=cordis-rs-dsh-host=-L{}",

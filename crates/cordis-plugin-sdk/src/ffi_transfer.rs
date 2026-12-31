@@ -94,9 +94,7 @@ impl<'a, T> AbiSlice<'a, T> {
                 "AbiSlice byte length overflows usize",
             ));
         };
-        if byte_len > isize::MAX as usize
-            || (self.ptr as usize).checked_add(byte_len).is_none()
-        {
+        if byte_len > isize::MAX as usize || (self.ptr as usize).checked_add(byte_len).is_none() {
             return Err(PluginError::with_status(
                 AbiStatusCode::InvalidArg,
                 "AbiSlice byte range exceeds isize::MAX or wraps address space",
@@ -113,21 +111,44 @@ impl<'a, T> AbiSlice<'a, T> {
 #[repr(C)]
 #[cfg_attr(not(target_arch = "wasm32"), stabby::stabby)]
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
 )]
 pub struct AbiStreamRxHandle {
     /// Host-managed stream receiver handle ID.
     pub rx_handle: u64,
+    /// Single-use in-transit claim token (`0` when locally attached without export).
+    pub transfer_token: u64,
     /// Negotiated wire codec for frames on this stream.
     pub codec: u8,
 }
 
 impl AbiStreamRxHandle {
-    /// Creates a new [`AbiStreamRxHandle`].
+    /// Creates a new [`AbiStreamRxHandle`] without an in-transit transfer token.
     #[must_use]
     pub const fn new(rx_handle: u64, codec: WireCodec) -> Self {
         Self {
             rx_handle,
+            transfer_token: 0,
+            codec: codec.bit(),
+        }
+    }
+
+    /// Creates a new [`AbiStreamRxHandle`] carrying an explicit single-use
+    /// `transfer_token` returned by stream export.
+    #[must_use]
+    pub const fn with_token(rx_handle: u64, transfer_token: u64, codec: WireCodec) -> Self {
+        Self {
+            rx_handle,
+            transfer_token,
             codec: codec.bit(),
         }
     }

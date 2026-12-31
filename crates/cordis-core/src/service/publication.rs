@@ -121,7 +121,7 @@ impl crate::context::ForeignContextCapability {
             .service_parts(name.as_str())
             .map_err(|_| PortableServiceError::StaleGeneration)?;
         let occurrence = ServiceOccurrenceId::fresh();
-        let cleanup_root = root.clone();
+        let cleanup_services = root.services.clone();
         let cleanup_name = name.clone();
         let cleanup_occurrence = occurrence.clone();
         let mut step = ServiceSlotPublish {
@@ -153,9 +153,7 @@ impl crate::context::ForeignContextCapability {
             &owner,
             &generation,
             crate::effect::normalized_async_cleanup(move || async move {
-                cleanup_root
-                    .services
-                    .withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
+                cleanup_services.withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
             }),
             &mut step,
         );
@@ -276,7 +274,8 @@ impl crate::context::ForeignContextCapability {
             return Err(ExecutorLocalPublishError::ValueGenerationMismatch { service: name });
         }
         let occurrence = ServiceOccurrenceId::fresh();
-        let cleanup_root = root.clone();
+        let cleanup_root = Arc::downgrade(&root);
+        let cleanup_services = root.services.clone();
         let cleanup_owner = Arc::downgrade(&owner);
         let cleanup_name = name.clone();
         let cleanup_occurrence = occurrence.clone();
@@ -314,9 +313,7 @@ impl crate::context::ForeignContextCapability {
                     let edge = [(cleanup_name.as_str().to_owned(), key)];
                     crate::service::await_dependents_acyclic(&cleanup_root, &owner, &edge).await;
                 }
-                cleanup_root
-                    .services
-                    .withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
+                cleanup_services.withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
             }),
             &mut step,
         );
@@ -458,6 +455,15 @@ pub struct ServicePublication<S: Service> {
 }
 
 impl<S: Service> ServicePublication<S> {
+    #[cfg(feature = "internal-api")]
+    pub(crate) fn detach_root_lifetime(self) {
+        let claimed = self
+            .owner
+            .upgrade()
+            .and_then(|fiber| fiber.remove_disposable(self.cleanup));
+        drop(claimed);
+    }
+
     /// Replace only this exact publication occurrence's payload.
     ///
     /// Publication identity is preserved, so a successful set does not create
@@ -557,7 +563,7 @@ impl Context {
         let key = self.isolate_key(S::NAME);
         let name = ServiceName::from(S::NAME);
         let occurrence = ServiceOccurrenceId::fresh();
-        let cleanup_root = self.root.clone();
+        let cleanup_services = self.root.services.clone();
         let cleanup_occurrence = occurrence.clone();
         let cleanup_name = name.clone();
         let mut step = ServiceSlotPublish {
@@ -586,9 +592,7 @@ impl Context {
             // Gate close already made an Active occurrence invisible and
             // emitted its drift. Physical stale cleanup is identity-checked
             // and semantically inert.
-            cleanup_root
-                .services
-                .withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
+            cleanup_services.withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
         });
         #[cfg(feature = "internal-api")]
         let commit_generation = crate::gated::RegistrationGeneration::Exact(slot_generation);
@@ -670,7 +674,7 @@ impl Context {
         let key = self.isolate_key(S::NAME);
         let name = ServiceName::from(S::NAME);
         let occurrence = ServiceOccurrenceId::fresh();
-        let cleanup_root = self.root.clone();
+        let cleanup_services = self.root.services.clone();
         let cleanup_occurrence = occurrence.clone();
         let cleanup_name = name.clone();
         let mut step = ServiceSlotPublish {
@@ -695,9 +699,7 @@ impl Context {
             refusal: None,
         };
         let cleanup_obligation = crate::effect::sync_cleanup(move || {
-            cleanup_root
-                .services
-                .withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
+            cleanup_services.withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
         });
         let committed = crate::gated::push_gated_bilateral_generation_classified(
             caller_fiber,
@@ -770,3 +772,38 @@ impl Context {
     }
 }
 
+#[cfg(all(test, feature = "internal-api"))]
+mod detach_root_lifetime_tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    struct DetachedRootSvc(u32);
+
+    impl Service for DetachedRootSvc {
+        const NAME: &'static str = "publication/detached-root-svc";
+    }
+
+    #[test]
+    fn detach_root_lifetime_removes_owner_disposable_without_withdrawing_service() {
+        let root = Context::new();
+        let publication = root
+            .provide_for_generation(
+                Arc::new(DetachedRootSvc(42)),
+                crate::gated::RegistrationGeneration::Current,
+            )
+            .unwrap();
+        let cleanup_token = publication.cleanup;
+        publication.detach_root_lifetime();
+
+        assert!(
+            root.fiber().remove_disposable(cleanup_token).is_none(),
+            "detach_root_lifetime must disarm the owner fiber cleanup obligation"
+        );
+        assert_eq!(
+            root.try_service::<DetachedRootSvc>().unwrap().0,
+            42,
+            "detaching root lifetime must leave the published service visible"
+        );
+    }
+}

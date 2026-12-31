@@ -22,7 +22,6 @@ polyglot-routing = [
     "dep:cordis-permissions",
     "dep:cordis-permissions-contract",
     "dep:cordis-plugin-abi",
-    "dep:cordis-plugin-sdk",
     "dep:object",
     "dep:parking_lot",
     "dep:semver",
@@ -41,7 +40,6 @@ cordis-package = { workspace = true, optional = true }
 cordis-permissions = { workspace = true, optional = true }
 cordis-permissions-contract = { workspace = true, features = ["serde"], optional = true }
 cordis-plugin-abi = { workspace = true, optional = true }
-cordis-plugin-sdk = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 object = { version = "0.36.7", default-features = false, features = ["read_core", "elf", "macho", "pe"], optional = true }
 parking_lot = { workspace = true, optional = true }
@@ -60,7 +58,6 @@ workspace = true
 
 [dev-dependencies]
 ciborium = { workspace = true }
-cordis-plugin-sdk = { workspace = true }
 parking_lot = { workspace = true }
 tokio = { workspace = true }
 trybuild = { workspace = true }

@@ -19,6 +19,12 @@ use cordis_js_exact_prototype::{
     V8PackageModulePlugin,
 };
 
+#[cfg(not(target_os = "linux"))]
+fn owned_loopback_listeners() -> BTreeMap<u64, u16> {
+    BTreeMap::new()
+}
+
+#[cfg(target_os = "linux")]
 fn owned_loopback_listeners() -> BTreeMap<u64, u16> {
     let owned = fs::read_dir("/proc/self/fd")
         .unwrap()
@@ -90,10 +96,11 @@ async fn unchanged_webserver_listens_and_follows_fiber_lifecycle() {
     let before = owned_loopback_listeners();
     let domain = V8CompatibilityDomainId::new("fixture/t060-webserver").unwrap();
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_host_modules(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
-            host_modules.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059)
+                .with_host_modules(host_modules.clone()),
         )
         .unwrap(),
     );
@@ -176,10 +183,11 @@ async fn unchanged_webserver_listens_and_follows_fiber_lifecycle() {
     let shutdown_before = owned_loopback_listeners();
     let shutdown_domain = V8CompatibilityDomainId::new("fixture/t060-webserver-shutdown").unwrap();
     let shutdown_executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_host_modules(
+        V8ActorExecutor::start_compatibility_domain(
             shutdown_domain.clone(),
-            V8EnvironmentProfile::WebT059,
-            host_modules.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059)
+                .with_host_modules(host_modules.clone()),
         )
         .unwrap(),
     );
@@ -242,10 +250,11 @@ async fn unchanged_webserver_listens_and_follows_fiber_lifecycle() {
     let failure_before = owned_loopback_listeners();
     let failure_domain = V8CompatibilityDomainId::new("fixture/t060-webserver-failure").unwrap();
     let failed = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_host_modules(
+        V8ActorExecutor::start_compatibility_domain(
             failure_domain.clone(),
-            V8EnvironmentProfile::WebT059,
-            host_modules.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059)
+                .with_host_modules(host_modules.clone()),
         )
         .unwrap(),
     );
@@ -314,10 +323,11 @@ async fn unchanged_webserver_listens_and_follows_fiber_lifecycle() {
     let interrupt_domain =
         V8CompatibilityDomainId::new("fixture/t060-webserver-interrupt").unwrap();
     let interrupted = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_host_modules(
+        V8ActorExecutor::start_compatibility_domain(
             interrupt_domain.clone(),
-            V8EnvironmentProfile::WebT059,
-            host_modules,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059)
+                .with_host_modules(host_modules),
         )
         .unwrap(),
     );

@@ -8,6 +8,7 @@ use cordis_core::event::{
     observer_sync, responder_sync,
 };
 use cordis_core::event::{WireCodecId, WireCodecMask};
+use event_dual_dispatch_parts::harness;
 use std::convert::Infallible;
 use std::io;
 use std::sync::Arc;
@@ -73,7 +74,7 @@ fn wire_bytes_shared_and_owned_maintain_zero_copy_identity() {
     assert_eq!(shared, owned);
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn native_and_dual_only_bucket_performs_zero_wire_encoding() {
     let ctx = Context::new();
     let native_hits = Arc::new(AtomicUsize::new(0));
@@ -131,7 +132,6 @@ async fn native_and_dual_only_bucket_performs_zero_wire_encoding() {
     assert_eq!(dual_wire_hits.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
 async fn dual_once_single_fire_and_synchronous_codec_mask_recomputation() {
     let ctx = Context::new();
     assert_eq!(
@@ -188,7 +188,6 @@ async fn dual_once_single_fire_and_synchronous_codec_mask_recomputation() {
     assert_eq!(wire_fires.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
 async fn atomic_preflight_bucket_wire_codec_mask_validation_and_updates() {
     let ctx = Context::new();
     assert_eq!(
@@ -279,7 +278,6 @@ async fn atomic_preflight_bucket_wire_codec_mask_validation_and_updates() {
     );
 }
 
-#[tokio::test]
 async fn mixed_lane_query_with_wire_codec_encodes_and_decodes_lazily() {
     let ctx = Context::new();
 
@@ -356,7 +354,6 @@ async fn mixed_lane_query_with_wire_codec_encodes_and_decodes_lazily() {
     assert_eq!(dec_calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
 async fn mixed_lane_waterfall_with_wire_codec_transcodes_only_at_lane_boundaries() {
     let ctx = Context::new();
     let dual_native_runs = Arc::new(AtomicUsize::new(0));
@@ -492,6 +489,7 @@ async fn mixed_lane_waterfall_with_wire_codec_transcodes_only_at_lane_boundaries
     assert_eq!(decode_args_n.load(Ordering::SeqCst), 1);
     assert_eq!(encode_out_n.load(Ordering::SeqCst), 1);
     assert_eq!(decode_out_n.load(Ordering::SeqCst), 1);
+}
 }
 
 #[test]

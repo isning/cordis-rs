@@ -1,7 +1,6 @@
 //! Full unchanged-R5 public-surface differential. Every scenario runs in a fresh
 //! Compatibility Domain so one missing group cannot hide the remaining RED list.
 
-use cordis_js_exact_prototype::run_r5_public_scenario_with_injected_loader_leak;
 use cordis_js_exact_prototype::{probe_live_root_resource_ledger, run_r5_public_scenario};
 use cordis_package::Sha256Digest;
 use serde_json::Value;
@@ -116,7 +115,7 @@ async fn unchanged_r5_public_surface_matches_official_scenario_by_scenario() {
         if selected.as_deref().is_some_and(|value| value != scenario) {
             continue;
         }
-        match run_r5_public_scenario(scenario).await {
+        match run_r5_public_scenario(scenario, false).await {
             Ok(target) if target == official[oracle_key] => {}
             Ok(target) => failures.push(format!(
                 "{scenario}: target/oracle mismatch\ntarget={target}\noracle={}",
@@ -130,7 +129,7 @@ async fn unchanged_r5_public_surface_matches_official_scenario_by_scenario() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn authoritative_terminal_ledger_rejects_an_injected_loader_entry_leak() {
-    let error = run_r5_public_scenario_with_injected_loader_leak("surface")
+    let error = run_r5_public_scenario("surface", true)
         .await
         .expect_err("an authoritative Loader entry leak must fail closed");
     let diagnostic = error.to_string();
@@ -161,7 +160,7 @@ async fn loader_public_behavior_matches_the_official_oracle() {
     )
     .expect("loader behavior fixture");
     assert_eq!(Sha256Digest::of(&bytes).to_hex(), oracle["fixtureSha256"]);
-    let target = run_r5_public_scenario("loader-public-behavior")
+    let target = run_r5_public_scenario("loader-public-behavior", false)
         .await
         .expect("execute unchanged discriminating loader fixture");
     assert_eq!(target, oracle["trace"]);

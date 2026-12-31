@@ -8,7 +8,11 @@ mkdir -p "$repo_root/target"
 # T094-T099 retain their own ticket-local evidence paths. Serialize only this
 # aggregate stage transaction; each T101 invocation still owns unique logs.
 exec 9>"$repo_root/target/t101.lock"
-flock 9
+if command -v flock >/dev/null 2>&1; then
+  flock 9
+else
+  python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+fi
 
 out="$(mktemp -d "$repo_root/target/t101.XXXXXX")"
 files=(

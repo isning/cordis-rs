@@ -1,9 +1,10 @@
-//! `stabby`-verified native Rust `cdylib` ABI (non-wasm targets).
+//! `stabby`-verified native Rust `cdylib` ABI v4 (non-wasm targets).
 //!
 //! Uses RAII ownership wrappers ([`AbiOwnedPtr`], [`AbiAroundNext`],
 //! [`AbiHostContext`]), unified [`AbiOutcome<T>`] / [`AbiFuture<T>`] return
-//! protocols, `stabby::option::Option<u64>`, and [`AbiStr`] / [`AbiBytes`]
-//! across all vtable entrypoints.
+//! protocols, explicit `stabby::option::Option<T>` (zero empty-string or zero
+//! sentinels), closed lane specs ([`AbiProvideServiceRequest`]), and
+//! [`AbiStr`] / [`AbiBytes`] across all vtable entrypoints.
 
 use core::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -13,25 +14,59 @@ use stabby::option::Option as StabbyOption;
 use stabby::vec::Vec as StabbyVec;
 
 pub use crate::bytes::{ABI_BYTES_ALIGN, AbiBytes, AbiBytesVtable, AbiStr, ArchivedView};
-pub use crate::future::{
-    AbiFuture, FfiWaker, FfiWakerVtable, drop_panic_payload, normalize_and_drop_panic,
-};
+pub use crate::ffi_util::{drop_panic_payload, normalize_and_drop_panic};
+pub use crate::future::{AbiFuture, FfiWaker, FfiWakerVtable};
 pub use crate::v1::{
-    ABI_MAJOR, ABI_MINOR, AbiError, AbiOutcome, AbiPoll, AbiStatusCode, BoundaryLimits, CodecMask,
-    ContractFingerprint, HostCapabilityContract, WireCodec,
+    AbiContainerDirKind, AbiError, AbiHandleKind, AbiOutcome, AbiPoll, AbiStatusCode,
+    BoundaryLimits, CodecMask, ContractFingerprint, LogLevel, MAX_STREAM_CREDIT, WireCodec,
 };
 
-/// Current `stabby` plugin ABI version (v3: single 16B RC slab `AbiBytes`,
-/// unified `AbiOutcome<T>`/`AbiFuture<T>`, RAII `AbiOwnedPtr` vtable).
-pub const ABI_VERSION: u32 = 3;
+/// Current `stabby` plugin ABI version (`v4`: explicit `ENTRY_REPORT_SYMBOL` +
+/// `ENTRY_SYMBOL`, closed `AbiProvideServiceRequest`, `StabbyOption<AbiStr>`
+/// descriptor fields, typed `AbiHandleKind`/`AbiContainerDirKind`/`LogLevel`,
+/// `target_scope: StabbyOption<u64>`, stream transfer, and portable catalog
+/// observation).
+pub const ABI_VERSION: u32 = 4;
+
+/// Canonical string form of [`ABI_VERSION`].
+pub const STABBY_ABI_VERSION_STR: &str = "4";
 
 /// Plugin descriptor flag indicating the plugin was built against a shared
 /// `std` runtime and passed the zero-TLS-destructor audit, allowing
 /// `StabbyExecutor` to safely `dlclose` (`UnloadOnDrop`) after teardown.
 pub const ABI_FLAG_SAFE_UNLOAD: u32 = 1 << 0;
 
-/// Canonical exported symbol name checked via `StabbyLibrary::get_canaried`.
-pub const ENTRY_SYMBOL: &[u8] = b"cordis_stabby_plugin_entry_v1";
+/// Version-neutral exported entrypoint symbol name checked after
+/// [`ENTRY_REPORT_SYMBOL`] layout validation.
+pub const ENTRY_SYMBOL: &[u8] = b"cordis_stabby_plugin_entry";
+
+/// Version-neutral exported `stabby::abi::report::TypeReport` symbol name
+/// validated via [`is_type_report_compatible`] **before** calling
+/// [`ENTRY_SYMBOL`].
+pub const ENTRY_REPORT_SYMBOL: &[u8] = b"cordis_stabby_plugin_entry_type_report";
+
+/// Exported [`ENTRY_SYMBOL`] function signature.
+pub type PluginEntryFn = extern "C" fn(u32) -> AbiOutcome<StabbyPluginEntry>;
+
+/// Exported [`ENTRY_REPORT_SYMBOL`] function signature returning the guest's
+/// compile-time [`stabby::abi::report::TypeReport`] for [`PluginEntryFn`].
+pub type PluginEntryReportFn = extern "C" fn() -> &'static stabby::abi::report::TypeReport;
+
+/// Verifies full structural ABI layout compatibility between the host's
+/// expected [`stabby::abi::report::TypeReport`] and a guest's exported report.
+///
+/// Combines recursive `TypeReport::is_compatible` traversal with full-field
+/// `stabby::abi::report::gen_id` equality so trailing-field mismatches cannot
+/// slip past `Iterator::zip` truncation.
+#[must_use]
+pub fn is_type_report_compatible(
+    expected: &stabby::abi::report::TypeReport,
+    found: &stabby::abi::report::TypeReport,
+) -> bool {
+    expected.is_compatible(found)
+        && found.is_compatible(expected)
+        && stabby::abi::report::gen_id(expected) == stabby::abi::report::gen_id(found)
+}
 
 /// RAII wrapper for a type-erased pointer transferred across the `stabby` FFI
 /// boundary.
@@ -225,7 +260,7 @@ impl Default for AbiAroundNext {
 pub struct AbiTypeReport {
     /// Canonical type or service contract name.
     pub type_name: AbiStr,
-    /// Deterministic structural schema fingerprint.
+    /// Deterministic non-zero structural schema fingerprint.
     pub fingerprint: ContractFingerprint,
     /// `size_of::<T>()` of the native endpoint struct.
     pub size: usize,
@@ -271,6 +306,70 @@ impl AbiNativeServiceLease {
     }
 }
 
+/// Closed optional `NativeAbi` lane descriptor bundled inside
+/// [`AbiProvideServiceRequest`].
+#[stabby::stabby]
+#[repr(C)]
+pub struct AbiNativeServiceLane {
+    /// Structural layout and fingerprint report verified on lookup.
+    pub type_report: AbiTypeReport,
+    /// Non-null RAII-owned native endpoint pointer.
+    pub state: AbiOwnedPtr,
+}
+
+/// Dispatch function for a `Portable` service lane registered via
+/// [`AbiHostVtable::provide_service`].
+pub type PortableDispatchFn = extern "C" fn(
+    state: *mut c_void,
+    method: AbiStr,
+    codec: WireCodec,
+    payload: AbiBytes,
+) -> AbiFuture<AbiEnvelope>;
+
+/// Closed optional `Portable` lane descriptor bundled inside
+/// [`AbiProvideServiceRequest`].
+#[stabby::stabby]
+#[repr(C)]
+pub struct AbiPortableServiceLane {
+    /// Optional non-zero structural schema fingerprint (`None` for dynamic services).
+    pub contract_fingerprint: StabbyOption<ContractFingerprint>,
+    /// Supported portable wire codecs (must be non-empty).
+    pub codec_mask: CodecMask,
+    /// Non-null RAII-owned portable dispatch state.
+    pub state: AbiOwnedPtr,
+    /// Non-null portable dispatch function pointer.
+    pub dispatch: PortableDispatchFn,
+}
+
+/// Closed multi-lane service publication request passed to
+/// [`AbiHostVtable::provide_service`], structurally preventing half-populated
+/// lane argument combinations.
+#[stabby::stabby]
+#[repr(C)]
+pub struct AbiProvideServiceRequest {
+    /// Canonical service contract name.
+    pub name: AbiStr,
+    /// Optional zero-serialization `NativeAbi` lane.
+    pub native_lane: StabbyOption<AbiNativeServiceLane>,
+    /// Optional codec-negotiated `Portable` lane.
+    pub portable_lane: StabbyOption<AbiPortableServiceLane>,
+}
+
+/// Visible portable service entry returned by
+/// [`AbiHostVtable::list_portable_services`] and delivered to
+/// [`PortableServiceObserverFn`].
+#[stabby::stabby]
+#[repr(C)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AbiPortableServiceEntry {
+    /// Canonical service contract name.
+    pub name: AbiStr,
+    /// Supported wire codecs advertised by the currently visible publication.
+    pub codec_mask: CodecMask,
+    /// Optional non-zero schema fingerprint advertised by the provider.
+    pub contract_fingerprint: StabbyOption<ContractFingerprint>,
+}
+
 /// Single `(service_name, realm_handle)` override for `with_service_realms`.
 #[stabby::stabby]
 #[repr(C)]
@@ -295,7 +394,9 @@ pub struct AbiStreamPair {
 
 /// Static plugin descriptor exported by a `stabby` `cdylib` plugin.
 ///
-/// Uses [`AbiStr`] and `stabby::vec::Vec<AbiStr>` uniformly (zero `StabbyString`).
+/// Uses explicit `StabbyOption<AbiStr>` for optional `permissions` and
+/// `locales` so `Some("")` is rejected deterministically during validation
+/// rather than conflated with "unset".
 #[stabby::stabby]
 #[repr(C)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -306,21 +407,13 @@ pub struct AbiPluginDescriptor {
     pub version: AbiStr,
     /// Required/injected service dependency names.
     pub inject: StabbyVec<AbiStr>,
-    /// JSON-serialized `PermissionEntitlements` manifest (or empty string).
-    pub permissions: AbiStr,
-    /// Relative locales directory path (or empty string).
-    pub locales: AbiStr,
+    /// Optional JSON-serialized `PermissionEntitlements` / declared permissions array.
+    pub permissions: StabbyOption<AbiStr>,
+    /// Optional relative locales directory path.
+    pub locales: StabbyOption<AbiStr>,
     /// Bitmask of `ABI_FLAG_*` plugin capabilities/guarantees.
     pub flags: u32,
 }
-
-/// Dispatch function for a `Portable` service lane registered via `provide_service`.
-pub type PortableDispatchFn = extern "C" fn(
-    state: *mut c_void,
-    method: AbiStr,
-    codec: WireCodec,
-    payload: AbiBytes,
-) -> AbiFuture<AbiEnvelope>;
 
 /// Event callback function for `Observer`, `Responder`, `Mapper`, and `Around`
 /// listeners.
@@ -340,6 +433,17 @@ pub type WirePrefixCallbackFn = extern "C" fn(
     origin_tag: StabbyOption<u64>,
 ) -> AbiFuture<StabbyOption<AbiEnvelope>>;
 
+/// Callback function invoked when a portable service's visibility or advertised
+/// descriptor changes in the observer context's effective `ServiceRealm`.
+///
+/// `entry` is `Some` when the portable service becomes visible or updates in
+/// place, and `None` when withdrawn or hidden.
+pub type PortableServiceObserverFn = extern "C" fn(
+    state: *mut c_void,
+    service_name: AbiStr,
+    entry: StabbyOption<AbiPortableServiceEntry>,
+) -> AbiFuture<()>;
+
 /// Host-provided vtable passed to a `stabby` `cdylib` plugin via [`AbiHostContext`].
 ///
 /// All fallible entrypoints return [`AbiOutcome<T>`] or [`AbiFuture<T>`], and
@@ -347,6 +451,9 @@ pub type WirePrefixCallbackFn = extern "C" fn(
 #[stabby::stabby]
 #[repr(C)]
 pub struct AbiHostVtable {
+    /// Returns the host Fiber generation identifier backing this context (`0` if invalid).
+    pub generation: extern "C" fn(host_data: *mut c_void) -> u64,
+
     /// Registers a synchronous cleanup hook on the active `Fiber` generation.
     pub register_effect: extern "C" fn(
         host_data: *mut c_void,
@@ -366,16 +473,8 @@ pub struct AbiHostVtable {
 
     /// Atomically publishes a service carrying an optional `NativeAbi` lane
     /// and/or an optional `Portable` lane, returning the host publication ID.
-    pub provide_service: extern "C" fn(
-        host_data: *mut c_void,
-        name: AbiStr,
-        contract_fingerprint: ContractFingerprint,
-        native_type_report: StabbyOption<AbiTypeReport>,
-        native_state: AbiOwnedPtr,
-        portable_codec_mask: CodecMask,
-        portable_state: AbiOwnedPtr,
-        portable_dispatch: Option<PortableDispatchFn>,
-    ) -> AbiOutcome<u64>,
+    pub provide_service:
+        extern "C" fn(host_data: *mut c_void, request: AbiProvideServiceRequest) -> AbiOutcome<u64>,
 
     /// Idempotently withdraws a service previously published via `provide_service`.
     pub unpublish_service: extern "C" fn(host_data: *mut c_void, pub_id: u64) -> AbiOutcome<()>,
@@ -388,17 +487,35 @@ pub struct AbiHostVtable {
     ) -> AbiOutcome<AbiNativeServiceLease>,
 
     /// Returns the O(1) supported [`CodecMask`] of a published `Portable` service.
-    pub portable_service_codec_mask: extern "C" fn(host_data: *mut c_void, name: AbiStr) -> CodecMask,
+    pub portable_service_codec_mask:
+        extern "C" fn(host_data: *mut c_void, name: AbiStr) -> AbiOutcome<CodecMask>,
 
     /// Calls a portable service using the negotiated codec.
     pub call_portable_service: extern "C" fn(
         host_data: *mut c_void,
         name: AbiStr,
-        contract_fingerprint: ContractFingerprint,
+        contract_fingerprint: StabbyOption<ContractFingerprint>,
         codec: WireCodec,
         method: AbiStr,
         payload: AbiBytes,
     ) -> AbiFuture<AbiEnvelope>,
+
+    /// Lists currently visible portable services in the caller's effective
+    /// `ServiceRealm` permitted by `service:call:<name>`.
+    pub list_portable_services:
+        extern "C" fn(host_data: *mut c_void) -> AbiOutcome<StabbyVec<AbiPortableServiceEntry>>,
+
+    /// Subscribes to portable service visibility changes in the caller's
+    /// effective `ServiceRealm`, returning an observer registration ID.
+    pub observe_portable_services: extern "C" fn(
+        host_data: *mut c_void,
+        state: AbiOwnedPtr,
+        callback: PortableServiceObserverFn,
+    ) -> AbiOutcome<u64>,
+
+    /// Unregisters a portable service observer owned by this Fiber generation.
+    pub unregister_portable_observer:
+        extern "C" fn(host_data: *mut c_void, observer_id: u64) -> AbiOutcome<()>,
 
     /// Registers an event listener (`role`: `c_abi_v1::ROLE_*`; `flags`: `c_abi_v1::LISTENER_FLAG_*`).
     pub register_event_listener: extern "C" fn(
@@ -411,11 +528,18 @@ pub struct AbiHostVtable {
         callback: EventCallbackFn,
     ) -> AbiOutcome<u64>,
 
-    /// Unregisters an event listener previously registered by this plugin.
-    pub unregister_event: extern "C" fn(host_data: *mut c_void, registration_id: u64) -> AbiOutcome<()>,
+    /// Unregisters an event listener previously registered by this Fiber generation.
+    pub unregister_event:
+        extern "C" fn(host_data: *mut c_void, registration_id: u64) -> AbiOutcome<()>,
 
-    /// Queries the event bucket's currently supported [`CodecMask`].
-    pub event_codec_mask: extern "C" fn(host_data: *mut c_void, event_name: AbiStr) -> CodecMask,
+    /// Queries the event bucket's currently supported [`CodecMask`] for
+    /// `target_scope` (`None` = `Routing::Unscoped`, `Some(handle)` = `Routing::Scoped`),
+    /// returning [`CodecMask::EMPTY`] fail-closed if the generation or scope is invalid.
+    pub event_codec_mask: extern "C" fn(
+        host_data: *mut c_void,
+        event_name: AbiStr,
+        target_scope: StabbyOption<u64>,
+    ) -> CodecMask,
 
     /// Registers a prefix-matched wire observer listener.
     pub on_wire_prefix: extern "C" fn(
@@ -427,11 +551,11 @@ pub struct AbiHostVtable {
         callback: WirePrefixCallbackFn,
     ) -> AbiOutcome<u64>,
 
-    /// Emits a fire-and-forget codec-tagged event.
+    /// Emits a fire-and-forget codec-tagged event (`target_scope`: `None` = unscoped, `Some(id)` = scoped).
     pub emit_event: extern "C" fn(
         host_data: *mut c_void,
         event_name: AbiStr,
-        scoped: bool,
+        target_scope: StabbyOption<u64>,
         codec: WireCodec,
         payload: AbiBytes,
         origin_tag: StabbyOption<u64>,
@@ -441,7 +565,7 @@ pub struct AbiHostVtable {
     pub query_event: extern "C" fn(
         host_data: *mut c_void,
         event_name: AbiStr,
-        scoped: bool,
+        target_scope: StabbyOption<u64>,
         codec: WireCodec,
         payload: AbiBytes,
         origin_tag: StabbyOption<u64>,
@@ -451,7 +575,7 @@ pub struct AbiHostVtable {
     pub waterfall_event: extern "C" fn(
         host_data: *mut c_void,
         event_name: AbiStr,
-        scoped: bool,
+        target_scope: StabbyOption<u64>,
         codec: WireCodec,
         payload: AbiBytes,
         origin_tag: StabbyOption<u64>,
@@ -476,11 +600,13 @@ pub struct AbiHostVtable {
     /// Derives a child [`AbiHostContext`] with a fresh descendant `Scope`.
     pub with_child_scope: extern "C" fn(host_data: *mut c_void) -> AbiOutcome<*mut c_void>,
 
-    /// Releases a host handle (`HANDLE_KIND_SERVICE_REALM` or `HANDLE_KIND_SCOPE`).
-    pub drop_handle: extern "C" fn(host_data: *mut c_void, handle_kind: u8, handle_id: u64),
+    /// Releases a typed host handle ([`AbiHandleKind::ServiceRealm`] or [`AbiHandleKind::Scope`]).
+    pub drop_handle:
+        extern "C" fn(host_data: *mut c_void, handle_kind: AbiHandleKind, handle_id: u64),
 
-    /// Routes a structured log record (`level`: `0=ERROR, 1=WARN, 2=INFO, 3=DEBUG, 4=TRACE`).
-    pub log: extern "C" fn(host_data: *mut c_void, level: u8, target: AbiStr, message: AbiStr),
+    /// Routes a structured log record using typed [`LogLevel`].
+    pub log:
+        extern "C" fn(host_data: *mut c_void, level: LogLevel, target: AbiStr, message: AbiStr),
 
     /// Clones the host context handle for async tasks.
     pub clone_host: extern "C" fn(host_data: *mut c_void) -> *mut c_void,
@@ -492,11 +618,11 @@ pub struct AbiHostVtable {
     pub caller_plugin_id: extern "C" fn(host_data: *mut c_void) -> AbiOutcome<StabbyOption<AbiStr>>,
 
     /// Returns `true` if the active caller holds `permission_id` (fail-closed).
-    pub caller_has_permission:
-        extern "C" fn(host_data: *mut c_void, permission_id: AbiStr) -> bool,
+    pub caller_has_permission: extern "C" fn(host_data: *mut c_void, permission_id: AbiStr) -> bool,
 
-    /// Returns the plugin's scoped container directory path (`kind`: 0=Data, 1=Cache, 2=Tmp).
-    pub container_dir: extern "C" fn(host_data: *mut c_void, kind: u8) -> AbiOutcome<AbiStr>,
+    /// Returns the plugin's scoped container directory path for typed [`AbiContainerDirKind`].
+    pub container_dir:
+        extern "C" fn(host_data: *mut c_void, kind: AbiContainerDirKind) -> AbiOutcome<AbiStr>,
 
     /// Opens a generation-bound, credit-flow-controlled stream pair.
     pub stream_open:
@@ -511,8 +637,10 @@ pub struct AbiHostVtable {
     ) -> AbiFuture<()>,
 
     /// Receives the next codec-tagged frame from a stream receiver handle (`None` = EOF).
-    pub stream_recv:
-        extern "C" fn(host_data: *mut c_void, rx_handle: u64) -> AbiFuture<StabbyOption<AbiEnvelope>>,
+    pub stream_recv: extern "C" fn(
+        host_data: *mut c_void,
+        rx_handle: u64,
+    ) -> AbiFuture<StabbyOption<AbiEnvelope>>,
 
     /// Grants additional producer credit to a stream receiver handle.
     pub stream_grant:
@@ -520,6 +648,27 @@ pub struct AbiHostVtable {
 
     /// Closes a stream sender or receiver handle.
     pub stream_close: extern "C" fn(host_data: *mut c_void, handle: u64) -> AbiOutcome<()>,
+
+    /// Rotates `rx_handle` from `Owned(caller_fiber)` into `InTransit { token }`,
+    /// returning the single-use `transfer_token` guarded by `StreamRxTransferGuard`.
+    pub stream_prepare_export_rx:
+        extern "C" fn(host_data: *mut c_void, rx_handle: u64) -> AbiOutcome<u64>,
+
+    /// Claims an `InTransit` `rx_handle` matching `transfer_token` into the
+    /// receiving Fiber generation.
+    pub stream_claim_rx: extern "C" fn(
+        host_data: *mut c_void,
+        rx_handle: u64,
+        transfer_token: u64,
+    ) -> AbiOutcome<()>,
+
+    /// Rolls back and closes an `InTransit` `rx_handle` if `transfer_token` has
+    /// not yet been claimed by the peer.
+    pub stream_close_if_unclaimed: extern "C" fn(
+        host_data: *mut c_void,
+        rx_handle: u64,
+        transfer_token: u64,
+    ) -> AbiOutcome<()>,
 }
 
 /// RAII host context handle passed across the `stabby` boundary.
@@ -536,8 +685,17 @@ pub struct AbiHostContext {
 unsafe impl Send for AbiHostContext {}
 unsafe impl Sync for AbiHostContext {}
 
+impl core::fmt::Debug for AbiHostContext {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AbiHostContext")
+            .field("is_null", &self.is_null())
+            .finish()
+    }
+}
+
 impl AbiHostContext {
-    /// Inert null host context handle (all operations fail closed).
+    /// Inert null host context handle (all operations fail closed with
+    /// [`AbiStatusCode::Unavailable`]).
     pub const NULL: Self = Self {
         host_data: core::ptr::null_mut(),
         vtable: core::ptr::null(),
@@ -587,14 +745,21 @@ impl AbiHostContext {
         self.host_data.is_null() || self.vtable.is_null()
     }
 
+    /// Returns the host Fiber generation identifier backing this context, or
+    /// `Err(AbiError::unavailable)` when null.
+    pub fn generation(&self) -> AbiOutcome<u64> {
+        let Some(vtable) = self.vtable_ref() else {
+            return AbiOutcome::Err(AbiError::unavailable("null AbiHostContext"));
+        };
+        AbiOutcome::Ok((vtable.generation)(self.host_data))
+    }
+
     /// Derives a child [`AbiHostContext`] with an isolated `ServiceRealm` for `name`.
     #[must_use]
     pub fn with_isolated_service(&self, name: AbiStr) -> AbiOutcome<Self> {
-        if self.is_null() {
-            return AbiOutcome::Err(AbiError::invalid_arg("null AbiHostContext"));
-        }
-        // SAFETY: Non-null `vtable` points to a valid `'static` `AbiHostVtable`.
-        let vtable = unsafe { &*self.vtable };
+        let Some(vtable) = self.vtable_ref() else {
+            return AbiOutcome::Err(AbiError::unavailable("null AbiHostContext"));
+        };
         (vtable.with_isolated_service)(self.host_data, name).map(|host_data| Self {
             host_data,
             vtable: self.vtable,
@@ -604,11 +769,9 @@ impl AbiHostContext {
     /// Derives a child [`AbiHostContext`] bound to explicit `(service_name, realm_handle)` overrides.
     #[must_use]
     pub fn with_service_realms(&self, mappings: StabbyVec<AbiRealmMapping>) -> AbiOutcome<Self> {
-        if self.is_null() {
-            return AbiOutcome::Err(AbiError::invalid_arg("null AbiHostContext"));
-        }
-        // SAFETY: Non-null `vtable` points to a valid `'static` `AbiHostVtable`.
-        let vtable = unsafe { &*self.vtable };
+        let Some(vtable) = self.vtable_ref() else {
+            return AbiOutcome::Err(AbiError::unavailable("null AbiHostContext"));
+        };
         (vtable.with_service_realms)(self.host_data, mappings).map(|host_data| Self {
             host_data,
             vtable: self.vtable,
@@ -618,11 +781,9 @@ impl AbiHostContext {
     /// Derives a child [`AbiHostContext`] with a fresh descendant `Scope`.
     #[must_use]
     pub fn with_child_scope(&self) -> AbiOutcome<Self> {
-        if self.is_null() {
-            return AbiOutcome::Err(AbiError::invalid_arg("null AbiHostContext"));
-        }
-        // SAFETY: Non-null `vtable` points to a valid `'static` `AbiHostVtable`.
-        let vtable = unsafe { &*self.vtable };
+        let Some(vtable) = self.vtable_ref() else {
+            return AbiOutcome::Err(AbiError::unavailable("null AbiHostContext"));
+        };
         (vtable.with_child_scope)(self.host_data).map(|host_data| Self {
             host_data,
             vtable: self.vtable,
@@ -632,11 +793,9 @@ impl AbiHostContext {
 
 impl Clone for AbiHostContext {
     fn clone(&self) -> Self {
-        if self.is_null() {
+        let Some(vtable) = self.vtable_ref() else {
             return Self::NULL;
-        }
-        // SAFETY: Non-null `vtable` points to a valid `'static` `AbiHostVtable`.
-        let vtable = unsafe { &*self.vtable };
+        };
         let cloned = (vtable.clone_host)(self.host_data);
         Self {
             host_data: cloned,
@@ -659,14 +818,17 @@ impl Drop for AbiHostContext {
     }
 }
 
-/// `stabby`-verified plugin entrypoint table returned by `cordis_stabby_plugin_entry_v1`.
+/// `stabby`-verified plugin entrypoint table returned by [`ENTRY_SYMBOL`].
 #[stabby::stabby]
 #[repr(C)]
 pub struct StabbyPluginEntry {
-    /// ABI version implemented by this plugin (`ABI_VERSION = 3`).
+    /// ABI version implemented by this plugin (`ABI_VERSION = 4`).
     pub abi_version: u32,
-    /// Returns the plugin's static descriptor.
-    pub descriptor: extern "C" fn() -> AbiPluginDescriptor,
+    /// Returns the plugin's static descriptor (or `AbiOutcome::Err` if panicking/invalid).
+    pub descriptor: extern "C" fn() -> AbiOutcome<AbiPluginDescriptor>,
     /// Activates the plugin asynchronously on the host context.
     pub apply: extern "C" fn(host: AbiHostContext, config_json: AbiBytes) -> AbiFuture<()>,
 }
+
+#[cfg(test)]
+mod tests;

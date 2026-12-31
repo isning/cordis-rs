@@ -19,11 +19,10 @@ use cordis_js_exact_prototype::{
     V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
 };
 use cordis_loader::outcome::EntryOutcome;
+use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, PluginEntry};
-use cordis_package::{
-    PreparedTargetCatalogBuilder, PreparedTargetIdentity, Sha256Digest, TargetFailure,
-};
+use cordis_package::{PreparedTargetIdentity, Sha256Digest, TargetFailure};
 use serde_json::json;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -57,11 +56,9 @@ impl Plugin for RustProvider {
     type Input = ();
     type PrepareError = Infallible;
     type ApplyError = RustProviderError;
-
     fn prepare(&self, (): ()) -> Result<(), Infallible> {
         Ok(())
     }
-
     async fn apply(&self, context: Context, (): &()) -> Result<(), RustProviderError> {
         let calls = Arc::clone(&self.service_calls);
         let _publication = context.provide_native::<GeneratedEcho, _, _>(move |request| {
@@ -139,7 +136,6 @@ async fn load_plan_rust_provider_serves_generated_v8_consumer_through_core() {
     const PROVIDER_KEY: &str = "t094/rust-provider";
     const SERVICE_CONSUMER_KEY: &str = "t094/v8-service-consumer";
     const EVENT_CONSUMER_KEY: &str = "t094/v8-event-consumer";
-
     let root = Context::new();
     let listener_registered = Arc::new(AtomicUsize::new(0));
     let listener_unregistered = Arc::new(AtomicUsize::new(0));
@@ -149,11 +145,7 @@ async fn load_plan_rust_provider_serves_generated_v8_consumer_through_core() {
         let registered = Arc::clone(&listener_registered);
         let unregistered = Arc::clone(&listener_unregistered);
         move |_, record| {
-            if let RuntimeObservation::ListenerRegistration {
-                change,
-                event,
-                ..
-            } = record
+            if let RuntimeObservation::ListenerRegistration { change, event, .. } = record
                 && event == event_name
             {
                 match change {
@@ -176,9 +168,14 @@ async fn load_plan_rust_provider_serves_generated_v8_consumer_through_core() {
     let replacement_event_calls = Arc::new(AtomicUsize::new(0));
     let provider_resolutions = Arc::new(AtomicUsize::new(0));
     let domain = V8CompatibilityDomainId::new("t094/rust-to-v8").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let (consumer_config, checkpoint) = V8GuestConfig::portable_service_consumer_checkpoint(domain);
-
     let mut catalog = PreparedTargetCatalogBuilder::new();
     catalog
         .add_ready(
@@ -263,14 +260,12 @@ async fn load_plan_rust_provider_serves_generated_v8_consumer_through_core() {
         )
         .unwrap();
     let catalog = Arc::new(catalog.finish());
-
     let (provider_plan, provider_id) = one_entry(PROVIDER_KEY);
     let provider_outcome = provider_plan.load(&root, catalog.as_ref()).await;
     assert!(matches!(
         provider_outcome.entry(&provider_id),
         Some(EntryOutcome::Spawned { .. })
     ));
-
     let (event_plan, event_id) = one_entry(EVENT_CONSUMER_KEY);
     let event_outcome = event_plan.load(&root, catalog.as_ref()).await;
     assert!(matches!(
@@ -280,7 +275,6 @@ async fn load_plan_rust_provider_serves_generated_v8_consumer_through_core() {
     let event_trace = executor.snapshot().last_trace().cloned().unwrap();
     assert_eq!(event_trace, json!({ "portableEvent": "native:v8" }));
     assert_eq!(event_calls.load(Ordering::SeqCst), 1);
-
     let (consumer_plan, consumer_id) = one_entry(SERVICE_CONSUMER_KEY);
     let consumer_root = root.clone();
     let consumer_catalog = Arc::clone(&catalog);
@@ -291,17 +285,14 @@ async fn load_plan_rust_provider_serves_generated_v8_consumer_through_core() {
     });
     checkpoint.wait_entered().await;
     assert_eq!(service_calls.load(Ordering::SeqCst), 2);
-
     let provider_receipt = provider_outcome.shutdown().await;
     assert_eq!(provider_receipt.members.len(), 1);
-
     let (replacement_plan, replacement_id) = one_entry(PROVIDER_KEY);
     let replacement_outcome = replacement_plan.load(&root, catalog.as_ref()).await;
     assert!(matches!(
         replacement_outcome.entry(&replacement_id),
         Some(EntryOutcome::Spawned { .. })
     ));
-
     checkpoint.release();
     let consumer_outcome = consumer_task.await.unwrap();
     assert!(matches!(
@@ -336,14 +327,12 @@ async fn load_plan_rust_provider_serves_generated_v8_consumer_through_core() {
     );
     assert_eq!(replacement_service_calls.load(Ordering::SeqCst), 0);
     assert_eq!(replacement_event_calls.load(Ordering::SeqCst), 0);
-
     let event_receipt = event_outcome.shutdown().await;
     let consumer_receipt = consumer_outcome.shutdown().await;
     let replacement_receipt = replacement_outcome.shutdown().await;
     assert_eq!(event_receipt.members.len(), 1);
     assert_eq!(consumer_receipt.members.len(), 1);
     assert_eq!(replacement_receipt.members.len(), 1);
-
     let terminal = executor.snapshot();
     assert_eq!(terminal.terminal(), V8ActorTerminal::Closed);
     assert_eq!(terminal.live_instances(), 0);
@@ -367,7 +356,6 @@ async fn load_plan_rust_provider_serves_generated_v8_consumer_through_core() {
     let unregistered = listener_unregistered.load(Ordering::SeqCst);
     assert_eq!(registered, 2);
     assert_eq!(unregistered, 2);
-
     println!(
         "T094_RECEIPT={}",
         json!({
@@ -412,11 +400,9 @@ impl Plugin for PendingRustProvider {
     type Input = ();
     type PrepareError = Infallible;
     type ApplyError = PortableServiceError;
-
     fn prepare(&self, (): ()) -> Result<(), Infallible> {
         Ok(())
     }
-
     async fn apply(&self, context: Context, (): &()) -> Result<(), PortableServiceError> {
         let _publication = context.provide_native::<GeneratedEcho, _, _>({
             let entered = self.entered.clone();
@@ -446,7 +432,6 @@ async fn v8_consumer_cancellation_leaves_admitted_rust_work_owned_by_provider() 
     use cordis_js_exact_prototype::V8ActorPhase;
     use std::time::Duration;
     use tokio::time::timeout;
-
     let deadline = Duration::from_secs(5);
     let root = Context::new();
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -463,9 +448,14 @@ async fn v8_consumer_cancellation_leaves_admitted_rust_work_owned_by_provider() 
         ))
         .await
         .unwrap();
-
     let domain = V8CompatibilityDomainId::new("t094/cancel-v8-to-rust").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let consumer = ForeignPlugin::new("cancelling-v8-consumer", executor.clone());
     let (config, checkpoint) = V8GuestConfig::portable_service_consumer_checkpoint(domain);
     let prepared = consumer.prepare(config).unwrap();
@@ -489,7 +479,6 @@ async fn v8_consumer_cancellation_leaves_admitted_rust_work_owned_by_provider() 
     })
     .await
     .expect("V8 consumer retires while the native callback is blocked");
-
     assert_eq!(provider.state(), FiberState::Active);
     assert_eq!(root.runtime_snapshot().services().len(), 1);
     assert_eq!(completed.load(Ordering::SeqCst), 0);
@@ -509,7 +498,6 @@ async fn v8_consumer_cancellation_leaves_admitted_rust_work_owned_by_provider() 
         .await
         .unwrap()
         .unwrap();
-
     let terminal = executor.snapshot();
     assert_eq!(
         checkpoint.cancelled_guest_trace(),
@@ -536,7 +524,6 @@ async fn cancelled_checkpoint_does_not_resume_portable_service_consumer() {
     use cordis_js_exact_prototype::V8ActorPhase;
     use std::time::Duration;
     use tokio::time::timeout;
-
     timeout(Duration::from_secs(10), async {
         let root = Context::new();
         let service_calls = Arc::new(AtomicUsize::new(0));
@@ -550,10 +537,14 @@ async fn cancelled_checkpoint_does_not_resume_portable_service_consumer() {
             ))
             .await
             .unwrap();
-
         let domain = V8CompatibilityDomainId::new("t094/cancel-service-checkpoint").unwrap();
-        let executor =
-            Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+        let executor = Arc::new(
+            V8ActorExecutor::start_compatibility_domain(
+                domain.clone(),
+                cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+            )
+            .unwrap(),
+        );
         let consumer = ForeignPlugin::new("checkpoint-v8-consumer", executor.clone());
         let (config, checkpoint) = V8GuestConfig::portable_service_consumer_checkpoint(domain);
         let prepared = consumer.prepare(config).unwrap();
@@ -566,13 +557,11 @@ async fn cancelled_checkpoint_does_not_resume_portable_service_consumer() {
         });
         checkpoint.wait_entered().await;
         assert_eq!(service_calls.load(Ordering::SeqCst), 2);
-
         provider.dispose().await.unwrap();
         spawning.abort();
         let cancelled = spawning.await.unwrap_err().is_cancelled();
         checkpoint.release();
         assert!(cancelled);
-
         executor.shutdown().await.unwrap();
         let terminal = executor.snapshot();
         assert!(

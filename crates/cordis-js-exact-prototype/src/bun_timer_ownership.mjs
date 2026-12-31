@@ -5,6 +5,16 @@ const requireBuiltin = createRequire(import.meta.url)
 const promiseTimers = requireBuiltin('node:timers/promises')
 const callbackTimers = requireBuiltin('node:timers')
 
+const inertTimerHandle = Object.freeze({
+  ref() { return this },
+  unref() { return this },
+  refresh() { return this },
+  hasRef() { return false },
+  close() { return this },
+  [Symbol.dispose]() {},
+  [Symbol.toPrimitive]() { return 0 },
+})
+
 // The owner scope follows Bun's asynchronous execution. Timer handles and
 // scheduling remain native Bun operations, including ref(), unref() and refresh().
 export function installTimerOwnership(validate) {
@@ -44,7 +54,7 @@ export function installTimerOwnership(validate) {
       if (!owner || typeof callback !== 'function') {
         return Reflect.apply(native, this, [callback, ...args])
       }
-      if (!live(owner)) return 0
+      if (!live(owner)) return inertTimerHandle
       const handle = Reflect.apply(native, this, [function (...values) {
         if (!repeat) forget(record)
         if (!live(owner)) {
@@ -91,6 +101,7 @@ export function installTimerOwnership(validate) {
 
   function clear(native, ids) {
     return function (handle) {
+      if (handle === inertTimerHandle) return undefined
       const result = Reflect.apply(native, this, [handle])
       const record = timers.get(handle) ??
         (typeof handle === 'number' || typeof handle === 'string' ? ids.get(Number(handle)) : undefined)
@@ -99,8 +110,6 @@ export function installTimerOwnership(validate) {
     }
   }
 
-  // Keep Bun's native Promise timer validation, return values, and ref handling.
-  // A separate signal lets generation retirement settle the native waiter.
   function claimPromiseTimer(options) {
     const owner = scope.getStore()
     if (!owner || (options !== undefined && (options === null ||
@@ -185,16 +194,26 @@ export function installTimerOwnership(validate) {
   globalThis.clearImmediate = clear(clearImmediate, immediateIds)
 
   const promisify = Symbol.for('nodejs.util.promisify.custom')
-  for (const [wrapped, native] of [[globalThis.setTimeout, nativeTimeout], [globalThis.setImmediate, nativeImmediate]]) {
+  for (const [wrapped, native, optionsIndex] of [
+    [globalThis.setTimeout, nativeTimeout, 2],
+    [globalThis.setImmediate, nativeImmediate, 1],
+  ]) {
     const custom = Object.getOwnPropertyDescriptor(native, promisify)
-    if (custom) Object.defineProperty(wrapped, promisify, custom)
+    if (custom && typeof custom.value === 'function') {
+      Object.defineProperty(wrapped, promisify, {
+        ...custom,
+        value: wrapPromiseTimer(custom.value, optionsIndex),
+      })
+    } else if (custom) {
+      Object.defineProperty(wrapped, promisify, custom)
+    }
   }
   for (const name of ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate']) {
     callbackTimers[name] = globalThis[name]
   }
   syncBuiltinESMExports()
 
-  const ownership = Object.freeze({
+  return Object.freeze({
     run(handle, callback) {
       if (typeof handle !== 'bigint') return callback()
       let owner = owners.get(handle)
@@ -219,10 +238,8 @@ export function installTimerOwnership(validate) {
       }
     },
     close() {
-      for (const handle of owners.keys()) this.retire(handle)
+      for (const handle of [...owners.keys()]) this.retire(handle)
     },
     get liveCount() { return timers.size },
   })
-  Object.defineProperty(globalThis, '__cordisTimerOwnership', { value: ownership })
-  return ownership
 }

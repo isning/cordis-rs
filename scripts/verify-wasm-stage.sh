@@ -64,11 +64,19 @@ verify_tests() {
     terminal_ -- --test-threads=1 || return $?
 }
 
+sha256_check() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c -
+  else
+    shasum -a 256 -c -
+  fi
+}
+
 verify_report() {
   cd "$repo_root"
   local rust_sha256="${CORDIS_WASM_EXPECTED_RUST_SHA256:-8cc23fd02080d5f2b81ed0c30305d6783778d896dc5a9514ed036b104d297687}"
   local wit_sha256="${CORDIS_WASM_EXPECTED_WIT_SHA256:-e384f25a454c83b0ea4d51248df1f36d71addc8d2de39953077ac6306626c73f}"
-  sha256sum -c - <<HASHES || return $?
+  sha256_check <<HASHES || return $?
 a52a2c8a80b013b8375456b5cb278089c1ef369b35faee1f1211be3ee5e7ba9f  crates/cordis-wasm-prototype/tests/fixtures/c-guest.component.wasm
 $rust_sha256  crates/cordis-wasm-prototype/tests/fixtures/rust-guest.component.wasm
 307124554b3d0890f4358e990b0b0c56a9480b7fead13d44be5479c9a3f09323  crates/cordis-wasm-prototype/tests/fixtures/wasi-guest.component.wasm

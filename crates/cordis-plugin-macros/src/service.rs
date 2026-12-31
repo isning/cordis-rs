@@ -94,9 +94,7 @@ fn bind_elided_lifetime(ty: &Type, lt: &syn::Lifetime) -> Type {
     let mut ty = ty.clone();
     match &mut ty {
         Type::Reference(r) => {
-            if r.lifetime.is_none()
-                || r.lifetime.as_ref().is_some_and(|l| l.ident == "_")
-            {
+            if r.lifetime.is_none() || r.lifetime.as_ref().is_some_and(|l| l.ident == "_") {
                 r.lifetime = Some(lt.clone());
             }
             *r.elem = bind_elided_lifetime(&r.elem, lt);
@@ -273,7 +271,9 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     let vis = &item_trait.vis;
     let trait_ident = &item_trait.ident;
     let trait_unraw = trait_ident.unraw();
-    let service_ident = args.service_struct.unwrap_or_else(|| format_ident!("{trait_unraw}Service"));
+    let service_ident = args
+        .service_struct
+        .unwrap_or_else(|| format_ident!("{trait_unraw}Service"));
     let erased_trait_ident = format_ident!("__CordisErased{trait_unraw}");
     let schema_str = {
         let normalize_ty = |ty: &Type| -> String {
@@ -311,7 +311,9 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                 "json" => quote! { #sdk::__private::cordis_plugin_abi::v1::WireCodec::Json },
                 "cbor" => quote! { #sdk::__private::cordis_plugin_abi::v1::WireCodec::Cbor },
                 "rkyv" => quote! { #sdk::__private::cordis_plugin_abi::v1::WireCodec::Rkyv },
-                "postcard" => quote! { #sdk::__private::cordis_plugin_abi::v1::WireCodec::Postcard },
+                "postcard" => {
+                    quote! { #sdk::__private::cordis_plugin_abi::v1::WireCodec::Postcard }
+                }
                 other => {
                     return syn::Error::new_spanned(
                         c,
@@ -640,7 +642,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     // Put `__Backend` inside a private const-scoped module to avoid name collisions
     // when multiple `#[cordis_service]` traits live in the same Rust module!
-    let private_mod = format_ident!("__cordis_svc_mod_{}", trait_unraw.to_string().to_lowercase());
+    let private_mod = format_ident!("__cordis_svc_mod_{trait_unraw}");
     let final_tokens = quote! {
         #[allow(async_fn_in_trait)]
         #item_trait

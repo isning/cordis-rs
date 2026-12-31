@@ -9,19 +9,26 @@ pub(super) fn function_plugin_evaluation(
     let state = isolate.op_state();
     let state = state.borrow();
     let domain = state.borrow::<crate::v8_host::DomainState>();
-    crate::v8_host::FixtureEvaluation {
+    let live_event_callbacks = domain.event_callbacks.len() + domain.portable_event_callbacks.len();
+    let eval = crate::v8_host::FixtureEvaluation {
         trace,
         counters: domain.counters(),
         live_dispatch_sessions: domain.dispatch_sessions.len(),
-        live_event_callbacks: domain.event_callbacks.len(),
-        live_event_registrations: domain.event_callbacks.len(),
-        live_next_tokens: domain.consumed_next_tokens.len(),
+        live_event_callbacks,
+        live_event_registrations: live_event_callbacks,
         terminal_ledger: Default::default(),
         module_evaluation_us: 0,
         runtime_create_us: Vec::new(),
         bridge_ns: Vec::new(),
         cleanup_us: Vec::new(),
-    }
+    };
+    #[cfg(not(feature = "test-support"))]
+    let _ = (
+        eval.live_dispatch_sessions,
+        eval.live_event_callbacks,
+        eval.live_event_registrations,
+    );
+    eval
 }
 
 pub(super) async fn evaluate_component_plugin(
@@ -52,7 +59,7 @@ pub(super) async fn evaluate_component_plugin(
     };
     let source = format!(
         r#"import {{ components, successConfigs, failureConfigs, takeCheckpoint }} from {};
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const foreign = BigInt({});
 const shape = {};
 const component = components[shape];
@@ -122,7 +129,7 @@ pub(super) async fn evaluate_component_plugin_disposal(
     ))?;
     let source = format!(
         r#"import {{ takeCheckpoint }} from {};
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const foreign = BigInt({});
 const shape = {};
 if (ops.op_function_plugin_effect_has(foreign)) {{
@@ -135,8 +142,7 @@ if (ops.op_function_plugin_effect_has(foreign)) {{
         serde_json::to_string(&instance.to_string())?,
         serde_json::to_string(shape.fixture_key())?,
     );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .context("load component Plugin dispose module")?;
     let evaluated = isolate.mod_evaluate(module);
@@ -166,8 +172,9 @@ pub(super) async fn evaluate_error_shapes(
     ))?;
     let source = format!(
         r#"import {{ run }} from {};
-const context = globalThis.__cordisOps.op_host_context_factory()(BigInt({}));
-globalThis.__cordisOps.op_record_trace(await run(context));
+import {{ ops }} from 'cordis:internal-bridge';
+const context = ops.op_host_context_factory()(BigInt({}));
+ops.op_record_trace(await run(context));
 "#,
         serde_json::to_string(fixture.as_str())?,
         serde_json::to_string(&instance.to_string())?,
@@ -188,7 +195,7 @@ pub(super) async fn evaluate_source_map_diagnostics(
     ))?;
     let source = format!(
         r#"import {{ run }} from {};
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 ops.op_record_trace(await run((label, error) => ops.op_host_exception_observe(label, error)));
 "#,
         serde_json::to_string(fixture.as_str())?,
@@ -229,7 +236,7 @@ pub(super) async fn evaluate_mixin_configured_inject(
     let source = format!(
         r#"import {{ mixinPlugin, manualMixinPlugin, partialConflictMixinPlugin, provider, optionalProvider, consumer, arrayConsumer, takeCheckpoint }} from {};
 import {{ Inject }} from 'cordis';
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const foreign = BigInt({});
 const components = {{ mixinPlugin, manualMixinPlugin, partialConflictMixinPlugin, provider, optionalProvider, consumer, arrayConsumer }};
 const component = components[{}];
@@ -340,8 +347,8 @@ pub(super) async fn evaluate_service_fixture(
     };
     let source = format!(
         r#"import {{ provider, consumer, takeCheckpoint }} from {};
+import {{ ops }} from 'cordis:internal-bridge';
 {facade_import}
-const ops = globalThis.__cordisOps;
 const foreign = BigInt({});
 const component = {} === 'consumer' ? consumer : provider;
 const context = ops.op_host_context_factory()(foreign);
@@ -399,7 +406,7 @@ pub(super) async fn evaluate_service_fixture_disposal(
     ))?;
     let source = format!(
         r#"import {{ takeCheckpoint }} from {};
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const foreign = BigInt({});
 if (ops.op_function_plugin_effect_has(foreign)) {{
   const effect = ops.op_function_plugin_effect_take(foreign);
@@ -410,8 +417,7 @@ if (ops.op_function_plugin_effect_has(foreign)) {{
         serde_json::to_string(fixture.as_str())?,
         serde_json::to_string(&instance.to_string())?,
     );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .with_context(|| format!("load {diagnostic_name} dispose module"))?;
     let evaluated = isolate.mod_evaluate(module);
@@ -444,7 +450,7 @@ pub(super) async fn evaluate_config_standard_schema(
     let source = format!(
         r#"import {{ components, takeTrace, describeError }} from {};
 import {{ ValidationError }} from 'cordis';
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const foreign = BigInt({});
 const shape = {};
 const component = components[shape];
@@ -516,7 +522,7 @@ pub(super) async fn evaluate_config_preparation(
     let source = format!(
         r#"import {{ components, configs, takeTrace, describeError }} from {};
 import {{ resolveConfig, ValidationError }} from 'cordis';
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const shape = {};
 const scenario = {};
 const component = components[shape];
@@ -536,8 +542,7 @@ try {{
         serde_json::to_string(scenario.fixture_key())?,
         serde_json::to_string(&prepared.to_string())?,
     );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .context("load config Standard Schema preparation module")?;
     let evaluated = isolate.mod_evaluate(module);
@@ -565,7 +570,7 @@ pub(super) async fn evaluate_config_standard_schema_disposal(
     ))?;
     let source = format!(
         r#"import {{ takeTrace }} from {};
-const ops = globalThis.__cordisOps;
+import {{ ops }} from 'cordis:internal-bridge';
 const foreign = BigInt({});
 const shape = {};
 if (ops.op_function_plugin_effect_has(foreign)) {{
@@ -578,8 +583,7 @@ if (ops.op_function_plugin_effect_has(foreign)) {{
         serde_json::to_string(&instance.to_string())?,
         serde_json::to_string(shape.fixture_key())?,
     );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .context("load config Standard Schema dispose module")?;
     let evaluated = isolate.mod_evaluate(module);
@@ -623,11 +627,10 @@ pub(super) async fn evaluate_virtual_cordis(
         ModuleSpecifier::parse(&format!("file:///cordis-v8-virtual-cordis-{instance}.mjs"))?;
     let function = if fail { "runFailure" } else { "run" };
     let source = format!(
-        "import {{ {function} }} from {};\nglobalThis.__cordisOps.op_record_trace(await {function}());\n",
+        "import {{ {function} }} from {};\nimport {{ ops }} from 'cordis:internal-bridge';\nops.op_record_trace(await {function}());\n",
         serde_json::to_string(fixture.as_str())?,
     );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .context("load virtual cordis entry")?;
     let evaluated = isolate.mod_evaluate(module);
@@ -656,11 +659,10 @@ pub(super) async fn evaluate_context_construction(
     ))?;
     let function = if fail { "runFailure" } else { "run" };
     let source = format!(
-        "import {{ {function} }} from {};\nglobalThis.__cordisOps.op_record_trace(await {function}());\n",
+        "import {{ {function} }} from {};\nimport {{ ops }} from 'cordis:internal-bridge';\nops.op_record_trace(await {function}());\n",
         serde_json::to_string(fixture.as_str())?,
     );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .context("load Context construction entry")?;
     let evaluated = isolate.mod_evaluate(module);
@@ -689,12 +691,11 @@ pub(super) async fn evaluate_child_registry(
         ModuleSpecifier::parse(&format!("file:///cordis-v8-child-registry-{instance}.mjs"))?;
     let function = if fail { "runFailure" } else { "run" };
     let source = format!(
-        "import {{ {function} }} from {};\nconst ops = globalThis.__cordisOps;\nconst context = ops.op_host_context_factory()(BigInt({}));\nops.op_record_trace(await {function}(context));\n",
+        "import {{ {function} }} from {};\nimport {{ ops }} from 'cordis:internal-bridge';\nconst context = ops.op_host_context_factory()(BigInt({}));\nops.op_record_trace(await {function}(context));\n",
         serde_json::to_string(fixture.as_str())?,
         serde_json::to_string(&instance.to_string())?,
     );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .context("load child Registry entry")?;
     let evaluated = isolate.mod_evaluate(module);
@@ -720,12 +721,11 @@ pub(super) async fn evaluate_child_update_replace(
         "file:///cordis-v8-child-update-replace-{instance}.mjs"
     ))?;
     let source = format!(
-        "import {{ run }} from {};\nconst ops = globalThis.__cordisOps;\nconst context = ops.op_host_context_factory()(BigInt({}));\nops.op_record_trace(await run(context));\n",
+        "import {{ run }} from {};\nimport {{ ops }} from 'cordis:internal-bridge';\nconst context = ops.op_host_context_factory()(BigInt({}));\nops.op_record_trace(await run(context));\n",
         serde_json::to_string(fixture.as_str())?,
         serde_json::to_string(&instance.to_string())?,
     );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .context("load child lifecycle entry")?;
     let evaluated = isolate.mod_evaluate(module);
@@ -751,12 +751,11 @@ pub(super) async fn evaluate_child_self_dispose(
         "file:///cordis-v8-child-self-dispose-{instance}.mjs"
     ))?;
     let source = format!(
-        "import {{ run }} from {};\nconst ops = globalThis.__cordisOps;\nconst context = ops.op_host_context_factory()(BigInt({}));\nops.op_record_trace(await run(context));\n",
+        "import {{ run }} from {};\nimport {{ ops }} from 'cordis:internal-bridge';\nconst context = ops.op_host_context_factory()(BigInt({}));\nops.op_record_trace(await run(context));\n",
         serde_json::to_string(fixture.as_str())?,
         serde_json::to_string(&instance.to_string())?,
     );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .context("load child self-dispose entry")?;
     let evaluated = isolate.mod_evaluate(module);
@@ -784,12 +783,11 @@ pub(super) async fn evaluate_child_lifecycle_cleanup(
         "file:///cordis-v8-child-lifecycle-cleanup-{instance}.mjs"
     ))?;
     let source = format!(
-        "import {{ run }} from {};\nconst ops = globalThis.__cordisOps;\nconst context = ops.op_host_context_factory()(BigInt({}));\nops.op_record_trace(await run(context));\n",
+        "import {{ run }} from {};\nimport {{ ops }} from 'cordis:internal-bridge';\nconst context = ops.op_host_context_factory()(BigInt({}));\nops.op_record_trace(await run(context));\n",
         serde_json::to_string(fixture.as_str())?,
         serde_json::to_string(&instance.to_string())?,
     );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .context("load lifecycle cleanup entry")?;
     let evaluated = isolate.mod_evaluate(module);
@@ -829,12 +827,11 @@ pub(super) async fn evaluate_domain_operation(
     let specifier =
         ModuleSpecifier::parse(&format!("file:///cordis-v8-domain-{phase}-{instance}.mjs"))?;
     let source = format!(
-        "import {{ activate, dispose, fail }} from {};\nimport {{ singleton }} from {};\nglobalThis.__cordisOps.op_record_trace({expression});\n",
+        "import {{ activate, dispose, fail }} from {};\nimport {{ singleton }} from {};\nimport {{ ops }} from 'cordis:internal-bridge';\nops.op_record_trace({expression});\n",
         serde_json::to_string(fixture.as_str())?,
         serde_json::to_string(singleton.as_str())?,
     );
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source)
+    let module = crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source)
         .await
         .with_context(|| format!("load shared domain {phase} module"))?;
     let evaluated = isolate.mod_evaluate(module);

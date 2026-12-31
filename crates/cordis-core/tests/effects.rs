@@ -20,7 +20,6 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
-
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct ApplyFailure(pub(crate) String);
@@ -70,7 +69,6 @@ pub(crate) fn poll_once<F: Future>(fut: Pin<&mut F>) -> Poll<F::Output> {
     fut.poll(&mut task_cx)
 }
 
-
 struct ThreadWaker(std::thread::Thread);
 
 impl std::task::Wake for ThreadWaker {
@@ -93,6 +91,7 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 
 #[test]
 fn dispose_off_runtime_completes_framework_owned() {
+    let _fd_guard = harness::FdLeakGuard::capture("dispose_off_runtime_completes_framework_owned");
     let ctx = Context::new();
 
     let (started_tx, started_rx) = std::sync::mpsc::channel();
@@ -134,6 +133,8 @@ fn dispose_off_runtime_completes_framework_owned() {
 
 #[test]
 fn async_cleanup_timer_outlives_origin_runtime_shutdown() {
+    let _fd_guard =
+        harness::FdLeakGuard::capture("async_cleanup_timer_outlives_origin_runtime_shutdown");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -158,12 +159,11 @@ fn async_cleanup_timer_outlives_origin_runtime_shutdown() {
         .recv_timeout(Duration::from_secs(2))
         .expect("cleanup started on the Cordis completion runtime");
 
-    runtime.shutdown_background();
+    runtime.shutdown_timeout(Duration::from_millis(5));
     done_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("completion-runtime timer survives origin-runtime shutdown");
 }
-
 
 #[derive(Clone, Default)]
 struct RunProbes {
@@ -174,7 +174,6 @@ struct RunProbes {
     task_entered: Arc<tokio::sync::Notify>,
     received_notify: Arc<tokio::sync::Notify>,
 }
-
 
 cordis_test! {
     async fn sync_cleanup_disposes_via_registration() {
@@ -414,6 +413,7 @@ cordis_test! {
             .await
             .expect("the refusal left nothing generation-owned behind")
             .unwrap();
+        *slot.lock() = None;
     }
 
     async fn run_on_a_disposed_fiber_refuses_and_starts_nothing() {
@@ -445,6 +445,8 @@ cordis_test! {
             0,
             "an inactive refusal never polled the task"
         );
+        drop(dead);
+        *slot.lock() = None;
     }
 
     async fn run_task_stays_generation_owned_after_caller_cancellation() {
@@ -524,6 +526,8 @@ cordis_test! {
             1,
             "the task observed its stream ending and returned before the join"
         );
+        drop(fiber_ctx);
+        *slot.lock() = None;
     }
 
     async fn run_task_polling_and_output_destruction_stay_outside_framework_locks() {

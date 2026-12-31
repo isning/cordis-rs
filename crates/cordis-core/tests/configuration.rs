@@ -829,11 +829,7 @@ async fn root_config_is_publicly_reexported_and_usable() {
             Ok(())
         }
 
-        async fn apply(
-            &self,
-            _ctx: Context,
-            _input: &Self::Input,
-        ) -> Result<(), Self::ApplyError> {
+        async fn apply(&self, _ctx: Context, _input: &Self::Input) -> Result<(), Self::ApplyError> {
             Ok(())
         }
     }

@@ -69,16 +69,31 @@ struct HostRequireLoader {
 impl NodeRequireLoader for HostRequireLoader {
     fn ensure_read_permission<'a>(
         &self,
-        _permissions: &mut deno_permissions::PermissionsContainer,
+        permissions: &mut deno_permissions::PermissionsContainer,
         path: Cow<'a, Path>,
     ) -> Result<Cow<'a, Path>, JsErrorBox> {
-        Ok(path)
+        permissions
+            .check_open(
+                path,
+                deno_permissions::OpenAccessKind::Read,
+                Some("node:module.createRequire()"),
+            )
+            .map(|checked| checked.into_path())
+            .map_err(JsErrorBox::from_err)
     }
 
     fn load_text_file_lossy(&self, path: &Path) -> Result<FastString, JsErrorBox> {
-        std::fs::read(path)
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned().into())
-            .map_err(JsErrorBox::from_err)
+        let bytes = cordis_bundle::safe_fs::read_regular_file_bounded(
+            path,
+            crate::MAX_JS_FS_BYTES as u64,
+            cordis_bundle::safe_fs::SymlinkPolicy::Follow,
+        )
+        .map_err(|err| JsErrorBox::generic(err.to_string()))?;
+        let text = match String::from_utf8(bytes) {
+            Ok(valid) => valid,
+            Err(error) => String::from_utf8_lossy(&error.into_bytes()).into_owned(),
+        };
+        Ok(text.into())
     }
 
     fn is_maybe_cjs(&self, specifier: &deno_core::url::Url) -> Result<bool, PackageJsonLoadError> {
@@ -154,12 +169,25 @@ impl PackageResolver {
                 node_resolver::NodeResolutionKind::Execution,
             )?
             .into_url()?;
-        let package_entry = resolved
-            .to_file_path()
-            .ok()
-            .and_then(|path| path.strip_prefix(&package_dir).ok().map(Path::to_path_buf))
-            .map(|path| format!("./{}", path.to_string_lossy().replace('\\', "/")))
-            .unwrap_or_else(|| resolved.to_string());
+        let resolved_path = resolved.to_file_path().map_err(|()| {
+            anyhow::anyhow!("resolved Node package entry is not a file URL: {resolved}")
+        })?;
+        let rel =
+            cordis_permissions_contract::confined_path_strip_prefix(&resolved_path, &package_dir)
+                .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "resolved Node package entry `{}` escaped package root `{}`",
+                    resolved_path.display(),
+                    package_dir.display()
+                )
+            })?;
+        let rel_utf8 = rel.to_str().ok_or_else(|| {
+            anyhow::anyhow!(
+                "resolved Node package entry path is not valid UTF-8: {}",
+                resolved_path.display()
+            )
+        })?;
+        let package_entry = format!("./{}", rel_utf8.replace('\\', "/"));
         Ok(PackageEntry {
             specifier: resolved,
             package_name: package_json
@@ -232,4 +260,68 @@ pub(crate) fn services() -> (Services, Arc<CjsSupport>, PackageResolver) {
         cjs,
         package_resolver,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_require_loader_and_package_resolver_enforce_utf8_and_confined_entry_contracts() {
+        let (svc, _cjs, resolver) = services();
+        let scratch = std::env::temp_dir().join(format!(
+            "cordis-node-host-test-{:016x}",
+            getrandom::u64().unwrap()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let valid_js = scratch.join("valid.cjs");
+        std::fs::write(&valid_js, b"module.exports = 42;\n").unwrap();
+        let loaded_valid = svc
+            .node_require_loader
+            .load_text_file_lossy(&valid_js)
+            .expect("valid cjs read");
+        assert!(loaded_valid.as_str().contains("42"));
+
+        let lossy_js = scratch.join("lossy.cjs");
+        std::fs::write(&lossy_js, b"const s = '\xff';\n").unwrap();
+        let loaded_lossy = svc
+            .node_require_loader
+            .load_text_file_lossy(&lossy_js)
+            .expect("invalid utf8 falls back to lossy replacement");
+        assert!(loaded_lossy.as_str().contains('\u{FFFD}'));
+
+        assert!(
+            svc.node_require_loader
+                .load_text_file_lossy(&scratch.join("missing.cjs"))
+                .is_err()
+        );
+
+        let non_file = deno_core::ModuleSpecifier::parse("https://example.com/pkg/").unwrap();
+        assert!(resolver.resolve_package_entry(&non_file, ".").is_err());
+
+        let pkg_url = deno_core::ModuleSpecifier::from_directory_path(&scratch).unwrap();
+        assert!(resolver.resolve_package_entry(&pkg_url, ".").is_err());
+
+        std::fs::write(
+            scratch.join("package.json"),
+            br#"{"name":"@test/node-pkg","version":"1.0.0","exports":{".":"./index.mjs","./sub":"./sub.mjs"}}"#,
+        )
+        .unwrap();
+        std::fs::write(scratch.join("index.mjs"), b"export const v = 1;\n").unwrap();
+        std::fs::write(scratch.join("sub.mjs"), b"export const sub = 2;\n").unwrap();
+
+        let root_entry = resolver
+            .resolve_package_entry(&pkg_url, ".")
+            .expect("resolve root package entry");
+        assert_eq!(root_entry.package_name, "@test/node-pkg");
+        assert_eq!(root_entry.package_entry, "./index.mjs");
+
+        let sub_entry = resolver
+            .resolve_package_entry(&pkg_url, "./sub")
+            .expect("resolve subpath package entry");
+        assert_eq!(sub_entry.package_entry, "./sub.mjs");
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
 }

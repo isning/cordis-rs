@@ -249,8 +249,8 @@ impl FiberHandle {
                     .filter(|probe| &probe.target == self.fiber.id())
                     .cloned();
                 if let Some(probe) = probe {
-                    probe.reached.wait();
-                    probe.resume.wait();
+                    crate::test_barrier_wait(&probe.reached);
+                    crate::test_barrier_wait(&probe.resume);
                 }
             }
             let old_publication_edges = recipe.root.services.slots_owned_by(&self.fiber);
@@ -297,8 +297,8 @@ impl FiberHandle {
                 .filter(|probe| probe.target == *self.fiber.id())
                 .cloned();
             if let Some(probe) = probe {
-                probe.reached.wait();
-                probe.resume.wait();
+                crate::test_barrier_wait(&probe.reached);
+                crate::test_barrier_wait(&probe.resume);
             }
         }
         drop(retained_snapshot);
@@ -650,6 +650,8 @@ mod tests {
     };
     use crate::fiber::{EraSwapError, EraSwapFailure, FiberState, SpawnError};
     use crate::logger::{BufferExporter, Level};
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_harness as harness;
     use crate::{Context, InjectSpec, Plugin, PreparedChange, PreparedPlugin, Service};
     #[cfg(feature = "internal-api")]
     use crate::{RuntimeDomainRetirement, RuntimeDomainShutdown};
@@ -704,8 +706,8 @@ mod tests {
         }
     }
 
+    crate::test_harness::cordis_test! {
     #[cfg(feature = "internal-api")]
-    #[tokio::test]
     async fn failed_successor_joins_pending_domain_retirement_before_returning() {
         let entered = Arc::new(Notify::new());
         let resume = Arc::new(Notify::new());
@@ -751,8 +753,9 @@ mod tests {
         ));
         assert_eq!(domain.shutdown().await, RuntimeDomainRetirement::Shutdown);
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn racing_swaps_admit_exactly_one_successor_fiber() {
         let root = Context::new();
         let source = root
@@ -775,8 +778,9 @@ mod tests {
         let winner = left.ok().or_else(|| right.ok()).unwrap();
         winner.dispose().await.unwrap();
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn unconsumed_success_offer_cleans_the_offered_successor() {
         let root = Context::new();
         let source = root
@@ -805,6 +809,7 @@ mod tests {
             .await
             .unwrap();
         source.dispose().await.unwrap();
+    }
     }
 
     #[test]
@@ -930,7 +935,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    crate::test_harness::cordis_test! {
     async fn entry_convergence_contains_a_disposed_dependent_last_arc() {
         let root = Context::new();
         let buffer = Arc::new(BufferExporter::new(16, Level::Debug).unwrap());
@@ -1031,6 +1036,7 @@ mod tests {
         successor.dispose().await.unwrap();
         survivor.dispose().await.unwrap();
     }
+    }
 
     // The undelivered-successor regression's panic source: the change's
     // input, whose destructor panics once armed, parked inside the
@@ -1070,7 +1076,7 @@ mod tests {
     // one public route to an undelivered successor: the owner's send fails,
     // the handoff guard detaches the cleanup, and the cleanup's trailing
     // successor drop destroys the change's user Input.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    crate::test_harness::cordis_test! {
     async fn cancelled_swap_cleanup_contains_the_successor_input_destruction() {
         let root = Context::new();
         let buffer = Arc::new(BufferExporter::new(16, Level::Debug).unwrap());
@@ -1216,6 +1222,7 @@ mod tests {
 
         survivor.dispose().await.unwrap();
     }
+    }
 
     // The undelivered cleanup's own convergence pass can meet a disposed
     // dependent's armed Input destructor mid-loop. The pass must contain the
@@ -1225,7 +1232,7 @@ mod tests {
     // survivor sits after the panic in the loop; the successor's trailing
     // drop runs only once the loop completed, so its destruction is the
     // loop-continuation proof.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    crate::test_harness::cordis_test! {
     async fn undelivered_cleanup_converges_past_a_dependent_destructor_panic() {
         let root = Context::new();
         let buffer = Arc::new(BufferExporter::new(16, Level::Debug).unwrap());
@@ -1433,13 +1440,14 @@ mod tests {
 
         survivor.dispose().await.unwrap();
     }
+    }
 
     // The final convergence pass re-queries dependents after successor
     // visibility; a dependent live at that capture can be disposed and
     // dropped before the pass drops its handle. The probe parks the pass
     // between the dependent's ready() and its drop; the skip counter lets
     // the earlier entry pass (same dependent, still live) run through.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    crate::test_harness::cordis_test! {
     async fn final_convergence_contains_a_disposed_dependent_last_arc() {
         let root = Context::new();
         let buffer = Arc::new(BufferExporter::new(16, Level::Debug).unwrap());
@@ -1548,6 +1556,7 @@ mod tests {
         );
 
         successor.dispose().await.unwrap();
+    }
     }
 }
 

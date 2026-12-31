@@ -78,10 +78,9 @@ async fn call_service_json(root: &Context, service: &str) -> serde_json::Value {
                     &contract,
                     &CodecSet::new(vec![CodecId::Json]),
                 )
-                .await
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
                 let reply = bound
-                    .call_with_codec(CodecId::Json, "version", b"{}".to_vec())
+                    .call("version", b"{}".to_vec())
                     .await
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
                 *out.lock() = Some(CodecResponse {
@@ -604,4 +603,154 @@ async fn hot_reload_stabby_cdylib_enforces_retain_mapping_across_repeated_reload
     assert!(log_text.contains("gen-1"));
     assert!(log_text.contains("gen-2"));
     assert!(log_text.contains("gen-3"));
+}
+
+#[path = "../../../tests/support/harness.rs"]
+mod harness;
+
+harness::cordis_test! {
+    timeout_ms = 30_000,
+    async fn hot_reload_bundle_transition_guards_and_fat_macho_header_rejections_hold() {
+        use sha2::{Digest as _, Sha256};
+
+        let base = tempfile::TempDir::new().expect("create tempdir");
+        // Invalid non-directory staging parent path fails closed (`hot_reload.rs:292-294`).
+        let regular_file = base.path().join("not_a_dir");
+        std::fs::write(&regular_file, b"file").unwrap();
+        assert!(
+            HotReloadController::new(
+                Context::new(),
+                regular_file.join("staging"),
+                HotReloadPolicy::default(),
+            )
+            .is_err()
+        );
+
+        // Truncated Fat Mach-O 32-bit (`0xCAFEBABE`) and 64-bit (`0xCAFEBABF`) headers
+        // fail closed during native object routing (`routing.rs:606-616`).
+        let staging = base.path().join("staging");
+        let controller = HotReloadController::new(
+            Context::new(),
+            &staging,
+            HotReloadPolicy::default(),
+        )
+        .expect("create controller");
+        for (name, magic) in [
+            ("fat32.dylib", [0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00]),
+            ("fat64.dylib", [0xCA, 0xFE, 0xBA, 0xBF, 0x00, 0x00]),
+        ] {
+            let p = base.path().join(name);
+            std::fs::write(&p, magic).unwrap();
+            let err = controller
+                .mount("bad.macho", &p, serde_json::Value::Null, vec![])
+                .await
+                .expect_err("truncated Fat Mach-O must fail closed");
+            assert!(matches!(
+                err,
+                HotReloadError::Routing(ArtifactRoutingError::CAbiLoad { .. })
+            ));
+        }
+
+        // Raw non-bundle -> bundle manifest upgrade rejection (`hot_reload.rs:1669-1675`).
+        let noop_wasm_bytes = wat::parse_str(
+            r#"(module
+                (memory (export "memory") 1)
+                (func (export "cordis_alloc") (param i32) (result i32) (i32.const 64))
+                (func (export "cordis_free") (param i32 i32))
+                (func (export "cordis_plugin_entry") (param i32 i32) (result i32) (i32.const 0))
+            )"#,
+        )
+        .expect("compile noop core wasm");
+        let raw_slot = base.path().join("raw_to_bundle_slot");
+        std::fs::write(&raw_slot, &noop_wasm_bytes).unwrap();
+        let (perm_store, container_root) = standard_permission_store(base.path());
+        let bundle_ctrl = HotReloadController::new(
+            Context::new(),
+            base.path().join("staging_bundle"),
+            HotReloadPolicy::default(),
+        )
+        .expect("bundle controller")
+        .with_permission_store(perm_store, container_root);
+
+        bundle_ctrl
+            .mount("raw.plugin", &raw_slot, serde_json::Value::Null, vec![])
+            .await
+            .expect("mount raw wasm");
+        let wasm_digest = format!("sha256:{:x}", Sha256::digest(&noop_wasm_bytes));
+        let make_manifest = |plugin_id: &str| {
+            serde_json::json!({
+                "bundle_schema": 1,
+                "plugin_id": plugin_id,
+                "version": "1.0.0",
+                "host_compat": ">=0.1.0",
+                "permissions": {
+                    "schema_version": 1,
+                    "defines": [],
+                    "required": [],
+                    "optional": []
+                },
+                "artifacts": [{
+                    "target": "wasm",
+                    "abi": "core-wasm-v1",
+                    "triple": "wasm32-unknown-unknown",
+                    "entry": "plugin.wasm",
+                    "artifact_digest": wasm_digest,
+                    "required_caps": ["cordis.abi.v1"]
+                }]
+            })
+        };
+        std::fs::remove_file(&raw_slot).unwrap();
+        std::fs::create_dir_all(&raw_slot).unwrap();
+        std::fs::write(raw_slot.join("plugin.wasm"), &noop_wasm_bytes).unwrap();
+        std::fs::write(
+            raw_slot.join("cordis.bundle.json"),
+            serde_json::to_string_pretty(&make_manifest("org.example.raw_promoted")).unwrap(),
+        )
+        .unwrap();
+        let promote_err = bundle_ctrl
+            .reload("raw.plugin", None)
+            .await
+            .expect_err("raw->bundle transition must be rejected");
+        assert!(promote_err
+            .to_string()
+            .contains("cannot transition raw non-bundle plugin"));
+
+        // Bundle `plugin_id` mutation & bundle -> non-bundle downgrade rejections (`1650-1686`).
+        let bdir = base.path().join("bundle_mut");
+        std::fs::create_dir_all(&bdir).unwrap();
+        let bwasm = bdir.join("plugin.wasm");
+        std::fs::write(&bwasm, &noop_wasm_bytes).unwrap();
+        let manifest_file = bdir.join("cordis.bundle.json");
+        std::fs::write(
+            &manifest_file,
+            serde_json::to_string_pretty(&make_manifest("org.example.bundle_one")).unwrap(),
+        )
+        .unwrap();
+        bundle_ctrl
+            .mount("org.example.bundle_one", &bdir, serde_json::json!({}), vec![])
+            .await
+            .expect("mount initial bundle");
+
+        std::fs::write(
+            &manifest_file,
+            serde_json::to_string_pretty(&make_manifest("org.example.bundle_two")).unwrap(),
+        )
+        .unwrap();
+        let id_err = bundle_ctrl
+            .reload("org.example.bundle_one", None)
+            .await
+            .expect_err("bundle plugin_id change must be rejected");
+        assert!(id_err.to_string().contains("plugin_id changed"));
+
+        std::fs::remove_file(&manifest_file).unwrap();
+        let downgrade_err = bundle_ctrl
+            .reload("org.example.bundle_one", None)
+            .await
+            .expect_err("bundle->non-bundle downgrade must be rejected");
+        assert!(downgrade_err
+            .to_string()
+            .contains("cannot downgrade bundle plugin"));
+
+        bundle_ctrl.shutdown_all().await.unwrap();
+    }
 }

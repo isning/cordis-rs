@@ -46,7 +46,13 @@ async fn public_error_descriptors_identity_and_containment_match_official() {
         Sha256Digest::of(include_bytes!("../fixtures/scenarios/error-shapes.mjs")).to_hex();
     assert_eq!(official["fixtureSha256"].as_str(), Some(digest.as_str()));
 
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
     let fiber = root
         .spawn(prepared(&executor, "fixture/error-shapes"))

@@ -1,14 +1,16 @@
 //! The experimental foreign-Plugin adapter.
 
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "foreign-core")]
 use cordis_core::__internal::PortableEventRegistrationAttempt;
 use cordis_core::__internal::{
     ForeignContextCapability, RetainedSpawnOutcome, capture_foreign_context, detach_completion,
     foreign_context_fiber_handle, foreign_dispose_claimed, request_foreign_dispose,
     wait_foreign_dispose, wait_foreign_dispose_claimed, wait_foreign_generation_closing,
 };
-pub use cordis_core::__internal::{ForeignMixinError, ForeignMixinRegistration};
-#[cfg(feature = "experimental-foreign")]
+pub use cordis_core::__internal::{
+    ForeignMixinError, ForeignMixinRegistration, RootServiceInitError,
+};
+#[cfg(feature = "foreign-core")]
 use cordis_core::__internal::{
     PortableCapabilityCleanup, PortableCapabilityEndpoint, PortableCapabilityError,
     PortableCapabilityOwned, PortableCapabilityRef, PortableCapabilitySnapshot,
@@ -25,7 +27,7 @@ use cordis_core::service::{
     ExecutorLocalServicePublication, ExecutorLocalServiceRef, ExecutorLocalSetError,
     ExecutorLocalValue, ServiceName, ServicePublication, ServicePublishError,
 };
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "foreign-core")]
 use cordis_core::service::{
     PortableContract, PortableServiceEndpoint, PortableServiceError, PortableServicePublication,
     PortableServiceRef,
@@ -63,16 +65,13 @@ impl ForeignContext {
         &self.capability
     }
 
-    /// Return a `Logger` bound to this foreign Fiber's runtime.
     /// Lazily resolves or initializes a Runtime-scoped root `Service` attached
     /// to this foreign context's Root `Context`.
-    pub(crate) fn root_service_or_init<S: cordis_core::Service>(
+    pub fn root_service_or_init<S: cordis_core::Service>(
         &self,
         init: impl FnOnce() -> Arc<S>,
-    ) -> Result<Arc<S>, cordis_core::service::ServiceLookupError> {
-        self.capability
-            .get_or_init_root_service(init)
-            .map_err(|_| cordis_core::service::ServiceLookupError::Unavailable { service: S::NAME })?
+    ) -> Result<Arc<S>, RootServiceInitError> {
+        self.capability.get_or_init_root_service(init)
     }
 
     /// Returns the scoped logger for this foreign plugin context.
@@ -80,8 +79,18 @@ impl ForeignContext {
         self.capability.logger()
     }
 
+    /// Returns the non-zero opaque token identifying this exact Fiber generation,
+    /// or `None` if the generation is no longer active.
+    #[doc(hidden)]
+    pub fn generation_token(&self) -> Option<u64> {
+        self.capability
+            .enter()
+            .ok()
+            .map(|gen_ctx| gen_ctx.generation_token())
+    }
+
     /// Issue one raw generated portable capability through Core.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     #[doc(hidden)]
     pub fn issue_portable_capability(
         &self,
@@ -93,7 +102,7 @@ impl ForeignContext {
     }
 
     /// Issue one raw generated portable capability with exact adapter cleanup.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     #[doc(hidden)]
     pub fn issue_portable_capability_with_cleanup(
         &self,
@@ -106,7 +115,7 @@ impl ForeignContext {
     }
 
     /// Borrow one exact portable capability for this generation.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     #[doc(hidden)]
     pub fn borrow_portable_capability(
         &self,
@@ -116,7 +125,7 @@ impl ForeignContext {
     }
 
     /// Commit one staged move into this exact executor generation.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     #[doc(hidden)]
     #[allow(
         clippy::result_large_err,
@@ -134,7 +143,7 @@ impl ForeignContext {
     }
 
     /// Observe coherent Runtime capability accounting for acceptance evidence.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     #[doc(hidden)]
     pub fn portable_capability_snapshot(
         &self,
@@ -143,7 +152,7 @@ impl ForeignContext {
     }
 
     /// Await one retained Core stream-waiter checkpoint for this Runtime.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     #[doc(hidden)]
     pub async fn wait_portable_capability_checkpoint(
         &self,
@@ -156,7 +165,7 @@ impl ForeignContext {
     }
 
     /// Publish one generated portable Service endpoint through Core.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     pub fn provide_portable(
         &self,
         name: ServiceName,
@@ -167,7 +176,7 @@ impl ForeignContext {
     }
 
     /// Resolve one exact portable Service occurrence through Core.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     pub fn try_portable(
         &self,
         name: &ServiceName,
@@ -177,7 +186,7 @@ impl ForeignContext {
     }
 
     /// Bind this fresh Context to its executor's semantic execution domain.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     #[doc(hidden)]
     pub fn bind_portable_execution_domain(
         &self,
@@ -187,7 +196,7 @@ impl ForeignContext {
     }
 
     /// Register one generated portable query listener through Core.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     pub fn on_portable_query(
         &self,
         contract: cordis_core::event::PortableEventContract,
@@ -199,7 +208,7 @@ impl ForeignContext {
     }
 
     /// Register one generated portable observer listener through Core.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     pub fn on_portable_observer(
         &self,
         contract: cordis_core::event::PortableEventContract,
@@ -211,7 +220,7 @@ impl ForeignContext {
     }
 
     /// Register one generated portable mapper listener through Core.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     pub fn on_portable_mapper(
         &self,
         contract: cordis_core::event::PortableEventContract,
@@ -223,17 +232,22 @@ impl ForeignContext {
     }
 
     /// Capture the exact generation for a later portable listener registration attempt.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     #[doc(hidden)]
     pub fn portable_event_registration_attempt(
         &self,
     ) -> Result<ForeignPortableEventRegistrationAttempt, ForeignEventRegistrationError> {
-        let gen_ctx = self.capability.enter().map_err(|_| ForeignEventRegistrationError::StaleGeneration)?;
-        Ok(ForeignPortableEventRegistrationAttempt { inner: gen_ctx.portable_event_registration_attempt() })
+        let gen_ctx = self
+            .capability
+            .enter()
+            .map_err(|_| ForeignEventRegistrationError::StaleGeneration)?;
+        Ok(ForeignPortableEventRegistrationAttempt {
+            inner: gen_ctx.portable_event_registration_attempt(),
+        })
     }
 
     /// Register one generated portable Around listener through Core.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     pub fn on_portable_around(
         &self,
         contract: cordis_core::event::PortableEventContract,
@@ -245,7 +259,7 @@ impl ForeignContext {
     }
 
     /// Query one generated portable Event through Core.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     pub async fn query_portable(
         &self,
         contract: cordis_core::event::PortableEventContract,
@@ -262,7 +276,7 @@ impl ForeignContext {
     }
 
     /// Run one generated portable waterfall through Core.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     pub async fn waterfall_portable<F, Fut>(
         &self,
         contract: cordis_core::event::PortableEventContract,
@@ -291,7 +305,7 @@ impl ForeignContext {
 
     /// Begin one portable waterfall whose guest tail is resumed by a later
     /// executor turn on the same generation-owned instance.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     #[doc(hidden)]
     pub fn suspend_portable_waterfall(
         &self,
@@ -363,6 +377,7 @@ impl ForeignContext {
         })
     }
 
+    #[cfg(any(feature = "native-dlopen", feature = "wasm-host", test))]
     pub(crate) fn try_new(context: Context) -> Result<Self, ForeignHandleError> {
         let fiber_handle = foreign_context_fiber_handle(&context);
         let capability =
@@ -491,7 +506,7 @@ impl ForeignContext {
     }
 
     /// Register one runtime-named operation-polymorphic Event listener.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     #[doc(hidden)]
     #[allow(clippy::type_complexity)]
     pub fn on_dynamic_named<E, P, PFut, PErr, A, AFut, AErr>(
@@ -518,7 +533,7 @@ impl ForeignContext {
     }
 
     /// Read one live listener position and its list identity for foreign receiver routing.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     #[doc(hidden)]
     pub fn named_emit_candidate<E: Event>(
         &self,
@@ -532,8 +547,7 @@ impl ForeignContext {
             cordis_core::event::ListenerRegistrationId,
         )>,
         ForeignHandleError,
-    >
-    {
+    > {
         self.capability
             .enter()
             .map_err(|_| ForeignHandleError::StaleGeneration)?
@@ -542,7 +556,7 @@ impl ForeignContext {
     }
 
     /// Test whether one exact listener is still registered for a named Event.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     #[doc(hidden)]
     pub fn named_listener_is_registered<E: Event>(
         &self,
@@ -557,7 +571,7 @@ impl ForeignContext {
     }
 
     /// Deliver a notification in the order selected by foreign receiver routing.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     #[doc(hidden)]
     pub async fn emit_named<E>(
         &self,
@@ -591,7 +605,7 @@ impl ForeignContext {
     }
 
     /// Register one asynchronous cleanup on this captured exact generation.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     #[doc(hidden)]
     pub fn effect<F, Fut, R>(&self, cleanup: F) -> Result<EffectRegistration, ForeignHandleError>
     where
@@ -806,15 +820,6 @@ impl ForeignContext {
             .map_err(|_| ForeignHandleError::StaleGeneration)
     }
 
-    /// Allocate an opaque realm in this foreign Context's Core runtime.
-    #[doc(hidden)]
-    pub fn new_service_realm(&self) -> cordis_core::ServiceRealm {
-        self.capability.enter().expect("active foreign generation").new_service_realm()
-    }
-
-    /// Admit a child and attach it to this generation before returning to the
-    /// guest. Initial settlement belongs to Core and can suspend on guest work.
-    #[doc(hidden)]
     /// Atomically publish multiple lanes (`Native`, `ExecutorLocal`, `Portable`)
     /// under one `ServiceSlot` and `ServiceOccurrenceId`.
     pub(crate) fn provide_multi_lane(
@@ -843,16 +848,16 @@ impl ForeignContext {
         codec_mask: cordis_core::event::WireCodecMask,
         listener: L,
         options: ListenerOptions,
-    ) -> Result<ListenerRegistration, ForeignHandleError>
+    ) -> Result<ListenerRegistration, ForeignEventRegistrationError>
     where
         L: Listener<cordis_core::event::WireEvent>,
     {
         let event = event.into();
         self.capability
             .enter()
-            .map_err(|_| ForeignHandleError::StaleGeneration)?
+            .map_err(|_| ForeignEventRegistrationError::StaleGeneration)?
             .on_wire_with(&event, codec_mask, listener, options)
-            .map_err(|error| ForeignHandleError::Core(error.to_string()))
+            .map_err(ForeignEventRegistrationError::Registration)
     }
 
     /// Register a prefix-matched wire listener directly into Core's prefix bucket.
@@ -862,7 +867,7 @@ impl ForeignContext {
         codec_mask: cordis_core::event::WireCodecMask,
         listener: F,
         options: ListenerOptions,
-    ) -> Result<ListenerRegistration, ForeignHandleError>
+    ) -> Result<ListenerRegistration, ForeignEventRegistrationError>
     where
         F: Fn(cordis_core::Context, &str, cordis_core::event::OpaqueWirePayload) -> Fut
             + Send
@@ -876,9 +881,9 @@ impl ForeignContext {
         let prefix = prefix.into();
         self.capability
             .enter()
-            .map_err(|_| ForeignHandleError::StaleGeneration)?
+            .map_err(|_| ForeignEventRegistrationError::StaleGeneration)?
             .on_wire_prefix_with(&prefix, codec_mask, listener, options)
-            .map_err(|error| ForeignHandleError::Core(error.to_string()))
+            .map_err(ForeignEventRegistrationError::Registration)
     }
 
     /// Dispatch a wire-encoded notification event directly into Core's per-`EventName` mixed bucket.
@@ -939,9 +944,7 @@ impl ForeignContext {
     }
 
     /// Generation-checked `ServiceRealm` allocation via C4's `ForeignContextCapability`.
-    pub fn new_service_realm_checked(
-        &self,
-    ) -> Result<cordis_core::ServiceRealm, ForeignHandleError> {
+    pub fn new_service_realm(&self) -> Result<cordis_core::ServiceRealm, ForeignHandleError> {
         Ok(self
             .capability
             .enter()
@@ -1038,7 +1041,7 @@ impl ForeignContext {
 }
 
 /// One executor-owned suspension of an authoritative Core waterfall.
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "foreign-core")]
 #[doc(hidden)]
 pub struct ForeignPortableWaterfallSuspension {
     generation: ForeignGenerationHandle,
@@ -1051,7 +1054,7 @@ pub struct ForeignPortableWaterfallSuspension {
 }
 
 /// First outcome of a portable waterfall with a guest tail.
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "foreign-core")]
 #[doc(hidden)]
 pub enum ForeignPortableWaterfallProgress {
     /// The Core chain reached its invocation-owned guest tail.
@@ -1130,14 +1133,14 @@ impl Drop for ForeignPortableWaterfallSuspension {
 }
 
 /// One invocation-owned guest-tail request. Consuming it is the only resume path.
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "foreign-core")]
 #[doc(hidden)]
 pub struct ForeignPortableWaterfallTail {
     args: cordis_core::service::ValuePacket,
     suspension: ForeignPortableWaterfallSuspension,
 }
 
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "foreign-core")]
 enum PortableWaterfallTailOutcome {
     Success(cordis_core::service::ValuePacket),
     Failure(cordis_core::event::PortableEventFailure),
@@ -1202,14 +1205,14 @@ impl ForeignPortableWaterfallTail {
     }
 }
 
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "foreign-core")]
 struct ForeignPortableTaskOwner {
     state: Mutex<ForeignPortableTaskState>,
     cancelled: tokio::sync::watch::Sender<bool>,
     done: tokio::sync::watch::Sender<bool>,
 }
 
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "foreign-core")]
 #[derive(Default)]
 struct ForeignPortableTaskState {
     cancelled: bool,
@@ -1218,7 +1221,7 @@ struct ForeignPortableTaskState {
     cleanup: Option<EffectRegistration>,
 }
 
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "foreign-core")]
 impl Default for ForeignPortableTaskOwner {
     fn default() -> Self {
         let (cancelled, _) = tokio::sync::watch::channel(false);
@@ -1231,7 +1234,7 @@ impl Default for ForeignPortableTaskOwner {
     }
 }
 
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "foreign-core")]
 impl ForeignPortableTaskOwner {
     fn install(&self, cleanup: EffectRegistration) {
         let previous = self.state.lock().cleanup.replace(cleanup);
@@ -1314,7 +1317,7 @@ impl ForeignPortableTaskOwner {
 }
 
 /// Failure to suspend or resume one exact-generation portable waterfall.
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "foreign-core")]
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PortableWaterfallSuspensionError {
@@ -1329,281 +1332,17 @@ pub enum PortableWaterfallSuspensionError {
     TailNotRequested,
 }
 
-#[cfg(all(test, feature = "experimental-foreign"))]
-mod portable_waterfall_task_tests {
-    use super::{
-        ForeignContext, ForeignPortableTaskOwner, ForeignPortableWaterfallSuspension,
-        ForeignPortableWaterfallTail, PortableWaterfallSuspensionError,
-    };
-    use cordis_core::Context;
-    use cordis_core::service::{PortableValueNode, ValuePacket};
-    use parking_lot::{Condvar, Mutex};
-    use std::future::pending;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::sync::Barrier;
-
-    struct BlockingTaskDrop {
-        entered: Arc<AtomicBool>,
-        release: Arc<(Mutex<bool>, Condvar)>,
-    }
-
-    impl Drop for BlockingTaskDrop {
-        fn drop(&mut self) {
-            self.entered.store(true, Ordering::SeqCst);
-            let (released, wake) = &*self.release;
-            let mut released = released.lock();
-            while !*released {
-                wake.wait(&mut released);
-            }
-        }
-    }
-
-    fn unit_packet() -> ValuePacket {
-        ValuePacket {
-            root: 0,
-            nodes: vec![PortableValueNode::Unit],
-        }
-    }
-
-    fn install_cleanup(context: &ForeignContext, owner: &Arc<ForeignPortableTaskOwner>) {
-        let cleanup_owner = Arc::clone(owner);
-        let cleanup = context
-            .effect(move || async move { cleanup_owner.cancel_and_wait().await })
-            .unwrap();
-        owner.install(cleanup);
-    }
-
-    async fn start_blocked_supervisor<T: Send + 'static>(
-        owner: &Arc<ForeignPortableTaskOwner>,
-        retained: T,
-        entered: Arc<AtomicBool>,
-        release: Arc<(Mutex<bool>, Condvar)>,
-    ) {
-        let (ready, started) = tokio::sync::oneshot::channel();
-        assert!(owner.start(async move {
-            let _retained = retained;
-            let _blocking_drop = BlockingTaskDrop { entered, release };
-            ready.send(()).unwrap();
-            pending::<()>().await;
-        }));
-        started.await.unwrap();
-    }
-
-    fn release_blocked_supervisor(release: &Arc<(Mutex<bool>, Condvar)>) {
-        let (released, wake) = &**release;
-        *released.lock() = true;
-        wake.notify_all();
-    }
-
-    #[tokio::test]
-    async fn supervisor_panic_still_completes_and_disarms_retirement() {
-        let context = ForeignContext::new(Context::new());
-        let owner = Arc::new(ForeignPortableTaskOwner::default());
-        install_cleanup(&context, &owner);
-        assert!(owner.start(async { panic!("supervisor panic before completion") }));
-
-        tokio::time::timeout(std::time::Duration::from_secs(2), owner.wait())
-            .await
-            .expect("a panicking supervisor must not strand the cleanup barrier");
-        assert!(owner.state.lock().done);
-        assert!(owner.state.lock().cleanup.is_none());
-    }
-
-    #[tokio::test]
-    async fn published_result_does_not_count_as_joined_task_completion() {
-        let owner = Arc::new(ForeignPortableTaskOwner::default());
-        let (published, observed) = tokio::sync::oneshot::channel();
-        let finish = Arc::new(Barrier::new(2));
-        assert!(owner.start({
-            let finish = finish.clone();
-            async move {
-                let _ = published.send(());
-                finish.wait().await;
-            }
-        }));
-        observed.await.unwrap();
-
-        let join = tokio::spawn({
-            let owner = owner.clone();
-            async move { owner.wait().await }
-        });
-        tokio::task::yield_now().await;
-        assert!(
-            !join.is_finished(),
-            "result publication must not release ownership"
-        );
-        finish.wait().await;
-        join.await.unwrap();
-        assert!(owner.state.lock().done);
-    }
-
-    #[tokio::test]
-    async fn cancelling_one_completion_waiter_does_not_abandon_framework_owned_work() {
-        let owner = Arc::new(ForeignPortableTaskOwner::default());
-        let (published, observed) = tokio::sync::oneshot::channel();
-        let finish = Arc::new(Barrier::new(2));
-        assert!(owner.start({
-            let finish = finish.clone();
-            async move {
-                let _ = published.send(());
-                finish.wait().await;
-            }
-        }));
-        observed.await.unwrap();
-
-        let abandoned_waiter = tokio::spawn({
-            let owner = owner.clone();
-            async move { owner.wait().await }
-        });
-        tokio::task::yield_now().await;
-        abandoned_waiter.abort();
-        assert!(abandoned_waiter.await.unwrap_err().is_cancelled());
-
-        let replacement_waiter = tokio::spawn({
-            let owner = owner.clone();
-            async move { owner.wait().await }
-        });
-        tokio::task::yield_now().await;
-        assert!(
-            !replacement_waiter.is_finished(),
-            "caller cancellation must not detach framework-owned work"
-        );
-        finish.wait().await;
-        replacement_waiter.await.unwrap();
-        assert!(owner.state.lock().done);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn closed_tail_request_waits_for_framework_completion_before_returning() {
-        let context = ForeignContext::new(Context::new());
-        let owner = Arc::new(ForeignPortableTaskOwner::default());
-        install_cleanup(&context, &owner);
-        let (tail_request, tail_request_rx) = tokio::sync::oneshot::channel();
-        drop(tail_request);
-        let (tail_result, _tail_result_rx) = tokio::sync::oneshot::channel();
-        let (final_result, final_result_rx) = tokio::sync::oneshot::channel();
-        let entered = Arc::new(AtomicBool::new(false));
-        let release = Arc::new((Mutex::new(false), Condvar::new()));
-        assert!(owner.start({
-            let entered = Arc::clone(&entered);
-            let release = Arc::clone(&release);
-            async move {
-                let _blocking_drop = BlockingTaskDrop { entered, release };
-                // Closing only the tail does not cancel Core. Model a
-                // short-circuiting listener publishing its authoritative result.
-                final_result.send(Ok(unit_packet())).unwrap();
-            }
-        }));
-        let suspension = ForeignPortableWaterfallSuspension {
-            generation: context.generation_handle(),
-            tail_request: Some(tail_request_rx),
-            tail_result: Some(tail_result),
-            final_result: final_result_rx,
-            owner: Arc::clone(&owner),
-        };
-
-        let caller = tokio::spawn(suspension.suspend());
-        while !entered.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
-        let finished_before_release = caller.is_finished();
-        release_blocked_supervisor(&release);
-        assert!(
-            !finished_before_release,
-            "closed tail request returned before framework completion"
-        );
-        let error = match caller.await.unwrap() {
-            Ok(_) => panic!("closed tail request unexpectedly produced a tail"),
-            Err(error) => error,
-        };
-        assert!(matches!(
-            error,
-            PortableWaterfallSuspensionError::TailNotRequested
-        ));
-        assert!(owner.state.lock().done);
-        assert!(owner.state.lock().cleanup.is_none());
-        context.validate().unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn failed_tail_send_waits_for_framework_completion_before_returning() {
-        let context = ForeignContext::new(Context::new());
-        let owner = Arc::new(ForeignPortableTaskOwner::default());
-        install_cleanup(&context, &owner);
-        let (_tail_request, tail_request_rx) = tokio::sync::oneshot::channel();
-        let (tail_result, tail_result_rx) = tokio::sync::oneshot::channel();
-        drop(tail_result_rx);
-        let (final_result, final_result_rx) = tokio::sync::oneshot::channel();
-        let entered = Arc::new(AtomicBool::new(false));
-        let release = Arc::new((Mutex::new(false), Condvar::new()));
-        start_blocked_supervisor(
-            &owner,
-            final_result,
-            Arc::clone(&entered),
-            Arc::clone(&release),
-        )
-        .await;
-        let suspension = ForeignPortableWaterfallSuspension {
-            generation: context.generation_handle(),
-            tail_request: Some(tail_request_rx),
-            tail_result: Some(tail_result),
-            final_result: final_result_rx,
-            owner: Arc::clone(&owner),
-        };
-        let tail = ForeignPortableWaterfallTail {
-            args: unit_packet(),
-            suspension,
-        };
-
-        let caller = tokio::spawn(tail.resume(Ok(unit_packet())));
-        while !entered.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            !caller.is_finished(),
-            "failed tail send returned before framework completion"
-        );
-        release_blocked_supervisor(&release);
-        let error = caller.await.unwrap().unwrap_err();
-        assert!(matches!(
-            error,
-            PortableWaterfallSuspensionError::TailNotRequested
-        ));
-        assert!(owner.state.lock().done);
-        assert!(owner.state.lock().cleanup.is_none());
-        context.validate().unwrap();
-    }
-
-    #[tokio::test]
-    async fn cancellation_publish_between_state_check_and_await_is_observed() {
-        let owner = ForeignPortableTaskOwner::default();
-        let mut cancellation = owner.cancelled.subscribe();
-        assert!(!*cancellation.borrow_and_update());
-        owner.cancel();
-        cancellation.changed().await.unwrap();
-        assert!(*cancellation.borrow_and_update());
-    }
-
-    #[tokio::test]
-    async fn completion_publish_between_state_check_and_await_is_observed() {
-        let owner = ForeignPortableTaskOwner::default();
-        let mut completion = owner.done.subscribe();
-        assert!(!*completion.borrow_and_update());
-        owner.done.send_replace(true);
-        completion.changed().await.unwrap();
-        assert!(*completion.borrow_and_update());
-    }
-}
+#[cfg(test)]
+mod tests;
 
 /// Captured exact-generation snapshot for one portable Event registration attempt.
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "foreign-core")]
 #[doc(hidden)]
 pub struct ForeignPortableEventRegistrationAttempt {
     inner: PortableEventRegistrationAttempt,
 }
 
-#[cfg(feature = "experimental-foreign")]
+#[cfg(feature = "foreign-core")]
 impl ForeignPortableEventRegistrationAttempt {
     /// Attempt one query-listener commit against the captured generation.
     #[doc(hidden)]
@@ -1830,10 +1569,6 @@ impl std::fmt::Display for ForeignHandleError {
 
 impl Error for ForeignHandleError {}
 
-/// Compatibility name for failures returned by semantic foreign Context
-/// operations.
-pub type ForeignContextError = ForeignHandleError;
-
 /// Structured failure from a portable Event operation.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -1950,7 +1685,7 @@ pub trait PluginExecutor: Send + Sync + 'static {
     ) -> ExecutorFuture<'a, Result<Self::Instance, Self::Error>>;
 
     /// Shared retirement authority cloned by every definition for this domain.
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     fn runtime_domain(&self) -> Option<cordis_core::RuntimeDomainShutdown> {
         None
     }
@@ -2042,7 +1777,7 @@ impl<E: PluginExecutor> Plugin for ForeignPlugin<E> {
         self.inject.clone()
     }
 
-    #[cfg(feature = "experimental-foreign")]
+    #[cfg(feature = "foreign-core")]
     fn runtime_domain_shutdown(&self) -> Option<cordis_core::RuntimeDomainShutdown> {
         self.executor.runtime_domain()
     }
@@ -2069,9 +1804,7 @@ impl<E: PluginExecutor> Plugin for ForeignPlugin<E> {
                 .instantiate(definition)
                 .await
                 .map_err(ForeignPluginError::Instantiate)?;
-            // Held across `.await` during foreign instance activation and cleanup.
-            #[allow(clippy::disallowed_types)]
-            let slot = Arc::new(tokio::sync::Mutex::new(Some(instance)));
+            let slot = Arc::new(crate::AsyncSlotMutex::new(Some(instance)));
             // Acquire the exclusive activation guard BEFORE registering the
             // Core cleanup effect so cancellation or panic during `activate`
             // releases `guard` automatically and leaves `Some(instance)` intact
@@ -2135,9 +1868,7 @@ struct LazyDomainState<D> {
 ///
 /// Zero runtime domains are started until the first [`DomainLease`] is acquired.
 pub struct LazyRuntimeDomain<D: RuntimeDomain> {
-    // Held across `.await` while starting the lazy runtime domain once.
-    #[allow(clippy::disallowed_types)]
-    state: Arc<tokio::sync::Mutex<LazyDomainState<D>>>,
+    state: Arc<crate::AsyncSlotMutex<LazyDomainState<D>>>,
     started: Arc<std::sync::atomic::AtomicBool>,
     leases: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -2151,10 +1882,9 @@ impl<D: RuntimeDomain> Default for LazyRuntimeDomain<D> {
 impl<D: RuntimeDomain> LazyRuntimeDomain<D> {
     /// Create an unstarted lazy runtime domain container.
     #[must_use]
-    #[allow(clippy::disallowed_types)]
     pub fn new() -> Self {
         Self {
-            state: Arc::new(tokio::sync::Mutex::new(LazyDomainState { domain: None })),
+            state: Arc::new(crate::AsyncSlotMutex::new(LazyDomainState { domain: None })),
             started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             leases: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }

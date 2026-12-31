@@ -9,11 +9,11 @@ use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use cordis_plugin_abi::bytes::AbiBytes;
 use cordis_plugin_abi::c_abi_v1::{
     LISTENER_FLAG_GLOBAL, ROLE_AROUND, ROLE_MAPPER, ROLE_OBSERVER, ROLE_RESPONDER,
 };
 use cordis_plugin_abi::stabby_v1::stabby::option::Option as StabbyOption;
-use cordis_plugin_abi::bytes::AbiBytes;
 use cordis_plugin_abi::stabby_v1::{AbiAroundNext, AbiEnvelope, AbiFuture, AbiOwnedPtr, AbiStr};
 use cordis_plugin_abi::v1::{AbiError, AbiOutcome, CodecMask, WireCodec};
 use cordis_plugin_sdk::prelude::*;
@@ -153,10 +153,9 @@ impl Calculator for CalcImpl {
     }
 }
 
-fn append_line(path: &str, line: &str) {
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{line}");
-    }
+fn append_line(path: &str, line: &str) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{line}")
 }
 
 struct ObserverState {
@@ -179,8 +178,10 @@ extern "C" fn stabby_observer_cb(
             Ok(v) => v,
             Err(e) => return AbiOutcome::Err(AbiError::invalid_arg(e.to_string())),
         };
-        if let Some(path) = &log_path {
-            append_line(path, &format!("obs:{tag}:{}", msg.text));
+        if let Some(path) = &log_path
+            && let Err(e) = append_line(path, &format!("obs:{tag}:{}", msg.text))
+        {
+            return AbiOutcome::Err(AbiError::internal(e.to_string()));
         }
         AbiOutcome::Ok(StabbyOption::None())
     })
@@ -206,7 +207,10 @@ extern "C" fn stabby_responder_cb(
         };
         if msg.text.starts_with("ping:") {
             let reply = format!("pong:{tag}:{}", msg.text);
-            let encoded = serde_json::to_vec(&reply).unwrap_or_default();
+            let encoded = match serde_json::to_vec(&reply) {
+                Ok(v) => v,
+                Err(e) => return AbiOutcome::Err(AbiError::internal(e.to_string())),
+            };
             AbiOutcome::Ok(StabbyOption::Some(AbiEnvelope::new(
                 WireCodec::Json,
                 AbiBytes::from_vec(encoded),
@@ -232,7 +236,10 @@ extern "C" fn stabby_mapper_cb(
             Err(e) => return AbiOutcome::Err(AbiError::invalid_arg(e.to_string())),
         };
         let mapped = format!("[map:{tag}]{text}");
-        let encoded = serde_json::to_vec(&mapped).unwrap_or_default();
+        let encoded = match serde_json::to_vec(&mapped) {
+            Ok(v) => v,
+            Err(e) => return AbiOutcome::Err(AbiError::internal(e.to_string())),
+        };
         AbiOutcome::Ok(StabbyOption::Some(AbiEnvelope::new(
             WireCodec::Json,
             AbiBytes::from_vec(encoded),
@@ -259,7 +266,10 @@ extern "C" fn stabby_around_cb(
             Err(e) => return AbiOutcome::Err(AbiError::invalid_arg(e.to_string())),
         };
         let wrapped = format!("around<{tag}>({inner})");
-        let encoded = serde_json::to_vec(&wrapped).unwrap_or_default();
+        let encoded = match serde_json::to_vec(&wrapped) {
+            Ok(v) => v,
+            Err(e) => return AbiOutcome::Err(AbiError::internal(e.to_string())),
+        };
         AbiOutcome::Ok(StabbyOption::Some(AbiEnvelope::new(
             WireCodec::Json,
             AbiBytes::from_vec(encoded),
@@ -363,57 +373,65 @@ pub async fn run_provider(ctx: Context, cfg: ProviderCfg) -> PluginResult {
                 .ops()
                 .register_event(
                     core_ctx,
-                    InteropNotify::NAME,
-                    ROLE_OBSERVER,
-                    flags,
-                    json_mask,
-                    AbiOwnedPtr::new(ObserverState {
-                        tag: cfg.tag.clone(),
-                        log_path: cfg.log_path.clone(),
-                    }),
-                    stabby_observer_cb,
+                    cordis_plugin_abi::core_bridge::RegisterEventRequest {
+                        event_name: InteropNotify::NAME,
+                        role: ROLE_OBSERVER,
+                        flags,
+                        codec_mask: json_mask,
+                        state: AbiOwnedPtr::new(ObserverState {
+                            tag: cfg.tag.clone(),
+                            log_path: cfg.log_path.clone(),
+                        }),
+                        callback: stabby_observer_cb,
+                    },
                 )
                 .map_err(PluginError::from)?;
             bridge
                 .ops()
                 .register_event(
                     core_ctx,
-                    InteropQuery::NAME,
-                    ROLE_RESPONDER,
-                    flags,
-                    json_mask,
-                    AbiOwnedPtr::new(TagState {
-                        tag: cfg.tag.clone(),
-                    }),
-                    stabby_responder_cb,
+                    cordis_plugin_abi::core_bridge::RegisterEventRequest {
+                        event_name: InteropQuery::NAME,
+                        role: ROLE_RESPONDER,
+                        flags,
+                        codec_mask: json_mask,
+                        state: AbiOwnedPtr::new(TagState {
+                            tag: cfg.tag.clone(),
+                        }),
+                        callback: stabby_responder_cb,
+                    },
                 )
                 .map_err(PluginError::from)?;
             bridge
                 .ops()
                 .register_event(
                     core_ctx,
-                    InteropPipeline::NAME,
-                    ROLE_MAPPER,
-                    flags,
-                    json_mask,
-                    AbiOwnedPtr::new(TagState {
-                        tag: cfg.tag.clone(),
-                    }),
-                    stabby_mapper_cb,
+                    cordis_plugin_abi::core_bridge::RegisterEventRequest {
+                        event_name: InteropPipeline::NAME,
+                        role: ROLE_MAPPER,
+                        flags,
+                        codec_mask: json_mask,
+                        state: AbiOwnedPtr::new(TagState {
+                            tag: cfg.tag.clone(),
+                        }),
+                        callback: stabby_mapper_cb,
+                    },
                 )
                 .map_err(PluginError::from)?;
             bridge
                 .ops()
                 .register_event(
                     core_ctx,
-                    InteropPipeline::NAME,
-                    ROLE_AROUND,
-                    flags,
-                    json_mask,
-                    AbiOwnedPtr::new(TagState {
-                        tag: cfg.tag.clone(),
-                    }),
-                    stabby_around_cb,
+                    cordis_plugin_abi::core_bridge::RegisterEventRequest {
+                        event_name: InteropPipeline::NAME,
+                        role: ROLE_AROUND,
+                        flags,
+                        codec_mask: json_mask,
+                        state: AbiOwnedPtr::new(TagState {
+                            tag: cfg.tag.clone(),
+                        }),
+                        callback: stabby_around_cb,
+                    },
                 )
                 .map_err(PluginError::from)?;
             return Ok(());
@@ -430,9 +448,10 @@ pub async fn run_provider(ctx: Context, cfg: ProviderCfg) -> PluginResult {
         ctx.on_with::<InteropNotify, _>(
             cordis_plugin_sdk::event::observer_sync(move |_ctx, msg: InteropMsg| {
                 if let Some(path) = &obs_log {
-                    append_line(path, &format!("obs:{obs_tag}:{}", msg.text));
+                    append_line(path, &format!("obs:{obs_tag}:{}", msg.text))
+                        .map_err(|e| PluginError::new(e.to_string()))?;
                 }
-                Ok::<(), std::convert::Infallible>(())
+                Ok::<(), PluginError>(())
             }),
             opts,
         )?;
@@ -462,13 +481,15 @@ pub async fn run_provider(ctx: Context, cfg: ProviderCfg) -> PluginResult {
 
         let around_tag = cfg.tag.clone();
         ctx.on_with::<InteropPipeline, _>(
-            cordis_plugin_sdk::event::around(move |_ctx, text: String, next: cordis_plugin_sdk::event::Next<InteropPipeline>| {
-                let around_tag = around_tag.clone();
-                async move {
-                    let inner = next.call(text).await?;
-                    Ok::<String, PluginError>(format!("around<{around_tag}>({inner})"))
-                }
-            }),
+            cordis_plugin_sdk::event::around(
+                move |_ctx, text: String, next: cordis_plugin_sdk::event::Next<InteropPipeline>| {
+                    let around_tag = around_tag.clone();
+                    async move {
+                        let inner = next.call(text).await?;
+                        Ok::<String, PluginError>(format!("around<{around_tag}>({inner})"))
+                    }
+                },
+            ),
             opts,
         )?;
     }
@@ -499,21 +520,57 @@ pub async fn run_consumer(ctx: Context, cfg: ConsumerCfg) -> PluginResult {
         .await?;
 
     let (query_answer, pipeline_output) = if let Some(host) = ctx.stabby_host_context() {
-        let vt = unsafe { &*host.vtable() };
+        struct ScopeHandleGuard<'a> {
+            host: &'a cordis_plugin_abi::stabby_v1::AbiHostContext,
+            handle: Option<u64>,
+        }
+        impl Drop for ScopeHandleGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.handle.take() {
+                    let vt = unsafe { &*self.host.vtable() };
+                    (vt.drop_handle)(
+                        self.host.host_data(),
+                        cordis_plugin_abi::stabby_v1::AbiHandleKind::Scope,
+                        id,
+                    );
+                }
+            }
+        }
+        let mut scope_guard = ScopeHandleGuard { host, handle: None };
+        let target_scope = if cfg.scoped_events {
+            let scope_out = {
+                let vt = unsafe { &*host.vtable() };
+                (vt.scope)(host.host_data())
+            };
+            match scope_out {
+                AbiOutcome::Ok(id) => {
+                    scope_guard.handle = Some(id);
+                    StabbyOption::Some(id)
+                }
+                AbiOutcome::Err(e) => return Err(PluginError::from(e)),
+                AbiOutcome::Panicked(d) => {
+                    return Err(PluginError::with_code("panic", d.as_str()));
+                }
+            }
+        } else {
+            StabbyOption::None()
+        };
         let notify_bytes = serde_json::to_vec(&InteropMsg {
             text: "hello".to_owned(),
         })
         .map_err(|e| PluginError::with_code("encode", e.to_string()))?;
-        match (vt.emit_event)(
-            host.host_data(),
-            AbiStr::from(InteropNotify::NAME),
-            cfg.scoped_events,
-            WireCodec::Json,
-            AbiBytes::from_vec(notify_bytes),
-            StabbyOption::None(),
-        )
-        .await
-        {
+        let emit_fut = {
+            let vt = unsafe { &*host.vtable() };
+            (vt.emit_event)(
+                host.host_data(),
+                AbiStr::from(InteropNotify::NAME),
+                target_scope.clone(),
+                WireCodec::Json,
+                AbiBytes::from_vec(notify_bytes),
+                StabbyOption::None(),
+            )
+        };
+        match emit_fut.await {
             AbiOutcome::Ok(()) => {}
             AbiOutcome::Err(e) => return Err(PluginError::from(e)),
             AbiOutcome::Panicked(d) => {
@@ -525,16 +582,18 @@ pub async fn run_consumer(ctx: Context, cfg: ConsumerCfg) -> PluginResult {
             text: "ping:42".to_owned(),
         })
         .map_err(|e| PluginError::with_code("encode", e.to_string()))?;
-        let query_answer = match (vt.query_event)(
-            host.host_data(),
-            AbiStr::from(InteropQuery::NAME),
-            cfg.scoped_events,
-            WireCodec::Json,
-            AbiBytes::from_vec(query_bytes),
-            StabbyOption::None(),
-        )
-        .await
-        {
+        let query_fut = {
+            let vt = unsafe { &*host.vtable() };
+            (vt.query_event)(
+                host.host_data(),
+                AbiStr::from(InteropQuery::NAME),
+                target_scope.clone(),
+                WireCodec::Json,
+                AbiBytes::from_vec(query_bytes),
+                StabbyOption::None(),
+            )
+        };
+        let query_answer = match query_fut.await {
             AbiOutcome::Ok(opt) => match Option::<AbiEnvelope>::from(opt) {
                 Some(env) => {
                     let ans: String = serde_json::from_slice(env.payload.as_slice())
@@ -551,16 +610,18 @@ pub async fn run_consumer(ctx: Context, cfg: ConsumerCfg) -> PluginResult {
 
         let pipe_bytes = serde_json::to_vec(&"body".to_owned())
             .map_err(|e| PluginError::with_code("encode", e.to_string()))?;
-        let pipeline_output = match (vt.waterfall_event)(
-            host.host_data(),
-            AbiStr::from(InteropPipeline::NAME),
-            cfg.scoped_events,
-            WireCodec::Json,
-            AbiBytes::from_vec(pipe_bytes),
-            StabbyOption::None(),
-        )
-        .await
-        {
+        let pipe_fut = {
+            let vt = unsafe { &*host.vtable() };
+            (vt.waterfall_event)(
+                host.host_data(),
+                AbiStr::from(InteropPipeline::NAME),
+                target_scope,
+                WireCodec::Json,
+                AbiBytes::from_vec(pipe_bytes),
+                StabbyOption::None(),
+            )
+        };
+        let pipeline_output = match pipe_fut.await {
             AbiOutcome::Ok(env) => serde_json::from_slice::<String>(env.payload.as_slice())
                 .map_err(|e| PluginError::with_code("decode", e.to_string()))?,
             AbiOutcome::Err(e) => return Err(PluginError::from(e)),
@@ -568,6 +629,7 @@ pub async fn run_consumer(ctx: Context, cfg: ConsumerCfg) -> PluginResult {
                 return Err(PluginError::with_code("panic", d.as_str()));
             }
         };
+        drop(scope_guard);
         (query_answer, pipeline_output)
     } else {
         #[cfg(feature = "host-static")]
@@ -576,6 +638,11 @@ pub async fn run_consumer(ctx: Context, cfg: ConsumerCfg) -> PluginResult {
                 && let Ok(bridge) =
                     core_ctx.try_service::<cordis_plugin_abi::core_bridge::NativeBridgeService>()
             {
+                let core_routing = if cfg.scoped_events {
+                    cordis_core::event::Routing::Scoped(core_ctx.scope())
+                } else {
+                    cordis_core::event::Routing::Unscoped
+                };
                 let notify_bytes = serde_json::to_vec(&InteropMsg {
                     text: "hello".to_owned(),
                 })
@@ -585,7 +652,7 @@ pub async fn run_consumer(ctx: Context, cfg: ConsumerCfg) -> PluginResult {
                     .emit_event(
                         core_ctx,
                         InteropNotify::NAME,
-                        cfg.scoped_events,
+                        core_routing.clone(),
                         WireCodec::Json,
                         AbiBytes::from_vec(notify_bytes),
                         None,
@@ -608,7 +675,7 @@ pub async fn run_consumer(ctx: Context, cfg: ConsumerCfg) -> PluginResult {
                     .query_event(
                         core_ctx,
                         InteropQuery::NAME,
-                        cfg.scoped_events,
+                        core_routing.clone(),
                         WireCodec::Json,
                         AbiBytes::from_vec(query_bytes),
                         None,
@@ -636,7 +703,7 @@ pub async fn run_consumer(ctx: Context, cfg: ConsumerCfg) -> PluginResult {
                     .waterfall_event(
                         core_ctx,
                         InteropPipeline::NAME,
-                        cfg.scoped_events,
+                        core_routing,
                         WireCodec::Json,
                         AbiBytes::from_vec(pipe_bytes),
                         None,
@@ -652,41 +719,41 @@ pub async fn run_consumer(ctx: Context, cfg: ConsumerCfg) -> PluginResult {
                 };
                 (query_answer, pipeline_output)
             } else {
-            let routing = if cfg.scoped_events {
-                Routing::Scoped(ctx.scope()?)
-            } else {
-                Routing::Unscoped
-            };
+                let routing = if cfg.scoped_events {
+                    Routing::Scoped(ctx.scope()?)
+                } else {
+                    Routing::Unscoped
+                };
 
-            ctx.emit::<InteropNotify>(
-                routing.clone(),
-                InteropMsg {
-                    text: "hello".to_owned(),
-                },
-            )
-            .await?;
-
-            let query_answer = match ctx
-                .query::<InteropQuery>(
+                ctx.emit::<InteropNotify>(
                     routing.clone(),
                     InteropMsg {
-                        text: "ping:42".to_owned(),
+                        text: "hello".to_owned(),
                     },
                 )
-                .await?
-            {
-                QueryOutcome::Answer(ans) => Some(ans),
-                QueryOutcome::Miss => None,
-            };
-
-            let pipeline_output = ctx
-                .waterfall::<InteropPipeline, _, _, std::convert::Infallible>(
-                    routing,
-                    "body".to_owned(),
-                    |val| async move { Ok(val) },
-                )
                 .await?;
-            (query_answer, pipeline_output)
+
+                let query_answer = match ctx
+                    .query::<InteropQuery>(
+                        routing.clone(),
+                        InteropMsg {
+                            text: "ping:42".to_owned(),
+                        },
+                    )
+                    .await?
+                {
+                    QueryOutcome::Answer(ans) => Some(ans),
+                    QueryOutcome::Miss => None,
+                };
+
+                let pipeline_output = ctx
+                    .waterfall::<InteropPipeline, _, _, std::convert::Infallible>(
+                        routing,
+                        "body".to_owned(),
+                        |val| async move { Ok(val) },
+                    )
+                    .await?;
+                (query_answer, pipeline_output)
             }
         }
         #[cfg(not(feature = "host-static"))]

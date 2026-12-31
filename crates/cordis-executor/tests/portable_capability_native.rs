@@ -38,7 +38,8 @@ impl cordis_core::service::PortableServiceEndpoint for RejectOnceEndpoint {
             Err(PortableServiceFailure {
                 code: "destination-refused".into(),
                 message: "retry".into(),
-                receipt: None, status: None,
+                receipt: None,
+                status: None,
             })
         } else {
             let calls = self.calls.clone();
@@ -397,12 +398,20 @@ async fn destination_refusal_returns_intact_envelope_for_retry() {
     let contract =
         PortableContract::new("cordis.test", "service", "reject-once", "1.0.0", [92; 32]).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
-    assert!(contexts[1].bind_portable_execution_domain(
-        cordis_core::__internal::PortableExecutionDomain::reentrant()
-    ).is_ok());
-    assert!(contexts[2].bind_portable_execution_domain(
-        cordis_core::__internal::PortableExecutionDomain::reentrant()
-    ).is_ok());
+    assert!(
+        contexts[1]
+            .bind_portable_execution_domain(
+                cordis_core::__internal::PortableExecutionDomain::reentrant()
+            )
+            .is_ok()
+    );
+    assert!(
+        contexts[2]
+            .bind_portable_execution_domain(
+                cordis_core::__internal::PortableExecutionDomain::reentrant()
+            )
+            .is_ok()
+    );
     let _publication = contexts[1]
         .provide_portable(
             name.clone(),
@@ -712,7 +721,11 @@ async fn stale_provider_wins_over_same_domain_reentry_during_release() {
     }
     let contexts = captures.0.lock().clone();
     let domain = cordis_core::__internal::PortableExecutionDomain::serialized();
-    assert!(contexts[0].bind_portable_execution_domain(domain.clone()).is_ok());
+    assert!(
+        contexts[0]
+            .bind_portable_execution_domain(domain.clone())
+            .is_ok()
+    );
     assert!(contexts[1].bind_portable_execution_domain(domain).is_ok());
     let calls = Arc::new(AtomicUsize::new(0));
     let endpoint_calls = calls.clone();
@@ -1502,97 +1515,10 @@ async fn started_operation_await_cancel_drop_and_restart_share_core_terminal_tru
     fibers[1].dispose().await.unwrap();
 }
 
-#[tokio::test]
-async fn generated_envelope_carries_multiple_move_only_claims_outside_the_value_graph() {
-    let root = Context::new();
-    let captures = Arc::new(Captures::default());
-    let plugin = ForeignPlugin::new("provider", Arc::new(Executor(captures.clone())));
-    let input = Plugin::prepare(&plugin, ()).unwrap();
-    let provider = root
-        .spawn(PreparedPlugin::from_input(plugin, input))
-        .await
-        .unwrap();
-    let context = captures.0.lock()[0].clone();
-    let first = context
-        .issue_native_capability::<Counter, _, _>(|value| async move { Ok(value) })
-        .unwrap();
-    let second = context
-        .issue_native_capability::<Counter, _, _>(|value| async move { Ok(value) })
-        .unwrap();
-    let first_id = first.occurrence();
-    let second_id = second.occurrence();
-    let envelope = first
-        .into_envelope(packet(7))
-        .unwrap()
-        .attach(second)
-        .unwrap();
-    let (value, claims) = envelope.take_all(2).unwrap();
-    assert_eq!(value, packet(7));
-    assert_eq!(claims.len(), 2);
-    assert_eq!(claims[0].occurrence(), first_id);
-    assert_eq!(claims[1].occurrence(), second_id);
-    for claim in claims {
-        claim.release().await.unwrap();
-    }
-    assert_eq!(
-        context.portable_capability_snapshot().unwrap(),
-        Default::default()
-    );
-    provider.dispose().await.unwrap();
-}
-
-#[tokio::test]
-async fn generated_envelope_count_failure_returns_every_claim_for_exact_release() {
-    let root = Context::new();
-    let captures = Arc::new(Captures::default());
-    let plugin = ForeignPlugin::new("provider", Arc::new(Executor(captures.clone())));
-    let input = Plugin::prepare(&plugin, ()).unwrap();
-    let provider = root
-        .spawn(PreparedPlugin::from_input(plugin, input))
-        .await
-        .unwrap();
-    let context = captures.0.lock()[0].clone();
-    let first = context
-        .issue_native_capability::<Counter, _, _>(|value| async move { Ok(value) })
-        .unwrap();
-    let second = context
-        .issue_native_capability::<Counter, _, _>(|value| async move { Ok(value) })
-        .unwrap();
-    let ids = [first.occurrence(), second.occurrence()];
-    let envelope = first
-        .into_envelope(packet(8))
-        .unwrap()
-        .attach(second)
-        .unwrap();
-    let failure = match envelope.take_all(1) {
-        Ok(_) => panic!("generated count mismatch must be refused"),
-        Err(failure) => failure,
-    };
-    assert!(matches!(
-        failure.error(),
-        NativePortableCapabilityError::Core(
-            cordis_core::__internal::PortableCapabilityError::MissingOwnedClaim
-        )
-    ));
-    let (_, envelope) = failure.into_parts();
-    let (value, claims) = envelope.take_all(2).unwrap();
-    assert_eq!(value, packet(8));
-    assert_eq!(
-        claims
-            .iter()
-            .map(|claim| claim.occurrence())
-            .collect::<Vec<_>>(),
-        ids
-    );
-    for claim in claims {
-        claim.release().await.unwrap();
-    }
-    assert_eq!(
-        context.portable_capability_snapshot().unwrap(),
-        Default::default()
-    );
-    provider.dispose().await.unwrap();
-}
+#[path = "portable_capability_native_parts/generated_envelope_claims.rs"]
+mod generated_envelope_claims;
+#[path = "../../../tests/support/harness.rs"]
+mod harness;
 
 #[tokio::test]
 async fn t111_retained_host_issue_refuses_after_restart_and_disposal() {

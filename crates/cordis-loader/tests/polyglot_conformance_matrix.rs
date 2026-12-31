@@ -1,8 +1,6 @@
-//! Ticket 11 unified `cordis-loader` polyglot artifact routing & cross-lane
-//! conformance matrix integration tests.
+//! Unified `cordis-loader` polyglot artifact routing & conformance matrix.
 #![cfg(feature = "polyglot-routing")]
 #![allow(missing_docs)]
-
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,9 +11,8 @@ use std::time::{Duration, Instant};
 use cordis_core::service::{PortableContract, ServiceName};
 use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
 use cordis_executor::{
-    CAbiUnloadPolicy, CodecId, CodecRequest, CodecResponse, CodecSet, ForeignContext,
-    ForeignInstance, ForeignPlugin, PluginExecutor, StabbyUnloadPolicy, bind_codec_service,
-    provide_codec_service,
+    CodecId, CodecRequest, CodecResponse, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin,
+    NativeUnloadPolicy, PluginExecutor, bind_codec_service, provide_codec_service,
 };
 use cordis_loader::outcome::EntryOutcome;
 use cordis_loader::plan::{InjectEntry, IsolateEntry, LoadPlanBuilder, PluginEntry, RealmPolicy};
@@ -36,14 +33,15 @@ struct EchoProviderInst {
 
 impl ForeignInstance for EchoProviderInst {
     type Error = Infallible;
-
     fn activate<'a>(
         &'a mut self,
         context: ForeignContext,
     ) -> cordis_executor::ExecutorFuture<'a, Result<(), Self::Error>> {
-        context.bind_portable_execution_domain(
-            cordis_core::__internal::PortableExecutionDomain::reentrant(),
-        ).unwrap();
+        context
+            .bind_portable_execution_domain(
+                cordis_core::__internal::PortableExecutionDomain::reentrant(),
+            )
+            .unwrap();
         let contract = PortableContract::new(
             "cordis.portable",
             "codec-v1",
@@ -58,6 +56,7 @@ impl ForeignInstance for EchoProviderInst {
             ServiceName::new(self.service.clone()),
             contract,
             CodecSet::polyglot_default(),
+            None,
             move |req: CodecRequest| {
                 let calls = Arc::clone(&calls);
                 Box::pin(async move {
@@ -73,7 +72,6 @@ impl ForeignInstance for EchoProviderInst {
         self.retained.lock().push(Box::new(pub_guard));
         Box::pin(async { Ok(()) })
     }
-
     fn close(self) -> cordis_executor::ExecutorFuture<'static, Result<(), Self::Error>> {
         Box::pin(async move {
             self.retained.lock().clear();
@@ -87,11 +85,9 @@ impl PluginExecutor for EchoProviderExec {
     type Definition = ();
     type Instance = EchoProviderInst;
     type Error = Infallible;
-
     fn prepare(&self, _: ()) -> Result<(), Self::Error> {
         Ok(())
     }
-
     fn instantiate<'a>(
         &'a self,
         _: (),
@@ -120,14 +116,15 @@ struct RustMathInst {
 
 impl ForeignInstance for RustMathInst {
     type Error = Infallible;
-
     fn activate<'a>(
         &'a mut self,
         context: ForeignContext,
     ) -> cordis_executor::ExecutorFuture<'a, Result<(), Self::Error>> {
-        context.bind_portable_execution_domain(
-            cordis_core::__internal::PortableExecutionDomain::reentrant(),
-        ).unwrap();
+        context
+            .bind_portable_execution_domain(
+                cordis_core::__internal::PortableExecutionDomain::reentrant(),
+            )
+            .unwrap();
         let contract = PortableContract::new(
             "cordis.portable",
             "codec-v1",
@@ -142,6 +139,7 @@ impl ForeignInstance for RustMathInst {
             ServiceName::from("rust.host.math"),
             contract,
             CodecSet::polyglot_default(),
+            None,
             move |req: CodecRequest| {
                 let calls = Arc::clone(&calls);
                 Box::pin(async move {
@@ -174,7 +172,6 @@ impl ForeignInstance for RustMathInst {
         self.retained.lock().push(Box::new(pub_guard));
         Box::pin(async { Ok(()) })
     }
-
     fn close(self) -> cordis_executor::ExecutorFuture<'static, Result<(), Self::Error>> {
         Box::pin(async move {
             self.retained.lock().clear();
@@ -188,11 +185,9 @@ impl PluginExecutor for RustMathExec {
     type Definition = ();
     type Instance = RustMathInst;
     type Error = Infallible;
-
     fn prepare(&self, _: ()) -> Result<(), Self::Error> {
         Ok(())
     }
-
     fn instantiate<'a>(
         &'a self,
         _: (),
@@ -240,9 +235,11 @@ async fn call_portable_service(
             let payload = self.payload.clone();
             let out = Arc::clone(&self.out);
             Box::pin(async move {
-                context.bind_portable_execution_domain(
-                    cordis_core::__internal::PortableExecutionDomain::reentrant(),
-                ).unwrap();
+                context
+                    .bind_portable_execution_domain(
+                        cordis_core::__internal::PortableExecutionDomain::reentrant(),
+                    )
+                    .unwrap();
                 let contract = PortableContract::new(
                     "cordis.portable",
                     "codec-v1",
@@ -253,10 +250,10 @@ async fn call_portable_service(
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
                 let svc_name = ServiceName::new(service);
                 let bound = bind_codec_service(&context, &svc_name, &contract, &preferred)
-                    .await
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
+                assert_eq!(bound.codec(), codec);
                 let reply = bound
-                    .call_with_codec(codec, "echo", payload)
+                    .call("echo", payload)
                     .await
                     .map_err(|e| std::io::Error::other(e.to_string()))?;
                 *out.lock() = Some(CodecResponse {
@@ -298,7 +295,6 @@ async fn call_portable_service(
             })
         }
     }
-
     let out = Arc::new(Mutex::new(None));
     let exec = Arc::new(CallerExec {
         service: service.to_owned(),
@@ -405,18 +401,15 @@ CORDIS_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg_ptr,
     (void)cfg_ptr; (void)cfg_len;
     CordisHostContext *ctx = (CordisHostContext *)raw_ctx;
     uint8_t *out_ptr = NULL; size_t out_len = 0;
-
     const char *p = "{\"service\":\"c.echo\",\"codecs\":[\"cbor\",\"json\"]}";
     int32_t st = ctx->host_call(ctx->user_data, 1, (const uint8_t *)p, strlen(p), &out_ptr, &out_len);
     if (out_ptr) cordis_free(out_ptr, out_len);
     if (st != 0) return st;
-
     const char *c = "{\"service\":\"rust.host.math\",\"method\":\"add\",\"payload\":{\"a\":10,\"b\":32}}";
     out_ptr = NULL; out_len = 0;
     st = ctx->host_call(ctx->user_data, 2, (const uint8_t *)c, strlen(c), &out_ptr, &out_len);
     if (out_ptr) cordis_free(out_ptr, out_len);
     if (st != 0) return st;
-
     const char *e = "{\"event\":\"matrix.c.started\",\"payload\":{\"lane\":\"c-so\"}}";
     out_ptr = NULL; out_len = 0;
     st = ctx->host_call(ctx->user_data, 3, (const uint8_t *)e, strlen(e), &out_ptr, &out_len);
@@ -523,7 +516,11 @@ fn write_core_wasm_echo(dir: &Path, trap: bool) -> PathBuf {
 "#
     );
     let wasm = wat::parse_str(&wat).expect("parse core wasm");
-    let path = dir.join(if trap { "trap_core.wasm" } else { "echo_core.wasm" });
+    let path = dir.join(if trap {
+        "trap_core.wasm"
+    } else {
+        "echo_core.wasm"
+    });
     std::fs::write(&path, wasm).unwrap();
     path
 }
@@ -537,7 +534,6 @@ fn entry(key: &str, config: serde_json::Value) -> PluginEntry {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unified_plan_routes_all_artifact_lanes_and_drains_cleanly() {
     let dir = tempfile::TempDir::new().expect("create tempdir");
-
     let stabby_so = ensure_stabby_lifecycle_so();
     let c_so = compile_c_echo_so(dir.path());
     let core_wasm = write_core_wasm_echo(dir.path(), false);
@@ -545,14 +541,27 @@ async fn unified_plan_routes_all_artifact_lanes_and_drains_cleanly() {
     std::fs::write(&wasm_comp_path, wat::parse_str("(component)").unwrap()).unwrap();
     let js_path = dir.path().join("js_echo.mjs");
     std::fs::write(&js_path, "export const name = 'js.echo';\n").unwrap();
-
     // 1. Verify automatic artifact detection across all 5 filesystem kinds
-    assert_eq!(detect_artifact_kind(stabby_so).unwrap(), ArtifactKind::StabbyCdylib);
-    assert_eq!(detect_artifact_kind(&c_so).unwrap(), ArtifactKind::CAbiCdylib);
-    assert_eq!(detect_artifact_kind(&core_wasm).unwrap(), ArtifactKind::CoreWasmModule);
-    assert_eq!(detect_artifact_kind(&wasm_comp_path).unwrap(), ArtifactKind::WasmComponent);
-    assert_eq!(detect_artifact_kind(&js_path).unwrap(), ArtifactKind::JsPackage);
-
+    assert_eq!(
+        detect_artifact_kind(stabby_so).unwrap(),
+        ArtifactKind::StabbyCdylib
+    );
+    assert_eq!(
+        detect_artifact_kind(&c_so).unwrap(),
+        ArtifactKind::CAbiCdylib
+    );
+    assert_eq!(
+        detect_artifact_kind(&core_wasm).unwrap(),
+        ArtifactKind::CoreWasmModule
+    );
+    assert_eq!(
+        detect_artifact_kind(&wasm_comp_path).unwrap(),
+        ArtifactKind::WasmComponent
+    );
+    assert_eq!(
+        detect_artifact_kind(&js_path).unwrap(),
+        ArtifactKind::JsPackage
+    );
     // 2. Wire one UnifiedArtifactResolver with Standard permission preset
     let perm_cfg = cordis_loader::permissions_host::HostPermissionsConfig::from_toml_str(
         "[permissions]\npreset = \"standard\"\n",
@@ -568,9 +577,8 @@ async fn unified_plan_routes_all_artifact_lanes_and_drains_cleanly() {
     let resolver = UnifiedArtifactResolver::new()
         .expect("init resolver")
         .with_permission_store(perm_store, dir.path().join("containers"))
-        .with_stabby_unload_policy(StabbyUnloadPolicy::RetainMapping)
-        .with_c_abi_unload_policy(CAbiUnloadPolicy::UnloadOnDrop);
-
+        .with_stabby_unload_policy(NativeUnloadPolicy::RetainMapping)
+        .with_c_abi_unload_policy(NativeUnloadPolicy::UnloadOnDrop);
     let math_calls = Arc::new(AtomicUsize::new(0));
     let math_calls_c = Arc::clone(&math_calls);
     resolver.register_static("static.math", move |_| {
@@ -583,7 +591,6 @@ async fn unified_plan_routes_all_artifact_lanes_and_drains_cleanly() {
         let input = plugin.prepare(())?;
         Ok::<_, Infallible>(PreparedPlugin::from_input(plugin, input))
     });
-
     let static_echo_calls = Arc::new(AtomicUsize::new(0));
     let static_echo_c = Arc::clone(&static_echo_calls);
     resolver.register_static("static.echo", move |_| {
@@ -597,7 +604,6 @@ async fn unified_plan_routes_all_artifact_lanes_and_drains_cleanly() {
         let input = plugin.prepare(())?;
         Ok::<_, Infallible>(PreparedPlugin::from_input(plugin, input))
     });
-
     let js_echo_calls = Arc::new(AtomicUsize::new(0));
     let js_echo_c = Arc::clone(&js_echo_calls);
     resolver.register_js_handler(move |path, _| {
@@ -612,12 +618,10 @@ async fn unified_plan_routes_all_artifact_lanes_and_drains_cleanly() {
         let input = plugin.prepare(())?;
         Ok::<_, Infallible>(PreparedPlugin::from_input(plugin, input))
     });
-
     resolver.register_artifact_path("stabby.lifecycle", stabby_so);
     resolver.register_artifact_path("c.echo", &c_so);
     resolver.register_artifact_path("core.wasm.echo", &core_wasm);
     resolver.register_artifact_path("js.echo", &js_path);
-
     // 3. Build ONE declarative LoadPlan covering Static, Stabby .so, C .so, Core Wasm, JS
     let mut builder = LoadPlanBuilder::new();
     builder
@@ -646,7 +650,6 @@ async fn unified_plan_routes_all_artifact_lanes_and_drains_cleanly() {
         .add_plugin(None, entry("js.echo", serde_json::Value::Null))
         .unwrap();
     let plan = builder.finish().unwrap();
-
     let root = Context::new();
     let observed_events = Arc::new(Mutex::new(Vec::<String>::new()));
     let obs_c = Arc::clone(&observed_events);
@@ -665,7 +668,6 @@ async fn unified_plan_routes_all_artifact_lanes_and_drains_cleanly() {
             cordis_core::event::ListenerOptions::default().global(),
         )
         .expect("register wire event observer");
-
     let outcome = plan.load(&root, &resolver).await;
     assert_eq!(outcome.entries().len(), 6);
     for row in outcome.entries() {
@@ -676,7 +678,6 @@ async fn unified_plan_routes_all_artifact_lanes_and_drains_cleanly() {
             other => panic!("expected Spawned, got {other:?}"),
         }
     }
-
     // C `.so` and Core Wasm both called `rust.host.math` during activation
     assert_eq!(math_calls.load(Ordering::SeqCst), 2);
     // Both C `.so` and Core Wasm emitted bridged events
@@ -685,7 +686,6 @@ async fn unified_plan_routes_all_artifact_lanes_and_drains_cleanly() {
         assert!(evs.iter().any(|e| e == "matrix.c.started"));
         assert!(evs.iter().any(|e| e == "corewasm.started"));
     }
-
     // 4. Cross-lane Service conformance matrix (CBOR + JSON across every lane)
     for svc in ["static.echo", "c.echo", "corewasm.echo", "js.echo"] {
         let mut cbor_req = Vec::new();
@@ -700,7 +700,6 @@ async fn unified_plan_routes_all_artifact_lanes_and_drains_cleanly() {
         .await;
         assert_eq!(resp.codec, CodecId::Cbor);
         assert_eq!(resp.payload, cbor_req);
-
         let json_req = format!(r#"{{"target":"{svc}"}}"#).into_bytes();
         let resp_json = call_portable_service(
             &root,
@@ -715,7 +714,6 @@ async fn unified_plan_routes_all_artifact_lanes_and_drains_cleanly() {
     }
     assert_eq!(static_echo_calls.load(Ordering::SeqCst), 2);
     assert_eq!(js_echo_calls.load(Ordering::SeqCst), 2);
-
     // 5. Full teardown -> zero leaked Stores, C instances, Fibers, or services
     drop(obs_reg);
     let _receipt = outcome.shutdown().await;
@@ -728,7 +726,6 @@ async fn unified_plan_routes_all_artifact_lanes_and_drains_cleanly() {
         "expected no live plugin fibers after shutdown"
     );
     assert_eq!(snap.services().len(), 0);
-
     // Verify stabby lifecycle plugin actually executed and recorded its log entry.
     let stabby_log_text =
         std::fs::read_to_string(&stabby_log).expect("stabby lifecycle log must be written");
@@ -742,15 +739,12 @@ async fn unified_plan_routes_all_artifact_lanes_and_drains_cleanly() {
 async fn pending_convergence_realm_isolation_and_failure_rollback() {
     let dir = tempfile::TempDir::new().expect("create tempdir");
     let trap_wasm = write_core_wasm_echo(dir.path(), true);
-
     let resolver = UnifiedArtifactResolver::new().expect("init resolver");
     resolver.register_artifact_path("bad.trap.wasm", &trap_wasm);
-
     let calls_a = Arc::new(AtomicUsize::new(0));
     let calls_b = Arc::new(AtomicUsize::new(0));
     let ca = Arc::clone(&calls_a);
     let cb = Arc::clone(&calls_b);
-
     resolver.register_static("realm.provider.a", move |_| {
         let plugin = ForeignPlugin::new(
             "realm.provider.a",
@@ -795,9 +789,7 @@ async fn pending_convergence_realm_isolation_and_failure_rollback() {
                 spec = spec.require(name.clone());
             }
         }
-        Ok::<_, Infallible>(
-            PreparedPlugin::from_input(WaitPlugin, ()).with_inject_overlay(spec),
-        )
+        Ok::<_, Infallible>(PreparedPlugin::from_input(WaitPlugin, ()).with_inject_overlay(spec))
     });
 
     // Two isolated providers for the same service name `shared.slot` + one pending consumer + one trapping wasm

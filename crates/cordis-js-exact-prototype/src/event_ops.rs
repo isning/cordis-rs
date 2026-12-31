@@ -3,6 +3,28 @@
 use std::collections::BTreeSet;
 
 use super::*;
+use crate::permissions::ForeignEventTarget;
+
+fn fixed_dispatch_mode_event_name(mode: &str) -> Option<&'static str> {
+    match mode {
+        "emit" | "parallel" | "serial" => Some(EventModes::NAME),
+        "bail" => Some(BailModes::NAME),
+        "waterfall" => Some(WaterfallModes::NAME),
+        "listener-emit" | "listener-parallel" => Some(ListenerRouting::NAME),
+        "mutation-emit" => Some(MutationEmit::NAME),
+        "mutation-parallel" => Some(MutationParallel::NAME),
+        "mutation-query" => Some(MutationQuery::NAME),
+        "mutation-waterfall" => Some(MutationWaterfall::NAME),
+        "around-next" => Some(AroundNext::NAME),
+        "r5-event-emit" | "r5-event-query" => Some(R5Event::NAME),
+        "r5-nested-emit" => Some(R5Nested::NAME),
+        "r5-mutation-emit" => Some(R5Mutation::NAME),
+        "r5-parallel-error" => Some(R5ParallelError::NAME),
+        "r5-flow" => Some(R5Flow::NAME),
+        "r5-double-next" => Some(R5DoubleNext::NAME),
+        _ => None,
+    }
+}
 
 #[op2]
 pub(super) fn op_event_on(
@@ -14,7 +36,7 @@ pub(super) fn op_event_on(
     global: bool,
     once: bool,
 ) -> Result<u32, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_permission(state, "event:subscribe")?;
+    crate::permissions::check_sandbox_scoped_permission(state, "event:subscribe", &event)?;
     let state = state.borrow_mut::<DomainState>();
     state.event_profile_observed = true;
     let entry = state
@@ -23,17 +45,16 @@ pub(super) fn op_event_on(
         .ok_or_else(|| deno_error::JsErrorBox::type_error("stale Context handle"))?;
     let runtime = GuestEventRuntime::Fixture(entry.runtime);
     let context = entry.context.clone();
+    let callback_id = state
+        .next_callback
+        .checked_add(1)
+        .ok_or_else(|| deno_error::JsErrorBox::generic("event callback handle overflow"))?;
     let hub = Arc::clone(
         state
             .event_hubs
             .entry(runtime)
             .or_insert_with(|| Arc::new(GuestInvocationHub::default())),
     );
-    state.next_callback = state
-        .next_callback
-        .checked_add(1)
-        .ok_or_else(|| deno_error::JsErrorBox::generic("event callback handle overflow"))?;
-    let callback_id = state.next_callback;
     let mut options = ListenerOptions::default();
     if prepend {
         options = options.prepend();
@@ -202,12 +223,14 @@ pub(super) fn op_event_on(
         }
     }
     .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
-    state.event_callbacks.insert(
+    state.next_callback = callback_id;
+    state.insert_event_callback(
         callback_id,
         GuestCallbackHandle {
             runtime,
             foreign_owner: None,
             once,
+            permission_scope: Some(event),
             registration,
             callback,
         },
@@ -227,7 +250,8 @@ pub(super) fn op_foreign_event_on(
     global: bool,
     once: bool,
 ) -> Result<u32, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_permission(state, "event:subscribe")?;
+    let target = ForeignEventTarget::parse(&event)?;
+    crate::permissions::check_foreign_event_subscribe(state, &target)?;
     let state = state.borrow_mut::<DomainState>();
     let record = state
         .foreign_contexts
@@ -235,14 +259,13 @@ pub(super) fn op_foreign_event_on(
         .ok_or_else(|| deno_error::JsErrorBox::type_error("stale foreign Context"))?;
     let runtime = GuestEventRuntime::Foreign(record.root_projection);
     let context = record.context.clone();
-    let event = state.foreign_event_name(&event);
-    state.event_profile_observed = true;
-    let hub = state.event_hubs.entry(runtime).or_default().clone();
-    state.next_callback = state
+    let callback_id = state
         .next_callback
         .checked_add(1)
         .ok_or_else(|| deno_error::JsErrorBox::generic("event callback handle overflow"))?;
-    let callback_id = state.next_callback;
+    let domain_event = state.foreign_event_name(&event)?;
+    state.event_profile_observed = true;
+    let hub = state.event_hubs.entry(runtime).or_default().clone();
     let mut options = ListenerOptions::default();
     if prepend {
         options = options.prepend();
@@ -256,7 +279,7 @@ pub(super) fn op_foreign_event_on(
     let plain = Arc::clone(&hub);
     let registration = context
         .on_dynamic_named::<ExactJsEvent, _, _, _, _, _, _>(
-            event,
+            domain_event,
             move |_, ()| {
                 let hub = Arc::clone(&plain);
                 async move { hub.invoke(callback_id).await }
@@ -268,12 +291,14 @@ pub(super) fn op_foreign_event_on(
             options,
         )
         .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
-    state.event_callbacks.insert(
+    state.next_callback = callback_id;
+    state.insert_event_callback(
         callback_id,
         GuestCallbackHandle {
             runtime,
             foreign_owner: Some(instance),
             once,
+            permission_scope: target.permission_scope(),
             registration,
             callback,
         },
@@ -290,7 +315,8 @@ pub(super) fn op_foreign_event_candidate(
     epoch: u32,
     index: u32,
 ) -> Result<Option<(u32, usize, u32)>, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_permission(state, "event:emit")?;
+    let target = ForeignEventTarget::parse(&event)?;
+    crate::permissions::check_foreign_event_emit(state, &target)?;
     let state = state.borrow_mut::<DomainState>();
     let record = state
         .foreign_contexts
@@ -298,15 +324,19 @@ pub(super) fn op_foreign_event_candidate(
         .ok_or_else(|| deno_error::JsErrorBox::type_error("stale foreign Context"))?;
     let runtime = GuestEventRuntime::Foreign(record.root_projection);
     let context = record.context.clone();
-    let event = state.foreign_event_name(&event);
+    let event = state.foreign_event_name(&event)?;
     let candidate = context
-        .named_emit_candidate::<ExactJsEvent>(event, std::num::NonZeroU32::new(epoch), index as usize)
+        .named_emit_candidate::<ExactJsEvent>(
+            event,
+            std::num::NonZeroU32::new(epoch),
+            index as usize,
+        )
         .map_err(|error| deno_error::JsErrorBox::type_error(error.to_string()))?;
     Ok(candidate.and_then(|(epoch, len, id)| {
-        state.event_callbacks.iter().find_map(|(&callback, entry)| {
-            (entry.runtime == runtime && entry.registration.correlation_id() == id)
-                .then_some((epoch.get(), len, callback))
-        })
+        state
+            .event_callbacks_by_correlation
+            .get(&(runtime, id))
+            .map(|&callback| (epoch.get(), len, callback))
     }))
 }
 
@@ -318,7 +348,8 @@ pub(super) fn op_foreign_event_emit(
     #[string] event: String,
     #[serde] selected: Option<Vec<u32>>,
 ) -> Result<GuestDispatchStep, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_permission(state, "event:emit")?;
+    let target = ForeignEventTarget::parse(&event)?;
+    crate::permissions::check_foreign_event_emit(state, &target)?;
     let state = state.borrow_mut::<DomainState>();
     let record = state
         .foreign_contexts
@@ -326,7 +357,7 @@ pub(super) fn op_foreign_event_emit(
         .ok_or_else(|| deno_error::JsErrorBox::type_error("stale foreign Context"))?;
     let runtime = GuestEventRuntime::Foreign(record.root_projection);
     let context = record.context.clone();
-    let event = state.foreign_event_name(&event);
+    let event = state.foreign_event_name(&event)?;
     let selected: Option<Vec<_>> = selected.map(|callbacks| {
         callbacks
             .into_iter()
@@ -352,15 +383,20 @@ pub(super) fn op_foreign_root_event_anchor(
     state: &mut OpState,
     root_projection: u32,
 ) -> Result<u64, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_any_permission(state, &["event:emit", "event:subscribe"])?;
-    Ok(state
-        .borrow::<DomainState>()
-        .foreign_contexts
-        .iter()
-        .find(|(_, record)| {
-            record.root_projection == root_projection && record.generation.validate().is_ok()
+    crate::permissions::check_sandbox_any_domain_active(state, &["event:emit", "event:subscribe"])?;
+    let domain = state.borrow::<DomainState>();
+    Ok(domain
+        .foreign_contexts_by_root
+        .get(&root_projection)
+        .and_then(|instances| {
+            instances.iter().copied().find(|instance| {
+                domain
+                    .foreign_contexts
+                    .get(instance)
+                    .is_some_and(|record| record.generation.validate().is_ok())
+            })
         })
-        .map_or(0, |(&instance, _)| instance))
+        .unwrap_or(0))
 }
 
 #[op2(fast)]
@@ -368,9 +404,40 @@ pub(super) fn op_event_off(
     state: &mut OpState,
     callback: u32,
 ) -> Result<bool, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_permission(state, "event:subscribe")?;
+    let scope_info = state
+        .borrow::<DomainState>()
+        .event_callbacks
+        .get(&callback)
+        .map(|entry| (entry.once, entry.permission_scope.clone()));
+    match scope_info {
+        Some((true, Some(ref scope))) => {
+            crate::permissions::check_sandbox_any_scoped_permission(
+                state,
+                &[("event:subscribe", scope), ("event:emit", scope)],
+            )?;
+        }
+        Some((false, Some(ref scope))) => {
+            crate::permissions::check_sandbox_scoped_permission(state, "event:subscribe", scope)?;
+        }
+        Some((true, None)) => {
+            crate::permissions::check_sandbox_any_domain_active(
+                state,
+                &["event:subscribe", "event:emit"],
+            )?;
+        }
+        Some((false, None)) => {
+            crate::permissions::check_sandbox_domain_active(state, "event:subscribe")?;
+        }
+        None => {
+            crate::permissions::check_sandbox_any_domain_active(
+                state,
+                &["event:subscribe", "event:emit"],
+            )?;
+            return Ok(false);
+        }
+    }
     let state = state.borrow_mut::<DomainState>();
-    let Some(entry) = state.event_callbacks.remove(&callback) else {
+    let Some(entry) = state.remove_event_callback(callback) else {
         return Ok(false);
     };
     Ok(entry.registration.remove())
@@ -381,7 +448,7 @@ pub(super) fn op_event_callback(
     state: &mut OpState,
     callback: u32,
 ) -> Result<v8::Global<v8::Function>, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_any_permission(state, &["event:emit", "event:subscribe"])?;
+    crate::permissions::check_sandbox_any_domain_active(state, &["event:emit", "event:subscribe"])?;
     state
         .borrow::<DomainState>()
         .event_callbacks
@@ -572,7 +639,7 @@ fn drive_dispatch(
             if invocations.is_empty() && continuation.is_none() {
                 anyhow::bail!("pending dispatch produced no guest work");
             }
-            state.dispatch_sessions.insert(session_id, session);
+            state.insert_dispatch_session(session_id, session);
             Ok(GuestDispatchStep {
                 session: session_id,
                 status: if continuation.is_some() {
@@ -599,7 +666,14 @@ pub(super) fn op_event_start(
     #[string] mode: String,
     routing_handle: u32,
 ) -> Result<GuestDispatchStep, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_permission(state, "event:emit")?;
+    if let Some(event_name) = fixed_dispatch_mode_event_name(&mode) {
+        crate::permissions::check_sandbox_scoped_permission(state, "event:emit", event_name)?;
+    } else {
+        crate::permissions::check_sandbox_any_domain_active(state, &["event:emit"])?;
+        return Err(deno_error::JsErrorBox::type_error(format!(
+            "unsupported fixed-fixture dispatch mode: {mode}"
+        )));
+    }
     let state = state.borrow_mut::<DomainState>();
     state.event_profile_observed = true;
     let entry = state
@@ -657,7 +731,7 @@ pub(super) fn op_event_resume(
     session: u32,
     #[serde] outcomes: Vec<GuestInvocationOutcome>,
 ) -> Result<GuestDispatchStep, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_permission(state, "event:emit")?;
+    crate::permissions::check_sandbox_any_domain_active(state, &["event:emit", "event:subscribe"])?;
     let state = state.borrow_mut::<DomainState>();
     let mut seen = BTreeSet::new();
     for outcome in &outcomes {
@@ -681,7 +755,7 @@ pub(super) fn op_event_resume(
             .get(&callback)
             .is_some_and(|entry| entry.once)
         {
-            state.event_callbacks.remove(&callback);
+            state.remove_event_callback(callback);
         }
         match request {
             GuestInvocationRequest::Responder(request) => {
@@ -709,8 +783,7 @@ pub(super) fn op_event_resume(
         }
     }
     let session_state = state
-        .dispatch_sessions
-        .remove(&session)
+        .remove_dispatch_session(session)
         .ok_or_else(|| deno_error::JsErrorBox::type_error("unknown dispatch session"))?;
     drive_dispatch(state, session, session_state)
         .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))
@@ -723,7 +796,7 @@ pub(super) fn op_event_next(
     session: u32,
     invocation: u32,
 ) -> Result<GuestDispatchStep, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_any_permission(state, &["event:emit", "event:subscribe"])?;
+    crate::permissions::check_sandbox_any_domain_active(state, &["event:emit", "event:subscribe"])?;
     let state = state.borrow_mut::<DomainState>();
     if state
         .consumed_next_tokens
@@ -733,7 +806,6 @@ pub(super) fn op_event_next(
             "next() called multiple times",
         ));
     }
-    let owner = state.active_instance.unwrap_or(0);
     let commands = match state
         .pending_invocations
         .get(&(session, invocation))
@@ -746,20 +818,36 @@ pub(super) fn op_event_next(
             ));
         }
     };
-    if !state.dispatch_sessions.contains_key(&session) {
-        return Err(deno_error::JsErrorBox::type_error(
-            "unknown dispatch session",
-        ));
-    }
+    let session_runtime = state
+        .dispatch_sessions
+        .get(&session)
+        .map(|s| s.runtime)
+        .ok_or_else(|| deno_error::JsErrorBox::type_error("unknown dispatch session"))?;
+    let owner = match state.active_instance {
+        Some(instance) => ConsumedTokenOwner::ForeignInstance(instance),
+        None => match session_runtime {
+            GuestEventRuntime::Fixture(runtime) => {
+                match state.runtime_owners.get(&runtime).copied().flatten() {
+                    Some(instance) => ConsumedTokenOwner::ForeignInstance(instance),
+                    None => ConsumedTokenOwner::StandaloneRuntime(runtime),
+                }
+            }
+            GuestEventRuntime::Foreign(root_proj) => state
+                .foreign_contexts_by_root
+                .get(&root_proj)
+                .and_then(|set| set.iter().next().copied())
+                .map(ConsumedTokenOwner::ForeignInstance)
+                .ok_or_else(|| {
+                    deno_error::JsErrorBox::type_error("dispatch session owner retired")
+                })?,
+        },
+    };
     commands
         .send(GuestAroundCommand::Next)
         .map_err(|_| deno_error::JsErrorBox::generic("dispatch invocation retired"))?;
-    state
-        .consumed_next_tokens
-        .insert((session, invocation), owner);
+    state.insert_consumed_next_token((session, invocation), owner);
     let session_state = state
-        .dispatch_sessions
-        .remove(&session)
+        .remove_dispatch_session(session)
         .expect("dispatch session was checked before removal");
     drive_dispatch(state, session, session_state)
         .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))

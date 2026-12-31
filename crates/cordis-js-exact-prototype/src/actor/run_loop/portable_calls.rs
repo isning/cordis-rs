@@ -78,7 +78,9 @@ impl PortableCalls<'_> {
                     );
                     return;
                 };
-                let result = drive_parkable_portable_provider_callback(
+                let mut ancestors = Vec::new();
+                let mut cancelled_instances = BTreeSet::new();
+                let mut park_ctx = ParkableActorContext {
                     runtime,
                     isolate,
                     receiver,
@@ -86,20 +88,25 @@ impl PortableCalls<'_> {
                     instances,
                     snapshot,
                     owner_lease_live,
-                    &mut Vec::new(),
-                    &mut BTreeSet::new(),
+                    ancestors: &mut ancestors,
+                    cancelled_instances: &mut cancelled_instances,
                     domain_control,
                     portable_invocations,
                     next_parked_callback_barrier,
-                    turn,
-                    invocation,
-                    instance,
-                    provider,
-                    request,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
+                };
+                let result = drive_parkable_portable_provider_callback(
+                    &mut park_ctx,
+                    ProviderCallbackTurn {
+                        turn,
+                        invocation,
+                        instance,
+                        provider,
+                        request,
+                        owners: Vec::new(),
+                        borrows: Vec::new(),
+                        senders: Vec::new(),
+                        receivers: Vec::new(),
+                    },
                 )
                 .unwrap_or_else(|error| {
                     Err(PortableServiceFailure {
@@ -114,8 +121,10 @@ impl PortableCalls<'_> {
                     snapshot.last_trace = Some(trace.clone());
                     snapshot.completed_traces.push(trace);
                 }
-                snapshot.lock().live_portable_event_waterfalls =
-                    crate::v8_host::portable_event_waterfalls(isolate);
+                {
+                    let mut snap = snapshot.lock();
+                    refresh_actor_domain_snapshot(isolate, &mut snap);
+                }
                 complete_actor_turn(domain_control, isolate, turn);
                 if !guest_checkpoint && let Some(checkpoint) = &checkpoint {
                     checkpoint.mark_cleaned();
@@ -156,29 +165,38 @@ impl PortableCalls<'_> {
                         receivers.clone(),
                     ) {
                         Ok((request, owners)) => {
-                            let result = drive_parkable_portable_provider_callback(
-                                runtime,
-                                isolate,
-                                receiver,
-                                pending_commands,
-                                instances,
-                                snapshot,
-                                owner_lease_live,
-                                &mut Vec::new(),
-                                &mut BTreeSet::new(),
-                                domain_control,
-                                portable_invocations,
-                                next_parked_callback_barrier,
-                                turn,
-                                invocation,
-                                instance,
-                                provider,
-                                request,
-                                owners,
-                                borrows,
-                                senders,
-                                receivers,
-                            )
+                            let mut ancestors = Vec::new();
+                            let mut cancelled_instances = BTreeSet::new();
+                            let result = {
+                                let mut park_ctx = ParkableActorContext {
+                                    runtime,
+                                    isolate,
+                                    receiver,
+                                    pending_commands,
+                                    instances,
+                                    snapshot,
+                                    owner_lease_live,
+                                    ancestors: &mut ancestors,
+                                    cancelled_instances: &mut cancelled_instances,
+                                    domain_control,
+                                    portable_invocations,
+                                    next_parked_callback_barrier,
+                                };
+                                drive_parkable_portable_provider_callback(
+                                    &mut park_ctx,
+                                    ProviderCallbackTurn {
+                                        turn,
+                                        invocation,
+                                        instance,
+                                        provider,
+                                        request,
+                                        owners,
+                                        borrows,
+                                        senders,
+                                        receivers,
+                                    },
+                                )
+                            }
                             .unwrap_or_else(|error| {
                                 Err(PortableServiceFailure {
                                     code: "portable/js-provider".into(),
@@ -187,6 +205,10 @@ impl PortableCalls<'_> {
                                     status: None,
                                 })
                             });
+                            {
+                                let mut snap = snapshot.lock();
+                                refresh_actor_domain_snapshot(isolate, &mut snap);
+                            }
                             complete_actor_turn(domain_control, isolate, turn);
                             result
                         }
@@ -305,7 +327,9 @@ impl PortableCalls<'_> {
                 portable_event_actor_callback_active.store(false, Ordering::Release);
                 #[cfg(feature = "test-support")]
                 if result.is_ok() {
-                    snapshot.lock().successful_event_query_callbacks += 1;
+                    let mut snap = snapshot.lock();
+                    snap.successful_event_query_callbacks =
+                        snap.successful_event_query_callbacks.saturating_add(1);
                 }
                 let _ = reply.send(result);
             }

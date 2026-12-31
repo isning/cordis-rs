@@ -1,5 +1,6 @@
 //! Issue 31 contract: typed Event roles, explicit Scope routing, and state factories.
 
+use event_roles_parts::harness;
 mod common;
 mod event_roles_parts;
 use cordis_core::event::{
@@ -42,7 +43,7 @@ impl Event for SameNameDifferentOutput {
     type Output = String;
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn scoped_routing_distinguishes_root_ancestor_self_sibling_descendant_and_global() {
     let root = Context::new();
     let parent = root.with_child_scope();
@@ -89,7 +90,6 @@ async fn scoped_routing_distinguishes_root_ancestor_self_sibling_descendant_and_
     );
 }
 
-#[tokio::test]
 async fn foreign_scope_contract_and_role_preflight_run_before_factory_or_callback() {
     let ctx = Context::new();
     let foreign = Context::new();
@@ -143,7 +143,6 @@ async fn foreign_scope_contract_and_role_preflight_run_before_factory_or_callbac
     assert_eq!(callbacks.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
 async fn isolate_derivation_does_not_change_scope_routing() {
     let root = Context::new();
     let scoped = root.with_child_scope();
@@ -174,7 +173,6 @@ async fn isolate_derivation_does_not_change_scope_routing() {
     );
 }
 
-#[tokio::test]
 async fn with_state_is_fresh_and_query_short_circuit_allocates_only_the_winner() {
     struct Ask;
     impl Event for Ask {
@@ -220,7 +218,6 @@ async fn with_state_is_fresh_and_query_short_circuit_allocates_only_the_winner()
     assert_eq!(later_factories.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
 async fn state_factory_panic_is_contained_as_listener_invocation_failure() {
     let ctx = Context::new();
     ctx.on::<Ping, _>(observer_sync(with_state(
@@ -238,6 +235,7 @@ async fn state_factory_panic_is_contained_as_listener_invocation_failure() {
         cordis_core::event::InvocationFailureKind::Panic
     );
     assert!(failure.diagnostic().contains("factory-boom"));
+}
 }
 
 struct RealmProbe(&'static str);
@@ -269,7 +267,7 @@ impl ConfigurableService for ConfigProbe {
     }
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn callback_context_is_the_registration_context_and_derivations_preserve_scope() {
     let root = Context::new();
     let _root_publication = root.provide(Arc::new(RealmProbe("root"))).unwrap();
@@ -297,6 +295,7 @@ async fn callback_context_is_the_registration_context_and_derivations_preserve_s
         .await
         .unwrap();
     assert_eq!(*seen.lock(), Some(("registration", 7)));
+}
 }
 
 struct EffectAttributionPlugin {
@@ -332,7 +331,7 @@ impl Plugin for EffectAttributionPlugin {
     }
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn callback_context_keeps_the_registering_fiber_for_new_effects() {
     let root = Context::new();
     let cleaned = Arc::new(AtomicUsize::new(0));
@@ -352,7 +351,6 @@ async fn callback_context_keeps_the_registering_fiber_for_new_effects() {
     assert_eq!(cleaned.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
 async fn losing_once_claim_never_constructs_state() {
     let root = Context::new();
     let factories = Arc::new(AtomicUsize::new(0));
@@ -382,7 +380,6 @@ async fn losing_once_claim_never_constructs_state() {
     assert_eq!(callbacks.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
 async fn event_identity_is_name_plus_contract_not_event_marker_type() {
     let ctx = Context::new();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -397,7 +394,6 @@ async fn event_identity_is_name_plus_contract_not_event_marker_type() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
 async fn all_preflight_failures_leave_once_claim_and_state_factory_untouched() {
     // Foreign Scope.
     let ctx = Context::new();
@@ -477,7 +473,6 @@ async fn all_preflight_failures_leave_once_claim_and_state_factory_untouched() {
     assert_eq!(role_factories.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
 async fn callback_context_keeps_registration_scope_for_nested_effects() {
     struct Nested;
     impl Event for Nested {
@@ -519,7 +514,6 @@ async fn callback_context_keeps_registration_scope_for_nested_effects() {
     assert_eq!(nested_hits.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
 async fn stateful_role_matrix_runs_only_on_compatible_operations() {
     struct Flow;
     impl Event for Flow {
@@ -594,7 +588,6 @@ async fn stateful_role_matrix_runs_only_on_compatible_operations() {
     assert_eq!(around_factories.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
 async fn scope_skip_does_not_construct_state() {
     let root = Context::new();
     let child = root.with_child_scope();
@@ -618,7 +611,6 @@ async fn scope_skip_does_not_construct_state() {
     assert_eq!(factories.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
 async fn state_factory_and_callback_run_outside_framework_locks() {
     struct Nested;
     impl Event for Nested {
@@ -630,7 +622,7 @@ async fn state_factory_and_callback_run_outside_framework_locks() {
     let root = Context::new();
     let from_factory = root.clone();
     let from_callback = root.clone();
-    root.on::<Ping, _>(observer_sync(with_state(
+    let reg = root.on::<Ping, _>(observer_sync(with_state(
         move || {
             from_factory
                 .on::<Nested, _>(observer_sync(|_, ()| Ok::<(), Infallible>(())))
@@ -649,6 +641,8 @@ async fn state_factory_and_callback_run_outside_framework_locks() {
         .await
         .expect("factory/callback re-entry deadlocked under a framework lock");
     completed.unwrap();
+    reg.remove();
+}
 }
 
 struct ClaimedClosePlugin {
@@ -695,7 +689,7 @@ impl Plugin for ClaimedClosePlugin {
     }
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn claimed_callback_continues_after_registering_fiber_closes_but_new_effect_is_refused() {
     let root = Context::new();
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
@@ -725,6 +719,7 @@ async fn claimed_callback_continues_after_registering_fiber_closes_but_new_effec
 
     dispatch.await.unwrap().unwrap();
     assert_eq!(refused.load(Ordering::SeqCst), 1);
+}
 }
 
 struct GlobalOwnershipPlugin {
@@ -759,7 +754,7 @@ impl Plugin for GlobalOwnershipPlugin {
     }
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn global_routing_does_not_change_registration_cleanup_ownership() {
     let root = Context::new();
     let sibling = root.with_child_scope();
@@ -784,7 +779,6 @@ async fn global_routing_does_not_change_registration_cleanup_ownership() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
 async fn event_contract_binding_is_runtime_local_and_checks_args_and_output() {
     let first = Context::new();
     first.emit::<Ping>(Routing::Unscoped, 1).await.unwrap();
@@ -805,6 +799,7 @@ async fn event_contract_binding_is_runtime_local_and_checks_args_and_output() {
         .emit::<SameNameDifferentContract>(Routing::Unscoped, "independent".to_owned())
         .await
         .unwrap();
+}
 }
 
 #[test]
@@ -830,7 +825,7 @@ fn conflicting_registration_contract_fails_without_constructing_state() {
     assert_eq!(factories.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn foreign_scope_fails_before_event_contract_binding() {
     let local = Context::new();
     let foreign = Context::new();
@@ -850,7 +845,6 @@ async fn foreign_scope_fails_before_event_contract_binding() {
         .unwrap();
 }
 
-#[tokio::test]
 async fn intercept_derivation_does_not_change_scope_routing() {
     let root = Context::new();
     let scoped = root.with_child_scope();
@@ -878,4 +872,5 @@ async fn intercept_derivation_does_not_change_scope_routing() {
         .await
         .unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
 }

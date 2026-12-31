@@ -1,7 +1,48 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs'
 import { createRequire, isBuiltin } from 'node:module'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const MAX_MANIFEST_BYTES = 1024 * 1024
+const NOFOLLOW_READ_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)
+
+function isRegularFileNoFollow(path) {
+  try {
+    return lstatSync(path).isFile()
+  } catch {
+    return false
+  }
+}
+
+function readBoundedRegularUtf8NoFollow(path) {
+  const st = lstatSync(path)
+  if (!st.isFile()) {
+    throw new Error(`manifest path is not a regular file: ${path}`)
+  }
+  const fd = openSync(path, NOFOLLOW_READ_FLAGS)
+  try {
+    const fst = fstatSync(fd)
+    if (!fst.isFile()) {
+      throw new Error(`manifest descriptor is not a regular file: ${path}`)
+    }
+    if (fst.size > MAX_MANIFEST_BYTES) {
+      throw new RangeError(`manifest exceeds ${MAX_MANIFEST_BYTES} bytes: ${path}`)
+    }
+    const buf = Buffer.allocUnsafe(MAX_MANIFEST_BYTES + 1)
+    let offset = 0
+    while (offset <= MAX_MANIFEST_BYTES) {
+      const read = readSync(fd, buf, offset, buf.length - offset, null)
+      if (read === 0) break
+      offset += read
+      if (offset > MAX_MANIFEST_BYTES) {
+        throw new RangeError(`manifest exceeds ${MAX_MANIFEST_BYTES} bytes: ${path}`)
+      }
+    }
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf.subarray(0, offset))
+  } finally {
+    closeSync(fd)
+  }
+}
 
 function bareName(specifier) {
   if (isBuiltin(specifier) || /^[./#\\]|:/.test(specifier)) return
@@ -27,7 +68,7 @@ export function findProfilePackageDir(specifier, parentURL, profileDir) {
   for (const directory of createRequire(parentURL).resolve.paths(name) ?? []) {
     if (!within(profileDir, directory)) break
     const candidate = join(directory, name)
-    if (existsSync(join(candidate, 'package.json'))) return candidate
+    if (isRegularFileNoFollow(join(candidate, 'package.json'))) return candidate
   }
 }
 
@@ -52,7 +93,7 @@ export async function installDshPackageService(ctx, upstream, profileDir, packag
       if (!packages.has(name)) {
         const dir = packageRoots[name]
         const manifestPath = join(dir, 'package.json')
-        const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+        const manifest = JSON.parse(readBoundedRegularUtf8NoFollow(manifestPath))
         packages.set(name, {
           name: manifest.name ?? name,
           version: typeof manifest.version === 'string' ? manifest.version : undefined,

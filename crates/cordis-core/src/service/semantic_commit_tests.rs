@@ -223,7 +223,7 @@ async fn visible_publish_commits_recheck_before_kick_window() {
             let _publication = root.provide(Arc::new(AtomicVisibility)).unwrap();
         }
     });
-    reached.wait();
+    crate::test_barrier_wait(&reached);
 
     // The Service occurrence is already published, but its ordinary kick is
     // deliberately paused. ADR 0031 requires the durable recheck to have
@@ -233,7 +233,7 @@ async fn visible_publish_commits_recheck_before_kick_window() {
     // Pending here even though ServiceStore already exposed the occurrence.
     let ready = crate::deadline::bounded(2000, dependent.ready()).await;
 
-    resume.wait();
+    crate::test_barrier_wait(&resume);
     provider.join().unwrap();
 
     assert_eq!(
@@ -245,5 +245,6 @@ async fn visible_publish_commits_recheck_before_kick_window() {
     assert_eq!(applies.load(Ordering::SeqCst), 1);
     root.try_service::<AtomicVisibility>()
         .expect("dropping the publication capability is inert");
+    dependent.dispose().await.unwrap();
 }
 }

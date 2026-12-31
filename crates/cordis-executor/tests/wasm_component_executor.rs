@@ -1,6 +1,11 @@
 #![cfg(feature = "experimental-foreign")]
 #![allow(missing_docs)]
 
+#[path = "wasm_component_executor_parts/close_barrier.rs"]
+mod close_barrier;
+#[path = "../../../tests/support/harness.rs"]
+mod harness;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -34,11 +39,7 @@ fn standard_test_authority(
         &cordis_plugin_abi::v1::PermissionEntitlements::default(),
         None,
         &policy,
-        cordis_plugin_abi::v1::ContainerDirs {
-            data_dir: std::path::PathBuf::new(),
-            cache_dir: std::path::PathBuf::new(),
-            tmp_dir: std::path::PathBuf::new(),
-        },
+        None,
     )
     .expect("compile standard test grant");
     Arc::new(cordis_permissions::PluginAuthority::from_grant(grant))
@@ -46,7 +47,7 @@ fn standard_test_authority(
 
 use parking_lot::Mutex;
 
-/// Build a real raw-WIT Wasm Component implementing `cordis:plugin@0.2.0`.
+/// Build a real raw-WIT Wasm Component implementing `cordis:plugin@0.4.0`.
 ///
 /// Modes:
 /// - `require_net_cap`: whether `descriptor()` declares `net:http` as required.
@@ -57,7 +58,7 @@ fn build_raw_wit_component(
     trap_in_activate: bool,
     trap_in_service: bool,
 ) -> Vec<u8> {
-    let perms_len = if require_net_cap { 51 } else { 0 };
+    let (perms_disc, perms_len) = if require_net_cap { (1, 51) } else { (0, 0) };
     let activate_body = if trap_in_activate {
         "unreachable"
     } else {
@@ -65,11 +66,11 @@ fn build_raw_wit_component(
         ;; 1. Call context.generation(ctx)
         (drop (call $host_generation (local.get $ctx)))
 
-        ;; 2. Call context.provide_service(ctx, "wasm.echo", fingerprint=0, [CBOR=1, JSON=0], callback_id=1)
+        ;; 2. Call context.provide_service(ctx, "wasm.echo", fingerprint=None, [CBOR=1, JSON=0], callback_id=1)
         (call $host_provide_service
           (local.get $ctx)
           (i32.const 120) (i32.const 9)
-          (i64.const 0)
+          (i32.const 0) (i64.const 0)
           (i32.const 160) (i32.const 2)
           (i32.const 1)
           (i32.const 800))
@@ -94,11 +95,11 @@ fn build_raw_wit_component(
           (i32.const 1)
           (i32.const 920))
 
-        ;; 4. Call context.emit_event(ctx, "wasm.started", scoped=0, JSON=0, "{\"started\":true}", origin=None)
+        ;; 4. Call context.emit_event(ctx, "wasm.started", target_scope=None, JSON=0, "{\"started\":true}", origin=None)
         (call $host_emit_event
           (local.get $ctx)
           (i32.const 200) (i32.const 12)
-          (i32.const 0)
+          (i32.const 0) (i32.const 0)
           (i32.const 0)
           (i32.const 220) (i32.const 16)
           (i32.const 0)
@@ -116,12 +117,6 @@ fn build_raw_wit_component(
     } else {
         r#"
         ;; Echo back the exact codec, method, and payload in Ok(service-envelope) at retptr 960
-        ;; offset 0: discriminant = 0 (ok)
-        ;; offset 4: codec (u8)
-        ;; offset 8: method ptr
-        ;; offset 12: method len
-        ;; offset 16: payload ptr
-        ;; offset 20: payload len
         (i32.store8 (i32.const 960) (i32.const 0))
         (i32.store8 (i32.const 964) (local.get $codec))
         (i32.store (i32.const 968) (local.get $method_ptr))
@@ -135,7 +130,7 @@ fn build_raw_wit_component(
     let wat_src = format!(
         r#"
 (component
-  (import "cordis:plugin/types@0.3.0" (instance $types
+  (import "cordis:plugin/types@0.4.0" (instance $types
     (type $d-codec (enum "json" "cbor" "rkyv" "postcard"))
     (export "codec" (type $i-codec (eq $d-codec)))
     (type $d-status-code (enum
@@ -144,7 +139,7 @@ fn build_raw_wit_component(
       "unavailable" "codec-unsupported" "polled-after-completion" "codec-changed"
     ))
     (export "status-code" (type $i-status-code (eq $d-status-code)))
-    (type $d-event-role (enum "observer" "responder" "mapper" "around"))
+    (type $d-event-role (enum "observer" "responder" "mapper"))
     (export "event-role" (type $i-event-role (eq $d-event-role)))
     (type $d-listener-flags (flags "global" "prepend" "once"))
     (export "listener-flags" (type $i-listener-flags (eq $d-listener-flags)))
@@ -152,8 +147,19 @@ fn build_raw_wit_component(
     (export "close-reason" (type $i-close-reason (eq $d-close-reason)))
     (type $d-service-envelope (record (field "codec" $i-codec) (field "method" string) (field "payload" (list u8))))
     (export "service-envelope" (type $i-service-envelope (eq $d-service-envelope)))
-    (type $d-event-envelope (record (field "codec" $i-codec) (field "event-name" string) (field "payload" (list u8))))
+    (type $d-event-envelope (record
+      (field "codec" $i-codec)
+      (field "event-name" string)
+      (field "payload" (list u8))
+      (field "origin-tag" (option u64))
+    ))
     (export "event-envelope" (type $i-event-envelope (eq $d-event-envelope)))
+    (type $d-portable-service-entry (record
+      (field "name" string)
+      (field "codecs" (list $i-codec))
+      (field "contract-fingerprint" (option u64))
+    ))
+    (export "portable-service-entry" (type $i-portable-service-entry (eq $d-portable-service-entry)))
     (type $d-plugin-error (record (field "status" $i-status-code) (field "code" string) (field "message" string)))
     (export "plugin-error" (type $i-plugin-error (eq $d-plugin-error)))
     (type $d-plugin-descriptor (record
@@ -162,8 +168,8 @@ fn build_raw_wit_component(
       (field "version" string)
       (field "codecs" (list $i-codec))
       (field "inject" (list string))
-      (field "permissions-json" string)
-      (field "locales" string)
+      (field "permissions-json" (option string))
+      (field "locales" (option string))
     ))
     (export "plugin-descriptor" (type $i-plugin-descriptor (eq $d-plugin-descriptor)))
   ))
@@ -174,10 +180,11 @@ fn build_raw_wit_component(
   (alias export $types "close-reason" (type $t-close-reason))
   (alias export $types "service-envelope" (type $t-service-envelope))
   (alias export $types "event-envelope" (type $t-event-envelope))
+  (alias export $types "portable-service-entry" (type $t-portable-service-entry))
   (alias export $types "plugin-error" (type $t-plugin-error))
   (alias export $types "plugin-descriptor" (type $t-plugin-descriptor))
 
-  (import "cordis:plugin/host@0.3.0" (instance $host
+  (import "cordis:plugin/host@0.4.0" (instance $host
     (export "codec" (type $h-codec (eq $t-codec)))
     (export "event-role" (type $h-event-role (eq $t-event-role)))
     (export "listener-flags" (type $h-listener-flags (eq $t-listener-flags)))
@@ -186,13 +193,14 @@ fn build_raw_wit_component(
     (export "plugin-error" (type $h-plugin-error (eq $t-plugin-error)))
 
     (export "registration" (type $h-reg (sub resource)))
+    (export "scope" (type $h-scope (sub resource)))
     (export "context" (type $h-ctx (sub resource)))
 
     (export "[method]context.generation" (func (param "self" (borrow $h-ctx)) (result u64)))
     (export "[method]context.provide-service" (func
       (param "self" (borrow $h-ctx))
       (param "service-name" string)
-      (param "contract-fingerprint" u64)
+      (param "contract-fingerprint" (option u64))
       (param "codecs" (list $h-codec))
       (param "callback-id" u32)
       (result (result (own $h-reg) (error $h-plugin-error)))
@@ -209,7 +217,7 @@ fn build_raw_wit_component(
     (export "[method]context.emit-event" (func
       (param "self" (borrow $h-ctx))
       (param "event-name" string)
-      (param "scoped" bool)
+      (param "target-scope" (option (borrow $h-scope)))
       (param "codec" $h-codec)
       (param "payload" (list u8))
       (param "origin-tag" (option u64))
@@ -247,62 +255,49 @@ fn build_raw_wit_component(
   (core module $guest_mod
     (import "env" "memory" (memory 2))
     (import "host" "generation" (func $host_generation (param i32) (result i64)))
-    (import "host" "provide-service" (func $host_provide_service (param i32 i32 i32 i64 i32 i32 i32 i32)))
+    (import "host" "provide-service" (func $host_provide_service (param i32 i32 i32 i32 i64 i32 i32 i32 i32)))
     (import "host" "subscribe-event" (func $host_subscribe_event (param i32 i32 i32 i32 i32 i32 i32 i32 i32)))
-    (import "host" "emit-event" (func $host_emit_event (param i32 i32 i32 i32 i32 i32 i32 i32 i64 i32)))
+    (import "host" "emit-event" (func $host_emit_event (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i64 i32)))
 
-    ;; Static strings in linear memory:
-    ;; 0..14: id = "raw-wit-plugin" (len 14)
     (data (i32.const 0) "raw-wit-plugin")
-    ;; 20..34: name = "Raw WIT Plugin" (len 14)
     (data (i32.const 20) "Raw WIT Plugin")
-    ;; 40..45: version = "0.3.0" (len 5)
-    (data (i32.const 40) "0.3.0")
-    ;; 50..101: permissions-json for net:http (len 51)
+    (data (i32.const 40) "0.4.0")
     (data (i32.const 50) "[{{\"name\":\"net:http\",\"scope\":\"https://example.com\"}}]")
-    ;; 120..129: "wasm.echo" (len 9)
     (data (i32.const 120) "wasm.echo")
-    ;; 160..162: codecs [CBOR=1, JSON=0]
     (data (i32.const 160) "\01\00")
-    ;; 180..189: "wasm.ping" (len 9)
     (data (i32.const 180) "wasm.ping")
-    ;; 200..212: "wasm.started" (len 12)
     (data (i32.const 200) "wasm.started")
-    ;; 220..236: started json payload (len 16)
     (data (i32.const 220) "{{\"started\":true}}")
-    ;; 260..275: pong json payload (len 15)
     (data (i32.const 260) "{{\"pong\":\"wasm\"}}")
-    ;; 280..288: "wasm.map" (len 8)
     (data (i32.const 280) "wasm.map")
 
     (func (export "descriptor") (result i32)
-      ;; plugin-descriptor at 600:
-      ;; offset 0: id = (0, 14)
       (i32.store (i32.const 600) (i32.const 0))
       (i32.store (i32.const 604) (i32.const 14))
-      ;; offset 8: name = (20, 14)
       (i32.store (i32.const 608) (i32.const 20))
       (i32.store (i32.const 612) (i32.const 14))
-      ;; offset 16: version = (40, 5)
       (i32.store (i32.const 616) (i32.const 40))
       (i32.store (i32.const 620) (i32.const 5))
-      ;; offset 24: codecs = (160, 2)
       (i32.store (i32.const 624) (i32.const 160))
       (i32.store (i32.const 628) (i32.const 2))
-      ;; offset 32: inject = (0, 0)
       (i32.store (i32.const 632) (i32.const 0))
       (i32.store (i32.const 636) (i32.const 0))
-      ;; offset 40: permissions-json = (50, {perms_len})
-      (i32.store (i32.const 640) (i32.const 50))
-      (i32.store (i32.const 644) (i32.const {perms_len}))
-      ;; offset 48: locales = (0, 0)
-      (i32.store (i32.const 648) (i32.const 0))
+      (i32.store (i32.const 640) (i32.const {perms_disc}))
+      (i32.store (i32.const 644) (i32.const 50))
+      (i32.store (i32.const 648) (i32.const {perms_len}))
       (i32.store (i32.const 652) (i32.const 0))
+      (i32.store (i32.const 656) (i32.const 0))
+      (i32.store (i32.const 660) (i32.const 0))
       (i32.const 600)
     )
 
     (func (export "activate") (param $ctx i32) (param $codec i32) (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
       {activate_body}
+    )
+
+    (func (export "rehydrate") (param $ctx i32) (param $codec i32) (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (i32.store8 (i32.const 900) (i32.const 0))
+      (i32.const 900)
     )
 
     (func (export "invoke-service")
@@ -323,23 +318,25 @@ fn build_raw_wit_component(
       (param $name_len i32)
       (param $payload_ptr i32)
       (param $payload_len i32)
+      (param $origin_disc i32)
+      (param $origin_val i64)
       (result i32)
-      ;; Return Ok(Some(EventEnvelope {{ codec: JSON=0, event_name: "wasm.ping", payload: "{{\"pong\":\"wasm\"}}" }})) at 1024
-      ;; offset 0: result disc = 0 (ok)
-      ;; offset 4: option disc = 1 (some)
-      ;; offset 8: codec = 0 (json)
-      ;; offset 12: event_name ptr = 180
-      ;; offset 16: event_name len = 9
-      ;; offset 20: payload ptr = 260
-      ;; offset 24: payload len = 15
+      ;; Return Ok(Some(EventEnvelope)) at 8-byte aligned 1024
       (i32.store8 (i32.const 1024) (i32.const 0))
-      (i32.store8 (i32.const 1028) (i32.const 1))
-      (i32.store8 (i32.const 1032) (i32.const 0))
-      (i32.store (i32.const 1036) (i32.const 180))
-      (i32.store (i32.const 1040) (i32.const 9))
-      (i32.store (i32.const 1044) (i32.const 260))
-      (i32.store (i32.const 1048) (i32.const 15))
+      (i32.store8 (i32.const 1032) (i32.const 1))
+      (i32.store8 (i32.const 1040) (i32.const 0))
+      (i32.store (i32.const 1044) (i32.const 180))
+      (i32.store (i32.const 1048) (i32.const 9))
+      (i32.store (i32.const 1052) (i32.const 260))
+      (i32.store (i32.const 1056) (i32.const 15))
+      (i32.store8 (i32.const 1064) (local.get $origin_disc))
+      (i64.store (i32.const 1072) (local.get $origin_val))
       (i32.const 1024)
+    )
+
+    (func (export "on-portable-service-change") (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i64) (result i32)
+      (i32.store8 (i32.const 1100) (i32.const 0))
+      (i32.const 1100)
     )
 
     (func (export "dispose") (param $reason i32) (result i32)
@@ -364,11 +361,17 @@ fn build_raw_wit_component(
   (func $l_activate (param "ctx" (own $t-ctx)) (param "config-codec" $t-codec) (param "config" (list u8)) (result (result (error $t-plugin-error)))
     (canon lift (core func $guest_inst "activate") (memory $mem) (realloc $realloc))
   )
+  (func $l_rehydrate (param "ctx" (own $t-ctx)) (param "config-codec" $t-codec) (param "config" (list u8)) (result (result (error $t-plugin-error)))
+    (canon lift (core func $guest_inst "rehydrate") (memory $mem) (realloc $realloc))
+  )
   (func $l_invoke_service (param "callback-id" u32) (param "request" $t-service-envelope) (result (result $t-service-envelope (error $t-plugin-error)))
     (canon lift (core func $guest_inst "invoke-service") (memory $mem) (realloc $realloc))
   )
   (func $l_invoke_event (param "callback-id" u32) (param "event" $t-event-envelope) (result (result (option $t-event-envelope) (error $t-plugin-error)))
     (canon lift (core func $guest_inst "invoke-event") (memory $mem) (realloc $realloc))
+  )
+  (func $l_on_portable_service_change (param "callback-id" u32) (param "service-name" string) (param "entry" (option $t-portable-service-entry)) (result (result (error $t-plugin-error)))
+    (canon lift (core func $guest_inst "on-portable-service-change") (memory $mem) (realloc $realloc))
   )
   (func $l_dispose (param "reason" $t-close-reason) (result (result (error $t-plugin-error)))
     (canon lift (core func $guest_inst "dispose") (memory $mem) (realloc $realloc))
@@ -380,15 +383,18 @@ fn build_raw_wit_component(
     (export "close-reason" (type $t-close-reason))
     (export "service-envelope" (type $t-service-envelope))
     (export "event-envelope" (type $t-event-envelope))
+    (export "portable-service-entry" (type $t-portable-service-entry))
     (export "plugin-descriptor" (type $t-plugin-descriptor))
     (export "plugin-error" (type $t-plugin-error))
     (export "descriptor" (func $l_descriptor))
     (export "activate" (func $l_activate))
+    (export "rehydrate" (func $l_rehydrate))
     (export "invoke-service" (func $l_invoke_service))
     (export "invoke-event" (func $l_invoke_event))
+    (export "on-portable-service-change" (func $l_on_portable_service_change))
     (export "dispose" (func $l_dispose))
   )
-  (export "cordis:plugin/guest@0.3.0" (instance $guest_export))
+  (export "cordis:plugin/guest@0.4.0" (instance $guest_export))
 )
 "#
     );
@@ -456,7 +462,7 @@ fn prepare_host_bridge(slot: Arc<Mutex<Option<ForeignContext>>>) -> PreparedPlug
 
 #[tokio::test]
 async fn wasm_component_lifecycle_services_and_events_cbor_and_json() {
-    assert_eq!(CORDIS_WIT_PACKAGE, "cordis:plugin@0.3.0");
+    assert_eq!(CORDIS_WIT_PACKAGE, "cordis:plugin@0.4.0");
 
     let wasm_bytes = build_raw_wit_component(false, false, false);
     assert_eq!(
@@ -526,7 +532,6 @@ async fn wasm_component_lifecycle_services_and_events_cbor_and_json() {
         &contract,
         &CodecSet::new([CodecId::Cbor, CodecId::Json]),
     )
-    .await
     .expect("bind CBOR service");
     assert_eq!(bound_cbor.codec(), CodecId::Cbor);
 
@@ -545,7 +550,6 @@ async fn wasm_component_lifecycle_services_and_events_cbor_and_json() {
         &contract,
         &CodecSet::new([CodecId::Json]),
     )
-    .await
     .expect("bind JSON service");
     assert_eq!(bound_json.codec(), CodecId::Json);
 
@@ -686,7 +690,6 @@ async fn wasm_component_trap_drops_store_cleanly_with_zero_leaks() {
         &contract,
         &CodecSet::new([CodecId::Json]),
     )
-    .await
     .expect("bind succeeds before trap");
 
     let call_err = bound

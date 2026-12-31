@@ -1,5 +1,7 @@
 use super::*;
 use crate::service::PortableValueNode;
+#[cfg(not(target_family = "wasm"))]
+use crate::test_harness as harness;
 use crate::{Context, Plugin, PreparedPlugin};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -189,19 +191,23 @@ async fn t111_close_wins_at_issue_admission(restart: bool) {
         "T111 boundary={} stale_generation=1 resources=0 ordinary_fibers=0",
         if restart { "restart" } else { "dispose" }
     );
+    captures.lock().clear();
+    let _ = root.dispose_fiber_graph_with_outcomes().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+crate::test_harness::cordis_test! {
 async fn t111_restart_closes_generation_at_capability_issue_admission() {
     t111_close_wins_at_issue_admission(true).await;
 }
+}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+crate::test_harness::cordis_test! {
 async fn t111_dispose_closes_generation_at_capability_issue_admission() {
     t111_close_wins_at_issue_admission(false).await;
 }
+}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+crate::test_harness::cordis_test! {
 async fn t111_mutation_accepting_stale_issue_is_detected() {
     let root = Context::new();
     let captures = Arc::new(Mutex::new(Vec::new()));
@@ -251,9 +257,11 @@ async fn t111_mutation_accepting_stale_issue_is_detected() {
             .unwrap(),
         PortableCapabilitySnapshot::default()
     );
+    captures.lock().clear(); let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn serialized_capability_refuses_same_domain_before_callback_work() {
     let context = Context::new();
     let capability = { ForeignContextCapability::capture(&context).unwrap() };
@@ -289,8 +297,9 @@ async fn serialized_capability_refuses_same_domain_before_callback_work() {
 
     context.fiber.dispose().await;
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn stale_serialized_generation_wins_over_reentry_for_start_and_stream() {
     let context = Context::new();
     let capability = ForeignContextCapability::capture(&context).unwrap();
@@ -322,6 +331,7 @@ async fn stale_serialized_generation_wins_over_reentry_for_start_and_stream() {
         Err(PortableCapabilityError::StaleGeneration)
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
 }
 
 #[test]
@@ -380,7 +390,7 @@ fn envelope_rejects_duplicate_and_missing_owned_claims() {
     ));
 }
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn envelope_failures_return_every_move_only_authority_intact() {
     let context = Context::new();
     let owned = issued(&context, Arc::new(AtomicUsize::new(0)));
@@ -427,8 +437,9 @@ async fn envelope_failures_return_every_move_only_authority_intact() {
     drop(duplicate);
     assert_eq!(context.root.capabilities.snapshot(), Default::default());
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn initial_envelope_rotation_refusal_returns_a_releasable_owner() {
     let context = Context::new();
     let mut owned = issued(&context, Arc::new(AtomicUsize::new(0)));
@@ -447,6 +458,7 @@ async fn initial_envelope_rotation_refusal_returns_a_releasable_owner() {
     assert_eq!(recovered.occurrence(), occurrence);
     recovered.release().await.unwrap();
     assert_eq!(context.root.capabilities.snapshot(), Default::default());
+}
 }
 
 #[test]
@@ -519,7 +531,7 @@ fn staged_transfer_rejects_the_complete_malformed_graph_before_commit() {
     assert!(restored.occurrence.validate_owner(restored.claim).is_ok());
 }
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn repeated_operations_and_streams_return_to_exact_child_and_journal_baseline() {
     let context = Context::new();
     let capability = bound(&context);
@@ -568,8 +580,9 @@ async fn repeated_operations_and_streams_return_to_exact_child_and_journal_basel
     );
     assert!(semantic.fiber.disposables.lock().tokens().is_empty());
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn portable_event_refuses_same_serialized_domain_before_claiming_once_listener() {
     use crate::event::{DispatchError, ListenerOptions, PortableEventContract};
 
@@ -631,9 +644,11 @@ async fn portable_event_refuses_same_serialized_domain_before_claiming_once_list
         Ok(crate::QueryOutcome::Miss)
     ));
     consumer.dispose().await.unwrap();
+    contexts.lock().clear(); let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn portable_event_refuses_a_serialized_cycle_across_two_domains() {
     use crate::event::{DispatchError, ListenerOptions, PortableEventContract};
     use crate::service::PortableExecutionDomain;
@@ -720,9 +735,11 @@ async fn portable_event_refuses_a_serialized_cycle_across_two_domains() {
         Ok(crate::QueryOutcome::Answer(_))
     ));
     peer_fiber.dispose().await.unwrap();
+    contexts.lock().clear(); let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn portable_around_next_cannot_reenter_its_own_serialized_domain() {
     use crate::event::{
         DispatchError, ListenerOptions, PortableAroundFailure, PortableEventContract, PortableNext,
@@ -801,9 +818,11 @@ async fn portable_around_next_cannot_reenter_its_own_serialized_domain() {
     );
     assert_eq!(inner_calls.load(Ordering::SeqCst), 0);
     peer_fiber.dispose().await.unwrap();
+    contexts.lock().clear(); let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn stream_sender_drop_drains_committed_items_then_reports_eof() {
     let root = Context::new();
     let capability = bound(&root);
@@ -825,8 +844,9 @@ async fn stream_sender_drop_drains_committed_items_then_reports_eof() {
     );
     owner.release().await.unwrap();
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn stream_owner_generation_disposes_the_stream_while_provider_stays_live() {
     let root = Context::new();
     let provider = bound(&root);
@@ -856,9 +876,11 @@ async fn stream_owner_generation_disposes_the_stream_while_provider_stays_live()
     .unwrap();
     assert_eq!(provider.portable_capability_snapshot().unwrap().streams, 0);
     owner.release().await.unwrap();
+    contexts.lock().clear(); let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn portable_call_moves_one_stream_half_and_cross_generation_credit_unblocks_send() {
     let root = Context::new();
     let contexts = Arc::new(Mutex::new(Vec::new()));
@@ -871,7 +893,7 @@ async fn portable_call_moves_one_stream_half_and_cross_generation_credit_unblock
                 .unwrap(),
         );
     }
-    let contexts = contexts.lock().clone();
+    let contexts = std::mem::take(&mut *contexts.lock());
     let provider = bound(&contexts[0]);
     let source = bound(&contexts[1]);
     let destination = bound(&contexts[2]);
@@ -1002,9 +1024,14 @@ async fn portable_call_moves_one_stream_half_and_cross_generation_credit_unblock
         fiber.dispose().await.unwrap();
     }
     assert_eq!(root.runtime_snapshot().fibers().len(), 1);
+    let _ = root.dispose_fiber_graph_with_outcomes().await;
 }
-
+}
+#[cfg(any())]
 #[tokio::test]
+async fn stream_half_boundary_stop_marker() {}
+
+crate::test_harness::cordis_test! {
 async fn stream_close_and_provider_release_publish_one_terminal_outcome() {
     let context = Context::new();
     let capability = bound(&context);
@@ -1058,8 +1085,9 @@ async fn stream_close_and_provider_release_publish_one_terminal_outcome() {
         Default::default()
     );
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn one_stream_releases_exactly_one_of_two_ordered_sends_per_credit() {
     let context = Context::new();
     let capability = bound(&context);
@@ -1113,8 +1141,9 @@ async fn one_stream_releases_exactly_one_of_two_ordered_sends_per_credit() {
         Default::default()
     );
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn new_stream_send_cannot_take_credit_from_an_older_waiter() {
     let context = Context::new();
     let capability = bound(&context);
@@ -1138,8 +1167,9 @@ async fn new_stream_send_cannot_take_credit_from_an_older_waiter() {
     receiver.close().await.unwrap();
     owned.release().await.unwrap();
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn cancelling_the_head_stream_waiter_promotes_the_exact_tail_item() {
     let context = Context::new();
     let capability = bound(&context);
@@ -1185,8 +1215,9 @@ async fn cancelling_the_head_stream_waiter_promotes_the_exact_tail_item() {
         Default::default()
     );
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn exhausted_fresh_waiter_identity_leaves_stream_state_unchanged_and_reuses_a_slot() {
     let context = Context::new();
     let capability = bound(&context);
@@ -1234,8 +1265,9 @@ async fn exhausted_fresh_waiter_identity_leaves_stream_state_unchanged_and_reuse
         Default::default()
     );
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn release_winning_between_precheck_and_child_admission_refuses_the_child() {
     let context = Context::new();
     let capability = bound(&context);
@@ -1270,8 +1302,9 @@ async fn release_winning_between_precheck_and_child_admission_refuses_the_child(
     drop(state);
     assert!(semantic.fiber.disposables.lock().tokens().is_empty());
 }
+}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+crate::test_harness::cordis_test! {
 async fn stream_bilateral_admission_refusal_retains_typed_zero_contender_terminal() {
     let root = Context::new();
     let contexts = Arc::new(Mutex::new(Vec::new()));
@@ -1284,7 +1317,7 @@ async fn stream_bilateral_admission_refusal_retains_typed_zero_contender_termina
                 .unwrap(),
         );
     }
-    let contexts = contexts.lock().clone();
+    let contexts = std::mem::take(&mut *contexts.lock());
     let provider = bound(&contexts[0]);
     let consumer = bound(&contexts[1]);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1349,9 +1382,11 @@ async fn stream_bilateral_admission_refusal_retains_typed_zero_contender_termina
     fibers[0].dispose().await.unwrap();
     assert_eq!(root.root.capabilities.snapshot(), Default::default());
     assert_eq!(root.runtime_snapshot().fibers().len(), 1);
+    let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn terminal_readiness_observed_after_publication_cannot_lose_wakeup() {
     let terminal = TerminalOccurrence::new();
     terminal.mark_admission_refused();
@@ -1372,6 +1407,7 @@ async fn terminal_readiness_observed_after_publication_cannot_lose_wakeup() {
     .await
     .expect("published readiness and cleanup state remain observable");
 }
+}
 
 #[test]
 fn terminal_finalizer_claim_has_exactly_one_winner() {
@@ -1381,7 +1417,7 @@ fn terminal_finalizer_claim_has_exactly_one_winner() {
     assert!(!terminal.claim_finalizer_as(PortableTerminalClaim::ProviderDisposal));
 }
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn terminal_receipt_freezes_at_barrier_and_ignores_late_contenders() {
     let terminal = Arc::new(TerminalOccurrence::new());
     terminal.finish_admission(None);
@@ -1399,8 +1435,9 @@ async fn terminal_receipt_freezes_at_barrier_and_ignores_late_contenders() {
     assert_eq!(late.winner, PortableTerminalClaim::Completed);
     assert_eq!(late.contenders, 1);
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn concurrent_terminal_publishers_freeze_one_interleaved_claim_snapshot() {
     let terminal = Arc::new(TerminalOccurrence::new());
     terminal.request_finalizer(PortableTerminalClaim::Completed);
@@ -1435,8 +1472,9 @@ async fn concurrent_terminal_publishers_freeze_one_interleaved_claim_snapshot() 
     assert_eq!(first.contenders, 2);
     assert_eq!(terminal.finalized_outcome(), Some(first));
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn caller_cancel_and_release_join_the_same_blocked_operation_cleanup() {
     let context = Context::new();
     let capability = bound(&context);
@@ -1493,8 +1531,9 @@ async fn caller_cancel_and_release_join_the_same_blocked_operation_cleanup() {
         Default::default()
     );
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn stream_close_and_release_join_the_same_blocked_stream_cleanup() {
     let context = Context::new();
     let capability = bound(&context);
@@ -1532,8 +1571,9 @@ async fn stream_close_and_release_join_the_same_blocked_stream_cleanup() {
         Default::default()
     );
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn explicit_release_and_provider_cleanup_share_one_resource_barrier() {
     let context = Context::new();
     let capability = bound(&context);
@@ -1577,8 +1617,9 @@ async fn explicit_release_and_provider_cleanup_share_one_resource_barrier() {
         Default::default()
     );
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn release_drops_claimed_owner_cleanup_after_every_commit_guard() {
     struct DropProbe {
         owner: Arc<Fiber>,
@@ -1622,8 +1663,9 @@ async fn release_drops_claimed_owner_cleanup_after_every_commit_guard() {
         "claimed cleanup destruction must run after gates, journal, and occurrence state unlock"
     );
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn release_losing_final_commit_joins_the_occurrence_terminal_barrier() {
     let context = Context::new();
     let capability = bound(&context);
@@ -1667,8 +1709,9 @@ async fn release_losing_final_commit_joins_the_occurrence_terminal_barrier() {
         Err(PortableCapabilityError::StaleOccurrence)
     ));
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn distinct_stale_owner_classification_survives_later_provider_close() {
     let root = Context::new();
     let contexts = Arc::new(Mutex::new(Vec::new()));
@@ -1681,7 +1724,7 @@ async fn distinct_stale_owner_classification_survives_later_provider_close() {
                 .unwrap(),
         );
     }
-    let contexts = contexts.lock().clone();
+    let contexts = std::mem::take(&mut *contexts.lock());
     let provider = bound(&contexts[0]);
     let destination = bound(&contexts[1]);
     let contract = contract("distinct-stale-owner", 41);
@@ -1794,9 +1837,11 @@ async fn distinct_stale_owner_classification_survives_later_provider_close() {
     provider_dispose.await.unwrap().unwrap();
     owner_dispose.await.unwrap().unwrap();
     assert_eq!(root.runtime_snapshot().fibers().len(), 1);
+    let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn abandoned_call_recovery_releases_every_staged_owner() {
     let context = Context::new();
     let capability = bound(&context);
@@ -1819,8 +1864,9 @@ async fn abandoned_call_recovery_releases_every_staged_owner() {
         "dropping refused-call recovery must retain drop-means-release semantics"
     );
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn call_recovery_preserves_ordered_transfer_and_borrow_claims() {
     let context = Context::new();
     let first = issued(&context, Arc::new(AtomicUsize::new(0)));
@@ -1875,8 +1921,9 @@ async fn call_recovery_preserves_ordered_transfer_and_borrow_claims() {
     }
     borrowed.release().await.unwrap();
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn release_winner_survives_caller_cancellation_and_publishes_cleanup() {
     let context = Context::new();
     let capability = bound(&context);
@@ -1915,8 +1962,9 @@ async fn release_winner_survives_caller_cancellation_and_publishes_cleanup() {
         Default::default()
     );
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn successful_operation_cleanup_survives_invoker_cancellation() {
     let context = Context::new();
     let capability = bound(&context);
@@ -1978,8 +2026,9 @@ async fn successful_operation_cleanup_survives_invoker_cancellation() {
         Default::default()
     );
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn terminal_receipt_waits_for_cleanup_and_journal_replacement_release() {
     let context = Context::new();
     let capability = bound(&context);
@@ -2032,8 +2081,9 @@ async fn terminal_receipt_waits_for_cleanup_and_journal_replacement_release() {
         Default::default()
     );
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn receipt_waits_until_provider_owned_cleanup_returns_to_its_drain() {
     let context = Context::new();
     let capability = bound(&context);
@@ -2074,8 +2124,9 @@ async fn receipt_waits_until_provider_owned_cleanup_returns_to_its_drain() {
     drop(owned);
     assert_eq!(ledger.snapshot(), Default::default());
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn resource_cleanup_error_publishes_once_and_unblocks_every_waiter() {
     let context = Context::new();
     let capability = bound(&context);
@@ -2149,8 +2200,9 @@ async fn resource_cleanup_error_publishes_once_and_unblocks_every_waiter() {
     );
     healthy.release().await.unwrap();
 }
+}
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn child_cleanup_panic_publishes_once_and_provider_waiter_finishes() {
     let context = Context::new();
     let capability = bound(&context);
@@ -2236,4 +2288,5 @@ async fn child_cleanup_panic_publishes_once_and_provider_waiter_finishes() {
         capability.portable_capability_snapshot().unwrap(),
         Default::default()
     );
+}
 }

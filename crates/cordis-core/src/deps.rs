@@ -226,6 +226,8 @@ mod tests {
     use super::*;
     use crate::context::{Context, RealmKey};
     use crate::fiber::{DependencyEdge, Fiber};
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_harness as harness;
 
     fn fiber(name: &str, edges: &[(&str, RealmKey)]) -> Arc<Fiber> {
         Fiber::new_with_edges(
@@ -287,7 +289,7 @@ mod tests {
         assert_eq!(found[0].id(), overlap.id());
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn late_registration_cannot_resurrect_a_dead_fiber() {
         let index = DependencyIndex::new();
         let fiber = fiber("dead", &[("svc", RealmKey::DEFAULT)]);
@@ -299,6 +301,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
     }
 
     #[test]

@@ -22,6 +22,9 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+fn start_v8(id: V8CompatibilityDomainId) -> Arc<V8ActorExecutor> {
+    Arc::new(V8ActorExecutor::start_compatibility_domain(id, Default::default()).unwrap())
+}
 
 include!("../../cordis-executor/fixtures/portable/generated_lookup.rs");
 include!("../fixtures/portable/generated_echo.rs");
@@ -196,7 +199,7 @@ async fn generated_v8_dispatcher_reaches_native_listener_through_core_event_stor
         .unwrap();
 
     let domain = V8CompatibilityDomainId::new("fixture/portable-event-v8").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     let plugin = ForeignPlugin::new("fixture/portable-event-v8", executor.clone());
     let definition = Plugin::prepare(
         &plugin,
@@ -238,7 +241,7 @@ async fn generated_v8_waterfall_resumes_its_tail_with_the_around_transformed_pac
         .await
         .unwrap();
     let domain = V8CompatibilityDomainId::new("fixture/portable-event-v8-waterfall").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     let plugin = ForeignPlugin::new("fixture/portable-event-v8-waterfall", executor.clone());
     let definition = Plugin::prepare(
         &plugin,
@@ -276,7 +279,7 @@ async fn generated_v8_waterfall_resumes_its_tail_with_the_around_transformed_pac
 async fn generated_v8_waterfall_consumer_hard_interrupt_reclaims_its_adapter_ledger() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/v8-waterfall-interrupt").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     let plugin = ForeignPlugin::new("fixture/v8-waterfall-interrupt", executor.clone());
     let (config, checkpoint) = V8GuestConfig::portable_event_waterfall_checkpoint(domain);
     let definition = Plugin::prepare(&plugin, config).unwrap();
@@ -341,7 +344,7 @@ async fn wait_v8_waterfall_zero(executor: &V8ActorExecutor) {
 async fn active_generated_v8_waterfall_caller_cancellation_drains_its_suspension() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/v8-active-cancel").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     let (provider, checkpoint) = active_v8_waterfall_provider(executor.clone(), domain);
     let fiber = root.spawn(provider).await.unwrap();
     let reference = Arc::new(root.try_native::<GeneratedEcho>().unwrap());
@@ -378,7 +381,7 @@ async fn active_generated_v8_waterfall_caller_cancellation_drains_its_suspension
 async fn active_generated_v8_waterfall_restart_joins_the_suspended_generation() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/v8-active-restart").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     let (provider, checkpoint) = active_v8_waterfall_provider(executor.clone(), domain);
     let fiber = root.spawn(provider).await.unwrap();
     let reference = Arc::new(root.try_native::<GeneratedEcho>().unwrap());
@@ -424,7 +427,7 @@ async fn active_generated_v8_waterfall_restart_joins_the_suspended_generation() 
 async fn active_generated_v8_waterfall_dispose_joins_the_suspended_generation() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/v8-active-dispose").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     let (provider, checkpoint) = active_v8_waterfall_provider(executor.clone(), domain);
     let fiber = root.spawn(provider).await.unwrap();
     let reference = Arc::new(root.try_native::<GeneratedEcho>().unwrap());
@@ -457,7 +460,7 @@ async fn active_generated_v8_waterfall_dispose_joins_the_suspended_generation() 
 async fn active_generated_v8_waterfall_shutdown_joins_the_suspended_generation() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/v8-active-shutdown").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     let (provider, checkpoint) = active_v8_waterfall_provider(executor.clone(), domain);
     let fiber = root.spawn(provider).await.unwrap();
     let reference = Arc::new(root.try_native::<GeneratedEcho>().unwrap());
@@ -486,7 +489,7 @@ async fn active_generated_v8_waterfall_shutdown_joins_the_suspended_generation()
 async fn active_generated_v8_waterfall_hard_interrupt_joins_the_suspended_generation() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/v8-active-interrupt").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     let target_plugin = ForeignPlugin::new("fixture/v8-interrupt-target", executor.clone());
     let (target_config, checkpoint) =
         V8GuestConfig::portable_event_pending_around_listener(domain.clone());
@@ -525,8 +528,7 @@ async fn active_generated_v8_waterfall_hard_interrupt_joins_the_suspended_genera
         "before:interrupted-provider"
     );
     let peer_domain = V8CompatibilityDomainId::new("fixture/v8-interrupt-peer").unwrap();
-    let peer_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(peer_domain.clone()).unwrap());
+    let peer_executor = start_v8(peer_domain.clone());
     let peer_plugin = ForeignPlugin::new("fixture/v8-interrupt-peer", peer_executor.clone());
     let peer_definition = Plugin::prepare(
         &peer_plugin,
@@ -683,7 +685,7 @@ async fn active_generated_v8_waterfall_hard_interrupt_joins_the_suspended_genera
 async fn active_v8_query_actor_termination_keeps_panic_receipt_and_healthy_peer() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/v8-query-interrupt").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     let target_plugin = ForeignPlugin::new("fixture/v8-query-interrupt-target", executor.clone());
     let (target_config, checkpoint) =
         V8GuestConfig::portable_event_pending_query_listener(domain.clone());
@@ -693,8 +695,7 @@ async fn active_v8_query_actor_termination_keeps_panic_receipt_and_healthy_peer(
         .await
         .unwrap();
     let peer_domain = V8CompatibilityDomainId::new("fixture/v8-query-interrupt-peer").unwrap();
-    let peer_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(peer_domain.clone()).unwrap());
+    let peer_executor = start_v8(peer_domain.clone());
     let peer_plugin = ForeignPlugin::new("fixture/v8-query-interrupt-peer", peer_executor.clone());
     let peer_definition = Plugin::prepare(
         &peer_plugin,
@@ -745,7 +746,7 @@ async fn active_v8_query_actor_termination_keeps_panic_receipt_and_healthy_peer(
 async fn unavailable_and_closed_v8_query_around_ports_keep_lifecycle_diagnostics_and_receipts() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/v8-event-unavailable").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     let peer_plugin = ForeignPlugin::new("fixture/v8-unavailable-peer", executor.clone());
     let peer_definition = Plugin::prepare(
         &peer_plugin,
@@ -904,7 +905,7 @@ async fn unavailable_and_closed_v8_query_around_ports_keep_lifecycle_diagnostics
 async fn cancelling_interrupt_caller_does_not_cancel_the_claimed_generation_transaction() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/v8-interrupt-caller-cancel").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     let target_plugin = ForeignPlugin::new("fixture/v8-cancel-target", executor.clone());
     let (target_config, checkpoint) =
         V8GuestConfig::portable_event_pending_around_listener(domain.clone());
@@ -914,8 +915,7 @@ async fn cancelling_interrupt_caller_does_not_cancel_the_claimed_generation_tran
         .await
         .unwrap();
     let peer_domain = V8CompatibilityDomainId::new("fixture/v8-cancel-peer").unwrap();
-    let peer_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(peer_domain.clone()).unwrap());
+    let peer_executor = start_v8(peer_domain.clone());
     let peer_plugin = ForeignPlugin::new("fixture/v8-cancel-peer", peer_executor.clone());
     let peer_definition = Plugin::prepare(
         &peer_plugin,
@@ -982,7 +982,7 @@ async fn cancelling_interrupt_caller_does_not_cancel_the_claimed_generation_tran
 async fn actor_panic_after_interrupt_claim_finishes_the_supervisor_without_reopening() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/v8-interrupt-actor-panic").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     let plugin = ForeignPlugin::new("fixture/v8-interrupt-actor-panic", executor.clone());
     let (config, checkpoint) = V8GuestConfig::portable_event_pending_around_listener(domain);
     let definition = Plugin::prepare(&plugin, config).unwrap();
@@ -1032,7 +1032,7 @@ async fn actor_panic_after_interrupt_claim_finishes_the_supervisor_without_reope
 async fn shutdown_supersedes_a_committed_interrupt_without_reopening_admission() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/v8-interrupt-shutdown").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     let target_plugin = ForeignPlugin::new("fixture/v8-shutdown-target", executor.clone());
     let (target_config, checkpoint) =
         V8GuestConfig::portable_event_pending_around_listener(domain.clone());
@@ -1136,7 +1136,7 @@ async fn shutdown_supersedes_a_committed_interrupt_without_reopening_admission()
 async fn active_generated_v8_waterfall_second_resume_is_typed_already_used() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/v8-active-double").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     let plugin = ForeignPlugin::new("fixture/v8-active-double", executor.clone());
     let (config, checkpoint) =
         V8GuestConfig::portable_service_provider_checkpoint(domain, "active-waterfall-double");
@@ -1186,7 +1186,7 @@ async fn active_generated_v8_waterfall_second_resume_is_typed_already_used() {
 async fn generated_v8_waterfall_tail_failure_resumes_and_releases_the_suspension() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/portable-event-v8-tail-failure").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     for (name, config, diagnostic, kind, code) in [
         (
             "runtime",
@@ -1259,7 +1259,7 @@ async fn v8_receives_structured_contract_domain_and_panic_failures() {
         .await
         .unwrap();
     let domain = V8CompatibilityDomainId::new("fixture/portable-event-v8-errors").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
 
     let mismatch = run_error_scenario(
         &root,
@@ -1352,7 +1352,7 @@ async fn v8_projects_core_packet_and_missing_context_without_reclassification() 
         .await
         .unwrap();
     let domain = V8CompatibilityDomainId::new("fixture/portable-event-v8-lifecycle").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
 
     let invalid = run_error_scenario(
         &root,
@@ -1395,7 +1395,7 @@ async fn v8_projects_core_packet_and_missing_context_without_reclassification() 
 async fn generated_v8_listeners_use_core_query_waterfall_and_single_use_next() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/portable-event-v8-listeners").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
 
     let query_plugin =
         ForeignPlugin::new("fixture/portable-event-v8-query-listener", executor.clone());
@@ -1528,7 +1528,7 @@ async fn generated_v8_listeners_use_core_query_waterfall_and_single_use_next() {
 async fn generated_v8_query_domain_and_plain_throw_keep_distinct_kinds_and_exact_receipts() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/portable-event-v8-query-panic").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
 
     let domain_plugin =
         ForeignPlugin::new("fixture/portable-event-v8-query-domain", executor.clone());
@@ -1593,7 +1593,7 @@ async fn generated_v8_query_domain_and_plain_throw_keep_distinct_kinds_and_exact
 async fn v8_listener_control_is_stale_after_restart_and_replacement_is_distinct_and_usable() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/portable-event-v8-restart-control").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     let plugin = ForeignPlugin::new(
         "fixture/portable-event-v8-restart-control",
         executor.clone(),
@@ -1647,7 +1647,7 @@ async fn v8_listener_control_is_stale_after_restart_and_replacement_is_distinct_
 async fn cancelling_an_in_flight_v8_listener_releases_the_actor_and_generation() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/portable-event-v8-cancel").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
 
     let pending_plugin = ForeignPlugin::new(
         "fixture/portable-event-v8-pending-listener",
@@ -1710,7 +1710,7 @@ async fn cancelling_an_in_flight_v8_listener_releases_the_actor_and_generation()
 async fn cancelling_an_in_flight_v8_around_listener_releases_its_continuation() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/portable-event-v8-around-cancel").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
 
     let pending_plugin = ForeignPlugin::new(
         "fixture/portable-event-v8-pending-around-listener",
@@ -1784,7 +1784,7 @@ async fn cancelling_an_in_flight_v8_around_listener_releases_its_continuation() 
 async fn same_domain_v8_around_reentry_is_refused_instead_of_deadlocking() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/portable-event-v8-reentry").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     let mut fibers = Vec::new();
     for name in ["outer", "inner"] {
         let plugin = ForeignPlugin::new(format!("fixture/v8-{name}"), executor.clone());
@@ -1832,7 +1832,7 @@ async fn same_domain_v8_around_reentry_is_refused_instead_of_deadlocking() {
 async fn v8_around_preserves_the_original_downstream_invocation_failure() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/portable-event-v8-receipt").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
 
     let downstream = root
         .spawn(PreparedPlugin::from_input(FailingNativeAround, ()))
@@ -1889,7 +1889,7 @@ async fn v8_around_preserves_the_original_downstream_invocation_failure() {
 async fn generated_v8_observer_and_mapper_follow_the_provider_generation() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/portable-event-plain").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     for mapper in [false, true] {
         let plugin = ForeignPlugin::new("fixture/portable-event-plain", executor.clone());
         let definition = Plugin::prepare(
@@ -1967,7 +1967,7 @@ async fn generated_v8_observer_and_mapper_follow_the_provider_generation() {
 #[tokio::test]
 async fn late_shutdown_joins_retirement_after_initiating_runtime_exits() {
     let domain = V8CompatibilityDomainId::new("fixture/retirement-runtime-exit").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = start_v8(domain.clone());
     let root = Context::new();
     let plugin = ForeignPlugin::new("fixture/retirement-runtime-exit", executor.clone());
     let definition = Plugin::prepare(

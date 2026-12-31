@@ -344,8 +344,8 @@ impl PortableCapabilityRef {
         #[cfg(test)]
         if let Some(hook) = &self.before_stream_admission {
             hook.terminal.lock().replace(state.terminal.clone());
-            hook.reached.wait();
-            hook.proceed.wait();
+            crate::test_barrier_wait(&hook.reached);
+            crate::test_barrier_wait(&hook.proceed);
         }
         let mut step = StreamAdmission {
             occurrence: &self.occurrence,
@@ -1161,9 +1161,16 @@ impl Drop for PortableStreamReceiver {
         if self.state.halves.lock().receiver.claim == self.claim
             && !self.state.closing.swap(true, Ordering::AcqRel)
         {
-            self.state
-                .terminal
-                .request_finalizer(PortableTerminalClaim::CallerCancellation);
+            let provider_closing = self
+                .state
+                .provider
+                .upgrade()
+                .is_some_and(|p| !p.admits_generation(&self.state.provider_generation));
+            if !provider_closing {
+                self.state
+                    .terminal
+                    .request_finalizer(PortableTerminalClaim::CallerCancellation);
+            }
             self.state.detach_cancel();
         }
     }
@@ -1351,5 +1358,111 @@ impl PortableStreamReceiver {
             .cancel_occurrence()
             .await
             .map_err(|failure| PortableCapabilityError::Cleanup { failure })
+    }
+}
+
+#[cfg(all(test, not(verus)))]
+mod receiver_drop_tests {
+    use crate::capability::{
+        ForeignContextCapability, PortableCapabilityEndpoint, PortableTerminalClaim,
+    };
+    use crate::service::{PortableContract, PortableExecutionDomain};
+    use crate::test_harness::{self as harness, cordis_test};
+    use crate::{Context, Plugin, PreparedPlugin};
+    use parking_lot::Mutex;
+    use std::convert::Infallible;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct CaptureCtx(Arc<Mutex<Option<Context>>>);
+    impl Plugin for CaptureCtx {
+        type Config = ();
+        type Input = ();
+        type PrepareError = Infallible;
+        type ApplyError = Infallible;
+        fn prepare(&self, (): ()) -> Result<(), Infallible> {
+            Ok(())
+        }
+        async fn apply(&self, ctx: Context, (): &()) -> Result<(), Infallible> {
+            *self.0.lock() = Some(ctx);
+            Ok(())
+        }
+    }
+
+    cordis_test! {
+        async fn receiver_drop_distinguishes_active_caller_cancellation_from_closing_provider_disposal() {
+            let root = Context::new();
+            let spawn_fiber = |root: &Context| {
+                let root = root.clone();
+                async move {
+                    let slot = Arc::new(Mutex::new(None));
+                    let h = root
+                        .spawn(PreparedPlugin::from_input(CaptureCtx(Arc::clone(&slot)), ()))
+                        .await
+                        .expect("spawn fiber");
+                    let ctx = slot.lock().take().expect("captured context");
+                    let fcap = ForeignContextCapability::capture(&ctx).expect("capture capability");
+                    fcap.bind_portable_execution_domain(PortableExecutionDomain::reentrant())
+                        .expect("bind domain");
+                    (h, ctx, fcap)
+                }
+            };
+
+            let (prov_h1, _prov_ctx1, prov_f1) = spawn_fiber(&root).await;
+            let (cons_h, _cons_ctx, cons_f) = spawn_fiber(&root).await;
+            let endpoint: Arc<dyn PortableCapabilityEndpoint> =
+                Arc::new(|req| async move { Ok(req) });
+            let contract1 =
+                PortableContract::new("cordis.core", "stream", "rx.drop.active", "1.0.0", [1; 32])
+                    .unwrap();
+            let cap1 = prov_f1
+                .issue_portable_capability(contract1, Arc::clone(&endpoint))
+                .unwrap();
+            let borrowed1 = cap1.borrow(&cons_f).unwrap();
+            let (tx1, rx1) = borrowed1.open_stream(1).unwrap();
+            let receipt1 = rx1.completion_receipt();
+            drop(tx1);
+            drop(rx1);
+
+            let settled1 = tokio::time::timeout(Duration::from_millis(500), receipt1.wait_outcome())
+                .await
+                .expect("active receiver drop must detach stream cancellation promptly")
+                .expect("active receiver drop terminal outcome");
+            assert_eq!(settled1.winner, PortableTerminalClaim::CallerCancellation);
+
+            // Case 2: Receiver dropped while provider generation is already closing must yield to ProviderDisposal.
+            let (prov_h2, prov_ctx2, prov_f2) = spawn_fiber(&root).await;
+            let contract2 =
+                PortableContract::new("cordis.core", "stream", "rx.drop.closing", "1.0.0", [2; 32])
+                    .unwrap();
+            let cap2 = prov_f2.issue_portable_capability(contract2, endpoint).unwrap();
+            let borrowed2 = cap2.borrow(&cons_f).unwrap();
+            let (tx2, rx2) = borrowed2.open_stream(1).unwrap();
+            let receipt2 = rx2.completion_receipt();
+            drop(tx2);
+            let rx2_holder = Arc::new(Mutex::new(Some(rx2)));
+            let rx2_for_eff = Arc::clone(&rx2_holder);
+            let _eff = prov_ctx2
+                .effect(move || {
+                    let rx2_for_eff = Arc::clone(&rx2_for_eff);
+                    async move {
+                        drop(rx2_for_eff.lock().take());
+                        Ok::<(), Infallible>(())
+                    }
+                })
+                .expect("register LIFO closing drop effect");
+
+            prov_h2.dispose().await.expect("dispose closing provider");
+            let settled2 = receipt2
+                .wait_outcome()
+                .await
+                .expect("closing provider stream terminal outcome");
+            assert_eq!(settled2.winner, PortableTerminalClaim::ProviderDisposal);
+
+            cap1.release().await.unwrap();
+            let _ = cap2.release().await;
+            prov_h1.dispose().await.unwrap();
+            cons_h.dispose().await.unwrap();
+        }
     }
 }

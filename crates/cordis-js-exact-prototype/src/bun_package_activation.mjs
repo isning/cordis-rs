@@ -1,10 +1,31 @@
-function restoreConfig(value, sourceKey, targetKey) {
+const MAX_CONFIG_RESTORE_DEPTH = 64
+
+function restoreConfig(value, sourceKey, targetKey, depth = 0, seen = new WeakSet()) {
   if (!value || typeof value !== 'object') return value
-  if (Array.isArray(value)) return value.map(item => restoreConfig(item, sourceKey, targetKey))
-  if (Object.keys(value).length === 1 && typeof value[sourceKey] === 'string') {
-    return { [targetKey]: value[sourceKey] }
+  if (depth > MAX_CONFIG_RESTORE_DEPTH) {
+    throw new RangeError(`Bun package configuration exceeds maximum nesting depth (${MAX_CONFIG_RESTORE_DEPTH})`)
   }
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, restoreConfig(item, sourceKey, targetKey)]))
+  if (seen.has(value)) {
+    throw new TypeError('Bun package configuration contains a circular reference')
+  }
+  seen.add(value)
+  try {
+    if (Array.isArray(value)) {
+      return value.map(item => restoreConfig(item, sourceKey, targetKey, depth + 1, seen))
+    }
+    const keys = Object.keys(value)
+    if (keys.length === 1 && Object.hasOwn(value, sourceKey) && typeof value[sourceKey] === 'string') {
+      return { [targetKey]: value[sourceKey] }
+    }
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [
+        key,
+        restoreConfig(item, sourceKey, targetKey, depth + 1, seen),
+      ]),
+    )
+  } finally {
+    seen.delete(value)
+  }
 }
 
 async function resolveConfigSource(ctx, source, adapter) {

@@ -56,7 +56,13 @@ async fn explicit_contexts_are_distinct_core_runtimes_until_the_guest_generation
         Some(source_sha.as_str())
     );
 
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
     let fiber = root
         .spawn(prepared(&executor, false, "fixture/context-construction"))
@@ -93,7 +99,13 @@ async fn explicit_contexts_are_distinct_core_runtimes_until_the_guest_generation
 async fn construction_failure_reclaims_owned_runtimes_and_a_fresh_instance_recovers() {
     let official = oracle();
     assert_eq!(official["recoveryMatches"].as_bool(), Some(true));
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
 
     let error = root

@@ -44,7 +44,7 @@ async fn scoped_ctx(root: &Context) -> (FiberHandle, Context) {
         .spawn(PreparedPlugin::from_input(Capture(captured.clone()), ()))
         .await
         .unwrap();
-    let ctx = captured.lock().clone().unwrap();
+    let ctx = captured.lock().take().unwrap();
     (fiber_handle, ctx)
 }
 
@@ -109,6 +109,7 @@ fn invoke_constructor(
 }
 
 fn run_timer_precedence_table(cases: &[TimerErrorPrecedenceCase]) {
+    let _fd_guard = harness::FdLeakGuard::capture("run_timer_precedence_table");
     let setup_rt = TokioBuilder::new_current_thread()
         .enable_all()
         .build()
@@ -354,6 +355,8 @@ fn timer_registration_error_precedence_and_rollback_table() {
 
 #[test]
 fn zero_sleep_is_valid_and_deadline_is_pinned_at_construction() {
+    let _fd_guard =
+        harness::FdLeakGuard::capture("zero_sleep_is_valid_and_deadline_is_pinned_at_construction");
     let paused_rt = TokioBuilder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -376,6 +379,9 @@ fn zero_sleep_is_valid_and_deadline_is_pinned_at_construction() {
 
 #[test]
 fn standing_generation_cancellation_is_observed_before_sleep_parks() {
+    let _fd_guard = harness::FdLeakGuard::capture(
+        "standing_generation_cancellation_is_observed_before_sleep_parks",
+    );
     let paused_rt = TokioBuilder::new_current_thread()
         .enable_all()
         .start_paused(true)

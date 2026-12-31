@@ -11,12 +11,28 @@ publish = false
 
 [features]
 default = []
-experimental-foreign = ["cordis-core/experimental-foreign"]
-embedded-bun = ["experimental-foreign"]
+foreign-core = ["cordis-core/experimental-foreign"]
+native-dlopen = [
+    "foreign-core",
+    "dep:libloading",
+    "dep:object",
+    "dep:sha2",
+    "dep:cordis-bundle",
+]
+wasm-host = [
+    "foreign-core",
+    "dep:wasmtime",
+    "dep:wasmtime-wasi",
+    "dep:cordis-bundle",
+    "dep:sha2",
+]
+embedded-bun-core = ["foreign-core"]
+experimental-foreign = ["foreign-core", "native-dlopen", "wasm-host"]
+embedded-bun = ["embedded-bun-core", "experimental-foreign"]
 
 [dependencies]
 ciborium.workspace = true
-cordis-bundle.workspace = true
+cordis-bundle = { workspace = true, optional = true }
 cordis-core.workspace = true
 cordis-permissions.workspace = true
 cordis-plugin-abi = { workspace = true, features = ["core-bridge"] }
@@ -28,11 +44,11 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-libloading.workspace = true
-object = { version = "0.36.7", default-features = false, features = ["read_core", "elf", "macho", "pe"] }
-sha2.workspace = true
-wasmtime.workspace = true
-wasmtime-wasi.workspace = true
+libloading = { workspace = true, optional = true }
+object = { version = "0.36.7", default-features = false, features = ["read_core", "elf", "macho", "pe"], optional = true }
+sha2 = { workspace = true, optional = true }
+wasmtime = { workspace = true, optional = true }
+wasmtime-wasi = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
@@ -98,9 +114,6 @@ required-features = ["experimental-foreign"]
 name = "embedded_bun"
 required-features = ["embedded-bun"]
 
-[lints]
-workspace = true
-
 [[test]]
 name = "dual_lane_contracts"
 required-features = ["experimental-foreign"]
@@ -134,9 +147,37 @@ name = "wasm_wasi_permissions"
 required-features = ["experimental-foreign"]
 
 [[test]]
-name = "wasm_e4_invariants"
+name = "wasm_hibernation_and_rehydrate_invariants"
 required-features = ["experimental-foreign"]
 
 [[test]]
-name = "s2_runtime_store_invariants"
+name = "wasm_sdk_dual_build"
 required-features = ["experimental-foreign"]
+
+[[test]]
+name = "stage_policy_direct_immutable_invariants"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "cross_backend_contract_invariants"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "executor_stream_and_lane_invariants"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "native_lease_unload_invariants"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "shared_runtime_store_invariants"
+required-features = ["experimental-foreign"]
+
+[[test]]
+name = "conformance"
+path = "tests/conformance/main.rs"
+required-features = ["experimental-foreign"]
+
+[lints]
+workspace = true

@@ -18,7 +18,10 @@
 
 use crate::context::{Context, RealmKey, Root};
 use crate::fiber::Fiber;
-#[cfg(any(all(test, feature = "experimental-foreign"), all(feature = "internal-api", feature = "experimental-foreign")))]
+#[cfg(any(
+    all(test, feature = "experimental-foreign"),
+    all(feature = "internal-api", feature = "experimental-foreign")
+))]
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 use std::any::Any;
@@ -103,8 +106,8 @@ struct PortableCleanupProbe {
 fn probe_portable_admission(store: &ServiceStore) {
     let probe = store.portable_probes.admission.lock().clone();
     if let Some(probe) = probe {
-        probe.reached.wait();
-        probe.resume.wait();
+        crate::test_barrier_wait(&probe.reached);
+        crate::test_barrier_wait(&probe.resume);
     }
 }
 
@@ -135,8 +138,8 @@ async fn probe_portable_completion(store: &ServiceStore) {
 fn probe_portable_admission_publish(store: &ServiceStore) {
     let probe = store.portable_probes.admission_publish.lock().clone();
     if let Some(probe) = probe {
-        probe.reached.wait();
-        probe.resume.wait();
+        crate::test_barrier_wait(&probe.reached);
+        crate::test_barrier_wait(&probe.resume);
     }
 }
 
@@ -174,11 +177,10 @@ fn probe_visible_publish(root: &Arc<Root>, service: &'static str) {
     if let Some(probe) =
         probe.filter(|probe| probe.service == service && probe.root.as_ptr() == Arc::as_ptr(root))
     {
-        probe.reached.wait();
-        probe.resume.wait();
+        crate::test_barrier_wait(&probe.reached);
+        crate::test_barrier_wait(&probe.resume);
     }
 }
-
 
 /// Marker trait linking a Rust type to one Runtime-local named Service contract.
 pub trait Service: Send + Sync + 'static {
@@ -395,10 +397,13 @@ impl DrainWaitGraph {
 
 #[cfg(feature = "internal-api")]
 pub(crate) async fn await_dependents_acyclic(
-    root: &std::sync::Arc<crate::context::Root>,
+    root: &std::sync::Weak<crate::context::Root>,
     owner: &std::sync::Arc<crate::fiber::Fiber>,
     edges: &[(String, crate::context::RealmKey)],
 ) {
+    let Some(root) = root.upgrade() else {
+        return;
+    };
     let owner_ptr = std::sync::Arc::as_ptr(owner) as usize;
     for dependent in root.dependents_for_edges(edges) {
         if std::sync::Arc::ptr_eq(owner, &dependent) {
@@ -559,10 +564,12 @@ mod drain_wait_graph_tests {
                 DrainSvc::NAME.to_owned(),
                 crate::context::RealmKey::DEFAULT,
             )];
-            super::await_dependents_acyclic(&root.root, &consumer_fiber, &edges).await;
+            let weak_root = Arc::downgrade(&root.root);
+            super::await_dependents_acyclic(&std::sync::Weak::new(), &consumer_fiber, &edges).await;
+            super::await_dependents_acyclic(&weak_root, &consumer_fiber, &edges).await;
 
             let mut wait_dep = Box::pin(super::await_dependents_acyclic(
-                &root.root,
+                &weak_root,
                 &provider_fiber,
                 &edges,
             ));
@@ -577,7 +584,7 @@ mod drain_wait_graph_tests {
                     .is_none(),
                 "active drain wait edge must reject reverse cycle dep -> owner"
             );
-            super::await_dependents_acyclic(&root.root, &consumer_fiber, &edges).await;
+            super::await_dependents_acyclic(&weak_root, &consumer_fiber, &edges).await;
 
             release_cleanup.notify_one();
             wait_dep.await;

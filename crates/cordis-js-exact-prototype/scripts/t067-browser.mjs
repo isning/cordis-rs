@@ -84,6 +84,16 @@ try {
   if (!launchError && browser.exitCode === null && browser.signalCode === null) {
     const exited = new Promise(resolve => browser.once('exit', resolve))
     browser.kill('SIGTERM')
-    await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 5000).unref())])
+    const timer = setTimeout(() => {
+      if (browser.exitCode === null && browser.signalCode === null) {
+        try { browser.kill('SIGKILL') } catch {}
+      }
+    }, 5000)
+    timer.unref()
+    try {
+      await exited
+    } finally {
+      clearTimeout(timer)
+    }
   }
 }

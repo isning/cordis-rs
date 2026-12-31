@@ -99,7 +99,13 @@ async fn generated_v8_consumer_invokes_the_exact_native_occurrence() {
         .unwrap();
 
     let domain = V8CompatibilityDomainId::new("fixture/portable-v8").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let consumer = root
         .spawn(prepared_v8(&executor, domain.clone()))
         .await
@@ -212,7 +218,13 @@ fn generated_binding_matches_the_canonical_contract_digest() {
 async fn same_v8_domain_refuses_cross_fiber_reentry_without_deadlock() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/portable-v8-same-domain").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let provider = root
         .spawn(prepared_v8_provider(&executor, domain.clone()))
         .await
@@ -254,10 +266,20 @@ async fn distinct_v8_domains_allow_cross_domain_callback_progress() {
         V8CompatibilityDomainId::new("fixture/portable-v8-provider-domain").unwrap();
     let consumer_domain =
         V8CompatibilityDomainId::new("fixture/portable-v8-consumer-domain").unwrap();
-    let provider_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(provider_domain.clone()).unwrap());
-    let consumer_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(consumer_domain.clone()).unwrap());
+    let provider_executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            provider_domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
+    let consumer_executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            consumer_domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let provider = root
         .spawn(prepared_v8_provider(&provider_executor, provider_domain))
         .await

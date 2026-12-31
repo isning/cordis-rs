@@ -1,6 +1,8 @@
 //! Guest provider callbacks and their parked, cancellable actor turns.
 
 use super::*;
+use futures::stream::{FuturesUnordered, StreamExt as _};
+use tokio::runtime as tokio_rt;
 
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 enum ParkedProviderStop {
@@ -12,25 +14,42 @@ enum ParkedProviderStop {
     Close,
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Keeps the callback request and each ordered authority projection explicit."
-)]
+pub(super) struct ProviderCallbackTurn {
+    pub(super) turn: u64,
+    pub(super) invocation: u64,
+    pub(super) instance: u64,
+    pub(super) provider: u32,
+    pub(super) request: ValuePacket,
+    pub(super) owners: Vec<crate::v8_host::PortableCapabilityOwnerProjection>,
+    pub(super) borrows: Vec<u32>,
+    pub(super) senders: Vec<u32>,
+    pub(super) receivers: Vec<u32>,
+}
+
+pub(super) struct ParkableActorContext<'a> {
+    pub(super) runtime: &'a tokio_rt::Runtime,
+    pub(super) isolate: &'a mut JsRuntime,
+    pub(super) receiver: &'a mut ActorCommandReceiver,
+    pub(super) pending_commands: &'a mut VecDeque<ActorCommand>,
+    pub(super) instances: &'a mut BTreeMap<u64, V8PreparedDefinition>,
+    pub(super) snapshot: &'a Mutex<SnapshotState>,
+    pub(super) owner_lease_live: bool,
+    pub(super) ancestors: &'a mut Vec<ParkedPortableProvider>,
+    pub(super) cancelled_instances: &'a mut BTreeSet<u64>,
+    pub(super) domain_control: &'a Mutex<DomainControlState>,
+    pub(super) portable_invocations: &'a PortableInvocationRegistry,
+    pub(super) next_parked_callback_barrier: &'a Mutex<Option<V8ActorBarrier>>,
+}
+
 fn prepare_portable_provider_callback(
     isolate: &mut JsRuntime,
-    invocation: u64,
-    instance: u64,
-    provider: u32,
-    request: ValuePacket,
-    owners: Vec<crate::v8_host::PortableCapabilityOwnerProjection>,
-    borrows: Vec<u32>,
-    senders: Vec<u32>,
-    receivers: Vec<u32>,
+    turn: ProviderCallbackTurn,
 ) -> anyhow::Result<v8::Global<v8::Function>> {
-    let request = crate::v8_host::PortablePacketProjection::try_from(request)?;
+    let request = crate::v8_host::PortablePacketProjection::try_from(turn.request)?;
     let state = isolate.op_state();
     let mut state = state.borrow_mut();
     let domain = state.borrow_mut::<crate::v8_host::DomainState>();
+    domain.drain_retired_capability_providers();
     let dispatcher = domain
         .portable_provider_dispatcher
         .clone()
@@ -40,16 +59,32 @@ fn prepare_portable_provider_callback(
     }
     domain.portable_provider_invocation =
         Some(crate::v8_host::PortableProviderInvocationProjection {
-            invocation: invocation.to_string(),
-            instance: instance.to_string(),
-            provider,
+            invocation: turn.invocation.to_string(),
+            instance: turn.instance.to_string(),
+            provider: turn.provider,
             request,
-            owners,
-            borrows,
-            senders,
-            receivers,
+            owners: turn.owners,
+            borrows: turn.borrows,
+            senders: turn.senders,
+            receivers: turn.receivers,
         });
     Ok(dispatcher)
+}
+
+fn retire_portable_provider_invocation(isolate: &mut JsRuntime, invocation: u64) {
+    let state = isolate.op_state();
+    let mut state = state.borrow_mut();
+    let domain = state.borrow_mut::<crate::v8_host::DomainState>();
+    let invocation_str = invocation.to_string();
+    if domain
+        .portable_provider_invocation
+        .as_ref()
+        .is_some_and(|active| active.invocation == invocation_str)
+    {
+        domain.portable_provider_invocation = None;
+    }
+    domain.portable_provider_outcomes.remove(&invocation);
+    domain.drain_retired_capability_providers();
 }
 
 fn finish_portable_provider_callback<E>(
@@ -60,13 +95,15 @@ fn finish_portable_provider_callback<E>(
 where
     E: std::fmt::Display,
 {
-    isolate
-        .op_state()
-        .borrow_mut()
-        .borrow_mut::<crate::v8_host::DomainState>()
-        .portable_provider_invocation
-        .take();
-    let outcome = take_portable_provider_outcome(isolate, invocation);
+    let outcome = {
+        let state = isolate.op_state();
+        let mut state = state.borrow_mut();
+        let domain = state.borrow_mut::<crate::v8_host::DomainState>();
+        domain.portable_provider_invocation = None;
+        let out = domain.portable_provider_outcomes.remove(&invocation);
+        domain.drain_retired_capability_providers();
+        out
+    };
     dispatched
         .map_err(|error| anyhow::anyhow!("evaluate portable provider invocation: {error}"))?;
     outcome.ok_or_else(|| anyhow::anyhow!("portable provider produced no outcome"))
@@ -75,6 +112,8 @@ where
 type PortableProviderCall =
     std::pin::Pin<Box<dyn Future<Output = anyhow::Result<v8::Global<v8::Value>>>>>;
 
+type AncestorCancelFuture = std::pin::Pin<Box<dyn Future<Output = usize>>>;
+
 pub(super) struct ParkedPortableProvider {
     turn: u64,
     invocation: u64,
@@ -82,6 +121,22 @@ pub(super) struct ParkedPortableProvider {
     provider: u32,
     cancelled: tokio::sync::watch::Receiver<bool>,
     call: Option<PortableProviderCall>,
+}
+
+fn build_ancestor_cancellation_watchers(
+    ancestors: &[ParkedPortableProvider],
+) -> FuturesUnordered<AncestorCancelFuture> {
+    let watchers = FuturesUnordered::new();
+    for (index, frame) in ancestors.iter().enumerate() {
+        if frame.call.is_some() {
+            let mut rx = frame.cancelled.clone();
+            watchers.push(Box::pin(async move {
+                let _ = rx.wait_for(|cancelled| *cancelled).await;
+                index
+            }) as AncestorCancelFuture);
+        }
+    }
+    watchers
 }
 
 fn cancelled_provider() -> PortableServiceFailure {
@@ -93,52 +148,27 @@ fn cancelled_provider() -> PortableServiceFailure {
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "The actor loop lends its isolate, queue, and admission state separately."
-)]
 pub(super) fn drive_parkable_portable_provider_callback(
-    runtime: &tokio::runtime::Runtime,
-    isolate: &mut JsRuntime,
-    receiver: &mut ActorCommandReceiver,
-    pending_commands: &mut VecDeque<ActorCommand>,
-    instances: &mut BTreeMap<u64, V8PreparedDefinition>,
-    snapshot: &Mutex<SnapshotState>,
-    owner_lease_live: bool,
-    ancestors: &mut Vec<ParkedPortableProvider>,
-    cancelled_instances: &mut BTreeSet<u64>,
-    domain_control: &Mutex<DomainControlState>,
-    portable_invocations: &PortableInvocationRegistry,
-    _next_parked_callback_barrier: &Mutex<Option<V8ActorBarrier>>,
-    turn: u64,
-    invocation: u64,
-    instance: u64,
-    provider: u32,
-    request: ValuePacket,
-    owners: Vec<crate::v8_host::PortableCapabilityOwnerProjection>,
-    borrows: Vec<u32>,
-    senders: Vec<u32>,
-    receivers: Vec<u32>,
+    ctx: &mut ParkableActorContext<'_>,
+    call_turn: ProviderCallbackTurn,
 ) -> anyhow::Result<Result<ValuePacket, PortableServiceFailure>> {
-    let mut cancelled = portable_invocations.cancellation(invocation);
-    let dispatcher = prepare_portable_provider_callback(
-        isolate, invocation, instance, provider, request, owners, borrows, senders, receivers,
-    )?;
+    let turn = call_turn.turn;
+    let invocation = call_turn.invocation;
+    let instance = call_turn.instance;
+    let provider = call_turn.provider;
+    let mut cancelled = ctx.portable_invocations.cancellation(invocation);
+    let dispatcher = prepare_portable_provider_callback(ctx.isolate, call_turn)?;
     if *cancelled.borrow() {
-        isolate
-            .op_state()
-            .borrow_mut()
-            .borrow_mut::<crate::v8_host::DomainState>()
-            .portable_provider_invocation
-            .take();
+        retire_portable_provider_invocation(ctx.isolate, invocation);
         return Ok(Err(cancelled_provider()));
     }
-    // call enters V8 synchronously. The watch read above is the admission point.
+    #[cfg(not(feature = "test-support"))]
+    let _ = ctx.next_parked_callback_barrier;
     #[cfg(feature = "test-support")]
-    if !ancestors.is_empty()
-        && let Some(checkpoint) = _next_parked_callback_barrier.lock().take()
+    if !ctx.ancestors.is_empty()
+        && let Some(checkpoint) = ctx.next_parked_callback_barrier.lock().take()
     {
-        let state = isolate.op_state();
+        let state = ctx.isolate.op_state();
         let mut state = state.borrow_mut();
         let domain = state.borrow_mut::<crate::v8_host::DomainState>();
         assert!(
@@ -149,66 +179,52 @@ pub(super) fn drive_parkable_portable_provider_callback(
             "nested callback checkpoint already armed"
         );
     }
-    let entered = isolate.call(&dispatcher);
+    let entered = ctx.isolate.call(&dispatcher);
     let mut call: PortableProviderCall = Box::pin(async { entered.await.map_err(Into::into) });
     let mut event_loop_complete = false;
+    let mut parked_cancellations = build_ancestor_cancellation_watchers(ctx.ancestors);
     loop {
-        #[allow(
-            clippy::large_enum_variant,
-            reason = "Moves a queued actor command directly through the polling loop without allocating."
-        )]
         enum ParkedProgress {
             Cancelled,
             AncestorCancelled(usize),
             Settled(anyhow::Result<v8::Global<v8::Value>>),
             EventLoop(anyhow::Result<()>),
-            Command(Option<ActorCommand>),
+            Command(Option<Box<ActorCommand>>),
         }
-        let progress = runtime.block_on(async {
-            use futures::stream::{FuturesUnordered, StreamExt as _};
-            let mut parked_cancellations = ancestors.iter_mut().enumerate().filter_map(|(index, frame)| {
-                frame.call.as_ref()?;
-                Some(async move {
-                    let _ = frame.cancelled.wait_for(|cancelled| *cancelled).await;
-                    index
-                })
-            }).collect::<FuturesUnordered<_>>();
+        let has_ancestor_watchers = !parked_cancellations.is_empty();
+        let progress = ctx.runtime.block_on(async {
             tokio::select! {
                 biased;
                 _ = cancelled.wait_for(|cancelled| *cancelled) => ParkedProgress::Cancelled,
-                Some(index) = parked_cancellations.next() => ParkedProgress::AncestorCancelled(index),
+                Some(index) = parked_cancellations.next(), if has_ancestor_watchers => {
+                    ParkedProgress::AncestorCancelled(index)
+                }
                 settled = &mut call => ParkedProgress::Settled(settled),
-                event = isolate.run_event_loop(Default::default()), if !event_loop_complete => {
+                event = ctx.isolate.run_event_loop(Default::default()), if !event_loop_complete => {
                     ParkedProgress::EventLoop(event.map_err(Into::into))
                 }
-                command = receiver.recv() => ParkedProgress::Command(command),
+                command = ctx.receiver.recv() => ParkedProgress::Command(command.map(Box::new)),
             }
         });
         let command = match progress {
             ParkedProgress::Cancelled => {
                 drop(call);
-                isolate
-                    .op_state()
-                    .borrow_mut()
-                    .borrow_mut::<crate::v8_host::DomainState>()
-                    .portable_provider_invocation
-                    .take();
-                take_portable_provider_outcome(isolate, invocation);
+                retire_portable_provider_invocation(ctx.isolate, invocation);
                 return Ok(Err(cancelled_provider()));
             }
             ParkedProgress::AncestorCancelled(index) => {
-                let frame = &mut ancestors[index];
+                let frame = &mut ctx.ancestors[index];
                 drop(frame.call.take());
-                cancelled_instances.insert(frame.instance);
-                take_portable_provider_outcome(isolate, frame.invocation);
+                ctx.cancelled_instances.insert(frame.instance);
+                retire_portable_provider_invocation(ctx.isolate, frame.invocation);
                 let acknowledgement = {
-                    let mut control = domain_control.lock();
-                    let index = control
+                    let mut control = ctx.domain_control.lock();
+                    let pos = control
                         .parked
                         .iter()
-                        .position(|turn| turn.turn == frame.turn)
+                        .position(|parked| parked.turn == frame.turn)
                         .expect("parked provider owns its turn");
-                    control.parked.remove(index).interrupt_ack
+                    control.parked.remove(pos).interrupt_ack
                 };
                 if let Some(acknowledgement) = acknowledgement {
                     let _ = acknowledgement.send(());
@@ -219,34 +235,45 @@ pub(super) fn drive_parkable_portable_provider_callback(
                     provider: Some(u64::from(frame.provider)),
                     reference: None,
                 });
-                portable_invocations.complete(frame.invocation, Err(failure));
+                ctx.portable_invocations
+                    .complete(frame.invocation, Err(failure));
+                parked_cancellations = build_ancestor_cancellation_watchers(ctx.ancestors);
                 continue;
             }
             ParkedProgress::Settled(settled) => {
-                return finish_portable_provider_callback(isolate, invocation, settled);
+                return finish_portable_provider_callback(ctx.isolate, invocation, settled);
             }
             ParkedProgress::EventLoop(Err(error)) => {
-                return finish_portable_provider_callback(isolate, invocation, Err(error));
+                return finish_portable_provider_callback(ctx.isolate, invocation, Err(error));
             }
             ParkedProgress::EventLoop(Ok(())) => {
                 event_loop_complete = true;
                 continue;
             }
-            ParkedProgress::Command(Some(command)) => command,
+            ParkedProgress::Command(Some(command)) => *command,
             ParkedProgress::Command(None) => {
+                retire_portable_provider_invocation(ctx.isolate, invocation);
                 anyhow::bail!("V8 actor command queue closed while turn was parked")
             }
         };
         match command {
+            ActorCommand::RetireCapabilityProvider => {
+                ctx.isolate
+                    .op_state()
+                    .borrow_mut()
+                    .borrow_mut::<crate::v8_host::DomainState>()
+                    .drain_retired_capability_providers();
+            }
             ActorCommand::InvokePortable {
                 invocation: nested_invocation,
                 instance: nested_instance,
                 provider: nested_provider,
                 request: nested_request,
-            } if instances.contains_key(&nested_instance) => {
+            } if ctx.instances.contains_key(&nested_instance) => {
                 let nested_turn = {
-                    let mut control = domain_control.lock();
+                    let mut control = ctx.domain_control.lock();
                     if !control.park_turn(turn) {
+                        retire_portable_provider_invocation(ctx.isolate, invocation);
                         anyhow::bail!("portable provider turn could not be parked exactly");
                     }
                     let nested = control.begin_turn(nested_instance);
@@ -259,7 +286,7 @@ pub(super) fn drive_parkable_portable_provider_callback(
                     nested
                 };
                 let Some(nested_turn) = nested_turn else {
-                    portable_invocations.complete(
+                    ctx.portable_invocations.complete(
                         nested_invocation,
                         Err(PortableServiceFailure {
                             code: "portable/js-domain-closing".into(),
@@ -270,7 +297,15 @@ pub(super) fn drive_parkable_portable_provider_callback(
                     );
                     continue;
                 };
-                ancestors.push(ParkedPortableProvider {
+                // Save outer invocation projection if still pending so nested prepare doesn't collide
+                let saved_outer_projection = ctx
+                    .isolate
+                    .op_state()
+                    .borrow_mut()
+                    .borrow_mut::<crate::v8_host::DomainState>()
+                    .portable_provider_invocation
+                    .take();
+                ctx.ancestors.push(ParkedPortableProvider {
                     turn,
                     invocation,
                     instance,
@@ -279,27 +314,18 @@ pub(super) fn drive_parkable_portable_provider_callback(
                     call: Some(call),
                 });
                 let nested = drive_parkable_portable_provider_callback(
-                    runtime,
-                    isolate,
-                    receiver,
-                    pending_commands,
-                    instances,
-                    snapshot,
-                    owner_lease_live,
-                    ancestors,
-                    cancelled_instances,
-                    domain_control,
-                    portable_invocations,
-                    _next_parked_callback_barrier,
-                    nested_turn,
-                    nested_invocation,
-                    nested_instance,
-                    nested_provider,
-                    nested_request,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
+                    ctx,
+                    ProviderCallbackTurn {
+                        turn: nested_turn,
+                        invocation: nested_invocation,
+                        instance: nested_instance,
+                        provider: nested_provider,
+                        request: nested_request,
+                        owners: Vec::new(),
+                        borrows: Vec::new(),
+                        senders: Vec::new(),
+                        receivers: Vec::new(),
+                    },
                 );
                 let stop = nested
                     .as_ref()
@@ -321,22 +347,33 @@ pub(super) fn drive_parkable_portable_provider_callback(
                         reference: None,
                     });
                 }
-                complete_actor_turn(domain_control, isolate, nested_turn);
-                portable_invocations.complete(nested_invocation, nested);
-                let frame = ancestors.pop().expect("one ancestor per nested call");
+                complete_actor_turn(ctx.domain_control, ctx.isolate, nested_turn);
+                ctx.portable_invocations.complete(nested_invocation, nested);
+                let frame = ctx.ancestors.pop().expect("one ancestor per nested call");
+                parked_cancellations = build_ancestor_cancellation_watchers(ctx.ancestors);
                 let Some(resumed) = frame.call else {
+                    retire_portable_provider_invocation(ctx.isolate, invocation);
                     return match stop {
                         Some(stop) => Err(stop.into()),
                         None => Ok(Err(cancelled_provider())),
                     };
                 };
+                if let Some(outer_proj) = saved_outer_projection {
+                    let state = ctx.isolate.op_state();
+                    let mut state = state.borrow_mut();
+                    let domain = state.borrow_mut::<crate::v8_host::DomainState>();
+                    if domain.portable_provider_invocation.is_none() {
+                        domain.portable_provider_invocation = Some(outer_proj);
+                    }
+                }
                 cancelled = frame.cancelled;
                 call = resumed;
-                if !domain_control.lock().resume_turn(turn) {
+                if !ctx.domain_control.lock().resume_turn(turn) {
+                    retire_portable_provider_invocation(ctx.isolate, invocation);
                     anyhow::bail!("portable provider turn could not be resumed exactly");
                 }
                 if let Some(stop) = stop {
-                    take_portable_provider_outcome(isolate, invocation);
+                    retire_portable_provider_invocation(ctx.isolate, invocation);
                     return Err(stop.into());
                 }
                 event_loop_complete = false;
@@ -345,7 +382,7 @@ pub(super) fn drive_parkable_portable_provider_callback(
                 invocation: nested_invocation,
                 ..
             } => {
-                portable_invocations.complete(
+                ctx.portable_invocations.complete(
                     nested_invocation,
                     Err(PortableServiceFailure {
                         code: "portable/js-nested-capability-recursion".into(),
@@ -356,40 +393,44 @@ pub(super) fn drive_parkable_portable_provider_callback(
                 );
             }
             ActorCommand::InterruptTurn => {
+                retire_portable_provider_invocation(ctx.isolate, invocation);
                 return Err(ParkedProviderStop::Interrupt.into());
             }
             command @ ActorCommand::Shutdown { .. } => {
-                pending_commands.push_front(command);
+                retire_portable_provider_invocation(ctx.isolate, invocation);
+                ctx.pending_commands.push_front(command);
                 return Err(ParkedProviderStop::Shutdown.into());
             }
             command @ ActorCommand::Close {
                 instance: closing, ..
             } if closing == instance
-                || ancestors
+                || ctx
+                    .ancestors
                     .iter()
                     .any(|frame| frame.instance == closing && frame.call.is_some()) =>
             {
-                pending_commands.push_front(command);
+                retire_portable_provider_invocation(ctx.isolate, invocation);
+                ctx.pending_commands.push_front(command);
                 return Err(ParkedProviderStop::Close.into());
             }
             ActorCommand::Close {
                 instance: closing,
                 reply,
-            } if cancelled_instances.remove(&closing) => {
-                let guest_available = !domain_control.lock().interrupted();
+            } if ctx.cancelled_instances.remove(&closing) => {
+                let guest_available = !ctx.domain_control.lock().interrupted();
                 let result = close_actor_instance(
-                    runtime,
-                    isolate,
-                    instances,
-                    snapshot,
-                    owner_lease_live,
+                    ctx.runtime,
+                    ctx.isolate,
+                    ctx.instances,
+                    ctx.snapshot,
+                    ctx.owner_lease_live,
                     closing,
                     guest_available,
                 );
                 let _ = reply.send(result);
                 event_loop_complete = false;
             }
-            command => pending_commands.push_back(command),
+            command => ctx.pending_commands.push_back(command),
         }
     }
 }

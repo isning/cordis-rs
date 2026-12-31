@@ -10,8 +10,11 @@ export async function apply(ctx, { environment, args, loader, packageRoots }) {
   ctx.provide('appReady', Object.freeze({
     onReady(listener) {
       if (typeof listener !== 'function') throw new TypeError('appReady listener must be a function')
-      queueMicrotask(listener)
-      return () => {}
+      let cancelled = false
+      queueMicrotask(() => {
+        if (!cancelled) listener()
+      })
+      return () => { cancelled = true }
     },
   }))
 }

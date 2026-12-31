@@ -6,7 +6,7 @@ use cordis_core::{Context, FiberHandle, Plugin, PreparedPlugin};
 use cordis_executor::ForeignPlugin;
 use cordis_js_exact_prototype::{
     DshWebComposition, V8ActorError, V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId,
-    V8EnvironmentProfile, V8GuestConfig, V8LoaderCatalogEntry,
+    V8CompatibilityDomainOptions, V8EnvironmentProfile, V8GuestConfig, V8LoaderCatalogEntry,
 };
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -73,16 +73,19 @@ async fn unchanged_client_modules_publishes_the_original_boot_graph() {
         serde_json::from_slice(&reference.stdout).expect("Node catalog graph");
     let domain = V8CompatibilityDomainId::new("acceptance/t066-client-boot").unwrap();
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_host_modules_and_idle_progress(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
-            [(
-                "@deepseek-ai/cordis".to_owned(),
-                "cordis:host".parse().unwrap(),
-            )]
-            .into_iter()
-            .collect(),
-            false,
+            V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059)
+                .with_host_modules(
+                    [(
+                        "@deepseek-ai/cordis".to_owned(),
+                        "cordis:host".parse().unwrap(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                )
+                .with_idle_event_loop_progress(false),
         )
         .unwrap(),
     );
@@ -108,7 +111,7 @@ async fn unchanged_client_modules_publishes_the_original_boot_graph() {
     let loader_plugin = ForeignPlugin::new("environment/loader-catalog", Arc::clone(&executor));
     let loader_definition = Plugin::prepare(
         &loader_plugin,
-        V8GuestConfig::loader_catalog_provider(domain, loader_entries),
+        V8GuestConfig::loader_catalog_provider(domain, loader_entries, serde_json::Map::new()),
     )
     .expect("loader environment adapter preparation");
     let loader_fiber = root
@@ -164,7 +167,7 @@ async fn unchanged_client_modules_publishes_the_original_boot_graph() {
     assert!(!diagnostics.is_empty());
     assert_eq!(executor.snapshot().live_generation_handles(), 0);
     let graph = executor
-        .call_service_json(caller, "clientModules", "graph")
+        .call_service_json(caller, "clientModules", "graph", Vec::new())
         .await
         .expect("clientModules.graph() must remain available through its real V8 Service");
 
@@ -173,9 +176,6 @@ async fn unchanged_client_modules_publishes_the_original_boot_graph() {
     assert_eq!(graph["release"]["version"], "0.2.2-rc.1");
     let entries = graph["entries"].as_array().expect("boot graph entries");
     let batches = graph["batches"].as_array().expect("boot graph batches");
-    // The historical T066 run asserted ec6c0bbce2f8. A fresh checkout/build
-    // changes the file timestamps hashed by DSH, so the exact expected graph
-    // for this run comes from Node on the same fixture and loader catalog.
     assert_eq!(
         revision,
         expected["rev"].as_str().expect("Node graph revision")
@@ -239,7 +239,7 @@ async fn unchanged_client_modules_publishes_the_original_boot_graph() {
     );
 
     let failure = executor
-        .call_service_json(caller, "clientModules", "absentMethod")
+        .call_service_json(caller, "clientModules", "absentMethod", Vec::new())
         .await
         .expect_err("missing official Service method must fail visibly");
     assert!(
@@ -254,7 +254,7 @@ async fn unchanged_client_modules_publishes_the_original_boot_graph() {
     assert_eq!(caller.state(), cordis_core::FiberState::Active);
     assert_eq!(client_modules.state(), cordis_core::FiberState::Active);
     let graph_after_failure = executor
-        .call_service_json(caller, "clientModules", "graph")
+        .call_service_json(caller, "clientModules", "graph", Vec::new())
         .await
         .expect("service-call failure must not poison the caller or provider");
     assert_eq!(graph_after_failure, graph);
@@ -264,7 +264,7 @@ async fn unchanged_client_modules_publishes_the_original_boot_graph() {
         .unwrap();
     assert!(matches!(
         executor
-            .call_service_json(caller, "clientModules", "graph")
+            .call_service_json(caller, "clientModules", "graph", Vec::new())
             .await,
         Err(V8ActorError::StaleGeneration)
     ));

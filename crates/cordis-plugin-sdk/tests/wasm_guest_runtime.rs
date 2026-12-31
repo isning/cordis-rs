@@ -3,19 +3,18 @@
 #![allow(missing_docs, dead_code)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cordis_permissions_contract::ContainerDirKind;
 use cordis_plugin_sdk::prelude::*;
 use cordis_plugin_sdk::wasm_host::{
     WasmCloseReason, WasmContextResource, WasmEventRole, WasmHostOps, WasmListenerFlags,
-    WasmLogLevel, WasmRegistrationOps, WasmRegistrationResource, WasmScopeResource,
-    WasmServiceRealmResource, WasmStreamRxOps, WasmStreamRxResource, WasmStreamTxOps,
-    WasmStreamTxResource,
+    WasmRegistrationOps, WasmRegistrationResource, WasmScopeResource, WasmServiceRealmResource,
+    WasmStreamRxOps, WasmStreamRxResource, WasmStreamTxOps, WasmStreamTxResource,
 };
 use cordis_plugin_sdk::{
     AbiBytes, AbiStatusCode, BoxFuture, CodecMask, ContractFingerprint, CordisPluginEntry,
-    PluginConfig, PluginError, PluginResult, WasmGuestPlugin, WireCodec, decode_portable,
+    LogLevel, PluginConfig, PluginError, PluginResult, WasmGuestPlugin, WireCodec, decode_portable,
     encode_portable,
 };
 
@@ -64,25 +63,20 @@ impl WasmHostOps for RehydrateHost {
     fn provide_service(
         &self,
         _service_name: &str,
-        _contract_fingerprint: ContractFingerprint,
+        _contract_fingerprint: Option<ContractFingerprint>,
         _codecs: CodecMask,
         callback_id: u32,
     ) -> PluginResult<WasmRegistrationResource> {
         self.provided_cb_ids.lock().push(callback_id);
         Ok(WasmRegistrationResource::new(NoopReg))
     }
-    fn negotiate_service_codec(
-        &self,
-        _service_name: &str,
-        _contract_fingerprint: ContractFingerprint,
-        _preferred_codecs: &[WireCodec],
-    ) -> PluginResult<WireCodec> {
-        Ok(WireCodec::Json)
+    fn service_codec_mask(&self, _service_name: &str) -> PluginResult<CodecMask> {
+        Ok(CodecMask::ALL)
     }
     fn call_service(
         &self,
         _service_name: &str,
-        _contract_fingerprint: ContractFingerprint,
+        _contract_fingerprint: Option<ContractFingerprint>,
         codec: WireCodec,
         _method: &str,
         payload: AbiBytes,
@@ -102,7 +96,7 @@ impl WasmHostOps for RehydrateHost {
     fn emit_event(
         &self,
         _event_name: &str,
-        _scoped: bool,
+        _target_scope: Option<&WasmScopeResource>,
         _codec: WireCodec,
         _payload: AbiBytes,
         _origin_tag: Option<u64>,
@@ -112,7 +106,7 @@ impl WasmHostOps for RehydrateHost {
     fn query_event(
         &self,
         _event_name: &str,
-        _scoped: bool,
+        _target_scope: Option<&WasmScopeResource>,
         _codec: WireCodec,
         _payload: AbiBytes,
         _origin_tag: Option<u64>,
@@ -122,7 +116,7 @@ impl WasmHostOps for RehydrateHost {
     fn waterfall_event(
         &self,
         _event_name: &str,
-        _scoped: bool,
+        _target_scope: Option<&WasmScopeResource>,
         codec: WireCodec,
         payload: AbiBytes,
         _origin_tag: Option<u64>,
@@ -147,7 +141,7 @@ impl WasmHostOps for RehydrateHost {
     fn with_child_scope(&self) -> PluginResult<WasmContextResource> {
         Err(PluginError::new("unused"))
     }
-    fn log(&self, _level: WasmLogLevel, _target: &str, _message: &str) {}
+    fn log(&self, _level: LogLevel, _target: &str, _message: &str) {}
     fn caller_plugin_id(&self) -> Option<String> {
         None
     }
@@ -168,6 +162,8 @@ impl WasmHostOps for RehydrateHost {
     }
 }
 
+static REHYDRATE_CLEANUPS: AtomicUsize = AtomicUsize::new(0);
+
 struct RehydratePlugin;
 impl CordisPluginEntry for RehydratePlugin {
     type Config = ();
@@ -176,7 +172,7 @@ impl CordisPluginEntry for RehydratePlugin {
 
     fn apply(ctx: Context, _config: ()) -> BoxFuture<'static, PluginResult> {
         Box::pin(async move {
-            let _h = ctx.provide_dynamic_portable(
+            let handle = ctx.provide_dynamic_portable(
                 "rehydrate.svc",
                 CodecMask::ALL,
                 |m, c, p| async move {
@@ -185,7 +181,10 @@ impl CordisPluginEntry for RehydratePlugin {
                     encode_portable(c, &(v + 1))
                 },
             )?;
-            std::mem::forget(_h);
+            ctx.effect_sync(move || {
+                REHYDRATE_CLEANUPS.fetch_add(1, Ordering::AcqRel);
+                drop(handle);
+            })?;
             Ok(())
         })
     }
@@ -193,8 +192,12 @@ impl CordisPluginEntry for RehydratePlugin {
 
 #[test]
 fn wasm_guest_rehydrate_rebuilds_callback_tables_and_streams_auto_close() {
-    assert!(cordis_plugin_sdk::wit_guest::CORDIS_PLUGIN_WIT.contains("package cordis:plugin@0.3.0;"));
+    REHYDRATE_CLEANUPS.store(0, Ordering::Release);
+    assert!(
+        cordis_plugin_sdk::wit_guest::CORDIS_PLUGIN_WIT.contains("package cordis:plugin@0.4.0;")
+    );
     assert!(cordis_plugin_sdk::wit_guest::CORDIS_PLUGIN_WIT.contains("world plugin"));
+    assert!(!cordis_plugin_sdk::wit_guest::CORDIS_PLUGIN_WIT.contains("around,"));
 
     let provided_cb_ids = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let tx_closes = Arc::new(AtomicUsize::new(0));
@@ -218,7 +221,18 @@ fn wasm_guest_rehydrate_rebuilds_callback_tables_and_streams_auto_close() {
     // WasmGuestPlugin init -> rehydrate rebuilds callback table deterministically
     let guest = WasmGuestPlugin::<RehydratePlugin>::new();
     let res1 = WasmContextResource::new(Arc::clone(&host) as Arc<dyn WasmHostOps>);
-    guest.init(res1, b"").expect("init");
+    guest.init(res1, WireCodec::Json, b"").expect("init");
+    assert_eq!(
+        guest
+            .init(
+                WasmContextResource::new(Arc::clone(&host) as Arc<dyn WasmHostOps>),
+                WireCodec::Json,
+                b"",
+            )
+            .expect_err("second init on active guest must fail")
+            .status_code(),
+        AbiStatusCode::InvalidArg
+    );
     let cb1 = *provided_cb_ids.lock().last().expect("cb1");
 
     let req = encode_portable(WireCodec::Json, &41i64).expect("encode");
@@ -229,7 +243,10 @@ fn wasm_guest_rehydrate_rebuilds_callback_tables_and_streams_auto_close() {
     assert_eq!(out1, 42);
 
     let res2 = WasmContextResource::new(Arc::clone(&host) as Arc<dyn WasmHostOps>);
-    guest.rehydrate(res2, None).expect("rehydrate");
+    guest
+        .rehydrate(res2, WireCodec::Json, b"")
+        .expect("rehydrate");
+    assert_eq!(REHYDRATE_CLEANUPS.load(Ordering::Acquire), 1);
     let cb2 = *provided_cb_ids.lock().last().expect("cb2");
     assert_eq!(cb2, cb1, "rehydrate must assign deterministic callback IDs");
 
@@ -239,178 +256,23 @@ fn wasm_guest_rehydrate_rebuilds_callback_tables_and_streams_auto_close() {
     let out2: i64 = decode_portable(WireCodec::Json, &resp2).expect("decode 2");
     assert_eq!(out2, 42);
 
-    let disposed = Arc::new(AtomicBool::new(false));
-    assert!(!disposed.load(Ordering::Relaxed));
     guest.dispose(WasmCloseReason::Dispose).expect("dispose");
-}
-
-#[derive(PluginConfig, serde::Serialize, serde::Deserialize)]
-struct CodecCfg {
-    label: String,
-}
-
-struct CodecCfgPlugin;
-impl CordisPluginEntry for CodecCfgPlugin {
-    type Config = CodecCfg;
-    const NAME: &'static str = "test.codec_cfg";
-    const VERSION: &'static str = "0.1.0";
-
-    fn apply(_ctx: Context, cfg: CodecCfg) -> BoxFuture<'static, PluginResult> {
-        Box::pin(async move {
-            assert!(!cfg.label.is_empty());
-            Ok(())
-        })
-    }
-}
-
-#[test]
-fn wasm_guest_init_with_codec_supports_cbor_postcard_and_rejects_rkyv() {
-    let guest = WasmGuestPlugin::<CodecCfgPlugin>::new();
-    let cfg = CodecCfg {
-        label: "cbor-cfg".to_owned(),
-    };
-
-    let mut cbor_buf = Vec::new();
-    ciborium::ser::into_writer(&cfg, &mut cbor_buf).expect("cbor encode");
-    let host1 = Arc::new(RehydrateHost {
-        provided_cb_ids: Arc::new(parking_lot::Mutex::new(Vec::new())),
-        tx_closes: Arc::new(AtomicUsize::new(0)),
-        rx_closes: Arc::new(AtomicUsize::new(0)),
-    });
-    guest
-        .init_with_codec(WasmContextResource::new(host1), WireCodec::Cbor, &cbor_buf)
-        .expect("CBOR config init");
-
-    let postcard_buf = postcard::to_allocvec(&CodecCfg {
-        label: "postcard-cfg".to_owned(),
-    })
-    .expect("postcard encode");
-    let host2 = Arc::new(RehydrateHost {
-        provided_cb_ids: Arc::new(parking_lot::Mutex::new(Vec::new())),
-        tx_closes: Arc::new(AtomicUsize::new(0)),
-        rx_closes: Arc::new(AtomicUsize::new(0)),
-    });
-    guest
-        .rehydrate_with_codec(
-            WasmContextResource::new(host2),
-            WireCodec::Postcard,
-            Some(&postcard_buf),
-        )
-        .expect("Postcard config rehydrate");
-
-    let host3 = Arc::new(RehydrateHost {
-        provided_cb_ids: Arc::new(parking_lot::Mutex::new(Vec::new())),
-        tx_closes: Arc::new(AtomicUsize::new(0)),
-        rx_closes: Arc::new(AtomicUsize::new(0)),
-    });
-    let rkyv_err = guest
-        .init_with_codec(WasmContextResource::new(host3), WireCodec::Rkyv, b"raw")
-        .expect_err("rkyv config must be rejected");
-    assert_eq!(rkyv_err.status_code(), AbiStatusCode::CodecUnsupported);
-}
-
-#[test]
-fn stream_return_encoder_closes_wasm_rx_on_encode_failure_even_without_ctx() {
-    use cordis_plugin_sdk::portable_codec::PortableReturnEncoder;
-
-    struct RawHandleMockRx {
-        closes: Arc<AtomicUsize>,
-    }
-    impl WasmStreamRxOps for RawHandleMockRx {
-        fn recv(&self) -> PluginResult<Option<(WireCodec, AbiBytes)>> {
-            Ok(None)
-        }
-        fn grant(&self, _credit: u32) -> PluginResult<()> {
-            Ok(())
-        }
-        fn close(&self) -> PluginResult<()> {
-            self.closes.fetch_add(1, Ordering::AcqRel);
-            Ok(())
-        }
-        fn raw_handle(&self) -> Option<u64> {
-            Some(999)
-        }
-    }
-
-    struct FailingMeta;
-    impl serde::Serialize for FailingMeta {
-        fn serialize<S: serde::Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> {
-            Err(serde::ser::Error::custom(
-                "intentional meta serialize failure",
-            ))
-        }
-    }
-    impl<'a> rkyv::Serialize<cordis_plugin_sdk::portable_codec::PortableRkyvSerializer<'a>>
-        for FailingMeta
-    {
-        fn serialize(
-            &self,
-            _serializer: &mut cordis_plugin_sdk::portable_codec::PortableRkyvSerializer<'a>,
-        ) -> Result<Self::Resolver, rkyv::rancor::Error> {
-            Ok(())
-        }
-    }
-    impl rkyv::Archive for FailingMeta {
-        type Archived = ();
-        type Resolver = ();
-        fn resolve(&self, _resolver: Self::Resolver, _out: rkyv::Place<Self::Archived>) {}
-    }
-
-    struct RawStreamHost {
-        tx_closes: Arc<AtomicUsize>,
-        rx_closes: Arc<AtomicUsize>,
-    }
-    impl WasmHostOps for RawStreamHost {
-        fn generation(&self) -> u64 { 1 }
-        fn provide_service(&self, _: &str, _: ContractFingerprint, _: CodecMask, _: u32) -> PluginResult<WasmRegistrationResource> { Ok(WasmRegistrationResource::new(NoopReg)) }
-        fn negotiate_service_codec(&self, _: &str, _: ContractFingerprint, _: &[WireCodec]) -> PluginResult<WireCodec> { Ok(WireCodec::Json) }
-        fn call_service(&self, _: &str, _: ContractFingerprint, c: WireCodec, _: &str, p: AbiBytes) -> PluginResult<(WireCodec, AbiBytes)> { Ok((c, p)) }
-        fn subscribe_event(&self, _: &str, _: WasmEventRole, _: CodecMask, _: u32, _: WasmListenerFlags) -> PluginResult<WasmRegistrationResource> { Ok(WasmRegistrationResource::new(NoopReg)) }
-        fn emit_event(&self, _: &str, _: bool, _: WireCodec, _: AbiBytes, _: Option<u64>) -> PluginResult<()> { Ok(()) }
-        fn query_event(&self, _: &str, _: bool, _: WireCodec, _: AbiBytes, _: Option<u64>) -> PluginResult<Option<(WireCodec, AbiBytes)>> { Ok(None) }
-        fn waterfall_event(&self, _: &str, _: bool, c: WireCodec, p: AbiBytes, _: Option<u64>) -> PluginResult<(WireCodec, AbiBytes)> { Ok((c, p)) }
-        fn new_service_realm(&self) -> PluginResult<WasmServiceRealmResource> { Err(PluginError::new("unused")) }
-        fn with_isolated_service(&self, _: &str) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
-        fn with_service_realms(&self, _: &[(&str, &WasmServiceRealmResource)]) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
-        fn scope(&self) -> PluginResult<WasmScopeResource> { Err(PluginError::new("unused")) }
-        fn with_child_scope(&self) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
-        fn log(&self, _: WasmLogLevel, _: &str, _: &str) {}
-        fn caller_plugin_id(&self) -> Option<String> { None }
-        fn caller_has_permission(&self, _: &str) -> bool { false }
-        fn container_dir(&self, _: ContainerDirKind) -> PluginResult<String> { Err(PluginError::new("unused")) }
-        fn stream_open(&self, _: u32) -> PluginResult<(WasmStreamTxResource, WasmStreamRxResource)> {
-            Ok((
-                WasmStreamTxResource::new(MockTx(Arc::clone(&self.tx_closes))),
-                WasmStreamRxResource::new(RawHandleMockRx {
-                    closes: Arc::clone(&self.rx_closes),
-                }),
-            ))
-        }
-    }
-
-    let closes = Arc::new(AtomicUsize::new(0));
-    let wasm_ctx = Context::from_wasm(
-        WasmContextResource::new(Arc::new(RawStreamHost {
-            tx_closes: Arc::new(AtomicUsize::new(0)),
-            rx_closes: Arc::clone(&closes),
-        })),
-        Arc::new(cordis_plugin_sdk::WasmPluginRuntime::new()),
-    );
-    let (_tx, rx) = wasm_ctx
-        .open_stream::<u32>(std::num::NonZeroU32::new(4).unwrap())
-        .expect("open stream");
-
-    let enc = PortableReturnEncoder::<(FailingMeta, cordis_plugin_sdk::CordisStreamRx<u32>)>::new();
-    let err = enc
-        .encode_return(None, WireCodec::Json, Ok((FailingMeta, rx)))
-        .expect_err("meta serialize failure must propagate");
-    assert_eq!(err.status_code(), AbiStatusCode::InvalidArg);
+    assert_eq!(REHYDRATE_CLEANUPS.load(Ordering::Acquire), 2);
     assert_eq!(
-        closes.load(Ordering::Acquire),
-        1,
-        "stream receiver must be closed exactly once on encode failure even when ctx is None"
+        guest
+            .rehydrate(
+                WasmContextResource::new(Arc::clone(&host) as Arc<dyn WasmHostOps>),
+                WireCodec::Json,
+                b"",
+            )
+            .expect_err("rehydrate after dispose must fail")
+            .status_code(),
+        AbiStatusCode::Unavailable
     );
 }
+
+#[path = "wasm_guest_runtime_parts/stream_return_cleanup.rs"]
+mod stream_return_cleanup;
 
 #[cordis_service(name = "wasm.guarded", portable)]
 trait WasmGuardedSvc {
@@ -430,34 +292,102 @@ struct CallerHost {
 }
 
 impl WasmHostOps for CallerHost {
-    fn generation(&self) -> u64 { 1 }
-    fn provide_service(&self, _: &str, _: ContractFingerprint, _: CodecMask, _: u32) -> PluginResult<WasmRegistrationResource> {
+    fn generation(&self) -> u64 {
+        1
+    }
+    fn provide_service(
+        &self,
+        _: &str,
+        _: Option<ContractFingerprint>,
+        _: CodecMask,
+        _: u32,
+    ) -> PluginResult<WasmRegistrationResource> {
         Ok(WasmRegistrationResource::new(NoopReg))
     }
-    fn negotiate_service_codec(&self, _: &str, _: ContractFingerprint, _: &[WireCodec]) -> PluginResult<WireCodec> {
-        Ok(WireCodec::Json)
+    fn service_codec_mask(&self, _: &str) -> PluginResult<CodecMask> {
+        Ok(CodecMask::ALL)
     }
-    fn call_service(&self, _: &str, _: ContractFingerprint, c: WireCodec, _: &str, p: AbiBytes) -> PluginResult<(WireCodec, AbiBytes)> {
+    fn call_service(
+        &self,
+        _: &str,
+        _: Option<ContractFingerprint>,
+        c: WireCodec,
+        _: &str,
+        p: AbiBytes,
+    ) -> PluginResult<(WireCodec, AbiBytes)> {
         Ok((c, p))
     }
-    fn subscribe_event(&self, _: &str, _: WasmEventRole, _: CodecMask, _: u32, _: WasmListenerFlags) -> PluginResult<WasmRegistrationResource> {
+    fn subscribe_event(
+        &self,
+        _: &str,
+        _: WasmEventRole,
+        _: CodecMask,
+        _: u32,
+        _: WasmListenerFlags,
+    ) -> PluginResult<WasmRegistrationResource> {
         Ok(WasmRegistrationResource::new(NoopReg))
     }
-    fn emit_event(&self, _: &str, _: bool, _: WireCodec, _: AbiBytes, _: Option<u64>) -> PluginResult<()> { Ok(()) }
-    fn query_event(&self, _: &str, _: bool, _: WireCodec, _: AbiBytes, _: Option<u64>) -> PluginResult<Option<(WireCodec, AbiBytes)>> { Ok(None) }
-    fn waterfall_event(&self, _: &str, _: bool, c: WireCodec, p: AbiBytes, _: Option<u64>) -> PluginResult<(WireCodec, AbiBytes)> { Ok((c, p)) }
-    fn new_service_realm(&self) -> PluginResult<WasmServiceRealmResource> { Err(PluginError::new("unused")) }
-    fn with_isolated_service(&self, _: &str) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
-    fn with_service_realms(&self, _: &[(&str, &WasmServiceRealmResource)]) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
-    fn scope(&self) -> PluginResult<WasmScopeResource> { Err(PluginError::new("unused")) }
-    fn with_child_scope(&self) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
-    fn log(&self, _: WasmLogLevel, _: &str, _: &str) {}
-    fn caller_plugin_id(&self) -> Option<String> { Some("caller.plugin".to_owned()) }
+    fn emit_event(
+        &self,
+        _: &str,
+        _: Option<&WasmScopeResource>,
+        _: WireCodec,
+        _: AbiBytes,
+        _: Option<u64>,
+    ) -> PluginResult<()> {
+        Ok(())
+    }
+    fn query_event(
+        &self,
+        _: &str,
+        _: Option<&WasmScopeResource>,
+        _: WireCodec,
+        _: AbiBytes,
+        _: Option<u64>,
+    ) -> PluginResult<Option<(WireCodec, AbiBytes)>> {
+        Ok(None)
+    }
+    fn waterfall_event(
+        &self,
+        _: &str,
+        _: Option<&WasmScopeResource>,
+        c: WireCodec,
+        p: AbiBytes,
+        _: Option<u64>,
+    ) -> PluginResult<(WireCodec, AbiBytes)> {
+        Ok((c, p))
+    }
+    fn new_service_realm(&self) -> PluginResult<WasmServiceRealmResource> {
+        Err(PluginError::new("unused"))
+    }
+    fn with_isolated_service(&self, _: &str) -> PluginResult<WasmContextResource> {
+        Err(PluginError::new("unused"))
+    }
+    fn with_service_realms(
+        &self,
+        _: &[(&str, &WasmServiceRealmResource)],
+    ) -> PluginResult<WasmContextResource> {
+        Err(PluginError::new("unused"))
+    }
+    fn scope(&self) -> PluginResult<WasmScopeResource> {
+        Err(PluginError::new("unused"))
+    }
+    fn with_child_scope(&self) -> PluginResult<WasmContextResource> {
+        Err(PluginError::new("unused"))
+    }
+    fn log(&self, _: LogLevel, _: &str, _: &str) {}
+    fn caller_plugin_id(&self) -> Option<String> {
+        Some("caller.plugin".to_owned())
+    }
     fn caller_has_permission(&self, permission_id: &str) -> bool {
         self.allow && permission_id == "wasm:secret"
     }
-    fn container_dir(&self, _: ContainerDirKind) -> PluginResult<String> { Err(PluginError::new("unused")) }
-    fn stream_open(&self, _: u32) -> PluginResult<(WasmStreamTxResource, WasmStreamRxResource)> { Err(PluginError::new("unused")) }
+    fn container_dir(&self, _: ContainerDirKind) -> PluginResult<String> {
+        Err(PluginError::new("unused"))
+    }
+    fn stream_open(&self, _: u32) -> PluginResult<(WasmStreamTxResource, WasmStreamRxResource)> {
+        Err(PluginError::new("unused"))
+    }
 }
 
 #[tokio::test]
@@ -472,7 +402,12 @@ async fn portable_service_require_permission_does_not_recurse_and_enforces_calle
         Arc::new(cordis_plugin_sdk::WasmPluginRuntime::new()),
     );
     let ok_bytes = svc
-        .dispatch_portable_with_ctx(Some(&allow_ctx), "secret".to_owned(), WireCodec::Json, req.clone())
+        .dispatch_portable_with_ctx(
+            Some(&allow_ctx),
+            "secret".to_owned(),
+            WireCodec::Json,
+            req.clone(),
+        )
         .await
         .expect("permitted caller must succeed without stack overflow");
     let ok_val: cordis_plugin_sdk::WireResult<u32> =
@@ -501,7 +436,8 @@ async fn portable_service_require_permission_does_not_recurse_and_enforces_calle
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn nested_unattributed_wasm_call_clears_outer_tls_and_dynamic_service_enforces_codecs_and_caller() {
+async fn nested_unattributed_wasm_call_clears_outer_tls_and_dynamic_service_enforces_codecs_and_caller()
+ {
     use cordis_plugin_sdk::PortableDispatch;
 
     struct StaticAllowAll;
@@ -513,24 +449,115 @@ async fn nested_unattributed_wasm_call_clears_outer_tls_and_dynamic_service_enfo
 
     struct UnattributedWasmHost;
     impl WasmHostOps for UnattributedWasmHost {
-        fn generation(&self) -> u64 { 1 }
-        fn provide_service(&self, _: &str, _: ContractFingerprint, _: CodecMask, _: u32) -> PluginResult<WasmRegistrationResource> { Ok(WasmRegistrationResource::new(NoopReg)) }
-        fn negotiate_service_codec(&self, _: &str, _: ContractFingerprint, _: &[WireCodec]) -> PluginResult<WireCodec> { Ok(WireCodec::Json) }
-        fn call_service(&self, _: &str, _: ContractFingerprint, c: WireCodec, _: &str, p: AbiBytes) -> PluginResult<(WireCodec, AbiBytes)> { Ok((c, p)) }
-        fn subscribe_event(&self, _: &str, _: WasmEventRole, _: CodecMask, _: u32, _: WasmListenerFlags) -> PluginResult<WasmRegistrationResource> { Ok(WasmRegistrationResource::new(NoopReg)) }
-        fn emit_event(&self, _: &str, _: bool, _: WireCodec, _: AbiBytes, _: Option<u64>) -> PluginResult<()> { Ok(()) }
-        fn query_event(&self, _: &str, _: bool, _: WireCodec, _: AbiBytes, _: Option<u64>) -> PluginResult<Option<(WireCodec, AbiBytes)>> { Ok(None) }
-        fn waterfall_event(&self, _: &str, _: bool, c: WireCodec, p: AbiBytes, _: Option<u64>) -> PluginResult<(WireCodec, AbiBytes)> { Ok((c, p)) }
-        fn new_service_realm(&self) -> PluginResult<WasmServiceRealmResource> { Err(PluginError::new("unused")) }
-        fn with_isolated_service(&self, _: &str) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
-        fn with_service_realms(&self, _: &[(&str, &WasmServiceRealmResource)]) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
-        fn scope(&self) -> PluginResult<WasmScopeResource> { Err(PluginError::new("unused")) }
-        fn with_child_scope(&self) -> PluginResult<WasmContextResource> { Err(PluginError::new("unused")) }
-        fn log(&self, _: WasmLogLevel, _: &str, _: &str) {}
-        fn caller_plugin_id(&self) -> Option<String> { None }
-        fn caller_has_permission(&self, _: &str) -> bool { false }
-        fn container_dir(&self, _: ContainerDirKind) -> PluginResult<String> { Err(PluginError::new("unused")) }
-        fn stream_open(&self, _: u32) -> PluginResult<(WasmStreamTxResource, WasmStreamRxResource)> { Err(PluginError::new("unused")) }
+        fn generation(&self) -> u64 {
+            1
+        }
+        fn provide_service(
+            &self,
+            _: &str,
+            _: Option<ContractFingerprint>,
+            _: CodecMask,
+            _: u32,
+        ) -> PluginResult<WasmRegistrationResource> {
+            Ok(WasmRegistrationResource::new(NoopReg))
+        }
+        fn service_codec_mask(&self, _: &str) -> PluginResult<CodecMask> {
+            Ok(CodecMask::ALL)
+        }
+        fn call_service(
+            &self,
+            _: &str,
+            _: Option<ContractFingerprint>,
+            c: WireCodec,
+            _: &str,
+            p: AbiBytes,
+        ) -> PluginResult<(WireCodec, AbiBytes)> {
+            Ok((c, p))
+        }
+        fn subscribe_event(
+            &self,
+            ev: &str,
+            _: WasmEventRole,
+            _: CodecMask,
+            _: u32,
+            _: WasmListenerFlags,
+        ) -> PluginResult<WasmRegistrationResource> {
+            struct FailReg;
+            impl WasmRegistrationOps for FailReg {
+                fn unregister(&self) -> PluginResult<()> {
+                    Err(PluginError::new("unreg-failed"))
+                }
+            }
+            if ev == "wasm.unreg.fail" {
+                Ok(WasmRegistrationResource::new(FailReg))
+            } else {
+                Ok(WasmRegistrationResource::new(NoopReg))
+            }
+        }
+        fn emit_event(
+            &self,
+            _: &str,
+            _: Option<&WasmScopeResource>,
+            _: WireCodec,
+            _: AbiBytes,
+            _: Option<u64>,
+        ) -> PluginResult<()> {
+            Ok(())
+        }
+        fn query_event(
+            &self,
+            _: &str,
+            _: Option<&WasmScopeResource>,
+            _: WireCodec,
+            _: AbiBytes,
+            _: Option<u64>,
+        ) -> PluginResult<Option<(WireCodec, AbiBytes)>> {
+            Ok(None)
+        }
+        fn waterfall_event(
+            &self,
+            _: &str,
+            _: Option<&WasmScopeResource>,
+            c: WireCodec,
+            p: AbiBytes,
+            _: Option<u64>,
+        ) -> PluginResult<(WireCodec, AbiBytes)> {
+            Ok((c, p))
+        }
+        fn new_service_realm(&self) -> PluginResult<WasmServiceRealmResource> {
+            Err(PluginError::new("unused"))
+        }
+        fn with_isolated_service(&self, _: &str) -> PluginResult<WasmContextResource> {
+            Err(PluginError::new("unused"))
+        }
+        fn with_service_realms(
+            &self,
+            _: &[(&str, &WasmServiceRealmResource)],
+        ) -> PluginResult<WasmContextResource> {
+            Err(PluginError::new("unused"))
+        }
+        fn scope(&self) -> PluginResult<WasmScopeResource> {
+            Err(PluginError::new("unused"))
+        }
+        fn with_child_scope(&self) -> PluginResult<WasmContextResource> {
+            Err(PluginError::new("unused"))
+        }
+        fn log(&self, _: LogLevel, _: &str, _: &str) {}
+        fn caller_plugin_id(&self) -> Option<String> {
+            None
+        }
+        fn caller_has_permission(&self, _: &str) -> bool {
+            false
+        }
+        fn container_dir(&self, _: ContainerDirKind) -> PluginResult<String> {
+            Err(PluginError::new("unused"))
+        }
+        fn stream_open(
+            &self,
+            _: u32,
+        ) -> PluginResult<(WasmStreamTxResource, WasmStreamRxResource)> {
+            Err(PluginError::new("unused"))
+        }
     }
 
     let svc = WasmGuardedSvcService::new(WasmGuardedSvcImpl);
@@ -597,4 +624,75 @@ async fn nested_unattributed_wasm_call_clears_outer_tls_and_dynamic_service_enfo
         .expect("JSON dynamic call with permitted caller must succeed");
     let v: u32 = decode_portable(WireCodec::Json, &ok_dyn).expect("decode");
     assert_eq!(v, 7);
+
+    // Wasm contexts reject native-only around and wire-prefix registrations fail-closed.
+    assert!(
+        dyn_ctx
+            .on_portable_around::<u32, _, _>(
+                "wasm.around.ev",
+                CodecMask::ALL,
+                cordis_plugin_sdk::ListenerOptions::default(),
+                |x, _n| async move { Ok(x) },
+            )
+            .is_err()
+    );
+    assert!(
+        dyn_ctx
+            .on_wire_prefix("wasm.pfx.", CodecMask::ALL, |_ev, _cod, _b, _orig| async {
+                Ok(())
+            })
+            .is_err()
+    );
+
+    let wasm_client = anon_wasm_ctx
+        .service::<WasmGuardedSvcService>()
+        .expect("wasm portable proxy");
+    let _ = wasm_client.secret().await;
+    let _ = anon_wasm_ctx
+        .call_dynamic_portable("dyn.wasm", "m", WireCodec::Json, AbiBytes::empty())
+        .await;
+    assert_eq!(
+        anon_wasm_ctx.portable_service_codec_mask("dyn.wasm"),
+        CodecMask::ALL
+    );
+    assert_eq!(
+        anon_wasm_ctx.event_wire_codec_mask("ev.wasm"),
+        CodecMask::ALL
+    );
+    let fail_sub = anon_wasm_ctx
+        .on_portable::<u32, _, _>("wasm.unreg.fail", CodecMask::ALL, |_| async { Ok(()) })
+        .expect("register wasm observer");
+    assert!(fail_sub.unsubscribe().is_err());
+    let r_un = cordis_plugin_sdk::Routing::Unscoped;
+    let b1 = AbiBytes::from_slice(b"1");
+    anon_wasm_ctx
+        .emit_wire_raw("ev.w", r_un.clone(), WireCodec::Json, b1.clone(), None)
+        .await
+        .unwrap();
+    let _ = anon_wasm_ctx
+        .query_wire_raw("ev.w", r_un.clone(), WireCodec::Json, b1.clone(), None)
+        .await
+        .unwrap();
+    let _ = anon_wasm_ctx
+        .waterfall_wire_raw("ev.w", r_un.clone(), WireCodec::Json, b1, None)
+        .await
+        .unwrap();
+    assert!(
+        anon_wasm_ctx
+            .emit_portable("ev.w", r_un.clone(), &1u32, CodecMask::EMPTY)
+            .await
+            .is_err()
+    );
+    assert!(
+        anon_wasm_ctx
+            .query_portable::<u32, u32>("ev.w", r_un.clone(), &1u32, CodecMask::EMPTY)
+            .await
+            .is_err()
+    );
+    assert!(
+        anon_wasm_ctx
+            .waterfall_portable("ev.w", r_un, &1u32, CodecMask::EMPTY)
+            .await
+            .is_err()
+    );
 }

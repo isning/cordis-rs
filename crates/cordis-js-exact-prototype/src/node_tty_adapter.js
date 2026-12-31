@@ -1,5 +1,15 @@
 /** Preserve Node's tty.ReadStream constructor/prototype contract around native descriptors. */
-export function createNativeDescriptorReadStream({ ReadStream, Duplex, Buffer, isTerminal, open, read, write, close }) {
+export function createNativeDescriptorReadStream({
+  ReadStream,
+  Duplex,
+  Buffer,
+  isTerminal,
+  open,
+  read,
+  write,
+  setRawMode,
+  close,
+}) {
   class NativeDescriptorReadStream extends Duplex {
     #admittedFd
     #reader
@@ -43,7 +53,11 @@ export function createNativeDescriptorReadStream({ ReadStream, Duplex, Buffer, i
     }
 
     setRawMode(mode) {
-      this.isRaw = mode
+      const raw = Boolean(mode)
+      if (typeof setRawMode === 'function') {
+        setRawMode(this.#reader, raw)
+      }
+      this.isRaw = raw
       return this
     }
 

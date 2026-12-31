@@ -25,7 +25,7 @@ pub(crate) fn op_cordis_node_stat_sync(
         .borrow::<PermissionsContainer>()
         .check_open(
             Cow::Borrowed(Path::new(path)),
-            OpenAccessKind::ReadNoFollow,
+            OpenAccessKind::Read,
             Some("Deno.statSync()"),
         )
         .map_err(|error| FsOpsError(Box::new(FsOpsErrorKind::Permission(error))))?;
@@ -71,7 +71,7 @@ mod tests {
 
     #[tokio::test]
     async fn node_stat_sync_preserves_precision_and_path_semantics() {
-        let (mut worker, _) = crate::compatibility_node_worker(Default::default());
+        let (mut worker, _) = crate::compatibility_node_worker(Default::default()).unwrap();
         let runtime = &mut worker.js_runtime;
         crate::install_node_environment(runtime).await.unwrap();
         let root = std::env::temp_dir().join(format!(

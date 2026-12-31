@@ -59,9 +59,9 @@ pub fn rewrite_rustc_args(args: &[String], config: &RustcWrapperConfig) -> Vec<S
         for entry in &manifest.crates {
             let resolved = match entry.kind.as_str() {
                 "dylib" => config.store_dir.join(entry.artifact_filename.as_path()),
-                "rlib" | "proc-macro" => config
-                    .sdk_meta_dir
-                    .join(entry.artifact_filename.as_path()),
+                "rlib" | "proc-macro" => {
+                    config.sdk_meta_dir.join(entry.artifact_filename.as_path())
+                }
                 _ => continue,
             };
             extern_map.insert(entry.crate_name.clone(), resolved);
@@ -150,7 +150,10 @@ pub fn rewrite_rustc_args(args: &[String], config: &RustcWrapperConfig) -> Vec<S
             continue;
         }
         if let Some(spec) = arg.strip_prefix("--extern=") {
-            out.push(format!("--extern={}", rewrite_extern_spec(spec, &extern_map)));
+            out.push(format!(
+                "--extern={}",
+                rewrite_extern_spec(spec, &extern_map)
+            ));
             i += 1;
             continue;
         }
@@ -291,12 +294,10 @@ pub fn run_rustc_wrapper(rustc_and_args: &[String]) -> Result<ExitCode, String> 
     let final_args = if let Ok(cfg_path) = std::env::var(ENV_RUSTC_WRAPPER_CONFIG)
         && !cfg_path.is_empty()
     {
-        let raw = fs::read_to_string(&cfg_path).map_err(|e| {
-            format!("failed to read {ENV_RUSTC_WRAPPER_CONFIG} '{cfg_path}': {e}")
-        })?;
-        let config: RustcWrapperConfig = serde_json::from_str(&raw).map_err(|e| {
-            format!("invalid {ENV_RUSTC_WRAPPER_CONFIG} JSON '{cfg_path}': {e}")
-        })?;
+        let raw = fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("failed to read {ENV_RUSTC_WRAPPER_CONFIG} '{cfg_path}': {e}"))?;
+        let config: RustcWrapperConfig = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid {ENV_RUSTC_WRAPPER_CONFIG} JSON '{cfg_path}': {e}"))?;
         rewrite_rustc_args(raw_args, &config)
     } else {
         raw_args.to_vec()
@@ -318,7 +319,9 @@ pub fn run_rustc_wrapper(rustc_and_args: &[String]) -> Result<ExitCode, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cordis_bundle::{AbiHashInputs, SafeRelPath, SdkMetaCrateEntry, Sha256Digest, TargetTriple};
+    use cordis_bundle::{
+        AbiHashInputs, SafeRelPath, SdkMetaCrateEntry, Sha256Digest, TargetTriple,
+    };
 
     fn sample_manifest() -> SdkMetaManifest {
         let host = TargetTriple::parse("x86_64-unknown-linux-gnu").unwrap();
@@ -339,8 +342,10 @@ mod tests {
             std_soname: "libstd-deadbeef12345678.so".to_owned(),
             sdk_soname: Some(format!("libcordis_plugin_sdk-{abi_hash}.so")),
             sdk_import_lib: Some(
-                SafeRelPath::parse_single_filename(&format!("cordis_plugin_sdk_{abi_hash}.dll.lib"))
-                    .unwrap(),
+                SafeRelPath::parse_single_filename(&format!(
+                    "cordis_plugin_sdk_{abi_hash}.dll.lib"
+                ))
+                .unwrap(),
             ),
             crates: vec![
                 SdkMetaCrateEntry {
@@ -358,10 +363,8 @@ mod tests {
                     kind: "rlib".to_owned(),
                     version: "1.0.219".to_owned(),
                     features: vec!["derive".to_owned()],
-                    artifact_filename: SafeRelPath::parse_single_filename(
-                        "libserde-11223344.rlib",
-                    )
-                    .unwrap(),
+                    artifact_filename: SafeRelPath::parse_single_filename("libserde-11223344.rlib")
+                        .unwrap(),
                 },
                 SdkMetaCrateEntry {
                     crate_name: "cordis_plugin_macros".to_owned(),
@@ -381,7 +384,8 @@ mod tests {
     fn rewrites_target_and_proc_macro_externs_and_injects_dual_search_paths() {
         let manifest = sample_manifest();
         let store_dir = PathBuf::from("/opt/cordis/runtimes/0123456789abcdef/bbb");
-        let sdk_meta_dir = store_dir.join("sdk-meta/x86_64-unknown-linux-gnu__x86_64-unknown-linux-gnu");
+        let sdk_meta_dir =
+            store_dir.join("sdk-meta/x86_64-unknown-linux-gnu__x86_64-unknown-linux-gnu");
         let cfg = RustcWrapperConfig {
             mode: SharedRuntimeMode::SharedRuntime,
             store_dir: store_dir.clone(),
@@ -425,7 +429,10 @@ mod tests {
         assert!(rewritten.contains(&format!("dependency={}", sdk_meta_dir.display())));
         assert!(rewritten.contains(&format!("dependency={}", store_dir.display())));
         assert_eq!(
-            rewritten.iter().filter(|a| a.as_str() == "prefer-dynamic").count(),
+            rewritten
+                .iter()
+                .filter(|a| a.as_str() == "prefer-dynamic")
+                .count(),
             1
         );
     }
@@ -468,7 +475,9 @@ mod tests {
         let out = rewrite_rustc_args(&macos_cdylib, &cfg);
         assert!(out.contains(&"link-arg=-Wl,-rpath,@loader_path".to_owned()));
         assert_eq!(
-            out.iter().filter(|a| a.as_str() == "prefer-dynamic").count(),
+            out.iter()
+                .filter(|a| a.as_str() == "prefer-dynamic")
+                .count(),
             1
         );
     }

@@ -30,7 +30,13 @@ async fn unchanged_function_plugin_is_one_real_fiber_with_core_owned_cleanup() {
         Sha256Digest::of(include_bytes!("../fixtures/scenarios/function-plugin.mjs")).to_hex();
     assert_eq!(oracle["fixtureSha256"].as_str(), Some(fixture_sha.as_str()));
     let expected = oracle["checkpoints"].as_array().unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
     let fiber = root
         .spawn(prepared(

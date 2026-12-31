@@ -145,7 +145,6 @@ pub enum RealmMappingError {
     },
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

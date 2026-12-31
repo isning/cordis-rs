@@ -45,8 +45,8 @@ thread_local! {
 fn probe_capability_issue_admission() {
     CAPABILITY_ISSUE_PROBE.with_borrow(|probe| {
         if let Some(probe) = probe {
-            probe.reached.wait();
-            probe.resume.wait();
+            crate::test_barrier_wait(&probe.reached);
+            crate::test_barrier_wait(&probe.resume);
         }
     });
 }
@@ -737,7 +737,10 @@ impl PortableCapabilityOwned {
                     .map_err(|failure| PortableCapabilityError::Cleanup { failure })?;
                 return Err(PortableCapabilityError::StaleOccurrence);
             }
-            Err(crate::gated::BilateralGatedError::OwnerObligationLost | crate::gated::BilateralGatedError::PublishRefused(_)) => {
+            Err(
+                crate::gated::BilateralGatedError::OwnerObligationLost
+                | crate::gated::BilateralGatedError::PublishRefused(_),
+            ) => {
                 self.occurrence
                     .terminal
                     .wait_barrier()

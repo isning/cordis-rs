@@ -19,11 +19,10 @@ use cordis_executor::{
     NativePortableEventError, NativePortableNext, NativePortableService, NativePortableServiceRef,
 };
 use cordis_loader::outcome::EntryOutcome;
+use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, PluginEntry};
-use cordis_package::{
-    PreparedTargetCatalogBuilder, PreparedTargetIdentity, Sha256Digest, TargetFailure, TargetPhase,
-};
+use cordis_package::{PreparedTargetIdentity, Sha256Digest, TargetFailure, TargetPhase};
 use cordis_wasm_prototype::{
     BASE_WORLD, VALUE_PACKET_SCHEMA, ValueNode as WasmValueNode, ValuePacket as WasmValuePacket,
     WASMTIME_VERSION, WasmExecutor, WasmOutputService, WasmPluginConfig, WasmQueryEvent,
@@ -143,11 +142,7 @@ impl Plugin for ObservationOwner {
         let event_name = Lookup::event_name();
         context.observe_runtime(cordis_core::event::observer_sync(move |_, record| {
             let _cleanup = &cleanup;
-            if let RuntimeObservation::ListenerRegistration {
-                change,
-                event,
-                ..
-            } = record
+            if let RuntimeObservation::ListenerRegistration { change, event, .. } = record
                 && event == event_name
             {
                 match change {

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { ops } from 'cordis:internal-bridge'
 
 let first
 const cleanupOrder = []
@@ -11,7 +12,9 @@ export async function apply(ctx, config) {
   assert.equal(ctx.fiber.name, config.name)
   assert.equal(ctx.fiber.state, 1)
   assert.ok(ctx.fiber.uid > 0)
-  const ops = globalThis.__cordisOps
+  assert.equal(Object.hasOwn(globalThis, '__cordisOps'), false)
+  assert.equal(Object.hasOwn(globalThis, '__cordisCore'), false)
+  assert.equal(Object.hasOwn(globalThis, '__cordisTimerOwnership'), false)
   const handle = ctx.fiber.childHandle
   const name = 'fixture-service'
   const root = ctx[ctx.constructor.root]

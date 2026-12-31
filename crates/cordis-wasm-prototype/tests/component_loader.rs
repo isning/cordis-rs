@@ -5,9 +5,10 @@ mod support;
 use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
 use cordis_executor::ForeignPlugin;
 use cordis_loader::outcome::{EntryOutcome, LoaderFailure};
+use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, PluginEntry};
-use cordis_package::{PreparedTargetCatalogBuilder, PreparedTargetIdentity, Sha256Digest};
+use cordis_package::{PreparedTargetIdentity, Sha256Digest};
 use cordis_wasm_prototype::{
     BASE_WORLD, VALUE_PACKET_SCHEMA, ValueNode, ValuePacket, WASMTIME_VERSION, WasmEngine,
     WasmExecutor, WasmPluginConfig, WasmResourceSnapshot, unit_packet,
@@ -49,7 +50,7 @@ fn catalog(
     key: &'static str,
     executor: Arc<WasmExecutor>,
     config: WasmPluginConfig,
-) -> cordis_package::PreparedTargetCatalog {
+) -> cordis_loader::package_catalog::PreparedTargetCatalog {
     let mut catalog = PreparedTargetCatalogBuilder::new();
     catalog
         .add_ready(identity(key), move |request: PluginRequest<'_>| {

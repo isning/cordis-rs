@@ -26,7 +26,13 @@ async fn every_child_lifecycle_uses_core_owned_cleanup_and_matches_official() {
     .to_hex();
     assert_eq!(official["fixtureSha256"], source_sha);
 
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let plugin = ForeignPlugin::new("fixture/lifecycle-cleanup", Arc::clone(&executor));
     let definition =
         Plugin::prepare(&plugin, V8GuestConfig::child_lifecycle_cleanup(domain())).unwrap();

@@ -1,4 +1,4 @@
-package cordis:plugin@0.3.0;
+package cordis:plugin@0.4.0;
 
 /// Core value, codec, status, and envelope types shared by every Wasm
 /// Component plugin targeting the fixed Cordis framework world.
@@ -34,12 +34,11 @@ interface types {
         codec-changed,
     }
 
-    /// Cordis Event listener role.
+    /// Cordis Event listener role supported on Wasm Component guests.
     enum event-role {
         observer,
         responder,
         mapper,
-        around,
     }
 
     /// Structured listener flags replacing raw `u8` bitmasks.
@@ -80,17 +79,26 @@ interface types {
         payload: list<u8>,
     }
 
-    /// Multi-codec event payload envelope.
+    /// Multi-codec event payload envelope with optional loop-prevention origin tag.
     record event-envelope {
         codec: codec,
         event-name: string,
         payload: list<u8>,
+        origin-tag: option<u64>,
     }
 
     /// Single codec-tagged frame returned by `stream-rx.recv`.
     record stream-frame {
         codec: codec,
         payload: list<u8>,
+    }
+
+    /// Visible Portable Service entry returned by `list-portable-services` and
+    /// `on-portable-service-change`.
+    record portable-service-entry {
+        name: string,
+        codecs: list<codec>,
+        contract-fingerprint: option<u64>,
     }
 
     /// Structured plugin/host error aligned with `AbiError`.
@@ -107,8 +115,8 @@ interface types {
         version: string,
         codecs: list<codec>,
         inject: list<string>,
-        permissions-json: string,
-        locales: string,
+        permissions-json: option<string>,
+        locales: option<string>,
     }
 }
 
@@ -120,13 +128,14 @@ interface types {
 interface host {
     use types.{
         codec, container-dir-kind, event-envelope, event-role, listener-flags, log-level,
-        plugin-error, service-envelope, stream-frame,
+        plugin-error, portable-service-entry, service-envelope, stream-frame,
     };
 
-    /// RAII registration handle for a published service or event subscription.
-    /// Dropping the resource automatically unpublishes/unsubscribes on the host.
+    /// RAII registration handle for a published service, event subscription, or
+    /// portable service catalog observer. Dropping the resource automatically
+    /// unpublishes/unsubscribes on the host.
     resource registration {
-        /// Explicitly withdraw the service publication or event subscription early.
+        /// Explicitly withdraw the registration early.
         unregister: func() -> result<_, plugin-error>;
     }
 
@@ -158,6 +167,9 @@ interface host {
         grant: func(credit: u32) -> result<_, plugin-error>;
         /// Close this stream receiver.
         close: func() -> result<_, plugin-error>;
+        /// Export this receiver for cross-boundary transfer, returning
+        /// `(rx-handle, transfer-token)` and disarming local drop-close.
+        %export: func() -> result<tuple<u64, u64>, plugin-error>;
     }
 
     /// Pair of owned stream resources returned by `context.stream-open`.
@@ -166,8 +178,9 @@ interface host {
         rx: stream-rx,
     }
 
-    /// Scoped host execution context passed to `guest.activate` and derivable
-    /// into child contexts with isolated realms or child scopes.
+    /// Scoped host execution context passed to `guest.activate` /
+    /// `guest.rehydrate` and derivable into child contexts with isolated realms
+    /// or child scopes.
     resource context {
         /// Return the current Fiber generation identifier.
         generation: func() -> u64;
@@ -175,23 +188,29 @@ interface host {
         /// Publish a multi-codec Portable Service handled by `callback-id`.
         provide-service: func(
             service-name: string,
-            contract-fingerprint: u64,
+            contract-fingerprint: option<u64>,
             codecs: list<codec>,
             callback-id: u32,
         ) -> result<registration, plugin-error>;
 
-        /// Negotiate the highest-priority mutually supported codec with a published
-        /// Portable Service.
-        negotiate-service-codec: func(
+        /// Query the active provider's supported wire codec bitmask (`CodecMask`)
+        /// for `service-name` in a single host call.
+        service-codec-mask: func(
             service-name: string,
-            contract-fingerprint: u64,
-            preferred-codecs: list<codec>,
-        ) -> result<codec, plugin-error>;
+        ) -> result<u8, plugin-error>;
+
+        /// Snapshot all Portable Services currently visible to this context.
+        list-portable-services: func() -> result<list<portable-service-entry>, plugin-error>;
+
+        /// Subscribe to Portable Service catalog changes using `callback-id`.
+        observe-portable-services: func(
+            callback-id: u32,
+        ) -> result<registration, plugin-error>;
 
         /// Invoke a published Portable Service using an already-negotiated codec.
         call-service: func(
             service-name: string,
-            contract-fingerprint: u64,
+            contract-fingerprint: option<u64>,
             codec: codec,
             method: string,
             payload: list<u8>,
@@ -206,10 +225,26 @@ interface host {
             %flags: listener-flags,
         ) -> result<registration, plugin-error>;
 
+        /// Subscribe to all Events matching `prefix` as a wire observer/responder
+        /// dispatched to `callback-id`.
+        subscribe-event-prefix: func(
+            prefix: string,
+            codecs: list<codec>,
+            callback-id: u32,
+            %flags: listener-flags,
+        ) -> result<registration, plugin-error>;
+
+        /// Query the union wire codec bitmask of active listeners for
+        /// `event-name` under `target-scope` (`0` when draining or invalid).
+        event-codec-mask: func(
+            event-name: string,
+            target-scope: option<borrow<scope>>,
+        ) -> u8;
+
         /// Emit a fire-and-forget Event to all matching observers.
         emit-event: func(
             event-name: string,
-            scoped: bool,
+            target-scope: option<borrow<scope>>,
             codec: codec,
             payload: list<u8>,
             origin-tag: option<u64>,
@@ -218,16 +253,16 @@ interface host {
         /// Query responders for a typed Event.
         query-event: func(
             event-name: string,
-            scoped: bool,
+            target-scope: option<borrow<scope>>,
             codec: codec,
             payload: list<u8>,
             origin-tag: option<u64>,
         ) -> result<option<event-envelope>, plugin-error>;
 
-        /// Run a waterfall pipeline (`mapper` + `around` listeners) for a typed Event.
+        /// Run a waterfall pipeline (`mapper` listeners) for a typed Event.
         waterfall-event: func(
             event-name: string,
-            scoped: bool,
+            target-scope: option<borrow<scope>>,
             codec: codec,
             payload: list<u8>,
             origin-tag: option<u64>,
@@ -259,6 +294,19 @@ interface host {
 
         /// Open a generation-bound, credit-flow-controlled stream pair.
         stream-open: func(initial-credit: u32) -> result<stream-pair, plugin-error>;
+
+        /// Claim an exported stream receiver by `(rx-handle, transfer-token)`.
+        attach-stream-rx: func(
+            rx-handle: u64,
+            transfer-token: u64,
+        ) -> result<stream-rx, plugin-error>;
+
+        /// Close an unclaimed in-transit stream receiver if `(rx-handle, transfer-token)`
+        /// has not been claimed yet.
+        rollback-stream-rx: func(
+            rx-handle: u64,
+            transfer-token: u64,
+        ) -> result<_, plugin-error>;
     }
 
     /// Allocate a new isolated `ServiceRealm` resource on the host runtime.
@@ -268,7 +316,10 @@ interface host {
 /// Guest entrypoints exported by every Cordis Wasm Component plugin.
 interface guest {
     use host.{context};
-    use types.{close-reason, codec, event-envelope, plugin-descriptor, plugin-error, service-envelope};
+    use types.{
+        close-reason, codec, event-envelope, plugin-descriptor, plugin-error,
+        portable-service-entry, service-envelope,
+    };
 
     /// Return the plugin's static descriptor.
     descriptor: func() -> plugin-descriptor;
@@ -276,11 +327,28 @@ interface guest {
     /// Activate this Fiber generation with the root host `context` resource and config bytes.
     activate: func(ctx: context, config-codec: codec, config: list<u8>) -> result<_, plugin-error>;
 
+    /// Rehydrate a hibernated Fiber generation into a fresh Store using the
+    /// blueprint's root host `context` resource and config bytes.
+    rehydrate: func(ctx: context, config-codec: codec, config: list<u8>) -> result<_, plugin-error>;
+
     /// Handle an incoming Portable Service invocation dispatched to `callback-id`.
-    invoke-service: func(callback-id: u32, request: service-envelope) -> result<service-envelope, plugin-error>;
+    invoke-service: func(
+        callback-id: u32,
+        request: service-envelope,
+    ) -> result<service-envelope, plugin-error>;
 
     /// Handle an incoming Event callback dispatched to `callback-id`.
-    invoke-event: func(callback-id: u32, event: event-envelope) -> result<option<event-envelope>, plugin-error>;
+    invoke-event: func(
+        callback-id: u32,
+        event: event-envelope,
+    ) -> result<option<event-envelope>, plugin-error>;
+
+    /// Deliver a Portable Service catalog observation update to `callback-id`.
+    on-portable-service-change: func(
+        callback-id: u32,
+        service-name: string,
+        entry: option<portable-service-entry>,
+    ) -> result<_, plugin-error>;
 
     /// Cleanly dispose generation-owned state before the Store is dropped.
     dispose: func(reason: close-reason) -> result<_, plugin-error>;

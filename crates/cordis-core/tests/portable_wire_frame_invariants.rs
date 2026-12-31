@@ -18,6 +18,18 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
+fn test_barrier_wait(barrier: &Barrier) {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(|| {
+            barrier.wait();
+        });
+        return;
+    }
+    barrier.wait();
+}
+
 use std::task::{Context as TaskContext, Poll};
 use std::thread::ThreadId;
 use std::time::Duration;
@@ -113,9 +125,9 @@ impl Drop for DropFlag {
     }
 }
 
+harness::cordis_test! {
 /// Pure-value `invoke_frame` (`transfer_count == 0`) runs inline on the caller
 /// thread without `tokio::spawn` and preserves zero-copy `WireBytes` payloads.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inline_wire_frame_completes_zero_spawn_on_caller_thread() {
     struct EchoEndpoint {
         observed_thread: Arc<parking_lot::Mutex<Option<ThreadId>>>,
@@ -184,12 +196,14 @@ async fn inline_wire_frame_completes_zero_spawn_on_caller_thread() {
     assert_eq!(reply.method.as_ref(), "reply:ping");
     assert_eq!(reply.codec, 0b0100);
     assert_eq!(reply.payload.as_slice(), b"zero-copy");
+    _provider.dispose().await.unwrap();
+}
 }
 
+harness::cordis_test! {
 /// `CallSlot::Polling` initialized before `push_gated_portable_call` blocks
 /// concurrent provider `dispose()` until `invoke_frame` finishes and `fut::drop`
 /// completes, then caller observes `StaleOccurrence` strictly after cleanup.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pre_admission_polling_barrier_blocks_concurrent_dispose_until_fut_drop() {
     struct BlockingInvokeEndpoint {
         entered_invoke: Arc<Barrier>,
@@ -203,8 +217,8 @@ async fn pre_admission_polling_barrier_blocks_concurrent_dispose_until_fut_drop(
         }
 
         fn invoke_frame(&self, _frame: PortableWireFrame) -> PortableFrameFuture {
-            self.entered_invoke.wait();
-            self.release_invoke.wait();
+            test_barrier_wait(&self.entered_invoke);
+            test_barrier_wait(&self.release_invoke);
             let guard = DropFlag(self.fut_dropped.clone());
             Box::pin(async move {
                 let _guard = guard;
@@ -282,10 +296,11 @@ async fn pre_admission_polling_barrier_blocks_concurrent_dispose_until_fut_drop(
         Err(PortableServiceError::StaleOccurrence { .. })
     ));
 }
+}
 
+harness::cordis_test! {
 /// When caller is parked in `CallSlot::Idle`, provider `dispose()` drops `fut`
 /// inside `catch_unwind` and wakes the parked caller cleanly to `StaleOccurrence`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dispose_in_idle_drops_fut_and_wakes_parked_caller() {
     struct PendingEndpoint {
         polled: Arc<tokio::sync::Notify>,
@@ -359,10 +374,11 @@ async fn dispose_in_idle_drops_fut_and_wakes_parked_caller() {
         Err(PortableServiceError::StaleOccurrence { .. })
     ));
 }
+}
 
+harness::cordis_test! {
 /// Moving `PortableWait` inside `fut` ensures provider `dispose()` releases the
 /// wait-graph edge even if the caller holds `InlineCallFuture` completely unpolled.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dispose_releases_portable_wait_even_when_caller_holds_future_unpolled() {
     struct NeverReadyEndpoint {
         fut_dropped: Arc<AtomicBool>,
@@ -535,11 +551,13 @@ async fn dispose_releases_portable_wait_even_when_caller_holds_future_unpolled()
         res,
         Err(PortableServiceError::StaleOccurrence { .. })
     ));
+    _provider_a.dispose().await.unwrap(); _probe.dispose().await.unwrap();
+}
 }
 
+harness::cordis_test! {
 /// When provider `dispose()` races with an active `fut.poll(cx)` (`CallSlot::Polling`),
 /// `fut::drop` MUST complete strictly before `dispose()` finishes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fut_drop_completes_strictly_before_racing_dispose_returns() {
     struct BlockingPollFuture {
         entered_poll: Arc<Barrier>,
@@ -552,8 +570,8 @@ async fn fut_drop_completes_strictly_before_racing_dispose_returns() {
         type Output = Result<PortableWireFrame, PortableServiceFailure>;
 
         fn poll(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-            self.entered_poll.wait();
-            self.release_poll.wait();
+            test_barrier_wait(&self.entered_poll);
+            test_barrier_wait(&self.release_poll);
             Poll::Pending
         }
     }
@@ -653,6 +671,7 @@ async fn fut_drop_completes_strictly_before_racing_dispose_returns() {
         call_res,
         Err(PortableServiceError::StaleOccurrence { .. })
     ));
+}
 }
 
 #[path = "../../../tests/support/harness.rs"]

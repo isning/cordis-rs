@@ -8,12 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cordis_core::{FiberState, Plugin, PreparedPlugin};
 use cordis_loader::outcome::{EntryOutcome, LoaderFailure};
-use cordis_loader::resolver::PluginRequest;
-use cordis_loader::{LoadPlanBuilder, PluginEntry};
 use cordis_loader::package_catalog::{
     CatalogBuildError, PreparedTargetCatalogBuilder, PreparedTargetIdentity, TargetFailure,
     TargetPhase,
 };
+use cordis_loader::resolver::PluginRequest;
+use cordis_loader::{LoadPlanBuilder, PluginEntry};
 use cordis_package::{ModuleGraphBuilder, PackageReader, PackageSource, Sha256Digest};
 use serde_json::Value;
 

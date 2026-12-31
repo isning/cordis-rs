@@ -23,10 +23,11 @@ async fn pinned_unmodified_dsh_commands_host_plugin_runs() {
 
     let domain = V8CompatibilityDomainId::new("fixture/t059-dsh-commands").unwrap();
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_host_modules(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
-            cordis_host_module.clone(),
+            V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059)
+                .with_host_modules(cordis_host_module.clone()),
         )
         .unwrap(),
     );
@@ -84,10 +85,11 @@ async fn pinned_unmodified_dsh_commands_host_plugin_runs() {
     let interrupted_domain =
         V8CompatibilityDomainId::new("fixture/t059-dsh-commands-interrupt").unwrap();
     let interrupted = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_host_modules(
+        V8ActorExecutor::start_compatibility_domain(
             interrupted_domain.clone(),
-            V8EnvironmentProfile::WebT059,
-            cordis_host_module,
+            V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059)
+                .with_host_modules(cordis_host_module),
         )
         .unwrap(),
     );

@@ -10,16 +10,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cordis_permissions_contract::ContainerDirKind;
 use cordis_plugin_abi::bytes::{ABI_BYTES_ALIGN, AbiBytes, ArchivedView};
-use cordis_plugin_abi::v1::{AbiStatusCode, CodecMask, ContractFingerprint, WireCodec};
+use cordis_plugin_abi::v1::{AbiStatusCode, CodecMask, ContractFingerprint, LogLevel, WireCodec};
 use cordis_plugin_sdk::entry::WasmGuestPlugin;
-use cordis_plugin_sdk::portable_codec::{
-    PortableTransport, decode_portable, encode_portable,
-};
+use cordis_plugin_sdk::portable_codec::{PortableTransport, decode_portable, encode_portable};
 use cordis_plugin_sdk::prelude::*;
 use cordis_plugin_sdk::wasm_host::{
-    WasmCloseReason, WasmContextResource, WasmEventRole, WasmHostOps, WasmListenerFlags,
-    WasmLogLevel, WasmRegistrationOps, WasmRegistrationResource, WasmScopeOps, WasmScopeResource,
-    WasmServiceRealmOps, WasmServiceRealmResource, WasmStreamRxResource, WasmStreamTxResource,
+    TypedHandleSlab, WasmCloseReason, WasmContextResource, WasmEventRole, WasmHostOps,
+    WasmListenerFlags, WasmRegistrationOps, WasmRegistrationResource, WasmScopeResource,
+    WasmServiceRealmResource, WasmStreamRxResource, WasmStreamTxResource,
 };
 
 #[cordis_data]
@@ -150,23 +148,11 @@ impl WasmRegistrationOps for MockReg {
     }
 }
 
-struct MockRealm;
-impl WasmServiceRealmOps for MockRealm {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-struct MockScope;
-impl WasmScopeOps for MockScope {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
 struct MockWasmHost {
     provided_cb: parking_lot::Mutex<Option<u32>>,
     unregistered: Arc<AtomicBool>,
+    realms: TypedHandleSlab<u32>,
+    scopes: TypedHandleSlab<u32>,
 }
 
 impl WasmHostOps for MockWasmHost {
@@ -176,7 +162,7 @@ impl WasmHostOps for MockWasmHost {
     fn provide_service(
         &self,
         _service_name: &str,
-        _contract_fingerprint: ContractFingerprint,
+        _contract_fingerprint: Option<ContractFingerprint>,
         _codecs: CodecMask,
         callback_id: u32,
     ) -> PluginResult<WasmRegistrationResource> {
@@ -185,18 +171,13 @@ impl WasmHostOps for MockWasmHost {
             &self.unregistered,
         ))))
     }
-    fn negotiate_service_codec(
-        &self,
-        _service_name: &str,
-        _contract_fingerprint: ContractFingerprint,
-        preferred_codecs: &[WireCodec],
-    ) -> PluginResult<WireCodec> {
-        Ok(preferred_codecs[0])
+    fn service_codec_mask(&self, _service_name: &str) -> PluginResult<CodecMask> {
+        Ok(CodecMask::ALL)
     }
     fn call_service(
         &self,
         _service_name: &str,
-        _contract_fingerprint: ContractFingerprint,
+        _contract_fingerprint: Option<ContractFingerprint>,
         _codec: WireCodec,
         _method: &str,
         _payload: AbiBytes,
@@ -221,7 +202,7 @@ impl WasmHostOps for MockWasmHost {
     fn emit_event(
         &self,
         _event_name: &str,
-        _scoped: bool,
+        _target_scope: Option<&WasmScopeResource>,
         _codec: WireCodec,
         _payload: AbiBytes,
         _origin_tag: Option<u64>,
@@ -231,7 +212,7 @@ impl WasmHostOps for MockWasmHost {
     fn query_event(
         &self,
         _event_name: &str,
-        _scoped: bool,
+        _target_scope: Option<&WasmScopeResource>,
         _codec: WireCodec,
         _payload: AbiBytes,
         _origin_tag: Option<u64>,
@@ -241,7 +222,7 @@ impl WasmHostOps for MockWasmHost {
     fn waterfall_event(
         &self,
         _event_name: &str,
-        _scoped: bool,
+        _target_scope: Option<&WasmScopeResource>,
         codec: WireCodec,
         payload: AbiBytes,
         _origin_tag: Option<u64>,
@@ -249,7 +230,7 @@ impl WasmHostOps for MockWasmHost {
         Ok((codec, payload))
     }
     fn new_service_realm(&self) -> PluginResult<WasmServiceRealmResource> {
-        Ok(WasmServiceRealmResource::new(MockRealm))
+        Ok(WasmServiceRealmResource::from_lease(self.realms.insert(1)))
     }
     fn with_isolated_service(&self, _service_name: &str) -> PluginResult<WasmContextResource> {
         Err(PluginError::new("unused"))
@@ -261,12 +242,12 @@ impl WasmHostOps for MockWasmHost {
         Err(PluginError::new("unused"))
     }
     fn scope(&self) -> PluginResult<WasmScopeResource> {
-        Ok(WasmScopeResource::new(MockScope))
+        Ok(WasmScopeResource::from_lease(self.scopes.insert(1)))
     }
     fn with_child_scope(&self) -> PluginResult<WasmContextResource> {
         Err(PluginError::new("unused"))
     }
-    fn log(&self, _level: WasmLogLevel, _target: &str, _message: &str) {}
+    fn log(&self, _level: LogLevel, _target: &str, _message: &str) {}
     fn caller_plugin_id(&self) -> Option<String> {
         Some("caller.test".to_owned())
     }
@@ -314,17 +295,28 @@ fn wasm_guest_plugin_lifecycle_and_stabby_entry_work() {
     let host = Arc::new(MockWasmHost {
         provided_cb: parking_lot::Mutex::new(None),
         unregistered: Arc::new(AtomicBool::new(false)),
+        realms: TypedHandleSlab::new(),
+        scopes: TypedHandleSlab::new(),
     });
     let guest = WasmGuestPlugin::<wasm_guest_sample>::new();
     let desc = guest.descriptor();
     assert_eq!(desc.id, "sdk.test.wasm_guest");
     assert_eq!(desc.version, "0.2.0");
+    assert!(desc.permissions_json.is_none());
+    assert!(desc.locales.is_none());
 
     guest
-        .init(WasmContextResource::new(Arc::clone(&host) as _), b"")
+        .init(
+            WasmContextResource::new(Arc::clone(&host) as _),
+            WireCodec::Json,
+            b"",
+        )
         .expect("wasm guest init");
 
-    let cb_id = host.provided_cb.lock().expect("service callback registered");
+    let cb_id = host
+        .provided_cb
+        .lock()
+        .expect("service callback registered");
     let req_payload = encode_portable(
         WireCodec::Postcard,
         &(AlignedBlob {
@@ -335,7 +327,12 @@ fn wasm_guest_plugin_lifecycle_and_stabby_entry_work() {
     )
     .expect("encode request");
     let resp_bytes = guest
-        .invoke_service(cb_id, "echo_aligned".to_owned(), WireCodec::Postcard, req_payload)
+        .invoke_service(
+            cb_id,
+            "echo_aligned".to_owned(),
+            WireCodec::Postcard,
+            req_payload,
+        )
         .expect("invoke service");
     let resp: cordis_plugin_sdk::WireResult<AlignedBlob, PluginError> =
         decode_portable(WireCodec::Postcard, &resp_bytes).expect("decode response");
@@ -355,9 +352,14 @@ fn wasm_guest_plugin_lifecycle_and_stabby_entry_work() {
         match ok {
             AbiOutcome::Ok(entry) => {
                 assert_eq!(entry.abi_version, ABI_VERSION);
-                let d = (entry.descriptor)();
+                let d = match (entry.descriptor)() {
+                    AbiOutcome::Ok(desc) => desc,
+                    other => panic!("expected Ok AbiPluginDescriptor, got {other:?}"),
+                };
                 assert_eq!(d.name.as_str(), "sdk.test.wasm_guest");
                 assert_eq!(d.flags & ABI_FLAG_SAFE_UNLOAD, ABI_FLAG_SAFE_UNLOAD);
+                assert!(Option::<cordis_plugin_abi::bytes::AbiStr>::from(d.permissions).is_none());
+                assert!(Option::<cordis_plugin_abi::bytes::AbiStr>::from(d.locales).is_none());
             }
             _ => panic!("expected Ok StabbyPluginEntry"),
         }

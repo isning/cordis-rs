@@ -45,16 +45,19 @@ async fn complete_unchanged_host_graph_converges_to_explainable_states() {
     );
     let domain = V8CompatibilityDomainId::new("acceptance/t064-complete-dsh-graph").unwrap();
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_host_modules_and_idle_progress(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
-            [(
-                "@deepseek-ai/cordis".to_owned(),
-                "cordis:host".parse().unwrap(),
-            )]
-            .into_iter()
-            .collect(),
-            false,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059)
+                .with_host_modules(
+                    [(
+                        "@deepseek-ai/cordis".to_owned(),
+                        "cordis:host".parse().unwrap(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                )
+                .with_idle_event_loop_progress(false),
         )
         .unwrap(),
     );
@@ -197,7 +200,7 @@ async fn complete_unchanged_host_graph_converges_to_explainable_states() {
                 let fiber = row.fiber.as_ref()?;
                 (!settled.lock().contains(&fiber.id())).then(|| {
                     let dependencies =
-                        cordis_core::__internal::pending_dependency_diagnostics(&fiber)
+                        cordis_core::__internal::pending_dependency_diagnostics(fiber)
                             .into_iter()
                             .map(|diagnosis| format!("{diagnosis:?}"))
                             .collect::<Vec<_>>();
@@ -236,7 +239,7 @@ async fn complete_unchanged_host_graph_converges_to_explainable_states() {
         row.outcome = match readiness {
             Ok(FiberState::Active) => GraphOutcome::Active,
             Ok(FiberState::Pending) => {
-                let diagnostic = cordis_core::__internal::pending_dependency_diagnostics(&fiber)
+                let diagnostic = cordis_core::__internal::pending_dependency_diagnostics(fiber)
                     .into_iter()
                     .map(|diagnosis| format!("{diagnosis:?}"))
                     .collect::<Vec<_>>()
@@ -384,16 +387,19 @@ async fn storage_domain_settles_before_its_backend_and_activates_when_it_arrives
     );
     let domain = V8CompatibilityDomainId::new("acceptance/t082-storage-domain").unwrap();
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_host_modules_and_idle_progress(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
-            [(
-                "@deepseek-ai/cordis".to_owned(),
-                "cordis:host".parse().unwrap(),
-            )]
-            .into_iter()
-            .collect(),
-            true,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059)
+                .with_host_modules(
+                    [(
+                        "@deepseek-ai/cordis".to_owned(),
+                        "cordis:host".parse().unwrap(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                )
+                .with_idle_event_loop_progress(true),
         )
         .unwrap(),
     );

@@ -52,7 +52,13 @@ async fn mapped_host_diagnostic_preserves_the_official_guest_error_contract() {
     .to_hex();
     assert_eq!(official["fixtureSha256"].as_str(), Some(digest.as_str()));
 
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
     let fiber = root.spawn(prepared(&executor)).await.unwrap();
     assert_eq!(fiber.state(), FiberState::Active);

@@ -66,6 +66,7 @@ fi
 
 if [[ "$stage" == all || "$stage" == c ]]; then
   c_build="$(mktemp -d "$out/c-build.XXXXXX")"
+  trap 'rm -rf "$c_build"' EXIT
   nix shell "$nixpkgs_ref#wit-bindgen" -c wit-bindgen c --world plugin --autodrop-borrows yes \
     --out-dir "$c_build" "$crate/wit"
   cp "$crate/fixtures/c-guest/guest.c" "$c_build/guest.c"
@@ -89,4 +90,8 @@ for artifact in "${artifacts[@]}"; do
   fi
 done
 
-sha256sum "${artifacts[@]/#/$out/}" > "$out/SHA256SUMS"
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256sum "${artifacts[@]/#/$out/}" > "$out/SHA256SUMS"
+else
+  shasum -a 256 "${artifacts[@]/#/$out/}" > "$out/SHA256SUMS"
+fi

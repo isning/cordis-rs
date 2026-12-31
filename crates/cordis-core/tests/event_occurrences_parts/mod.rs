@@ -462,10 +462,13 @@ cordis_test! {
 
             let order_seen = Arc::new(Mutex::new(Vec::new()));
             let r3_seen = Arc::clone(&order_seen);
+            let r3_hold = Arc::new(());
+            let r3_hold_cb = Arc::clone(&r3_hold);
             let r3 = entered
                 .on_dynamic_named::<ForeignNamedProbe, _, _, _, _, _, _>(
                     "dyn.ep".to_owned(),
                     move |_, v: u32| {
+                        let _keep = &r3_hold_cb;
                         let r3_seen = Arc::clone(&r3_seen);
                         async move {
                             r3_seen.lock().push(v);
@@ -476,6 +479,23 @@ cordis_test! {
                     ListenerOptions::default(),
                 )
                 .unwrap();
+            let r3_hold_observer = Arc::clone(&r3_hold);
+            let r_tail_check = entered
+                .on_dynamic_named::<ForeignNamedProbe, _, _, _, _, _, _>(
+                    "dyn.ep".to_owned(),
+                    move |_, _: u32| {
+                        assert_eq!(
+                            Arc::strong_count(&r3_hold_observer),
+                            3,
+                            "final repeated occurrence must be taken from snapshot before trailing listener runs"
+                        );
+                        async { Ok::<_, Infallible>(None) }
+                    },
+                    noop_around,
+                    ListenerOptions::default(),
+                )
+                .unwrap();
+            let id_tail_check = r_tail_check.correlation_id();
             let r_stale = entered
                 .on_dynamic_named::<ForeignNamedProbe, _, _, _, _, _, _>(
                     "dyn.ep".to_owned(),
@@ -497,12 +517,19 @@ cordis_test! {
                 .emit_named::<ForeignNamedProbe>(
                     "dyn.ep".to_owned(),
                     77,
-                    Some(&[stale_id, id3.clone(), id3.clone(), id1.clone()]),
+                    Some(&[
+                        stale_id,
+                        id3.clone(),
+                        id3.clone(),
+                        id_tail_check,
+                        id1.clone(),
+                    ]),
                 )
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(*order_seen.lock(), vec![77]);
+            assert_eq!(*order_seen.lock(), vec![77, 77]);
+            assert!(r_tail_check.remove());
             assert!(r1.remove());
             assert!(r2.remove());
             assert!(r3.remove());

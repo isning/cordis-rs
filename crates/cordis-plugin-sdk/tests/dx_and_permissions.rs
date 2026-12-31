@@ -90,14 +90,8 @@ fn derive_plugin_config_emits_draft_2020_12_json_schema() {
     assert_eq!(schema["properties"]["retries"]["type"], "integer");
     assert_eq!(schema["properties"]["tags"]["type"], "array");
     assert_eq!(schema["properties"]["tags"]["items"]["type"], "string");
-    assert_eq!(
-        schema["properties"]["proxy"]["anyOf"][0]["type"],
-        "string"
-    );
-    assert_eq!(
-        schema["properties"]["proxy"]["anyOf"][1]["type"],
-        "null"
-    );
+    assert_eq!(schema["properties"]["proxy"]["anyOf"][0]["type"], "string");
+    assert_eq!(schema["properties"]["proxy"]["anyOf"][1]["type"], "null");
 
     let required = schema["required"].as_array().expect("required array");
     let names: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
@@ -146,7 +140,10 @@ async fn demo_dx_plugin_spawns_and_runs_on_dispose_sync() {
         !DEMO_DX_DISPOSED.load(Ordering::SeqCst),
         "on_dispose_sync must not fire before disposal"
     );
-    handle.dispose().await.expect("demo_dx_plugin should dispose");
+    handle
+        .dispose()
+        .await
+        .expect("demo_dx_plugin should dispose");
     assert!(
         DEMO_DX_DISPOSED.load(Ordering::SeqCst),
         "on_dispose_sync must run when plugin is disposed"
@@ -212,7 +209,6 @@ async fn require_permission_and_container_dirs_enforce_fail_closed_semantics() {
     })
     .await;
 }
-
 
 #[allow(dead_code)]
 #[derive(Clone, Debug, serde::Deserialize, PluginConfig)]
@@ -285,8 +281,6 @@ fn derive_plugin_config_handles_serde_flatten() {
         .collect();
     assert_eq!(required, vec!["name"]);
 }
-
-
 
 #[allow(dead_code)]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PluginConfig)]
@@ -399,9 +393,7 @@ fn derive_plugin_config_handles_option_nested_and_opaque_fields() {
     assert_eq!(backup_any_of[1]["type"], "null");
 
     // Option<OpaqueCustomEnum> emits unconstrained inner schema {} + null inside anyOf.
-    let mode_any_of = props["mode"]["anyOf"]
-        .as_array()
-        .expect("mode anyOf array");
+    let mode_any_of = props["mode"]["anyOf"].as_array().expect("mode anyOf array");
     assert_eq!(mode_any_of.len(), 2);
     assert_eq!(mode_any_of[0], serde_json::json!({}));
     assert_eq!(mode_any_of[1]["type"], "null");

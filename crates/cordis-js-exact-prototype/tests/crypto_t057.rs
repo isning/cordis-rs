@@ -27,9 +27,10 @@ async fn activate(
 ) {
     let domain = domain(label);
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );
@@ -119,9 +120,10 @@ async fn shutdown_after_crypto_use_is_clean() {
 async fn hard_interrupt_after_crypto_use_shuts_down_cleanly() {
     let domain = domain("interrupt");
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );
@@ -188,9 +190,10 @@ async fn unchanged_dsh_crypto_package_executes_through_prepared_caller() {
     );
     let domain = domain("real-util-crypto");
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );
@@ -232,9 +235,10 @@ async fn unchanged_dsh_crypto_package_executes_through_prepared_caller() {
 async fn plain_js_crypto_function_remains_callable_after_origin_disposal() {
     let domain = domain("shared-domain");
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );

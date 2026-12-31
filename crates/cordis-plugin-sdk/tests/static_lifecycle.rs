@@ -105,7 +105,10 @@ async fn invalid_config_is_rejected_in_prepare_before_lifecycle_admission() {
         probe: Arc::clone(&probe),
     };
 
-    let err = greeter.prepare_plugin(bad_cfg).err().expect("invalid config must fail");
+    let err = greeter
+        .prepare_plugin(bad_cfg)
+        .err()
+        .expect("invalid config must fail");
     assert_eq!(
         err,
         ConfigError::Field {
@@ -128,7 +131,10 @@ async fn full_fiber_lifecycle_ready_update_restart_era_swap_dispose() {
         prefix: "v1".to_owned(),
         probe: Arc::clone(&probe),
     };
-    let handle = root.spawn(greeter.prepare_plugin(v1).unwrap()).await.unwrap();
+    let handle = root
+        .spawn(greeter.prepare_plugin(v1).unwrap())
+        .await
+        .unwrap();
     assert_eq!(handle.ready().await.unwrap(), FiberState::Active);
     probe.task_started.notified().await;
     assert_eq!(probe.active_tasks.load(Ordering::SeqCst), 1);
@@ -138,7 +144,10 @@ async fn full_fiber_lifecycle_ready_update_restart_era_swap_dispose() {
         prefix: "v2".to_owned(),
         probe: Arc::clone(&probe),
     };
-    handle.update(greeter.prepare_change(v2).unwrap()).await.unwrap();
+    handle
+        .update(greeter.prepare_change(v2).unwrap())
+        .await
+        .unwrap();
     probe.task_started.notified().await;
     assert_eq!(probe.active_tasks.load(Ordering::SeqCst), 1);
 
@@ -152,7 +161,10 @@ async fn full_fiber_lifecycle_ready_update_restart_era_swap_dispose() {
         prefix: "v3".to_owned(),
         probe: Arc::clone(&probe),
     };
-    let v3_handle = handle.era_swap(greeter.prepare_change(v3).unwrap()).await.unwrap();
+    let v3_handle = handle
+        .era_swap(greeter.prepare_change(v3).unwrap())
+        .await
+        .unwrap();
     assert_eq!(v3_handle.ready().await.unwrap(), FiberState::Active);
     probe.task_started.notified().await;
     assert_eq!(probe.active_tasks.load(Ordering::SeqCst), 1);

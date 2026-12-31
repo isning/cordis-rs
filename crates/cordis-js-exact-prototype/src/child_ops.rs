@@ -3,21 +3,24 @@
 use super::*;
 
 #[op2(fast)]
-pub(super) fn op_registry_identity_new(state: &mut OpState, root_projection: u32) -> u32 {
+pub(super) fn op_registry_identity_new(
+    state: &mut OpState,
+    root_projection: u32,
+) -> Result<u32, deno_error::JsErrorBox> {
     let state = state.borrow_mut::<DomainState>();
-    state.next_registry_identity = state
+    let projection = state
         .next_registry_identity
         .checked_add(1)
-        .expect("Registry identity projection overflow");
-    let projection = state.next_registry_identity;
-    state.registry_identities.insert(
+        .ok_or_else(|| deno_error::JsErrorBox::generic("Registry identity projection overflow"))?;
+    state.next_registry_identity = projection;
+    state.insert_registry_identity(
         projection,
         RegistryIdentityRecord {
             identity: fresh_foreign_registry_identity(),
             root_projection,
         },
     );
-    projection
+    Ok(projection)
 }
 
 #[op2(fast)]
@@ -28,13 +31,24 @@ pub(super) fn op_registry_identity_live(state: &mut OpState, registry_identity: 
 
 fn registry_has_live_child(state: &DomainState, registry_identity: u32) -> bool {
     state
-        .child_records
-        .values()
-        .any(|child| child.registry_identity == registry_identity && child_is_live(child))
-        || state.pending_child_records.values().any(|child| {
-            child.registry_identity == registry_identity
-                && child.handle.state() != FiberState::Disposed
+        .children_by_registry_identity
+        .get(&registry_identity)
+        .is_some_and(|children| {
+            children
+                .iter()
+                .any(|child| state.child_records.get(child).is_some_and(child_is_live))
         })
+        || state
+            .pending_by_registry_identity
+            .get(&registry_identity)
+            .is_some_and(|pending| {
+                pending.iter().any(|child| {
+                    state
+                        .pending_child_records
+                        .get(child)
+                        .is_some_and(|record| record.handle.state() != FiberState::Disposed)
+                })
+            })
 }
 
 #[op2(fast)]
@@ -62,12 +76,9 @@ pub(super) fn op_registry_identity_resolve(
         return 0;
     };
     state
-        .registry_identities
-        .iter()
-        .find_map(|(projection, record)| {
-            (record.root_projection == root_projection && record.identity == resolved)
-                .then_some(*projection)
-        })
+        .registry_projection_by_key
+        .get(&(root_projection, resolved))
+        .copied()
         .unwrap_or(0)
 }
 
@@ -96,29 +107,16 @@ pub(super) fn op_registry_identity_replace(
         return 0;
     };
     let resolved_projection = state
-        .registry_identities
-        .iter()
-        .find_map(|(projection, record)| {
-            (record.root_projection == root_projection && record.identity == resolved_source)
-                .then_some(*projection)
-        })
-        .unwrap_or(0);
-    for identity in state
-        .child_records
-        .values_mut()
-        .map(|child| &mut child.registry_identity)
-        .chain(
-            state
-                .pending_child_records
-                .values_mut()
-                .map(|child| &mut child.registry_identity),
-        )
+        .registry_projection_by_key
+        .get(&(root_projection, resolved_source))
+        .copied();
+    state.migrate_children_registry_identity(source_identity, target_identity);
+    if let Some(proj) = resolved_projection
+        && proj != source_identity
     {
-        if *identity == source_identity || *identity == resolved_projection {
-            *identity = target_identity;
-        }
+        state.migrate_children_registry_identity(proj, target_identity);
     }
-    resolved_projection
+    resolved_projection.unwrap_or(0)
 }
 
 #[op2(fast)]
@@ -136,24 +134,25 @@ pub(super) fn op_registry_identity_release_if_empty(
     if registry_identity_referenced(state, identity.root_projection, identity.identity) {
         return false;
     }
-    state
-        .registry_identities
-        .remove(&registry_identity)
-        .is_some()
+    state.remove_registry_identity(registry_identity).is_some()
 }
 
 #[op2(fast)]
-pub(super) fn op_registry_size(state: &mut OpState, root_projection: u32) -> u32 {
+pub(super) fn op_registry_size(
+    state: &mut OpState,
+    root_projection: u32,
+) -> Result<u32, deno_error::JsErrorBox> {
     let state = state.borrow::<DomainState>();
-    state
-        .registry_identities
-        .iter()
-        .filter(|(identity, record)| {
-            record.root_projection == root_projection && registry_has_live_child(state, **identity)
-        })
-        .count()
-        .try_into()
-        .expect("Registry size exceeds u32")
+    let count = state
+        .registries_by_root
+        .get(&root_projection)
+        .map_or(0, |identities| {
+            identities
+                .iter()
+                .filter(|identity| registry_has_live_child(state, **identity))
+                .count()
+        });
+    u32::try_from(count).map_err(|_| deno_error::JsErrorBox::generic("Registry size exceeds u32"))
 }
 
 #[op2]
@@ -163,32 +162,28 @@ pub(super) fn op_registry_fibers(state: &mut OpState, registry_identity: u32) ->
     if !state.registry_identities.contains_key(&registry_identity) {
         return Vec::new();
     }
-    let mut fibers: Vec<_> = state
-        .child_records
-        .iter()
-        .filter_map(|(child, record)| {
-            (child_is_live(record) && record.registry_identity == registry_identity)
-                .then_some(*child)
-        })
-        .collect();
-    fibers.extend(
-        state
-            .pending_child_records
-            .iter()
-            .filter_map(|(child, record)| {
-                (record.registry_identity == registry_identity
-                    && record.handle.state() != FiberState::Disposed)
-                    .then_some(*child)
-            }),
-    );
+    let mut fibers = Vec::new();
+    if let Some(children) = state.children_by_registry_identity.get(&registry_identity) {
+        fibers.extend(
+            children
+                .iter()
+                .copied()
+                .filter(|child| state.child_records.get(child).is_some_and(child_is_live)),
+        );
+    }
+    if let Some(pending) = state.pending_by_registry_identity.get(&registry_identity) {
+        fibers.extend(pending.iter().copied().filter(|child| {
+            state
+                .pending_child_records
+                .get(child)
+                .is_some_and(|record| record.handle.state() != FiberState::Disposed)
+        }));
+    }
     fibers.sort_unstable();
     fibers
 }
 
-// Each argument is supplied by the child admission boundary.
-#[allow(clippy::too_many_arguments)]
-fn start_child(
-    state: &mut OpState,
+struct ChildStartRequest {
     origin: ChildOrigin,
     root_projection: u32,
     registry_identity: u32,
@@ -196,7 +191,45 @@ fn start_child(
     inject: Vec<String>,
     loader_plan: bool,
     realms: Option<BTreeMap<String, String>>,
-) -> u64 {
+}
+
+fn check_child_inject_permissions(
+    state: &OpState,
+    inject: &[String],
+) -> Result<(), deno_error::JsErrorBox> {
+    for service in inject {
+        crate::permissions::check_sandbox_scoped_permission(state, "service:call", service)?;
+    }
+    Ok(())
+}
+
+fn allocate_child_id(state: &mut DomainState) -> Result<u64, deno_error::JsErrorBox> {
+    let next = if state.next_child == 0 {
+        1_u64 << 63
+    } else {
+        state
+            .next_child
+            .checked_add(1)
+            .ok_or_else(|| deno_error::JsErrorBox::generic("child handle overflow"))?
+    };
+    state.next_child = next;
+    Ok(next)
+}
+
+fn start_child(
+    state: &mut OpState,
+    request: ChildStartRequest,
+) -> Result<u64, deno_error::JsErrorBox> {
+    check_child_inject_permissions(state, &request.inject)?;
+    let ChildStartRequest {
+        origin,
+        root_projection,
+        registry_identity,
+        name,
+        inject,
+        loader_plan,
+        realms,
+    } = request;
     let parent_child = match &origin {
         ChildOrigin::Explicit(_) => None,
         ChildOrigin::Foreign { parent, .. } => Some(*parent),
@@ -204,31 +237,32 @@ fn start_child(
     let identity = {
         let state = state.borrow::<DomainState>();
         let Some(record) = state.registry_identities.get(&registry_identity) else {
-            return 0;
+            return Ok(0);
         };
         if record.root_projection != root_projection {
-            return 0;
+            return Ok(0);
         }
         record.identity
     };
-    let (activation_tx, activation_rx) = mpsc::sync_channel(1);
-    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let activation = ChildActivationQueue::new();
+    let result_slot = ChildResultSlot::new();
+    let result_guard = ChildResultSlotGuard::new(Arc::clone(&result_slot), Arc::clone(&activation));
     let activated = Arc::new(AtomicBool::new(false));
     let closes = state.borrow::<DomainState>().closed_child_instances.clone();
-    let activation_signals = Arc::new(ChildActivationSignals::default());
     let executor = Arc::new(ChildExecutor {
-        activation: activation_tx.clone(),
-        activated: activated.clone(),
-        activation_signals: activation_signals.clone(),
+        activation: Arc::clone(&activation),
+        activated: Arc::clone(&activated),
         closes,
     });
-    let inject = inject.into_iter().fold(InjectSpec::none(), |spec, name| {
-        cordis_core::__internal::require_executor_local(
-            spec,
-            ServiceName::new(name),
-            service_contract(),
-        )
-    });
+    let inject = inject
+        .into_iter()
+        .fold(InjectSpec::none(), |spec, svc_name| {
+            cordis_core::__internal::require_executor_local(
+                spec,
+                ServiceName::new(svc_name),
+                service_contract(),
+            )
+        });
     let plugin = ForeignPlugin::new(name.clone(), executor.clone()).with_inject(inject);
     let definition = Plugin::prepare(&plugin, ()).expect("ChildExecutor preparation is infallible");
     let prepared =
@@ -238,36 +272,41 @@ fn start_child(
         if let (Some(realms), ChildOrigin::Foreign { context, parent }) = (realms, &origin) {
             let domain = state.borrow_mut::<DomainState>();
             let Some(generation) = domain.effect_generations.get(parent) else {
-                return 0;
+                return Ok(0);
             };
             let owner = generation.group.clone();
             domain
                 .child_realms
                 .retain(|_, realm| realm.upgrade().is_some());
-            let realms = realms
-                .into_iter()
-                .map(|(name, token)| {
-                    let key = (root_projection, token);
-                    let realm = domain
-                        .child_realms
-                        .get(&key)
-                        .and_then(|realm| realm.upgrade())
-                        .unwrap_or_else(|| {
-                            let realm = context.new_service_realm();
-                            domain.child_realms.insert(
-                                key,
-                                cordis_core::__internal::downgrade_service_realm(&realm),
-                            );
-                            realm
-                        });
-                    (name, realm)
-                })
-                .collect();
-            Some((owner, realms))
+            let mut resolved_realms = Vec::with_capacity(realms.len());
+            for (name, token) in realms {
+                let key = (root_projection, token);
+                let realm = match domain
+                    .child_realms
+                    .get(&key)
+                    .and_then(|realm| realm.upgrade())
+                {
+                    Some(existing) => existing,
+                    None => {
+                        let Ok(realm) = context.new_service_realm() else {
+                            return 0;
+                        };
+                        domain.child_realms.insert(
+                            key,
+                            cordis_core::__internal::downgrade_service_realm(&realm),
+                        );
+                        realm
+                    }
+                };
+                resolved_realms.push((name, realm));
+            }
+            Some((owner, resolved_realms))
         } else {
             None
         };
     let loader_key = name.clone();
+    let worker_activation = Arc::clone(&activation);
+    let worker_activated = Arc::clone(&activated);
     detach_completion(async move {
         let result: std::result::Result<ChildSpawnCompletion, String> = match origin {
             ChildOrigin::Explicit(context) if loader_plan => {
@@ -338,20 +377,19 @@ fn start_child(
                 .map_err(|error| error.to_string()),
         };
         if let Err(error) = &result
-            && !activated.load(Ordering::Acquire)
+            && !worker_activated.load(Ordering::Acquire)
         {
-            let _ = activation_tx.send(ChildStart::Failed(error.clone()));
-            activation_signals.ready.notify_waiters();
+            let _ = worker_activation.send(ChildStart::Failed(error.clone()));
         }
-        let _ = result_tx.send(result);
+        result_guard.complete(result);
     });
     let mut admitted_handle = None;
     let pending_handle = if deferred {
-        let Ok(Ok(completion)) = result_rx.recv() else {
-            return 0;
+        let Some(Ok(completion)) = result_slot.recv_blocking() else {
+            return Ok(0);
         };
-        match activation_rx.try_recv() {
-            Ok(ChildStart::Activated {
+        match activation.try_recv() {
+            Some(ChildStart::Activated {
                 context,
                 effects,
                 outcome,
@@ -359,96 +397,60 @@ fn start_child(
                 admitted_handle = Some(completion.handle);
                 Err((context, effects, outcome))
             }
-            Err(mpsc::TryRecvError::Empty) => Ok(completion.handle),
-            _ => return 0,
+            None => Ok(completion.handle),
+            Some(_) => return Ok(0),
         }
     } else {
-        loop {
-            match activation_rx.try_recv() {
-                Ok(ChildStart::Activated {
-                    context,
-                    effects,
-                    outcome,
-                }) => break Err((context, effects, outcome)),
-                Ok(ChildStart::Failed(_)) | Err(mpsc::TryRecvError::Disconnected) => return 0,
-                Ok(_) => return 0,
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-            match result_rx.try_recv() {
-                Ok(Ok(completion)) if !completion.failed => {
-                    // A delivered Pending occurrence can start loading before
-                    // this receiver sees it. Keep its handle and activation
-                    // receiver together for the pending-to-active handoff.
-                    break Ok(completion.handle);
-                }
-                Ok(_) | Err(mpsc::TryRecvError::Disconnected) => return 0,
-                Err(mpsc::TryRecvError::Empty) => std::thread::yield_now(),
-            }
-        }
+        let Some(initial) = activation.wait_initial_or_result(&result_slot) else {
+            return Ok(0);
+        };
+        initial
     };
     let (context, effects, outcome) = match pending_handle {
         Ok(handle) => {
             let state = state.borrow_mut::<DomainState>();
             let owner_instance = state.active_instance;
-            state.next_child = if state.next_child == 0 {
-                1_u64 << 63
-            } else {
-                state
-                    .next_child
-                    .checked_add(1)
-                    .expect("child handle overflow")
-            };
-            let child = state.next_child;
-            state.fiber_projection_for(&handle.id());
-            state.pending_child_records.insert(
+            state.fiber_projection_for(&handle.id())?;
+            let child = allocate_child_id(state)?;
+            state.insert_pending_child_record(
                 child,
                 PendingChildRecord {
                     owner_instance,
                     parent_child,
                     registry_identity,
                     root_projection,
-                    activation: Arc::new(Mutex::new(activation_rx)),
+                    activation,
                     executor,
                     name,
                     handle,
                 },
             );
-            state.created_child_fibers += 1;
-            return child;
+            state.created_child_fibers = state.created_child_fibers.saturating_add(1);
+            return Ok(child);
         }
         Err(active) => active,
     };
     let fiber = match context.fiber_projection() {
         Ok(fiber) => fiber,
-        Err(_) => return 0,
+        Err(_) => return Ok(0),
     };
     {
         let state = state.borrow_mut::<DomainState>();
         let owner_instance = state.active_instance;
-        state.next_child = if state.next_child == 0 {
-            1_u64 << 63
-        } else {
-            state
-                .next_child
-                .checked_add(1)
-                .expect("child handle overflow")
-        };
-        let child = state.next_child;
-        // Official Fiber uids are allocated in child creation order.  The
-        // embedding parent is not a JavaScript-visible child and therefore
-        // must not consume this projection namespace.
-        state.fiber_projection_for(fiber.fiber_id());
-        let previous = state.insert_foreign_context(child, context.clone(), fiber, root_projection);
+        state.fiber_projection_for(fiber.fiber_id())?;
+        let child = allocate_child_id(state)?;
+        let previous =
+            state.insert_foreign_context(child, context.clone(), fiber, root_projection)?;
         assert!(previous.is_none(), "child foreign Context collision");
         let direct_effect_bridge = Arc::new(AtomicBool::new(false));
-        let (external_events, _) = state.child_external_effect_bridge();
+        let external_events = state.child_external_effect_bridge();
         state.effect_generations.insert(
             child,
             ForeignEffectGeneration {
                 generation: context.generation_handle(),
                 group: effects,
                 target: EffectDispatchTarget::Child {
-                    events: executor.activation.clone(),
+                    events: Arc::clone(&executor.activation),
                     external_events,
                     direct: Arc::clone(&direct_effect_bridge),
                 },
@@ -456,16 +458,16 @@ fn start_child(
                 sync_activation_failure: false,
             },
         );
-        state.child_records.insert(
+        state.insert_child_record(
             child,
             ChildRecord {
                 owner_instance,
                 parent_child,
                 registry_identity,
                 context,
-                activation: Arc::new(Mutex::new(activation_rx)),
+                activation,
                 outcome: Some(outcome),
-                result: (!deferred).then_some(result_rx),
+                result: (!deferred).then_some(result_slot),
                 last_error: None,
                 executor,
                 name,
@@ -475,8 +477,8 @@ fn start_child(
                 pending_effect_terminal: None,
             },
         );
-        state.created_child_fibers += 1;
-        child
+        state.created_child_fibers = state.created_child_fibers.saturating_add(1);
+        Ok(child)
     }
 }
 
@@ -489,23 +491,26 @@ pub(super) fn op_context_child_start_explicit(
     #[string] name: String,
     #[serde] inject: Vec<String>,
     loader_plan: bool,
-) -> u64 {
+) -> Result<u64, deno_error::JsErrorBox> {
+    check_child_inject_permissions(state, &inject)?;
     let (origin, root_projection) = {
         let state = state.borrow::<DomainState>();
         let Some(record) = state.handles.get(&handle) else {
-            return 0;
+            return Ok(0);
         };
         (record.context.clone(), record.root_projection)
     };
     start_child(
         state,
-        ChildOrigin::Explicit(origin),
-        root_projection,
-        registry_identity,
-        name,
-        inject,
-        loader_plan,
-        None,
+        ChildStartRequest {
+            origin: ChildOrigin::Explicit(origin),
+            root_projection,
+            registry_identity,
+            name,
+            inject,
+            loader_plan,
+            realms: None,
+        },
     )
 }
 
@@ -519,32 +524,35 @@ pub(super) fn op_context_child_start_foreign(
     #[serde] inject: Vec<String>,
     loader_plan: bool,
     #[serde] realms: Option<BTreeMap<String, String>>,
-) -> u64 {
+) -> Result<u64, deno_error::JsErrorBox> {
+    check_child_inject_permissions(state, &inject)?;
     let (origin, root_projection) = {
         let state = state.borrow::<DomainState>();
         let Some(record) = state.foreign_contexts.get(&instance) else {
-            return 0;
+            return Ok(0);
         };
         (record.context.clone(), record.root_projection)
     };
     start_child(
         state,
-        ChildOrigin::Foreign {
-            context: origin,
-            parent: instance,
+        ChildStartRequest {
+            origin: ChildOrigin::Foreign {
+                context: origin,
+                parent: instance,
+            },
+            root_projection,
+            registry_identity,
+            name,
+            inject,
+            loader_plan,
+            realms,
         },
-        root_projection,
-        registry_identity,
-        name,
-        inject,
-        loader_plan,
-        realms,
     )
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-enum ChildActivationAdmission {
+pub(super) enum ChildActivationAdmission {
     Activated,
     Disposed,
     Failed,
@@ -556,7 +564,7 @@ pub(super) async fn op_context_child_wait_activation(
     state: Rc<RefCell<OpState>>,
     #[bigint] child: u64,
 ) -> ChildActivationAdmission {
-    let (receiver, signals, handle) = {
+    let (activation, handle) = {
         let state = state.borrow();
         let domain = state.borrow::<DomainState>();
         if domain.child_records.contains_key(&child) {
@@ -565,31 +573,18 @@ pub(super) async fn op_context_child_wait_activation(
         let Some(record) = domain.pending_child_records.get(&child) else {
             return ChildActivationAdmission::Failed;
         };
-        (
-            Arc::clone(&record.activation),
-            Arc::clone(&record.executor.activation_signals),
-            record.handle.clone(),
-        )
+        (Arc::clone(&record.activation), record.handle.clone())
     };
-    // A pending child may stay unactivated for its entire lifetime. Its
-    // executor keeps the activation sender alive through terminal disposal.
-    let start = loop {
-        let notified = signals.ready.notified();
-        let event = receiver.lock().try_recv();
-        match event {
-            Ok(event) => break event,
-            Err(mpsc::TryRecvError::Disconnected) => return ChildActivationAdmission::Failed,
-            Err(mpsc::TryRecvError::Empty) => {
-                tokio::select! {
-                    _ = notified => {}
-                    _ = cordis_core::__internal::wait_foreign_dispose_claimed(&handle) => {
-                        // Release an activation that races this wait. The permit
-                        // survives until the instance starts waiting for apply.
-                        signals.cancelled.notify_one();
-                        return ChildActivationAdmission::Disposed;
-                    }
-                }
+    let start = tokio::select! {
+        maybe_event = activation.recv_async() => {
+            match maybe_event {
+                Some(event) => event,
+                None => return ChildActivationAdmission::Failed,
             }
+        }
+        () = cordis_core::__internal::wait_foreign_dispose_claimed(&handle) => {
+            activation.cancel();
+            return ChildActivationAdmission::Disposed;
         }
     };
     let ChildStart::Activated {
@@ -606,7 +601,10 @@ pub(super) async fn op_context_child_wait_activation(
     };
     let mut op_state = state.borrow_mut();
     let domain = op_state.borrow_mut::<DomainState>();
-    let Some(pending) = domain.pending_child_records.remove(&child) else {
+    let Some(pending) = domain.remove_pending_child_record(child) else {
+        let _ = outcome.send(Err(ChildApplyError(
+            "child Fiber disposed before apply".into(),
+        )));
         return if cordis_core::__internal::foreign_dispose_claimed(&handle) {
             ChildActivationAdmission::Disposed
         } else {
@@ -617,26 +615,33 @@ pub(super) async fn op_context_child_wait_activation(
         let _ = outcome.send(Err(ChildApplyError(
             "child Fiber disposed before apply".into(),
         )));
-        domain.pending_child_records.insert(child, pending);
+        domain.insert_pending_child_record(child, pending);
         return ChildActivationAdmission::Disposed;
     }
     let fiber = match context.fiber_projection() {
         Ok(fiber) => fiber,
-        Err(_) => {
-            domain.pending_child_records.insert(child, pending);
+        Err(error) => {
+            let _ = outcome.send(Err(ChildApplyError(error.to_string())));
+            domain.insert_pending_child_record(child, pending);
             return ChildActivationAdmission::Failed;
         }
     };
-    domain.insert_foreign_context(child, context.clone(), fiber, pending.root_projection);
+    if let Err(error) =
+        domain.insert_foreign_context(child, context.clone(), fiber, pending.root_projection)
+    {
+        let _ = outcome.send(Err(ChildApplyError(error.to_string())));
+        domain.insert_pending_child_record(child, pending);
+        return ChildActivationAdmission::Failed;
+    }
     let direct_effect_bridge = Arc::new(AtomicBool::new(false));
-    let (external_events, _) = domain.child_external_effect_bridge();
+    let external_events = domain.child_external_effect_bridge();
     domain.effect_generations.insert(
         child,
         ForeignEffectGeneration {
             generation: context.generation_handle(),
             group: effects,
             target: EffectDispatchTarget::Child {
-                events: pending.executor.activation.clone(),
+                events: Arc::clone(&pending.executor.activation),
                 external_events,
                 direct: Arc::clone(&direct_effect_bridge),
             },
@@ -644,7 +649,7 @@ pub(super) async fn op_context_child_wait_activation(
             sync_activation_failure: false,
         },
     );
-    domain.child_records.insert(
+    domain.insert_child_record(
         child,
         ChildRecord {
             owner_instance: pending.owner_instance,
@@ -734,7 +739,7 @@ pub(super) fn op_context_child_fail_finish(state: &mut OpState, #[bigint] child:
     let Some(result) = result else {
         return false;
     };
-    let Ok(Ok(completion)) = result.recv() else {
+    let Some(Ok(completion)) = result.recv_blocking() else {
         return false;
     };
     if !completion.failed {
@@ -765,31 +770,45 @@ pub(super) fn op_context_child_effect_close_begin(
         return false;
     };
     let group = generation.group.clone();
-    let events = record.executor.activation.clone();
+    let events = Arc::clone(&record.executor.activation);
     record.effect_close_started = true;
     record.pending_effect_terminal = None;
-    detach_completion(async move {
+    let mut close_fut = Box::pin(async move {
         let report = group.close().await;
-        let failures = report
+        report
             .failures()
             .iter()
             .map(|failure| failure.diagnostic().to_owned())
-            .collect();
-        let _ = events.send(ChildStart::EffectsClosed { failures });
+            .collect::<Vec<_>>()
     });
+    let noop_waker = std::task::Waker::noop();
+    let mut noop_cx = TaskContext::from_waker(noop_waker);
+    match close_fut.as_mut().poll(&mut noop_cx) {
+        Poll::Ready(failures) => {
+            record.pending_effect_terminal = Some(ChildStart::EffectsClosed { failures });
+        }
+        Poll::Pending => {
+            detach_completion(async move {
+                let failures = close_fut.await;
+                let _ = events.send(ChildStart::EffectsClosed { failures });
+            });
+        }
+    }
     true
 }
 
 #[op2(fast)]
-pub(super) fn op_context_child_effect_count(state: &mut OpState, #[bigint] child: u64) -> u32 {
-    state
+pub(super) fn op_context_child_effect_count(
+    state: &mut OpState,
+    #[bigint] child: u64,
+) -> Result<u32, deno_error::JsErrorBox> {
+    let count = state
         .borrow::<DomainState>()
-        .effect_callbacks
-        .values()
-        .filter(|handle| handle.owner == GuestResourceOwner::Foreign(child))
-        .count()
-        .try_into()
-        .expect("child Effect count exceeds u32")
+        .effect_callbacks_by_owner
+        .get(&GuestResourceOwner::Foreign(child))
+        .map_or(0, BTreeSet::len);
+    u32::try_from(count)
+        .map_err(|_| deno_error::JsErrorBox::generic("child Effect count exceeds u32"))
 }
 
 #[op2]
@@ -852,47 +871,28 @@ pub(super) async fn op_context_child_effect_step(
         };
     };
 
-    enum BlockingEffectStep {
-        Claims {
-            claims: Vec<(u32, tokio::sync::oneshot::Sender<ChildApplyOutcome>)>,
-            trailing: Option<ChildStart>,
-        },
-        Terminal(Option<ChildStart>),
-    }
-
-    let step = tokio::task::spawn_blocking(move || {
-        let event = receiver.lock().recv().ok();
-        match event {
-            Some(ChildStart::EffectClaim {
-                token,
-                dispatch_batch,
-                outcome,
-            }) => {
-                let expected = dispatch_batch.wait_all_dispatched();
-                let mut claims = vec![(token, outcome)];
-                let mut trailing = None;
-                while claims.len() < expected {
-                    match receiver.lock().recv() {
-                        Ok(ChildStart::EffectClaim { token, outcome, .. }) => {
-                            claims.push((token, outcome));
-                        }
-                        Ok(other) => {
-                            trailing = Some(other);
-                            break;
-                        }
-                        Err(_) => break,
+    match receiver.recv_async().await {
+        Some(ChildStart::EffectClaim {
+            token,
+            dispatch_batch,
+            outcome,
+        }) => {
+            let expected = dispatch_batch.wait_all_dispatched_async().await;
+            let mut claims = Vec::with_capacity(expected);
+            claims.push((token, outcome));
+            let mut trailing = None;
+            while claims.len() < expected {
+                match receiver.recv_async().await {
+                    Some(ChildStart::EffectClaim { token, outcome, .. }) => {
+                        claims.push((token, outcome));
                     }
+                    Some(other) => {
+                        trailing = Some(other);
+                        break;
+                    }
+                    None => break,
                 }
-                BlockingEffectStep::Claims { claims, trailing }
             }
-            other => BlockingEffectStep::Terminal(other),
-        }
-    })
-    .await
-    .unwrap_or(BlockingEffectStep::Terminal(None));
-
-    match step {
-        BlockingEffectStep::Claims { claims, trailing } => {
             let tokens = claims.iter().map(|(token, _)| *token).collect();
             let mut state = state.borrow_mut();
             let domain = state.borrow_mut::<DomainState>();
@@ -901,11 +901,9 @@ pub(super) async fn op_context_child_effect_step(
             {
                 record.pending_effect_terminal = Some(trailing_event);
             }
-            domain.child_effect_replies.extend(
-                claims
-                    .into_iter()
-                    .map(|(token, reply)| (token, (child, reply))),
-            );
+            for (token, reply) in claims {
+                domain.insert_child_effect_reply(token, child, reply);
+            }
             ChildEffectStep {
                 done: false,
                 tokens,
@@ -913,28 +911,25 @@ pub(super) async fn op_context_child_effect_step(
                 error: None,
             }
         }
-        BlockingEffectStep::Terminal(Some(ChildStart::EffectsClosed { failures })) => {
-            ChildEffectStep {
-                done: true,
-                tokens: Vec::new(),
-                failures,
-                error: None,
-            }
-        }
-        BlockingEffectStep::Terminal(Some(ChildStart::Failed(error))) => ChildEffectStep {
+        Some(ChildStart::EffectsClosed { failures }) => ChildEffectStep {
+            done: true,
+            tokens: Vec::new(),
+            failures,
+            error: None,
+        },
+        Some(ChildStart::Failed(error)) => ChildEffectStep {
             done: true,
             tokens: Vec::new(),
             failures: Vec::new(),
             error: Some(error),
         },
-        BlockingEffectStep::Terminal(Some(ChildStart::Activated { .. })) => ChildEffectStep {
+        Some(ChildStart::Activated { .. }) => ChildEffectStep {
             done: true,
             tokens: Vec::new(),
             failures: Vec::new(),
             error: Some("unexpected child activation while draining Effects".into()),
         },
-        BlockingEffectStep::Terminal(Some(ChildStart::EffectClaim { .. }))
-        | BlockingEffectStep::Terminal(None) => ChildEffectStep {
+        None => ChildEffectStep {
             done: true,
             tokens: Vec::new(),
             failures: Vec::new(),
@@ -955,11 +950,11 @@ pub(super) fn op_context_child_effect_resolve(
     }
     let state = state.borrow_mut::<DomainState>();
     for (token, outcome) in tokens.into_iter().zip(outcomes) {
-        let Some((owner, reply)) = state.child_effect_replies.remove(&token) else {
+        let Some((owner, reply)) = state.remove_child_effect_reply(token) else {
             return false;
         };
         if owner != child {
-            state.child_effect_replies.insert(token, (owner, reply));
+            state.insert_child_effect_reply(token, owner, reply);
             return false;
         }
         let result = if outcome.failed {
@@ -969,6 +964,7 @@ pub(super) fn op_context_child_effect_resolve(
         };
         let _ = reply.send(result);
     }
+    state.maybe_retire_child_external_effect_bridge();
     true
 }
 
@@ -1105,17 +1101,18 @@ pub(super) fn op_context_child_operation_start(
         (
             handle,
             child_change(record),
-            record.activation.clone(),
-            record.executor.activation.clone(),
-            record.executor.activated.clone(),
+            Arc::clone(&record.activation),
+            Arc::clone(&record.executor.activation),
+            Arc::clone(&record.executor.activated),
             target_identity,
         )
     };
     activated.store(false, Ordering::Release);
 
     let completion_handle = handle.clone();
-    let (result_tx, result_rx) = mpsc::sync_channel(1);
-    let failure_sender = activation_sender.clone();
+    let result_slot = ChildResultSlot::new();
+    let result_guard = ChildResultSlotGuard::new(Arc::clone(&result_slot), Arc::clone(&activation));
+    let failure_sender = Arc::clone(&activation_sender);
     detach_completion(async move {
         let result = match operation {
             0 => handle
@@ -1155,36 +1152,34 @@ pub(super) fn op_context_child_operation_start(
             Err(error) => Err(error.to_string()),
         };
         if !activated.load(Ordering::Acquire) {
-            // A veto or a transition to Pending can settle without calling apply.
-            // The synchronous op still needs a reply to leave the activation wait.
             let error = match &result {
                 Ok(_) => "child lifecycle operation settled without activating a generation".into(),
                 Err(error) => error.clone(),
             };
             let _ = failure_sender.send(ChildStart::Failed(error));
         }
-        let _ = result_tx.send(result);
+        result_guard.complete(result);
     });
 
-    let (context, effects, outcome) = match activation.lock().recv() {
-        Ok(ChildStart::Activated {
+    let (context, effects, outcome) = match activation.recv_blocking() {
+        Some(ChildStart::Activated {
             context,
             effects,
             outcome,
         }) => (context, effects, outcome),
-        Ok(ChildStart::Failed(error)) => {
+        Some(ChildStart::Failed(error)) => {
             return ChildOperationStartOutcome {
                 started: false,
                 error: Some(error),
             };
         }
-        Err(_) => {
+        None => {
             return ChildOperationStartOutcome {
                 started: false,
                 error: Some("child Fiber activation failed".into()),
             };
         }
-        Ok(_) => {
+        Some(_) => {
             return ChildOperationStartOutcome {
                 started: false,
                 error: Some("unexpected child Effect event".into()),
@@ -1194,6 +1189,7 @@ pub(super) fn op_context_child_operation_start(
     let fiber = match context.fiber_projection() {
         Ok(fiber) => fiber,
         Err(error) => {
+            let _ = outcome.send(Err(ChildApplyError(error.to_string())));
             return ChildOperationStartOutcome {
                 started: false,
                 error: Some(error.to_string()),
@@ -1207,9 +1203,16 @@ pub(super) fn op_context_child_operation_start(
         .expect("a lifecycle operation keeps the child projection")
         .root_projection;
     state.retire_foreign_instance_resources(child);
-    state.insert_foreign_context(child, context.clone(), fiber, root_projection);
+    if let Err(error) = state.insert_foreign_context(child, context.clone(), fiber, root_projection)
+    {
+        let _ = outcome.send(Err(ChildApplyError(error.to_string())));
+        return ChildOperationStartOutcome {
+            started: false,
+            error: Some(error.to_string()),
+        };
+    }
     let direct_effect_bridge = Arc::new(AtomicBool::new(false));
-    let (external_events, _) = state.child_external_effect_bridge();
+    let external_events = state.child_external_effect_bridge();
     state.effect_generations.insert(
         child,
         ForeignEffectGeneration {
@@ -1230,12 +1233,12 @@ pub(super) fn op_context_child_operation_start(
         .expect("a lifecycle operation keeps the child record");
     record.context = context;
     record.outcome = Some(outcome);
-    record.result = Some(result_rx);
+    record.result = Some(result_slot);
     record.effect_close_started = false;
     record.pending_effect_terminal = None;
     record.direct_effect_bridge = direct_effect_bridge;
     if operation == 2 {
-        record.registry_identity = registry_identity;
+        state.rebind_single_child_registry_identity(child, registry_identity);
     }
     ChildOperationStartOutcome {
         started: true,
@@ -1250,12 +1253,6 @@ async fn settle_child(state: Rc<RefCell<OpState>>, child: u64) -> bool {
         let Some(record) = state.child_records.get_mut(&child) else {
             return false;
         };
-        // A foreign callback may synchronously claim its own terminal
-        // generation before returning its apply outcome.  Waiting for the
-        // initial spawn handoff in that callback would wait for the callback
-        // itself.  The core generation gate is the authority for this case:
-        // commit the outcome, then let the core-owned terminal transaction
-        // finish independently.
         (record.outcome.take(), record.context.dispose_claimed())
     };
     let Some(outcome) = outcome else {
@@ -1285,7 +1282,7 @@ async fn settle_child(state: Rc<RefCell<OpState>>, child: u64) -> bool {
     let Some(result) = result else {
         return false;
     };
-    let Ok(Ok(Ok(completion))) = tokio::task::spawn_blocking(move || result.recv()).await else {
+    let Some(Ok(completion)) = result.recv_async().await else {
         return false;
     };
     if completion.failed {
@@ -1293,8 +1290,7 @@ async fn settle_child(state: Rc<RefCell<OpState>>, child: u64) -> bool {
     }
     let mut op_state = state.borrow_mut();
     let state = op_state.borrow_mut::<DomainState>();
-    let record = state.child_records.get_mut(&child);
-    let Some(record) = record else {
+    let Some(record) = state.child_records.get_mut(&child) else {
         return false;
     };
     record.handle = Some(completion.handle);
@@ -1314,85 +1310,21 @@ pub(super) fn op_context_child_dispose_begin(state: &mut OpState, #[bigint] chil
         .is_some_and(|record| record.context.request_dispose())
 }
 
-/// Claim the first already-dispatched core cleanup batch without yielding the
-/// JavaScript job.  This preserves Cordis's public guarantee that concurrent
-/// disposers have started when `Fiber::dispose()` returns its promise; the
-/// claims and their ordering still come exclusively from the core EffectGroup.
 #[op2]
 #[serde]
 pub(super) fn op_context_child_dispose_claimed(state: &mut OpState) -> Option<ChildDisposeStep> {
+    let queue = state
+        .borrow::<DomainState>()
+        .child_external_effect_queue
+        .as_ref()
+        .map(Arc::clone)?;
+    let (owner, claims) =
+        queue.claim_dispatched_batch_sync(std::time::Duration::from_millis(100))?;
+    let tokens = claims.iter().map(|(token, _)| *token).collect();
     let domain = state.borrow_mut::<DomainState>();
-    let mut claims = Vec::new();
-    if !domain.child_external_effect_pending.is_empty() {
-        claims.push(domain.child_external_effect_pending.remove(0));
-    } else {
-        let receiver = domain.child_external_effect_rx.as_ref()?;
-        let deadline = Instant::now() + std::time::Duration::from_millis(100);
-        loop {
-            if let Some(mut receiver) = receiver.try_lock()
-                && let Ok(claim) = receiver.try_recv()
-            {
-                claims.push(claim);
-                break;
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::yield_now();
-        }
+    for (token, reply) in claims {
+        domain.insert_child_effect_reply(token, owner, reply);
     }
-    let expected = claims[0].dispatch_batch.wait_all_dispatched();
-    let batch = Arc::clone(&claims[0].dispatch_batch);
-    let owner = claims[0].child;
-    let batch_deadline = Instant::now() + std::time::Duration::from_millis(100);
-    while claims.len() < expected {
-        let position = domain
-            .child_external_effect_pending
-            .iter()
-            .position(|claim| Arc::ptr_eq(&claim.dispatch_batch, &batch));
-        if let Some(position) = position {
-            claims.push(domain.child_external_effect_pending.remove(position));
-            continue;
-        }
-        let Some(receiver) = domain.child_external_effect_rx.as_ref() else {
-            for claim in claims.into_iter().rev() {
-                domain.child_external_effect_pending.insert(0, claim);
-            }
-            return None;
-        };
-        if let Some(mut receiver) = receiver.try_lock() {
-            match receiver.try_recv() {
-                Ok(claim) if Arc::ptr_eq(&claim.dispatch_batch, &batch) => {
-                    claims.push(claim);
-                    continue;
-                }
-                Ok(claim) => {
-                    domain.child_external_effect_pending.push(claim);
-                    continue;
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                    for claim in claims.into_iter().rev() {
-                        domain.child_external_effect_pending.insert(0, claim);
-                    }
-                    return None;
-                }
-            }
-        }
-        if Instant::now() >= batch_deadline {
-            for claim in claims.into_iter().rev() {
-                domain.child_external_effect_pending.insert(0, claim);
-            }
-            return None;
-        }
-        std::thread::yield_now();
-    }
-    let tokens = claims.iter().map(|claim| claim.token).collect();
-    domain.child_effect_replies.extend(
-        claims
-            .into_iter()
-            .map(|claim| (claim.token, (claim.child, claim.outcome))),
-    );
     Some(ChildDisposeStep {
         done: false,
         child: Some(owner),
@@ -1417,7 +1349,7 @@ pub(super) async fn op_context_child_dispose_step(
         cordis_core::__internal::wait_foreign_dispose(&handle).await;
         return finish_child_dispose(&state, child);
     }
-    let (context, receiver) = {
+    let (context, queue) = {
         let state = state.borrow();
         let domain = state.borrow::<DomainState>();
         (
@@ -1425,7 +1357,7 @@ pub(super) async fn op_context_child_dispose_step(
                 .child_records
                 .get(&child)
                 .map(|record| record.context.clone()),
-            domain.child_external_effect_rx.as_ref().map(Arc::clone),
+            domain.child_external_effect_queue.as_ref().map(Arc::clone),
         )
     };
     let Some(context) = context else {
@@ -1440,66 +1372,23 @@ pub(super) async fn op_context_child_dispose_step(
             }),
         };
     };
-    let Some(receiver) = receiver else {
+    let Some(queue) = queue else {
         context.wait_dispose().await;
         return finish_child_dispose(&state, child);
     };
 
-    let mut receiver = receiver.lock().await;
-    let mut pending = {
-        let mut op_state = state.borrow_mut();
-        std::mem::take(
-            &mut op_state
-                .borrow_mut::<DomainState>()
-                .child_external_effect_pending,
-        )
-    };
-    let first = if pending.is_empty() {
-        tokio::select! {
-            _ = context.wait_dispose() => None,
-            claim = receiver.recv() => claim,
-        }
-    } else {
-        Some(pending.remove(0))
-    };
-    let Some(first) = first else {
-        drop(receiver);
+    let Some((owner, claims)) = queue.claim_next_batch_or_dispose(&context).await else {
         return finish_child_dispose(&state, child);
     };
 
-    let expected = first.dispatch_batch.wait_all_dispatched();
-    let batch = Arc::clone(&first.dispatch_batch);
-    let owner = first.child;
-    let mut claims = vec![first];
-    let mut deferred = Vec::new();
-    for claim in pending {
-        if claims.len() < expected && Arc::ptr_eq(&claim.dispatch_batch, &batch) {
-            claims.push(claim);
-        } else {
-            deferred.push(claim);
+    let tokens = claims.iter().map(|(token, _)| *token).collect();
+    {
+        let mut op_state = state.borrow_mut();
+        let domain = op_state.borrow_mut::<DomainState>();
+        for (token, reply) in claims {
+            domain.insert_child_effect_reply(token, owner, reply);
         }
     }
-    while claims.len() < expected {
-        let Some(claim) = receiver.recv().await else {
-            break;
-        };
-        if Arc::ptr_eq(&claim.dispatch_batch, &batch) {
-            claims.push(claim);
-        } else {
-            deferred.push(claim);
-        }
-    }
-    drop(receiver);
-
-    let tokens = claims.iter().map(|claim| claim.token).collect();
-    let mut op_state = state.borrow_mut();
-    let domain = op_state.borrow_mut::<DomainState>();
-    domain.child_external_effect_pending.extend(deferred);
-    domain.child_effect_replies.extend(
-        claims
-            .into_iter()
-            .map(|claim| (claim.token, (claim.child, claim.outcome))),
-    );
     ChildDisposeStep {
         done: false,
         child: Some(owner),
@@ -1528,36 +1417,39 @@ pub(super) fn retire_child_projections(state: &mut DomainState, child: u64) -> C
         };
     }
 
-    let mut released_children = vec![child];
-    let mut cursor = 0;
-    while cursor < released_children.len() {
-        let parent = released_children[cursor];
-        let descendants = state
-            .child_records
-            .iter()
-            .filter_map(|(candidate, record)| {
-                (record.parent_child == Some(parent) && record.context.dispose_complete())
-                    .then_some(*candidate)
-            })
-            .chain(
-                state
-                    .pending_child_records
-                    .iter()
-                    .filter_map(|(candidate, record)| {
-                        (record.parent_child == Some(parent)
-                            && cordis_core::__internal::foreign_dispose_complete(&record.handle))
-                        .then_some(*candidate)
-                    }),
-            )
-            .collect::<Vec<_>>();
-        for descendant in descendants {
-            if !released_children.contains(&descendant) {
-                released_children.push(descendant);
+    let mut visited = BTreeSet::new();
+    let mut frontier = VecDeque::new();
+    visited.insert(child);
+    frontier.push_back(child);
+    while let Some(parent) = frontier.pop_front() {
+        if let Some(children) = state.children_by_parent.get(&parent) {
+            for &candidate in children {
+                if state
+                    .child_records
+                    .get(&candidate)
+                    .is_some_and(|record| record.context.dispose_complete())
+                    && visited.insert(candidate)
+                {
+                    frontier.push_back(candidate);
+                }
             }
         }
-        cursor += 1;
+        if let Some(pending) = state.pending_children_by_parent.get(&parent) {
+            for &candidate in pending {
+                if state
+                    .pending_child_records
+                    .get(&candidate)
+                    .is_some_and(|record| {
+                        cordis_core::__internal::foreign_dispose_complete(&record.handle)
+                    })
+                    && visited.insert(candidate)
+                {
+                    frontier.push_back(candidate);
+                }
+            }
+        }
     }
-    released_children.sort_unstable();
+    let released_children: Vec<u64> = visited.into_iter().collect();
 
     let registry_identities = released_children
         .iter()
@@ -1574,29 +1466,22 @@ pub(super) fn retire_child_projections(state: &mut DomainState, child: u64) -> C
                 })
         })
         .collect::<BTreeSet<_>>();
-    for released in &released_children {
-        if let Some(record) = state.pending_child_records.remove(released) {
-            let _ = record
-                .executor
-                .activation
-                .try_send(ChildStart::Failed("pending child Fiber disposed".into()));
+    for &released in &released_children {
+        if let Some(record) = state.remove_pending_child_record(released) {
+            record.activation.cancel();
+            record.activation.close();
             state.fiber_projections.remove(&record.handle.id());
         }
-        state.remove_child_effect_resources(*released);
-        state.child_records.remove(released);
-        state.retire_foreign_instance_resources(*released);
+        state.remove_child_effect_resources(released);
+        if let Some(record) = state.remove_child_record(released) {
+            record.activation.close();
+        }
+        state.retire_foreign_instance_resources(released);
     }
 
     let mut released_registry_identities = Vec::new();
     for registry_identity in registry_identities {
-        let release_identity = !state
-            .child_records
-            .values()
-            .any(|record| record.registry_identity == registry_identity)
-            && !state.pending_child_records.values().any(|record| {
-                record.registry_identity == registry_identity
-                    && record.handle.state() != FiberState::Disposed
-            })
+        let release_identity = !registry_has_live_child(state, registry_identity)
             && state
                 .registry_identities
                 .get(&registry_identity)
@@ -1608,10 +1493,11 @@ pub(super) fn retire_child_projections(state: &mut DomainState, child: u64) -> C
                     )
                 });
         if release_identity {
-            state.registry_identities.remove(&registry_identity);
+            state.remove_registry_identity(registry_identity);
             released_registry_identities.push(registry_identity);
         }
     }
+    state.maybe_retire_child_external_effect_bridge();
 
     ChildDisposeStep {
         done: true,

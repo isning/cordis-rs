@@ -5,7 +5,7 @@
 //! - static Rust plugin factories (`StaticFactory`),
 //! - native `stabby` `cdylib` shared libraries (`StabbyCdylib`),
 //! - minimal `extern "C"` native shared libraries (`CAbiCdylib`),
-//! - Wasm Components targeting `cordis:plugin@0.2.0` (`WasmComponent`),
+//! - Wasm Components targeting `cordis:plugin@0.4.0` (`WasmComponent`),
 //! - C-symbol Core Wasm modules targeting `c_abi_v1` (`CoreWasmModule`), and
 //! - JS/TS packages via the lazy-loaded `embedded_bun` domain or custom handler (`JsPackage`).
 
@@ -19,18 +19,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use cordis_bundle::{SafeRelPath, WasmBundleExtension, safe_fs};
 use cordis_core::{InjectSpec, Plugin, PreparedPlugin};
 use cordis_executor::{
-    CAbiDefinition, CAbiExecutor, CAbiUnloadPolicy, CodecId, ExecutorMetrics, NativeAbiTable,
-    RuntimeDeps, RuntimeStore, StabbyExecutor, StabbyUnloadPolicy, StagedFileLease,
+    CAbiDefinition, CAbiExecutor, CodecId, ExecutorMetrics, NativeAbiTable, NativeUnloadPolicy,
+    RuntimeDeps, RuntimeStore, StabbyExecutor, StabbyLoadOptions, StagedFileLease,
     WasmArtifactKind, WasmComponentDefinition, WasmtimeExecutor, detect_wasm_artifact_kind,
 };
 use cordis_permissions::{
-    PermissionChecker, PermissionGrant, PermissionPolicyInterner, PermissionPreset,
+    ContainerDirs, PermissionChecker, PermissionGrant, PermissionPolicyInterner, PermissionPreset,
     PluginAuthority, SharedPermissionRules,
 };
 use cordis_permissions_contract::validate_plugin_id;
 use cordis_plugin_abi::c_abi_v1;
 use cordis_plugin_abi::stabby_v1;
-use cordis_plugin_sdk::permissions::ContainerDirs;
 use object::read::macho::{MachOFatFile32, MachOFatFile64};
 use object::{FileKind, Object, ObjectSymbol};
 use parking_lot::RwLock;
@@ -56,7 +55,7 @@ pub enum ArtifactKind {
     StabbyCdylib,
     /// Native non-Rust `cdylib` implementing the minimal `extern "C"` ABI.
     CAbiCdylib,
-    /// Wasm Component (`\0asm\x0d\x00\x01\x00`) targeting `cordis:plugin@0.2.0`.
+    /// Wasm Component (`\0asm\x0d\x00\x01\x00`) targeting `cordis:plugin@0.4.0`.
     WasmComponent,
     /// Core Wasm module (`\0asm\x01\x00\x00\x00`) implementing `c_abi_v1`.
     CoreWasmModule,
@@ -245,10 +244,12 @@ fn detect_artifact_kind_inner(
     }
     let mut read_len = 0usize;
     while read_len < header.len() {
-        let n = file.read(&mut header[read_len..]).map_err(|source| ArtifactRoutingError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let n = file
+            .read(&mut header[read_len..])
+            .map_err(|source| ArtifactRoutingError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
         if n == 0 {
             break;
         }
@@ -279,7 +280,9 @@ fn detect_artifact_kind_inner(
             });
         }
         let mut bytes = Vec::with_capacity(
-            usize::try_from(meta.len()).unwrap_or(read_len).max(read_len),
+            usize::try_from(meta.len())
+                .unwrap_or(read_len)
+                .max(read_len),
         );
         bytes.extend_from_slice(&header[..read_len]);
         let remaining_cap = MAX_BUNDLE_ARTIFACT_BYTES
@@ -344,7 +347,8 @@ fn is_pe_magic_bytes(bytes: &[u8]) -> bool {
     if bytes.len() < 64 || &bytes[..2] != b"MZ" {
         return false;
     }
-    let pe_offset = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+    let pe_offset =
+        u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
     pe_offset
         .checked_add(4)
         .is_some_and(|end| bytes.get(pe_offset..end) == Some(b"PE\0\0"))
@@ -436,12 +440,12 @@ pub fn validate_bundle_target_matches_kind(
         _ => false,
     };
     if !expected_ok {
-        return Err(ArtifactRoutingError::Bundle(
-            BundleRoutingError::Invalid(format!(
+        return Err(ArtifactRoutingError::Bundle(BundleRoutingError::Invalid(
+            format!(
                 "bundle target `{target}` / abi `{abi}` does not match detected artifact kind `{kind:?}` for `{}`",
                 path.display()
-            )),
-        ));
+            ),
+        )));
     }
     Ok(())
 }
@@ -597,17 +601,19 @@ fn probe_native_library_kind_bytes(
 
     let (has_stabby, has_c_abi) = match kind {
         FileKind::MachOFat32 => {
-            let fat = MachOFatFile32::parse(bytes).map_err(|err| ArtifactRoutingError::CAbiLoad {
-                path: path.to_path_buf(),
-                message: format!("failed to parse Fat Mach-O 32-bit headers: {err}"),
-            })?;
+            let fat =
+                MachOFatFile32::parse(bytes).map_err(|err| ArtifactRoutingError::CAbiLoad {
+                    path: path.to_path_buf(),
+                    message: format!("failed to parse Fat Mach-O 32-bit headers: {err}"),
+                })?;
             probe_fat_macho_arches(path, bytes, fat.arches())?
         }
         FileKind::MachOFat64 => {
-            let fat = MachOFatFile64::parse(bytes).map_err(|err| ArtifactRoutingError::CAbiLoad {
-                path: path.to_path_buf(),
-                message: format!("failed to parse Fat Mach-O 64-bit headers: {err}"),
-            })?;
+            let fat =
+                MachOFatFile64::parse(bytes).map_err(|err| ArtifactRoutingError::CAbiLoad {
+                    path: path.to_path_buf(),
+                    message: format!("failed to parse Fat Mach-O 64-bit headers: {err}"),
+                })?;
             probe_fat_macho_arches(path, bytes, fat.arches())?
         }
         FileKind::Elf32
@@ -671,10 +677,12 @@ fn probe_fat_macho_arches<A: object::read::macho::FatArch>(
                 ),
             });
         };
-        let slice = arch.data(bytes).map_err(|err| ArtifactRoutingError::CAbiLoad {
-            path: path.to_path_buf(),
-            message: format!("failed to extract host Fat Mach-O slice: {err}"),
-        })?;
+        let slice = arch
+            .data(bytes)
+            .map_err(|err| ArtifactRoutingError::CAbiLoad {
+                path: path.to_path_buf(),
+                message: format!("failed to extract host Fat Mach-O slice: {err}"),
+            })?;
         let file = object::File::parse(slice).map_err(|err| ArtifactRoutingError::CAbiLoad {
             path: path.to_path_buf(),
             message: format!("failed to parse host Mach-O slice headers: {err}"),
@@ -849,16 +857,14 @@ impl HostRuntimeEnv {
     }
 
     /// Compiles a default fail-closed [`PluginAuthority`] (`PermissionPreset::Restricted`,
-    /// empty `ContainerDirs` with no host preopens) interned in this host environment.
+    /// `None` container dirs with no host preopens) interned in this host environment.
     #[must_use]
     pub fn default_restricted_authority(&self, plugin_id: &str) -> Arc<PluginAuthority> {
         let slot = self
             .permission_interner
             .intern(SharedPermissionRules::default());
         Arc::new(PluginAuthority::from_grant(PermissionGrant::from_slot(
-            plugin_id,
-            ContainerDirs::new("", "", ""),
-            slot,
+            plugin_id, None, slot,
         )))
     }
 }
@@ -877,8 +883,8 @@ pub struct UnifiedArtifactResolver {
     c_abi_executor: Arc<CAbiExecutor>,
     wasm_executor: Arc<WasmtimeExecutor>,
     js_handler: RwLock<Option<Arc<JsArtifactHandlerFn>>>,
-    stabby_unload_policy: StabbyUnloadPolicy,
-    c_abi_unload_policy: CAbiUnloadPolicy,
+    stabby_unload_policy: NativeUnloadPolicy,
+    c_abi_unload_policy: NativeUnloadPolicy,
     bundle_policy: RwLock<BundleSelectionPolicy>,
     host_env: Arc<HostRuntimeEnv>,
 }
@@ -892,11 +898,10 @@ impl UnifiedArtifactResolver {
 
     /// Construct a new unified resolver backed by an explicit host-owned [`HostRuntimeEnv`].
     pub fn with_host_env(host_env: Arc<HostRuntimeEnv>) -> Result<Self, ArtifactRoutingError> {
-        let wasm_executor = WasmtimeExecutor::new().map_err(|err| {
-            ArtifactRoutingError::WasmEngineInit {
+        let wasm_executor =
+            WasmtimeExecutor::new().map_err(|err| ArtifactRoutingError::WasmEngineInit {
                 message: err.to_string(),
-            }
-        })?;
+            })?;
         Ok(Self {
             static_factories: RwLock::new(HashMap::new()),
             artifact_paths: RwLock::new(HashMap::new()),
@@ -908,8 +913,8 @@ impl UnifiedArtifactResolver {
             c_abi_executor: Arc::new(CAbiExecutor::new()),
             wasm_executor: Arc::new(wasm_executor),
             js_handler: RwLock::new(None),
-            stabby_unload_policy: StabbyUnloadPolicy::RetainMapping,
-            c_abi_unload_policy: CAbiUnloadPolicy::RetainMapping,
+            stabby_unload_policy: NativeUnloadPolicy::RetainMapping,
+            c_abi_unload_policy: NativeUnloadPolicy::RetainMapping,
             bundle_policy: RwLock::new(BundleSelectionPolicy::PreferWasm),
             host_env,
         })
@@ -988,7 +993,7 @@ impl UnifiedArtifactResolver {
 
     /// Override the unload policy applied to loaded `stabby` shared libraries.
     #[must_use]
-    pub fn with_stabby_unload_policy(mut self, policy: StabbyUnloadPolicy) -> Self {
+    pub fn with_stabby_unload_policy(mut self, policy: NativeUnloadPolicy) -> Self {
         self.stabby_unload_policy = policy;
         self
     }
@@ -996,7 +1001,7 @@ impl UnifiedArtifactResolver {
     /// Override the unload policy applied to loaded `extern "C"` shared
     /// libraries.
     #[must_use]
-    pub fn with_c_abi_unload_policy(mut self, policy: CAbiUnloadPolicy) -> Self {
+    pub fn with_c_abi_unload_policy(mut self, policy: NativeUnloadPolicy) -> Self {
         self.c_abi_unload_policy = policy;
         self
     }
@@ -1009,7 +1014,9 @@ impl UnifiedArtifactResolver {
     {
         self.static_factories.write().insert(
             key.into(),
-            Arc::new(move |req| factory(req).map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)),
+            Arc::new(move |req| {
+                factory(req).map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)
+            }),
         );
     }
 
@@ -1056,11 +1063,7 @@ impl UnifiedArtifactResolver {
         }
     }
 
-    pub(crate) fn register_target_abi(
-        &self,
-        key: impl Into<String>,
-        target_abi: (String, String),
-    ) {
+    pub(crate) fn register_target_abi(&self, key: impl Into<String>, target_abi: (String, String)) {
         self.artifact_target_abis
             .write()
             .insert(key.into(), target_abi);
@@ -1169,19 +1172,16 @@ impl UnifiedArtifactResolver {
 impl PluginResolver for UnifiedArtifactResolver {
     type Error = ArtifactRoutingError;
 
-    fn resolve(
-        &self,
-        request: PluginRequest<'_>,
-    ) -> Result<Option<PreparedPlugin>, Self::Error> {
+    fn resolve(&self, request: PluginRequest<'_>) -> Result<Option<PreparedPlugin>, Self::Error> {
         let key = request.resolve_key().to_owned();
 
         // 1. Static Rust factory takes precedence when explicitly registered.
-        if let Some(factory) = self.static_factories.read().get(&key).cloned() {
-            let prepared =
-                factory(request).map_err(|err| ArtifactRoutingError::StaticFactory {
-                    key,
-                    message: err.to_string(),
-                })?;
+        let factory = self.static_factories.read().get(&key).cloned();
+        if let Some(factory) = factory {
+            let prepared = factory(request).map_err(|err| ArtifactRoutingError::StaticFactory {
+                key,
+                message: err.to_string(),
+            })?;
             return Ok(Some(prepared));
         }
 
@@ -1247,13 +1247,12 @@ impl PluginResolver for UnifiedArtifactResolver {
         if let Some((ref target, ref abi)) = selected_target_abi {
             validate_bundle_target_matches_kind(target, abi, kind, &path)?;
         }
-        let config_bytes =
-            serde_json::to_vec(request.config()).map_err(|source| {
-                ArtifactRoutingError::ConfigSerialize {
-                    key: key.clone(),
-                    source,
-                }
-            })?;
+        let config_bytes = serde_json::to_vec(request.config()).map_err(|source| {
+            ArtifactRoutingError::ConfigSerialize {
+                key: key.clone(),
+                source,
+            }
+        })?;
 
         let registered_plugin_id = self.artifact_plugin_ids.read().get(&key).cloned();
         let effective_id = bundle_plugin_id
@@ -1362,17 +1361,12 @@ impl PluginResolver for UnifiedArtifactResolver {
                 })?
                 .with_config(CodecId::Json, config_bytes);
                 if let Some(checker) = compiled_checker {
-                    let container_dirs = checker.grant().container_dirs().clone();
                     let authority = Arc::new(PluginAuthority::new(checker));
                     def = def.with_authority(authority);
-                    if !container_dirs.data_dir.as_os_str().is_empty() {
-                        def = def.with_container_dirs(container_dirs);
-                    }
                 } else {
                     // Fail-closed default: `PermissionPreset::Restricted` with no preopen dirs.
-                    def = def.with_authority(
-                        self.host_env.default_restricted_authority(effective_id),
-                    );
+                    def = def
+                        .with_authority(self.host_env.default_restricted_authority(effective_id));
                 }
                 if let Some(ref ext) = selected_wasm_ext {
                     def = def.with_bundle_extension(ext);
@@ -1389,7 +1383,8 @@ impl PluginResolver for UnifiedArtifactResolver {
                 Ok(Some(prepared))
             }
             ArtifactKind::JsPackage => {
-                if let Some(handler) = self.js_handler.read().clone() {
+                let handler = self.js_handler.read().clone();
+                if let Some(handler) = handler {
                     let prepared =
                         handler(&path, request).map_err(|err| ArtifactRoutingError::JsLoad {
                             path: path.clone(),
@@ -1408,19 +1403,21 @@ impl PluginResolver for UnifiedArtifactResolver {
                         activate,
                         retire,
                     });
-                    let plugin = cordis_executor::ForeignPlugin::new(request.resolve_key().to_owned(), exec);
+                    let plugin =
+                        cordis_executor::ForeignPlugin::new(request.resolve_key().to_owned(), exec);
                     let worker_cfg = cordis_executor::embedded_bun::WorkerConfig {
                         module: canonical,
                         config: Some(request.config().clone()),
                         config_source: None,
                         loader_occurrence: None,
                     };
-                    let input = plugin.prepare(worker_cfg).map_err(|err| {
-                        ArtifactRoutingError::JsLoad {
-                            path: path.clone(),
-                            message: err.to_string(),
-                        }
-                    })?;
+                    let input =
+                        plugin
+                            .prepare(worker_cfg)
+                            .map_err(|err| ArtifactRoutingError::JsLoad {
+                                path: path.clone(),
+                                message: err.to_string(),
+                            })?;
                     let mut prepared = PreparedPlugin::from_input(plugin, input);
                     if !request.inject().is_empty() {
                         prepared = prepared
@@ -1577,7 +1574,7 @@ pub(crate) fn prepare_c_abi_executor(
     key: &str,
     load_path: &Path,
     display_path: &Path,
-    unload_policy: CAbiUnloadPolicy,
+    unload_policy: NativeUnloadPolicy,
     authority: Arc<PluginAuthority>,
     runtime_store: Option<&Arc<RuntimeStore>>,
     runtime_deps: Option<&RuntimeDeps>,
@@ -1585,12 +1582,16 @@ pub(crate) fn prepare_c_abi_executor(
     inject: &[InjectEntry],
 ) -> Result<PreparedPlugin, ArtifactRoutingError> {
     let preloaded_runtime = match (runtime_deps, runtime_store) {
-        (Some(deps), Some(store)) => Some(store.preload(deps).map_err(|err| {
-            ArtifactRoutingError::CAbiLoad {
-                path: display_path.to_path_buf(),
-                message: format!("failed to preload runtime_deps: {err}"),
-            }
-        })?),
+        (Some(deps), Some(store)) => {
+            Some(
+                store
+                    .preload(deps)
+                    .map_err(|err| ArtifactRoutingError::CAbiLoad {
+                        path: display_path.to_path_buf(),
+                        message: format!("failed to preload runtime_deps: {err}"),
+                    })?,
+            )
+        }
         (Some(_), None) => {
             return Err(ArtifactRoutingError::RuntimeStoreMissing {
                 path: display_path.to_path_buf(),
@@ -1608,6 +1609,7 @@ pub(crate) fn prepare_c_abi_executor(
     if !inject.is_empty() {
         def = def.with_inject(UnifiedArtifactResolver::try_build_inject_spec(inject)?);
     }
+    let def: CAbiDefinition = def.into();
     let plugin = c_abi_executor.plugin(def.name.clone(), def.inject.clone());
     let input = plugin
         .prepare(def)
@@ -1622,7 +1624,7 @@ pub(crate) fn prepare_c_abi_executor(
 pub(crate) fn prepare_stabby_executor(
     source: StabbyLoadSource<'_>,
     display_path: &Path,
-    unload_policy: StabbyUnloadPolicy,
+    unload_policy: NativeUnloadPolicy,
     native_abi_table: &Arc<NativeAbiTable>,
     authority: Arc<PluginAuthority>,
     runtime_store: Option<&Arc<RuntimeStore>>,
@@ -1631,12 +1633,16 @@ pub(crate) fn prepare_stabby_executor(
     inject: &[InjectEntry],
 ) -> Result<PreparedPlugin, ArtifactRoutingError> {
     let preloaded = match (runtime_deps, runtime_store) {
-        (Some(deps), Some(store)) => Some(store.preload(deps).map_err(|err| {
-            ArtifactRoutingError::StabbyLoad {
-                path: display_path.to_path_buf(),
-                message: format!("failed to preload runtime_deps: {err}"),
-            }
-        })?),
+        (Some(deps), Some(store)) => {
+            Some(
+                store
+                    .preload(deps)
+                    .map_err(|err| ArtifactRoutingError::StabbyLoad {
+                        path: display_path.to_path_buf(),
+                        message: format!("failed to preload runtime_deps: {err}"),
+                    })?,
+            )
+        }
         (Some(_), None) => {
             return Err(ArtifactRoutingError::RuntimeStoreMissing {
                 path: display_path.to_path_buf(),
@@ -1644,19 +1650,12 @@ pub(crate) fn prepare_stabby_executor(
         }
         (None, _) => None,
     };
-    let loaded_exec = match (source, preloaded) {
-        (StabbyLoadSource::Path(load_path), Some(preloaded)) => {
-            StabbyExecutor::load_with_runtime(load_path, unload_policy, preloaded)
-        }
-        (StabbyLoadSource::Path(load_path), None) => {
-            StabbyExecutor::load_with_policy(load_path, unload_policy)
-        }
-        (StabbyLoadSource::StagedLease(lease), Some(preloaded)) => {
-            StabbyExecutor::load_with_staged_lease_and_runtime(lease, unload_policy, preloaded)
-        }
-        (StabbyLoadSource::StagedLease(lease), None) => {
-            StabbyExecutor::load_with_staged_lease(lease, unload_policy)
-        }
+    let opts = StabbyLoadOptions::new()
+        .with_unload_policy(unload_policy)
+        .with_preloaded_runtime(preloaded);
+    let loaded_exec = match source {
+        StabbyLoadSource::Path(load_path) => StabbyExecutor::load(load_path, opts),
+        StabbyLoadSource::StagedLease(lease) => StabbyExecutor::load_from_lease(lease, opts),
     };
     let exec = Arc::new(
         loaded_exec
@@ -1715,7 +1714,7 @@ pub(crate) fn prepare_container_dirs(
             ),
         ));
     }
-    safe_fs::create_private_dir_all(container_root)
+    safe_fs::ensure_private_dir(container_root)
         .map_err(|source| (container_root.to_path_buf(), source))?;
     let mk_sub = |sub: &str| -> Result<PathBuf, (PathBuf, std::io::Error)> {
         let rel = SafeRelPath::parse(&format!("{plugin_id}/{sub}")).map_err(|err| {
@@ -1758,9 +1757,10 @@ pub(crate) fn prepare_container_and_checker_with_interner(
     })?;
     let dirs = prepare_container_dirs(container_root, plugin_id)
         .map_err(|(path, source)| ArtifactRoutingError::Io { path, source })?;
-    let authority = store
-        .read()
-        .compile_authority(interner, plugin_id, entitlements, dirs)?;
+    let authority =
+        store
+            .read()
+            .compile_authority(interner, plugin_id, entitlements, Some(dirs))?;
     Ok(Arc::clone(authority.checker_arc()))
 }
 
@@ -1782,7 +1782,9 @@ pub(crate) fn prepare_container_and_checker(
     })?;
     let dirs = prepare_container_dirs(container_root, plugin_id)
         .map_err(|(path, source)| ArtifactRoutingError::Io { path, source })?;
-    let checker = store.read().compile_checker(plugin_id, entitlements, dirs)?;
+    let checker = store
+        .read()
+        .compile_checker(plugin_id, entitlements, Some(dirs))?;
     Ok(Arc::new(checker))
 }
 
@@ -1934,7 +1936,7 @@ CORDIS_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg_ptr,
             "bundle_schema": 1,
             "plugin_id": "rel.bundle.demo",
             "version": "1.0.0",
-            "host_compat": ">= 0.6.0 < 1.0.0",
+            "host_compat": ">=0.6.0, <1.0.0",
             "permissions": {
                 "schema_version": 1,
                 "defines": [],
@@ -2008,7 +2010,7 @@ CORDIS_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg_ptr,
         let before = list_verified_native_temp_dirs();
         let resolver = UnifiedArtifactResolver::new()
             .expect("create resolver")
-            .with_c_abi_unload_policy(CAbiUnloadPolicy::RetainMapping);
+            .with_c_abi_unload_policy(NativeUnloadPolicy::RetainMapping);
         resolver.register_artifact_path("native.raw", &lib_path);
 
         let mut entry = PluginEntry::new(serde_json::json!({}));
@@ -2035,7 +2037,7 @@ CORDIS_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg_ptr,
             "bundle_schema": 1,
             "plugin_id": "native.bundled.demo",
             "version": "1.0.0",
-            "host_compat": ">= 0.6.0 < 1.0.0",
+            "host_compat": ">=0.6.0, <1.0.0",
             "permissions": {
                 "schema_version": 1,
                 "defines": [],
@@ -2106,8 +2108,11 @@ CORDIS_EXPORT int32_t cordis_plugin_entry(void *raw_ctx, const uint8_t *cfg_ptr,
         assert!(env.runtime_store().is_none());
 
         let auth = env.default_restricted_authority("plugin.demo");
-        assert_eq!(auth.checker().grant().preset(), PermissionPreset::Restricted);
-        assert!(auth.container_dirs().data_dir.as_os_str().is_empty());
+        assert_eq!(
+            auth.checker().grant().preset(),
+            PermissionPreset::Restricted
+        );
+        assert!(auth.container_dirs().is_none());
 
         let root = tempfile::TempDir::new().expect("tempdir");
         assert!(prepare_container_dirs(root.path(), "../escape").is_err());

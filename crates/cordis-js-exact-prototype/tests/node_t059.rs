@@ -168,7 +168,9 @@ async fn pending_package_activation_does_not_block_a_later_package() {
         .unwrap();
     assert_eq!(provider_fiber.state(), FiberState::Active);
     assert_eq!(consumer_fiber.state(), FiberState::Active);
-    cordis_core::__internal::dispose_fiber_graph(&root).await.unwrap();
+    cordis_core::__internal::dispose_fiber_graph(&root)
+        .await
+        .unwrap();
     executor.shutdown().await.unwrap();
     let terminal = executor.snapshot();
     assert_eq!(terminal.terminal(), V8ActorTerminal::Closed);
@@ -299,7 +301,9 @@ async fn concurrent_package_settlement_keeps_failure_on_its_exact_generation() {
         .to_string();
     assert!(failure.contains("t124 exact pending failure"), "{failure}");
     assert!(executor.snapshot().host_diagnostics().is_empty());
-    cordis_core::__internal::dispose_fiber_graph(&root).await.unwrap();
+    cordis_core::__internal::dispose_fiber_graph(&root)
+        .await
+        .unwrap();
     executor.shutdown().await.unwrap();
 }
 
@@ -906,70 +910,7 @@ async fn missing_host_module_reports_original_node_resolution_error() {
     executor.release_owner_lease().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn node_profile_hard_interrupt_retires_the_actor() {
-    assert_node_profile_interrupt_retires(
-        "import {writeFileSync} from 'node:fs'; export function apply() { setTimeout(() => {}, 2147483647).unref(); writeFileSync(new URL('./entered', import.meta.url), ''); while (true) {} }",
-    )
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn node_profile_can_interrupt_a_running_package_continuation() {
-    assert_node_profile_interrupt_retires(
-        "import {writeFileSync} from 'node:fs'; export async function apply() { await new Promise(resolve => setTimeout(resolve, 20)); writeFileSync(new URL('./entered', import.meta.url), ''); while (true) {} }",
-    )
-    .await;
-}
-
-async fn assert_node_profile_interrupt_retires(source: &str) {
-    let domain = V8CompatibilityDomainId::new("fixture/t059-interrupt").unwrap();
-    let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
-            domain.clone(),
-            V8EnvironmentProfile::WebT059,
-        )
-        .unwrap(),
-    );
-    let fixture = FixtureRoot::new("interrupt");
-    fs::write(
-        fixture.0.join("package.json"),
-        r#"{"name":"t059-interrupt","type":"module","exports":"./index.js"}"#,
-    )
-    .unwrap();
-    fs::write(fixture.0.join("index.js"), source).unwrap();
-    let package = V8PackageModulePlugin::from_filesystem_package(
-        ModuleSpecifier::from_directory_path(&fixture.0)
-            .unwrap()
-            .to_string(),
-    );
-    let marker = fixture.0.join("entered");
-    let root = Context::new();
-    let spawning = tokio::spawn({
-        let root = root.clone();
-        let executor = executor.clone();
-        async move {
-            let plugin = ForeignPlugin::new("fixture/t059-interrupt", executor);
-            let input = Plugin::prepare(
-                &plugin,
-                V8GuestConfig::package_module_plugin(domain, package),
-            )
-            .unwrap();
-            root.spawn(PreparedPlugin::from_input(plugin, input)).await
-        }
-    });
-    runtime_packages::wait_for_marker(&marker).await;
-    tokio::time::timeout(std::time::Duration::from_secs(10), executor.interrupt())
-        .await
-        .expect("the interrupted package must release its exact generation")
-        .unwrap();
-    let error = spawning.await.unwrap().unwrap_err().to_string();
-    assert!(error.contains("interrupted"), "{error}");
-    executor.shutdown().await.unwrap();
-    let snapshot = executor.snapshot();
-    assert_eq!(snapshot.terminal(), V8ActorTerminal::Interrupted);
-    assert_eq!(snapshot.live_instances(), 0);
-    assert!(snapshot.terminal_domain_ledger()["environmentTimers"].is_null());
-    assert_eq!(snapshot.live_isolate_handles(), 0);
-    assert_eq!(snapshot.unjoined_actor_threads(), 0);
-}
+#[path = "../../../tests/support/harness.rs"]
+mod harness;
+#[path = "node_profile_interrupt_parts/interrupt_retirement.rs"]
+mod interrupt_retirement;

@@ -50,10 +50,27 @@ export async function createBunDshLoader(ctx, { upstream, modules, rows, disable
       for (const name of Object.keys(isolate)) delete isolate[name]
       for (const [name, label] of Object.entries(entry.options.isolate ?? {})) {
         if (!label) continue
-        const registry = label === true ? localRealms : labeledRealms
-        const key = label === true ? entry : JSON.stringify([name, label])
-        if (!registry.has(key)) registry.set(key, Symbol(name))
-        isolate[name] = registry.get(key)
+        if (label === true) {
+          let perEntry = localRealms.get(entry)
+          if (!perEntry) {
+            perEntry = new Map()
+            localRealms.set(entry, perEntry)
+          }
+          let realmSymbol = perEntry.get(name)
+          if (!realmSymbol) {
+            realmSymbol = Symbol(name)
+            perEntry.set(name, realmSymbol)
+          }
+          isolate[name] = realmSymbol
+        } else {
+          const key = JSON.stringify([name, String(label)])
+          let realmSymbol = labeledRealms.get(key)
+          if (!realmSymbol) {
+            realmSymbol = Symbol(name)
+            labeledRealms.set(key, realmSymbol)
+          }
+          isolate[name] = realmSymbol
+        }
       }
       Object.setPrototypeOf(intercept, entry.parent.ctx[interceptKey])
       for (const name of Object.keys(intercept)) delete intercept[name]
@@ -246,7 +263,8 @@ export function releaseBunDshOccurrence(ctx) {
 }
 
 export function settleBunDshComposition(ctx, succeeded) {
-  const { settlement } = loaders.get(ctx[root])
-  if (succeeded) settlement.resolve()
-  else settlement.reject(new Error('managed DSH composition failed admission'))
+  const record = loaders.get(ctx?.[root])
+  if (!record) return
+  if (succeeded) record.settlement.resolve()
+  else record.settlement.reject(new Error('managed DSH composition failed admission'))
 }

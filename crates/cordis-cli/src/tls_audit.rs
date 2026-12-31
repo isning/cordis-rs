@@ -125,9 +125,7 @@ pub fn check_symbol_name(raw_name: &str) -> Option<TlsAuditViolation> {
     let without_leading_underscore = without_imp.strip_prefix('_').unwrap_or(without_imp);
 
     for &forbidden in FORBIDDEN_RAW_TLS_SYMBOLS {
-        if base == forbidden
-            || without_imp == forbidden
-            || without_leading_underscore == forbidden
+        if base == forbidden || without_imp == forbidden || without_leading_underscore == forbidden
         {
             return Some(TlsAuditViolation {
                 raw_symbol: trimmed.to_owned(),
@@ -232,8 +230,8 @@ pub fn audit_binary_bytes(bytes: &[u8]) -> Result<TlsAuditReport, TlsAuditError>
 
     let format = match object::FileKind::parse(bytes) {
         Ok(object::FileKind::MachOFat32) => {
-            let fat = MachOFatFile32::parse(bytes)
-                .map_err(|e| TlsAuditError::Parse(e.to_string()))?;
+            let fat =
+                MachOFatFile32::parse(bytes).map_err(|e| TlsAuditError::Parse(e.to_string()))?;
             if fat.arches().is_empty() {
                 return Err(TlsAuditError::Parse("empty Mach-O fat archive".into()));
             }
@@ -246,8 +244,8 @@ pub fn audit_binary_bytes(bytes: &[u8]) -> Result<TlsAuditReport, TlsAuditError>
             "mach-o"
         }
         Ok(object::FileKind::MachOFat64) => {
-            let fat = MachOFatFile64::parse(bytes)
-                .map_err(|e| TlsAuditError::Parse(e.to_string()))?;
+            let fat =
+                MachOFatFile64::parse(bytes).map_err(|e| TlsAuditError::Parse(e.to_string()))?;
             if fat.arches().is_empty() {
                 return Err(TlsAuditError::Parse("empty Mach-O fat64 archive".into()));
             }
@@ -279,9 +277,8 @@ pub fn audit_binary_bytes(bytes: &[u8]) -> Result<TlsAuditReport, TlsAuditError>
 /// destructor registration symbols.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn audit_binary_file(path: &Path) -> Result<TlsAuditReport, TlsAuditError> {
-    let bytes = std::fs::read(path).map_err(|e| {
-        TlsAuditError::Parse(format!("failed to read '{}': {e}", path.display()))
-    })?;
+    let bytes = std::fs::read(path)
+        .map_err(|e| TlsAuditError::Parse(format!("failed to read '{}': {e}", path.display())))?;
     audit_binary_bytes(&bytes)
 }
 
@@ -328,8 +325,7 @@ mod tests {
         let macho_list =
             "__ZN3std3sys12thread_local11destructors4list8register17hfedcba9876543210E";
         // ELF versioned variant
-        let versioned_linux =
-            "_ZN3std3sys12thread_local11destructors10linux_like8register17h0123456789abcdefE@GLIBC_2.18";
+        let versioned_linux = "_ZN3std3sys12thread_local11destructors10linux_like8register17h0123456789abcdefE@GLIBC_2.18";
 
         for sym in [legacy_linux, legacy_list, macho_list, versioned_linux] {
             let violation = check_symbol_name(sym)
@@ -381,8 +377,11 @@ mod tests {
         // 1. Clean ELF shared library with no TLS destructors.
         let clean_c = dir.path().join("clean.c");
         let clean_so = dir.path().join("libclean.so");
-        std::fs::write(&clean_c, "int cordis_clean_add(int a, int b) { return a + b; }\n")
-            .expect("write clean.c");
+        std::fs::write(
+            &clean_c,
+            "int cordis_clean_add(int a, int b) { return a + b; }\n",
+        )
+        .expect("write clean.c");
         let status = Command::new("cc")
             .args(["-shared", "-fPIC", "-O2", "-o"])
             .arg(&clean_so)

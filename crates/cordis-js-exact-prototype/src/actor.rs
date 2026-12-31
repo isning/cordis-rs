@@ -1,14 +1,14 @@
 //! Dedicated-thread V8 actor wired through the language-neutral executor seam.
 
 use crate::v8_host::{
-    EffectDispatchBatch, PortableInvocationRegistry, child_fiber_resources, compatibility_runtime,
-    effect_child_resources, effect_resources, evaluate_module_identity_fixture,
-    evaluate_private_cordis_import_fixture, evaluate_selected_fixture,
-    evaluate_tla_dynamic_fixture, function_plugin_resources, host_facade_evaluations,
-    install_effect_generation, install_foreign_context, install_host_diagnostic_correlation,
-    remove_effect_generation, remove_foreign_context, remove_host_diagnostic_correlation,
-    remove_prepared_config, take_effect_outcomes, take_host_diagnostics,
-    take_portable_provider_outcome, take_recorded_trace,
+    ConsumedTokenOwner, EffectDispatchBatch, FunctionPluginResources, PortableInvocationRegistry,
+    child_fiber_resources, compatibility_runtime, effect_child_resources, effect_resources,
+    evaluate_module_identity_fixture, evaluate_private_cordis_import_fixture,
+    evaluate_selected_fixture, evaluate_tla_dynamic_fixture, function_plugin_resources,
+    host_facade_evaluations, install_effect_generation, install_foreign_context,
+    install_host_diagnostic_correlation, remove_effect_generation, remove_foreign_context,
+    remove_host_diagnostic_correlation, remove_prepared_config, take_effect_outcomes,
+    take_host_diagnostics, take_recorded_trace,
 };
 use anyhow::Context as _;
 use cordis_core::__internal::PortableAdmittedCall;
@@ -22,12 +22,12 @@ use cordis_executor::{
     ExecutorFuture, ForeignContext, ForeignFiberProjection, ForeignGenerationHandle,
     ForeignInstance, PluginExecutor,
 };
+use cordis_loader::package_catalog::PreparedTargetCatalog;
 use cordis_loader::{EntryId, ManagedLiveUpdate, ManagedLoad, ManagedMutationError, PluginEntry};
-use cordis_package::PreparedTargetCatalog;
 use deno_core::{JsRuntime, ModuleSpecifier, v8};
 use parking_lot::{Condvar, Mutex};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -63,8 +63,12 @@ mod portable_provider;
 #[path = "actor/run_loop.rs"]
 mod run_loop;
 use fixture_eval::*;
-use portable_provider::drive_parkable_portable_provider_callback;
-use run_loop::{actor_main, complete_actor_turn, push_event, update_capability_snapshot};
+use portable_provider::{
+    ParkableActorContext, ProviderCallbackTurn, drive_parkable_portable_provider_callback,
+};
+use run_loop::{
+    ActorBootstrap, actor_main, complete_actor_turn, push_event, refresh_actor_domain_snapshot,
+};
 
 pub(crate) type ActorCommandSender = async_mpsc::UnboundedSender<ActorCommand>;
 type ActorCommandReceiver = async_mpsc::UnboundedReceiver<ActorCommand>;
@@ -88,6 +92,49 @@ impl V8CompatibilityDomainId {
     /// Borrow the stable domain identity.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// Configuration options when starting a V8 Compatibility Domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V8CompatibilityDomainOptions {
+    environment: V8EnvironmentProfile,
+    host_modules: BTreeMap<String, ModuleSpecifier>,
+    drive_event_loop_while_idle: bool,
+}
+
+impl Default for V8CompatibilityDomainOptions {
+    fn default() -> Self {
+        Self {
+            environment: V8EnvironmentProfile::Minimal,
+            host_modules: BTreeMap::new(),
+            drive_event_loop_while_idle: true,
+        }
+    }
+}
+
+impl V8CompatibilityDomainOptions {
+    /// Construct default options (`V8EnvironmentProfile::Minimal`, empty host modules, idle event loop progress enabled).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Select the host-environment profile for this Compatibility Domain.
+    pub fn with_environment(mut self, environment: V8EnvironmentProfile) -> Self {
+        self.environment = environment;
+        self
+    }
+
+    /// Attach host-owned virtual module aliases for the Node profile.
+    pub fn with_host_modules(mut self, host_modules: BTreeMap<String, ModuleSpecifier>) -> Self {
+        self.host_modules = host_modules;
+        self
+    }
+
+    /// Configure whether the Node event loop advances while no lifecycle command is active.
+    pub fn with_idle_event_loop_progress(mut self, drive_event_loop_while_idle: bool) -> Self {
+        self.drive_event_loop_while_idle = drive_event_loop_while_idle;
+        self
     }
 }
 
@@ -139,6 +186,8 @@ impl V8ActorBarrier {
     pub async fn wait_entered(&self) {
         loop {
             let notified = self.inner.entered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.inner.state.lock().entered {
                 return;
             }
@@ -157,6 +206,8 @@ impl V8ActorBarrier {
     pub async fn wait_cleaned(&self) {
         loop {
             let notified = self.inner.cleaned.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.inner.state.lock().cleaned {
                 return;
             }
@@ -193,6 +244,8 @@ impl V8ActorBarrier {
     pub(crate) async fn wait_released(&self) {
         loop {
             let released = self.inner.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
             if self.inner.state.lock().released {
                 return;
             }
@@ -564,10 +617,6 @@ impl Drop for PreparedConfigLease {
 }
 
 /// One actor-prepared guest definition retained as the core Plugin input.
-///
-/// The optional token names only a V8-local validated value. It owns neither
-/// config policy nor lifecycle state; dropping the final core-held clone
-/// releases that value from the Compatibility Domain.
 #[derive(Clone, Debug)]
 pub struct V8PreparedDefinition {
     config: V8GuestConfig,
@@ -725,7 +774,6 @@ pub enum V8ActorError {
 }
 
 pub(crate) struct SnapshotState {
-    node_event_loop_wakes: u64,
     terminal_domain_ledger: Value,
     terminal_cleanup_error: Option<String>,
     live_domains: usize,
@@ -774,7 +822,6 @@ pub(crate) struct SnapshotState {
 impl Default for SnapshotState {
     fn default() -> Self {
         Self {
-            node_event_loop_wakes: 0,
             terminal_domain_ledger: Value::Null,
             terminal_cleanup_error: None,
             live_domains: 0,
@@ -1353,7 +1400,7 @@ impl V8ActorExecutor {
     /// Start one Compatibility Domain and wait until its isolate exists.
     pub fn start() -> Result<Self, V8ActorError> {
         let domain = V8CompatibilityDomainId::new("cordis-v8-actor/default")?;
-        Self::start_compatibility_domain(domain)
+        Self::start_compatibility_domain(domain, V8CompatibilityDomainOptions::default())
     }
 
     /// Sample native resources on the actor between lifecycle turns.
@@ -1371,29 +1418,15 @@ impl V8ActorExecutor {
     /// Start one explicitly identified Compatibility Domain with an owner lease.
     pub fn start_compatibility_domain(
         domain: V8CompatibilityDomainId,
+        options: V8CompatibilityDomainOptions,
     ) -> Result<Self, V8ActorError> {
-        Self::start_compatibility_domain_with_environment(domain, V8EnvironmentProfile::Minimal)
-    }
-
-    /// Start a domain with one explicitly named host-environment profile.
-    pub fn start_compatibility_domain_with_environment(
-        domain: V8CompatibilityDomainId,
-        environment: V8EnvironmentProfile,
-    ) -> Result<Self, V8ActorError> {
-        Self::start_compatibility_domain_with_host_modules(domain, environment, BTreeMap::new())
-    }
-
-    /// Start a domain with host-owned virtual module aliases.
-    pub fn start_compatibility_domain_with_host_modules(
-        domain: V8CompatibilityDomainId,
-        environment: V8EnvironmentProfile,
-        host_modules: BTreeMap<String, ModuleSpecifier>,
-    ) -> Result<Self, V8ActorError> {
-        Self::start_compatibility_domain_with_host_modules_and_idle_progress(
+        Self::start_domain(
             domain,
-            environment,
-            host_modules,
-            true,
+            options.environment,
+            options.host_modules,
+            options.drive_event_loop_while_idle,
+            None,
+            None,
         )
     }
 
@@ -1410,25 +1443,6 @@ impl V8ActorExecutor {
             false,
             None,
             Some(sandbox),
-        )
-    }
-
-    /// Start a domain and explicitly select whether Node advances while no
-    /// lifecycle command is executing.
-    #[doc(hidden)]
-    pub fn start_compatibility_domain_with_host_modules_and_idle_progress(
-        domain: V8CompatibilityDomainId,
-        environment: V8EnvironmentProfile,
-        host_modules: BTreeMap<String, ModuleSpecifier>,
-        drive_event_loop_while_idle: bool,
-    ) -> Result<Self, V8ActorError> {
-        Self::start_domain(
-            domain,
-            environment,
-            host_modules,
-            drive_event_loop_while_idle,
-            None,
-            None,
         )
     }
 
@@ -1461,6 +1475,8 @@ impl V8ActorExecutor {
         let (commands, receiver) = async_mpsc::unbounded_channel();
         let (ready, started) = mpsc::sync_channel(1);
         let snapshot = Arc::new(Mutex::new(SnapshotState::default()));
+        let node_event_loop_wakes = Arc::new(AtomicU64::new(0));
+        let actor_node_wakes = Arc::clone(&node_event_loop_wakes);
         let portable_invocations = Arc::new(PortableInvocationRegistry::new(Arc::clone(&snapshot)));
         let actor_snapshot = Arc::clone(&snapshot);
         let domain_control = Arc::new(Mutex::new(DomainControlState::default()));
@@ -1476,24 +1492,24 @@ impl V8ActorExecutor {
             .name("cordis-v8-actor".into())
             .spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    actor_main(
+                    actor_main(ActorBootstrap {
                         receiver,
                         ready,
-                        actor_snapshot,
-                        actor_domain_control,
-                        actor_domain,
-                        actor_portable_invocations,
-                        actor_next_parked_callback_barrier,
-                        (
-                            environment,
-                            host_modules,
-                            drive_event_loop_while_idle,
-                            dsh_pty_addon,
-                            sandbox,
-                        ),
-                    )
+                        snapshot: actor_snapshot,
+                        node_event_loop_wakes: actor_node_wakes,
+                        domain_control: actor_domain_control,
+                        domain: actor_domain,
+                        portable_invocations: actor_portable_invocations,
+                        next_parked_callback_barrier: actor_next_parked_callback_barrier,
+                        environment,
+                        host_modules,
+                        drive_event_loop_while_idle,
+                        dsh_pty_addon,
+                        sandbox,
+                    })
                 }));
-                if outcome.is_err() {
+                if let Err(payload) = outcome {
+                    let diagnostic = cordis_core::__internal::consume_panic_payload(payload);
                     let mut snapshot = panic_snapshot.lock();
                     snapshot.live_domains = 0;
                     snapshot.live_instances = 0;
@@ -1530,23 +1546,20 @@ impl V8ActorExecutor {
                         &mut snapshot,
                         V8ActorPhase::DomainCrashed,
                         None,
-                        Some("actor thread panic".into()),
+                        Some(format!("actor thread panic: {diagnostic}")),
                     );
                     drop(snapshot);
                     panic_portable_invocations
                         .fail_all("portable/js-actor-crash", "V8 provider actor crashed");
-                    // Publish terminal truth before closing the turn acknowledgement.  A
-                    // caller released by that acknowledgement can therefore join the dead
-                    // actor without attempting to send another command to it.
                     let mut control = panic_domain_control.lock();
                     control.admission = DomainAdmission::Shutdown;
-                    control.claim_changed.notify_one();
+                    control.claim_changed.notify_waiters();
                     control.active.take();
                     control.parked.clear();
                 }
             })
             .map_err(|error| V8ActorError::Startup(error.to_string()))?;
-        let isolate_handle = match started.recv() {
+        let isolate_handle = match ActorClient::recv_sync_reply(started) {
             Ok(Ok(handle)) => handle,
             Ok(Err(error)) => {
                 let _ = join.join();
@@ -1570,12 +1583,13 @@ impl V8ActorExecutor {
                 next_instance: AtomicU64::new(0),
                 next_prepared_config: AtomicU64::new(0),
                 snapshot,
+                node_event_loop_wakes,
                 join: Mutex::new(ActorJoin {
                     thread: Some(join),
                     receipt: None,
                 }),
-                generation_handles: Mutex::new(Vec::new()),
-                instance_routes: Mutex::new(Vec::new()),
+                generation_handles: Mutex::new(BTreeMap::new()),
+                instance_routes: Mutex::new(InstanceRouteTable::default()),
                 domain_control,
                 owner_lease_live: AtomicBool::new(true),
                 next_instantiate_barrier: Mutex::new(None),
@@ -1596,7 +1610,7 @@ impl V8ActorExecutor {
     pub fn snapshot(&self) -> V8ActorSnapshot {
         let snapshot = self.client.snapshot.lock();
         V8ActorSnapshot {
-            node_event_loop_wakes: snapshot.node_event_loop_wakes,
+            node_event_loop_wakes: self.client.node_event_loop_wakes.load(Ordering::Relaxed),
             terminal_domain_ledger: snapshot.terminal_domain_ledger.clone(),
             terminal_cleanup_error: snapshot.terminal_cleanup_error.clone(),
             live_domains: snapshot.live_domains,
@@ -1724,7 +1738,7 @@ impl V8ActorExecutor {
         let mut control = self.client.domain_control.lock();
         control.foreground_aborted = true;
         control.admission = DomainAdmission::Shutdown;
-        control.claim_changed.notify_one();
+        control.claim_changed.notify_waiters();
         if let Some(isolate) = self.client.isolate_handle.lock().as_ref() {
             isolate.terminate_execution();
         }
@@ -1736,21 +1750,9 @@ impl V8ActorExecutor {
         self.client.release_owner_lease().await
     }
 
-    /// Invoke a zero-argument executor-local Service method through an exact live Fiber.
-    #[doc(hidden)]
-    pub async fn call_service_json(
-        &self,
-        fiber: &cordis_core::FiberHandle,
-        service: &str,
-        method: &str,
-    ) -> Result<Value, V8ActorError> {
-        self.call_service_json_with_args(fiber, service, method, Vec::new())
-            .await
-    }
-
     /// Invoke a method on an executor-local Service through an exact live Fiber.
     #[doc(hidden)]
-    pub async fn call_service_json_with_args(
+    pub async fn call_service_json(
         &self,
         fiber: &cordis_core::FiberHandle,
         service: &str,
@@ -1774,26 +1776,6 @@ impl V8ActorExecutor {
         response.await.map_err(|_| V8ActorError::Unavailable)?
     }
 
-    /// Resolve the actor-local JavaScript UID for one exact Core Fiber identity.
-    #[cfg(feature = "test-support")]
-    #[doc(hidden)]
-    pub async fn fiber_projection_uid(
-        &self,
-        fiber: &cordis_core::FiberId,
-    ) -> Result<u32, V8ActorError> {
-        let instance = self.client.route_instance(fiber)?;
-        let (reply, response) = oneshot::channel();
-        self.client
-            .commands
-            .send(ActorCommand::FiberProjectionUid {
-                instance,
-                fiber: fiber.clone(),
-                reply,
-            })
-            .map_err(|_| V8ActorError::Unavailable)?;
-        response.await.map_err(|_| V8ActorError::Unavailable)?
-    }
-
     /// Observe the actor instance and exact Core generation routed for this Fiber.
     pub fn routed_generation(
         &self,
@@ -1802,22 +1784,14 @@ impl V8ActorExecutor {
         self.client
             .instance_routes
             .lock()
-            .iter()
-            .find_map(|(instance, generation, id)| {
-                (id == fiber && generation.validate().is_ok())
-                    .then(|| (*instance, generation.clone()))
-            })
+            .route(fiber)
             .ok_or(V8ActorError::StaleGeneration)
     }
 
     /// Drain diagnostic copies of the exact generation guards issued during activation.
-    ///
-    /// These probes carry no guest value or lifecycle authority beyond the
-    /// core-owned generation capability they wrap.
     pub fn take_generation_handles(&self) -> Vec<ForeignGenerationHandle> {
         std::mem::take(&mut *self.client.generation_handles.lock())
-            .into_iter()
-            .map(|(_, handle)| handle)
+            .into_values()
             .collect()
     }
 
@@ -1961,7 +1935,11 @@ impl V8ActorExecutor {
     #[cfg(feature = "test-support")]
     pub async fn wait_interrupt_claimed_for_test(&self) {
         loop {
-            let changed = {
+            let changed = Arc::clone(&self.client.domain_control.lock().claim_changed);
+            let notified = changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
                 let control = self.client.domain_control.lock();
                 if control
                     .active
@@ -1974,9 +1952,8 @@ impl V8ActorExecutor {
                 {
                     return;
                 }
-                Arc::clone(&control.claim_changed)
-            };
-            changed.notified().await;
+            }
+            notified.await;
         }
     }
 
@@ -2002,14 +1979,14 @@ impl V8ActorExecutor {
     #[cfg(feature = "test-support")]
     pub async fn wait_shutdown_claimed_for_test(&self) {
         loop {
-            let changed = {
-                let control = self.client.domain_control.lock();
-                if control.admission == DomainAdmission::Shutdown {
-                    return;
-                }
-                Arc::clone(&control.claim_changed)
-            };
-            changed.notified().await;
+            let changed = Arc::clone(&self.client.domain_control.lock().claim_changed);
+            let notified = changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.client.domain_control.lock().admission == DomainAdmission::Shutdown {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -2078,7 +2055,7 @@ impl V8ActorExecutor {
                     .ok_or(V8ActorError::Unavailable)?;
                 let claim = control.next_close_claim;
                 control.admission = DomainAdmission::Interrupt(claim);
-                control.claim_changed.notify_one();
+                control.claim_changed.notify_waiters();
                 let (acknowledge, acknowledged) = oneshot::channel();
                 let parked = control.active.is_none();
                 if let Some(active) = control.active.as_mut() {
@@ -2107,8 +2084,6 @@ impl V8ActorExecutor {
                     }
                     return Err(V8ActorError::Unavailable);
                 }
-                // V8 termination stops executing code. The command also
-                // wakes a provider waiting on an idle event loop.
                 let _ = self.client.commands.send(ActorCommand::InterruptTurn);
                 if let Some(checkpoint) = control
                     .active
@@ -2151,6 +2126,7 @@ impl PluginExecutor for V8ActorExecutor {
             });
         }
         if let V8Workload::PackageModulePlugin(package) = &config.workload {
+            self.client.ensure_open_lease()?;
             let (reply, response) = mpsc::sync_channel(1);
             self.client
                 .commands
@@ -2159,7 +2135,7 @@ impl PluginExecutor for V8ActorExecutor {
                     reply,
                 })
                 .map_err(|_| V8ActorError::Unavailable)?;
-            let metadata = response.recv().map_err(|_| V8ActorError::Unavailable)??;
+            let metadata = ActorClient::recv_sync_reply(response)??;
             return Ok(V8PreparedDefinition {
                 config,
                 prepared_config: None,
@@ -2360,6 +2336,52 @@ impl DomainControlState {
     }
 }
 
+#[derive(Default)]
+struct InstanceRouteTable {
+    by_instance: BTreeMap<u64, (ForeignGenerationHandle, cordis_core::FiberId)>,
+    by_fiber: HashMap<cordis_core::FiberId, u64>,
+}
+
+impl InstanceRouteTable {
+    fn insert(
+        &mut self,
+        instance: u64,
+        generation: ForeignGenerationHandle,
+        fiber: cordis_core::FiberId,
+    ) {
+        if let Some((_, prev_fiber)) = self
+            .by_instance
+            .insert(instance, (generation, fiber.clone()))
+            && self.by_fiber.get(&prev_fiber) == Some(&instance)
+        {
+            self.by_fiber.remove(&prev_fiber);
+        }
+        self.by_fiber.insert(fiber, instance);
+    }
+
+    fn remove(&mut self, instance: u64) {
+        if let Some((_, fiber)) = self.by_instance.remove(&instance)
+            && self.by_fiber.get(&fiber) == Some(&instance)
+        {
+            self.by_fiber.remove(&fiber);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.by_instance.clear();
+        self.by_fiber.clear();
+    }
+
+    fn route(&self, fiber: &cordis_core::FiberId) -> Option<(u64, ForeignGenerationHandle)> {
+        let &instance = self.by_fiber.get(fiber)?;
+        let (generation, _) = self.by_instance.get(&instance)?;
+        generation
+            .validate()
+            .is_ok()
+            .then(|| (instance, generation.clone()))
+    }
+}
+
 impl ForeignInstance for V8ActorInstance {
     type Error = V8ActorError;
 
@@ -2387,12 +2409,12 @@ impl ForeignInstance for V8ActorInstance {
                 self.client
                     .generation_handles
                     .lock()
-                    .push((self.instance, generation.clone()));
-                self.client.instance_routes.lock().push((
+                    .insert(self.instance, generation.clone());
+                self.client.instance_routes.lock().insert(
                     self.instance,
                     generation.clone(),
                     fiber.fiber_id().clone(),
-                ));
+                );
             }
             // Failed apply still owns its rollback effects until generation close.
             self.client
@@ -2423,14 +2445,8 @@ impl V8ActorInstance {
                 None => result,
             }
         };
-        self.client
-            .generation_handles
-            .lock()
-            .retain(|(instance, _)| *instance != self.instance);
-        self.client
-            .instance_routes
-            .lock()
-            .retain(|(instance, _, _)| *instance != self.instance);
+        self.client.generation_handles.lock().remove(&self.instance);
+        self.client.instance_routes.lock().remove(self.instance);
         self.client
             .domain_control
             .lock()
@@ -2487,9 +2503,10 @@ struct ActorClient {
     next_instance: AtomicU64,
     next_prepared_config: AtomicU64,
     snapshot: Arc<Mutex<SnapshotState>>,
+    node_event_loop_wakes: Arc<AtomicU64>,
     join: Mutex<ActorJoin>,
-    generation_handles: Mutex<Vec<(u64, ForeignGenerationHandle)>>,
-    instance_routes: Mutex<Vec<(u64, ForeignGenerationHandle, cordis_core::FiberId)>>,
+    generation_handles: Mutex<BTreeMap<u64, ForeignGenerationHandle>>,
+    instance_routes: Mutex<InstanceRouteTable>,
     domain_control: Arc<Mutex<DomainControlState>>,
     owner_lease_live: AtomicBool,
     next_instantiate_barrier: Mutex<Option<V8ActorBarrier>>,
@@ -2505,23 +2522,41 @@ struct ActorClient {
 }
 
 impl ActorClient {
-    fn route_instance(&self, fiber: &cordis_core::FiberId) -> Result<u64, V8ActorError> {
-        self.instance_routes
-            .lock()
-            .iter()
-            .find_map(|(instance, generation, id)| {
-                (id == fiber && generation.validate().is_ok()).then_some(*instance)
-            })
-            .ok_or(V8ActorError::StaleGeneration)
-    }
-
-    fn prepare_config(&self, config: V8GuestConfig) -> Result<V8PreparedDefinition, V8ActorError> {
+    fn ensure_open_lease(&self) -> Result<(), V8ActorError> {
         if !self.owner_lease_live.load(Ordering::Acquire) {
             return Err(V8ActorError::StaleDomainLease);
         }
         if self.domain_control.lock().admission != DomainAdmission::Open {
             return Err(V8ActorError::Unavailable);
         }
+        Ok(())
+    }
+
+    fn recv_sync_reply<T>(response: mpsc::Receiver<T>) -> Result<T, V8ActorError> {
+        let recv = || response.recv().map_err(|_| V8ActorError::Unavailable);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle)
+                if matches!(
+                    handle.runtime_flavor(),
+                    tokio::runtime::RuntimeFlavor::MultiThread
+                ) =>
+            {
+                tokio::task::block_in_place(recv)
+            }
+            _ => recv(),
+        }
+    }
+
+    fn route_instance(&self, fiber: &cordis_core::FiberId) -> Result<u64, V8ActorError> {
+        self.instance_routes
+            .lock()
+            .route(fiber)
+            .map(|(instance, _)| instance)
+            .ok_or(V8ActorError::StaleGeneration)
+    }
+
+    fn prepare_config(&self, config: V8GuestConfig) -> Result<V8PreparedDefinition, V8ActorError> {
+        self.ensure_open_lease()?;
         let prepared = cordis_core::__internal::fetch_checked_add_one_u64(
             &self.next_prepared_config,
             Ordering::Relaxed,
@@ -2536,7 +2571,7 @@ impl ActorClient {
                 reply,
             })
             .map_err(|_| V8ActorError::Unavailable)?;
-        if let Err(error) = response.recv().map_err(|_| V8ActorError::Unavailable)? {
+        if let Err(error) = Self::recv_sync_reply(response)? {
             let _ = self
                 .commands
                 .send(ActorCommand::ReleasePreparedConfig { prepared });
@@ -2553,12 +2588,7 @@ impl ActorClient {
     }
 
     async fn instantiate(&self, definition: V8PreparedDefinition) -> Result<u64, V8ActorError> {
-        if !self.owner_lease_live.load(Ordering::Acquire) {
-            return Err(V8ActorError::StaleDomainLease);
-        }
-        if self.domain_control.lock().admission != DomainAdmission::Open {
-            return Err(V8ActorError::Unavailable);
-        }
+        self.ensure_open_lease()?;
         let instance = cordis_core::__internal::fetch_checked_add_one_u64(
             &self.next_instance,
             Ordering::Relaxed,
@@ -2668,7 +2698,7 @@ impl ActorClient {
         let receipt = {
             let mut control = self.domain_control.lock();
             control.admission = DomainAdmission::Shutdown;
-            control.claim_changed.notify_one();
+            control.claim_changed.notify_waiters();
             let _ = self.commands.send(ActorCommand::WakePackageRetirement);
             match &control.retirement {
                 Some(retirement) => retirement.receipt.clone(),
@@ -2720,7 +2750,7 @@ impl ActorClient {
             {
                 let mut control = client.domain_control.lock();
                 control.admission = DomainAdmission::Shutdown;
-                control.claim_changed.notify_one();
+                control.claim_changed.notify_waiters();
             }
             if client.snapshot.lock().terminal == V8ActorTerminal::Running {
                 let (reply, response) = oneshot::channel();
@@ -2729,8 +2759,6 @@ impl ActorClient {
                     .send(ActorCommand::Shutdown { reply })
                     .is_ok()
                 {
-                    // The actor can exit independently on owner release or panic.
-                    // In either case the thread join provides the completion barrier.
                     let _ = response.await;
                 }
             }
@@ -2798,7 +2826,9 @@ impl Drop for ActorClient {
             let (reply, _response) = oneshot::channel();
             let _ = self.commands.send(ActorCommand::Shutdown { reply });
         }
-        if let Some(join) = self.join.get_mut().thread.take() {
+        if let Some(join) = self.join.get_mut().thread.take()
+            && join.thread().id() != std::thread::current().id()
+        {
             let _ = join.join();
         }
         self.isolate_handle.get_mut().take();
@@ -2815,15 +2845,10 @@ pub(crate) enum ActorCommand {
     },
     InterruptTurn,
     WakePackageRetirement,
+    RetireCapabilityProvider,
     #[cfg(test)]
     CrashForTest {
         barrier: V8ActorBarrier,
-    },
-    #[cfg(feature = "test-support")]
-    FiberProjectionUid {
-        instance: u64,
-        fiber: cordis_core::FiberId,
-        reply: oneshot::Sender<Result<u32, V8ActorError>>,
     },
     CallServiceJson {
         instance: u64,
@@ -2958,74 +2983,45 @@ fn activate_instance(
     reply: &mut oneshot::Sender<Result<(), V8ActorError>>,
     package_resolver: Option<&crate::v8_host::node_host::PackageResolver>,
 ) -> Option<Result<crate::v8_host::FixtureEvaluation, V8ActorError>> {
+    let activate_err = |error: anyhow::Error| V8ActorError::Guest {
+        phase: "activate",
+        diagnostic: format!("{error:#}"),
+    };
     let result = match &definition.config.workload {
         V8Workload::SelectedFixture => runtime
             .block_on(evaluate_selected_fixture(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::EventModes => runtime
             .block_on(evaluate_event_modes(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::Bail => runtime
             .block_on(evaluate_bail(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::Waterfall => runtime
             .block_on(evaluate_waterfall(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::WaterfallFailure => runtime
             .block_on(evaluate_waterfall_failure(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::ListenerRouting => runtime
             .block_on(evaluate_listener_routing(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::ListenerRoutingFailure => runtime
             .block_on(evaluate_listener_routing_failure(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         #[cfg(feature = "test-support")]
         V8Workload::ListenerRoutingSendFailure => runtime
             .block_on(evaluate_listener_routing_send_failure(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::NestedMutation => runtime
             .block_on(evaluate_nested_mutation(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::NestedMutationFailure => runtime
             .block_on(evaluate_nested_mutation_failure(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::AroundNext => runtime
             .block_on(evaluate_around_next(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::AroundNextDoubleFailure => runtime
             .block_on(evaluate_around_next_failure(
                 isolate,
@@ -3033,10 +3029,7 @@ fn activate_instance(
                 "double",
                 "runDoubleFailure",
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::AroundNextStaleFailure => runtime
             .block_on(evaluate_around_next_failure(
                 isolate,
@@ -3044,29 +3037,17 @@ fn activate_instance(
                 "stale",
                 "runStaleFailure",
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::EventErrors => runtime
             .block_on(evaluate_event_errors(isolate, instance, "run"))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::EventErrorsFailure => runtime
             .block_on(evaluate_event_errors(isolate, instance, "runFailure"))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::GuestThrow => runtime
             .block_on(evaluate_guest_throw(isolate, instance))
-            .map(|()| empty_evaluation())
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map(|()| function_plugin_evaluation(isolate, Value::Null))
+            .map_err(activate_err),
         V8Workload::InfiniteLoop {
             checkpoint,
             sync_listener,
@@ -3077,130 +3058,98 @@ fn activate_instance(
                 checkpoint.as_ref(),
                 *sync_listener,
             ))
-            .map(|()| empty_evaluation())
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map(|()| function_plugin_evaluation(isolate, Value::Null))
+            .map_err(activate_err),
         V8Workload::ActorCrash => unreachable!("actor crash retires before guest evaluation"),
         V8Workload::ModuleIdentity { fail } => runtime
             .block_on(evaluate_module_identity_fixture(isolate, instance, *fail))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::TlaDynamic { deny } => runtime
             .block_on(evaluate_tla_dynamic_fixture(isolate, instance, *deny))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::PrivateCordisImport => runtime
             .block_on(evaluate_private_cordis_import_fixture(isolate, instance))
-            .map(|()| empty_evaluation())
+            .map(|()| function_plugin_evaluation(isolate, Value::Null))
             .map_err(|error| V8ActorError::Guest {
                 phase: "module-resolution",
                 diagnostic: format!("{error:#}"),
             }),
         V8Workload::SharedModuleIdentity { label, fail } => runtime
             .block_on(evaluate_domain_activation(isolate, instance, label, *fail))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::VirtualCordis { fail } => runtime
             .block_on(evaluate_virtual_cordis(isolate, instance, *fail))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
-        V8Workload::LoaderCatalogProvider { entries, environment, managed, builtins, package_service } => runtime
-            .block_on(evaluate_loader_catalog_provider(isolate, instance, entries, environment, managed.clone(), builtins, package_service.as_ref()))
-            .map_err(|error| V8ActorError::Guest { phase: "activate", diagnostic: format!("{error:#}") }),
+            .map_err(activate_err),
+        V8Workload::LoaderCatalogProvider {
+            entries,
+            environment,
+            managed,
+            builtins,
+            package_service,
+        } => runtime
+            .block_on(evaluate_loader_catalog_provider(
+                isolate,
+                instance,
+                entries,
+                environment,
+                managed.clone(),
+                builtins,
+                package_service.as_ref(),
+            ))
+            .map_err(activate_err),
         V8Workload::CmdlineProvider(args) => runtime
             .block_on(evaluate_cmdline_provider(isolate, instance, args))
-            .map_err(|error| V8ActorError::Guest { phase: "activate", diagnostic: format!("{error:#}") }),
+            .map_err(activate_err),
         V8Workload::PackageModulePlugin(package) => runtime
-            .block_on(evaluate_package_module_plugin(isolate, instance, package, package_resolver))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .block_on(evaluate_package_module_plugin(
+                isolate,
+                instance,
+                package,
+                package_resolver,
+            ))
+            .map_err(activate_err),
         V8Workload::FunctionPlugin { fail } => runtime
             .block_on(evaluate_function_plugin(isolate, instance, *fail))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::ComponentPlugin { shape, fail } => runtime
             .block_on(evaluate_component_plugin(
                 isolate, instance, *shape, *fail, false,
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::ContextProxyPlugin { shape, fail } => runtime
             .block_on(evaluate_component_plugin(
                 isolate, instance, *shape, *fail, true,
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::ContextConstruction { fail } => runtime
             .block_on(evaluate_context_construction(isolate, instance, *fail))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::ChildRegistry { fail } => runtime
             .block_on(evaluate_child_registry(isolate, instance, *fail))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::ChildUpdateReplace => runtime
             .block_on(evaluate_child_update_replace(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::ChildSelfDispose => runtime
             .block_on(evaluate_child_self_dispose(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::ChildLifecycleCleanup => runtime
             .block_on(evaluate_child_lifecycle_cleanup(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::PromiseEffects(mode) => runtime
             .block_on(evaluate_promise_effect_activation(isolate, instance, *mode))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         #[cfg(feature = "test-support")]
         V8Workload::T109InfiniteDisposer { checkpoint } => runtime
             .block_on(evaluate_t109_disposer_activation(
                 isolate, instance, checkpoint,
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::IteratorEffects(mode) => runtime
             .block_on(evaluate_iterator_effect_activation(
                 isolate, instance, *mode,
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::ConfigStandardSchema { shape, .. } => runtime
             .block_on(evaluate_config_standard_schema(
                 isolate,
@@ -3210,22 +3159,13 @@ fn activate_instance(
                     .prepared_config_id()
                     .expect("config workload retains one prepared value"),
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::ErrorShapes => runtime
             .block_on(evaluate_error_shapes(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::SourceMapDiagnostics => runtime
             .block_on(evaluate_source_map_diagnostics(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::ServiceReentry {
             consumer,
             portable_facade,
@@ -3239,26 +3179,17 @@ fn activate_instance(
                 "Service reentry",
                 *portable_facade,
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::ServiceObjectIdentity { consumer, fail } => runtime
             .block_on(evaluate_service_object_identity(
                 isolate, instance, *consumer, *fail,
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::ServiceValueShapes { consumer, fail } => runtime
             .block_on(evaluate_service_value_shapes(
                 isolate, instance, *consumer, *fail,
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::ServiceWithdrawalReplacement { consumer, fail } => runtime
             .block_on(evaluate_service_fixture(
                 isolate,
@@ -3269,74 +3200,66 @@ fn activate_instance(
                 "Service withdrawal/replacement",
                 false,
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::PortableServiceConsumer {
             checkpoint,
             request_text,
             mismatch,
-        } => return runtime.block_on(async {
-            let state = isolate.op_state();
-            let (cancel, cancelled) = tokio::sync::watch::channel(false);
-            state
-                .borrow_mut()
-                .borrow_mut::<crate::v8_host::DomainState>()
-                .portable_activation_cancellation = Some((instance, cancelled));
-            let initial = tokio::select! {
-                biased;
-                _ = reply.closed() => None,
-                result = evaluate_portable_service_consumer(
-                    isolate, instance, request_text, *mismatch,
-                ) => Some(result),
-            };
-            let result = if let (Some(Ok(_)), Some(checkpoint)) = (&initial, checkpoint) {
-                checkpoint.mark_entered();
-                let released = tokio::select! {
+        } => {
+            return runtime.block_on(async {
+                let state = isolate.op_state();
+                let (cancel, cancelled) = tokio::sync::watch::channel(false);
+                state
+                    .borrow_mut()
+                    .borrow_mut::<crate::v8_host::DomainState>()
+                    .portable_activation_cancellation = Some((instance, cancelled));
+                let initial = tokio::select! {
                     biased;
-                    _ = reply.closed() => false,
-                    _ = checkpoint.wait_released() => true,
+                    _ = reply.closed() => None,
+                    result = evaluate_portable_service_consumer(
+                        isolate, instance, request_text, *mismatch,
+                    ) => Some(result),
                 };
-                if released {
-                    // Poll the reply again after observing release. The caller
-                    // can close it between the two polls in the wait above.
-                    tokio::select! {
+                let result = if let (Some(Ok(_)), Some(checkpoint)) = (&initial, checkpoint) {
+                    checkpoint.mark_entered();
+                    let released = tokio::select! {
                         biased;
-                        _ = reply.closed() => None,
-                        result = evaluate_retained_portable_service(isolate, instance) => Some(result),
+                        _ = reply.closed() => false,
+                        _ = checkpoint.wait_released() => true,
+                    };
+                    if released {
+                        tokio::select! {
+                            biased;
+                            _ = reply.closed() => None,
+                            result = evaluate_retained_portable_service(isolate, instance) => Some(result),
+                        }
+                    } else {
+                        None
                     }
                 } else {
-                    None
+                    initial
+                };
+                if result.is_none() {
+                    cancel.send_replace(true);
+                    let _ = isolate.run_event_loop(Default::default()).await;
+                    let trace = take_recorded_trace(isolate);
+                    #[cfg(feature = "test-support")]
+                    if let Some(checkpoint) = checkpoint {
+                        checkpoint.inner.state.lock().cancelled_guest_trace = trace;
+                    }
+                    #[cfg(not(feature = "test-support"))]
+                    drop(trace);
                 }
-            } else {
-                initial
-            };
-            if result.is_none() {
-                cancel.send_replace(true);
-                // The evaluation future is gone. Drain the host op so it drops
-                // its wait while the adapter leaves the guest await suspended.
-                let _ = isolate.run_event_loop(Default::default()).await;
-                let trace = take_recorded_trace(isolate);
-                #[cfg(feature = "test-support")]
                 if let Some(checkpoint) = checkpoint {
-                    checkpoint.inner.state.lock().cancelled_guest_trace = trace;
+                    checkpoint.mark_cleaned();
                 }
-                #[cfg(not(feature = "test-support"))]
-                drop(trace);
-            }
-            if let Some(checkpoint) = checkpoint {
-                checkpoint.mark_cleaned();
-            }
-            state
-                .borrow_mut()
-                .borrow_mut::<crate::v8_host::DomainState>()
-                .portable_activation_cancellation = None;
-            result.map(|result| result.map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }))
-        }),
+                state
+                    .borrow_mut()
+                    .borrow_mut::<crate::v8_host::DomainState>()
+                    .portable_activation_cancellation = None;
+                result.map(|result| result.map_err(activate_err))
+            });
+        }
         V8Workload::PortableServiceProvider { label, checkpoint } => {
             if test_guest_provider_checkpoint(label)
                 && let Some(checkpoint) = checkpoint
@@ -3350,89 +3273,56 @@ fn activate_instance(
             }
             runtime
                 .block_on(evaluate_portable_service_provider(isolate, instance, label))
-                .map_err(|error| V8ActorError::Guest {
-                    phase: "activate",
-                    diagnostic: format!("{error:#}"),
-                })
+                .map_err(activate_err)
         }
         V8Workload::PortableCapability => runtime
             .block_on(evaluate_portable_capability(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::PortableCapabilityRetained => runtime
             .block_on(evaluate_portable_capability_retained(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::PortableCapabilityCallProvider => runtime
             .block_on(evaluate_portable_capability_call_provider(
                 isolate, instance,
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::PortableCapabilityMatrixProvider => runtime
             .block_on(evaluate_portable_capability_matrix_provider(
                 isolate, instance,
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::PortableCapabilityCallSource => runtime
             .block_on(evaluate_portable_capability_call_source(isolate, instance))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::PortableCapabilityMatrixSource { source_identity } => runtime
             .block_on(evaluate_portable_capability_matrix_source(
                 isolate,
                 instance,
                 source_identity,
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::PortableCapabilityMatrixStreamController => runtime
             .block_on(evaluate_portable_capability_matrix_stream_controller(
                 isolate, instance,
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::PortableCapabilityMatrixStreamBootstrap { source_identity } => runtime
             .block_on(evaluate_portable_capability_matrix_stream_bootstrap(
                 isolate,
                 instance,
                 source_identity,
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::PortableCapabilityCallConsumer { request } => runtime
             .block_on(evaluate_portable_capability_call_consumer(
                 isolate, instance, request,
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::PortableEventQueryConsumer { mode } => runtime
             .block_on(evaluate_portable_event_query_consumer(
                 isolate, instance, *mode,
             ))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
         V8Workload::PortableEventWaterfallConsumer { mode, checkpoint } => {
             if let Some(checkpoint) = checkpoint {
                 isolate
@@ -3446,10 +3336,7 @@ fn activate_instance(
                 .block_on(evaluate_portable_event_waterfall_consumer(
                     isolate, instance, *mode,
                 ))
-                .map_err(|error| V8ActorError::Guest {
-                    phase: "activate",
-                    diagnostic: format!("{error:#}"),
-                })
+                .map_err(activate_err)
         }
         V8Workload::PortableEventListener { mode, checkpoint } => {
             if let Some(checkpoint) = checkpoint {
@@ -3462,17 +3349,11 @@ fn activate_instance(
             }
             runtime
                 .block_on(evaluate_portable_event_listener(isolate, instance, *mode))
-                .map_err(|error| V8ActorError::Guest {
-                    phase: "activate",
-                    diagnostic: format!("{error:#}"),
-                })
+                .map_err(activate_err)
         }
         V8Workload::MixinConfiguredInject { role } => runtime
             .block_on(evaluate_mixin_configured_inject(isolate, instance, *role))
-            .map_err(|error| V8ActorError::Guest {
-                phase: "activate",
-                diagnostic: format!("{error:#}"),
-            }),
+            .map_err(activate_err),
     };
     Some(result)
 }
@@ -3508,58 +3389,18 @@ fn close_actor_instance(
     });
     instances.remove(&instance);
     remove_effect_generation(isolate, instance);
-    let (explicit, live_next_tokens, cleanup_error) = {
+    let cleanup_error = {
         let state = isolate.op_state();
         let mut state = state.borrow_mut();
         let domain = state.borrow_mut::<crate::v8_host::DomainState>();
         domain.release_instance_runtimes(instance);
-        domain
-            .consumed_next_tokens
-            .retain(|_, owner| *owner != instance);
-        (
-            domain.counters(),
-            domain.consumed_next_tokens.len(),
-            domain.package_cleanup_errors.remove(&instance),
-        )
+        domain.remove_consumed_next_tokens_for_owner(ConsumedTokenOwner::ForeignInstance(instance));
+        domain.package_cleanup_errors.remove(&instance)
     };
-    let (effects, contexts, service_values, mixins, portable_providers, portable_events) =
-        function_plugin_resources(isolate);
-    let capability = crate::v8_host::portable_capability_actor_resources(isolate);
-    let (effect_callbacks, _) = effect_resources(isolate);
-    let (
-        children,
-        created_children,
-        closed_children,
-        child_records,
-        registry_identities,
-        js_registry_runtimes,
-        js_child_fibers,
-    ) = child_fiber_resources(isolate);
     let mut snapshot = snapshot.lock();
     snapshot.live_instances = instances.len();
     snapshot.live_domain_leases = instances.len() + usize::from(owner_lease_live);
-    snapshot.live_context_handles = explicit.live_context_handles;
-    snapshot.live_explicit_runtimes = explicit.live_runtimes;
-    snapshot.created_explicit_runtimes = explicit.created_runtimes;
-    snapshot.live_function_effects = effects;
-    snapshot.live_foreign_contexts = contexts;
-    snapshot.live_service_values = service_values;
-    snapshot.live_portable_providers = portable_providers;
-    update_capability_snapshot(&mut snapshot, capability);
-    snapshot.live_event_callbacks = explicit.live_js_callbacks.unwrap_or(0) + portable_events;
-    snapshot.live_event_registrations = snapshot.live_event_callbacks;
-    snapshot.live_mixin_registrations = mixins;
-    snapshot.live_effect_callbacks = effect_callbacks;
-    snapshot.live_effect_children = effect_child_resources(isolate);
-    snapshot.live_effect_tokens = effect_callbacks;
-    snapshot.live_child_fibers = children;
-    snapshot.created_child_fibers = created_children;
-    snapshot.closed_child_instances = closed_children;
-    snapshot.retained_child_records = child_records;
-    snapshot.retained_registry_identities = registry_identities;
-    snapshot.js_registry_runtime_projections = js_registry_runtimes;
-    snapshot.js_child_fiber_projections = js_child_fibers;
-    snapshot.live_next_tokens = live_next_tokens;
+    refresh_actor_domain_snapshot(isolate, &mut snapshot);
     if let Ok(Some(evaluation)) = &result {
         snapshot.last_trace = Some(evaluation.trace.clone());
         snapshot.completed_traces.push(evaluation.trace.clone());
@@ -3597,66 +3438,74 @@ fn close_instance(
                 bridge.cancel_updates();
             }
             crate::v8_host::install_managed_loader_bridge(isolate, None);
-            let retirement = isolate.execute_script(
-                "cordis:loader-profile-retire",
-                format!("globalThis.__cordisLoaderProfileRetire?.({instance}n);"),
-            );
-            remove_foreign_context(isolate, instance);
+            let retirement = crate::v8_host::invoke_loader_profile_retire(isolate, instance);
+            let removal = remove_foreign_context(isolate, instance);
             retirement?;
+            removal?;
             Ok(None)
         }
         V8Workload::CmdlineProvider(_) => {
-            remove_foreign_context(isolate, instance);
+            remove_foreign_context(isolate, instance)?;
             Ok(None)
         }
         V8Workload::PackageModulePlugin(_) => {
             let result =
                 runtime.block_on(evaluate_package_module_plugin_disposal(isolate, instance));
-            remove_foreign_context(isolate, instance);
-            result.map(Some)
+            let removal = remove_foreign_context(isolate, instance);
+            let out = result?;
+            removal?;
+            Ok(Some(out))
         }
         V8Workload::FunctionPlugin { .. } => {
             let result = runtime.block_on(evaluate_function_plugin_disposal(isolate, instance));
-            remove_foreign_context(isolate, instance);
-            result
+            let removal = remove_foreign_context(isolate, instance);
+            let out = result?;
+            removal?;
+            Ok(out)
         }
         V8Workload::ComponentPlugin { shape, .. } => {
             let result = runtime.block_on(evaluate_component_plugin_disposal(
                 isolate, instance, *shape, false,
             ));
-            remove_foreign_context(isolate, instance);
-            result
+            let removal = remove_foreign_context(isolate, instance);
+            let out = result?;
+            removal?;
+            Ok(out)
         }
         V8Workload::ContextProxyPlugin { shape, .. } => {
             let result = runtime.block_on(evaluate_component_plugin_disposal(
                 isolate, instance, *shape, true,
             ));
-            remove_foreign_context(isolate, instance);
-            result
+            let removal = remove_foreign_context(isolate, instance);
+            let out = result?;
+            removal?;
+            Ok(out)
         }
         V8Workload::ChildRegistry { .. } => {
-            remove_foreign_context(isolate, instance);
+            remove_foreign_context(isolate, instance)?;
             Ok(None)
         }
         V8Workload::ChildUpdateReplace
         | V8Workload::ChildSelfDispose
         | V8Workload::ChildLifecycleCleanup => {
-            remove_foreign_context(isolate, instance);
+            remove_foreign_context(isolate, instance)?;
             Ok(None)
         }
         V8Workload::PromiseEffects(_) | V8Workload::IteratorEffects(_) => {
-            remove_foreign_context(isolate, instance);
+            remove_foreign_context(isolate, instance)?;
             Ok(None)
         }
         V8Workload::ConfigStandardSchema { shape, .. } => {
             let result = runtime.block_on(evaluate_config_standard_schema_disposal(
                 isolate, instance, *shape,
             ));
-            remove_foreign_context(isolate, instance);
-            result
+            let removal = remove_foreign_context(isolate, instance);
+            let out = result?;
+            removal?;
+            Ok(out)
         }
         V8Workload::ErrorShapes => {
-            remove_foreign_context(isolate, instance);
+            remove_foreign_context(isolate, instance)?;
             Ok(None)
         }
         V8Workload::SourceMapDiagnostics => Ok(None),
@@ -3667,20 +3516,26 @@ fn close_instance(
                 "service-reentry",
                 "Service reentry",
             ));
-            remove_foreign_context(isolate, instance);
-            result
+            let removal = remove_foreign_context(isolate, instance);
+            let out = result?;
+            removal?;
+            Ok(out)
         }
         V8Workload::ServiceObjectIdentity { .. } => {
             let result =
                 runtime.block_on(evaluate_service_object_identity_disposal(isolate, instance));
-            remove_foreign_context(isolate, instance);
-            result
+            let removal = remove_foreign_context(isolate, instance);
+            let out = result?;
+            removal?;
+            Ok(out)
         }
         V8Workload::ServiceValueShapes { .. } => {
             let result =
                 runtime.block_on(evaluate_service_value_shapes_disposal(isolate, instance));
-            remove_foreign_context(isolate, instance);
-            result
+            let removal = remove_foreign_context(isolate, instance);
+            let out = result?;
+            removal?;
+            Ok(out)
         }
         V8Workload::ServiceWithdrawalReplacement { .. } => {
             let result = runtime.block_on(evaluate_service_fixture_disposal(
@@ -3689,29 +3544,33 @@ fn close_instance(
                 "service-withdrawal-replacement",
                 "Service withdrawal/replacement",
             ));
-            remove_foreign_context(isolate, instance);
-            result
+            let removal = remove_foreign_context(isolate, instance);
+            let out = result?;
+            removal?;
+            Ok(out)
         }
         V8Workload::MixinConfiguredInject { .. } => {
             let result =
                 runtime.block_on(evaluate_mixin_configured_inject_disposal(isolate, instance));
-            remove_foreign_context(isolate, instance);
-            result
+            let removal = remove_foreign_context(isolate, instance);
+            let out = result?;
+            removal?;
+            Ok(out)
         }
         V8Workload::PortableServiceConsumer { .. } => {
-            remove_foreign_context(isolate, instance);
+            remove_foreign_context(isolate, instance)?;
             Ok(None)
         }
         V8Workload::PortableServiceProvider { .. } => {
-            remove_foreign_context(isolate, instance);
+            remove_foreign_context(isolate, instance)?;
             Ok(None)
         }
         V8Workload::PortableCapability => {
-            remove_foreign_context(isolate, instance);
+            remove_foreign_context(isolate, instance)?;
             Ok(None)
         }
         V8Workload::PortableCapabilityRetained => {
-            remove_foreign_context(isolate, instance);
+            remove_foreign_context(isolate, instance)?;
             Ok(None)
         }
         V8Workload::PortableCapabilityCallProvider
@@ -3721,19 +3580,19 @@ fn close_instance(
         | V8Workload::PortableCapabilityMatrixStreamController
         | V8Workload::PortableCapabilityMatrixStreamBootstrap { .. }
         | V8Workload::PortableCapabilityCallConsumer { .. } => {
-            remove_foreign_context(isolate, instance);
+            remove_foreign_context(isolate, instance)?;
             Ok(None)
         }
         V8Workload::PortableEventQueryConsumer { .. } => {
-            remove_foreign_context(isolate, instance);
+            remove_foreign_context(isolate, instance)?;
             Ok(None)
         }
         V8Workload::PortableEventWaterfallConsumer { .. } => {
-            remove_foreign_context(isolate, instance);
+            remove_foreign_context(isolate, instance)?;
             Ok(None)
         }
         V8Workload::PortableEventListener { .. } => {
-            remove_foreign_context(isolate, instance);
+            remove_foreign_context(isolate, instance)?;
             Ok(None)
         }
         _ => Ok(None),
@@ -3901,7 +3760,6 @@ fn take_promise_effect_evaluation(
         live_dispatch_sessions: domain.dispatch_sessions.len(),
         live_event_callbacks: domain.event_callbacks.len(),
         live_event_registrations: domain.event_callbacks.len(),
-        live_next_tokens: domain.consumed_next_tokens.len(),
         terminal_ledger: Default::default(),
         module_evaluation_us: 0,
         runtime_create_us: Vec::new(),
@@ -3917,45 +3775,23 @@ async fn run_idle_child_effects(
     domain_control: &Mutex<DomainControlState>,
     first: crate::v8_host::ChildExternalClaim,
 ) {
-    let expected = first.dispatch_batch.wait_all_dispatched();
-    let batch = Arc::clone(&first.dispatch_batch);
-    let child = first.child;
-    let mut claims = vec![first];
-    let context = {
+    let (queue, context) = {
         let state = isolate.op_state();
-        let mut state = state.borrow_mut();
-        let domain = state.borrow_mut::<crate::v8_host::DomainState>();
-        let channel = domain
-            .child_external_effect_rx
-            .as_ref()
-            .expect("live child Effect bridge");
-        let mut channel = channel
-            .try_lock()
-            .expect("idle claim releases the receiver");
-        while claims.len() < expected {
-            if let Some(index) = domain
-                .child_external_effect_pending
-                .iter()
-                .position(|claim| Arc::ptr_eq(&claim.dispatch_batch, &batch))
-            {
-                claims.push(domain.child_external_effect_pending.remove(index));
-                continue;
-            }
-            let claim = channel
-                .try_recv()
-                .expect("all batch claims were dispatched");
-            if Arc::ptr_eq(&claim.dispatch_batch, &batch) {
-                claims.push(claim);
-            } else {
-                domain.child_external_effect_pending.push(claim);
-            }
-        }
-        domain
-            .foreign_contexts
-            .get(&child)
-            .map(|record| record.context.clone())
+        let state = state.borrow();
+        let domain = state.borrow::<crate::v8_host::DomainState>();
+        (
+            domain
+                .child_external_effect_queue
+                .clone()
+                .expect("live child Effect bridge"),
+            domain
+                .foreign_contexts
+                .get(&first.child)
+                .map(|record| record.context.clone()),
+        )
     };
-    let tokens = claims.iter().map(|claim| claim.token).collect::<Vec<_>>();
+    let (child, claims) = queue.take_batch(first).await;
+    let tokens = claims.iter().map(|(token, _)| *token).collect::<Vec<_>>();
     let turn = context.and_then(|context| domain_control.lock().begin_cleanup_turn(child, context));
     let is_confined = isolate
         .op_state()
@@ -3981,7 +3817,7 @@ async fn run_idle_child_effects(
     } else {
         Err(anyhow::anyhow!(V8ActorError::Unavailable))
     };
-    for (index, claim) in claims.into_iter().enumerate() {
+    for (index, (_, outcome_tx)) in claims.into_iter().enumerate() {
         let outcome = match &result {
             Ok(outcomes) => match outcomes.get(index) {
                 Some(outcome) if !outcome.failed => Ok(()),
@@ -3992,8 +3828,13 @@ async fn run_idle_child_effects(
             },
             Err(error) => Err(crate::v8_host::ChildApplyError(error.to_string())),
         };
-        let _ = claim.outcome.send(outcome);
+        let _ = outcome_tx.send(outcome);
     }
+    isolate
+        .op_state()
+        .borrow_mut()
+        .borrow_mut::<crate::v8_host::DomainState>()
+        .maybe_retire_child_external_effect_bridge();
 }
 
 async fn evaluate_effect_cleanup(
@@ -4079,29 +3920,6 @@ ops.op_record_effect_outcomes(outcomes);
         .await
         .context("load Effect cleanup module")?;
     evaluate_loaded_module(isolate, module, "Effect cleanup").await
-}
-
-fn empty_evaluation() -> crate::v8_host::FixtureEvaluation {
-    crate::v8_host::FixtureEvaluation {
-        trace: Value::Null,
-        counters: crate::v8_host::LeakCounters {
-            created_runtimes: 0,
-            live_runtimes: 0,
-            peak_live_runtimes: 0,
-            live_context_handles: 0,
-            live_js_callbacks: None,
-            live_resources: None,
-        },
-        live_dispatch_sessions: 0,
-        live_event_callbacks: 0,
-        live_event_registrations: 0,
-        live_next_tokens: 0,
-        terminal_ledger: Default::default(),
-        module_evaluation_us: 0,
-        runtime_create_us: Vec::new(),
-        bridge_ns: Vec::new(),
-        cleanup_us: Vec::new(),
-    }
 }
 
 async fn evaluate_guest_throw(isolate: &mut JsRuntime, instance: u64) -> anyhow::Result<()> {
@@ -4196,7 +4014,6 @@ async fn evaluate_fixture_source(
         live_dispatch_sessions: domain.dispatch_sessions.len(),
         live_event_callbacks: domain.event_callbacks.len(),
         live_event_registrations: domain.event_callbacks.len(),
-        live_next_tokens: domain.consumed_next_tokens.len(),
         terminal_ledger: Default::default(),
         module_evaluation_us: 0,
         runtime_create_us: Vec::new(),
@@ -4279,7 +4096,7 @@ async fn evaluate_listener_routing_send_failure(
         isolate,
         label,
         specifier,
-        r#"
+        r#"import { ops } from 'cordis:internal-bridge'
 import { Context } from 'cordis'
 import { abandonOnceOutcomeForTest } from 'cordis:host'
 const root = new Context()
@@ -4305,7 +4122,7 @@ for (const [kind, event, mode] of [
     throw new Error('once Around registration still intercepts dispatch')
   }
 }
-globalThis.__cordisOps.op_record_trace(failures)
+ops.op_record_trace(failures)
 "#
         .into(),
     )
@@ -4388,24 +4205,30 @@ async fn evaluate_infinite_loop(
             .t109_guest_checkpoint = Some(checkpoint.clone());
     }
     let specifier = ModuleSpecifier::parse(&format!("file:///cordis-v8-infinite-{instance}.mjs"))?;
-    let source = if sync_listener {
-        r#"import { Context } from 'cordis';
+    let module = if sync_listener {
+        let source = r#"import { ops } from 'cordis:internal-bridge';
+import { Context } from 'cordis';
 const ctx = new Context();
 ctx.on('t040/event-modes', () => {
-  globalThis.__cordisOps.op_t109_guest_checkpoint();
+  ops.op_t109_guest_checkpoint();
   while (true) {}
 });
 ctx.emit('t040/event-modes');
-throw new Error('synchronous listener returned');"#
+throw new Error('synchronous listener returned');"#;
+        crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source.to_owned())
+            .await
+            .context("load controlled infinite guest module")?
     } else if checkpoint.is_some() {
-        "globalThis.__cordisOps.op_t109_guest_checkpoint(); while (true) {}"
+        let source = "import { ops } from 'cordis:internal-bridge';\nops.op_t109_guest_checkpoint();\nwhile (true) {}\n";
+        crate::v8_host::load_host_wrapper_es_module(isolate, &specifier, source.to_owned())
+            .await
+            .context("load controlled infinite guest module")?
     } else {
-        "while (true) {}"
+        isolate
+            .load_side_es_module_from_code(&specifier, "while (true) {}".to_owned())
+            .await
+            .context("load controlled infinite guest module")?
     };
-    let module = isolate
-        .load_side_es_module_from_code(&specifier, source.to_owned())
-        .await
-        .context("load controlled infinite guest module")?;
     let evaluated = isolate.mod_evaluate(module);
     isolate
         .run_event_loop(Default::default())

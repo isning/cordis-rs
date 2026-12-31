@@ -31,7 +31,13 @@ async fn official_component_shapes_share_real_fiber_lifecycle_and_cleanup() {
         Sha256Digest::of(include_bytes!("../fixtures/scenarios/component-shapes.mjs")).to_hex();
     assert_eq!(oracle["fixtureSha256"].as_str(), Some(fixture_sha.as_str()));
 
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
     let cases = [
         (V8ComponentShape::Function, "function"),

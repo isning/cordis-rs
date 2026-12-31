@@ -536,10 +536,10 @@ mod domain {
         }
     }
 
-/// Opaque exact identity of one executor/runtime domain.
-#[doc(hidden)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RuntimeDomainIdentity(usize);
+    /// Opaque exact identity of one executor/runtime domain.
+    #[doc(hidden)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct RuntimeDomainIdentity(usize);
 
     impl std::fmt::Debug for RuntimeDomainIdentity {
         fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -847,11 +847,13 @@ mod critical_section_tests {
 #[cfg(test)]
 mod runtime_domain_retirement_tests {
     use super::{RuntimeDomainRetirement, RuntimeDomainShutdown};
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_harness as harness;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn retained_retirement_is_completed_when_the_final_member_releases() {
         let completed = Arc::new(Notify::new());
         let completed_for_shutdown = Arc::clone(&completed);
@@ -923,8 +925,9 @@ mod runtime_domain_retirement_tests {
             RuntimeDomainRetirement::Shutdown
         );
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn concurrent_retirement_callers_join_one_completion() {
         let entered = Arc::new(Notify::new());
         let resume = Arc::new(Notify::new());
@@ -964,8 +967,9 @@ mod runtime_domain_retirement_tests {
         assert_eq!(second.await, RuntimeDomainRetirement::Shutdown);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn panicking_payload_destructor_does_not_strand_domain_shutdown() {
         struct PanicOnDrop;
 
@@ -986,8 +990,9 @@ mod runtime_domain_retirement_tests {
         assert_eq!(outcome, expected);
         assert_eq!(domain.shutdown().await, expected);
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn failure_and_panic_are_retained_for_every_joiner() {
         let failed =
             RuntimeDomainShutdown::new(|| Box::pin(async { Err("domain failure".to_owned()) }));
@@ -1017,5 +1022,6 @@ mod runtime_domain_retirement_tests {
                 diagnostic: "domain panic".to_owned()
             }
         );
+    }
     }
 }

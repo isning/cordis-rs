@@ -56,7 +56,6 @@ fn has_repr_attr(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|a| a.path().is_ident("repr"))
 }
 
-
 fn field_has_serde_with(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|a| {
         if !a.path().is_ident("serde") {

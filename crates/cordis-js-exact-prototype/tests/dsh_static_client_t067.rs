@@ -57,6 +57,11 @@ fn parse_process_start_ticks(stat: &str) -> u64 {
         .expect("Linux process starttime is numeric")
 }
 
+#[cfg(not(target_os = "linux"))]
+fn process_start_ticks() -> u64 {
+    0
+}
+#[cfg(target_os = "linux")]
 fn process_start_ticks() -> u64 {
     parse_process_start_ticks(&fs::read_to_string("/proc/self/stat").expect("read process stat"))
 }
@@ -85,6 +90,11 @@ fn process_generation_parser_handles_command_names_with_spaces() {
     );
 }
 
+#[cfg(not(target_os = "linux"))]
+fn owned_loopback_listeners() -> BTreeMap<u64, u16> {
+    BTreeMap::new()
+}
+#[cfg(target_os = "linux")]
 fn owned_loopback_listeners() -> BTreeMap<u64, u16> {
     let owned = fs::read_dir("/proc/self/fd")
         .unwrap()
@@ -436,7 +446,6 @@ fn owned_runtime_directory_cleans_success_error_and_unwind() {
     let success_path = success.path().to_path_buf();
     drop(success);
     assert!(!success_path.exists());
-
     let error_path = std::cell::RefCell::new(None);
     let result: Result<(), &'static str> = {
         let runtime = runtime_directory();
@@ -445,7 +454,6 @@ fn owned_runtime_directory_cleans_success_error_and_unwind() {
     };
     assert_eq!(result, Err("controlled error"));
     assert!(!error_path.into_inner().unwrap().exists());
-
     let unwind_path = std::cell::RefCell::new(None);
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let runtime = runtime_directory();
@@ -490,7 +498,7 @@ async fn unchanged_web_profile_serves_the_original_client_bundles() {
 async fn restart_stage_composition(
     executor: &V8ActorExecutor,
     load: &cordis_loader::ManagedLoad,
-    catalog: &cordis_package::PreparedTargetCatalog,
+    catalog: &cordis_loader::package_catalog::PreparedTargetCatalog,
     restart_id: &cordis_loader::EntryId,
     ids: &BTreeMap<String, (cordis_loader::EntryId, cordis_loader::PluginEntry)>,
     packages: &BTreeMap<String, String>,
@@ -688,8 +696,7 @@ async fn finish_graph(
     managed: Option<cordis_loader::ManagedLoad>,
     mount: Option<cordis_core::FiberId>,
     loader: cordis_core::FiberId,
-    listener_inode: u64,
-    port: u16,
+    (listener_inode, port): (u64, u16),
     stage_composition: Option<serde_json::Value>,
 ) -> cordis_js_exact_prototype::V8ActorSnapshot {
     let terminal = shutdown_graph(root, executor, managed, mount, loader).await;
@@ -1108,7 +1115,7 @@ pub async fn run_unchanged_web_profile() {
             )
             .expect("official Loader module path")
             .to_string();
-            V8GuestConfig::managed_loader_catalog_provider_with_builtins(
+            V8GuestConfig::managed_loader_catalog_provider(
                 domain.clone(),
                 loader_entries,
                 environment,
@@ -1116,11 +1123,7 @@ pub async fn run_unchanged_web_profile() {
                 vec![V8LoaderBuiltinEntry::new("group", loader_module, "Group")],
             )
         } else {
-            V8GuestConfig::loader_catalog_provider_with_environment(
-                domain.clone(),
-                loader_entries,
-                environment,
-            )
+            V8GuestConfig::loader_catalog_provider(domain.clone(), loader_entries, environment)
         },
     )
     .unwrap();
@@ -1152,10 +1155,9 @@ pub async fn run_unchanged_web_profile() {
         .unwrap();
     assert_eq!(loader.state(), FiberState::Active);
     assert_eq!(cmdline.state(), FiberState::Active);
-
     if verify_profile {
         let activation = executor
-            .call_service_json(&loader, "loader", "activateEnvironment")
+            .call_service_json(&loader, "loader", "activateEnvironment", Vec::new())
             .await
             .expect("T072 stage profile: publish profile context before managed load");
         assert_eq!(activation["activated"], json!(["profileContext"]));
@@ -1171,7 +1173,6 @@ pub async fn run_unchanged_web_profile() {
         idle_wakes,
         "command-idle Node runtime must wait on readiness rather than poll"
     );
-
     let before = owned_loopback_listeners();
     let mut admitted = Vec::<(String, FiberHandle)>::new();
     let mut profile_mount = None;
@@ -1181,7 +1182,7 @@ pub async fn run_unchanged_web_profile() {
     let mut stage_restart = None;
     if verify_managed {
         let effective_disabled = executor
-            .call_service_json(&loader, "loader", "effectiveDisabled")
+            .call_service_json(&loader, "loader", "effectiveDisabled", Vec::new())
             .await
             .expect("managed Loader evaluates row disabled state in its own Context");
         let effective_disabled =
@@ -1269,7 +1270,7 @@ pub async fn run_unchanged_web_profile() {
                 "T121 standard preset must finish its official async-generator init Effect",
             );
             let preset = executor
-                .call_service_json_with_args(
+                .call_service_json(
                     &loader,
                     "agentPresets",
                     "readDocument",
@@ -1283,7 +1284,6 @@ pub async fn run_unchanged_web_profile() {
                     .as_str()
                     .is_some_and(|value| !value.is_empty())
             );
-
             shutdown_graph(&root, &executor, Some(load), None, loader.id()).await;
             assert_eq!(owned_loopback_listeners(), before);
             return;
@@ -1353,7 +1353,7 @@ pub async fn run_unchanged_web_profile() {
             assert_eq!(mock.state(), FiberState::Active);
             admitted.push(("t074-mock-model".to_owned(), mock));
             let preset = executor
-                .call_service_json_with_args(
+                .call_service_json(
                     &loader,
                     "agentPresets",
                     "readDocument",
@@ -1478,7 +1478,7 @@ pub async fn run_unchanged_web_profile() {
 
     if verify_sessions {
         let preset = executor
-            .call_service_json_with_args(
+            .call_service_json(
                 &loader,
                 "agentPresets",
                 "readDocument",
@@ -1561,7 +1561,7 @@ pub async fn run_unchanged_web_profile() {
         "T068 stage trust-refusal: original Host/Origin fence must reject cross-site WebSocket"
     );
     let graph = executor
-        .call_service_json(&cmdline, "clientModules", "graph")
+        .call_service_json(&cmdline, "clientModules", "graph", Vec::new())
         .await
         .unwrap();
     if !verify_profile {
@@ -1596,7 +1596,6 @@ pub async fn run_unchanged_web_profile() {
         .as_str()
         .expect("application batch URL")
         .trim_start_matches('/');
-
     let first = request(port, "GET", batch_path);
     let (headers, body) = response_parts(&first);
     let headers = String::from_utf8_lossy(headers);
@@ -1622,7 +1621,6 @@ pub async fn run_unchanged_web_profile() {
     let (head_headers, head_body) = response_parts(&head);
     assert!(String::from_utf8_lossy(head_headers).starts_with("HTTP/1.1 200"));
     assert!(head_body.is_empty());
-
     for batch in graph["batches"].as_array().unwrap() {
         let path = batch["url"].as_str().unwrap().trim_start_matches('/');
         let response = request(port, "GET", path);
@@ -1757,7 +1755,7 @@ setInterval(() => {}, 1000);"#)
         tokio::spawn(async move {
             while !load_stop.load(Ordering::Acquire) {
                 let graph = load_executor
-                    .call_service_json(&load_caller, "clientModules", "graph")
+                    .call_service_json(&load_caller, "clientModules", "graph", Vec::new())
                     .await
                     .expect("sustained actor command must complete");
                 assert!(graph["rev"].is_string());
@@ -1861,7 +1859,7 @@ setInterval(() => {}, 1000);"#)
     } else {
         let post_mutation_graph = tokio::time::timeout(
             Duration::from_secs(10),
-            executor.call_service_json(&cmdline, "clientModules", "graph"),
+            executor.call_service_json(&cmdline, "clientModules", "graph", Vec::new()),
         )
         .await
         .expect("managed mutation must leave the actor command stream responsive")
@@ -1897,8 +1895,7 @@ setInterval(() => {}, 1000);"#)
             managed.take(),
             profile_mount.clone(),
             loader.id(),
-            listener_inode,
-            port,
+            (listener_inode, port),
             Some(stage),
         )
         .await;
@@ -2281,7 +2278,7 @@ setInterval(() => {}, 1000);"#)
                 "managed declaration follows the official Entry update"
             );
             let update_probe = executor
-                .call_service_json(&loader, "t072UpdateProbe", "snapshot")
+                .call_service_json(&loader, "t072UpdateProbe", "snapshot", Vec::new())
                 .await
                 .expect("T072 plugin-owned update probe");
             assert_eq!(update_probe["id"], "ui-theme");
@@ -2465,8 +2462,7 @@ setInterval(() => {}, 1000);"#)
         managed,
         profile_mount,
         loader.id(),
-        listener_inode,
-        port,
+        (listener_inode, port),
         stage_composition,
     )
     .await;

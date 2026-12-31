@@ -10,7 +10,7 @@ use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, OnceLock};
+use std::sync::{Arc, Barrier, Once};
 use std::task::{Context as TaskContext, Poll};
 
 use cordis_core::__internal::{
@@ -28,11 +28,27 @@ use tokio_rt::{Builder as TokioBuilder, Runtime as TokioRuntime, RuntimeFlavor};
 // ============================================================================
 
 fn ensure_shared_unattached_warmed() {
-    static WARM: OnceLock<()> = OnceLock::new();
-    WARM.get_or_init(|| {
-        let handle = shared_execution_handle();
-        assert_eq!(handle.runtime_flavor(), RuntimeFlavor::MultiThread);
-    });
+    static WARM: Once = Once::new();
+    if WARM.is_completed() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _serial_only = harness::FdLeakGuard::capture("shared_unattached_warmup");
+        WARM.call_once(|| {
+            let flavor = std::thread::spawn(|| shared_execution_handle().runtime_flavor())
+                .join()
+                .expect("off-runtime shared_execution_handle warmup");
+            assert_eq!(flavor, RuntimeFlavor::MultiThread);
+        });
+        std::panic::resume_unwind(Box::new(()));
+    }));
+}
+
+fn run_serialized_runtime_test(name: &'static str, body: impl FnOnce()) {
+    ensure_shared_unattached_warmed();
+    let fd_guard = harness::FdLeakGuard::capture(name);
+    body();
+    fd_guard.verify_zero_delta();
 }
 
 fn make_mt_runtime(thread_name: &'static str) -> TokioRuntime {
@@ -246,7 +262,10 @@ const HANDLE_MATRIX_CASES: &[RuntimeHandleMatrixCase] = &[
 
 #[test]
 fn runtime_execution_handle_matrix_filters_current_thread_and_honors_precedence() {
-    run_handle_matrix(HANDLE_MATRIX_CASES);
+    run_serialized_runtime_test(
+        "runtime_execution_handle_matrix_filters_current_thread_and_honors_precedence",
+        || run_handle_matrix(HANDLE_MATRIX_CASES),
+    );
 }
 
 // ============================================================================
@@ -555,27 +574,31 @@ impl Future for PanicOnFirstPoll {
 
 #[test]
 fn caller_driven_poll_unwind_relays_once_without_fallback_transfer() {
-    ensure_shared_unattached_warmed();
-    let rt = make_ct_runtime();
-    let polls = Arc::new(AtomicUsize::new(0));
-    let probe_polls = Arc::clone(&polls);
+    run_serialized_runtime_test(
+        "caller_driven_poll_unwind_relays_once_without_fallback_transfer",
+        || {
+            let rt = make_ct_runtime();
+            let polls = Arc::new(AtomicUsize::new(0));
+            let probe_polls = Arc::clone(&polls);
 
-    let unwind = catch_unwind(AssertUnwindSafe(|| {
-        rt.block_on(async move {
-            caller_driven_completion(PanicOnFirstPoll { polls: probe_polls }).await
-        })
-    }));
-    drop(rt);
+            let unwind = catch_unwind(AssertUnwindSafe(|| {
+                rt.block_on(async move {
+                    caller_driven_completion(PanicOnFirstPoll { polls: probe_polls }).await
+                })
+            }));
+            drop(rt);
 
-    let payload = unwind.expect_err("caller_driven_completion must relay poll panic");
-    assert_eq!(
-        payload.downcast_ref::<&'static str>().copied(),
-        Some("poll unwind must not transfer to fallback runtime")
-    );
-    assert_eq!(
-        polls.load(Ordering::SeqCst),
-        1,
-        "panicking future must never be re-polled on fallback transfer"
+            let payload = unwind.expect_err("caller_driven_completion must relay poll panic");
+            assert_eq!(
+                payload.downcast_ref::<&'static str>().copied(),
+                Some("poll unwind must not transfer to fallback runtime")
+            );
+            assert_eq!(
+                polls.load(Ordering::SeqCst),
+                1,
+                "panicking future must never be re-polled on fallback transfer"
+            );
+        },
     );
 }
 
@@ -623,7 +646,6 @@ impl Plugin for SlowAsyncCleanupPlugin {
 
 cordis_test! {
     async fn cancelled_dispose_survives_root_drop_on_owned_completion_runtime() {
-        ensure_shared_unattached_warmed();
         let (gate, mut control) = boundary("root_drop_completion_survival");
         let finished = Arc::new(AtomicBool::new(false));
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
@@ -673,39 +695,43 @@ cordis_test! {
 
 #[test]
 fn detached_work_transfers_to_fallback_when_origin_multi_thread_runtime_shuts_down() {
-    ensure_shared_unattached_warmed();
-    let origin_rt = make_mt_runtime("ephemeral-origin-mt");
-    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-    let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(1);
+    run_serialized_runtime_test(
+        "detached_work_transfers_to_fallback_when_origin_multi_thread_runtime_shuts_down",
+        || {
+            let origin_rt = make_mt_runtime("ephemeral-origin-mt");
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(1);
 
-    {
-        let _enter = origin_rt.enter();
-        detach_completion(async move {
-            let _ = entered_tx.send(());
-            let _ = release_rx.await;
-            let worker = std::thread::current()
-                .name()
-                .unwrap_or("<unnamed>")
-                .to_owned();
-            let _ = finished_tx.send(worker);
-        });
-    }
+            {
+                let _enter = origin_rt.enter();
+                detach_completion(async move {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.await;
+                    let worker = std::thread::current()
+                        .name()
+                        .unwrap_or("<unnamed>")
+                        .to_owned();
+                    let _ = finished_tx.send(worker);
+                });
+            }
 
-    entered_rx
-        .recv_timeout(std::time::Duration::from_secs(3))
-        .expect("detached task polled to Pending on origin multi-thread runtime");
-    // Shut down the origin multi-thread runtime immediately; DetachedWork::drop
-    // must transfer the pending future onto the completion fallback runtime.
-    drop(origin_rt);
-    let _ = release_tx.send(());
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .expect("detached task polled to Pending on origin multi-thread runtime");
+            // Shut down the origin multi-thread runtime immediately; DetachedWork::drop
+            // must transfer the pending future onto the completion fallback runtime.
+            drop(origin_rt);
+            let _ = release_tx.send(());
 
-    let completion_worker = finished_rx
-        .recv_timeout(std::time::Duration::from_secs(3))
-        .expect("transferred DetachedWork must finish on fallback completion runtime");
-    assert!(
-        completion_worker.starts_with("cordis-completion"),
-        "expected completion on cordis-completion worker, got {completion_worker:?}"
+            let completion_worker = finished_rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .expect("transferred DetachedWork must finish on fallback completion runtime");
+            assert!(
+                completion_worker.starts_with("cordis-completion"),
+                "expected completion on cordis-completion worker, got {completion_worker:?}"
+            );
+        },
     );
 }
 

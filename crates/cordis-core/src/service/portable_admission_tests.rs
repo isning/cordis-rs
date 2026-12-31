@@ -5,6 +5,8 @@ use super::{
 };
 use crate::capability::PortableCapabilityError;
 use crate::context::ForeignContextCapability;
+#[cfg(not(target_family = "wasm"))]
+use crate::test_harness as harness;
 use crate::{Context, Plugin, PreparedChange, PreparedPlugin};
 use parking_lot::Mutex;
 use std::convert::Infallible;
@@ -15,6 +17,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct Captures {
     foreign: Mutex<Vec<ForeignContextCapability>>,
     native: Mutex<Vec<Context>>,
+}
+impl Captures {
+    fn clear(&self) {
+        self.foreign.lock().clear();
+        self.native.lock().clear();
+    }
 }
 
 struct Capture(Arc<Captures>);
@@ -72,7 +80,7 @@ fn portable_test_contract(name: &str) -> PortableContract {
     PortableContract::new("cordis.test", "domain", name, "1.0.0", [41; 32]).unwrap()
 }
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn execution_domain_binding_is_shared_by_every_capture_of_one_generation() {
     let root = Context::new();
     let captures = Arc::new(Mutex::new(Vec::new()));
@@ -115,9 +123,11 @@ async fn execution_domain_binding_is_shared_by_every_capture_of_one_generation()
             .await,
         Err(PortableServiceError::ExecutionDomainReentryUnsupported { .. })
     ));
+    captures.lock().clear(); let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn binding_through_one_capture_becomes_visible_to_all_generation_captures() {
     let root = Context::new();
     let captures = Arc::new(Mutex::new(Vec::new()));
@@ -148,9 +158,11 @@ async fn binding_through_one_capture_becomes_visible_to_all_generation_captures(
         )
         .unwrap();
     assert!(contexts[1].try_portable(&name, &contract).is_ok());
+    captures.lock().clear(); let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn restart_retires_the_old_domain_binding_and_opens_an_unbound_generation() {
     let root = Context::new();
     let captures = Arc::new(Mutex::new(Vec::new()));
@@ -196,9 +208,11 @@ async fn restart_retires_the_old_domain_binding_and_opens_an_unbound_generation(
             portable_endpoint(|packet: ValuePacket| async move { Ok(packet) }),
         )
         .unwrap();
+    captures.lock().clear(); let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+crate::test_harness::cordis_test! {
 async fn era_replacement_and_portable_admission_share_gate_then_journal_order() {
     let root = Context::new();
     let captures = Arc::new(Captures::default());
@@ -275,9 +289,11 @@ async fn era_replacement_and_portable_admission_share_gate_then_journal_order() 
     ));
     successor.dispose().await.unwrap();
     consumer.dispose().await.unwrap();
+    captures.clear(); let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+crate::test_harness::cordis_test! {
 async fn consumer_close_between_validation_and_provider_admission_refuses_callback() {
     let root = Context::new();
     let captures = Arc::new(Captures::default());
@@ -342,9 +358,11 @@ async fn consumer_close_between_validation_and_provider_admission_refuses_callba
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     provider.dispose().await.unwrap();
+    captures.clear(); let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+crate::test_harness::cordis_test! {
 async fn portable_admission_and_native_set_share_gate_then_store_order() {
     let root = Context::new();
     let captures = Arc::new(Captures::default());
@@ -412,9 +430,11 @@ async fn portable_admission_and_native_set_share_gate_then_store_order() {
         .unwrap();
     provider.dispose().await.unwrap();
     consumer.dispose().await.unwrap();
+    captures.clear(); let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+crate::test_harness::cordis_test! {
 async fn portable_admission_and_native_remove_share_gate_then_store_order() {
     let root = Context::new();
     let captures = Arc::new(Captures::default());
@@ -484,9 +504,11 @@ async fn portable_admission_and_native_remove_share_gate_then_store_order() {
         .unwrap();
     provider.dispose().await.unwrap();
     consumer.dispose().await.unwrap();
+    captures.clear(); let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+crate::test_harness::cordis_test! {
 async fn successful_invocation_joins_callback_task_before_releasing_occurrence() {
     let root = Context::new();
     let captures = Arc::new(Captures::default());
@@ -537,9 +559,11 @@ async fn successful_invocation_joins_callback_task_before_releasing_occurrence()
 
     provider.dispose().await.unwrap();
     consumer.dispose().await.unwrap();
+    captures.clear(); let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+crate::test_harness::cordis_test! {
 async fn t105_provider_drift_preserves_accepted_settlement() {
     let root = Context::new();
     let captures = Arc::new(Captures::default());
@@ -677,9 +701,11 @@ async fn t105_provider_drift_preserves_accepted_settlement() {
     println!(
         "operation=settlement old=105 replacement=205 stale=StaleOccurrence cleanup=1 services=0 ordinary_fibers=0"
     );
+    captures.clear(); let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+crate::test_harness::cordis_test! {
 async fn cancelled_invoker_cannot_abandon_claimed_callback_cleanup() {
     let root = Context::new();
     let captures = Arc::new(Captures::default());
@@ -742,9 +768,11 @@ async fn cancelled_invoker_cannot_abandon_claimed_callback_cleanup() {
         .unwrap()
         .unwrap();
     consumer.dispose().await.unwrap();
+    captures.clear(); let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn cancelling_pending_invocation_keeps_callback_owned_by_provider() {
     let root = Context::new();
     let captures = Arc::new(Captures::default());
@@ -808,9 +836,11 @@ async fn cancelling_pending_invocation_keeps_callback_owned_by_provider() {
         .unwrap();
     assert!(wait_retired.await.is_err());
     consumer.dispose().await.unwrap();
+    captures.clear(); let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn callback_panic_is_reported_as_provider_panic_not_staleness() {
     let root = Context::new();
     let captures = Arc::new(Captures::default());
@@ -851,9 +881,11 @@ async fn callback_panic_is_reported_as_provider_panic_not_staleness() {
     ));
     provider.dispose().await.unwrap();
     consumer.dispose().await.unwrap();
+    captures.clear(); let _ = root.dispose_fiber_graph_with_outcomes().await;
+}
 }
 
-#[tokio::test]
+crate::test_harness::cordis_test! {
 async fn retirement_joins_the_provider_claimed_effect_return() {
     let root = Context::new();
     let cleanup = crate::effect::normalized_async_cleanup(|| async {});
@@ -891,4 +923,5 @@ async fn retirement_joins_the_provider_claimed_effect_return() {
     );
     assert!(provider.await.unwrap().is_none());
     retirement.await;
+}
 }

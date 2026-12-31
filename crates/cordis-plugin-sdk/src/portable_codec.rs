@@ -2,8 +2,6 @@
 //! single-pass bounded decoding (`BoundaryLimits`), and async-only
 //! [`PortableTransport`].
 
-use std::io::Read;
-
 pub use cordis_plugin_abi::bytes::{
     ABI_BYTES_ALIGN, AbiBytes, AbiBytesWriter, AbiStr, ArchivedView,
 };
@@ -275,28 +273,72 @@ where
         self.inner.expecting(formatter)
     }
 
-    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> { self.inner.visit_bool(v) }
-    fn visit_i8<E: serde::de::Error>(self, v: i8) -> Result<Self::Value, E> { self.inner.visit_i8(v) }
-    fn visit_i16<E: serde::de::Error>(self, v: i16) -> Result<Self::Value, E> { self.inner.visit_i16(v) }
-    fn visit_i32<E: serde::de::Error>(self, v: i32) -> Result<Self::Value, E> { self.inner.visit_i32(v) }
-    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> { self.inner.visit_i64(v) }
-    fn visit_i128<E: serde::de::Error>(self, v: i128) -> Result<Self::Value, E> { self.inner.visit_i128(v) }
-    fn visit_u8<E: serde::de::Error>(self, v: u8) -> Result<Self::Value, E> { self.inner.visit_u8(v) }
-    fn visit_u16<E: serde::de::Error>(self, v: u16) -> Result<Self::Value, E> { self.inner.visit_u16(v) }
-    fn visit_u32<E: serde::de::Error>(self, v: u32) -> Result<Self::Value, E> { self.inner.visit_u32(v) }
-    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> { self.inner.visit_u64(v) }
-    fn visit_u128<E: serde::de::Error>(self, v: u128) -> Result<Self::Value, E> { self.inner.visit_u128(v) }
-    fn visit_f32<E: serde::de::Error>(self, v: f32) -> Result<Self::Value, E> { self.inner.visit_f32(v) }
-    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> { self.inner.visit_f64(v) }
-    fn visit_char<E: serde::de::Error>(self, v: char) -> Result<Self::Value, E> { self.inner.visit_char(v) }
-    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> { self.inner.visit_str(v) }
-    fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> { self.inner.visit_borrowed_str(v) }
-    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> { self.inner.visit_string(v) }
-    fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> { self.inner.visit_bytes(v) }
-    fn visit_borrowed_bytes<E: serde::de::Error>(self, v: &'de [u8]) -> Result<Self::Value, E> { self.inner.visit_borrowed_bytes(v) }
-    fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> { self.inner.visit_byte_buf(v) }
-    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { self.inner.visit_none() }
-    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { self.inner.visit_unit() }
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        self.inner.visit_bool(v)
+    }
+    fn visit_i8<E: serde::de::Error>(self, v: i8) -> Result<Self::Value, E> {
+        self.inner.visit_i8(v)
+    }
+    fn visit_i16<E: serde::de::Error>(self, v: i16) -> Result<Self::Value, E> {
+        self.inner.visit_i16(v)
+    }
+    fn visit_i32<E: serde::de::Error>(self, v: i32) -> Result<Self::Value, E> {
+        self.inner.visit_i32(v)
+    }
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        self.inner.visit_i64(v)
+    }
+    fn visit_i128<E: serde::de::Error>(self, v: i128) -> Result<Self::Value, E> {
+        self.inner.visit_i128(v)
+    }
+    fn visit_u8<E: serde::de::Error>(self, v: u8) -> Result<Self::Value, E> {
+        self.inner.visit_u8(v)
+    }
+    fn visit_u16<E: serde::de::Error>(self, v: u16) -> Result<Self::Value, E> {
+        self.inner.visit_u16(v)
+    }
+    fn visit_u32<E: serde::de::Error>(self, v: u32) -> Result<Self::Value, E> {
+        self.inner.visit_u32(v)
+    }
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        self.inner.visit_u64(v)
+    }
+    fn visit_u128<E: serde::de::Error>(self, v: u128) -> Result<Self::Value, E> {
+        self.inner.visit_u128(v)
+    }
+    fn visit_f32<E: serde::de::Error>(self, v: f32) -> Result<Self::Value, E> {
+        self.inner.visit_f32(v)
+    }
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        self.inner.visit_f64(v)
+    }
+    fn visit_char<E: serde::de::Error>(self, v: char) -> Result<Self::Value, E> {
+        self.inner.visit_char(v)
+    }
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        self.inner.visit_str(v)
+    }
+    fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+        self.inner.visit_borrowed_str(v)
+    }
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        self.inner.visit_string(v)
+    }
+    fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+        self.inner.visit_bytes(v)
+    }
+    fn visit_borrowed_bytes<E: serde::de::Error>(self, v: &'de [u8]) -> Result<Self::Value, E> {
+        self.inner.visit_borrowed_bytes(v)
+    }
+    fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+        self.inner.visit_byte_buf(v)
+    }
+    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        self.inner.visit_none()
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        self.inner.visit_unit()
+    }
 
     fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
@@ -355,83 +397,285 @@ where
 {
     type Error = D::Error;
 
-    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        let next = self.remaining.checked_sub(1).ok_or_else(|| {
-            serde::de::Error::custom("nesting depth limit exceeded")
-        })?;
-        self.inner.deserialize_any(DepthLimitedVisitor { inner: visitor, remaining: next })
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let next = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| serde::de::Error::custom("nesting depth limit exceeded"))?;
+        self.inner.deserialize_any(DepthLimitedVisitor {
+            inner: visitor,
+            remaining: next,
+        })
     }
-    fn deserialize_bool<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_bool(visitor) }
-    fn deserialize_i8<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_i8(visitor) }
-    fn deserialize_i16<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_i16(visitor) }
-    fn deserialize_i32<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_i32(visitor) }
-    fn deserialize_i64<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_i64(visitor) }
-    fn deserialize_i128<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_i128(visitor) }
-    fn deserialize_u8<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_u8(visitor) }
-    fn deserialize_u16<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_u16(visitor) }
-    fn deserialize_u32<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_u32(visitor) }
-    fn deserialize_u64<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_u64(visitor) }
-    fn deserialize_u128<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_u128(visitor) }
-    fn deserialize_f32<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_f32(visitor) }
-    fn deserialize_f64<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_f64(visitor) }
-    fn deserialize_char<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_char(visitor) }
-    fn deserialize_str<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_str(visitor) }
-    fn deserialize_string<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_string(visitor) }
-    fn deserialize_bytes<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_bytes(visitor) }
-    fn deserialize_byte_buf<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_byte_buf(visitor) }
-    fn deserialize_unit<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_unit(visitor) }
-    fn deserialize_unit_struct<V: serde::de::Visitor<'de>>(self, name: &'static str, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_unit_struct(name, visitor) }
-    fn deserialize_identifier<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_identifier(visitor) }
-    fn deserialize_ignored_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> { self.inner.deserialize_ignored_any(visitor) }
-    fn is_human_readable(&self) -> bool { self.inner.is_human_readable() }
+    fn deserialize_bool<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_bool(visitor)
+    }
+    fn deserialize_i8<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_i8(visitor)
+    }
+    fn deserialize_i16<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_i16(visitor)
+    }
+    fn deserialize_i32<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_i32(visitor)
+    }
+    fn deserialize_i64<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_i64(visitor)
+    }
+    fn deserialize_i128<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_i128(visitor)
+    }
+    fn deserialize_u8<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_u8(visitor)
+    }
+    fn deserialize_u16<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_u16(visitor)
+    }
+    fn deserialize_u32<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_u32(visitor)
+    }
+    fn deserialize_u64<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_u64(visitor)
+    }
+    fn deserialize_u128<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_u128(visitor)
+    }
+    fn deserialize_f32<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_f32(visitor)
+    }
+    fn deserialize_f64<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_f64(visitor)
+    }
+    fn deserialize_char<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_char(visitor)
+    }
+    fn deserialize_str<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_str(visitor)
+    }
+    fn deserialize_string<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_string(visitor)
+    }
+    fn deserialize_bytes<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_bytes(visitor)
+    }
+    fn deserialize_byte_buf<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_byte_buf(visitor)
+    }
+    fn deserialize_unit<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_unit(visitor)
+    }
+    fn deserialize_unit_struct<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_unit_struct(name, visitor)
+    }
+    fn deserialize_identifier<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_identifier(visitor)
+    }
+    fn deserialize_ignored_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.inner.deserialize_ignored_any(visitor)
+    }
+    fn is_human_readable(&self) -> bool {
+        self.inner.is_human_readable()
+    }
 
-    fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        let next = self.remaining.checked_sub(1).ok_or_else(|| {
-            serde::de::Error::custom("nesting depth limit exceeded")
-        })?;
-        self.inner.deserialize_option(DepthLimitedVisitor { inner: visitor, remaining: next })
+    fn deserialize_option<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let next = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| serde::de::Error::custom("nesting depth limit exceeded"))?;
+        self.inner.deserialize_option(DepthLimitedVisitor {
+            inner: visitor,
+            remaining: next,
+        })
     }
-    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(self, name: &'static str, visitor: V) -> Result<V::Value, Self::Error> {
-        let next = self.remaining.checked_sub(1).ok_or_else(|| {
-            serde::de::Error::custom("nesting depth limit exceeded")
-        })?;
-        self.inner.deserialize_newtype_struct(name, DepthLimitedVisitor { inner: visitor, remaining: next })
+    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let next = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| serde::de::Error::custom("nesting depth limit exceeded"))?;
+        self.inner.deserialize_newtype_struct(
+            name,
+            DepthLimitedVisitor {
+                inner: visitor,
+                remaining: next,
+            },
+        )
     }
-    fn deserialize_seq<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        let next = self.remaining.checked_sub(1).ok_or_else(|| {
-            serde::de::Error::custom("nesting depth limit exceeded")
-        })?;
-        self.inner.deserialize_seq(DepthLimitedVisitor { inner: visitor, remaining: next })
+    fn deserialize_seq<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let next = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| serde::de::Error::custom("nesting depth limit exceeded"))?;
+        self.inner.deserialize_seq(DepthLimitedVisitor {
+            inner: visitor,
+            remaining: next,
+        })
     }
-    fn deserialize_tuple<V: serde::de::Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, Self::Error> {
-        let next = self.remaining.checked_sub(1).ok_or_else(|| {
-            serde::de::Error::custom("nesting depth limit exceeded")
-        })?;
-        self.inner.deserialize_tuple(len, DepthLimitedVisitor { inner: visitor, remaining: next })
+    fn deserialize_tuple<V: serde::de::Visitor<'de>>(
+        self,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let next = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| serde::de::Error::custom("nesting depth limit exceeded"))?;
+        self.inner.deserialize_tuple(
+            len,
+            DepthLimitedVisitor {
+                inner: visitor,
+                remaining: next,
+            },
+        )
     }
-    fn deserialize_tuple_struct<V: serde::de::Visitor<'de>>(self, name: &'static str, len: usize, visitor: V) -> Result<V::Value, Self::Error> {
-        let next = self.remaining.checked_sub(1).ok_or_else(|| {
-            serde::de::Error::custom("nesting depth limit exceeded")
-        })?;
-        self.inner.deserialize_tuple_struct(name, len, DepthLimitedVisitor { inner: visitor, remaining: next })
+    fn deserialize_tuple_struct<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let next = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| serde::de::Error::custom("nesting depth limit exceeded"))?;
+        self.inner.deserialize_tuple_struct(
+            name,
+            len,
+            DepthLimitedVisitor {
+                inner: visitor,
+                remaining: next,
+            },
+        )
     }
-    fn deserialize_map<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        let next = self.remaining.checked_sub(1).ok_or_else(|| {
-            serde::de::Error::custom("nesting depth limit exceeded")
-        })?;
-        self.inner.deserialize_map(DepthLimitedVisitor { inner: visitor, remaining: next })
+    fn deserialize_map<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let next = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| serde::de::Error::custom("nesting depth limit exceeded"))?;
+        self.inner.deserialize_map(DepthLimitedVisitor {
+            inner: visitor,
+            remaining: next,
+        })
     }
-    fn deserialize_struct<V: serde::de::Visitor<'de>>(self, name: &'static str, fields: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
-        let next = self.remaining.checked_sub(1).ok_or_else(|| {
-            serde::de::Error::custom("nesting depth limit exceeded")
-        })?;
-        self.inner.deserialize_struct(name, fields, DepthLimitedVisitor { inner: visitor, remaining: next })
+    fn deserialize_struct<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let next = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| serde::de::Error::custom("nesting depth limit exceeded"))?;
+        self.inner.deserialize_struct(
+            name,
+            fields,
+            DepthLimitedVisitor {
+                inner: visitor,
+                remaining: next,
+            },
+        )
     }
-    fn deserialize_enum<V: serde::de::Visitor<'de>>(self, name: &'static str, variants: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
-        let next = self.remaining.checked_sub(1).ok_or_else(|| {
-            serde::de::Error::custom("nesting depth limit exceeded")
-        })?;
-        self.inner.deserialize_enum(name, variants, DepthLimitedVisitor { inner: visitor, remaining: next })
+    fn deserialize_enum<V: serde::de::Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        let next = self
+            .remaining
+            .checked_sub(1)
+            .ok_or_else(|| serde::de::Error::custom("nesting depth limit exceeded"))?;
+        self.inner.deserialize_enum(
+            name,
+            variants,
+            DepthLimitedVisitor {
+                inner: visitor,
+                remaining: next,
+            },
+        )
     }
 }
 
@@ -444,53 +688,88 @@ where
     T: Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
 {
     let limits = BoundaryLimits::DEFAULT;
+    struct BoundedPostcardFlavor {
+        writer: AbiBytesWriter,
+    }
+    impl postcard::ser_flavors::Flavor for BoundedPostcardFlavor {
+        type Output = AbiBytes;
+        fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+            self.writer
+                .try_write_bytes(data)
+                .map_err(|_| postcard::Error::SerializeBufferFull)
+        }
+        fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+            self.writer
+                .try_write_bytes(&[data])
+                .map_err(|_| postcard::Error::SerializeBufferFull)
+        }
+        fn finalize(self) -> postcard::Result<Self::Output> {
+            Ok(self.writer.finish())
+        }
+    }
+
     let bytes = match codec {
         WireCodec::Rkyv => {
-            let writer =
-                rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(value, AbiBytesWriter::with_capacity(256))
-                    .map_err(|e| {
-                        PluginError::with_status(
-                            AbiStatusCode::InvalidArg,
-                            format!("rkyv encode failed: {e}"),
-                        )
-                    })?;
+            let writer = rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(
+                value,
+                AbiBytesWriter::with_capacity_and_limit(256, limits.max_payload_bytes),
+            )
+            .map_err(|e| {
+                let msg = e.to_string();
+                let status = if msg.contains("exceeds limit") || msg.contains("overflowed usize") {
+                    AbiStatusCode::QuotaExceeded
+                } else {
+                    AbiStatusCode::InvalidArg
+                };
+                PluginError::with_status(status, format!("rkyv encode failed: {msg}"))
+            })?;
             writer.finish()
         }
         WireCodec::Cbor => {
-            let mut writer = AbiBytesWriter::with_capacity(128);
-            ciborium::ser::into_writer(value, &mut writer).map_err(|e| {
-                PluginError::with_status(AbiStatusCode::InvalidArg, format!("CBOR encode failed: {e}"))
-            })?;
+            let mut writer = AbiBytesWriter::with_capacity_and_limit(128, limits.max_payload_bytes);
+            if let Err(e) = ciborium::ser::into_writer(value, &mut writer) {
+                let status = if writer.limit_exceeded() {
+                    AbiStatusCode::QuotaExceeded
+                } else {
+                    AbiStatusCode::InvalidArg
+                };
+                return Err(PluginError::with_status(
+                    status,
+                    format!("CBOR encode failed: {e}"),
+                ));
+            }
             writer.finish()
         }
         WireCodec::Json => {
-            let mut writer = AbiBytesWriter::with_capacity(128);
-            serde_json::to_writer(&mut writer, value).map_err(|e| {
-                PluginError::with_status(AbiStatusCode::InvalidArg, format!("JSON encode failed: {e}"))
-            })?;
+            let mut writer = AbiBytesWriter::with_capacity_and_limit(128, limits.max_payload_bytes);
+            if let Err(e) = serde_json::to_writer(&mut writer, value) {
+                let status = if writer.limit_exceeded() {
+                    AbiStatusCode::QuotaExceeded
+                } else {
+                    AbiStatusCode::InvalidArg
+                };
+                return Err(PluginError::with_status(
+                    status,
+                    format!("JSON encode failed: {e}"),
+                ));
+            }
             writer.finish()
         }
-        WireCodec::Postcard => {
-            let buf = postcard::to_allocvec(value).map_err(|e| {
-                PluginError::with_status(
-                    AbiStatusCode::InvalidArg,
-                    format!("postcard encode failed: {e}"),
-                )
-            })?;
-            AbiBytes::from_vec(buf)
-        }
+        WireCodec::Postcard => postcard::serialize_with_flavor(
+            value,
+            BoundedPostcardFlavor {
+                writer: AbiBytesWriter::with_capacity_and_limit(128, limits.max_payload_bytes),
+            },
+        )
+        .map_err(|e| {
+            let status = if matches!(e, postcard::Error::SerializeBufferFull) {
+                AbiStatusCode::QuotaExceeded
+            } else {
+                AbiStatusCode::InvalidArg
+            };
+            PluginError::with_status(status, format!("postcard encode failed: {e}"))
+        })?,
     };
-
-    if bytes.len() > limits.max_payload_bytes {
-        return Err(PluginError::with_status(
-            AbiStatusCode::QuotaExceeded,
-            format!(
-                "encoded payload size {} exceeds limit {}",
-                bytes.len(),
-                limits.max_payload_bytes
-            ),
-        ));
-    }
     Ok(bytes)
 }
 
@@ -499,9 +778,8 @@ where
 pub fn decode_portable<T>(codec: WireCodec, bytes: &AbiBytes) -> PluginResult<T>
 where
     T: for<'de> Deserialize<'de> + Archive,
-    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
-            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
-        > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
+        + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
     let limits = BoundaryLimits::DEFAULT;
     let slice = bytes.as_slice();
@@ -532,34 +810,68 @@ where
             })
         }
         WireCodec::Cbor => {
-            let mut limited = slice.take(limits.max_payload_bytes as u64);
-            ciborium::de::from_reader_with_recursion_limit(
-                &mut limited,
+            let mut cursor = std::io::Cursor::new(slice);
+            let value = ciborium::de::from_reader_with_recursion_limit(
+                &mut cursor,
                 limits.max_nesting_depth,
             )
             .map_err(|e| {
-                PluginError::with_status(AbiStatusCode::InvalidArg, format!("CBOR decode failed: {e}"))
-            })
+                PluginError::with_status(
+                    AbiStatusCode::InvalidArg,
+                    format!("CBOR decode failed: {e}"),
+                )
+            })?;
+            if (cursor.position() as usize) != slice.len() {
+                return Err(PluginError::with_status(
+                    AbiStatusCode::InvalidArg,
+                    format!(
+                        "CBOR decode failed: {} unconsumed trailing bytes",
+                        slice.len().saturating_sub(cursor.position() as usize)
+                    ),
+                ));
+            }
+            Ok(value)
         }
         WireCodec::Json => {
             validate_json_nesting_depth(slice, limits.max_nesting_depth)?;
             serde_json::from_slice(slice).map_err(|e| {
-                PluginError::with_status(AbiStatusCode::InvalidArg, format!("JSON decode failed: {e}"))
+                PluginError::with_status(
+                    AbiStatusCode::InvalidArg,
+                    format!("JSON decode failed: {e}"),
+                )
             })
         }
         WireCodec::Postcard => {
             let mut de = postcard::Deserializer::from_bytes(slice);
-            T::deserialize(DepthLimitedDeserializer::new(&mut de, limits.max_nesting_depth))
-                .map_err(|e| {
-                    PluginError::with_status(
-                        AbiStatusCode::InvalidArg,
-                        format!("postcard decode failed: {e}"),
-                    )
-                })
+            let value = T::deserialize(DepthLimitedDeserializer::new(
+                &mut de,
+                limits.max_nesting_depth,
+            ))
+            .map_err(|e| {
+                PluginError::with_status(
+                    AbiStatusCode::InvalidArg,
+                    format!("postcard decode failed: {e}"),
+                )
+            })?;
+            let rest = de.finalize().map_err(|e| {
+                PluginError::with_status(
+                    AbiStatusCode::InvalidArg,
+                    format!("postcard finalize failed: {e}"),
+                )
+            })?;
+            if !rest.is_empty() {
+                return Err(PluginError::with_status(
+                    AbiStatusCode::InvalidArg,
+                    format!(
+                        "postcard decode failed: {} unconsumed trailing bytes",
+                        rest.len()
+                    ),
+                ));
+            }
+            Ok(value)
         }
     }
 }
-
 
 /// Decodes a `DeserializeOwned` configuration payload using `codec` under
 /// [`BoundaryLimits::DEFAULT`] size and nesting-depth caps.
@@ -589,9 +901,9 @@ pub(crate) fn decode_serde_config<T: serde::de::DeserializeOwned>(
             })
         }
         WireCodec::Cbor => {
-            let mut limited = slice.take(limits.max_payload_bytes as u64);
-            ciborium::de::from_reader_with_recursion_limit(
-                &mut limited,
+            let mut cursor = std::io::Cursor::new(slice);
+            let value = ciborium::de::from_reader_with_recursion_limit(
+                &mut cursor,
                 limits.max_nesting_depth,
             )
             .map_err(|e| {
@@ -599,17 +911,46 @@ pub(crate) fn decode_serde_config<T: serde::de::DeserializeOwned>(
                     AbiStatusCode::InvalidArg,
                     format!("failed to deserialize CBOR config: {e}"),
                 )
-            })
+            })?;
+            if (cursor.position() as usize) != slice.len() {
+                return Err(PluginError::with_status(
+                    AbiStatusCode::InvalidArg,
+                    format!(
+                        "failed to deserialize CBOR config: {} unconsumed trailing bytes",
+                        slice.len().saturating_sub(cursor.position() as usize)
+                    ),
+                ));
+            }
+            Ok(value)
         }
         WireCodec::Postcard => {
             let mut de = postcard::Deserializer::from_bytes(slice);
-            T::deserialize(DepthLimitedDeserializer::new(&mut de, limits.max_nesting_depth))
-                .map_err(|e| {
-                    PluginError::with_status(
-                        AbiStatusCode::InvalidArg,
-                        format!("failed to deserialize postcard config: {e}"),
-                    )
-                })
+            let value = T::deserialize(DepthLimitedDeserializer::new(
+                &mut de,
+                limits.max_nesting_depth,
+            ))
+            .map_err(|e| {
+                PluginError::with_status(
+                    AbiStatusCode::InvalidArg,
+                    format!("failed to deserialize postcard config: {e}"),
+                )
+            })?;
+            let rest = de.finalize().map_err(|e| {
+                PluginError::with_status(
+                    AbiStatusCode::InvalidArg,
+                    format!("failed to finalize postcard config: {e}"),
+                )
+            })?;
+            if !rest.is_empty() {
+                return Err(PluginError::with_status(
+                    AbiStatusCode::InvalidArg,
+                    format!(
+                        "failed to deserialize postcard config: {} unconsumed trailing bytes",
+                        rest.len()
+                    ),
+                ));
+            }
+            Ok(value)
         }
         WireCodec::Rkyv => Err(PluginError::with_status(
             AbiStatusCode::CodecUnsupported,
@@ -624,9 +965,7 @@ pub fn decode_archived<T>(codec: WireCodec, bytes: &AbiBytes) -> PluginResult<Ar
 where
     T: Archive,
     T::Archived: rkyv::Portable
-        + for<'a> rkyv::bytecheck::CheckBytes<
-            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
-        >,
+        + for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>,
 {
     if codec != WireCodec::Rkyv {
         return Err(PluginError::with_status(
@@ -684,8 +1023,11 @@ pub trait PortableDispatch: Send + Sync + 'static {
 /// Client-side async-only portable service transport (`invoke_sync` removed per AP-65).
 pub trait PortableTransport: Send + Sync + 'static {
     /// Returns the preferred wire codec negotiated with the target service.
-    fn negotiate_codec(&self, service: &str, fingerprint: ContractFingerprint)
-        -> PluginResult<WireCodec>;
+    fn negotiate_codec(
+        &self,
+        service: &str,
+        fingerprint: ContractFingerprint,
+    ) -> PluginResult<WireCodec>;
 
     /// Returns the preferred wire codec negotiated with the target service,
     /// intersecting against the client's `local_codecs` mask.
@@ -737,8 +1079,7 @@ pub trait PortableTransportExt {
         request: &Req,
     ) -> BoxFuture<'static, PluginResult<(WireCodec, AbiBytes)>>
     where
-        Req: Serialize
-            + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>;
+        Req: Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>;
 
     /// Encodes `request` using a codec intersected with `local_codecs` and
     /// invokes `method` asynchronously.
@@ -751,8 +1092,7 @@ pub trait PortableTransportExt {
         request: &Req,
     ) -> BoxFuture<'static, PluginResult<(WireCodec, AbiBytes)>>
     where
-        Req: Serialize
-            + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>;
+        Req: Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>;
 }
 
 impl<T: PortableTransport + ?Sized> PortableTransportExt for T {
@@ -764,8 +1104,7 @@ impl<T: PortableTransport + ?Sized> PortableTransportExt for T {
         request: &Req,
     ) -> BoxFuture<'static, PluginResult<(WireCodec, AbiBytes)>>
     where
-        Req: Serialize
-            + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
+        Req: Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
     {
         self.invoke_async_with_codecs(service, fingerprint, CodecMask::ALL, method, request)
     }
@@ -779,8 +1118,7 @@ impl<T: PortableTransport + ?Sized> PortableTransportExt for T {
         request: &Req,
     ) -> BoxFuture<'static, PluginResult<(WireCodec, AbiBytes)>>
     where
-        Req: Serialize
-            + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
+        Req: Serialize + for<'a> rkyv::Serialize<PortableRkyvSerializer<'a>>,
     {
         let codec = match self.negotiate_codec_with_mask(service, fingerprint, local_codecs) {
             Ok(c) => c,
@@ -793,7 +1131,6 @@ impl<T: PortableTransport + ?Sized> PortableTransportExt for T {
         self.invoke_raw_async(service, fingerprint, codec, method, payload)
     }
 }
-
 
 /// Autoref-specialized return-value encoder used by `#[cordis_service(portable)]`
 /// so both standard serializable types and [`crate::CordisStreamRx<T>`] work
@@ -904,7 +1241,8 @@ impl<T: 'static> PortableReturnDecoder<crate::CordisStreamRx<T>> {
                         "cannot materialize CordisStreamRx without an active Context on PortableTransport",
                     )
                 })?;
-                let rx = <crate::CordisStreamRx<T> as crate::CordisFfiTransfer>::from_abi(handle, ctx)?;
+                let rx =
+                    <crate::CordisStreamRx<T> as crate::CordisFfiTransfer>::from_abi(handle, ctx)?;
                 Ok(WireResult::Ok(rx))
             }
             WireResult::Err(err) => Ok(WireResult::Err(err)),
@@ -926,9 +1264,8 @@ pub trait PortableReturnDecoderFallback<T> {
 impl<T> PortableReturnDecoderFallback<T> for &PortableReturnDecoder<T>
 where
     T: for<'de> Deserialize<'de> + Archive,
-    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<
-            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
-        > + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
+        + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
     fn decode_return(
         &self,
@@ -1134,9 +1471,8 @@ where
 impl<A, T> PortableReturnDecoder<(A, crate::CordisStreamRx<T>)>
 where
     A: for<'de> Deserialize<'de> + Archive,
-    A::Archived: for<'a> rkyv::bytecheck::CheckBytes<
-            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
-        > + rkyv::Deserialize<A, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+    A::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
+        + rkyv::Deserialize<A, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
     T: 'static,
 {
     pub fn decode_return(
@@ -1155,9 +1491,8 @@ where
                         "cannot materialize CordisStreamRx without an active Context on PortableTransport",
                     )
                 })?;
-                let rx = <crate::CordisStreamRx<T> as crate::CordisFfiTransfer>::from_abi(
-                    handle, ctx,
-                )?;
+                let rx =
+                    <crate::CordisStreamRx<T> as crate::CordisFfiTransfer>::from_abi(handle, ctx)?;
                 Ok(WireResult::Ok((meta, rx)))
             }
             WireResult::Err(err) => Ok(WireResult::Err(err)),
@@ -1169,9 +1504,8 @@ impl<T, B> PortableReturnDecoder<(crate::CordisStreamRx<T>, B)>
 where
     T: 'static,
     B: for<'de> Deserialize<'de> + Archive,
-    B::Archived: for<'a> rkyv::bytecheck::CheckBytes<
-            rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>,
-        > + rkyv::Deserialize<B, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+    B::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
+        + rkyv::Deserialize<B, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
     pub fn decode_return(
         &self,
@@ -1189,12 +1523,350 @@ where
                         "cannot materialize CordisStreamRx without an active Context on PortableTransport",
                     )
                 })?;
-                let rx = <crate::CordisStreamRx<T> as crate::CordisFfiTransfer>::from_abi(
-                    handle, ctx,
-                )?;
+                let rx =
+                    <crate::CordisStreamRx<T> as crate::CordisFfiTransfer>::from_abi(handle, ctx)?;
                 Ok(WireResult::Ok((rx, meta)))
             }
             WireResult::Err(err) => Ok(WireResult::Err(err)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct UnitMarker;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct NewtypeId(u32);
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct PairTuple(i16, String);
+
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    enum SampleTag {
+        Alpha,
+        Beta(u16),
+        Gamma { ok: bool },
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RawByteBuf(Vec<u8>);
+
+    impl Serialize for RawByteBuf {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_bytes(&self.0)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for RawByteBuf {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = RawByteBuf;
+                fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    f.write_str("raw byte buffer")
+                }
+                fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    Ok(RawByteBuf(v.to_vec()))
+                }
+                fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                    Ok(RawByteBuf(v))
+                }
+            }
+            deserializer.deserialize_byte_buf(V)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct BorrowedBytes<'a>(&'a [u8]);
+
+    impl Serialize for BorrowedBytes<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_bytes(self.0)
+        }
+    }
+
+    impl<'de: 'a, 'a> Deserialize<'de> for BorrowedBytes<'a> {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = &'de [u8];
+                fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    f.write_str("borrowed byte slice")
+                }
+                fn visit_borrowed_bytes<E: serde::de::Error>(
+                    self,
+                    v: &'de [u8],
+                ) -> Result<Self::Value, E> {
+                    Ok(v)
+                }
+            }
+            deserializer.deserialize_bytes(V).map(BorrowedBytes)
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    struct AllSerdeShapes {
+        b: bool,
+        i_8: i8,
+        i_16: i16,
+        i_32: i32,
+        i_64: i64,
+        i_128: i128,
+        u_8: u8,
+        u_16: u16,
+        u_32: u32,
+        u_64: u64,
+        u_128: u128,
+        f_32: f32,
+        f_64: f64,
+        ch: char,
+        s: String,
+        bytes: RawByteBuf,
+        opt_none: Option<u32>,
+        opt_some: Option<u32>,
+        unit: (),
+        unit_struct: UnitMarker,
+        newtype: NewtypeId,
+        tup: (u8, i32),
+        tup_struct: PairTuple,
+        seq: Vec<u16>,
+        map: BTreeMap<String, i32>,
+        tag_a: SampleTag,
+        tag_b: SampleTag,
+        tag_c: SampleTag,
+    }
+
+    #[derive(
+        Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+    )]
+    struct PortableWireRecord {
+        id: u64,
+        label: String,
+        tags: Vec<u32>,
+    }
+
+    #[test]
+    fn depth_limited_deserializer_covers_all_visitor_primitives_and_enforces_depth_and_trailing_bytes()
+     {
+        let mut map = BTreeMap::new();
+        map.insert("k1".to_owned(), -7);
+        map.insert("k2".to_owned(), 42);
+        let sample = AllSerdeShapes {
+            b: true,
+            i_8: -8,
+            i_16: -1600,
+            i_32: -320_000,
+            i_64: -6_400_000_000,
+            i_128: -128_000_000_000_000_000_000,
+            u_8: 8,
+            u_16: 1600,
+            u_32: 320_000,
+            u_64: 6_400_000_000,
+            u_128: 128_000_000_000_000_000_000,
+            f_32: 1.5,
+            f_64: -2.25,
+            ch: '🦀',
+            s: "cordis-portable".to_owned(),
+            bytes: RawByteBuf(vec![1, 2, 3, 4]),
+            opt_none: None,
+            opt_some: Some(99),
+            unit: (),
+            unit_struct: UnitMarker,
+            newtype: NewtypeId(77),
+            tup: (9, -99),
+            tup_struct: PairTuple(-12, "pair".to_owned()),
+            seq: vec![10, 20, 30],
+            map,
+            tag_a: SampleTag::Alpha,
+            tag_b: SampleTag::Beta(55),
+            tag_c: SampleTag::Gamma { ok: true },
+        };
+
+        // 1. Postcard through `DepthLimitedDeserializer` exercises every typed Visitor method.
+        let pc_bytes = postcard::to_allocvec(&sample).expect("postcard serialize");
+        let mut pc_de = postcard::Deserializer::from_bytes(&pc_bytes);
+        let decoded_pc = AllSerdeShapes::deserialize(DepthLimitedDeserializer::new(&mut pc_de, 64))
+            .expect("postcard depth-limited decode");
+        assert_eq!(decoded_pc, sample);
+
+        // Borrowed `&str` and `&[u8]` plus `IgnoredAny` through `DepthLimitedDeserializer`.
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct BorrowedAndIgnored<'a> {
+            text: &'a str,
+            #[serde(borrow)]
+            raw: BorrowedBytes<'a>,
+            extra: u32,
+        }
+        #[derive(Debug, Deserialize)]
+        struct PartialReader<'a> {
+            text: &'a str,
+            #[serde(borrow)]
+            raw: BorrowedBytes<'a>,
+            extra: u32,
+        }
+        let borrowed_in = BorrowedAndIgnored {
+            text: "zero-copy-str",
+            raw: BorrowedBytes(&[0xAA, 0xBB, 0xCC]),
+            extra: 12345,
+        };
+        let borrowed_pc = postcard::to_allocvec(&borrowed_in).unwrap();
+        let mut b_de = postcard::Deserializer::from_bytes(&borrowed_pc);
+        let partial = PartialReader::deserialize(DepthLimitedDeserializer::new(&mut b_de, 16))
+            .expect("borrowed str/bytes");
+        assert_eq!(partial.extra, 12345);
+        assert_eq!(partial.text, "zero-copy-str");
+        assert_eq!(partial.raw.0, &[0xAA, 0xBB, 0xCC]);
+
+        // 2. `deserialize_any` + `is_human_readable` via JSON Deserializer wrapped in `DepthLimitedDeserializer`.
+        let json_raw = br#"{"flag":true,"num":42,"flt":3.5,"txt":"hi","nil":null,"arr":[1,2],"obj":{"a":"b"}}"#;
+        let mut json_de = serde_json::Deserializer::from_slice(json_raw);
+        let wrapped_json = DepthLimitedDeserializer::new(&mut json_de, 16);
+        assert!(serde::Deserializer::is_human_readable(&wrapped_json));
+        let any_val = serde_json::Value::deserialize(wrapped_json).expect("deserialize_any json");
+        assert_eq!(any_val["obj"]["a"], "b");
+        let mut json_ignore = serde_json::Deserializer::from_slice(json_raw);
+        serde::de::IgnoredAny::deserialize(DepthLimitedDeserializer::new(&mut json_ignore, 16))
+            .expect("ignored_any json");
+
+        // 3. Depth failure fail-closed at remaining == 0.
+        let mut shallow_de = postcard::Deserializer::from_bytes(&pc_bytes);
+        assert!(
+            AllSerdeShapes::deserialize(DepthLimitedDeserializer::new(&mut shallow_de, 1)).is_err()
+        );
+
+        // 4. Four-codec `encode_portable` / `decode_portable` roundtrip + trailing-byte rejection.
+        let rec = PortableWireRecord {
+            id: 9001,
+            label: "quad-codec".to_owned(),
+            tags: vec![1, 3, 5, 7],
+        };
+        for codec in [
+            WireCodec::Rkyv,
+            WireCodec::Cbor,
+            WireCodec::Json,
+            WireCodec::Postcard,
+        ] {
+            let encoded = encode_portable(codec, &rec).expect("encode_portable");
+            let roundtrip: PortableWireRecord =
+                decode_portable(codec, &encoded).expect("decode_portable");
+            assert_eq!(roundtrip, rec);
+        }
+        for strict_codec in [WireCodec::Cbor, WireCodec::Postcard] {
+            let mut raw = encode_portable(strict_codec, &rec)
+                .unwrap()
+                .as_slice()
+                .to_vec();
+            raw.push(0x00);
+            let err = decode_portable::<PortableWireRecord>(strict_codec, &AbiBytes::from_vec(raw))
+                .expect_err("trailing bytes must fail closed");
+            assert_eq!(err.status, AbiStatusCode::InvalidArg as u32);
+        }
+        let deep_json = format!("{}{}", "[".repeat(65), "]".repeat(65));
+        let depth_err = decode_portable::<PortableWireRecord>(
+            WireCodec::Json,
+            &AbiBytes::from_slice(deep_json.as_bytes()),
+        )
+        .expect_err("65-level JSON must fail closed");
+        assert_eq!(depth_err.status, AbiStatusCode::InvalidArg as u32);
+
+        // 5. All primitive `DepthLimitedVisitor` methods via `serde::Deserializer::deserialize_any`.
+        use serde::de::IgnoredAny;
+        use serde::de::value::{
+            BoolDeserializer, BorrowedBytesDeserializer, BorrowedStrDeserializer,
+            BytesDeserializer, CharDeserializer, Error as ValErr, F32Deserializer, F64Deserializer,
+            I8Deserializer, I16Deserializer, I32Deserializer, I64Deserializer, I128Deserializer,
+            StrDeserializer, StringDeserializer, U8Deserializer, U16Deserializer, U32Deserializer,
+            U64Deserializer, U128Deserializer, UnitDeserializer,
+        };
+        macro_rules! assert_any_primitive {
+            ($de:expr) => {
+                assert!(
+                    serde::Deserializer::deserialize_any(
+                        DepthLimitedDeserializer::new($de, 4),
+                        IgnoredAny,
+                    )
+                    .is_ok()
+                );
+            };
+        }
+        assert_any_primitive!(BoolDeserializer::<ValErr>::new(true));
+        assert_any_primitive!(I8Deserializer::<ValErr>::new(-1));
+        assert_any_primitive!(I16Deserializer::<ValErr>::new(-2));
+        assert_any_primitive!(I32Deserializer::<ValErr>::new(-3));
+        assert_any_primitive!(I64Deserializer::<ValErr>::new(-4));
+        assert_any_primitive!(I128Deserializer::<ValErr>::new(-5));
+        assert_any_primitive!(U8Deserializer::<ValErr>::new(1));
+        assert_any_primitive!(U16Deserializer::<ValErr>::new(2));
+        assert_any_primitive!(U32Deserializer::<ValErr>::new(3));
+        assert_any_primitive!(U64Deserializer::<ValErr>::new(4));
+        assert_any_primitive!(U128Deserializer::<ValErr>::new(5));
+        assert_any_primitive!(F32Deserializer::<ValErr>::new(1.5));
+        assert_any_primitive!(F64Deserializer::<ValErr>::new(2.5));
+        assert_any_primitive!(CharDeserializer::<ValErr>::new('z'));
+        assert_any_primitive!(StrDeserializer::<ValErr>::new("s"));
+        assert_any_primitive!(BorrowedStrDeserializer::<ValErr>::new("bs"));
+        assert_any_primitive!(StringDeserializer::<ValErr>::new("owned".into()));
+        assert_any_primitive!(BytesDeserializer::<ValErr>::new(b"xy"));
+        assert_any_primitive!(BorrowedBytesDeserializer::<ValErr>::new(b"bxy"));
+        assert_any_primitive!(UnitDeserializer::<ValErr>::new());
+        // Trigger `expecting` via mismatched type error formatting.
+        let type_err = u32::deserialize(DepthLimitedDeserializer::new(
+            StrDeserializer::<ValErr>::new("not-a-u32"),
+            4,
+        ))
+        .expect_err("string into u32 fails");
+        assert!(!type_err.to_string().is_empty());
+        assert!(decode_serde_config::<PortableWireRecord>(WireCodec::Json, b"{bad-json").is_err());
+        // Verify trailing-byte rejection in `decode_serde_config` for CBOR & Postcard and pre-growth `QuotaExceeded` in `encode_portable`.
+        let valid_rec = PortableWireRecord {
+            id: 7,
+            label: "cfg".into(),
+            tags: vec![1, 2],
+        };
+        for cfg_codec in [WireCodec::Cbor, WireCodec::Postcard] {
+            let mut raw = encode_portable(cfg_codec, &valid_rec).unwrap().to_vec();
+            assert_eq!(
+                decode_serde_config::<PortableWireRecord>(cfg_codec, &raw).unwrap(),
+                valid_rec
+            );
+            raw.extend_from_slice(&[0xFF, 0x00]);
+            let err = decode_serde_config::<PortableWireRecord>(cfg_codec, &raw)
+                .expect_err("trailing config bytes must fail closed");
+            assert_eq!(err.status, AbiStatusCode::InvalidArg as u32);
+        }
+        assert_eq!(
+            decode_serde_config::<PortableWireRecord>(WireCodec::Rkyv, b"")
+                .unwrap_err()
+                .status,
+            AbiStatusCode::CodecUnsupported as u32
+        );
+        #[cfg(not(miri))]
+        {
+            let huge = PortableWireRecord {
+                id: 9,
+                label: "x".repeat(BoundaryLimits::DEFAULT.max_payload_bytes + 64),
+                tags: Vec::new(),
+            };
+            for enc_codec in [
+                WireCodec::Rkyv,
+                WireCodec::Cbor,
+                WireCodec::Json,
+                WireCodec::Postcard,
+            ] {
+                let err = encode_portable(enc_codec, &huge)
+                    .expect_err("oversized encode_portable must fail pre-growth");
+                assert_eq!(err.status, AbiStatusCode::QuotaExceeded as u32);
+            }
+        }
+        #[cfg(miri)]
+        {
+            let mut bounded = AbiBytesWriter::with_capacity_and_limit(16, 128);
+            assert!(bounded.try_write_bytes(&[0xAB; 192]).is_err());
         }
     }
 }

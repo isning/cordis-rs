@@ -24,8 +24,8 @@ pub const MAX_BUNDLE_SCHEMA_VERSION: u32 = BUNDLE_SCHEMA_VERSION;
 /// selection.
 pub const HOST_SUPPORTED_CAPS: &[&str] = &[
     "cordis.abi.v1",
-    "cordis:plugin/host@0.3.0",
-    "cordis:plugin@0.3.0",
+    "cordis:plugin/host@0.4.0",
+    "cordis:plugin@0.4.0",
 ];
 
 pub(crate) const MAX_BUNDLE_MANIFEST_BYTES: u64 = cordis_bundle::MAX_BUNDLE_MANIFEST_BYTES;
@@ -68,9 +68,7 @@ pub enum BundleRoutingError {
         host_triple: String,
     },
     /// Artifact on disk failed SHA-256 integrity verification.
-    #[error(
-        "artifact digest mismatch for `{entry}`: expected `{expected}`, computed `{actual}`"
-    )]
+    #[error("artifact digest mismatch for `{entry}`: expected `{expected}`, computed `{actual}`")]
     DigestMismatch {
         /// Relative artifact path.
         entry: String,
@@ -181,8 +179,12 @@ impl HostBundleManifest {
     /// Opens with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix via `cordis-bundle::safe_fs`,
     /// verifies a regular file, and enforces [`MAX_BUNDLE_MANIFEST_BYTES`].
     pub fn from_file(path: &Path) -> Result<Self, BundleRoutingError> {
-        let bytes = safe_fs::read_regular_file_bounded_nofollow(path, MAX_BUNDLE_MANIFEST_BYTES)
-            .map_err(map_safe_fs_err)?;
+        let bytes = safe_fs::read_regular_file_bounded(
+            path,
+            MAX_BUNDLE_MANIFEST_BYTES,
+            safe_fs::SymlinkPolicy::NoFollow,
+        )
+        .map_err(map_safe_fs_err)?;
         let raw = String::from_utf8(bytes).map_err(|err| BundleRoutingError::Io {
             path: path.to_path_buf(),
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
@@ -363,14 +365,11 @@ impl HostBundleManifest {
 
         let rel_entry = SafeRelPath::parse(&chosen.entry)
             .map_err(|e| BundleRoutingError::Invalid(e.to_string()))?;
-        let canonical_root = fs::canonicalize(bundle_dir).map_err(|source| {
-            BundleRoutingError::Io {
-                path: bundle_dir.to_path_buf(),
-                source,
-            }
-        })?;
-        let (resolved_path, mut file) =
-            safe_fs::open_confined_file(&canonical_root, &rel_entry).map_err(map_safe_fs_err)?;
+        let bundle_confined =
+            safe_fs::ConfinedDir::open_root(bundle_dir).map_err(map_safe_fs_err)?;
+        let (resolved_path, mut file) = bundle_confined
+            .open_file(&rel_entry)
+            .map_err(map_safe_fs_err)?;
         let bytes =
             safe_fs::read_open_file_bounded(&mut file, &resolved_path, MAX_BUNDLE_ARTIFACT_BYTES)
                 .map_err(map_safe_fs_err)?;
@@ -401,7 +400,7 @@ pub fn current_host_triple() -> String {
 
 /// Opens `path` read-only with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` via `cordis-bundle::safe_fs`.
 pub(crate) fn open_regular_file_nofollow(path: &Path) -> std::io::Result<fs::File> {
-    safe_fs::open_regular_file_nofollow(path).map_err(safe_fs_err_to_io)
+    safe_fs::open_regular_file(path, safe_fs::SymlinkPolicy::NoFollow).map_err(safe_fs_err_to_io)
 }
 
 /// Opens `path` with [`open_regular_file_nofollow`], verifies it is a regular file, and reads at
@@ -410,7 +409,8 @@ pub(crate) fn read_regular_file_bounded_nofollow(
     path: &Path,
     max_bytes: u64,
 ) -> std::io::Result<Vec<u8>> {
-    safe_fs::read_regular_file_bounded_nofollow(path, max_bytes).map_err(safe_fs_err_to_io)
+    safe_fs::read_regular_file_bounded(path, max_bytes, safe_fs::SymlinkPolicy::NoFollow)
+        .map_err(safe_fs_err_to_io)
 }
 
 fn safe_fs_err_to_io(err: SafeFsError) -> std::io::Error {

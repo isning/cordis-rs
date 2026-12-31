@@ -68,7 +68,8 @@ impl SnCounters {
 }
 
 /// Per-runtime state shared by every context handle of one runtime.
-pub(crate) struct Root {
+#[doc(hidden)]
+pub struct Root {
     /// Serializes complete-roster terminal reservation with ordinary Fiber
     /// terminal/replacement claims. It is never held across user code or await.
     pub(crate) harness_terminal_gate: parking_lot::Mutex<()>,
@@ -84,7 +85,7 @@ pub(crate) struct Root {
     /// Correctness falls back to Registry-resident Fiber authority.
     pub(crate) deps: crate::deps::DependencyIndex,
     /// Service slots SemanticTargets are reconstructed from.
-    pub(crate) services: ServiceStore,
+    pub(crate) services: Arc<ServiceStore>,
     #[cfg(feature = "experimental-foreign")]
     pub(crate) capabilities: Arc<crate::capability::PortableCapabilityLedger>,
     #[cfg(feature = "internal-api")]
@@ -105,6 +106,13 @@ pub(crate) struct Root {
     /// live for the runtime's lifetime (mirrors upstream's permanently
     /// ACTIVE root fiber, `fiber.ts:200-212`).
     pub(crate) root_fiber: Arc<Fiber>,
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let unrun = std::mem::take(&mut *self.root_fiber.disposables.lock());
+        drop(unrun);
+    }
 }
 
 impl Root {
@@ -183,6 +191,43 @@ pub struct Context {
     /// Ordered intercept position; `None` = no intercepts declared. Matching
     /// Service layers are folded outer-to-inner by `resolve_config`.
     pub(crate) intercept: Option<Arc<InterceptLayer>>,
+}
+
+/// Root-free semantic axes of a [`Context`], stored inside Runtime-owned tables
+/// (`EventStore`, `UpdateStore`, `ObservationHub`) so internal
+/// registrations never form a self-retaining `Arc<Root>` cycle.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ContextAxes {
+    pub(crate) fiber: Arc<Fiber>,
+    pub(crate) isolate: Option<Arc<IsolateLayer>>,
+    pub(crate) scope: Option<Arc<ScopeNode>>,
+    pub(crate) intercept: Option<Arc<InterceptLayer>>,
+}
+
+impl Context {
+    #[inline]
+    pub(crate) fn axes(&self) -> ContextAxes {
+        ContextAxes {
+            fiber: self.fiber.clone(),
+            isolate: self.isolate.clone(),
+            scope: self.scope.clone(),
+            intercept: self.intercept.clone(),
+        }
+    }
+}
+
+impl ContextAxes {
+    #[inline]
+    pub(crate) fn bind(&self, root: &Arc<Root>) -> Context {
+        Context {
+            root: root.clone(),
+            fiber: self.fiber.clone(),
+            isolate: self.isolate.clone(),
+            scope: self.scope.clone(),
+            intercept: self.intercept.clone(),
+        }
+    }
 }
 
 /// Opaque core-owned projection of one foreign Context generation.
@@ -274,6 +319,23 @@ struct ForeignContextState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg(feature = "internal-api")]
 pub struct StaleForeignGeneration;
+
+/// Failure returned when resolving or lazily initializing a Runtime-scoped root
+/// service from a [`ForeignContextCapability`].
+#[doc(hidden)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[cfg(feature = "internal-api")]
+pub enum RootServiceInitError {
+    /// The caller's foreign Fiber generation is no longer active.
+    #[error("foreign handle generation is stale")]
+    StaleGeneration,
+    /// Publishing the newly constructed root service failed with a non-duplicate error.
+    #[error(transparent)]
+    Publish(#[from] crate::service::ServicePublishError),
+    /// Resolving the root service after publication failed.
+    #[error(transparent)]
+    Lookup(#[from] crate::service::ServiceLookupError),
+}
 
 /// Read-only metadata projected from the exact core-owned Fiber generation.
 #[doc(hidden)]
@@ -526,7 +588,10 @@ impl ForeignContextCapability {
         let fiber = self.0.fiber.upgrade().ok_or(StaleForeignGeneration)?;
         fiber
             .commit_generation_operation(&self.0.generation, || {
-                self.0.root.registry.replace_foreign_identity(source, target)
+                self.0
+                    .root
+                    .registry
+                    .replace_foreign_identity(source, target)
             })
             .map_err(|_| StaleForeignGeneration)
     }
@@ -537,11 +602,9 @@ impl ForeignContextCapability {
     pub fn get_or_init_root_service<S: crate::Service>(
         &self,
         init: impl FnOnce() -> Arc<S>,
-    ) -> Result<
-        std::result::Result<Arc<S>, crate::service::ServiceLookupError>,
-        StaleForeignGeneration,
-    > {
-        self.validate()?;
+    ) -> Result<Arc<S>, RootServiceInitError> {
+        self.validate()
+            .map_err(|_| RootServiceInitError::StaleGeneration)?;
         let root_ctx = Context {
             root: self.0.root.clone(),
             fiber: self.0.root.root_fiber.clone(),
@@ -550,22 +613,32 @@ impl ForeignContextCapability {
             intercept: None,
         };
         if let Ok(existing) = root_ctx.try_service::<S>() {
-            return Ok(Ok(existing));
+            return Ok(existing);
         }
         let instance = init();
         // Atomically gate root-service publication on both this capability's
         // exact generation and `root_fiber` under their mutation gates so a
         // concurrent generation close cannot publish from a stale generation.
-        let caller_fiber = self.0.fiber.upgrade().ok_or(StaleForeignGeneration)?;
-        let publish =
-            root_ctx.provide_with_caller_gate(&caller_fiber, &self.0.generation, instance)?;
-        Ok(match publish {
-            Ok(_) => root_ctx.try_service::<S>(),
-            Err(crate::service::ServicePublishError::DuplicatePublication { .. }) => {
-                root_ctx.try_service::<S>()
+        let caller_fiber = self
+            .0
+            .fiber
+            .upgrade()
+            .ok_or(RootServiceInitError::StaleGeneration)?;
+        let publish = root_ctx
+            .provide_with_caller_gate(&caller_fiber, &self.0.generation, instance)
+            .map_err(|_| RootServiceInitError::StaleGeneration)?;
+        match publish {
+            Ok(publication) => {
+                publication.detach_root_lifetime();
+                root_ctx
+                    .try_service::<S>()
+                    .map_err(RootServiceInitError::Lookup)
             }
-            Err(_) => root_ctx.try_service::<S>(),
-        })
+            Err(crate::service::ServicePublishError::DuplicatePublication { .. }) => root_ctx
+                .try_service::<S>()
+                .map_err(RootServiceInitError::Lookup),
+            Err(other) => Err(RootServiceInitError::Publish(other)),
+        }
     }
 
     #[doc(hidden)]
@@ -638,7 +711,8 @@ impl<'a> GenerationContext<'a> {
         E: crate::event::Event,
         L: crate::event::Listener<E>,
     {
-        self.context.on_in_generation::<E, L>(listener, &self.generation)
+        self.context
+            .on_in_generation::<E, L>(listener, &self.generation)
     }
 
     /// Register a wire-only listener through this exact generation and Context axes.
@@ -1061,6 +1135,33 @@ impl<'a> GenerationContext<'a> {
             root_fiber_id: self.capability.0.root.root_fiber.id().clone(),
         }
     }
+
+    /// Returns the opaque non-zero correlation token for this exact generation.
+    pub fn generation_token(&self) -> u64 {
+        self.generation.as_token()
+    }
+
+    /// Captures a read-only [`crate::observation::RuntimeSnapshot`] through this generation.
+    pub fn runtime_snapshot(&self) -> crate::observation::RuntimeSnapshot {
+        self.context.runtime_snapshot()
+    }
+
+    /// Projects the effective [`crate::ServiceRealm`] selected for `name` by this view.
+    #[cfg(feature = "experimental-foreign")]
+    pub fn effective_service_realm(&self, name: &str) -> crate::ServiceRealm {
+        self.context.effective_service_realm(name)
+    }
+
+    /// Registers a runtime observer bound to this exact generation's lifecycle.
+    pub fn observe_runtime<O>(
+        &self,
+        observer: O,
+    ) -> Result<(), crate::effect::EffectRegistrationError>
+    where
+        O: crate::observation::RuntimeObserver,
+    {
+        self.context.observe_runtime(observer)
+    }
 }
 
 impl Context {
@@ -1097,7 +1198,7 @@ impl Context {
     pub fn with_config(config: RootConfig) -> Self {
         let runtime = crate::runtime::RuntimeBinding::new(config.runtime);
         let sn = SnCounters::default();
-        let root_fiber = Fiber::root();
+        let root_fiber = Fiber::root(runtime.clone());
         let root = Arc::new(Root {
             harness_terminal_gate: parking_lot::Mutex::new(()),
             observations: Arc::new(crate::observation::ObservationHub::new(runtime.clone())),
@@ -1106,7 +1207,7 @@ impl Context {
             updates: Arc::new(crate::update::UpdateStore::new()),
             registry: Registry::new(),
             deps: crate::deps::DependencyIndex::new(),
-            services: ServiceStore::new(),
+            services: Arc::new(ServiceStore::new()),
             #[cfg(feature = "experimental-foreign")]
             capabilities: Arc::new(crate::capability::PortableCapabilityLedger::default()),
             #[cfg(feature = "internal-api")]
@@ -1241,10 +1342,7 @@ impl Context {
     /// Project the exact Service realm currently selected for `name` by this Context's isolate axis.
     #[cfg(feature = "experimental-foreign")]
     pub fn effective_service_realm(&self, name: &str) -> crate::ServiceRealm {
-        crate::ServiceRealm::new(
-            self.root.realm_membership.clone(),
-            self.isolate_key(name),
-        )
+        crate::ServiceRealm::new(self.root.realm_membership.clone(), self.isolate_key(name))
     }
 
     /// Derive a Context where the Service literally named `name` resolves to
@@ -1558,6 +1656,8 @@ mod issue26_tests {
     use super::*;
     use crate::fiber::DependencyEdge;
     use crate::registry::PluginKey;
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_harness as harness;
     use crate::{InjectSpec, Plugin, PreparedPlugin, Service};
     use std::convert::Infallible;
     use std::future::Future;
@@ -1621,25 +1721,27 @@ mod issue26_tests {
         assert_eq!(rebuilt[0].id(), fiber.id());
     }
 
-    #[tokio::test]
-    async fn disabled_projection_preserves_service_settlement() {
-        let ctx = Context::new();
-        let applies = Arc::new(AtomicUsize::new(0));
-        let dependent = ctx
-            .spawn(PreparedPlugin::from_input(
-                FallbackDependent(applies.clone()),
-                (),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(dependent.state(), crate::FiberState::Pending);
+    crate::test_harness::cordis_test! {
+        async fn disabled_projection_preserves_service_settlement() {
+            let ctx = Context::new();
+            let applies = Arc::new(AtomicUsize::new(0));
+            let dependent = ctx
+                .spawn(PreparedPlugin::from_input(
+                    FallbackDependent(applies.clone()),
+                    (),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(dependent.state(), crate::FiberState::Pending);
 
-        ctx.root.deps.disable_for_test();
-        let _publication = ctx.provide(Arc::new(FallbackService)).unwrap();
+            ctx.root.deps.disable_for_test();
+            let _publication = ctx.provide(Arc::new(FallbackService)).unwrap();
 
-        assert_eq!(dependent.ready().await.unwrap(), crate::FiberState::Active);
-        assert_eq!(applies.load(Ordering::SeqCst), 1);
+            assert_eq!(dependent.ready().await.unwrap(), crate::FiberState::Active);
+            assert_eq!(applies.load(Ordering::SeqCst), 1);
+            let _ = ctx.dispose_fiber_graph_with_outcomes().await;
     }
+        }
 }
 
 #[cfg(test)]
@@ -1715,5 +1817,129 @@ mod critical_section_tests {
             .unwrap();
         assert_eq!(converted.load(Ordering::SeqCst), 1);
         drop(mapped);
+    }
+
+    #[test]
+    fn root_drop_breaks_root_fiber_disposables_self_cycle() {
+        let canary = Arc::new(());
+        let weak_canary = Arc::downgrade(&canary);
+        let weak_root_fiber = {
+            let ctx = Context::new();
+            let root_fiber = ctx.root.root_fiber.clone();
+            let weak_fiber = Arc::downgrade(&root_fiber);
+            let _reg = ctx
+                .effect_sync(move || {
+                    let _keep_cycle = &root_fiber;
+                    let _keep_canary = &canary;
+                })
+                .expect("root effect_sync admits on live root fiber");
+            weak_fiber
+        };
+        assert!(
+            weak_canary.upgrade().is_none(),
+            "Root::drop must clear root_fiber.disposables to release captured closures"
+        );
+        assert!(
+            weak_root_fiber.upgrade().is_none(),
+            "Root::drop must break root_fiber -> disposables -> Arc<Fiber> retention cycle"
+        );
+    }
+
+    #[cfg(feature = "internal-api")]
+    use crate::test_harness as harness;
+
+    #[cfg(feature = "internal-api")]
+    harness::cordis_test! {
+        async fn generation_context_token_and_runtime_observer_track_exact_generation() {
+            struct TokenObsSvc;
+            impl crate::Service for TokenObsSvc {
+                const NAME: &'static str = "cordis.core.test.gen_token_obs";
+            }
+
+            struct CaptureCap(Arc<parking_lot::Mutex<Option<crate::__internal::ForeignContextCapability>>>);
+            impl crate::Plugin for CaptureCap {
+                type Config = ();
+                type Input = ();
+                type PrepareError = std::convert::Infallible;
+                type ApplyError = std::convert::Infallible;
+
+                fn prepare(&self, (): ()) -> Result<(), std::convert::Infallible> {
+                    Ok(())
+                }
+
+                fn apply(
+                    &self,
+                    ctx: Context,
+                    (): &(),
+                ) -> impl std::future::Future<Output = Result<(), std::convert::Infallible>> + Send {
+                    *self.0.lock() = crate::__internal::capture_foreign_context(&ctx).ok();
+                    std::future::ready(Ok(()))
+                }
+            }
+
+            let root = Context::new();
+            let slot_a = Arc::new(parking_lot::Mutex::new(None));
+            let slot_b = Arc::new(parking_lot::Mutex::new(None));
+            let fiber_a = root
+                .spawn(crate::PreparedPlugin::from_input(
+                    CaptureCap(slot_a.clone()),
+                    (),
+                ))
+                .await
+                .unwrap();
+            let fiber_b = root
+                .spawn(crate::PreparedPlugin::from_input(
+                    CaptureCap(slot_b.clone()),
+                    (),
+                ))
+                .await
+                .unwrap();
+
+            let cap_a1 = slot_a.lock().clone().expect("captured generation A1");
+            let cap_b1 = slot_b.lock().clone().expect("captured generation B1");
+            let observed = Arc::new(AtomicUsize::new(0));
+            let delivered = Arc::new(tokio::sync::Notify::new());
+            let notified = delivered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let tok_a1 = {
+                let gen_a1 = cap_a1.enter().expect("A1 live");
+                let gen_b1 = cap_b1.enter().expect("B1 live");
+                let t_a = gen_a1.generation_token();
+                let t_b = gen_b1.generation_token();
+                assert!(t_a > 1, "generation_token must be a non-trivial pointer token");
+                assert!(t_b > 1, "generation_token must be a non-trivial pointer token");
+                assert_ne!(t_a, t_b, "distinct live generations must not share tokens");
+                assert_eq!(t_a, cap_a1.enter().unwrap().generation_token());
+
+                let counter = observed.clone();
+                let wake = delivered.clone();
+                gen_a1
+                    .observe_runtime(crate::event::observer_sync(move |_, _| {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        wake.notify_waiters();
+                        Ok::<_, std::convert::Infallible>(())
+                    }))
+                    .expect("observe_runtime admits on live generation");
+                t_a
+            };
+
+            let _pub = root.provide(Arc::new(TokenObsSvc)).unwrap();
+            notified.await;
+            assert!(
+                observed.load(Ordering::SeqCst) >= 1,
+                "GenerationContext::observe_runtime must deliver runtime observations"
+            );
+
+            fiber_a.restart().await.unwrap();
+            assert!(cap_a1.enter().is_err(), "closed generation A1 must reject enter");
+            let cap_a2 = slot_a.lock().clone().expect("captured generation A2");
+            let tok_a2 = cap_a2.enter().expect("A2 live").generation_token();
+            assert!(tok_a2 > 1);
+            let _ = tok_a1;
+
+            fiber_b.dispose().await.unwrap();
+            fiber_a.dispose().await.unwrap();
+        }
     }
 }

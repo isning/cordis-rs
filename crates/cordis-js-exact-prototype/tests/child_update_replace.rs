@@ -39,7 +39,13 @@ async fn update_restart_and_replace_match_official_identity_order_failure_and_re
         Some(source_sha.as_str())
     );
 
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
     let parent = root.spawn(prepared(&executor)).await.unwrap();
 

@@ -182,6 +182,9 @@ impl HarnessShutdown {
                 outcome,
             });
         }
+        for _ in 0..2 {
+            tokio::task::yield_now().await;
+        }
         receipt
     }
 }
@@ -253,6 +256,8 @@ pub enum HarnessDomainOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_harness as harness;
     use crate::{Context, Plugin, PreparedPlugin};
     use std::convert::Infallible;
     use std::sync::{
@@ -283,7 +288,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn duplicate_fiber_rows_share_one_terminal_owner() {
         let root = Context::new();
         let count = Arc::new(AtomicUsize::new(0));
@@ -315,5 +320,6 @@ mod tests {
             assert_eq!(member.fiber, fiber.id());
             assert_eq!(member.final_state, FiberState::Disposed);
         }
+    }
     }
 }

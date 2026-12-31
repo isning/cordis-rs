@@ -6,8 +6,10 @@ export function installBunController(
   { deferStdout = false } = {},
 ) {
   let worker
+  let runtimeId = 0
   let terminal
   let stopping
+  let stopPromise
   let interrupt
   let detachInterrupt
   let fenceWorker
@@ -37,27 +39,33 @@ export function installBunController(
 
   Object.assign(globalThis, {
     async startNativeCordisFacade(_, payload) {
-      if (worker) throw new Error('Bun Worker is already started')
+      if (worker || stopPromise) throw new Error('Bun Worker is already started')
       const data = JSON.parse(payload)
-      const configure = new CFunction({ ptr: data.configureInterrupt, args: ['ptr'], returns: 'i32' })
-      detachInterrupt = new CFunction({ ptr: data.detachInterrupt, args: [], returns: 'void' })
-      fenceWorker = new CFunction({ ptr: data.fenceWorker, args: [], returns: 'void' })
+      runtimeId = data.runtimeId >>> 0
+      const configure = new CFunction({ ptr: data.configureInterrupt, args: ['u32', 'ptr'], returns: 'i32' })
+      detachInterrupt = new CFunction({ ptr: data.detachInterrupt, args: ['u32'], returns: 'void' })
+      fenceWorker = new CFunction({ ptr: data.fenceWorker, args: ['u32'], returns: 'void' })
       interrupt = new JSCallback(() => {
         if (!worker || stopping) return
-        fenceWorker()
+        fenceWorker(runtimeId)
         fail(new Error('Bun Worker interrupted'))
         stopping = worker.terminate()
         stopping.catch(() => {})
       }, { args: [], returns: 'void', threadsafe: true })
-      if (!configure(interrupt.ptr)) {
+      if (!configure(runtimeId, interrupt.ptr)) {
         interrupt.close()
+        interrupt = undefined
         throw new Error('Bun interrupt setup rejected')
       }
       try {
         worker = new Worker(entry, { workerData: data, stdout: deferStdout })
       } catch (error) {
-        detachInterrupt()
-        interrupt.close()
+        try {
+          detachInterrupt(runtimeId)
+        } finally {
+          interrupt.close()
+          interrupt = undefined
+        }
         throw error
       }
       stdoutPublished = !deferStdout
@@ -88,22 +96,42 @@ export function installBunController(
       }
       return 0
     },
-    async stopNativeCordisFacade() {
-      if (!worker) return 0
-      try {
-        return stopping ? 0 : await call('stop')
-      } catch (error) {
-        // A failed stop can leave native targets pointing into this Worker.
-        fenceWorker()
-        throw error
-      } finally {
-        // Detach the native wake before releasing its controller closure.
-        detachInterrupt()
-        interrupt.close()
-        await (stopping ?? worker.terminate())
-        worker = undefined
-        stopping = undefined
-      }
+    stopNativeCordisFacade() {
+      if (!worker && !stopPromise) return Promise.resolve(0)
+      if (stopPromise) return stopPromise
+      const currentWorker = worker
+      const currentRuntimeId = runtimeId
+      const currentInterrupt = interrupt
+      const currentDetach = detachInterrupt
+      const currentFence = fenceWorker
+      stopPromise = (async () => {
+        try {
+          return stopping ? 0 : await call('stop')
+        } catch (error) {
+          currentFence?.(currentRuntimeId)
+          throw error
+        } finally {
+          try {
+            currentDetach?.(currentRuntimeId)
+          } finally {
+            try {
+              currentInterrupt?.close()
+            } finally {
+              try {
+                await (stopping ?? currentWorker?.terminate())
+              } finally {
+                worker = undefined
+                stopping = undefined
+                interrupt = undefined
+                detachInterrupt = undefined
+                fenceWorker = undefined
+                stopPromise = undefined
+              }
+            }
+          }
+        }
+      })()
+      return stopPromise
     },
   })
 

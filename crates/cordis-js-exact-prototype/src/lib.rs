@@ -4,6 +4,12 @@
 //! It is not the exact profile: the committed deviation matrix is the authority
 //! for unimplemented rows.
 
+/// Hard ceiling (`2 MiB`) for JS `package.json` manifest files and source maps.
+pub const MAX_JS_MANIFEST_BYTES: usize = 0x0020_0000;
+
+/// Hard ceiling (`16 MiB`) for JS source modules, host filesystem reads, and OS FD reads.
+pub const MAX_JS_FS_BYTES: usize = 0x0100_0000;
+
 #[cfg(any(feature = "v8", feature = "bun-catalog"))]
 use cordis_core::__internal::PortableCapabilityError;
 #[cfg(feature = "v8")]
@@ -41,8 +47,17 @@ compile_error!("the embedded Bun Host requires Linux");
 mod bun_runtime;
 #[cfg(all(feature = "bun-catalog", target_os = "linux"))]
 pub use bun_runtime::BunRuntime;
+#[cfg(all(feature = "bun-catalog", target_os = "linux"))]
+#[doc(hidden)]
+pub use bun_runtime::bun_ffi_boundary;
 
-#[cfg(all(feature = "foreground", any(feature = "v8", feature = "bun-catalog")))]
+#[cfg(all(
+    feature = "foreground",
+    any(feature = "v8", all(feature = "bun-catalog", target_os = "linux"))
+))]
 mod dsh_web;
-#[cfg(all(feature = "foreground", any(feature = "v8", feature = "bun-catalog")))]
+#[cfg(all(
+    feature = "foreground",
+    any(feature = "v8", all(feature = "bun-catalog", target_os = "linux"))
+))]
 pub use dsh_web::{DshManagedPlan, DshWebComposition, DshWebRow};

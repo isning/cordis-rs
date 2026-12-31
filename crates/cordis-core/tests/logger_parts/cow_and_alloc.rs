@@ -4,7 +4,7 @@
 //! empty-exporter hot path.
 
 #[path = "../../../../tests/support/harness.rs"]
-mod harness;
+pub(crate) mod harness;
 
 use std::convert::Infallible;
 use std::sync::Arc;

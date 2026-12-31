@@ -226,7 +226,8 @@ pub(crate) fn push_gated_bilateral_generation_classified<S: PublishStep>(
     provider_generation: &GenerationId,
     cleanup: Cleanup,
     step: &mut S,
-) -> std::result::Result<(crate::effect::DisposableToken, S::Output), BilateralGatedError<S::Error>> {
+) -> std::result::Result<(crate::effect::DisposableToken, S::Output), BilateralGatedError<S::Error>>
+{
     let mut owned = [];
     publish_bilateral_cleanup(
         consumer,
@@ -276,7 +277,9 @@ pub(crate) fn publish_bilateral_cleanup<const N: usize, S: PublishStep>(
 
     if N == 0 {
         let mut list = provider.disposables.lock();
-        let output = step.publish().map_err(BilateralGatedError::PublishRefused)?;
+        let output = step
+            .publish()
+            .map_err(BilateralGatedError::PublishRefused)?;
         return Ok((
             list.push(cleanup),
             std::array::from_fn(|_| unreachable!()),
@@ -285,7 +288,9 @@ pub(crate) fn publish_bilateral_cleanup<const N: usize, S: PublishStep>(
     }
     let mut first_list = first.disposables.lock();
     let mut second_list = (!same_fiber).then(|| second.disposables.lock());
-    let output = step.publish().map_err(BilateralGatedError::PublishRefused)?;
+    let output = step
+        .publish()
+        .map_err(BilateralGatedError::PublishRefused)?;
     let (provider_token, owner_tokens) = if let Some(second_list) = second_list.as_mut() {
         let (owner, provider) = if consumer_first {
             (&mut first_list, second_list)
@@ -331,8 +336,7 @@ pub(crate) fn publish_gated_bilateral_generation<S: PublishStep>(
     if !provider.admits_generation_while_gated(provider_generation) {
         return Err(BilateralGatedError::ProviderInactive);
     }
-    step.publish()
-        .map_err(BilateralGatedError::PublishRefused)
+    step.publish().map_err(BilateralGatedError::PublishRefused)
 }
 
 /// Claim one existing owner-journal obligation only after both exact
@@ -366,7 +370,9 @@ pub(crate) fn claim_gated_bilateral_generation<S: PublishStep>(
     if !owner_journal.contains(token) {
         return Err(BilateralGatedError::OwnerObligationLost);
     }
-    let output = step.publish().map_err(BilateralGatedError::PublishRefused)?;
+    let output = step
+        .publish()
+        .map_err(BilateralGatedError::PublishRefused)?;
     let cleanup = owner_journal
         .remove(token)
         .ok_or(BilateralGatedError::OwnerObligationLost)?;
@@ -384,7 +390,8 @@ pub(crate) fn transfer_gated_trilateral_generation<S: PublishStep>(
     destination: ExactGeneration<'_>,
     provider: ExactGeneration<'_>,
     step: &mut S,
-) -> std::result::Result<(crate::effect::DisposableToken, S::Output), TransferGatedError<S::Error>> {
+) -> std::result::Result<(crate::effect::DisposableToken, S::Output), TransferGatedError<S::Error>>
+{
     let source_fiber = source.fiber;
     let destination_fiber = destination.fiber;
     let provider_fiber = provider.fiber;
@@ -758,7 +765,10 @@ mod tests {
                         ));
                     }
                     if !case.expect_same_token
-                        && fibers[case.src_idx].disposables.lock().contains(initial_token)
+                        && fibers[case.src_idx]
+                            .disposables
+                            .lock()
+                            .contains(initial_token)
                     {
                         failures.push(format!(
                             "[{}] source journal retained moved obligation",

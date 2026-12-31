@@ -25,7 +25,7 @@ pub struct WasmBuildConfig {
     /// Whether the plugin explicitly opts into idle `Store` hibernation (`rehydrate()`).
     pub hibernatable: bool,
     /// Per-plugin linear memory ceiling in bytes (default: 2 MiB).
-    pub max_memory_bytes: usize,
+    pub max_memory_bytes: u64,
 }
 
 impl Default for WasmBuildConfig {
@@ -176,7 +176,7 @@ impl WasmBuildConfig {
             "--wasm-max-memory" => {
                 let raw = take_opt_value(args, i, inline, "--wasm-max-memory")?;
                 self.max_memory_bytes = raw
-                    .parse::<usize>()
+                    .parse::<u64>()
                     .map_err(|_| format!("invalid integer '{raw}' for --wasm-max-memory"))?;
                 Ok(true)
             }
@@ -197,10 +197,7 @@ mod tests {
         assert_eq!(cfg.max_memory_bytes, 2 * 1024 * 1024);
         assert!(!cfg.hibernatable);
         assert!(!cfg.cache_compiled_module);
-        assert_eq!(
-            cfg.merged_rustflags(None),
-            "-C link-arg=-zstack-size=32768"
-        );
+        assert_eq!(cfg.merged_rustflags(None), "-C link-arg=-zstack-size=32768");
         assert_eq!(
             cfg.merged_rustflags(Some("-C target-feature=+simd128")),
             "-C target-feature=+simd128 -C link-arg=-zstack-size=32768"
@@ -209,7 +206,9 @@ mod tests {
         // Explicit stack size must replace existing `-zstack-size=` in RUSTFLAGS.
         cfg.stack_size_bytes = 65_536;
         assert_eq!(
-            cfg.merged_rustflags(Some("-C link-arg=-zstack-size=32768 -C target-feature=+simd128")),
+            cfg.merged_rustflags(Some(
+                "-C link-arg=-zstack-size=32768 -C target-feature=+simd128"
+            )),
             "-C link-arg=-zstack-size=65536 -C target-feature=+simd128"
         );
         assert_eq!(

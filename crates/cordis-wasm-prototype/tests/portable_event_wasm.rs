@@ -30,6 +30,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
+fn start_v8(id: V8CompatibilityDomainId) -> Arc<V8ActorExecutor> {
+    Arc::new(V8ActorExecutor::start_compatibility_domain(id, Default::default()).unwrap())
+}
 
 include!("../../cordis-executor/fixtures/portable/generated_lookup.rs");
 include!("../../cordis-js-exact-prototype/fixtures/portable/generated_echo.rs");
@@ -245,7 +248,6 @@ async fn wasm_query_consumer_reaches_native_listener_through_core_event_store() 
         .spawn(consumer(executor, "portable-event-query"))
         .await
         .unwrap();
-
     let output = root.try_service::<WasmOutputService>().unwrap();
     assert!(
         matches!(output.0.nodes.first(), Some(WasmValueNode::Text(text)) if text == "from-wasm-event:native")
@@ -272,7 +274,6 @@ async fn wasm_waterfall_consumer_resumes_its_tail_with_the_around_transformed_pa
         .spawn(consumer(executor, "portable-event-waterfall"))
         .await
         .unwrap();
-
     let output = root.try_service::<WasmOutputService>().unwrap();
     assert!(matches!(
         output.0.nodes.first(),
@@ -608,7 +609,6 @@ async fn wasm_waterfall_tail_failure_resumes_and_releases_the_suspension() {
         "the mandatory tail is not a listener occurrence"
     );
     assert_eq!(failure.code.as_deref(), Some("fixture/wasm-tail"));
-
     let healthy = root
         .spawn(consumer(executor, "portable-event-waterfall"))
         .await
@@ -643,7 +643,6 @@ async fn wasm_waterfall_tail_trap_settles_core_panic_and_releases_the_suspension
         "the mandatory tail is not a listener occurrence"
     );
     assert!(failure.code.is_none());
-
     let healthy = root
         .spawn(consumer(executor, "portable-event-waterfall"))
         .await
@@ -1136,7 +1135,7 @@ async fn v8_query_reaches_wasm_component_listener_through_core_event_store() {
         .unwrap();
 
     let domain = V8CompatibilityDomainId::new("fixture/portable-event-v8-to-wasm").unwrap();
-    let v8 = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let v8 = start_v8(domain.clone());
     let plugin = ForeignPlugin::new("fixture/portable-event-v8-to-wasm", v8.clone());
     let definition = Plugin::prepare(
         &plugin,

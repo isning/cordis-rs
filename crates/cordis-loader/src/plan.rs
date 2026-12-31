@@ -603,7 +603,9 @@ impl LoadPlan {
                 Ok(state) => {
                     fiber_guard.rollback_async().await;
                     ManagedStartupState::Failed {
-                        diagnostic: format!("Core occurrence settled as {state:?} during admission"),
+                        diagnostic: format!(
+                            "Core occurrence settled as {state:?} during admission"
+                        ),
                     }
                 }
                 Err(error) => {

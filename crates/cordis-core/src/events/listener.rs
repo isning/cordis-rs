@@ -4,7 +4,7 @@ use super::store::HookKind;
 use super::types::{
     DispatchError, ErasedPayload, Event, InvocationFailure, ListenerRegistrationId, ListenerRole,
 };
-use crate::context::Context;
+use crate::context::{Context, ContextAxes, Root};
 use crate::fiber::Fiber;
 use std::error::Error;
 use std::future::Future;
@@ -23,7 +23,7 @@ pub enum CallbackValue {
 pub type CallbackFuture =
     Pin<Box<dyn Future<Output = Result<CallbackValue, InvocationFailure>> + Send>>;
 #[doc(hidden)]
-pub type ErasedListener = Arc<dyn Fn(ErasedPayload) -> CallbackFuture + Send + Sync>;
+pub type ErasedListener = Arc<dyn Fn(&Arc<Root>, ErasedPayload) -> CallbackFuture + Send + Sync>;
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ChainError {
@@ -56,11 +56,10 @@ impl From<ChainError> for DispatchError {
 }
 
 #[doc(hidden)]
-pub type AroundFuture =
-    Pin<Box<dyn Future<Output = Result<ErasedPayload, ChainError>> + Send>>;
+pub type AroundFuture = Pin<Box<dyn Future<Output = Result<ErasedPayload, ChainError>> + Send>>;
 #[doc(hidden)]
 pub type ErasedAroundListener =
-    Arc<dyn Fn(ErasedPayload, NextFn) -> AroundFuture + Send + Sync>;
+    Arc<dyn Fn(&Arc<Root>, ErasedPayload, NextFn) -> AroundFuture + Send + Sync>;
 #[doc(hidden)]
 pub type NextCallback = Box<dyn FnOnce(ErasedPayload) -> AroundFuture + Send>;
 
@@ -68,10 +67,7 @@ pub type NextCallback = Box<dyn FnOnce(ErasedPayload) -> AroundFuture + Send>;
 pub struct NextFn(pub(crate) NextCallback);
 
 impl NextFn {
-    pub(crate) async fn call(
-        self,
-        payload: ErasedPayload,
-    ) -> Result<ErasedPayload, ChainError> {
+    pub(crate) async fn call(self, payload: ErasedPayload) -> Result<ErasedPayload, ChainError> {
         (self.0)(payload).await
     }
 }
@@ -179,10 +175,10 @@ impl ListenerRegistration {
 }
 
 mod sealed {
-    use super::{Context, Event, HookKind};
+    use super::{ContextAxes, Event, HookKind};
 
     pub trait ListenerImpl<E: Event>: Send + Sync + 'static {
-        fn into_hook(self, registration: Context) -> HookKind;
+        fn into_hook(self, registration: ContextAxes) -> HookKind;
     }
 }
 
@@ -249,25 +245,25 @@ pub struct MapperAdapter<C, const ASYNC: bool, T>(pub(crate) C, PhantomData<fn(T
 pub struct AroundAdapter<C, T>(pub(crate) C, PhantomData<fn(T) -> T>);
 
 pub trait ObserverAsync<E: Event>: Send + Sync + 'static {
-    fn erase(self, registration: Context) -> ErasedListener;
+    fn erase(self, registration: ContextAxes) -> ErasedListener;
 }
 pub trait ObserverSync<E: Event>: Send + Sync + 'static {
-    fn erase(self, registration: Context) -> ErasedListener;
+    fn erase(self, registration: ContextAxes) -> ErasedListener;
 }
 pub trait ResponderAsync<E: Event>: Send + Sync + 'static {
-    fn erase(self, registration: Context) -> ErasedListener;
+    fn erase(self, registration: ContextAxes) -> ErasedListener;
 }
 pub trait ResponderSync<E: Event>: Send + Sync + 'static {
-    fn erase(self, registration: Context) -> ErasedListener;
+    fn erase(self, registration: ContextAxes) -> ErasedListener;
 }
 pub trait MapperAsync<E: Event>: Send + Sync + 'static {
-    fn erase(self, registration: Context) -> ErasedListener;
+    fn erase(self, registration: ContextAxes) -> ErasedListener;
 }
 pub trait MapperSync<E: Event>: Send + Sync + 'static {
-    fn erase(self, registration: Context) -> ErasedListener;
+    fn erase(self, registration: ContextAxes) -> ErasedListener;
 }
 pub trait AroundCallback<E: Event>: Send + Sync + 'static {
-    fn erase(self, registration: Context) -> ErasedAroundListener;
+    fn erase(self, registration: ContextAxes) -> ErasedAroundListener;
 }
 
 impl<E, F, Fut, Err> ObserverAsync<E> for F
@@ -277,9 +273,9 @@ where
     Fut: Future<Output = Result<(), Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
-        Arc::new(move |payload| {
-            let fut = self(registration.clone(), downcast_args::<E>(payload));
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
+        Arc::new(move |root, payload| {
+            let fut = self(registration.bind(root), downcast_args::<E>(payload));
             Box::pin(async move {
                 fut.await
                     .map(|()| CallbackValue::Observer)
@@ -298,13 +294,13 @@ where
     Fut: Future<Output = Result<(), Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
         let StatefulCallback {
             factory, callback, ..
         } = self;
-        Arc::new(move |payload| {
+        Arc::new(move |root, payload| {
             let state = factory();
-            let fut = callback(registration.clone(), state, downcast_args::<E>(payload));
+            let fut = callback(registration.bind(root), state, downcast_args::<E>(payload));
             Box::pin(async move {
                 fut.await
                     .map(|()| CallbackValue::Observer)
@@ -320,9 +316,9 @@ where
     F: Fn(Context, E::Args) -> Result<(), Err> + Send + Sync + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
-        Arc::new(move |payload| {
-            let result = self(registration.clone(), downcast_args::<E>(payload))
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
+        Arc::new(move |root, payload| {
+            let result = self(registration.bind(root), downcast_args::<E>(payload))
                 .map(|()| CallbackValue::Observer)
                 .map_err(normalize_returned);
             Box::pin(std::future::ready(result))
@@ -338,13 +334,13 @@ where
     C: Fn(Context, S, E::Args) -> Result<(), Err> + Send + Sync + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
         let StatefulCallback {
             factory, callback, ..
         } = self;
-        Arc::new(move |payload| {
+        Arc::new(move |root, payload| {
             let state = factory();
-            let result = callback(registration.clone(), state, downcast_args::<E>(payload))
+            let result = callback(registration.bind(root), state, downcast_args::<E>(payload))
                 .map(|()| CallbackValue::Observer)
                 .map_err(normalize_returned);
             Box::pin(std::future::ready(result))
@@ -359,9 +355,9 @@ where
     Fut: Future<Output = Result<Option<E::Output>, Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
-        Arc::new(move |payload| {
-            let fut = self(registration.clone(), downcast_args::<E>(payload));
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
+        Arc::new(move |root, payload| {
+            let fut = self(registration.bind(root), downcast_args::<E>(payload));
             Box::pin(async move {
                 fut.await
                     .map(|value| {
@@ -382,13 +378,13 @@ where
     Fut: Future<Output = Result<Option<E::Output>, Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
         let StatefulCallback {
             factory, callback, ..
         } = self;
-        Arc::new(move |payload| {
+        Arc::new(move |root, payload| {
             let state = factory();
-            let fut = callback(registration.clone(), state, downcast_args::<E>(payload));
+            let fut = callback(registration.bind(root), state, downcast_args::<E>(payload));
             Box::pin(async move {
                 fut.await
                     .map(|value| {
@@ -406,9 +402,9 @@ where
     F: Fn(Context, E::Args) -> Result<Option<E::Output>, Err> + Send + Sync + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
-        Arc::new(move |payload| {
-            let result = self(registration.clone(), downcast_args::<E>(payload))
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
+        Arc::new(move |root, payload| {
+            let result = self(registration.bind(root), downcast_args::<E>(payload))
                 .map(|value| CallbackValue::Responder(value.map(|v| Box::new(v) as ErasedPayload)))
                 .map_err(normalize_returned);
             Box::pin(std::future::ready(result))
@@ -424,13 +420,13 @@ where
     C: Fn(Context, S, E::Args) -> Result<Option<E::Output>, Err> + Send + Sync + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
         let StatefulCallback {
             factory, callback, ..
         } = self;
-        Arc::new(move |payload| {
+        Arc::new(move |root, payload| {
             let state = factory();
-            let result = callback(registration.clone(), state, downcast_args::<E>(payload))
+            let result = callback(registration.bind(root), state, downcast_args::<E>(payload))
                 .map(|value| CallbackValue::Responder(value.map(|v| Box::new(v) as ErasedPayload)))
                 .map_err(normalize_returned);
             Box::pin(std::future::ready(result))
@@ -445,9 +441,9 @@ where
     Fut: Future<Output = Result<E::Args, Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
-        Arc::new(move |payload| {
-            let fut = self(registration.clone(), downcast_args::<E>(payload));
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
+        Arc::new(move |root, payload| {
+            let fut = self(registration.bind(root), downcast_args::<E>(payload));
             Box::pin(async move {
                 fut.await
                     .map(|value| CallbackValue::Mapper(Box::new(value)))
@@ -466,13 +462,13 @@ where
     Fut: Future<Output = Result<E::Args, Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
         let StatefulCallback {
             factory, callback, ..
         } = self;
-        Arc::new(move |payload| {
+        Arc::new(move |root, payload| {
             let state = factory();
-            let fut = callback(registration.clone(), state, downcast_args::<E>(payload));
+            let fut = callback(registration.bind(root), state, downcast_args::<E>(payload));
             Box::pin(async move {
                 fut.await
                     .map(|value| CallbackValue::Mapper(Box::new(value)))
@@ -488,9 +484,9 @@ where
     F: Fn(Context, E::Args) -> Result<E::Args, Err> + Send + Sync + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
-        Arc::new(move |payload| {
-            let result = self(registration.clone(), downcast_args::<E>(payload))
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
+        Arc::new(move |root, payload| {
+            let result = self(registration.bind(root), downcast_args::<E>(payload))
                 .map(|value| CallbackValue::Mapper(Box::new(value)))
                 .map_err(normalize_returned);
             Box::pin(std::future::ready(result))
@@ -506,13 +502,13 @@ where
     C: Fn(Context, S, E::Args) -> Result<E::Args, Err> + Send + Sync + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
         let StatefulCallback {
             factory, callback, ..
         } = self;
-        Arc::new(move |payload| {
+        Arc::new(move |root, payload| {
             let state = factory();
-            let result = callback(registration.clone(), state, downcast_args::<E>(payload))
+            let result = callback(registration.bind(root), state, downcast_args::<E>(payload))
                 .map(|value| CallbackValue::Mapper(Box::new(value)))
                 .map_err(normalize_returned);
             Box::pin(std::future::ready(result))
@@ -527,10 +523,10 @@ where
     Fut: Future<Output = Result<E::Output, Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedAroundListener {
-        Arc::new(move |payload, next| {
+    fn erase(self, registration: ContextAxes) -> ErasedAroundListener {
+        Arc::new(move |root, payload, next| {
             let fut = self(
-                registration.clone(),
+                registration.bind(root),
                 downcast_args::<E>(payload),
                 Next::new(next),
             );
@@ -552,14 +548,14 @@ where
     Fut: Future<Output = Result<E::Output, Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedAroundListener {
+    fn erase(self, registration: ContextAxes) -> ErasedAroundListener {
         let StatefulCallback {
             factory, callback, ..
         } = self;
-        Arc::new(move |payload, next| {
+        Arc::new(move |root, payload, next| {
             let state = factory();
             let fut = callback(
-                registration.clone(),
+                registration.bind(root),
                 state,
                 downcast_args::<E>(payload),
                 Next::new(next),
@@ -578,7 +574,7 @@ where
     E: Event,
     C: ObserverAsync<E>,
 {
-    fn into_hook(self, registration: Context) -> HookKind {
+    fn into_hook(self, registration: ContextAxes) -> HookKind {
         HookKind::Plain {
             role: ListenerRole::Observer,
             callback: self.0.erase(registration),
@@ -590,7 +586,7 @@ where
     E: Event,
     C: ObserverSync<E>,
 {
-    fn into_hook(self, registration: Context) -> HookKind {
+    fn into_hook(self, registration: ContextAxes) -> HookKind {
         HookKind::Plain {
             role: ListenerRole::Observer,
             callback: self.0.erase(registration),
@@ -602,7 +598,7 @@ where
     E: Event,
     C: ResponderAsync<E>,
 {
-    fn into_hook(self, registration: Context) -> HookKind {
+    fn into_hook(self, registration: ContextAxes) -> HookKind {
         HookKind::Plain {
             role: ListenerRole::Responder,
             callback: self.0.erase(registration),
@@ -614,7 +610,7 @@ where
     E: Event,
     C: ResponderSync<E>,
 {
-    fn into_hook(self, registration: Context) -> HookKind {
+    fn into_hook(self, registration: ContextAxes) -> HookKind {
         HookKind::Plain {
             role: ListenerRole::Responder,
             callback: self.0.erase(registration),
@@ -626,7 +622,7 @@ where
     E: Event + 'static,
     C: MapperAsync<E>,
 {
-    fn into_hook(self, registration: Context) -> HookKind {
+    fn into_hook(self, registration: ContextAxes) -> HookKind {
         HookKind::Plain {
             role: ListenerRole::Mapper,
             callback: self.0.erase(registration),
@@ -638,7 +634,7 @@ where
     E: Event + 'static,
     C: MapperSync<E>,
 {
-    fn into_hook(self, registration: Context) -> HookKind {
+    fn into_hook(self, registration: ContextAxes) -> HookKind {
         HookKind::Plain {
             role: ListenerRole::Mapper,
             callback: self.0.erase(registration),
@@ -650,7 +646,7 @@ where
     E: Event + 'static,
     C: AroundCallback<E>,
 {
-    fn into_hook(self, registration: Context) -> HookKind {
+    fn into_hook(self, registration: ContextAxes) -> HookKind {
         HookKind::Around(self.0.erase(registration))
     }
 }
@@ -726,9 +722,8 @@ pub fn around<T, C>(callback: C) -> AroundAdapter<C, T> {
 }
 
 pub(crate) fn into_hook<E: Event, L: Listener<E>>(listener: L, registration: Context) -> HookKind {
-    sealed::ListenerImpl::into_hook(listener, registration)
+    sealed::ListenerImpl::into_hook(listener, registration.axes())
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -789,14 +784,54 @@ mod tests {
     // -----------------------------------------------------------------------
 
     const OPTIONS_CASES: &[OptionsPerturbationCase] = &[
-        OptionsPerturbationCase { label: "000_default", prepend: false, global: false, once: false },
-        OptionsPerturbationCase { label: "001_once", prepend: false, global: false, once: true },
-        OptionsPerturbationCase { label: "010_global", prepend: false, global: true, once: false },
-        OptionsPerturbationCase { label: "011_global_once", prepend: false, global: true, once: true },
-        OptionsPerturbationCase { label: "100_prepend", prepend: true, global: false, once: false },
-        OptionsPerturbationCase { label: "101_prepend_once", prepend: true, global: false, once: true },
-        OptionsPerturbationCase { label: "110_prepend_global", prepend: true, global: true, once: false },
-        OptionsPerturbationCase { label: "111_all_three", prepend: true, global: true, once: true },
+        OptionsPerturbationCase {
+            label: "000_default",
+            prepend: false,
+            global: false,
+            once: false,
+        },
+        OptionsPerturbationCase {
+            label: "001_once",
+            prepend: false,
+            global: false,
+            once: true,
+        },
+        OptionsPerturbationCase {
+            label: "010_global",
+            prepend: false,
+            global: true,
+            once: false,
+        },
+        OptionsPerturbationCase {
+            label: "011_global_once",
+            prepend: false,
+            global: true,
+            once: true,
+        },
+        OptionsPerturbationCase {
+            label: "100_prepend",
+            prepend: true,
+            global: false,
+            once: false,
+        },
+        OptionsPerturbationCase {
+            label: "101_prepend_once",
+            prepend: true,
+            global: false,
+            once: true,
+        },
+        OptionsPerturbationCase {
+            label: "110_prepend_global",
+            prepend: true,
+            global: true,
+            once: false,
+        },
+        OptionsPerturbationCase {
+            label: "111_all_three",
+            prepend: true,
+            global: true,
+            once: true,
+        },
     ];
 
     #[test]
@@ -816,7 +851,10 @@ mod tests {
             let actual = (opts.is_prepend(), opts.is_global(), opts.is_once());
             let expected = (case.prepend, case.global, case.once);
             if actual != expected {
-                failures.push(format!("{}: got {actual:?}, expected {expected:?}", case.label));
+                failures.push(format!(
+                    "{}: got {actual:?}, expected {expected:?}",
+                    case.label
+                ));
             }
         }
         assert_all_ok("OPTIONS_CASES", failures);

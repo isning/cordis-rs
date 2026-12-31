@@ -42,7 +42,13 @@ async fn callable_class_and_symbol_services_keep_official_identity_across_real_f
         Some(source_sha.as_str())
     );
 
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
     let provider = root
         .spawn(prepared(

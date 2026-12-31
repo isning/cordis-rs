@@ -8,14 +8,13 @@ use std::process::Command;
 
 use cordis_bundle::{
     ArtifactEntry, ArtifactKind, BUNDLE_SCHEMA_VERSION, BundleManifest, DEFAULT_HOST_COMPAT,
-    HostCompatReq, MAX_BUNDLE_ARTIFACT_BYTES, MAX_BUNDLE_MANIFEST_BYTES, RuntimeDeps,
-    RuntimeStore, SafeRelPath, SdkMetaManifest, Sha256Digest, TargetTriple, safe_fs,
-    validate_abi_for_target, validate_abi_hash,
+    HostCompatReq, MAX_BUNDLE_ARTIFACT_BYTES, MAX_BUNDLE_MANIFEST_BYTES, RuntimeDeps, RuntimeStore,
+    SafeRelPath, SdkMetaManifest, Sha256Digest, TargetTriple, safe_fs, validate_abi_for_target,
+    validate_abi_hash,
 };
 
 use crate::cmd::{
-    PluginManifestFile, load_manifest, set_temp_file_mode, split_long_flag, take_opt_value,
-    validate_plugin_manifest,
+    PluginManifestFile, load_manifest, split_long_flag, take_opt_value, validate_plugin_manifest,
 };
 use crate::rustc_wrapper::{
     ENV_RUSTC_WRAPPER_ACTIVE, ENV_RUSTC_WRAPPER_CONFIG, RustcWrapperConfig, SharedRuntimeMode,
@@ -143,11 +142,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             "--release" if inline.is_none() => release = true,
             "-o" | "--out" => {
-                out_dir = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--out")?));
+                out_dir = Some(PathBuf::from(take_opt_value(
+                    args, &mut i, inline, "--out",
+                )?));
             }
             "--artifact" => {
-                prebuilt_artifact =
-                    Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--artifact")?));
+                prebuilt_artifact = Some(PathBuf::from(take_opt_value(
+                    args,
+                    &mut i,
+                    inline,
+                    "--artifact",
+                )?));
             }
             "--host-compat" => {
                 host_compat_raw = take_opt_value(args, &mut i, inline, "--host-compat")?;
@@ -155,13 +160,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             "--shared-runtime" if inline.is_none() => {
                 if shared.mode == Some(SharedRuntimeMode::SharedStd) {
-                    return Err("--shared-runtime and --shared-std are mutually exclusive".to_owned());
+                    return Err(
+                        "--shared-runtime and --shared-std are mutually exclusive".to_owned()
+                    );
                 }
                 shared.mode = Some(SharedRuntimeMode::SharedRuntime);
             }
             "--shared-std" if inline.is_none() => {
                 if shared.mode == Some(SharedRuntimeMode::SharedRuntime) {
-                    return Err("--shared-runtime and --shared-std are mutually exclusive".to_owned());
+                    return Err(
+                        "--shared-runtime and --shared-std are mutually exclusive".to_owned()
+                    );
                 }
                 shared.mode = Some(SharedRuntimeMode::SharedStd);
             }
@@ -184,15 +193,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 shared.std_soname = Some(take_opt_value(args, &mut i, inline, "--std-soname")?);
             }
             "--std-filename" => {
-                shared.std_filename =
-                    Some(take_opt_value(args, &mut i, inline, "--std-filename")?);
+                shared.std_filename = Some(take_opt_value(args, &mut i, inline, "--std-filename")?);
             }
             "--sdk-soname" => {
                 shared.sdk_soname = Some(take_opt_value(args, &mut i, inline, "--sdk-soname")?);
             }
             "--sdk-filename" => {
-                shared.sdk_filename =
-                    Some(take_opt_value(args, &mut i, inline, "--sdk-filename")?);
+                shared.sdk_filename = Some(take_opt_value(args, &mut i, inline, "--sdk-filename")?);
             }
             "--runtime-url" => {
                 shared.runtime_url = Some(take_opt_value(args, &mut i, inline, "--runtime-url")?);
@@ -211,7 +218,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     if target == ArtifactKind::Wasm && shared.mode.is_some() {
-        return Err("--shared-runtime / --shared-std are only valid with --target native".to_owned());
+        return Err(
+            "--shared-runtime / --shared-std are only valid with --target native".to_owned(),
+        );
     }
 
     let project_dir = project_dir.unwrap_or_else(|| PathBuf::from("."));
@@ -258,7 +267,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     validate_abi_for_target(target, &abi, &target_triple).map_err(|e| e.to_string())?;
 
-    if prebuilt_artifact.is_none() && is_rust_project && target == ArtifactKind::Wasm && abi == "core-wasm-v1" {
+    if prebuilt_artifact.is_none()
+        && is_rust_project
+        && target == ArtifactKind::Wasm
+        && abi == "core-wasm-v1"
+    {
         return Err(
             "Rust Wasm builds produce 'wasm-component-v1'; pass --artifact <path> to package a pre-built 'core-wasm-v1' module"
                 .to_owned(),
@@ -293,9 +306,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     };
 
-    let artifact_bytes =
-        safe_fs::read_regular_file_bounded_nofollow(&artifact_src, MAX_BUNDLE_ARTIFACT_BYTES)
-            .map_err(|e| format!("failed to read artifact '{}': {e}", artifact_src.display()))?;
+    let artifact_bytes = safe_fs::read_regular_file_bounded(
+        &artifact_src,
+        MAX_BUNDLE_ARTIFACT_BYTES,
+        safe_fs::SymlinkPolicy::NoFollow,
+    )
+    .map_err(|e| format!("failed to read artifact '{}': {e}", artifact_src.display()))?;
 
     if target == ArtifactKind::Native && shared.mode.is_some() {
         tls_audit::audit_binary_bytes(&artifact_bytes).map_err(|e| {
@@ -307,11 +323,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     let out_dir = out_dir.unwrap_or_else(|| manifest_root.join("dist"));
-    fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("failed to create output directory '{}': {e}", out_dir.display()))?;
+    fs::create_dir_all(&out_dir).map_err(|e| {
+        format!(
+            "failed to create output directory '{}': {e}",
+            out_dir.display()
+        )
+    })?;
     let target_sub = target.as_str();
-    let target_rel_dir = SafeRelPath::parse(&format!("artifacts/{target_sub}/{}", target_triple.as_str()))
-        .map_err(|e| format!("invalid artifact subdir: {e}"))?;
+    let target_rel_dir = SafeRelPath::parse(&format!(
+        "artifacts/{target_sub}/{}",
+        target_triple.as_str()
+    ))
+    .map_err(|e| format!("invalid artifact subdir: {e}"))?;
     let artifact_dir = safe_fs::mkdir_confined(&out_dir, &target_rel_dir).map_err(|e| {
         format!(
             "failed to create confined artifact directory under '{}': {e}",
@@ -366,14 +389,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
     new_entry.validate().map_err(|e| e.to_string())?;
 
     let mut bundle = if bundle_path.is_file() {
-        let existing_bytes =
-            safe_fs::read_regular_file_bounded_nofollow(&bundle_path, MAX_BUNDLE_MANIFEST_BYTES)
-                .map_err(|e| {
-                    format!(
-                        "failed to read existing bundle '{}': {e}",
-                        bundle_path.display()
-                    )
-                })?;
+        let existing_bytes = safe_fs::read_regular_file_bounded(
+            &bundle_path,
+            MAX_BUNDLE_MANIFEST_BYTES,
+            safe_fs::SymlinkPolicy::NoFollow,
+        )
+        .map_err(|e| {
+            format!(
+                "failed to read existing bundle '{}': {e}",
+                bundle_path.display()
+            )
+        })?;
         let mut existing: BundleManifest =
             serde_json::from_slice(&existing_bytes).map_err(|e| {
                 format!(
@@ -445,8 +471,14 @@ fn copy_locales_into_bundle(
     locales_rel: &SafeRelPath,
 ) -> Result<(), String> {
     let raw_locales = manifest_root.join(locales_rel.as_path());
-    let (src_dir, _fd) = match safe_fs::open_confined_dir(manifest_root, locales_rel) {
-        Ok(pair) => pair,
+    let root_dir = safe_fs::ConfinedDir::open_root(manifest_root).map_err(|err| {
+        format!(
+            "unsafe manifest root directory '{}': {err}",
+            manifest_root.display()
+        )
+    })?;
+    let src_dir = match root_dir.open_subdir(locales_rel) {
+        Ok(dir) => dir,
         Err(safe_fs::SafeFsError::Io { ref source, .. })
             if source.kind() == std::io::ErrorKind::NotFound =>
         {
@@ -466,26 +498,27 @@ fn copy_locales_into_bundle(
             out_dir.display()
         )
     })?;
-    let entries = fs::read_dir(&src_dir)
-        .map_err(|e| format!("failed to read locales directory '{}': {e}", src_dir.display()))?;
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
+    let names = src_dir.read_entry_names().map_err(|e| {
+        format!(
+            "failed to read locales directory '{}': {e}",
+            src_dir.root().display()
+        )
+    })?;
+    for name in names {
         if !name.ends_with(".json") {
             continue;
         }
         let Ok(rel_file) = SafeRelPath::parse_single_filename(&name) else {
             continue;
         };
-        let bytes =
-            safe_fs::read_confined_file_bounded(&src_dir, &rel_file, MAX_BUNDLE_MANIFEST_BYTES)
-                .map_err(|e| {
-                    format!(
-                        "failed to read confined locale file '{}': {e}",
-                        src_dir.join(rel_file.as_path()).display()
-                    )
-                })?;
+        let bytes = src_dir
+            .read_file_bounded(&rel_file, MAX_BUNDLE_MANIFEST_BYTES)
+            .map_err(|e| {
+                format!(
+                    "failed to read confined locale file '{}': {e}",
+                    src_dir.root().join(rel_file.as_path()).display()
+                )
+            })?;
         write_atomic(&dst_dir.join(rel_file.as_path()), &bytes, 0o644)?;
     }
     Ok(())
@@ -569,9 +602,10 @@ fn resolve_shared_runtime(
     let sdk_meta_manifest_path = sdk_meta_dir.join("manifest.json");
 
     let loaded_meta: Option<SdkMetaManifest> = if sdk_meta_manifest_path.is_file() {
-        let bytes = safe_fs::read_regular_file_bounded_nofollow(
+        let bytes = safe_fs::read_regular_file_bounded(
             &sdk_meta_manifest_path,
             MAX_BUNDLE_MANIFEST_BYTES,
+            safe_fs::SymlinkPolicy::NoFollow,
         )
         .map_err(|e| {
             format!(
@@ -770,7 +804,14 @@ fn compile_rust_artifact(
                 if !status.success() {
                     return Err(format!("cargo build failed with status {status}"));
                 }
-                return locate_built_artifact(project_dir, manifest, target, target_triple, release, true);
+                return locate_built_artifact(
+                    project_dir,
+                    manifest,
+                    target,
+                    target_triple,
+                    release,
+                    true,
+                );
             }
         }
     }
@@ -783,7 +824,9 @@ fn compile_rust_artifact(
     }
     let used_target_flag = match target {
         ArtifactKind::Wasm => true,
-        ArtifactKind::Native => target_triple.as_str() != host_triple.as_str() || wrapper_cfg.is_some(),
+        ArtifactKind::Native => {
+            target_triple.as_str() != host_triple.as_str() || wrapper_cfg.is_some()
+        }
     };
     locate_built_artifact(
         project_dir,
@@ -822,10 +865,7 @@ fn locate_built_artifact(
             if used_target_flag {
                 target_path
             } else {
-                let host_path = project_dir
-                    .join("target")
-                    .join(profile_dir)
-                    .join(&filename);
+                let host_path = project_dir.join("target").join(profile_dir).join(&filename);
                 if host_path.is_file() {
                     host_path
                 } else {
@@ -854,16 +894,6 @@ fn native_lib_affixes(triple: &str) -> (&'static str, &'static str) {
 }
 
 fn write_atomic(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|e| format!("failed to create temp file in '{}': {e}", parent.display()))?;
-    set_temp_file_mode(&tmp, mode, dest)?;
-    tmp.write_all(bytes)
-        .map_err(|e| format!("failed to write '{}': {e}", dest.display()))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| format!("failed to sync '{}': {e}", dest.display()))?;
-    tmp.persist(dest)
-        .map_err(|e| format!("failed to atomically replace '{}': {}", dest.display(), e.error))?;
-    Ok(())
+    safe_fs::write_file_atomic(dest, bytes, mode)
+        .map_err(|e| format!("failed to atomically replace '{}': {e}", dest.display()))
 }

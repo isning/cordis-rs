@@ -275,7 +275,10 @@ async fn cordis_service_default_async_body_and_wildcard_arg_hygiene_work() {
 }
 
 #[cordis_data]
-#[serde(rename_all = "camelCase", crate = "::cordis_plugin_sdk::__private::serde")]
+#[serde(
+    rename_all = "camelCase",
+    crate = "::cordis_plugin_sdk::__private::serde"
+)]
 #[derive(PartialEq, Eq)]
 struct CamelCaseDto {
     user_id: u64,
@@ -312,17 +315,42 @@ fn cordis_service_supports_raw_identifier_trait_names() {
 async fn service_publication_handle_set_republishes_through_native_bridge() {
     use cordis_plugin_abi::bytes::AbiBytes;
     use cordis_plugin_abi::core_bridge::{
-        NativeBridgeOps, NativeBridgeService, ProvideServiceRequest, UnpublishFn,
+        BridgedPublicationHandle, BridgedPublicationOps, NativeBridgeOps, NativeBridgeService,
+        ProvideServiceRequest, RegisterEventRequest,
     };
     use cordis_plugin_abi::future::AbiFuture;
-    use cordis_plugin_abi::stabby_v1::{
-        AbiEnvelope, AbiNativeServiceLease, AbiOwnedPtr, AbiTypeReport,
-        EventCallbackFn,
-    };
-    use cordis_plugin_abi::v1::{AbiError, AbiStatusCode, CodecMask, WireCodec};
+    use cordis_plugin_abi::stabby_v1::{AbiEnvelope, AbiNativeServiceLease, AbiTypeReport};
+    use cordis_plugin_abi::v1::{AbiError, AbiStatusCode, WireCodec};
+
+    struct MockBridgedPub {
+        set_count: Arc<AtomicUsize>,
+        unpub_count: Arc<AtomicUsize>,
+    }
+
+    impl BridgedPublicationOps for MockBridgedPub {
+        fn set(&self, request: ProvideServiceRequest) -> Result<(), AbiError> {
+            assert_eq!(request.name, "sdk.test.calc");
+            assert!(
+                request.static_native.is_some(),
+                "static plugin in-place set must populate static_native lane"
+            );
+            assert!(
+                request.native_abi.is_none(),
+                "static plugin in-place set must not fabricate cross-cdylib Arc<S> native_abi lane"
+            );
+            self.set_count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn remove(&self) -> Result<(), AbiError> {
+            self.unpub_count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
 
     struct MockBridge {
         provide_count: Arc<AtomicUsize>,
+        set_count: Arc<AtomicUsize>,
         unpub_count: Arc<AtomicUsize>,
     }
 
@@ -331,7 +359,7 @@ async fn service_publication_handle_set_republishes_through_native_bridge() {
             &self,
             _ctx: &cordis_core::Context,
             request: ProvideServiceRequest,
-        ) -> Result<UnpublishFn, AbiError> {
+        ) -> Result<BridgedPublicationHandle, AbiError> {
             assert_eq!(request.name, "sdk.test.calc");
             assert!(
                 request.static_native.is_some(),
@@ -342,11 +370,10 @@ async fn service_publication_handle_set_republishes_through_native_bridge() {
                 "static plugin publication must not fabricate cross-cdylib Arc<S> native_abi lane"
             );
             self.provide_count.fetch_add(1, Ordering::SeqCst);
-            let unpub_count = Arc::clone(&self.unpub_count);
-            Ok(Box::new(move || {
-                unpub_count.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }))
+            Ok(BridgedPublicationHandle::new(Arc::new(MockBridgedPub {
+                set_count: Arc::clone(&self.set_count),
+                unpub_count: Arc::clone(&self.unpub_count),
+            })))
         }
 
         fn lookup_native(
@@ -365,12 +392,7 @@ async fn service_publication_handle_set_republishes_through_native_bridge() {
         fn register_event(
             &self,
             _ctx: &cordis_core::Context,
-            _event_name: &str,
-            _role: u8,
-            _flags: u8,
-            _codec_mask: CodecMask,
-            _state: AbiOwnedPtr,
-            _callback: EventCallbackFn,
+            _request: RegisterEventRequest<'_>,
         ) -> Result<u64, AbiError> {
             Ok(1)
         }
@@ -379,7 +401,7 @@ async fn service_publication_handle_set_republishes_through_native_bridge() {
             &self,
             _ctx: &cordis_core::Context,
             _event_name: &str,
-            _scoped: bool,
+            _routing: cordis_core::event::Routing,
             _codec: WireCodec,
             _payload: AbiBytes,
             _origin_tag: Option<u64>,
@@ -391,7 +413,7 @@ async fn service_publication_handle_set_republishes_through_native_bridge() {
             &self,
             _ctx: &cordis_core::Context,
             _event_name: &str,
-            _scoped: bool,
+            _routing: cordis_core::event::Routing,
             _codec: WireCodec,
             _payload: AbiBytes,
             _origin_tag: Option<u64>,
@@ -403,7 +425,7 @@ async fn service_publication_handle_set_republishes_through_native_bridge() {
             &self,
             _ctx: &cordis_core::Context,
             _event_name: &str,
-            _scoped: bool,
+            _routing: cordis_core::event::Routing,
             _codec: WireCodec,
             _payload: AbiBytes,
             _origin_tag: Option<u64>,
@@ -417,12 +439,14 @@ async fn service_publication_handle_set_republishes_through_native_bridge() {
     }
 
     let provide_count = Arc::new(AtomicUsize::new(0));
+    let set_count = Arc::new(AtomicUsize::new(0));
     let unpub_count = Arc::new(AtomicUsize::new(0));
 
     let root = cordis_core::Context::new();
     let _bridge_pub = root
         .provide(Arc::new(NativeBridgeService::new(Arc::new(MockBridge {
             provide_count: Arc::clone(&provide_count),
+            set_count: Arc::clone(&set_count),
             unpub_count: Arc::clone(&unpub_count),
         }))))
         .unwrap();
@@ -435,18 +459,101 @@ async fn service_publication_handle_set_republishes_through_native_bridge() {
         }))
         .unwrap();
     assert_eq!(provide_count.load(Ordering::SeqCst), 1);
+    assert_eq!(set_count.load(Ordering::SeqCst), 0);
     assert_eq!(unpub_count.load(Ordering::SeqCst), 0);
 
-    // `set()` must unpublish the previous bridged occurrence and republish through the bridge.
+    // `set()` must atomically replace the bridged lanes in place without a transient withdraw/republish.
     handle
         .set(CalculatorService::new(CalcImpl {
             tag: "v2".to_owned(),
             calls: Arc::new(AtomicUsize::new(0)),
         }))
         .unwrap();
-    assert_eq!(provide_count.load(Ordering::SeqCst), 2);
-    assert_eq!(unpub_count.load(Ordering::SeqCst), 1);
+    assert_eq!(provide_count.load(Ordering::SeqCst), 1);
+    assert_eq!(set_count.load(Ordering::SeqCst), 1);
+    assert_eq!(unpub_count.load(Ordering::SeqCst), 0);
 
     handle.remove().unwrap();
-    assert_eq!(unpub_count.load(Ordering::SeqCst), 2);
+    assert_eq!(provide_count.load(Ordering::SeqCst), 1);
+    assert_eq!(set_count.load(Ordering::SeqCst), 1);
+    assert_eq!(unpub_count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn unbridged_direct_publication_and_static_bridged_stream_fail_closed_table() {
+    use cordis_plugin_abi::v1::{AbiStatusCode, WireCodec};
+    use cordis_plugin_sdk::WasmExecutor;
+    use cordis_plugin_sdk::ffi_transfer::{AbiStreamRxHandle, CordisFfiTransfer};
+    use cordis_plugin_sdk::stream::CordisStreamRx;
+    use core::num::NonZeroU32;
+
+    let root = cordis_core::Context::new();
+    let sdk_ctx = Context::from_core(root.clone());
+
+    // 1. Without `NativeBridgeService`, `Context::provide` exercises `DirectPublicationOps` (`provide`, `set`, `remove`).
+    let direct_handle = sdk_ctx
+        .provide(CalculatorService::new(CalcImpl {
+            tag: "direct-v1".to_owned(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }))
+        .expect("direct static provide");
+    assert_eq!(
+        sdk_ctx.service::<CalculatorService>().unwrap().tag(),
+        "direct-v1"
+    );
+    direct_handle
+        .set(CalculatorService::new(CalcImpl {
+            tag: "direct-v2".to_owned(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }))
+        .expect("direct static set");
+    assert_eq!(
+        sdk_ctx.service::<CalculatorService>().unwrap().tag(),
+        "direct-v2"
+    );
+    direct_handle.remove().expect("direct static remove");
+    assert!(sdk_ctx.service::<CalculatorService>().is_err());
+
+    // 2. `CordisStreamRx` materialized as `StaticBridged` without `NativeBridgeService` fails closed with `Unavailable`.
+    let make_rx = || {
+        CordisStreamRx::<u32>::from_abi(
+            AbiStreamRxHandle {
+                rx_handle: 42,
+                transfer_token: 0,
+                codec: WireCodec::Rkyv as u8,
+            },
+            &sdk_ctx,
+        )
+        .expect("materialize StaticBridged stream rx")
+    };
+    let exec = WasmExecutor::new();
+    assert_eq!(
+        exec.block_on(make_rx().recv()).unwrap().unwrap_err().status,
+        AbiStatusCode::Unavailable as u32
+    );
+    let Err(arch_err) = exec.block_on(make_rx().recv_archived()).unwrap() else {
+        panic!("recv_archived fails without bridge");
+    };
+    assert_eq!(arch_err.status, AbiStatusCode::Unavailable as u32);
+    assert_eq!(
+        make_rx()
+            .grant(NonZeroU32::new(4).unwrap())
+            .unwrap_err()
+            .status,
+        AbiStatusCode::Unavailable as u32
+    );
+    assert_eq!(
+        make_rx().close().unwrap_err().status,
+        AbiStatusCode::Unavailable as u32
+    );
+
+    // 3. Native stream credit cap enforces `MAX_STREAM_CREDIT`.
+    let (_tx, rx) = sdk_ctx
+        .open_stream::<u32>(NonZeroU32::new(4).unwrap())
+        .expect("open native stream");
+    let overflow_err = rx
+        .grant(NonZeroU32::new(cordis_plugin_abi::v1::MAX_STREAM_CREDIT).unwrap())
+        .expect_err("grant past MAX_STREAM_CREDIT must fail with QuotaExceeded");
+    assert_eq!(overflow_err.status, AbiStatusCode::QuotaExceeded as u32);
+    rx.close().expect("close native stream rx");
 }

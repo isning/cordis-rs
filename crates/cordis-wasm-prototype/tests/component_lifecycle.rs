@@ -1,7 +1,7 @@
 //! End-to-end Component Model proof through ordinary Cordis Fibers.
-
+#[path = "component_lifecycle_parts/config_perturbation.rs"]
+mod config_perturbation;
 mod support;
-
 use cordis_core::event::{QueryOutcome, Routing};
 use cordis_core::lifecycle::FiberState;
 use cordis_core::{Context, Plugin, PreparedPlugin};

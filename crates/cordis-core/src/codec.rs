@@ -287,7 +287,10 @@ mod tests {
             let b = WireCodecMask::from_bits(case.rhs);
             let expected_union = WireCodecMask::from(case.lhs | case.rhs);
             let expected_inter = WireCodecMask::from(case.lhs & case.rhs);
-            if a.union(b) != expected_union || (a | b) != expected_union || b.union(a) != expected_union {
+            if a.union(b) != expected_union
+                || (a | b) != expected_union
+                || b.union(a) != expected_union
+            {
                 failures.push(format!("{}: union mismatch", case.label));
             }
             if a.intersection(b) != expected_inter
@@ -305,7 +308,8 @@ mod tests {
             {
                 failures.push(format!("{}: identity/annihilator violated", case.label));
             }
-            if u8::from(a) != case.lhs || a.bits() != case.lhs || (a.is_empty() != (case.lhs == 0)) {
+            if u8::from(a) != case.lhs || a.bits() != case.lhs || (a.is_empty() != (case.lhs == 0))
+            {
                 failures.push(format!("{}: bits roundtrip violated", case.label));
             }
         }
@@ -372,7 +376,10 @@ mod tests {
                         || WireCodecId::try_from(case.raw) != Err(err)
                         || WireCodecMask::from_bits(case.raw).as_single().is_some()
                     {
-                        failures.push(format!("{}: error byte or mask.as_single diverged", case.label));
+                        failures.push(format!(
+                            "{}: error byte or mask.as_single diverged",
+                            case.label
+                        ));
                     }
                 }
                 (actual, expected) => {

@@ -6,13 +6,14 @@ use super::types::{
     OpaqueWirePayload, Routing,
 };
 
-pub(crate) type ErasedPrefixWireListener =
-    Arc<dyn Fn(&str, OpaqueWirePayload) -> CallbackFuture + Send + Sync>;
+pub(crate) type ErasedPrefixWireListener = Arc<
+    dyn Fn(&Arc<crate::context::Root>, &str, OpaqueWirePayload) -> CallbackFuture + Send + Sync,
+>;
 use crate::context::{Context, ScopeNode};
 use crate::gated::{PublishRefused, PublishStep};
 use parking_lot::RwLock;
 use std::any::TypeId;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "experimental-foreign")]
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -514,7 +515,10 @@ impl EventBucket {
         require_live_swap: bool,
     ) -> Option<(Arc<HookEntry>, HookSlice)> {
         let &pos = self.index_by_id.get(id)?;
-        let target = self.hooks[pos].as_ref().expect("matched entry is Some").clone();
+        let target = self.hooks[pos]
+            .as_ref()
+            .expect("matched entry is Some")
+            .clone();
         if require_live_swap && !target.live.swap(false, Ordering::AcqRel) {
             return None;
         }
@@ -635,10 +639,7 @@ impl EventStore {
                 }),
             Routing::Scoped(_) => {
                 let mut scoped_mask = crate::codec::WireCodecMask::ALL;
-                if let Some(bucket) = state
-                    .hooks
-                    .get(&lookup as &dyn super::types::EventNameKey)
-                {
+                if let Some(bucket) = state.hooks.get(&lookup as &dyn super::types::EventNameKey) {
                     for entry in bucket.hooks.iter().flatten() {
                         if entry.is_eligible(routing)
                             && let Some(codec_mask) = entry.lane.wire_codec_mask()
@@ -771,7 +772,10 @@ impl EventStore {
         entry: &HookEntry,
     ) -> (bool, ClaimedUnregistration) {
         if !entry.once {
-            return (entry.live.load(Ordering::Acquire), ClaimedUnregistration::None);
+            return (
+                entry.live.load(Ordering::Acquire),
+                ClaimedUnregistration::None,
+            );
         }
         if entry
             .live
@@ -898,11 +902,8 @@ impl EventStore {
                 });
             };
             let mut indices = Vec::with_capacity(ids.len());
-            let mut seen = HashSet::with_capacity(ids.len());
             for id in ids {
-                if let Some((idx, entry)) = bucket.find_indexed(id)
-                    && seen.insert(idx)
-                {
+                if let Some((idx, entry)) = bucket.find_indexed(id) {
                     check_eligible_entry(entry)?;
                     indices.push(idx);
                 }
@@ -1077,6 +1078,8 @@ impl PublishStep for HookPrefixPublish {
 #[cfg(all(test, feature = "experimental-foreign"))]
 mod transient_contract_tests {
     use super::*;
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_harness as harness;
     use std::convert::Infallible;
 
     struct TransientEvent;
@@ -1088,7 +1091,7 @@ mod transient_contract_tests {
         type Output = ();
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn transient_contracts_follow_live_listener_lists() {
         let root = Context::new();
         let generation = root.fiber().capture_generation().unwrap();
@@ -1120,6 +1123,7 @@ mod transient_contract_tests {
         assert!(!is_bound());
         assert!(register(ListenerOptions::default()).remove());
         assert!(!is_bound());
+    }
     }
 }
 
@@ -1189,7 +1193,11 @@ mod refusal_tests {
             .unwrap();
         {
             let state = root.root.events.state.read();
-            let (_, entry) = state.prefix_hooks.iter().next().expect("prefix entry exists");
+            let (_, entry) = state
+                .prefix_hooks
+                .iter()
+                .next()
+                .expect("prefix entry exists");
             assert!(entry.live.swap(false, Ordering::AcqRel));
         }
         assert!(!reg.remove());

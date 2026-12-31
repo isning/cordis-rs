@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use cordis_core::{Context, FiberState};
-use cordis_executor::{CAbiUnloadPolicy, StabbyUnloadPolicy};
+use cordis_executor::NativeUnloadPolicy;
 use cordis_loader::hot_reload::{HotReloadController, HotReloadError, HotReloadPolicy};
 use cordis_loader::routing::ArtifactKind;
 use serde_json::json;
@@ -99,8 +99,8 @@ async fn failed_pre_commit_reload_cleans_staged_file_and_preserves_active_genera
         root,
         &staging,
         HotReloadPolicy {
-            stabby_unload_policy: StabbyUnloadPolicy::UnloadOnDrop,
-            c_abi_unload_policy: CAbiUnloadPolicy::RetainMapping,
+            stabby_unload_policy: NativeUnloadPolicy::UnloadOnDrop,
+            c_abi_unload_policy: NativeUnloadPolicy::RetainMapping,
             drain_timeout: Duration::from_secs(2),
         },
     )
@@ -208,10 +208,7 @@ async fn post_drain_spawn_failure_rolls_back_via_lease_and_successful_reload_cle
 
     // Overwrite with healthy v3 -> commit succeeds and retired gen 1 staged file is deleted!
     write_core_wasm(&wasm_path, 3, false);
-    let r3 = controller
-        .reload("e5.wasm", None)
-        .await
-        .expect("reload v3");
+    let r3 = controller.reload("e5.wasm", None).await.expect("reload v3");
     assert_eq!(r3.previous_generation, Some(1));
     assert!(
         !r1.staged_path.exists(),

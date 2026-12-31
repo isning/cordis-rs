@@ -31,8 +31,6 @@ async fn cleanup_batch_reuses_interleaved_commands_already_in_the_queue() {
         responses.push(response);
     }
 
-    // The actor has no corresponding instances. Each command must still
-    // receive its terminal reply, including both deferred commands.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         for response in responses {
             assert!(matches!(
@@ -50,7 +48,7 @@ use super::*;
 
 #[tokio::test]
 async fn root_disposal_releases_timer_owner_across_await() {
-    let (mut worker, _) = crate::v8_host::compatibility_node_worker(Default::default());
+    let (mut worker, _) = crate::v8_host::compatibility_node_worker(Default::default()).unwrap();
     let runtime = &mut worker.js_runtime;
     crate::v8_host::install_node_environment(runtime)
         .await
@@ -75,7 +73,7 @@ async fn root_disposal_releases_timer_owner_across_await() {
         .with_event_loop_promise(evaluated, Default::default())
         .await
         .unwrap();
-    let live = crate::v8_host::observe_domain_ledger(runtime);
+    let live = crate::v8_host::observe_domain_ledger(runtime, true);
     assert_eq!(live["environmentTimerOwners"], 1);
     assert_eq!(live["environmentTimers"], 2);
     let disposed = runtime
@@ -86,14 +84,14 @@ async fn root_disposal_releases_timer_owner_across_await() {
         .with_event_loop_promise(disposed, Default::default())
         .await
         .unwrap();
-    let terminal = crate::v8_host::observe_domain_ledger(runtime);
+    let terminal = crate::v8_host::observe_domain_ledger(runtime, true);
     assert_eq!(terminal["environmentTimerOwners"], 0);
     assert_eq!(terminal["environmentTimers"], 0);
 }
 
 #[tokio::test]
 async fn iterator_and_disposer_web_timers_keep_the_effect_owner() {
-    let (mut worker, _) = crate::v8_host::compatibility_node_worker(Default::default());
+    let (mut worker, _) = crate::v8_host::compatibility_node_worker(Default::default()).unwrap();
     let runtime = &mut worker.js_runtime;
     crate::v8_host::install_node_environment(runtime)
         .await
@@ -144,7 +142,7 @@ async fn iterator_and_disposer_web_timers_keep_the_effect_owner() {
         .with_event_loop_promise(evaluated, Default::default())
         .await
         .unwrap();
-    let live = crate::v8_host::observe_domain_ledger(runtime);
+    let live = crate::v8_host::observe_domain_ledger(runtime, true);
     assert_eq!(live["environmentTimerOwners"], 2);
     assert_eq!(live["environmentTimers"], 4);
     for (command, expected_timers, expected_owners) in [
@@ -159,7 +157,7 @@ async fn iterator_and_disposer_web_timers_keep_the_effect_owner() {
             .with_event_loop_promise(result, Default::default())
             .await
             .unwrap();
-        let ledger = crate::v8_host::observe_domain_ledger(runtime);
+        let ledger = crate::v8_host::observe_domain_ledger(runtime, true);
         assert_eq!(ledger["environmentTimers"], expected_timers, "{command}");
         assert_eq!(
             ledger["environmentTimerOwners"], expected_owners,
@@ -169,14 +167,14 @@ async fn iterator_and_disposer_web_timers_keep_the_effect_owner() {
     crate::v8_host::retire_node_environment(runtime)
         .await
         .unwrap();
-    let terminal = crate::v8_host::observe_domain_ledger(runtime);
+    let terminal = crate::v8_host::observe_domain_ledger(runtime, true);
     assert_eq!(terminal["environmentTimers"], 0);
     assert_eq!(terminal["environmentTimerOwners"], 0);
 }
 
 #[tokio::test]
 async fn terminal_shutdown_cancels_node_timers_outside_web_ownership() {
-    let (mut worker, _) = crate::v8_host::compatibility_node_worker(Default::default());
+    let (mut worker, _) = crate::v8_host::compatibility_node_worker(Default::default()).unwrap();
     let runtime = &mut worker.js_runtime;
     crate::v8_host::install_node_environment(runtime)
         .await
@@ -197,21 +195,21 @@ async fn terminal_shutdown_cancels_node_timers_outside_web_ownership() {
         .with_event_loop_promise(evaluated, Default::default())
         .await
         .unwrap();
-    let live = crate::v8_host::observe_domain_ledger(runtime);
+    let live = crate::v8_host::observe_domain_ledger(runtime, true);
     assert_eq!(live["environmentTimers"], 3);
     assert_eq!(live["environmentTimerOwners"], 1);
 
     crate::v8_host::retire_node_environment(runtime)
         .await
         .unwrap();
-    let terminal = crate::v8_host::observe_domain_ledger(runtime);
+    let terminal = crate::v8_host::observe_domain_ledger(runtime, true);
     assert_eq!(terminal["environmentTimers"], 0);
     assert_eq!(terminal["environmentTimerOwners"], 0);
 }
 
 #[tokio::test]
 async fn terminal_shutdown_drains_system_timers_after_destroy_hook_errors() {
-    let (mut worker, _) = crate::v8_host::compatibility_node_worker(Default::default());
+    let (mut worker, _) = crate::v8_host::compatibility_node_worker(Default::default()).unwrap();
     let runtime = &mut worker.js_runtime;
     crate::v8_host::install_node_environment(runtime)
         .await
@@ -232,8 +230,6 @@ async fn terminal_shutdown_drains_system_timers_after_destroy_hook_errors() {
                  },
                  destroy(id) {
                    if (!handles.some(handle => handle._asyncId === id)) return;
-                   // Every destroy attempts another live timer. A draining loop
-                   // without a scheduling seal would keep generating work.
                    lateAttempts++;
                    try {
                      nodeTimeout(() => { fired = true }, 60_000);
@@ -259,7 +255,7 @@ async fn terminal_shutdown_drains_system_timers_after_destroy_hook_errors() {
         .with_event_loop_promise(evaluated, Default::default())
         .await
         .unwrap();
-    let live = crate::v8_host::observe_domain_ledger(runtime);
+    let live = crate::v8_host::observe_domain_ledger(runtime, true);
     assert_eq!(live["environmentTimers"], 4);
     assert_eq!(live["environmentTimerOwners"], 1);
 
@@ -287,14 +283,14 @@ async fn terminal_shutdown_drains_system_timers_after_destroy_hook_errors() {
             "{error:#}"
         );
     }
-    let terminal = crate::v8_host::observe_domain_ledger(runtime);
+    let terminal = crate::v8_host::observe_domain_ledger(runtime, true);
     assert_eq!(terminal["environmentTimers"], 0);
     assert_eq!(terminal["environmentTimerOwners"], 0);
 }
 
 #[tokio::test]
 async fn effect_cleanup_settles_with_unrelated_referenced_timer() {
-    let (mut worker, _) = crate::v8_host::compatibility_node_worker(Default::default());
+    let (mut worker, _) = crate::v8_host::compatibility_node_worker(Default::default()).unwrap();
     let runtime = &mut worker.js_runtime;
     crate::v8_host::install_node_environment(runtime)
         .await
@@ -307,11 +303,10 @@ async fn effect_cleanup_settles_with_unrelated_referenced_timer() {
         .unwrap();
 
     assert_eq!(
-        crate::v8_host::observe_domain_ledger(runtime)["environmentTimers"],
+        crate::v8_host::observe_domain_ledger(runtime, true)["environmentTimers"],
         1
     );
 
-    // The previous whole-loop wait remains pending on the live timer.
     {
         let loop_drain = runtime.run_event_loop(Default::default());
         let mut loop_drain = std::pin::pin!(loop_drain);
@@ -329,7 +324,7 @@ async fn effect_cleanup_settles_with_unrelated_referenced_timer() {
         )
         .unwrap();
     assert_eq!(
-        crate::v8_host::observe_domain_ledger(runtime)["environmentTimers"],
+        crate::v8_host::observe_domain_ledger(runtime, true)["environmentTimers"],
         0
     );
     cleanup
@@ -354,8 +349,7 @@ async fn stale_effect_token_does_not_skip_later_callbacks() {
         .op_state()
         .borrow_mut()
         .borrow_mut::<crate::v8_host::DomainState>()
-        .effect_callbacks
-        .insert(
+        .insert_effect_callback(
             2,
             crate::v8_host::GuestEffectHandle {
                 owner: crate::v8_host::GuestResourceOwner::Foreign(1),
@@ -399,15 +393,15 @@ async fn releasing_root_runtime_preserves_equal_numbered_foreign_service_owner()
     let state = runtime.op_state();
     let mut state = state.borrow_mut();
     let domain = state.borrow_mut::<crate::v8_host::DomainState>();
-    let handle = domain.insert_handle(1, context, 1);
-    domain.service_values.insert(
+    let handle = domain.insert_handle(1, context, 1).unwrap();
+    domain.insert_service_value(
         root_key.clone(),
         ServiceValueRecord {
             owner: GuestResourceOwner::Context(handle),
             value: value.clone(),
         },
     );
-    domain.service_values.insert(
+    domain.insert_service_value(
         foreign_key.clone(),
         ServiceValueRecord {
             owner: GuestResourceOwner::Foreign(u64::from(handle)),
@@ -440,7 +434,7 @@ async fn withdrawing_root_service_releases_its_replacement_value() {
         .await
         .unwrap();
 
-    let ledger = crate::v8_host::observe_domain_ledger(&mut runtime);
+    let ledger = crate::v8_host::observe_domain_ledger(&mut runtime, true);
     assert_eq!(ledger["contextHandles"], 1);
     assert_eq!(ledger["serviceValues"], 0);
     assert_eq!(ledger["rootServicePublications"], 0);

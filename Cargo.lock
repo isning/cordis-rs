@@ -1099,7 +1099,6 @@ dependencies = [
  "httparse",
  "libc",
  "object 0.36.7",
- "parking_lot",
  "rustls",
  "rustls-native-certs",
  "semver",
@@ -1172,13 +1171,14 @@ name = "cordis-js-exact-prototype"
 version = "0.6.1"
 dependencies = [
  "anyhow",
+ "cordis-bundle",
  "cordis-core",
  "cordis-executor",
  "cordis-loader",
  "cordis-package",
  "cordis-permissions",
+ "cordis-permissions-contract",
  "cordis-plugin-abi",
- "cordis-plugin-sdk",
  "deno_core",
  "deno_crypto",
  "deno_error",
@@ -1222,7 +1222,6 @@ dependencies = [
  "cordis-permissions",
  "cordis-permissions-contract",
  "cordis-plugin-abi",
- "cordis-plugin-sdk",
  "futures",
  "object 0.36.7",
  "parking_lot",
@@ -1256,8 +1255,10 @@ name = "cordis-permissions"
 version = "0.6.1"
 dependencies = [
  "cordis-permissions-contract",
- "ipnet",
+ "parking_lot",
  "serde",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "url",
 ]
@@ -1266,7 +1267,9 @@ dependencies = [
 name = "cordis-permissions-contract"
 version = "0.6.1"
 dependencies = [
+ "libc",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

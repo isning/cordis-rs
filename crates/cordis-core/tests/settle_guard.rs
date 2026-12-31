@@ -377,6 +377,7 @@ async fn abandoned_terminal_wait_can_be_joined_from_another_apply(via_removal: b
     );
     assert_eq!(target.state(), FiberState::Disposed);
     assert_eq!(caller.state(), FiberState::Active);
+    caller.dispose().await.unwrap();
 }
 
 cordis_test! {
@@ -440,6 +441,7 @@ cordis_test! {
         second.await.unwrap().unwrap();
         assert_eq!(applies.load(Ordering::SeqCst), 3);
         assert_eq!(fiber_handle.ready().await.unwrap(), FiberState::Active);
+        fiber_handle.dispose().await.unwrap();
     }
 
     async fn unrelated_fiber_apply_may_ready_update_and_era_swap_another_allocation() {
@@ -470,14 +472,16 @@ cordis_test! {
         assert!(completed.load(Ordering::SeqCst));
         assert_eq!(target.id(), target_id);
         assert_eq!(target.state(), FiberState::Disposed);
-        let successor = successor
+        let successor_handle = successor
             .lock()
-            .clone()
+            .take()
             .expect("era swap produced successor");
-        assert_ne!(successor.id(), target_id);
-        assert_eq!(successor.state(), FiberState::Active);
+        assert_ne!(successor_handle.id(), target_id);
+        assert_eq!(successor_handle.state(), FiberState::Active);
         assert_eq!(*seen.lock(), vec![1, 2, 3]);
         assert_eq!(caller.state(), FiberState::Active);
+        caller.dispose().await.unwrap();
+        successor_handle.dispose().await.unwrap();
     }
 
     async fn abandoned_dispose_and_group_removal_are_joinable_across_single_and_multi_worker() {

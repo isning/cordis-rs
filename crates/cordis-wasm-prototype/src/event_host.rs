@@ -51,9 +51,10 @@ impl HostState {
                     code: "portable/wasm-event-arguments".into(),
                     message,
                 })?;
-                let actor = actor.upgrade().unwrap_or_else(|| {
-                    panic!("Wasm Event listener generation is no longer callable")
-                });
+                let actor = actor.upgrade().ok_or_else(|| PortableEventFailure {
+                    code: "portable/wasm-generation-stale".into(),
+                    message: "Wasm Event listener generation is no longer active".into(),
+                })?;
                 match actor.invoke_portable(callback, packet).await {
                     Ok(output) => {
                         #[cfg(feature = "test-support")]
@@ -88,6 +89,17 @@ impl HostState {
                 "portable listener registration identity overflow",
             ));
         };
+        if let Err(error) = self.ensure_registration_handle_capacity() {
+            registration.remove();
+            return Err(error);
+        }
+        let accounting_id = match self.alloc_registration_handle() {
+            Ok(id) => id,
+            Err(error) => {
+                registration.remove();
+                return Err(error);
+            }
+        };
         self.next_listener_registration_rep = representation;
         let registration_id = registration.correlation_id();
         self.observer
@@ -95,10 +107,7 @@ impl HostState {
             .lock()
             .entry(self.generation_id)
             .or_default()
-            .push(registration_id.clone());
-        let accounting_id = self.next_registration.fetch_add(1, Ordering::SeqCst) + 1;
-        self.handles.push(accounting_id);
-        self.observer.resources.lock().handles += 1;
+            .insert(representation, registration_id);
         #[cfg(feature = "test-support")]
         self.observer
             .event_registration_representations
@@ -112,14 +121,12 @@ impl HostState {
                     representation,
                     WasmListenerRegistrationRecord {
                         control: Some(registration),
-                        registration_id,
                         accounting_id,
                     },
                 )
                 .is_none()
         );
-        self.resources += 1;
-        self.observer.resources.lock().resources += 1;
+        self.account_resource();
         Ok(Resource::new_own(representation))
     }
 }
@@ -180,16 +187,14 @@ impl HostState {
             })?;
         let representation = self.next_continuation_rep;
         self.continuations.insert(representation, next);
-        self.resources += 1;
-        self.observer.resources.lock().resources += 1;
+        self.account_resource();
         Ok(representation)
     }
 
     pub(super) fn retire_continuation(&mut self, representation: u32) {
         self.continuation_failures.remove(&representation);
         if self.continuations.remove(&representation).is_some() {
-            self.resources -= 1;
-            self.observer.resources.lock().resources -= 1;
+            self.retire_resource();
         }
     }
 
@@ -210,8 +215,7 @@ impl HostState {
                 let representation = self.next_invocation_receipt;
                 self.invocation_receipts
                     .insert(representation, identity.clone());
-                self.resources += 1;
-                self.observer.resources.lock().resources += 1;
+                self.account_resource();
                 Ok::<_, wasmtime::Error>(Resource::new_own(representation))
             })
             .transpose()?;
@@ -287,8 +291,7 @@ impl cordis::plugin::portable_event::HostInvocationReceipt for HostState {
         receipt: Resource<cordis::plugin::portable_event::InvocationReceipt>,
     ) -> wasmtime::Result<()> {
         if self.invocation_receipts.remove(&receipt.rep()).is_some() {
-            self.resources -= 1;
-            self.observer.resources.lock().resources -= 1;
+            self.retire_resource();
         }
         Ok(())
     }
@@ -341,8 +344,7 @@ impl cordis::plugin::portable_event::HostContinuation for HostState {
         continuation: Resource<cordis::plugin::portable_event::Continuation>,
     ) -> wasmtime::Result<()> {
         if self.continuations.remove(&continuation.rep()).is_some() {
-            self.resources -= 1;
-            self.observer.resources.lock().resources -= 1;
+            self.retire_resource();
         }
         Ok(())
     }
@@ -357,12 +359,7 @@ impl cordis::plugin::portable_event::HostWaterfallSuspension for HostState {
         let Some(tail) = self.waterfall_suspensions.remove(&suspension.rep()) else {
             return Ok(Err(cordis::plugin::portable_event::Error::AlreadyUsed));
         };
-        self.resources -= 1;
-        {
-            let mut resources = self.observer.resources.lock();
-            resources.resources -= 1;
-            resources.waterfall_suspensions -= 1;
-        }
+        self.retire_waterfall_suspension();
         let outcome = match outcome {
             cordis::plugin::portable_event::WaterfallOutcome::Success(output) => {
                 match portable_packet_request(output) {
@@ -404,10 +401,7 @@ impl cordis::plugin::portable_event::HostWaterfallSuspension for HostState {
             .remove(&suspension.rep())
             .is_some()
         {
-            self.resources -= 1;
-            let mut resources = self.observer.resources.lock();
-            resources.resources -= 1;
-            resources.waterfall_suspensions -= 1;
+            self.retire_waterfall_suspension();
         }
         Ok(())
     }
@@ -420,9 +414,13 @@ impl HostState {
     ) -> u32 {
         let representation = receipt.rep();
         if let Some(identity) = self.invocation_receipts.remove(&representation) {
-            *self.observer.invocation_receipt.lock() = Some((representation, identity));
-            self.resources -= 1;
-            self.observer.resources.lock().resources -= 1;
+            self.observer
+                .invocation_receipts
+                .lock()
+                .entry(self.generation_id)
+                .or_default()
+                .insert(representation, identity);
+            self.retire_resource();
         }
         representation
     }
@@ -434,7 +432,8 @@ impl cordis::plugin::portable_event::HostListenerRegistration for HostState {
         registration: Resource<cordis::plugin::portable_event::ListenerRegistration>,
     ) -> wasmtime::Result<Result<(), cordis::plugin::portable_event::ListenerRegistrationError>>
     {
-        let Some(record) = self.listener_registrations.get_mut(&registration.rep()) else {
+        let rep = registration.rep();
+        let Some(record) = self.listener_registrations.get_mut(&rep) else {
             return Ok(Err(
                 cordis::plugin::portable_event::ListenerRegistrationError::StaleGeneration,
             ));
@@ -444,15 +443,13 @@ impl cordis::plugin::portable_event::HostListenerRegistration for HostState {
                 cordis::plugin::portable_event::ListenerRegistrationError::AlreadyRemoved,
             ));
         };
-        let registration_id = record.registration_id.clone();
         let accounting_id = record.accounting_id;
         let removed = control.remove();
-        self.handles.retain(|id| *id != accounting_id);
-        self.observer.resources.lock().handles -= 1;
+        self.remove_registration_handle(accounting_id);
         {
             let mut registrations = self.observer.event_registrations.lock();
             if let Some(generation) = registrations.get_mut(&self.generation_id) {
-                generation.retain(|id| id != &registration_id);
+                generation.remove(&rep);
                 if generation.is_empty() {
                     registrations.remove(&self.generation_id);
                 }
@@ -487,8 +484,7 @@ impl cordis::plugin::portable_event::HostListenerRegistration for HostState {
             .remove(&registration.rep())
             .is_some()
         {
-            self.resources -= 1;
-            self.observer.resources.lock().resources -= 1;
+            self.retire_resource();
         }
         Ok(())
     }
@@ -621,8 +617,14 @@ impl cordis::plugin::portable_event::Host for HostState {
             Ok(tail) => tail,
             Err(error) => return Ok(Err(self.portable_waterfall_error(error)?)),
         };
-        let args = portable_response(tail.args().clone())
-            .map_err(cordis::plugin::portable_event::Error::AdapterError)?;
+        let args = match portable_response(tail.args().clone()) {
+            Ok(args) => args,
+            Err(message) => {
+                return Ok(Err(cordis::plugin::portable_event::Error::AdapterError(
+                    message,
+                )));
+            }
+        };
         self.next_waterfall_suspension_rep = self
             .next_waterfall_suspension_rep
             .checked_add(1)
@@ -633,12 +635,7 @@ impl cordis::plugin::portable_event::Host for HostState {
                 .insert(representation, tail)
                 .is_none()
         );
-        self.resources += 1;
-        {
-            let mut resources = self.observer.resources.lock();
-            resources.resources += 1;
-            resources.waterfall_suspensions += 1;
-        }
+        self.account_waterfall_suspension();
         #[cfg(feature = "test-support")]
         let checkpoint = self.observer.waterfall_checkpoint.lock().clone();
         #[cfg(feature = "test-support")]
@@ -705,9 +702,12 @@ impl cordis::plugin::portable_event::Host for HostState {
                         message,
                     })
                 })?;
-                let actor = actor.upgrade().unwrap_or_else(|| {
-                    panic!("Wasm Event Around generation is no longer callable")
-                });
+                let actor = actor.upgrade().ok_or_else(|| {
+                    PortableAroundFailure::Domain(PortableEventFailure {
+                        code: "portable/wasm-generation-stale".into(),
+                        message: "Wasm Event Around generation is no longer active".into(),
+                    })
+                })?;
                 match actor.invoke_portable_around(callback, packet, next).await {
                     Ok(output) => Ok(output),
                     Err(WasmAroundInvocationError::Around(error)) => Err(error),
@@ -740,6 +740,7 @@ impl cordis::plugin::event::Host for HostState {
             .foreign
             .as_ref()
             .ok_or_else(|| host_error("host context unavailable before activation"))?;
+        self.ensure_registration_handle_capacity()?;
         let actor = self.actor.clone();
         match kind {
             cordis::plugin::types::EventListenerKind::Responder => foreign
@@ -772,9 +773,7 @@ impl cordis::plugin::event::Host for HostState {
                 }))
                 .map_err(|error| host_error(error.to_string()))?,
         };
-        let id = self.next_registration.fetch_add(1, Ordering::SeqCst) + 1;
-        self.handles.push(id);
-        self.observer.resources.lock().handles += 1;
+        let id = self.alloc_registration_handle()?;
         Ok(Ok(id))
     }
 
@@ -813,5 +812,134 @@ impl cordis::plugin::event::Host for HostState {
             validate_packet(packet).map_err(|error| host_error(error.to_string()))?;
         }
         Ok(result)
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use crate::contract_registration_tests::{captured_context, test_host_state};
+    use crate::test_harness::{self as harness, cordis_test};
+    use cordis_core::Context;
+
+    cordis_test! {
+        async fn stale_actor_event_callbacks_fail_closed_and_sorted_listener_removal_holds() {
+            let root = Context::new();
+            let (provider_fiber, provider) = captured_context(&root).await;
+            let (consumer_fiber, consumer) = captured_context(&root).await;
+            let observer = WasmObserver::default();
+            let mut state = test_host_state(provider, observer.clone());
+
+            let wit_side = |iface: &str| cordis::plugin::portable_service::Contract {
+                namespace: "cordis.test".into(),
+                package_name: "ev-stale".into(),
+                interface_name: iface.into(),
+                exact_version: "1.0.0".into(),
+                schema_sha256: vec![3; 32],
+            };
+            let wit_ev_contract = cordis::plugin::portable_event::EventContract {
+                name: "cordis.test.ev.stale".into(),
+                args: wit_side("args"),
+                output: wit_side("out"),
+            };
+            let core_ev_contract = core_portable_event_contract(wit_ev_contract.clone()).unwrap();
+
+            // Register both a query listener and an around listener while `state.actor` is dead (`Weak::new()`).
+            let reg_query = cordis::plugin::portable_event::Host::register_query(
+                &mut state,
+                Resource::new_borrow(CONTEXT_RESOURCE_REP),
+                wit_ev_contract.clone(),
+                1,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let reg_around = cordis::plugin::portable_event::Host::register_around(
+                &mut state,
+                Resource::new_borrow(CONTEXT_RESOURCE_REP),
+                wit_ev_contract,
+                2,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(observer.event_registrations().len(), 2);
+            assert_eq!(state.handles, vec![1, 2]);
+
+            // Dispatching must surface structured "portable/wasm-generation-stale" rather than panicking!
+            let around_err = consumer
+                .query_portable(
+                    core_ev_contract.clone(),
+                    Routing::Unscoped,
+                    CoreValuePacket {
+                        root: 0,
+                        nodes: vec![CorePortableValueNode::Unit],
+                    },
+                )
+                .await
+                .expect_err("stale around actor must return structured failure");
+            let PortableEventDispatchError::Dispatch(DispatchError::Invocation(inv_around)) =
+                around_err
+            else {
+                panic!("expected around invocation failure, got {around_err:?}");
+            };
+            assert_eq!(
+                inv_around.portable_failure().unwrap().code,
+                "portable/wasm-generation-stale"
+            );
+
+            // Remove around listener first (index 1 in sorted handles & BTreeMap) and verify plain query listener too.
+            cordis::plugin::portable_event::HostListenerRegistration::remove(
+                &mut state,
+                Resource::new_borrow(reg_around.rep()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(state.handles, vec![1]);
+            assert_eq!(observer.event_registrations().len(), 1);
+
+            let query_err = consumer
+                .query_portable(
+                    core_ev_contract,
+                    Routing::Unscoped,
+                    CoreValuePacket {
+                        root: 0,
+                        nodes: vec![CorePortableValueNode::Unit],
+                    },
+                )
+                .await
+                .expect_err("stale plain actor must return structured failure");
+            let PortableEventDispatchError::Dispatch(DispatchError::Invocation(inv_plain)) =
+                query_err
+            else {
+                panic!("expected plain invocation failure, got {query_err:?}");
+            };
+            assert_eq!(
+                inv_plain.portable_failure().unwrap().code,
+                "portable/wasm-generation-stale"
+            );
+
+            cordis::plugin::portable_event::HostListenerRegistration::remove(
+                &mut state,
+                Resource::new_borrow(reg_query.rep()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(state.handles.is_empty());
+            assert!(observer.event_registrations().is_empty());
+
+            cordis::plugin::portable_event::HostListenerRegistration::drop(&mut state, reg_around)
+                .await
+                .unwrap();
+            cordis::plugin::portable_event::HostListenerRegistration::drop(&mut state, reg_query)
+                .await
+                .unwrap();
+            drop(state);
+            assert_eq!(observer.resources(), WasmResourceSnapshot::default());
+            consumer_fiber.dispose().await.unwrap();
+            provider_fiber.dispose().await.unwrap();
+        }
     }
 }

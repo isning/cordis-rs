@@ -5,13 +5,15 @@ use crate::{
     V8ActorExecutor, V8CompatibilityDomainId, V8GuestConfig, V8PackageConfigSourceAdapter,
     V8PackageModulePlugin,
 };
+use anyhow::Context as _;
 use cordis_core::{Plugin, PreparedPlugin};
 use cordis_executor::ForeignPlugin;
+use cordis_loader::package_catalog::{PreparedTargetCatalog, PreparedTargetCatalogBuilder};
 use cordis_loader::plan::{EntryId, InjectEntry, LoadPlan, LoadPlanBuilder, PluginEntry};
 use cordis_loader::resolver::PluginRequest;
 use cordis_package::{
-    CatalogResolveError, PreparedTargetCatalog, PreparedTargetCatalogBuilder,
-    PreparedTargetIdentity, Sha256Digest, TargetFailure, TargetPhase,
+    CatalogResolveError, PreparedTargetIdentity, PreparedTargetSpec, Sha256Digest, TargetFailure,
+    TargetPhase,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -285,6 +287,28 @@ pub struct DshWebComposition {
     inventory_sha256: String,
 }
 
+fn stream_regular_file_sha256(path: &Path, max_bytes: u64) -> anyhow::Result<Sha256Digest> {
+    use sha2::Digest as _;
+    let mut file = cordis_bundle::safe_fs::open_regular_file(
+        path,
+        cordis_bundle::safe_fs::SymlinkPolicy::Follow,
+    )?;
+    let len = file.metadata()?.len();
+    anyhow::ensure!(
+        len <= max_bytes,
+        "entry source `{}` size {len} exceeds maximum {max_bytes} bytes",
+        path.display()
+    );
+    let mut hasher = sha2::Sha256::new();
+    let copied = std::io::copy(&mut file, &mut hasher)?;
+    anyhow::ensure!(
+        copied <= max_bytes,
+        "entry source `{}` grew past maximum {max_bytes} bytes while hashing",
+        path.display()
+    );
+    Ok(Sha256Digest::from_bytes(hasher.finalize().into()))
+}
+
 impl DshWebComposition {
     /// Prepare every fixed inventory row through the Node package adapter and catalog seam.
     #[cfg(feature = "v8")]
@@ -356,8 +380,6 @@ impl DshWebComposition {
         disabled: &BTreeMap<String, bool>,
         profile: &Path,
     ) -> anyhow::Result<Self> {
-        // Module inspection evaluates top-level JavaScript. Only inspect
-        // occurrences whose package and entry have passed catalog preflight.
         let declared = Self::prepare_bun(upstream, inventory, runtime.executor())?;
         let specifiers = declared
             .rows()
@@ -485,6 +507,11 @@ impl DshWebComposition {
         let mut builder = PreparedTargetCatalogBuilder::new();
         let mut rows = Vec::with_capacity(inventory.entries.len());
         for entry in inventory.entries {
+            anyhow::ensure!(
+                !entry.host_export.subpath.trim().is_empty(),
+                "DSH row `{}` has empty hostExport.subpath",
+                entry.id
+            );
             let row_inject = entry.row_inject.clone().unwrap_or_default();
             let declared_inject = match &entry.runtime.inject {
                 Value::Array(entries) => entries
@@ -522,100 +549,148 @@ impl DshWebComposition {
                 || upstream.join(&entry.runtime.module_path),
                 |route| route.entry.clone(),
             );
+            let _ = &entrypoint;
             let mut artifact = entry.package_content_sha256.parse::<Sha256Digest>()?;
             let mut version = entry.package_version.clone();
-            let mut expected_manifest = package.manifest_sha256.clone();
-            let manifest = std::fs::read(package_root.join("package.json"));
-            let entry_source = std::fs::read(&entrypoint);
-            if route.is_some() {
-                let manifest = manifest
-                    .as_ref()
-                    .map_err(|error| anyhow::anyhow!("{error}"))?;
-                let bytes = entry_source
-                    .as_ref()
-                    .map_err(|error| anyhow::anyhow!("{error}"))?;
-                let parsed: Value = serde_json::from_slice(manifest)?;
-                anyhow::ensure!(
-                    parsed["name"].as_str() == Some(&entry.package)
-                        && entrypoint
-                            .canonicalize()?
-                            .starts_with(package_root.canonicalize()?),
-                    "Bun profile target for row {} is outside its selected package identity",
-                    entry.id,
-                );
-                version = parsed["version"].as_str().map(str::to_owned);
-                expected_manifest = Sha256Digest::of(manifest).to_hex();
-                // Profile packages have no pinned Git inventory. Bind the
-                // selected manifest and entry digests as the local input.
-                let local_identity = format!(
-                    "profile-entry-v1:{expected_manifest}:{}",
-                    Sha256Digest::of(bytes).to_hex()
-                );
-                artifact = Sha256Digest::of(local_identity.as_bytes());
-            }
-            let recorded_entrypoint = route.map_or_else(
-                || entry.runtime.module_path.clone(),
-                |route| route.entry.to_string_lossy().into_owned(),
-            );
-            let preparation = manifest
-                .and_then(|bytes| {
-                    let actual = Sha256Digest::of(&bytes).to_hex();
-                    if actual == expected_manifest {
-                        Ok(bytes)
-                    } else {
-                        Err(std::io::Error::other(format!(
-                            "manifest hash mismatch: expected {}, found {actual}",
-                            expected_manifest
-                        )))
-                    }
-                })
-                .and_then(|_| {
-                    entry_source
-                        .as_ref()
-                        .map(|_| ())
-                        .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))
-                })
-                .map_err(|error| {
-                    TargetFailure::new(
-                        TargetPhase::PackageGraph,
-                        format!("package `{}` row `{}`: {error}", entry.package, entry.id),
-                    )
-                    .expect("diagnostic")
-                });
+            let (recorded_entrypoint, preparation): (String, Result<Sha256Digest, TargetFailure>) =
+                if let Some(route) = route {
+                    let pkg_dir = cordis_bundle::ConfinedDir::open_root(&package_root)
+                        .with_context(|| {
+                            format!(
+                                "open confined profile package root `{}` for row `{}`",
+                                package_root.display(),
+                                entry.id
+                            )
+                        })?;
+                    let rel_entry_path = route
+                        .entry
+                        .strip_prefix(&package_root)
+                        .ok()
+                        .or_else(|| {
+                            cordis_permissions_contract::confined_path_strip_prefix(
+                                &route.entry,
+                                pkg_dir.root(),
+                            )
+                        })
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Bun profile target for row {} is outside its selected package identity",
+                                entry.id
+                            )
+                        })?;
+                    let rel_entry_str = rel_entry_path.to_str().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Bun profile target entrypoint for row {} is not valid UTF-8",
+                            entry.id
+                        )
+                    })?;
+                    let rel_entry =
+                        cordis_bundle::SafeRelPath::parse(rel_entry_str).map_err(|err| {
+                            anyhow::anyhow!(
+                                "Bun profile target for row {} has unsafe relative entrypoint `{rel_entry_str}`: {err}",
+                                entry.id
+                            )
+                        })?;
+                    let manifest_rel =
+                        cordis_bundle::SafeRelPath::parse_single_filename("package.json")
+                            .expect("static manifest filename");
+                    let manifest_bytes = pkg_dir
+                        .read_file_bounded(&manifest_rel, crate::MAX_JS_MANIFEST_BYTES as u64)
+                        .with_context(|| {
+                            format!("read confined package.json for profile row `{}`", entry.id)
+                        })?;
+                    let parsed: Value = serde_json::from_slice(&manifest_bytes)?;
+                    anyhow::ensure!(
+                        parsed["name"].as_str() == Some(&entry.package),
+                        "Bun profile target for row {} is outside its selected package identity",
+                        entry.id
+                    );
+                    let entry_bytes = pkg_dir
+                        .read_file_bounded(&rel_entry, crate::MAX_JS_FS_BYTES as u64)
+                        .with_context(|| {
+                            format!(
+                                "read confined profile entrypoint `{rel_entry_str}` for row `{}`",
+                                entry.id
+                            )
+                        })?;
+                    version = parsed["version"].as_str().map(str::to_owned);
+                    let manifest_hex = Sha256Digest::of(&manifest_bytes).to_hex();
+                    let entry_digest = Sha256Digest::of(&entry_bytes);
+                    // Profile packages have no pinned Git inventory. Bind the
+                    // selected manifest and entry digests as the local input.
+                    let local_identity =
+                        format!("profile-entry-v1:{manifest_hex}:{}", entry_digest.to_hex());
+                    artifact = Sha256Digest::of(local_identity.as_bytes());
+                    let recorded = route
+                        .entry
+                        .to_str()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Bun profile target entrypoint for row {} is not valid UTF-8",
+                                entry.id
+                            )
+                        })?
+                        .to_owned();
+                    (recorded, Ok(entry_digest))
+                } else {
+                    let expected_manifest = &package.manifest_sha256;
+                    let check = (|| -> anyhow::Result<Sha256Digest> {
+                        let manifest_bytes = cordis_bundle::safe_fs::read_regular_file_bounded(
+                            &package_root.join("package.json"),
+                            crate::MAX_JS_MANIFEST_BYTES as u64,
+                            cordis_bundle::safe_fs::SymlinkPolicy::Follow,
+                        )?;
+                        let actual = Sha256Digest::of(&manifest_bytes).to_hex();
+                        if actual != *expected_manifest {
+                            anyhow::bail!(
+                                "manifest hash mismatch: expected {expected_manifest}, found {actual}"
+                            );
+                        }
+                        stream_regular_file_sha256(
+                            &upstream.join(&entry.runtime.module_path),
+                            crate::MAX_JS_FS_BYTES as u64,
+                        )
+                    })()
+                    .map_err(|error| {
+                        TargetFailure::new(
+                            TargetPhase::PackageGraph,
+                            format!("package `{}` row `{}`: {error}", entry.package, entry.id),
+                        )
+                        .expect("diagnostic")
+                    });
+                    (entry.runtime.module_path.clone(), check)
+                };
 
             let verified_package = preparation.is_ok().then(|| package_root.clone());
             match preparation {
                 Err(failure) => {
-                    let identity = PreparedTargetIdentity::without_entry_source(
-                        entry.id.clone(),
-                        entry.package.clone(),
-                        version.as_deref(),
-                        artifact,
-                        recorded_entrypoint.clone(),
-                        coordinates.actor,
-                        coordinates.adapter,
-                        coordinates.compatibility,
-                        coordinates.profile,
-                    )?;
+                    let identity = PreparedTargetIdentity::new(PreparedTargetSpec {
+                        resolve_key: &entry.id,
+                        package_name: &entry.package,
+                        package_version: version.as_deref(),
+                        artifact_sha256: artifact,
+                        entrypoint: &recorded_entrypoint,
+                        module_graph_sha256: None,
+                        executor_id: coordinates.actor,
+                        executor_abi: coordinates.adapter,
+                        semantic_profile: coordinates.compatibility,
+                        environment_profile: coordinates.profile,
+                    })?;
                     builder.add_failed(identity, failure)?;
                 }
-                Ok(_) => {
-                    let identity = PreparedTargetIdentity::new(
-                        entry.id.clone(),
-                        entry.package.clone(),
-                        version.as_deref(),
-                        artifact,
-                        recorded_entrypoint.clone(),
-                        Sha256Digest::of(
-                            entry_source
-                                .as_ref()
-                                .expect("successful preparation read entry source"),
-                        ),
-                        coordinates.actor,
-                        coordinates.adapter,
-                        coordinates.compatibility,
-                        coordinates.profile,
-                    )?;
+                Ok(entry_digest) => {
+                    let identity = PreparedTargetIdentity::new(PreparedTargetSpec {
+                        resolve_key: &entry.id,
+                        package_name: &entry.package,
+                        package_version: version.as_deref(),
+                        artifact_sha256: artifact,
+                        entrypoint: &recorded_entrypoint,
+                        module_graph_sha256: Some(entry_digest),
+                        executor_id: coordinates.actor,
+                        executor_abi: coordinates.adapter,
+                        semantic_profile: coordinates.compatibility,
+                        environment_profile: coordinates.profile,
+                    })?;
                     let target = PackageTarget {
                         #[cfg(feature = "v8")]
                         root: package_root,
@@ -711,9 +786,6 @@ impl DshWebComposition {
         &self.rows
     }
     /// Apply the pinned launcher's composed profile before building a managed plan.
-    ///
-    /// The managed plan resolves each updated declaration through the catalog.
-    /// The original preparation results still describe the fixed inventory.
     pub fn apply_profile_rows(&mut self, rows: &[Value]) -> anyhow::Result<()> {
         anyhow::ensure!(
             rows.len() == self.rows.len(),
@@ -749,11 +821,6 @@ impl DshWebComposition {
     }
     /// Consume the fixed composition into its ordered rows and the exact
     /// occurrence preparations produced for those rows.
-    ///
-    /// A prepared Plugin is a single lifecycle input, not a clonable package
-    /// image. Whole-graph activation therefore takes ownership of the
-    /// preparations already made by this composition instead of evaluating a
-    /// package's Config a second time after earlier rows have become live.
     pub fn into_ordered_occurrences(
         self,
     ) -> Vec<(DshWebRow, Result<PreparedPlugin, CatalogResolveError>)> {
@@ -761,10 +828,6 @@ impl DshWebComposition {
     }
 
     /// Consume the fixed composition into one Loader-owned lifecycle plan.
-    ///
-    /// The catalog remains the only package resolver.  Row ids, config,
-    /// dependency overlays, enablement and order are transferred without
-    /// pre-admitting any Fiber outside Loader ownership.
     pub fn into_managed_plan(
         self,
         effective_disabled: &BTreeMap<String, bool>,
@@ -859,8 +922,6 @@ struct Runtime {
     inject: Value,
 }
 #[derive(Deserialize)]
-// Keep validating the same inventory schema in a Bun-only build.
-#[cfg_attr(not(feature = "v8"), allow(dead_code))]
 struct HostExport {
     subpath: String,
 }
@@ -874,7 +935,6 @@ struct Entry {
     package_version: Option<String>,
     package_path: PathBuf,
     package_content_sha256: String,
-    #[cfg_attr(not(feature = "v8"), allow(dead_code))]
     host_export: HostExport,
     runtime: Runtime,
     source: SourceProvenance,
@@ -888,19 +948,276 @@ struct Entry {
 #[cfg(all(test, feature = "v8"))]
 mod tests {
     use super::*;
-    use crate::{V8ActorTerminal, V8EnvironmentProfile};
+    use crate::{V8ActorTerminal, V8CompatibilityDomainOptions, V8EnvironmentProfile};
     use cordis_package::{TargetPhase, TargetTerminalState};
 
     const INVENTORY: &[u8] =
         include_bytes!("../../../docs/research/cordis-rs/dsh-web-inventory.json");
 
+    struct StubAdapter;
+
+    impl DshRuntimeAdapter for StubAdapter {
+        fn coordinates(&self) -> RuntimeCoordinates {
+            RuntimeCoordinates {
+                actor: "stub-actor",
+                adapter: "stub-adapter@1",
+                compatibility: "stub",
+                profile: "stub",
+            }
+        }
+
+        fn prepare_occurrence(
+            &self,
+            target: &PackageTarget,
+            _config: Option<Value>,
+            _inject: &[String],
+        ) -> Result<PreparedPlugin, TargetFailure> {
+            Err(TargetFailure::new(
+                TargetPhase::OccurrencePrepare,
+                format!("stub rejected `{}` `{}`", target.package, target.row),
+            )
+            .expect("diagnostic"))
+        }
+    }
+
+    #[test]
+    fn empty_host_export_subpath_and_outside_symlink_profile_entrypoint_fail_closed() {
+        let mut parsed: Value = serde_json::from_slice(INVENTORY).expect("parse inventory");
+        parsed["entries"][0]["hostExport"]["subpath"] = Value::String("   ".to_owned());
+        let empty_subpath = DshWebComposition::prepare_with_runtime(
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            &serde_json::to_vec(&parsed).expect("serialize inventory"),
+            &BTreeMap::new(),
+            Arc::new(StubAdapter),
+        );
+        let err = match empty_subpath {
+            Ok(_) => panic!("empty hostExport.subpath must fail closed"),
+            Err(err) => format!("{err:#}"),
+        };
+        assert!(err.contains("empty hostExport.subpath"), "{err}");
+
+        // Exercise stream_regular_file_sha256 bounded reads and non-profile manifest hash mismatch.
+        let hash_dir = std::env::temp_dir().join(format!(
+            "cordis-dsh-web-hash-{:016x}",
+            getrandom::u64().unwrap()
+        ));
+        std::fs::create_dir_all(&hash_dir).unwrap();
+        let sample_file = hash_dir.join("entry.js");
+        std::fs::write(&sample_file, b"export default 42;\n").unwrap();
+        let digest = stream_regular_file_sha256(&sample_file, 64).expect("bounded sha256");
+        assert_eq!(digest, Sha256Digest::of(b"export default 42;\n"));
+        let oversize = stream_regular_file_sha256(&sample_file, 4).unwrap_err();
+        assert!(
+            oversize.to_string().contains("exceeds maximum"),
+            "{oversize:#}"
+        );
+
+        let mut single_inv: Value = serde_json::from_slice(INVENTORY).expect("parse inventory");
+        single_inv["entries"] = Value::Array(vec![single_inv["entries"][0].clone()]);
+        single_inv["counts"]["entries"] = Value::from(1);
+        let rel_pkg = single_inv["entries"][0]["runtime"]["packageDir"]
+            .as_str()
+            .unwrap_or("packages/plugin-manager")
+            .to_owned();
+        std::fs::create_dir_all(hash_dir.join(&rel_pkg)).unwrap();
+        std::fs::write(
+            hash_dir.join(&rel_pkg).join("package.json"),
+            br#"{"name":"tampered","version":"0.0.0"}"#,
+        )
+        .unwrap();
+        let mismatch_comp = DshWebComposition::prepare_with_runtime(
+            &hash_dir,
+            &serde_json::to_vec(&single_inv).unwrap(),
+            &BTreeMap::new(),
+            Arc::new(StubAdapter),
+        )
+        .expect("records failed target binding");
+        assert_eq!(mismatch_comp.failures().count(), 1);
+        let _ = std::fs::remove_dir_all(&hash_dir);
+
+        #[cfg(unix)]
+        {
+            let unique = format!(
+                "cordis-dsh-web-confined-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            );
+            let scratch = std::env::temp_dir().join(unique);
+            let pkg_dir = scratch.join("pkg");
+            let outside_file = scratch.join("outside.js");
+            std::fs::create_dir_all(&pkg_dir).expect("create pkg dir");
+            std::fs::write(&outside_file, b"export default {};\n").expect("write outside");
+            let first_pkg = parsed["entries"][0]["package"]
+                .as_str()
+                .expect("package name")
+                .to_owned();
+            let first_mod = parsed["entries"][0]["module"]
+                .as_str()
+                .expect("module name")
+                .to_owned();
+            std::fs::write(
+                pkg_dir.join("package.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "name": first_pkg,
+                    "version": "1.0.0"
+                }))
+                .expect("manifest bytes"),
+            )
+            .expect("write package.json");
+            let link_entry = pkg_dir.join("index.js");
+            std::os::unix::fs::symlink(&outside_file, &link_entry).expect("create symlink");
+
+            let mut valid_inventory: Value =
+                serde_json::from_slice(INVENTORY).expect("parse inventory");
+            valid_inventory["entries"] = Value::Array(vec![valid_inventory["entries"][0].clone()]);
+            valid_inventory["counts"]["entries"] = Value::from(1);
+            let mut routes = BTreeMap::new();
+            routes.insert(
+                first_mod.clone(),
+                ProfilePackageRoute {
+                    root: pkg_dir.clone(),
+                    entry: link_entry.clone(),
+                },
+            );
+            let outcome = DshWebComposition::prepare_with_runtime(
+                &scratch,
+                &serde_json::to_vec(&valid_inventory).expect("serialize 1-row inventory"),
+                &routes,
+                Arc::new(StubAdapter),
+            );
+            assert!(
+                outcome.is_err(),
+                "ConfinedDir must block symlink entrypoint escaping package root before read"
+            );
+
+            // Replace symlink with a valid confined regular file and exercise missing-root, outside-entry, missing-manifest, mismatched + matching profile package identity.
+            std::fs::remove_file(&link_entry).expect("remove symlink");
+
+            let mut missing_root_routes = BTreeMap::new();
+            missing_root_routes.insert(
+                first_mod.clone(),
+                ProfilePackageRoute {
+                    root: pkg_dir.join("nonexistent-root"),
+                    entry: pkg_dir.join("nonexistent-root/index.js"),
+                },
+            );
+            assert!(
+                DshWebComposition::prepare_with_runtime(
+                    &scratch,
+                    &serde_json::to_vec(&valid_inventory).expect("serialize 1-row inventory"),
+                    &missing_root_routes,
+                    Arc::new(StubAdapter),
+                )
+                .is_err()
+            );
+
+            let mut outside_entry_routes = BTreeMap::new();
+            outside_entry_routes.insert(
+                first_mod.clone(),
+                ProfilePackageRoute {
+                    root: pkg_dir.clone(),
+                    entry: outside_file.clone(),
+                },
+            );
+            assert!(
+                DshWebComposition::prepare_with_runtime(
+                    &scratch,
+                    &serde_json::to_vec(&valid_inventory).expect("serialize 1-row inventory"),
+                    &outside_entry_routes,
+                    Arc::new(StubAdapter),
+                )
+                .is_err()
+            );
+
+            std::fs::remove_file(pkg_dir.join("package.json")).expect("remove package.json");
+            assert!(
+                DshWebComposition::prepare_with_runtime(
+                    &scratch,
+                    &serde_json::to_vec(&valid_inventory).expect("serialize 1-row inventory"),
+                    &routes,
+                    Arc::new(StubAdapter),
+                )
+                .is_err()
+            );
+
+            std::fs::write(
+                pkg_dir.join("package.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "name": first_pkg,
+                    "version": "1.2.3"
+                }))
+                .expect("manifest bytes"),
+            )
+            .expect("write package.json before entrypoint exists");
+            assert!(
+                DshWebComposition::prepare_with_runtime(
+                    &scratch,
+                    &serde_json::to_vec(&valid_inventory).expect("serialize 1-row inventory"),
+                    &routes,
+                    Arc::new(StubAdapter),
+                )
+                .is_err()
+            );
+
+            std::fs::write(&link_entry, b"export default function () {}\n")
+                .expect("write confined regular entrypoint");
+            std::fs::write(
+                pkg_dir.join("package.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "name": "wrong-package-identity",
+                    "version": "1.2.3"
+                }))
+                .expect("manifest bytes"),
+            )
+            .expect("write mismatched package.json");
+            let mismatch_id = DshWebComposition::prepare_with_runtime(
+                &scratch,
+                &serde_json::to_vec(&valid_inventory).expect("serialize 1-row inventory"),
+                &routes,
+                Arc::new(StubAdapter),
+            );
+            assert!(
+                mismatch_id.is_err(),
+                "mismatched profile package.json name must fail closed"
+            );
+
+            std::fs::write(
+                pkg_dir.join("package.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "name": first_pkg,
+                    "version": "1.2.3"
+                }))
+                .expect("manifest bytes"),
+            )
+            .expect("write matching package.json");
+            let ok_comp = DshWebComposition::prepare_with_runtime(
+                &scratch,
+                &serde_json::to_vec(&valid_inventory).expect("serialize 1-row inventory"),
+                &routes,
+                Arc::new(StubAdapter),
+            )
+            .expect("valid confined profile package must prepare cleanly");
+            assert_eq!(ok_comp.rows().len(), 1);
+            let (_, stub_failure) = ok_comp
+                .failures()
+                .next()
+                .expect("StubAdapter rejects at OccurrencePrepare after PackageGraph succeeds");
+            assert_eq!(stub_failure.phase(), TargetPhase::OccurrencePrepare);
+            let _ = std::fs::remove_dir_all(&scratch);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_preparation_keeps_every_row_and_names_package_stage_and_terminal() {
         let domain = V8CompatibilityDomainId::new("acceptance/t062-failure").unwrap();
         let executor = Arc::new(
-            V8ActorExecutor::start_compatibility_domain_with_environment(
+            V8ActorExecutor::start_compatibility_domain(
                 domain.clone(),
-                V8EnvironmentProfile::WebT059,
+                V8CompatibilityDomainOptions::default()
+                    .with_environment(V8EnvironmentProfile::WebT059),
             )
             .unwrap(),
         );
@@ -1150,15 +1467,18 @@ mod tests {
 
         let runtime = V8CompatibilityDomainId::new("catalog/v8-baseline").unwrap();
         let v8_executor = Arc::new(
-            V8ActorExecutor::start_compatibility_domain_with_host_modules(
+            V8ActorExecutor::start_compatibility_domain(
                 runtime.clone(),
-                V8EnvironmentProfile::WebT059,
-                [(
-                    "@deepseek-ai/cordis".to_owned(),
-                    "cordis:host".parse().unwrap(),
-                )]
-                .into_iter()
-                .collect(),
+                V8CompatibilityDomainOptions::default()
+                    .with_environment(V8EnvironmentProfile::WebT059)
+                    .with_host_modules(
+                        [(
+                            "@deepseek-ai/cordis".to_owned(),
+                            "cordis:host".parse().unwrap(),
+                        )]
+                        .into_iter()
+                        .collect(),
+                    ),
             )
             .unwrap(),
         );
@@ -1190,15 +1510,18 @@ mod tests {
             PathBuf::from(std::env::var_os("CORDIS_T062_DSH_ROOT").expect("CORDIS_T062_DSH_ROOT"));
         let domain = V8CompatibilityDomainId::new("acceptance/t062-dsh-web").unwrap();
         let executor = Arc::new(
-            V8ActorExecutor::start_compatibility_domain_with_host_modules(
+            V8ActorExecutor::start_compatibility_domain(
                 domain.clone(),
-                V8EnvironmentProfile::WebT059,
-                [(
-                    "@deepseek-ai/cordis".to_owned(),
-                    "cordis:host".parse().unwrap(),
-                )]
-                .into_iter()
-                .collect(),
+                V8CompatibilityDomainOptions::default()
+                    .with_environment(V8EnvironmentProfile::WebT059)
+                    .with_host_modules(
+                        [(
+                            "@deepseek-ai/cordis".to_owned(),
+                            "cordis:host".parse().unwrap(),
+                        )]
+                        .into_iter()
+                        .collect(),
+                    ),
             )
             .unwrap(),
         );

@@ -28,10 +28,9 @@ impl PluginConfig for FixtureConfig {
     }
 }
 
-fn append_log(path: &str, line: &str) {
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{line}");
-    }
+fn append_log(path: &str, line: &str) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(file, "{line}")
 }
 
 struct TaskDropLogger {
@@ -41,13 +40,14 @@ struct TaskDropLogger {
 
 impl Drop for TaskDropLogger {
     fn drop(&mut self) {
-        append_log(&self.path, &format!("task_drop:{}", self.label));
+        let _ = append_log(&self.path, &format!("task_drop:{}", self.label));
     }
 }
 
 #[cordis_plugin(name = "fixture.stabby.lifecycle", export)]
 pub async fn lifecycle_fixture(ctx: Context, cfg: FixtureConfig) -> PluginResult {
-    append_log(&cfg.log_path, &format!("apply:{}", cfg.label));
+    append_log(&cfg.log_path, &format!("apply:{}", cfg.label))
+        .map_err(|e| PluginError::new(e.to_string()))?;
 
     if cfg.mode == "panic" {
         panic!("intentional cdylib panic for {}", cfg.label);
@@ -62,13 +62,14 @@ pub async fn lifecycle_fixture(ctx: Context, cfg: FixtureConfig) -> PluginResult
     let effect_path = cfg.log_path.clone();
     let effect_label = cfg.label.clone();
     ctx.effect_sync(move || {
-        append_log(&effect_path, &format!("effect:{}", effect_label));
+        append_log(&effect_path, &format!("effect:{}", effect_label))
+            .expect("append effect log line");
     })?;
 
     let task_path = cfg.log_path.clone();
     let task_label = cfg.label.clone();
     let _handle = ctx.spawn_task(async move {
-        append_log(&task_path, &format!("task_start:{}", task_label));
+        let _ = append_log(&task_path, &format!("task_start:{}", task_label));
         let _guard = TaskDropLogger {
             path: task_path,
             label: task_label,

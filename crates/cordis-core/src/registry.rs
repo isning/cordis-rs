@@ -486,7 +486,10 @@ mod tests {
         registry.move_fiber(key(second), &fiber);
         assert!(registry.snapshot_group(key(first)).is_empty());
         assert_eq!(registry.snapshot_group(key(second)).len(), 1);
-        assert!(Arc::ptr_eq(&registry.snapshot_group(key(second))[0], &fiber));
+        assert!(Arc::ptr_eq(
+            &registry.snapshot_group(key(second))[0],
+            &fiber
+        ));
         registry.move_fiber(key(second), &fiber);
         assert_eq!(registry.snapshot_group(key(second)).len(), 1);
         assert_eq!(registry.replace_foreign_identity(first, third), second);
@@ -563,7 +566,7 @@ mod tests {
         assert_eq!(registry.resident_fiber_count(), 0);
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn typed_and_anonymous_claims_release_and_prune_their_exact_allocation() {
         let registry = Registry::new();
         let cases = [
@@ -581,6 +584,7 @@ mod tests {
             assert_eq!(registry.resident_fiber_count(), 0);
             assert!(!registry.state.allocations.lock().contains_key(&key));
         }
+    }
     }
 
     #[test]
@@ -864,6 +868,8 @@ mod tests {
 #[cfg(test)]
 mod caller_driven_owner_tests {
     use super::*;
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_harness as harness;
     use crate::{Context, FiberState, Plugin, PreparedPlugin};
     use futures::FutureExt;
     use std::convert::Infallible;
@@ -889,12 +895,12 @@ mod caller_driven_owner_tests {
         }
     }
 
+    crate::test_harness::cordis_test! {
     /// A framework-invariant panic in the typed-removal owner after its
     /// hand-off at the first `Pending` still resumes in the removing caller.
     /// The owner is split at the detach commit exactly as
     /// `Context::remove_plugins` builds it, with a probe panic appended after
     /// the drain.
-    #[tokio::test(flavor = "current_thread")]
     async fn removal_owner_panic_after_first_pending_reaches_the_caller() {
         let ctx = Context::new();
         let gate = Arc::new(tokio::sync::Notify::new());
@@ -910,10 +916,14 @@ mod caller_driven_owner_tests {
             .unwrap()
             .expect("the typed allocation is current");
         let root = ctx.root.clone();
-        let mut owner = Box::pin(crate::effect::CallerDriven::new(crate::runtime::RuntimeBinding::new(None), None, async move {
-            detached.dispose_all(&root).await;
-            std::panic::panic_any("removal owner probe");
-        }));
+        let mut owner = Box::pin(crate::effect::CallerDriven::new(
+            crate::runtime::RuntimeBinding::new(None),
+            None,
+            async move {
+                detached.dispose_all(&root).await;
+                std::panic::panic_any("removal owner probe");
+            },
+        ));
         assert!(futures::poll!(owner.as_mut()).is_pending());
         gate.notify_one();
 
@@ -926,5 +936,6 @@ mod caller_driven_owner_tests {
         let payload = outcome.expect_err("the owner panic reaches the caller");
         assert_eq!(payload.downcast_ref::<&str>(), Some(&"removal owner probe"));
         assert_eq!(handle.state(), FiberState::Disposed);
+    }
     }
 }

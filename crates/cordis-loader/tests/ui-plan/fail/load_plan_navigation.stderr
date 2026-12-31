@@ -8,7 +8,23 @@ error[E0599]: no method named `children` found for struct `LoadPlan` in the curr
  --> tests/ui-plan/fail/load_plan_navigation.rs:7:18
   |
 7 |     let _ = plan.children(&id);
-  |                  ^^^^^^^^ method not found in `LoadPlan`
+  |                  ^^^^^^^^
+  |
+help: there is a method `hidden` with a similar name, but with different arguments
+ --> $CARGO/owo-colors-$VERSION/src/lib.rs
+  |
+  |               fn $name(&self) -> styles::$ty<'_, Self> {
+  |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  | /     style_methods! {
+  | |         /// Make the text bold
+  | |         bold BoldDisplay,
+  | |         /// Make the text dim
+... |
+  | |         strikethrough StrikeThroughDisplay,
+  | |     }
+  | |_____- in this macro invocation
+  = note: this error originates in the macro `style_methods` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0599]: no method named `is_enabled` found for struct `LoadPlan` in the current scope
  --> tests/ui-plan/fail/load_plan_navigation.rs:8:18

@@ -1,9 +1,10 @@
 //! Strongly-typed manifest primitives for `cordis.bundle.json` and runtime descriptors.
 
-use std::fmt::{self, Write as _};
-use std::path::{Component, Path};
+use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
 
+use cordis_permissions_contract::is_bidi_control;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -12,8 +13,27 @@ use thiserror::Error;
 /// injected at build time from Cargo's `TARGET` environment variable.
 pub const HOST_TARGET_TRIPLE: &str = env!("CORDIS_HOST_TARGET_TRIPLE");
 
-/// Default host compatibility range written into freshly built bundles.
-pub const DEFAULT_HOST_COMPAT: &str = ">=0.6.0 <1.0.0";
+/// Default comma-separated SemVer host compatibility range written into freshly built bundles.
+pub const DEFAULT_HOST_COMPAT: &str = ">=0.6.0, <1.0.0";
+
+/// Encodes `bytes` as lowercase ASCII hexadecimal pairwise into `out` (`2` hex bytes per input byte).
+pub fn encode_lower_hex(bytes: &[u8], out: &mut [u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (slot, &b) in out.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+        slot[0] = HEX[(b >> 4) as usize];
+        slot[1] = HEX[(b & 0x0f) as usize];
+    }
+}
+
+pub(crate) fn lower_hex_string<const N: usize>(bytes: &[u8]) -> String {
+    let mut hex = [0u8; N];
+    encode_lower_hex(bytes, &mut hex);
+    let mut out = String::with_capacity(N);
+    for &b in &hex {
+        out.push(b as char);
+    }
+    out
+}
 
 /// Errors returned when constructing or validating strongly-typed bundle primitives.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -56,32 +76,23 @@ pub enum TypeValidationError {
 ///
 /// Guarantees:
 /// - Non-empty
-/// - No NUL bytes, backslashes, or colons (Windows drive prefixes)
-/// - Not absolute
-/// - Every path component is [`Component::Normal`] (no `.` or `..` or empty segments)
+/// - No NUL bytes, backslashes, colons (Windows drive prefixes), control chars, or Bidi overrides
+/// - Not absolute (no leading, trailing, or duplicate `'/'`)
+/// - Every `'/'`-separated path segment is normal (no `.` or `..` or empty segments; intra-segment
+///   dots such as `foo..bar` are permitted)
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SafeRelPath(String);
 
 impl SafeRelPath {
     /// Parses and validates a relative path.
     pub fn parse(raw: &str) -> Result<Self, TypeValidationError> {
-        if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
+        if raw.is_empty() || raw.contains('\\') || raw.contains(':') {
             return Err(TypeValidationError::InvalidPath {
                 value: raw.to_owned(),
-                reason: "must be non-empty without NUL bytes or backslashes".to_owned(),
+                reason: "must be non-empty without backslashes or colons".to_owned(),
             });
         }
-        if raw.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{061C}'
-                        | '\u{200E}'
-                        | '\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                )
-        }) {
+        if raw.chars().any(|c| c.is_control() || is_bidi_control(c)) {
             return Err(TypeValidationError::InvalidPath {
                 value: raw.to_owned(),
                 reason: "control characters and Unicode bidirectional overrides are forbidden"
@@ -91,48 +102,15 @@ impl SafeRelPath {
         if raw.starts_with('/') || raw.ends_with('/') || raw.contains("//") {
             return Err(TypeValidationError::InvalidPath {
                 value: raw.to_owned(),
-                reason: "must be a clean relative path without leading, trailing, or duplicate slashes"
-                    .to_owned(),
+                reason:
+                    "must be a clean relative path without leading, trailing, or duplicate slashes"
+                        .to_owned(),
             });
         }
         if raw.split('/').any(|seg| matches!(seg, "." | "..")) {
             return Err(TypeValidationError::InvalidPath {
                 value: raw.to_owned(),
                 reason: "`.` and `..` path segments are forbidden".to_owned(),
-            });
-        }
-        let path = Path::new(raw);
-        if path.is_absolute() {
-            return Err(TypeValidationError::InvalidPath {
-                value: raw.to_owned(),
-                reason: "absolute paths are forbidden".to_owned(),
-            });
-        }
-        let mut has_normal = false;
-        for comp in path.components() {
-            match comp {
-                Component::Normal(seg) => {
-                    let seg_str = seg.to_string_lossy();
-                    if seg_str.contains(':') {
-                        return Err(TypeValidationError::InvalidPath {
-                            value: raw.to_owned(),
-                            reason: "colons and drive prefixes are forbidden".to_owned(),
-                        });
-                    }
-                    has_normal = true;
-                }
-                _ => {
-                    return Err(TypeValidationError::InvalidPath {
-                        value: raw.to_owned(),
-                        reason: "traversal or root components are forbidden".to_owned(),
-                    });
-                }
-            }
-        }
-        if !has_normal {
-            return Err(TypeValidationError::InvalidPath {
-                value: raw.to_owned(),
-                reason: "path must contain at least one segment".to_owned(),
             });
         }
         Ok(Self(raw.to_owned()))
@@ -169,7 +147,7 @@ impl SafeRelPath {
     }
 
     /// Iterates over the normal path segments.
-    pub fn segments(&self) -> impl Iterator<Item = &str> {
+    pub fn segments(&self) -> impl DoubleEndedIterator<Item = &str> {
         self.0.split('/')
     }
 }
@@ -224,8 +202,8 @@ impl<'de> Deserialize<'de> for SafeRelPath {
 /// Validated lowercase 64-hex SHA-256 content digest.
 ///
 /// Serializes as `"sha256:<64-lowercase-hex>"` by default (matching `cordis.bundle.json`'s
-/// `artifact_digest` format). Use [`serde_bare_hex`] for bare 64-hex fields such as
-/// `runtime_deps.bundle_sha256`.
+/// `artifact_digest` format) with zero intermediate `String` allocation. Use [`serde_bare_hex`]
+/// for bare 64-hex fields such as `runtime_deps.bundle_sha256`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Sha256Digest(String);
 
@@ -234,11 +212,11 @@ impl Sha256Digest {
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Self {
         let digest = Sha256::digest(bytes);
-        let mut hex = String::with_capacity(64);
-        for byte in digest {
-            let _ = write!(&mut hex, "{byte:02x}");
-        }
-        Self(hex)
+        Self::from_digest_output(&digest)
+    }
+
+    pub(crate) fn from_digest_output(digest: &[u8]) -> Self {
+        Self(lower_hex_string::<64>(digest))
     }
 
     /// Parses a bare 64-lowercase-hex SHA-256 digest.
@@ -254,12 +232,12 @@ impl Sha256Digest {
 
     /// Parses a `"sha256:<64-lowercase-hex>"` digest string.
     pub fn parse_prefixed(raw: &str) -> Result<Self, TypeValidationError> {
-        let hex = raw
-            .strip_prefix("sha256:")
-            .ok_or_else(|| TypeValidationError::InvalidDigest {
-                value: raw.to_owned(),
-                reason: "expected `sha256:<64-lowercase-hex>` prefix".to_owned(),
-            })?;
+        let hex =
+            raw.strip_prefix("sha256:")
+                .ok_or_else(|| TypeValidationError::InvalidDigest {
+                    value: raw.to_owned(),
+                    reason: "expected `sha256:<64-lowercase-hex>` prefix".to_owned(),
+                })?;
         Self::parse_hex(hex)
     }
 
@@ -292,7 +270,7 @@ impl FromStr for Sha256Digest {
 
 impl Serialize for Sha256Digest {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_prefixed_string())
+        serializer.collect_str(self)
     }
 }
 
@@ -327,9 +305,9 @@ pub mod serde_bare_hex {
 
 /// Validated SemVer host compatibility requirement (`host_compat`).
 ///
-/// Accepts both comma-separated SemVer ranges (`">=0.6.0, <1.0.0"`) and
-/// whitespace-separated comparator pairs (`">=0.6.0 <1.0.0"`), while rejecting
-/// empty or malformed expressions.
+/// Strictly delegates to [`semver::VersionReq::parse`], accepting standard
+/// comma-separated SemVer comparator ranges (`">=0.6.0, <1.0.0"`) while
+/// rejecting empty, whitespace-padded, or whitespace-separated expressions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCompatReq {
     raw: String,
@@ -337,51 +315,27 @@ pub struct HostCompatReq {
 }
 
 impl HostCompatReq {
-    /// Parses and validates a `host_compat` SemVer range expression.
+    /// Parses and validates a `host_compat` SemVer range expression via [`semver::VersionReq::parse`].
     pub fn parse(expr: &str) -> Result<Self, TypeValidationError> {
-        let trimmed = expr.trim();
-        if trimmed.is_empty() {
+        if expr.trim() != expr {
             return Err(TypeValidationError::InvalidHostCompat {
                 value: expr.to_owned(),
-                reason: "host_compat must not be empty".to_owned(),
+                reason: "host_compat must not have leading or trailing whitespace".to_owned(),
             });
         }
-        if let Ok(req) = semver::VersionReq::parse(trimmed) {
-            return Ok(Self {
-                raw: trimmed.to_owned(),
-                req,
-            });
-        }
-        if !trimmed.contains(',') {
-            let mut normalized = String::with_capacity(trimmed.len() + 4);
-            let mut prev_was_op = false;
-            for token in trimmed.split_ascii_whitespace() {
-                if !normalized.is_empty() {
-                    if prev_was_op {
-                        normalized.push(' ');
-                    } else {
-                        normalized.push_str(", ");
-                    }
-                }
-                normalized.push_str(token);
-                prev_was_op = matches!(token, ">=" | "<=" | ">" | "<" | "^" | "~" | "=");
+        let req = semver::VersionReq::parse(expr).map_err(|err| {
+            TypeValidationError::InvalidHostCompat {
+                value: expr.to_owned(),
+                reason: err.to_string(),
             }
-            if let Ok(req) = semver::VersionReq::parse(&normalized) {
-                return Ok(Self {
-                    raw: trimmed.to_owned(),
-                    req,
-                });
-            }
-        }
-        Err(TypeValidationError::InvalidHostCompat {
-            value: expr.to_owned(),
-            reason: semver::VersionReq::parse(trimmed)
-                .expect_err("already checked Ok above")
-                .to_string(),
+        })?;
+        Ok(Self {
+            raw: expr.to_owned(),
+            req,
         })
     }
 
-    /// Returns the original normalized expression string.
+    /// Returns the validated expression string.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.raw
@@ -401,11 +355,12 @@ impl HostCompatReq {
 
     /// Parses `host_version` as SemVer and checks whether it satisfies this requirement.
     pub fn matches_str(&self, host_version: &str) -> Result<bool, TypeValidationError> {
-        let parsed =
-            semver::Version::parse(host_version).map_err(|e| TypeValidationError::InvalidHostCompat {
+        let parsed = semver::Version::parse(host_version).map_err(|e| {
+            TypeValidationError::InvalidHostCompat {
                 value: host_version.to_owned(),
                 reason: format!("invalid host version: {e}"),
-            })?;
+            }
+        })?;
         Ok(self.req.matches(&parsed))
     }
 }
@@ -553,7 +508,11 @@ impl<'de> Deserialize<'de> for TargetTriple {
 
 /// Validates a 16-lowercase-hex `abi_hash` string.
 pub fn validate_abi_hash(value: &str) -> Result<(), TypeValidationError> {
-    if value.len() != 16 || !value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if value.len() != 16
+        || !value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(TypeValidationError::InvalidDigest {
             value: value.to_owned(),
             reason: "abi_hash must be 16 lowercase hex characters".to_owned(),

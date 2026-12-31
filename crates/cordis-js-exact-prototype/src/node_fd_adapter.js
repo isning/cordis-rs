@@ -12,6 +12,7 @@ import {
   op_node_os_fd_read,
   op_node_os_fd_reader_close,
   op_node_os_fd_reader_open,
+  op_node_os_fd_set_raw_mode,
   op_node_os_fd_write,
   op_node_pty_master_adopt,
 } from 'ext:core/ops'
@@ -35,6 +36,11 @@ if (ptyAddon) {
     const fork = module.exports.fork
     module.exports.fork = function (...args) {
       const terminal = Reflect.apply(fork, this, args)
+      const staleOwner = ptyMasters.get(terminal.fd)
+      if (staleOwner !== undefined) {
+        ptyMasters.delete(terminal.fd)
+        void Promise.resolve().then(() => op_node_os_fd_reader_close(staleOwner)).catch(() => {})
+      }
       const owner = op_node_pty_master_adopt(terminal.fd)
       ptyMasters.set(terminal.fd, owner)
       return terminal
@@ -64,6 +70,7 @@ tty.ReadStream = createNativeDescriptorReadStream({
   open: fd => ptyMasters.get(fd) ?? op_node_os_fd_reader_open(fd),
   read: op_node_os_fd_read,
   write: op_node_os_fd_write,
+  setRawMode: op_node_os_fd_set_raw_mode,
   async close(owner, fd) {
     try {
       await op_node_os_fd_reader_close(owner)

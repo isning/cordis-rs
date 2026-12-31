@@ -84,43 +84,154 @@ fn assert_all_ok(label: &str, failures: Vec<String>) {
 #[test]
 fn application_facade_exports_documented_root_and_explicit_whitelist_submodules() {
     let cases = [
-        SurfaceTypeCase { label: "root_box_error", type_name: std::any::type_name::<BoxError>() },
-        SurfaceTypeCase { label: "root_root_config", type_name: std::any::type_name::<RootConfig>() },
-        SurfaceTypeCase { label: "root_fiber_handle", type_name: std::any::type_name::<FiberHandle>() },
-        SurfaceTypeCase { label: "root_fiber_id", type_name: std::any::type_name::<FiberId>() },
-        SurfaceTypeCase { label: "root_fiber_state", type_name: std::any::type_name::<FiberState>() },
-        SurfaceTypeCase { label: "root_inject_spec", type_name: std::any::type_name::<InjectSpec>() },
-        SurfaceTypeCase { label: "root_level", type_name: std::any::type_name::<Level>() },
-        SurfaceTypeCase { label: "root_logger", type_name: std::any::type_name::<Logger>() },
-        SurfaceTypeCase { label: "root_prepared_change", type_name: std::any::type_name::<PreparedChange>() },
-        SurfaceTypeCase { label: "root_query_outcome", type_name: std::any::type_name::<QueryOutcome<u32>>() },
-        SurfaceTypeCase { label: "root_scope", type_name: std::any::type_name::<Scope>() },
-        SurfaceTypeCase { label: "root_service_realm", type_name: std::any::type_name::<ServiceRealm>() },
-        SurfaceTypeCase { label: "root_update_outcome", type_name: std::any::type_name::<UpdateOutcome>() },
-        SurfaceTypeCase { label: "effect_cleanup_receipt", type_name: std::any::type_name::<effect::EffectCleanupReceipt>() },
-        SurfaceTypeCase { label: "effect_failure", type_name: std::any::type_name::<effect::EffectFailure>() },
-        SurfaceTypeCase { label: "effect_failure_kind", type_name: std::any::type_name::<effect::EffectFailureKind>() },
-        SurfaceTypeCase { label: "effect_registration", type_name: std::any::type_name::<effect::EffectRegistration>() },
-        SurfaceTypeCase { label: "effect_registration_error", type_name: std::any::type_name::<effect::EffectRegistrationError>() },
-        SurfaceTypeCase { label: "effect_task_registration_error", type_name: std::any::type_name::<effect::TaskRegistrationError>() },
-        SurfaceTypeCase { label: "event_dispatch_error", type_name: std::any::type_name::<event::DispatchError>() },
-        SurfaceTypeCase { label: "event_dispatch_error_kind", type_name: std::any::type_name::<event::DispatchErrorKind>() },
-        SurfaceTypeCase { label: "event_reg_error", type_name: std::any::type_name::<event::ListenerRegistrationError>() },
-        SurfaceTypeCase { label: "event_reg_error_kind", type_name: std::any::type_name::<event::ListenerRegistrationErrorKind>() },
-        SurfaceTypeCase { label: "event_wire_codec_id", type_name: std::any::type_name::<event::WireCodecId>() },
-        SurfaceTypeCase { label: "event_wire_codec_mask", type_name: std::any::type_name::<event::WireCodecMask>() },
-        SurfaceTypeCase { label: "event_invalid_wire_codec_id", type_name: std::any::type_name::<event::InvalidWireCodecId>() },
-        SurfaceTypeCase { label: "event_wire_bytes", type_name: std::any::type_name::<event::WireBytes>() },
-        SurfaceTypeCase { label: "event_wire_event", type_name: std::any::type_name::<event::WireEvent>() },
-        SurfaceTypeCase { label: "event_wire_transcoder", type_name: std::any::type_name::<event::WireTranscoder<u32, u32>>() },
-        SurfaceTypeCase { label: "event_opaque_wire_payload", type_name: std::any::type_name::<event::OpaqueWirePayload>() },
-        SurfaceTypeCase { label: "plugin_inject_spec", type_name: std::any::type_name::<plugin::InjectSpec>() },
-        SurfaceTypeCase { label: "plugin_prepared_change", type_name: std::any::type_name::<plugin::PreparedChange>() },
-        SurfaceTypeCase { label: "plugin_prepared_plugin", type_name: std::any::type_name::<plugin::PreparedPlugin>() },
-        SurfaceTypeCase { label: "lifecycle_spawn_error", type_name: std::any::type_name::<lifecycle::SpawnError>() },
-        SurfaceTypeCase { label: "logger_record", type_name: std::any::type_name::<logger::LogRecord>() },
-        SurfaceTypeCase { label: "observation_snapshot", type_name: std::any::type_name::<observation::RuntimeSnapshot>() },
-        SurfaceTypeCase { label: "service_lookup_error", type_name: std::any::type_name::<service::ServiceLookupError>() },
+        SurfaceTypeCase {
+            label: "root_box_error",
+            type_name: std::any::type_name::<BoxError>(),
+        },
+        SurfaceTypeCase {
+            label: "root_root_config",
+            type_name: std::any::type_name::<RootConfig>(),
+        },
+        SurfaceTypeCase {
+            label: "root_fiber_handle",
+            type_name: std::any::type_name::<FiberHandle>(),
+        },
+        SurfaceTypeCase {
+            label: "root_fiber_id",
+            type_name: std::any::type_name::<FiberId>(),
+        },
+        SurfaceTypeCase {
+            label: "root_fiber_state",
+            type_name: std::any::type_name::<FiberState>(),
+        },
+        SurfaceTypeCase {
+            label: "root_inject_spec",
+            type_name: std::any::type_name::<InjectSpec>(),
+        },
+        SurfaceTypeCase {
+            label: "root_level",
+            type_name: std::any::type_name::<Level>(),
+        },
+        SurfaceTypeCase {
+            label: "root_logger",
+            type_name: std::any::type_name::<Logger>(),
+        },
+        SurfaceTypeCase {
+            label: "root_prepared_change",
+            type_name: std::any::type_name::<PreparedChange>(),
+        },
+        SurfaceTypeCase {
+            label: "root_query_outcome",
+            type_name: std::any::type_name::<QueryOutcome<u32>>(),
+        },
+        SurfaceTypeCase {
+            label: "root_scope",
+            type_name: std::any::type_name::<Scope>(),
+        },
+        SurfaceTypeCase {
+            label: "root_service_realm",
+            type_name: std::any::type_name::<ServiceRealm>(),
+        },
+        SurfaceTypeCase {
+            label: "root_update_outcome",
+            type_name: std::any::type_name::<UpdateOutcome>(),
+        },
+        SurfaceTypeCase {
+            label: "effect_cleanup_receipt",
+            type_name: std::any::type_name::<effect::EffectCleanupReceipt>(),
+        },
+        SurfaceTypeCase {
+            label: "effect_failure",
+            type_name: std::any::type_name::<effect::EffectFailure>(),
+        },
+        SurfaceTypeCase {
+            label: "effect_failure_kind",
+            type_name: std::any::type_name::<effect::EffectFailureKind>(),
+        },
+        SurfaceTypeCase {
+            label: "effect_registration",
+            type_name: std::any::type_name::<effect::EffectRegistration>(),
+        },
+        SurfaceTypeCase {
+            label: "effect_registration_error",
+            type_name: std::any::type_name::<effect::EffectRegistrationError>(),
+        },
+        SurfaceTypeCase {
+            label: "effect_task_registration_error",
+            type_name: std::any::type_name::<effect::TaskRegistrationError>(),
+        },
+        SurfaceTypeCase {
+            label: "event_dispatch_error",
+            type_name: std::any::type_name::<event::DispatchError>(),
+        },
+        SurfaceTypeCase {
+            label: "event_dispatch_error_kind",
+            type_name: std::any::type_name::<event::DispatchErrorKind>(),
+        },
+        SurfaceTypeCase {
+            label: "event_reg_error",
+            type_name: std::any::type_name::<event::ListenerRegistrationError>(),
+        },
+        SurfaceTypeCase {
+            label: "event_reg_error_kind",
+            type_name: std::any::type_name::<event::ListenerRegistrationErrorKind>(),
+        },
+        SurfaceTypeCase {
+            label: "event_wire_codec_id",
+            type_name: std::any::type_name::<event::WireCodecId>(),
+        },
+        SurfaceTypeCase {
+            label: "event_wire_codec_mask",
+            type_name: std::any::type_name::<event::WireCodecMask>(),
+        },
+        SurfaceTypeCase {
+            label: "event_invalid_wire_codec_id",
+            type_name: std::any::type_name::<event::InvalidWireCodecId>(),
+        },
+        SurfaceTypeCase {
+            label: "event_wire_bytes",
+            type_name: std::any::type_name::<event::WireBytes>(),
+        },
+        SurfaceTypeCase {
+            label: "event_wire_event",
+            type_name: std::any::type_name::<event::WireEvent>(),
+        },
+        SurfaceTypeCase {
+            label: "event_wire_transcoder",
+            type_name: std::any::type_name::<event::WireTranscoder<u32, u32>>(),
+        },
+        SurfaceTypeCase {
+            label: "event_opaque_wire_payload",
+            type_name: std::any::type_name::<event::OpaqueWirePayload>(),
+        },
+        SurfaceTypeCase {
+            label: "plugin_inject_spec",
+            type_name: std::any::type_name::<plugin::InjectSpec>(),
+        },
+        SurfaceTypeCase {
+            label: "plugin_prepared_change",
+            type_name: std::any::type_name::<plugin::PreparedChange>(),
+        },
+        SurfaceTypeCase {
+            label: "plugin_prepared_plugin",
+            type_name: std::any::type_name::<plugin::PreparedPlugin>(),
+        },
+        SurfaceTypeCase {
+            label: "lifecycle_spawn_error",
+            type_name: std::any::type_name::<lifecycle::SpawnError>(),
+        },
+        SurfaceTypeCase {
+            label: "logger_record",
+            type_name: std::any::type_name::<logger::LogRecord>(),
+        },
+        SurfaceTypeCase {
+            label: "observation_snapshot",
+            type_name: std::any::type_name::<observation::RuntimeSnapshot>(),
+        },
+        SurfaceTypeCase {
+            label: "service_lookup_error",
+            type_name: std::any::type_name::<service::ServiceLookupError>(),
+        },
     ];
 
     let mut failures = Vec::new();
@@ -134,7 +245,11 @@ fn application_facade_exports_documented_root_and_explicit_whitelist_submodules(
     let root = Context::new();
     let _same_root = root.root();
     let _pub = root.provide(Arc::new(FacadeService)).unwrap();
-    assert_eq!(root.resolve_config::<FacadeService>(Some(&2), Some(&3)).unwrap(), 5);
+    assert_eq!(
+        root.resolve_config::<FacadeService>(Some(&2), Some(&3))
+            .unwrap(),
+        5
+    );
     let _reg = root
         .on::<Ping, _>(event::observer_sync(|_, _: u32| Ok::<_, Infallible>(())))
         .unwrap();

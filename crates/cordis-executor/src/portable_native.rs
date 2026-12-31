@@ -1701,8 +1701,14 @@ mod reserve_call_shape_tests {
     }
 
     fn cap_contract() -> PortableContract {
-        PortableContract::new("cordis.test", "capability", "reserve-cap", "1.0.0", [77; 32])
-            .unwrap()
+        PortableContract::new(
+            "cordis.test",
+            "capability",
+            "reserve-cap",
+            "1.0.0",
+            [77; 32],
+        )
+        .unwrap()
     }
 
     macro_rules! define_shape_service {
@@ -1732,9 +1738,7 @@ mod reserve_call_shape_tests {
                     Ok(unit_packet())
                 }
 
-                fn decode_request(
-                    _packet: ValuePacket,
-                ) -> Result<(), NativePortableCodecError> {
+                fn decode_request(_packet: ValuePacket) -> Result<(), NativePortableCodecError> {
                     Ok(())
                 }
 
@@ -1742,9 +1746,7 @@ mod reserve_call_shape_tests {
                     Ok(unit_packet())
                 }
 
-                fn decode_response(
-                    _packet: ValuePacket,
-                ) -> Result<(), NativePortableCodecError> {
+                fn decode_response(_packet: ValuePacket) -> Result<(), NativePortableCodecError> {
                     Ok(())
                 }
             }

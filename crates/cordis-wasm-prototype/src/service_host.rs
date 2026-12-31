@@ -73,27 +73,51 @@ impl PortableServiceEndpoint for WasmPortableEndpoint {
         &self,
         envelope: &PortableCallEnvelope,
     ) -> Result<PortableCallReservation, PortableServiceFailure> {
-        let allocate = |count: usize| -> Result<Vec<u32>, PortableServiceFailure> {
+        let exhausted = || PortableServiceFailure {
+            code: "portable/representation-exhausted".into(),
+            message: "Wasm capability representation space exhausted".into(),
+            receipt: None,
+            status: None,
+        };
+        let n_owners = envelope.transfer_count();
+        let n_borrows = envelope.borrow_count();
+        let n_senders = envelope.stream_sender_count();
+        let n_receivers = envelope.stream_receiver_count();
+        let total = n_owners
+            .checked_add(n_borrows)
+            .and_then(|n| n.checked_add(n_senders))
+            .and_then(|n| n.checked_add(n_receivers))
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(exhausted)?;
+        let mut cursor = if total == 0 {
+            0
+        } else {
+            let mut current = self.next_capability_rep.load(Ordering::Relaxed);
+            loop {
+                let end = current.checked_add(total).ok_or_else(exhausted)?;
+                match self.next_capability_rep.compare_exchange_weak(
+                    current,
+                    end,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break current,
+                    Err(actual) => current = actual,
+                }
+            }
+        };
+        let mut take_slice = |count: usize| -> Vec<u32> {
             (0..count)
                 .map(|_| {
-                    cordis_core::__internal::fetch_checked_add_one_u32(
-                        &self.next_capability_rep,
-                        Ordering::SeqCst,
-                    )
-                    .map(|previous| previous + 1)
-                    .ok_or_else(|| PortableServiceFailure {
-                        code: "portable/representation-exhausted".into(),
-                        message: "Wasm capability representation space exhausted".into(),
-                        receipt: None,
-                        status: None,
-                    })
+                    cursor += 1;
+                    cursor
                 })
                 .collect()
         };
-        let owner_reps = allocate(envelope.transfer_count())?;
-        let borrow_reps = allocate(envelope.borrow_count())?;
-        let sender_reps = allocate(envelope.stream_sender_count())?;
-        let receiver_reps = allocate(envelope.stream_receiver_count())?;
+        let owner_reps = take_slice(n_owners);
+        let borrow_reps = take_slice(n_borrows);
+        let sender_reps = take_slice(n_senders);
+        let receiver_reps = take_slice(n_receivers);
         let actor = self.actor.clone();
         let callback = self.callback;
         Ok(PortableCallReservation::new(move |call| {
@@ -252,6 +276,39 @@ pub(super) fn portable_response(packet: CoreValuePacket) -> Result<ValuePacket, 
     })
 }
 
+fn has_duplicate_bounded<I, T>(items: I, len: usize) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: Eq + std::hash::Hash,
+{
+    if len <= 1 {
+        return false;
+    }
+    if len <= 8 {
+        let mut seen: [Option<T>; 8] = std::array::from_fn(|_| None);
+        let mut used = 0;
+        for item in items {
+            if seen[..used]
+                .iter()
+                .flatten()
+                .any(|existing| existing == &item)
+            {
+                return true;
+            }
+            seen[used] = Some(item);
+            used += 1;
+        }
+        return false;
+    }
+    let mut seen = HashSet::with_capacity(len);
+    for item in items {
+        if !seen.insert(item) {
+            return true;
+        }
+    }
+    false
+}
+
 impl cordis::plugin::portable_service::HostServiceReference for HostState {
     async fn invoke(
         &mut self,
@@ -320,14 +377,16 @@ impl cordis::plugin::portable_service::HostServiceReference for HostState {
                 receivers,
             )));
         }
-        let mut occurrences = HashSet::with_capacity(owner_reps.len() + borrow_reps.len());
-        if owner_reps
+        let total_claims = owner_reps.len() + borrow_reps.len();
+        let claim_occurrences = owner_reps
             .iter()
-            .any(|rep| !occurrences.insert(self.capability_owners.get(rep).unwrap().occurrence()))
-            || borrow_reps.iter().any(|rep| {
-                !occurrences.insert(self.capability_references.get(rep).unwrap().occurrence())
-            })
-        {
+            .map(|rep| self.capability_owners.get(rep).unwrap().occurrence())
+            .chain(
+                borrow_reps
+                    .iter()
+                    .map(|rep| self.capability_references.get(rep).unwrap().occurrence()),
+            );
+        if has_duplicate_bounded(claim_occurrences, total_claims) {
             return Ok(CallResult::Refused((
                 cordis::plugin::portable_service::Error::AdapterError(
                     "duplicate capability claim in portable call".into(),
@@ -337,8 +396,8 @@ impl cordis::plugin::portable_service::HostServiceReference for HostState {
                 receivers,
             )));
         }
-        if sender_reps.iter().copied().collect::<HashSet<_>>().len() != sender_reps.len()
-            || receiver_reps.iter().copied().collect::<HashSet<_>>().len() != receiver_reps.len()
+        if has_duplicate_bounded(sender_reps.iter().copied(), sender_reps.len())
+            || has_duplicate_bounded(receiver_reps.iter().copied(), receiver_reps.len())
         {
             return Ok(CallResult::Refused((
                 cordis::plugin::portable_service::Error::AdapterError(
@@ -394,10 +453,15 @@ impl cordis::plugin::portable_service::HostServiceReference for HostState {
             envelope = envelope.attach_stream_receiver(receiver.stage_transfer());
         }
         match reference.invoke_call(envelope).await {
-            Ok(response) => Ok(CallResult::Success(
-                portable_response(response)
-                    .map_err(cordis::plugin::portable_service::Error::AdapterError)?,
-            )),
+            Ok(response) => match portable_response(response) {
+                Ok(packet) => Ok(CallResult::Success(packet)),
+                Err(message) => Ok(CallResult::Refused((
+                    cordis::plugin::portable_service::Error::AdapterError(message),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ))),
+            },
             Err(failure) => {
                 let (error, recovery) = failure.into_recovery();
                 let mut recovered = Vec::new();
@@ -438,8 +502,7 @@ impl cordis::plugin::portable_service::HostServiceReference for HostState {
         reference: Resource<cordis::plugin::portable_service::ServiceReference>,
     ) -> wasmtime::Result<()> {
         if self.portable_references.remove(&reference.rep()).is_some() {
-            self.resources -= 1;
-            self.observer.resources.lock().resources -= 1;
+            self.retire_resource();
         }
         Ok(())
     }
@@ -497,8 +560,7 @@ impl cordis::plugin::portable_service::Host for HostState {
         let representation = self.next_portable_reference;
         self.portable_references
             .insert(representation, Arc::new(reference));
-        self.resources += 1;
-        self.observer.resources.lock().resources += 1;
+        self.account_resource();
         Ok(Ok(Resource::new_own(representation)))
     }
 
@@ -518,6 +580,7 @@ impl cordis::plugin::portable_service::Host for HostState {
             .foreign
             .as_ref()
             .ok_or_else(|| host_error("host context unavailable"))?;
+        self.ensure_registration_handle_capacity()?;
         let endpoint = Arc::new(WasmPortableEndpoint {
             actor: self.actor.clone(),
             callback,
@@ -525,12 +588,239 @@ impl cordis::plugin::portable_service::Host for HostState {
         });
         match foreign.provide_portable(service, contract, endpoint) {
             Ok(_publication) => {
-                let id = self.next_registration.fetch_add(1, Ordering::SeqCst) + 1;
-                self.handles.push(id);
-                self.observer.resources.lock().handles += 1;
+                self.alloc_registration_handle()?;
                 Ok(Ok(()))
             }
             Err(error) => Ok(Err(portable_error(error))),
+        }
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use crate::contract_registration_tests::{captured_context, test_host_state};
+    use crate::test_harness::{self as harness, cordis_test};
+    use cordis_core::Context;
+
+    // 1. Case Schema & Runner
+    struct MalformedPacketBoundaryCase {
+        name: &'static str,
+        packet: fn() -> ValuePacket,
+        expect_ok: bool,
+    }
+
+    // 2. Functional & Adversarial Malformed Packet Table
+    const MALFORMED_PACKET_CASES: &[MalformedPacketBoundaryCase] = &[
+        MalformedPacketBoundaryCase {
+            name: "valid_case_value_referencing_child_unit",
+            packet: || ValuePacket {
+                root: 0,
+                nodes: vec![ValueNode::CaseValue(("ok".into(), 1)), ValueNode::Unit],
+                resources: Vec::new(),
+            },
+            expect_ok: true,
+        },
+        MalformedPacketBoundaryCase {
+            name: "case_value_out_of_bounds_target_rejected",
+            packet: || ValuePacket {
+                root: 0,
+                nodes: vec![ValueNode::CaseValue(("dangling".into(), 7))],
+                resources: Vec::new(),
+            },
+            expect_ok: false,
+        },
+        MalformedPacketBoundaryCase {
+            name: "case_value_self_cycle_rejected",
+            packet: || ValuePacket {
+                root: 0,
+                nodes: vec![ValueNode::CaseValue(("loop".into(), 0))],
+                resources: Vec::new(),
+            },
+            expect_ok: false,
+        },
+        MalformedPacketBoundaryCase {
+            name: "unreachable_case_value_two_node_cycle_rejected",
+            packet: || ValuePacket {
+                root: 0,
+                nodes: vec![
+                    ValueNode::Unit,
+                    ValueNode::CaseValue(("a".into(), 2)),
+                    ValueNode::CaseValue(("b".into(), 1)),
+                ],
+                resources: Vec::new(),
+            },
+            expect_ok: false,
+        },
+    ];
+
+    #[test]
+    fn malformed_packet_boundary_cases_and_bounded_duplicate_checks_hold() {
+        for case in MALFORMED_PACKET_CASES {
+            let packet = (case.packet)();
+            assert_eq!(
+                validate_packet(&packet).is_ok(),
+                case.expect_ok,
+                "validate_packet mismatch on `{}`",
+                case.name
+            );
+            assert_eq!(
+                portable_packet_request(packet).is_ok(),
+                case.expect_ok,
+                "portable_packet_request mismatch on `{}`",
+                case.name
+            );
+        }
+
+        // Stack-inline (<= 8) and heap (> 8) duplicate detection probe.
+        assert!(!has_duplicate_bounded(Vec::<u32>::new(), 0));
+        assert!(!has_duplicate_bounded([7_u32], 1));
+        assert!(!has_duplicate_bounded(1_u32..=8, 8));
+        assert!(has_duplicate_bounded([1_u32, 2, 3, 4, 5, 6, 7, 1], 8));
+        assert!(!has_duplicate_bounded(1_u32..=12, 12));
+        assert!(has_duplicate_bounded(
+            (1_u32..=11).chain(std::iter::once(6)),
+            12
+        ));
+    }
+
+    // 3 & 4. Batch reserve_call Zero-Burn Overflow & invoke_call Non-Trapping Refused
+    cordis_test! {
+        async fn batch_reserve_call_zero_burn_and_invoke_call_duplicate_refusal_hold() {
+            let root = Context::new();
+            let (provider_fiber, provider) = captured_context(&root).await;
+            let (consumer_fiber, consumer) = captured_context(&root).await;
+            provider
+                .bind_portable_execution_domain(PortableExecutionDomain::serialized())
+                .unwrap();
+            consumer
+                .bind_portable_execution_domain(PortableExecutionDomain::serialized())
+                .unwrap();
+
+            let cap_contract = CorePortableContract::new(
+                "cordis.test",
+                "svc-batch",
+                "cap",
+                "1.0.0",
+                [5; 32],
+            )
+            .unwrap();
+            let cap_ep: Arc<dyn cordis_core::__internal::PortableCapabilityEndpoint> =
+                Arc::new(|packet| async move { Ok(packet) });
+            let owner_a = provider
+                .issue_portable_capability(cap_contract.clone(), cap_ep.clone())
+                .unwrap();
+            let owner_b = provider
+                .issue_portable_capability(cap_contract.clone(), cap_ep)
+                .unwrap();
+
+            let rep_counter = Arc::new(AtomicU32::new(u32::MAX - 1));
+            let endpoint = WasmPortableEndpoint {
+                actor: Weak::new(),
+                callback: 1,
+                next_capability_rep: Arc::clone(&rep_counter),
+            };
+            let mut two_envelope = PortableCallEnvelope::new(CoreValuePacket {
+                root: 0,
+                nodes: vec![CorePortableValueNode::Unit],
+            });
+            let tx_a = owner_a.stage_call_transfer();
+            let tx_b = owner_b.stage_call_transfer();
+            two_envelope = two_envelope.attach_transfer(tx_a).unwrap();
+            two_envelope = two_envelope.attach_transfer(tx_b).unwrap();
+
+            // Needs 2 reps at u32::MAX - 1 -> overflows u32::MAX and MUST burn 0 reps!
+            let err = match endpoint.reserve_call(&two_envelope) {
+                Ok(_) => panic!("2-claim batch at u32::MAX - 1 must fail closed"),
+                Err(err) => err,
+            };
+            assert_eq!(err.code, "portable/representation-exhausted");
+            assert_eq!(
+                rep_counter.load(Ordering::SeqCst),
+                u32::MAX - 1,
+                "failed batch reservation must not burn partial representation IDs"
+            );
+
+            // Duplicate stream-half rep in invoke_call returns structured CallResult::Refused (zero trap).
+            let svc_contract = CorePortableContract::new(
+                "cordis.test",
+                "svc-batch",
+                "echo",
+                "1.0.0",
+                [6; 32],
+            )
+            .unwrap();
+            struct EchoEp;
+            impl PortableServiceEndpoint for EchoEp {
+                fn invoke(&self, req: CoreValuePacket) -> PortableServiceFuture {
+                    Box::pin(async move { Ok(req) })
+                }
+            }
+            let svc_name = ServiceName::new("cordis.test.svc_batch");
+            let _pub = provider
+                .provide_portable(svc_name.clone(), svc_contract.clone(), Arc::new(EchoEp))
+                .unwrap();
+            let svc_ref = consumer.try_portable(&svc_name, &svc_contract).unwrap();
+
+            let observer = WasmObserver::default();
+            let mut state = test_host_state(consumer.clone(), observer.clone());
+            state.portable_references.insert(1, Arc::new(svc_ref));
+            state.account_resource();
+
+            let cap_ep2: Arc<dyn cordis_core::__internal::PortableCapabilityEndpoint> =
+                Arc::new(|packet| async move { Ok(packet) });
+            let issued = provider
+                .issue_portable_capability(cap_contract.clone(), cap_ep2)
+                .unwrap();
+            let (_, accepted) = consumer
+                .accept_portable_capability_transfer(
+                    issued.stage_transfer(CoreValuePacket {
+                        root: 0,
+                        nodes: vec![CorePortableValueNode::Unit],
+                    }),
+                    &cap_contract,
+                )
+                .unwrap_or_else(|f| panic!("{}", f.error()));
+            let borrowed = consumer.borrow_portable_capability(&accepted).unwrap();
+            let (tx, rx) = borrowed.open_stream(1).unwrap();
+            state.capability_senders.insert(10, tx);
+            state.capability_receivers.insert(11, rx);
+            state.account_resources(2);
+
+            let call_res = cordis::plugin::portable_service::HostServiceReference::invoke_call(
+                &mut state,
+                Resource::new_borrow(1),
+                unit_packet(),
+                Vec::new(),
+                Vec::new(),
+                vec![Resource::new_own(10), Resource::new_own(10)],
+                Vec::new(),
+            )
+            .await
+            .expect("duplicate stream-half must return structured Refused, not trap");
+            assert!(matches!(
+                call_res,
+                cordis::plugin::portable_service::CallResult::Refused((
+                    cordis::plugin::portable_service::Error::AdapterError(_),
+                    _,
+                    _,
+                    _
+                ))
+            ));
+
+            // Clean up state resources.
+            state.capability_senders.clear();
+            for (_, r) in std::mem::take(&mut state.capability_receivers) {
+                r.close().await.unwrap();
+            }
+            state.portable_references.clear();
+            state.retire_resources(3);
+            accepted.release().await.unwrap();
+            drop(two_envelope);
+            drop(state);
+            assert_eq!(observer.resources(), WasmResourceSnapshot::default());
+            consumer_fiber.dispose().await.unwrap();
+            provider_fiber.dispose().await.unwrap();
         }
     }
 }

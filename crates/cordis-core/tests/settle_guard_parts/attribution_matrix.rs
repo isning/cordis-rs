@@ -153,6 +153,7 @@ async fn run_settling_attribution_table(cases: &[SettlingAttributionCase]) {
                         failures.push(format!("[{} / {operation:?}] state mismatch", case.name));
                     }
                     fiber_handle.dispose().await.unwrap();
+                    *fiber_handle_cell.lock() = None;
                 }
             }
             SettlingTrigger::ReloadDisposer | SettlingTrigger::TerminalDisposer => {
@@ -213,6 +214,7 @@ async fn run_settling_attribution_table(cases: &[SettlingAttributionCase]) {
                 if matches!(case.trigger, SettlingTrigger::ReloadDisposer) {
                     fiber_handle.dispose().await.unwrap();
                 }
+                *fiber_handle_cell.lock() = None;
             }
         }
     }
@@ -402,6 +404,7 @@ cordis_test! {
             }
         }
         fiber_handle.dispose().await.unwrap();
+        *fiber_handle_cell.lock() = None;
 
         // Phase B: Draining `Context::run` refuses observers too (`DRAINING` flag set).
         let ctx2 = Context::new();
@@ -421,6 +424,7 @@ cordis_test! {
         let id2 = fh2.id();
 
         bounded(4_000, fh2.dispose()).await.unwrap().unwrap();
+        *fh_cell2.lock() = None;
         let outcomes2 = std::mem::take(&mut *seen2.lock());
         assert_eq!(outcomes2.len(), 2);
         for (operation, observation) in outcomes2 {

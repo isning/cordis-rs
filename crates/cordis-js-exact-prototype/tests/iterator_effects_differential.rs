@@ -114,9 +114,10 @@ async fn iterator_cleanup_attempts_every_disposer_and_preserves_failures() {
 
     let domain = V8CompatibilityDomainId::new("fixture/iterator-cleanup-errors").unwrap();
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );

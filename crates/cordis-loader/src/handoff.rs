@@ -58,9 +58,7 @@ impl LoadRollbackGuard {
     #[cfg(feature = "internal-api")]
     pub(crate) fn take_single_fiber(&mut self) -> Option<FiberHandle> {
         let fiber = self.extra_fibers.pop();
-        if self.extra_fibers.is_empty()
-            && self.entries.as_ref().is_none_or(Vec::is_empty)
-        {
+        if self.extra_fibers.is_empty() && self.entries.as_ref().is_none_or(Vec::is_empty) {
             self.runtime_domains.clear();
             self.armed = false;
         }

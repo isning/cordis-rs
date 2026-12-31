@@ -1,14 +1,37 @@
 //! Generation-scoped capability operations and stream admission.
 
+use std::num::NonZeroU32;
+
 use super::super::*;
 
-fn next_capability_handle(state: &DomainState) -> Result<u32, deno_error::JsErrorBox> {
+fn peek_capability_capacity(state: &DomainState, count: u32) -> Result<(), deno_error::JsErrorBox> {
+    state
+        .next_portable_capability
+        .load(Ordering::Relaxed)
+        .checked_add(count)
+        .ok_or_else(|| deno_error::JsErrorBox::generic("portable capability handle overflow"))?;
+    Ok(())
+}
+
+fn next_capability_handle(state: &DomainState) -> Result<NonZeroU32, deno_error::JsErrorBox> {
     cordis_core::__internal::fetch_checked_add_one_u32(
         &state.next_portable_capability,
         Ordering::SeqCst,
     )
-    .map(|previous| previous + 1)
+    .and_then(|previous| NonZeroU32::new(previous.wrapping_add(1)))
     .ok_or_else(|| deno_error::JsErrorBox::generic("portable capability handle overflow"))
+}
+
+struct DrainRetiredProvidersOnDrop(Rc<RefCell<OpState>>);
+
+impl Drop for DrainRetiredProvidersOnDrop {
+    fn drop(&mut self) {
+        if let Ok(mut op_state) = self.0.try_borrow_mut() {
+            op_state
+                .borrow_mut::<DomainState>()
+                .drain_retired_capability_providers();
+        }
+    }
 }
 
 /// Issue one Core-owned move-only capability from an exact V8 generation.
@@ -20,8 +43,13 @@ pub(crate) fn op_context_portable_capability_issue(
     #[serde] descriptor: PortableContractProjection,
     #[scoped] callback: v8::Global<v8::Function>,
 ) -> Result<PortableCapabilityHandleProjection, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_permission(state, "service:provide")?;
+    crate::permissions::check_capability_service_permission(
+        state,
+        "service:provide",
+        &descriptor.service,
+    )?;
     let state = state.borrow_mut::<DomainState>();
+    state.drain_retired_capability_providers();
     let stored_descriptor = descriptor.clone();
     let context = state
         .foreign_contexts
@@ -41,19 +69,15 @@ pub(crate) fn op_context_portable_capability_issue(
         }
     };
     let (_, contract) = descriptor.into_core()?;
-    state.next_portable_provider = state
+    let provider = state
         .next_portable_provider
         .checked_add(1)
         .ok_or_else(|| deno_error::JsErrorBox::generic("portable provider handle overflow"))?;
-    let provider = state.next_portable_provider;
-    let handle = next_capability_handle(state)?;
-    state
-        .portable_providers
-        .insert(provider, PortableProviderRecord { instance, callback });
+    peek_capability_capacity(state, 1)?;
     let endpoint = Arc::new(V8PortableEndpoint {
         instance,
         provider,
-        commands,
+        commands: commands.clone(),
         invocations: Arc::clone(
             state
                 .portable_invocations
@@ -62,20 +86,31 @@ pub(crate) fn op_context_portable_capability_issue(
         ),
         capability_handles: Arc::clone(&state.next_portable_capability),
     });
-    let owned = match context.issue_portable_capability(contract, endpoint) {
+    let retired_providers = Arc::clone(&state.retired_capability_providers);
+    let cleanup_commands = commands;
+    let owned = match context.issue_portable_capability_with_cleanup(
+        contract,
+        endpoint,
+        cordis_core::__internal::PortableCapabilityCleanup::new(move || async move {
+            retired_providers.lock().push(provider);
+            let _ = cleanup_commands.send(actor::ActorCommand::RetireCapabilityProvider);
+            Ok::<(), std::convert::Infallible>(())
+        }),
+    ) {
         Ok(owned) => owned,
         Err(error) => {
-            state.portable_providers.remove(&provider);
             return Ok(PortableCapabilityHandleProjection::Error {
                 error: error.into(),
             });
         }
     };
-    state.portable_capability_owned.insert(
-        handle,
+    let handle = next_capability_handle(state)?;
+    state.next_portable_provider = provider;
+    state.insert_portable_provider(provider, PortableProviderRecord { instance, callback });
+    state.insert_portable_capability_owned(
+        handle.get(),
         PortableCapabilityOwnedRecord {
             instance,
-            provider,
             descriptor: stored_descriptor,
             owned,
         },
@@ -93,7 +128,11 @@ pub(crate) fn op_context_portable_capability_move(
     #[serde] descriptor: PortableContractProjection,
     #[serde] packet: PortablePacketProjection,
 ) -> Result<PortableCapabilityHandleProjection, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_permission(state, "service:call")?;
+    crate::permissions::check_capability_service_permission(
+        state,
+        "service:call",
+        &descriptor.service,
+    )?;
     let state = state.borrow_mut::<DomainState>();
     let record = state
         .portable_capability_owned
@@ -116,21 +155,19 @@ pub(crate) fn op_context_portable_capability_move(
             error: PortableCapabilityError::InvalidPacket(error).into(),
         });
     }
-    let replacement = next_capability_handle(state)?;
+    peek_capability_capacity(state, 1)?;
     let record = state
-        .portable_capability_owned
-        .remove(&handle)
+        .remove_portable_capability_owned(handle)
         .expect("owner was validated while holding actor state");
     let envelope: PortableCapabilityEnvelope = match record.owned.into_envelope(packet) {
         Ok(envelope) => envelope,
         Err(failure) => {
             let (error, owned) = failure.into_parts();
-            state.portable_capability_owned.insert(
+            state.insert_portable_capability_owned(
                 handle,
                 PortableCapabilityOwnedRecord {
                     instance,
-                    provider: record.provider,
-                    descriptor: record.descriptor.clone(),
+                    descriptor: record.descriptor,
                     owned,
                 },
             );
@@ -148,12 +185,11 @@ pub(crate) fn op_context_portable_capability_move(
                 .pop()
                 .expect("V8 capability conversion starts with one owner claim");
             debug_assert!(claims.is_empty());
-            state.portable_capability_owned.insert(
+            state.insert_portable_capability_owned(
                 handle,
                 PortableCapabilityOwnedRecord {
                     instance,
-                    provider: record.provider,
-                    descriptor: record.descriptor.clone(),
+                    descriptor: record.descriptor,
                     owned,
                 },
             );
@@ -162,11 +198,11 @@ pub(crate) fn op_context_portable_capability_move(
             });
         }
     };
-    state.portable_capability_owned.insert(
-        replacement,
+    let replacement = next_capability_handle(state)?;
+    state.insert_portable_capability_owned(
+        replacement.get(),
         PortableCapabilityOwnedRecord {
             instance,
-            provider: record.provider,
             descriptor: record.descriptor,
             owned,
         },
@@ -184,37 +220,55 @@ pub(crate) fn op_context_portable_capability_borrow(
     #[bigint] instance: u64,
     handle: u32,
 ) -> Result<PortableCapabilityHandleProjection, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_permission(state, "service:call")?;
+    let service_scope = state
+        .borrow::<DomainState>()
+        .portable_capability_owned
+        .get(&handle)
+        .map(|rec| rec.descriptor.service.clone());
+    match service_scope {
+        Some(ref svc) => {
+            crate::permissions::check_capability_service_permission(state, "service:call", svc)?;
+        }
+        None => {
+            crate::permissions::check_sandbox_any_domain_active(state, &["service:call"])?;
+            return Err(deno_error::JsErrorBox::type_error(
+                "stale capability owner handle",
+            ));
+        }
+    }
     let state = state.borrow_mut::<DomainState>();
     let context = state
         .foreign_contexts
         .get(&instance)
         .map(|record| record.context.clone())
         .ok_or_else(|| deno_error::JsErrorBox::type_error("stale foreign Context"))?;
-    let owned = state
-        .portable_capability_owned
-        .get(&handle)
-        .ok_or_else(|| deno_error::JsErrorBox::type_error("stale capability owner handle"))?;
-    if owned.instance != instance {
-        return Err(deno_error::JsErrorBox::type_error(
-            "capability owner belongs to another V8 instance",
-        ));
-    }
-    let reference = match context.borrow_portable_capability(&owned.owned) {
-        Ok(reference) => reference,
-        Err(error) => {
-            return Ok(PortableCapabilityHandleProjection::Error {
-                error: error.into(),
-            });
+    peek_capability_capacity(state, 1)?;
+    let (owned_service, reference) = {
+        let owned = state
+            .portable_capability_owned
+            .get(&handle)
+            .ok_or_else(|| deno_error::JsErrorBox::type_error("stale capability owner handle"))?;
+        if owned.instance != instance {
+            return Err(deno_error::JsErrorBox::type_error(
+                "capability owner belongs to another V8 instance",
+            ));
+        }
+        match context.borrow_portable_capability(&owned.owned) {
+            Ok(reference) => (owned.descriptor.service.clone(), reference),
+            Err(error) => {
+                return Ok(PortableCapabilityHandleProjection::Error {
+                    error: error.into(),
+                });
+            }
         }
     };
-    let reference = Arc::new(reference);
     let result = next_capability_handle(state)?;
-    state.portable_capability_refs.insert(
-        result,
+    state.insert_portable_capability_ref(
+        result.get(),
         PortableCapabilityRefRecord {
             instance,
-            reference,
+            service: owned_service,
+            reference: Arc::new(reference),
         },
     );
     Ok(PortableCapabilityHandleProjection::Ok { handle: result })
@@ -228,23 +282,43 @@ pub(crate) async fn op_context_portable_capability_invoke(
     #[serde] packet: PortablePacketProjection,
 ) -> Result<PortableCapabilityInvokeProjection, deno_error::JsErrorBox> {
     let reference_handle = reference;
-    let (reference, invocation) = {
-        let mut state = state.borrow_mut();
-        crate::permissions::check_sandbox_permission(&state, "service:call")?;
-        let domain = state.borrow_mut::<DomainState>();
-        domain.next_portable_capability_invocation = domain
-            .next_portable_capability_invocation
-            .checked_add(1)
-            .ok_or_else(|| deno_error::JsErrorBox::generic("capability invocation overflow"))?;
-        let invocation = domain.next_portable_capability_invocation;
+    let (reference, packet, invocation) = {
+        let mut op_state = state.borrow_mut();
+        let maybe_service = op_state
+            .borrow::<DomainState>()
+            .portable_capability_refs
+            .get(&reference)
+            .map(|record| record.service.clone());
+        match maybe_service {
+            Some(ref svc) => {
+                crate::permissions::check_capability_service_permission(
+                    &op_state,
+                    "service:call",
+                    svc,
+                )?;
+            }
+            None => {
+                crate::permissions::check_sandbox_any_domain_active(&op_state, &["service:call"])?;
+                return Err(deno_error::JsErrorBox::type_error(
+                    "stale capability reference",
+                ));
+            }
+        }
+        let packet = ValuePacket::try_from(packet)?;
+        let domain = op_state.borrow_mut::<DomainState>();
         let reference = domain
             .portable_capability_refs
             .get(&reference)
             .map(|record| Arc::clone(&record.reference))
             .ok_or_else(|| deno_error::JsErrorBox::type_error("stale capability reference"))?;
-        (reference, invocation)
+        let invocation = domain
+            .next_portable_capability_invocation
+            .checked_add(1)
+            .ok_or_else(|| deno_error::JsErrorBox::generic("capability invocation overflow"))?;
+        domain.next_portable_capability_invocation = invocation;
+        (reference, packet, invocation)
     };
-    match reference.invoke(ValuePacket::try_from(packet)?).await {
+    match reference.invoke(packet).await {
         Ok(packet) => Ok(PortableCapabilityInvokeProjection::Ok {
             packet: PortablePacketProjection::try_from(packet)?,
         }),
@@ -273,7 +347,7 @@ pub(crate) async fn op_context_portable_capability_invoke(
 pub(crate) async fn op_context_portable_capability_callback_checkpoint(
     state: Rc<RefCell<OpState>>,
 ) -> Result<bool, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_any_permission(
+    crate::permissions::check_sandbox_any_domain_active(
         &state.borrow(),
         &["service:call", "service:provide"],
     )?;
@@ -302,26 +376,20 @@ pub(crate) async fn op_context_portable_capability_callback_checkpoint(
 pub(crate) async fn op_context_portable_capability_release(
     state: Rc<RefCell<OpState>>,
     handle: u32,
-) -> Result<PortableCapabilityHandleProjection, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_any_permission(
+) -> Result<PortableCapabilityUnitProjection, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_any_domain_active(
         &state.borrow(),
         &["service:call", "service:provide"],
     )?;
     let record = state
         .borrow_mut()
         .borrow_mut::<DomainState>()
-        .portable_capability_owned
-        .remove(&handle)
+        .remove_portable_capability_owned(handle)
         .ok_or_else(|| deno_error::JsErrorBox::type_error("stale capability owner handle"))?;
-    let outcome = record.owned.release().await;
-    state
-        .borrow_mut()
-        .borrow_mut::<DomainState>()
-        .portable_providers
-        .remove(&record.provider);
-    match outcome {
-        Ok(()) => Ok(PortableCapabilityHandleProjection::Ok { handle: 0 }),
-        Err(error) => Ok(PortableCapabilityHandleProjection::Error {
+    let _drain_guard = DrainRetiredProvidersOnDrop(Rc::clone(&state));
+    match record.owned.release().await {
+        Ok(()) => Ok(PortableCapabilityUnitProjection::Ok),
+        Err(error) => Ok(PortableCapabilityUnitProjection::Error {
             error: error.into(),
         }),
     }
@@ -334,20 +402,39 @@ pub(crate) fn op_context_portable_capability_open_stream(
     reference: u32,
     initial_credit: u32,
 ) -> Result<PortableCapabilityStreamProjection, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_permission(state, "service:call")?;
-    let state = state.borrow_mut::<DomainState>();
-    let (instance, reference) = state
+    let maybe_service = state
+        .borrow::<DomainState>()
         .portable_capability_refs
         .get(&reference)
-        .map(|record| (record.instance, Arc::clone(&record.reference)))
+        .map(|record| record.service.clone());
+    match maybe_service {
+        Some(ref svc) => {
+            crate::permissions::check_capability_service_permission(state, "service:call", svc)?;
+        }
+        None => {
+            crate::permissions::check_sandbox_any_domain_active(state, &["service:call"])?;
+            return Err(deno_error::JsErrorBox::type_error(
+                "stale capability reference",
+            ));
+        }
+    }
+    let state = state.borrow_mut::<DomainState>();
+    let (instance, service, reference) = state
+        .portable_capability_refs
+        .get(&reference)
+        .map(|record| {
+            (
+                record.instance,
+                record.service.clone(),
+                Arc::clone(&record.reference),
+            )
+        })
         .ok_or_else(|| deno_error::JsErrorBox::type_error("stale capability reference"))?;
-    let sender_handle = next_capability_handle(state)?;
-    let receiver_handle = next_capability_handle(state)?;
-    state.next_portable_stream_pair = state
+    peek_capability_capacity(state, 2)?;
+    let next_pair = state
         .next_portable_stream_pair
         .checked_add(1)
         .ok_or_else(|| deno_error::JsErrorBox::generic("portable stream pair overflow"))?;
-    let pair = state.next_portable_stream_pair;
     let (sender, receiver) = match reference.open_stream(initial_credit as usize) {
         Ok(stream) => stream,
         Err(error) => {
@@ -356,19 +443,24 @@ pub(crate) fn op_context_portable_capability_open_stream(
             });
         }
     };
-    state.portable_capability_senders.insert(
+    let sender_handle = next_capability_handle(state)?.get();
+    let receiver_handle = next_capability_handle(state)?.get();
+    state.next_portable_stream_pair = next_pair;
+    state.insert_portable_capability_sender(
         sender_handle,
         PortableCapabilitySenderRecord {
             instance,
-            pair,
+            pair: next_pair,
+            service: service.clone(),
             sender: Arc::new(sender),
         },
     );
-    state.portable_capability_receivers.insert(
+    state.insert_portable_capability_receiver(
         receiver_handle,
         PortableCapabilityReceiverRecord {
             instance,
-            pair,
+            pair: next_pair,
+            service,
             receiver: Arc::new(V8StreamReceiver::new(receiver)),
         },
     );
@@ -386,11 +478,13 @@ pub(crate) fn op_context_portable_capability_drop_ref(
     state: &mut OpState,
     reference: u32,
 ) -> Result<(), deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_any_permission(state, &["service:call", "service:provide"])?;
+    crate::permissions::check_sandbox_any_domain_active(
+        state,
+        &["service:call", "service:provide"],
+    )?;
     state
         .borrow_mut::<DomainState>()
-        .portable_capability_refs
-        .remove(&reference)
+        .remove_portable_capability_ref(reference)
         .ok_or_else(|| deno_error::JsErrorBox::type_error("stale capability reference"))?;
     Ok(())
 }
@@ -401,18 +495,21 @@ pub(crate) fn op_context_portable_capability_snapshot(
     state: &mut OpState,
     #[bigint] instance: u64,
 ) -> Result<PortableCapabilitySnapshotProjection, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_any_permission(state, &["service:call", "service:provide"])?;
-    let state = state.borrow::<DomainState>();
+    crate::permissions::check_sandbox_any_domain_active(
+        state,
+        &["service:call", "service:provide"],
+    )?;
+    let state = state.borrow_mut::<DomainState>();
+    state.drain_retired_capability_providers();
     let context = state
         .foreign_contexts
         .get(&instance)
         .map(|record| record.context.clone())
         .ok_or_else(|| deno_error::JsErrorBox::type_error("stale foreign Context"))?;
     let adapter_providers = state
-        .portable_providers
-        .values()
-        .filter(|provider| provider.instance == instance)
-        .count();
+        .instance_portable_handles
+        .get(&instance)
+        .map_or(0, |handles| handles.providers.len());
     context
         .portable_capability_snapshot()
         .map(|snapshot| PortableCapabilitySnapshotProjection::new(snapshot, adapter_providers))
@@ -426,7 +523,7 @@ pub(crate) async fn op_context_portable_capability_wait_checkpoint(
     waiting_senders: u32,
     waiting_receivers: u32,
 ) -> Result<(), deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_any_permission(
+    crate::permissions::check_sandbox_any_domain_active(
         &state.borrow(),
         &["service:call", "service:provide"],
     )?;
@@ -450,20 +547,26 @@ pub(crate) async fn op_context_portable_capability_send(
     state: Rc<RefCell<OpState>>,
     sender: u32,
     #[serde] packet: PortablePacketProjection,
-) -> Result<PortableCapabilityHandleProjection, deno_error::JsErrorBox> {
+) -> Result<PortableCapabilityUnitProjection, deno_error::JsErrorBox> {
     let sender = {
         let state = state.borrow();
-        crate::permissions::check_sandbox_permission(&state, "service:call")?;
         let domain = state.borrow::<DomainState>();
-        let record = domain
-            .portable_capability_senders
-            .get(&sender)
-            .ok_or_else(|| deno_error::JsErrorBox::type_error("stale capability sender"))?;
+        let Some(record) = domain.portable_capability_senders.get(&sender) else {
+            crate::permissions::check_sandbox_any_domain_active(&state, &["service:call"])?;
+            return Err(deno_error::JsErrorBox::type_error(
+                "stale capability sender",
+            ));
+        };
+        crate::permissions::check_capability_service_permission(
+            &state,
+            "service:call",
+            &record.service,
+        )?;
         Arc::clone(&record.sender)
     };
     match sender.send(ValuePacket::try_from(packet)?).await {
-        Ok(()) => Ok(PortableCapabilityHandleProjection::Ok { handle: 0 }),
-        Err(error) => Ok(PortableCapabilityHandleProjection::Error {
+        Ok(()) => Ok(PortableCapabilityUnitProjection::Ok),
+        Err(error) => Ok(PortableCapabilityUnitProjection::Error {
             error: error.into(),
         }),
     }
@@ -475,16 +578,31 @@ pub(crate) fn op_context_portable_capability_grant(
     state: &mut OpState,
     receiver: u32,
     amount: u32,
-) -> Result<PortableCapabilityHandleProjection, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_permission(state, "service:call")?;
+) -> Result<PortableCapabilityUnitProjection, deno_error::JsErrorBox> {
+    let maybe_service = state
+        .borrow::<DomainState>()
+        .portable_capability_receivers
+        .get(&receiver)
+        .map(|record| record.service.clone());
+    match maybe_service {
+        Some(ref svc) => {
+            crate::permissions::check_capability_service_permission(state, "service:call", svc)?;
+        }
+        None => {
+            crate::permissions::check_sandbox_any_domain_active(state, &["service:call"])?;
+            return Err(deno_error::JsErrorBox::type_error(
+                "stale capability receiver",
+            ));
+        }
+    }
     let state = state.borrow::<DomainState>();
     let receiver = state
         .portable_capability_receivers
         .get(&receiver)
         .ok_or_else(|| deno_error::JsErrorBox::type_error("stale capability receiver"))?;
     match receiver.receiver.inner.grant(amount as usize) {
-        Ok(()) => Ok(PortableCapabilityHandleProjection::Ok { handle: 0 }),
-        Err(error) => Ok(PortableCapabilityHandleProjection::Error {
+        Ok(()) => Ok(PortableCapabilityUnitProjection::Ok),
+        Err(error) => Ok(PortableCapabilityUnitProjection::Error {
             error: error.into(),
         }),
     }
@@ -498,15 +616,25 @@ pub(crate) async fn op_context_portable_capability_recv(
 ) -> Result<PortableCapabilityReceiveProjection, deno_error::JsErrorBox> {
     let receiver = {
         let state = state.borrow();
-        crate::permissions::check_sandbox_permission(&state, "service:call")?;
-        state
-            .borrow::<DomainState>()
-            .portable_capability_receivers
-            .get(&receiver)
-            .map(|record| Arc::clone(&record.receiver))
-            .ok_or_else(|| deno_error::JsErrorBox::type_error("stale capability receiver"))?
+        let domain = state.borrow::<DomainState>();
+        let Some(record) = domain.portable_capability_receivers.get(&receiver) else {
+            crate::permissions::check_sandbox_any_domain_active(&state, &["service:call"])?;
+            return Err(deno_error::JsErrorBox::type_error(
+                "stale capability receiver",
+            ));
+        };
+        crate::permissions::check_capability_service_permission(
+            &state,
+            "service:call",
+            &record.service,
+        )?;
+        Arc::clone(&record.receiver)
     };
-    let _gate = receiver.receive_gate.lock().await;
+    let _gate = receiver
+        .receive_gate
+        .acquire()
+        .await
+        .expect("stream receive gate is never closed");
     match receiver.inner.recv_shared().await {
         Ok(Some(packet)) => Ok(PortableCapabilityReceiveProjection::Item {
             packet: PortablePacketProjection::try_from(packet)?,
@@ -547,6 +675,7 @@ fn validate_portable_stream_pair(
 pub(crate) fn op_context_portable_capability_pair_refusals(
     state: &mut OpState,
 ) -> Result<PortableStreamPairRefusalProjection, deno_error::JsErrorBox> {
+    crate::permissions::deny_in_sandbox(state, "op_context_portable_capability_pair_refusals")?;
     let state = state.borrow::<DomainState>();
     let mut pairs =
         state
@@ -584,25 +713,24 @@ pub(crate) async fn op_context_portable_capability_close_stream(
     state: Rc<RefCell<OpState>>,
     sender: u32,
     receiver: u32,
-) -> Result<PortableCapabilityHandleProjection, deno_error::JsErrorBox> {
+) -> Result<PortableCapabilityUnitProjection, deno_error::JsErrorBox> {
     let receiver = {
         let mut state = state.borrow_mut();
-        crate::permissions::check_sandbox_any_permission(
+        crate::permissions::check_sandbox_any_domain_active(
             &state,
             &["service:call", "service:provide"],
         )?;
         let state = state.borrow_mut::<DomainState>();
         validate_portable_stream_pair(state, sender, receiver)?;
-        state.portable_capability_senders.remove(&sender);
+        state.remove_portable_capability_sender(sender);
         state
-            .portable_capability_receivers
-            .remove(&receiver)
+            .remove_portable_capability_receiver(receiver)
             .expect("stream pair was validated while holding actor state")
             .receiver
     };
     match receiver.inner.close().await {
-        Ok(()) => Ok(PortableCapabilityHandleProjection::Ok { handle: 0 }),
-        Err(error) => Ok(PortableCapabilityHandleProjection::Error {
+        Ok(()) => Ok(PortableCapabilityUnitProjection::Ok),
+        Err(error) => Ok(PortableCapabilityUnitProjection::Error {
             error: error.into(),
         }),
     }
@@ -615,21 +743,20 @@ pub(crate) async fn op_context_portable_capability_close_stream(
 pub(crate) async fn op_context_portable_capability_close_receiver(
     state: Rc<RefCell<OpState>>,
     receiver: u32,
-) -> Result<PortableCapabilityHandleProjection, deno_error::JsErrorBox> {
-    crate::permissions::check_sandbox_any_permission(
+) -> Result<PortableCapabilityUnitProjection, deno_error::JsErrorBox> {
+    crate::permissions::check_sandbox_any_domain_active(
         &state.borrow(),
         &["service:call", "service:provide"],
     )?;
     let receiver = state
         .borrow_mut()
         .borrow_mut::<DomainState>()
-        .portable_capability_receivers
-        .remove(&receiver)
+        .remove_portable_capability_receiver(receiver)
         .ok_or_else(|| deno_error::JsErrorBox::type_error("stale capability receiver"))?
         .receiver;
     match receiver.inner.close().await {
-        Ok(()) => Ok(PortableCapabilityHandleProjection::Ok { handle: 0 }),
-        Err(error) => Ok(PortableCapabilityHandleProjection::Error {
+        Ok(()) => Ok(PortableCapabilityUnitProjection::Ok),
+        Err(error) => Ok(PortableCapabilityUnitProjection::Error {
             error: error.into(),
         }),
     }

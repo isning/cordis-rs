@@ -30,7 +30,13 @@ fn prepared_with(executor: &Arc<V8ActorExecutor>, config: V8GuestConfig) -> Prep
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_child_apply_matches_the_official_failed_fiber_and_terminal_cleanup() {
     let official = oracle();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
     let fiber = root
         .spawn(prepared_with(
@@ -91,7 +97,13 @@ async fn use_and_inject_match_the_official_registry_trace_with_real_child_fibers
         Some(source_sha.as_str())
     );
 
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
     let fiber = root.spawn(prepared(&executor)).await.unwrap();
     assert_eq!(fiber.state(), FiberState::Active);
@@ -119,9 +131,10 @@ async fn context_bound_registry_owns_nested_start_and_disposal() {
 
     let domain = domain();
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );
@@ -155,9 +168,10 @@ async fn registry_rolls_back_pending_children_orders_updates_and_retires_realms(
 
     let domain = domain();
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_environment(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059),
         )
         .unwrap(),
     );
@@ -176,7 +190,7 @@ async fn registry_rolls_back_pending_children_orders_updates_and_retires_realms(
         assert_projection_resources_released(&executor);
         assert_eq!(
             executor
-                .call_service_json(&fiber, "registry-spawner", "spawn")
+                .call_service_json(&fiber, "registry-spawner", "spawn", Vec::new())
                 .await
                 .unwrap(),
             2,

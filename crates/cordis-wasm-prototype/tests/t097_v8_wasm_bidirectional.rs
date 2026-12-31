@@ -17,11 +17,10 @@ use cordis_js_exact_prototype::{
     V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
 };
 use cordis_loader::outcome::EntryOutcome;
+use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, PluginEntry};
-use cordis_package::{
-    PreparedTargetCatalogBuilder, PreparedTargetIdentity, Sha256Digest, TargetFailure, TargetPhase,
-};
+use cordis_package::{PreparedTargetIdentity, Sha256Digest, TargetFailure, TargetPhase};
 use cordis_wasm_prototype::{
     BASE_WORLD, VALUE_PACKET_SCHEMA, ValueNode, ValuePacket as WasmValuePacket, WASMTIME_VERSION,
     WasmExecutor, WasmOutputService, WasmPluginConfig, WasmQueryEvent, WasmResourceSnapshot,
@@ -132,7 +131,13 @@ async fn generated_v8_and_component_adapters_interoperate_both_directions() {
     let root = Context::new();
     let wasm = Arc::new(std::sync::OnceLock::<Arc<WasmExecutor>>::new());
     let domain = V8CompatibilityDomainId::new("t097/v8-wasm").unwrap();
-    let v8 = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let v8 = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let service_provider_ordinal = Arc::new(AtomicUsize::new(0));
 
     let mut catalog = PreparedTargetCatalogBuilder::new();
@@ -246,18 +251,19 @@ async fn generated_v8_and_component_adapters_interoperate_both_directions() {
     let catalog = Arc::new(catalog.finish());
     assert!(v8.snapshot().owner_lease_live(), "fresh V8 owner lease");
     let mut shutdowns = Vec::new();
-    let load = |key: &'static str,
-                root: Context,
-                catalog: Arc<cordis_package::PreparedTargetCatalog>| async move {
-        let (plan, id) = one_entry(key);
-        let outcome = plan.load(&root, catalog.as_ref()).await;
-        assert!(
-            matches!(outcome.entry(&id), Some(EntryOutcome::Spawned { .. })),
-            "T097 {key} failed: {:?}",
-            outcome.entry(&id)
-        );
-        (plan, outcome)
-    };
+    let load =
+        |key: &'static str,
+         root: Context,
+         catalog: Arc<cordis_loader::package_catalog::PreparedTargetCatalog>| async move {
+            let (plan, id) = one_entry(key);
+            let outcome = plan.load(&root, catalog.as_ref()).await;
+            assert!(
+                matches!(outcome.entry(&id), Some(EntryOutcome::Spawned { .. })),
+                "T097 {key} failed: {:?}",
+                outcome.entry(&id)
+            );
+            (plan, outcome)
+        };
 
     let anchor_plugin = ForeignPlugin::new("t097/v8-domain-anchor", Arc::clone(&v8));
     let anchor_input = Plugin::prepare(
@@ -450,7 +456,13 @@ async fn wasm_consumer_cancellation_leaves_admitted_v8_work_owned_by_provider() 
 
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("t097/cancel-wasm-to-v8").unwrap();
-    let v8 = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let v8 = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let (config, entered) =
         V8GuestConfig::portable_service_provider_checkpoint(domain, "pending-provider");
     let provider = ForeignPlugin::new("pending-v8-provider", v8.clone());
@@ -544,7 +556,13 @@ async fn v8_consumer_cancellation_leaves_admitted_wasm_work_owned_by_provider() 
     assert_eq!(observer.resources().futures, 0);
 
     let domain = V8CompatibilityDomainId::new("t097/cancel-v8-to-wasm").unwrap();
-    let v8 = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let v8 = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let consumer = ForeignPlugin::new("cancelling-v8-consumer", v8.clone());
     let prepared = consumer
         .prepare(V8GuestConfig::portable_service_consumer_pending_wasm(

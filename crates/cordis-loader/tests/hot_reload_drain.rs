@@ -72,7 +72,10 @@ async fn reload_flips_gate_to_draining_and_waits_for_in_flight_guard() {
         .await
         .expect("reload task join")
         .expect("reload succeeds");
-    assert!(!receipt.forced_drain, "expected graceful drain without timeout");
+    assert!(
+        !receipt.forced_drain,
+        "expected graceful drain without timeout"
+    );
     assert_eq!(receipt.new_generation, 2);
     assert_eq!(controller.metrics().snapshot().hot_reloads_total, 1);
     assert_eq!(controller.metrics().snapshot().drain_timeouts_total, 0);
@@ -176,7 +179,10 @@ async fn reload_post_drain_spawn_failure_rolls_back_to_previous_generation() {
         .expect("rolled-back generation 1 must remain mounted");
     assert_eq!(generation, 1);
     assert_eq!(staged_path, mount_receipt.staged_path);
-    assert!(staged_path.is_file(), "rolled-back staged artifact must still exist");
+    assert!(
+        staged_path.is_file(),
+        "rolled-back staged artifact must still exist"
+    );
 
     let guard = controller
         .try_acquire_in_flight("demo.rollback")
@@ -211,8 +217,12 @@ async fn concurrent_shutdown_all_drain_and_cancel_does_not_clobber_or_leak() {
         .await
         .expect("mount s2");
 
-    let g1 = controller.try_acquire_in_flight("demo.s1").expect("admit s1");
-    let g2 = controller.try_acquire_in_flight("demo.s2").expect("admit s2");
+    let g1 = controller
+        .try_acquire_in_flight("demo.s1")
+        .expect("admit s1");
+    let g2 = controller
+        .try_acquire_in_flight("demo.s2")
+        .expect("admit s2");
 
     // Start first shutdown_all; it drains both slots and spawns detached drain/dispose tasks.
     let c1 = Arc::clone(&controller);
@@ -223,7 +233,10 @@ async fn concurrent_shutdown_all_drain_and_cancel_does_not_clobber_or_leak() {
     while controller.current_generation("demo.s1").is_some()
         || controller.current_generation("demo.s2").is_some()
     {
-        assert!(Instant::now() < deadline, "timed out waiting for shutdown_all to drain slots");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for shutdown_all to drain slots"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
@@ -290,7 +303,10 @@ async fn unmount_cancelled_mid_drain_still_disposes_slot_and_cleans_staged_file(
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while controller.current_generation("demo.unmount").is_some() {
-        assert!(Instant::now() < deadline, "timed out waiting for unmount to remove slot");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for unmount to remove slot"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
@@ -300,7 +316,10 @@ async fn unmount_cancelled_mid_drain_still_disposes_slot_and_cleans_staged_file(
 
     // Releasing the guard must allow the detached unmount task to finish disposal and cleanup.
     drop(guard);
-    controller.shutdown_all().await.expect("shutdown_all waits for pending disposals");
+    controller
+        .shutdown_all()
+        .await
+        .expect("shutdown_all waits for pending disposals");
 
     assert_eq!(controller.resolver().live_foreign_count(), 0);
     assert!(

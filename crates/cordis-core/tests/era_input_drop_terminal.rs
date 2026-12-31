@@ -149,6 +149,8 @@ async fn input_drop_panic_waits_for_final_dependent_convergence() {
     assert_eq!(observer.join().unwrap().unwrap(), FiberState::Active);
     assert_eq!(dependent.ready().await.unwrap(), FiberState::Active);
     assert_eq!(root.runtime_snapshot().fibers().len(), 2);
+    *publication.lock() = None;
+    dependent.dispose().await.unwrap();
 }
 }
 
@@ -173,7 +175,7 @@ async fn canceled_caller_still_reports_original_drop_panic_after_final_barrier()
         .spawn(PreparedPlugin::from_input(
             Source,
             Input {
-                on_drop: Some((root.clone(), publication)),
+                on_drop: Some((root.clone(), publication.clone())),
             },
         ))
         .await
@@ -216,5 +218,7 @@ async fn canceled_caller_still_reports_original_drop_panic_after_final_barrier()
         .unwrap();
     assert!(record.contains("old era input destructor"), "{record}");
     assert_eq!(dependent.ready().await.unwrap(), FiberState::Active);
+    *publication.lock() = None;
+    dependent.dispose().await.unwrap();
 }
 }

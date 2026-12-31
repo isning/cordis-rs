@@ -13,7 +13,7 @@
 //! ADRs 0034 and 0035 keep precommit policy separate from postcommit Runtime
 //! observation.
 use crate::Plugin;
-use crate::context::{Context, ScopeNode};
+use crate::context::{Context, ContextAxes, Root, ScopeNode};
 use crate::events::{
     AroundAdapter, InvocationFailure, ListenerOptions, ListenerRegistration,
     ListenerRegistrationError, ListenerRegistrationId, MapperAdapter,
@@ -38,8 +38,8 @@ type NextReply = Result<PreparedChange, InvocationFailure>;
 type NextRequest = (PreparedChange, tokio::sync::oneshot::Sender<NextReply>);
 type ControlFuture = Pin<Box<dyn Future<Output = NextReply> + Send>>;
 type ControlNext = tokio::sync::oneshot::Sender<NextRequest>;
-type MapperFn = Arc<dyn Fn(PreparedChange) -> ControlFuture + Send + Sync>;
-type AroundFn = Arc<dyn Fn(PreparedChange, ControlNext) -> ControlFuture + Send + Sync>;
+type MapperFn = Arc<dyn Fn(&Arc<Root>, PreparedChange) -> ControlFuture + Send + Sync>;
+type AroundFn = Arc<dyn Fn(&Arc<Root>, PreparedChange, ControlNext) -> ControlFuture + Send + Sync>;
 
 #[derive(Clone)]
 pub enum UpdateKind {
@@ -189,6 +189,7 @@ impl UpdateStore {
 
     pub(crate) async fn control(
         self: &Arc<Self>,
+        root: &Arc<Root>,
         contract: TypeId,
         target: Option<Arc<ScopeNode>>,
         mut change: PreparedChange,
@@ -208,7 +209,7 @@ impl UpdateStore {
                 }
                 match kind {
                     UpdateKind::Mapper(callback) => {
-                        match invoke_mapper(callback, change)
+                        match invoke_mapper(callback, root, change)
                             .await
                             .map_err(|failure| failure.correlate(id))
                         {
@@ -218,7 +219,7 @@ impl UpdateStore {
                     }
                     UpdateKind::Around(callback) => {
                         let (next_tx, next_rx) = tokio::sync::oneshot::channel();
-                        let around_future = spawn_around(callback, change, next_tx);
+                        let around_future = spawn_around(callback, root.clone(), change, next_tx);
                         match drive_around_until_next(around_future, next_rx).await {
                             AroundPhase::Yielded {
                                 future,
@@ -271,16 +272,21 @@ enum AroundPhase {
     Finished(NextReply),
 }
 
-async fn invoke_mapper(callback: MapperFn, change: PreparedChange) -> NextReply {
-    AssertUnwindSafe(async move { callback(change).await })
+async fn invoke_mapper(callback: MapperFn, root: &Arc<Root>, change: PreparedChange) -> NextReply {
+    AssertUnwindSafe(async move { callback(root, change).await })
         .catch_unwind()
         .await
         .map_err(|panic| InvocationFailure::panic(crate::events::panic_message(panic)))?
 }
 
-fn spawn_around(callback: AroundFn, change: PreparedChange, next: ControlNext) -> ControlFuture {
+fn spawn_around(
+    callback: AroundFn,
+    root: Arc<Root>,
+    change: PreparedChange,
+    next: ControlNext,
+) -> ControlFuture {
     Box::pin(async move {
-        AssertUnwindSafe(async move { callback(change, next).await })
+        AssertUnwindSafe(async move { callback(&root, change, next).await })
             .catch_unwind()
             .await
             .map_err(|panic| InvocationFailure::panic(crate::events::panic_message(panic)))?
@@ -366,10 +372,10 @@ impl<P: Plugin> UpdateNext<P> {
 }
 
 mod sealed {
-    use super::{Context, UpdateKind};
+    use super::{ContextAxes, UpdateKind};
     use crate::Plugin;
     pub trait UpdateListenerImpl<P: Plugin>: Send + Sync + 'static {
-        fn into_update_kind(self, registration: Context) -> UpdateKind;
+        fn into_update_kind(self, registration: ContextAxes) -> UpdateKind;
     }
 }
 
@@ -384,10 +390,10 @@ where
     Fut: Future<Output = Result<P::Input, Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn into_update_kind(self, registration: Context) -> UpdateKind {
+    fn into_update_kind(self, registration: ContextAxes) -> UpdateKind {
         let callback = self.0;
-        UpdateKind::Mapper(Arc::new(move |change| {
-            let future = callback(registration.clone(), take_input::<P>(change));
+        UpdateKind::Mapper(Arc::new(move |root, change| {
+            let future = callback(registration.bind(root), take_input::<P>(change));
             Box::pin(async move { future.await.map(reseal::<P>).map_err(normalize_returned) })
         }))
     }
@@ -399,10 +405,10 @@ where
     C: Fn(Context, P::Input) -> Result<P::Input, Err> + Send + Sync + 'static,
     Err: Error + 'static,
 {
-    fn into_update_kind(self, registration: Context) -> UpdateKind {
+    fn into_update_kind(self, registration: ContextAxes) -> UpdateKind {
         let callback = self.0;
-        UpdateKind::Mapper(Arc::new(move |change| {
-            let result = callback(registration.clone(), take_input::<P>(change))
+        UpdateKind::Mapper(Arc::new(move |root, change| {
+            let result = callback(registration.bind(root), take_input::<P>(change))
                 .map(reseal::<P>)
                 .map_err(normalize_returned);
             Box::pin(std::future::ready(result))
@@ -417,11 +423,11 @@ where
     Fut: Future<Output = Result<P::Input, Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn into_update_kind(self, registration: Context) -> UpdateKind {
+    fn into_update_kind(self, registration: ContextAxes) -> UpdateKind {
         let callback = self.0;
-        UpdateKind::Around(Arc::new(move |change, next| {
+        UpdateKind::Around(Arc::new(move |root, change, next| {
             let future = callback(
-                registration.clone(),
+                registration.bind(root),
                 take_input::<P>(change),
                 UpdateNext::new(next),
             );
@@ -483,7 +489,7 @@ impl Context {
             scope: self.scope.clone(),
             once: options.is_once(),
             once_disposable: once_disposable.clone(),
-            kind: sealed::UpdateListenerImpl::into_update_kind(listener, self.clone()),
+            kind: sealed::UpdateListenerImpl::into_update_kind(listener, self.axes()),
         };
         let fiber = self.fiber().clone();
         let mut publish = UpdatePublish {

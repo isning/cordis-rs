@@ -36,7 +36,13 @@ async fn bare_cordis_uses_one_host_facade_and_preserves_official_namespace_ident
     );
     assert_ne!(oracle["hostFacadeSha256"], oracle["officialKernelSha256"]);
 
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
     let fiber = root
         .spawn(prepared(
@@ -70,7 +76,13 @@ async fn bare_cordis_uses_one_host_facade_and_preserves_official_namespace_ident
 async fn facade_guest_error_keeps_official_error_and_closes_only_its_instance() {
     let oracle = oracle();
     let expected = &oracle["failure"];
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
     let error = root
         .spawn(prepared(

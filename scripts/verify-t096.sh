@@ -80,7 +80,12 @@ node crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs --check
 node crates/cordis-executor/scripts/generate-portable-event.mjs --check
 node crates/cordis-wasm-prototype/scripts/generate-portable-echo-wasm.mjs --check
 node crates/cordis-wasm-prototype/scripts/generate-portable-abi-wit.mjs --check
-sha256sum -c - <<'HASHES'
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256_check=(sha256sum -c -)
+else
+  sha256_check=(shasum -a 256 -c -)
+fi
+"${sha256_check[@]}" <<'HASHES'
 8cc23fd02080d5f2b81ed0c30305d6783778d896dc5a9514ed036b104d297687  crates/cordis-wasm-prototype/tests/fixtures/rust-guest.component.wasm
 e384f25a454c83b0ea4d51248df1f36d71addc8d2de39953077ac6306626c73f  crates/cordis-wasm-prototype/wit/world.wit
 c30fee12a94739d58589dadd3d1f98483de5efb646d9c5893b2d5128bade9ff7  crates/cordis-js-exact-prototype/fixtures/portable/generated_echo.rs

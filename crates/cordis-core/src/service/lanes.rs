@@ -267,7 +267,8 @@ impl Future for InlineCallFuture {
             match this {
                 Self::Ready(res) => {
                     return std::task::Poll::Ready(
-                        res.take().expect("InlineCallFuture polled after completion"),
+                        res.take()
+                            .expect("InlineCallFuture polled after completion"),
                     );
                 }
                 Self::WaitingCompletion { wait_fut, result } => match wait_fut.as_mut().poll(cx) {
@@ -317,14 +318,16 @@ impl Future for InlineCallFuture {
                     };
 
                     // Poll inline on the caller's task stack without holding `slot` lock.
-                    let poll_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        fut.fut.as_mut().poll(cx)
-                    }));
+                    let poll_result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            fut.fut.as_mut().poll(cx)
+                        }));
 
                     if let Ok(std::task::Poll::Pending) = poll_result {
-                        let cloned_waker = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            cx.waker().clone()
-                        }));
+                        let cloned_waker =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                cx.waker().clone()
+                            }));
                         let waker = match cloned_waker {
                             Ok(waker) => waker,
                             Err(payload) => {
@@ -1067,7 +1070,6 @@ impl PortableServiceRef {
     }
 }
 
-
 /// Portable lane payload for a multi-lane Service publication or atomic update.
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
 pub struct PortableLane {
@@ -1387,9 +1389,9 @@ impl Context {
             if !std::ptr::eq(value.owner.as_ptr(), Arc::as_ptr(&fiber))
                 || value.owner_generation != slot_generation
             {
-                return Err(MultiLanePublishError::ExecutorLocalValueGenerationMismatch {
-                    service: name,
-                });
+                return Err(
+                    MultiLanePublishError::ExecutorLocalValueGenerationMismatch { service: name },
+                );
             }
         }
         #[cfg(feature = "experimental-foreign")]
@@ -1412,7 +1414,8 @@ impl Context {
         let has_executor_local = payload.executor_local.is_some();
         let key = self.isolate_key(name.as_str());
         let occurrence = ServiceOccurrenceId::fresh();
-        let cleanup_root = self.root.clone();
+        let cleanup_root = Arc::downgrade(&self.root);
+        let cleanup_services = self.root.services.clone();
         let cleanup_owner = Arc::downgrade(&fiber);
         let cleanup_name = name.clone();
         let cleanup_occurrence = occurrence.clone();
@@ -1447,15 +1450,11 @@ impl Context {
                     let edge = [(cleanup_name.as_str().to_owned(), key)];
                     crate::service::await_dependents_acyclic(&cleanup_root, &owner, &edge).await;
                 }
-                cleanup_root
-                    .services
-                    .withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
+                cleanup_services.withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
             })
         } else {
             crate::effect::sync_cleanup(move || {
-                cleanup_root
-                    .services
-                    .withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
+                cleanup_services.withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
             })
         };
         let committed = crate::gated::push_gated_for(
@@ -1697,4 +1696,3 @@ mod lanes_invariant_tests {
         }
     }
 }
-

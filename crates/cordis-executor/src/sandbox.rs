@@ -24,7 +24,7 @@ pub enum WasmAllocationMode {
     },
 }
 
-/// Resource limits enforced on every Wasmtime [`Store`] instance.
+/// Resource limits enforced on every Wasmtime `Store` instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WasmResourceLimits {
     /// Maximum linear memory size per Store in bytes (default: 2 MiB).
@@ -360,12 +360,14 @@ impl ExecutorMetrics {
 
 /// RAII latency guard recording one plugin invocation's call count and elapsed
 /// duration into [`ExecutorMetrics`] on drop (`AP-37`).
+#[cfg(any(feature = "wasm-host", test))]
 #[derive(Debug)]
 pub(crate) struct CallLatencyGuard {
     metrics: std::sync::Arc<ExecutorMetrics>,
     started_at: Instant,
 }
 
+#[cfg(any(feature = "wasm-host", test))]
 impl CallLatencyGuard {
     /// Starts timing one plugin invocation bound to `metrics`.
     pub(crate) fn new(metrics: std::sync::Arc<ExecutorMetrics>) -> Self {
@@ -376,6 +378,7 @@ impl CallLatencyGuard {
     }
 }
 
+#[cfg(any(feature = "wasm-host", test))]
 impl Drop for CallLatencyGuard {
     fn drop(&mut self) {
         self.metrics.record_call(self.started_at.elapsed());
@@ -385,6 +388,105 @@ impl Drop for CallLatencyGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum ProbeAction {
+        Succeed,
+        Fail,
+        DropUnsettled,
+    }
+
+    struct CircuitBreakerTransitionCase {
+        name: &'static str,
+        probe_action: ProbeAction,
+        expected_post_action_state: CircuitBreakerState,
+        expect_immediate_reprobe_allowed: bool,
+    }
+
+    #[test]
+    fn circuit_breaker_transition_table_and_mid_probe_drop_recovery() {
+        let cases = [
+            CircuitBreakerTransitionCase {
+                name: "half_open_probe_succeeds_resets_to_closed",
+                probe_action: ProbeAction::Succeed,
+                expected_post_action_state: CircuitBreakerState::Closed,
+                expect_immediate_reprobe_allowed: true,
+            },
+            CircuitBreakerTransitionCase {
+                name: "half_open_probe_fails_reopens_for_cooldown",
+                probe_action: ProbeAction::Fail,
+                expected_post_action_state: CircuitBreakerState::Open,
+                expect_immediate_reprobe_allowed: false,
+            },
+            CircuitBreakerTransitionCase {
+                name: "half_open_probe_dropped_unsettled_releases_probe_slot",
+                probe_action: ProbeAction::DropUnsettled,
+                expected_post_action_state: CircuitBreakerState::HalfOpen,
+                expect_immediate_reprobe_allowed: true,
+            },
+        ];
+
+        let mut failures = Vec::new();
+        for case in &cases {
+            let breaker = CircuitBreaker::new(CircuitBreakerConfig {
+                failure_threshold: 2,
+                cooldown: Duration::from_millis(8),
+            });
+            assert_eq!(breaker.state(), CircuitBreakerState::Closed);
+
+            // 1st failure stays Closed; 2nd failure trips Open.
+            assert_eq!(
+                breaker.acquire_permit().unwrap().record_failure(),
+                CircuitBreakerState::Closed
+            );
+            assert_eq!(
+                breaker.acquire_permit().unwrap().record_failure(),
+                CircuitBreakerState::Open
+            );
+            assert!(breaker.acquire_permit().is_err());
+
+            // Wait past cooldown -> HalfOpen; acquire single half-open probe.
+            std::thread::sleep(Duration::from_millis(12));
+            assert_eq!(breaker.state(), CircuitBreakerState::HalfOpen);
+            let probe = breaker.acquire_permit().expect("acquire half-open probe");
+
+            // While probe is in flight, concurrent callers are rejected.
+            assert!(
+                breaker.acquire_permit().is_err(),
+                "{}: second concurrent half-open probe must be rejected",
+                case.name
+            );
+
+            match case.probe_action {
+                ProbeAction::Succeed => probe.record_success(),
+                ProbeAction::Fail => {
+                    let _ = probe.record_failure();
+                }
+                ProbeAction::DropUnsettled => drop(probe),
+            }
+
+            let actual_state = breaker.state();
+            if actual_state != case.expected_post_action_state {
+                failures.push(format!(
+                    "{}: expected state {:?}, got {:?}",
+                    case.name, case.expected_post_action_state, actual_state
+                ));
+            }
+            let reprobe_ok = breaker.acquire_permit().is_ok();
+            if reprobe_ok != case.expect_immediate_reprobe_allowed {
+                failures.push(format!(
+                    "{}: expected immediate reprobe={}, got {}",
+                    case.name, case.expect_immediate_reprobe_allowed, reprobe_ok
+                ));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "CircuitBreakerTransitionCase failures:\n{}",
+            failures.join("\n")
+        );
+    }
 
     #[test]
     fn stale_permit_cannot_trip_recovered_breaker() {
@@ -431,6 +533,10 @@ mod tests {
         assert_eq!(snap2.calls_total, 2);
         assert_eq!(snap2.call_duration_us_total, u64::MAX);
 
+        metrics.record_permission_denial();
+        metrics.record_hot_reload();
+        metrics.record_drain_timeout();
+
         let breaker = CircuitBreaker::new(CircuitBreakerConfig {
             failure_threshold: 2,
             cooldown: Duration::from_secs(60),
@@ -455,6 +561,9 @@ mod tests {
         assert_eq!(final_snap.calls_total, 3);
         assert_eq!(final_snap.errors_total, 1);
         assert_eq!(final_snap.traps_total, 1);
+        assert_eq!(final_snap.permission_denials_total, 1);
+        assert_eq!(final_snap.hot_reloads_total, 1);
+        assert_eq!(final_snap.drain_timeouts_total, 1);
         assert_eq!(final_snap.call_duration_us_total, u64::MAX);
     }
 }

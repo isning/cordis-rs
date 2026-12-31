@@ -13,97 +13,157 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 
 use cordis_permissions::{
-    ContainerDirs, FsAccessMode, NetConnectTarget, NetListenTarget, PermissionChecker,
-    PermissionError, PluginAuthority, is_private_or_metadata_ip, normalize_permission_id_cow,
+    FsAccessMode, NetConnectTarget, PermissionChecker, PermissionError, PluginAuthority,
+    canonicalize_ip_addr, is_non_public_ip,
 };
 
-/// Constructs a fail-closed, deny-all [`PluginAuthority`] with empty container
-/// directory paths for executor definitions that have not been given an explicit
+/// Constructs a fail-closed, deny-all [`PluginAuthority`] without container
+/// directories for executor definitions that have not been given an explicit
 /// authority.
 pub(crate) fn default_restricted_authority(plugin_id: &str) -> Arc<PluginAuthority> {
-    Arc::new(PluginAuthority::restricted_deny_all(
-        plugin_id,
-        ContainerDirs {
-            data_dir: PathBuf::new(),
-            cache_dir: PathBuf::new(),
-            tmp_dir: PathBuf::new(),
-        },
-    ))
+    Arc::new(PluginAuthority::restricted_deny_all(plugin_id, None))
 }
 
-/// Evaluates whether `authority` permits capability `name` for `scope` (fail-closed).
+/// Sentinel-free target-scoped capability check for `(domain, scope)`.
 ///
-/// Explicit denies on either the unscoped capability or `<name>:<scope>` always
-/// win. Otherwise, either a scoped grant (`<name>:<scope>`) or an unscoped grant
-/// (`<name>`) satisfies the check.
-pub(crate) fn check_authority_capability(
+/// Rejects empty `domain`, empty `scope`, and any `'*'` wildcard character.
+#[inline]
+pub(crate) fn check_scoped_authority_capability(
     authority: &PluginAuthority,
-    name: &str,
+    domain: &str,
     scope: &str,
 ) -> bool {
-    let name_trimmed = name.trim();
-    if name_trimmed.is_empty() {
-        return false;
+    authority.checker().check_domain_scope(domain, scope)
+}
+
+/// Sentinel-free domain-level probe for unscoped capabilities (e.g. `fs:read`
+/// before reading `container_dir` or empty-prefix wire subscriptions).
+#[inline]
+pub(crate) fn check_domain_authority_capability(authority: &PluginAuthority, domain: &str) -> bool {
+    authority.checker().is_domain_active(domain)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DescriptorPermissionError {
+    Invalid(String),
+    Denied { name: String, scope: String },
+}
+
+const MAX_DESCRIPTOR_PERMISSIONS_JSON_BYTES: usize = 64 * 1024;
+
+/// Validates a plugin descriptor's `permissions_json` (either a legacy JSON
+/// capability array or a structured `PermissionEntitlements` object) against
+/// `authority` without `"*"` wildcard sentinels, enforcing a `64 KiB` size cap.
+pub(crate) fn validate_descriptor_permissions_json(
+    authority: &PluginAuthority,
+    metrics: Option<&crate::sandbox::ExecutorMetrics>,
+    permissions_json: &str,
+) -> Result<(), DescriptorPermissionError> {
+    if permissions_json.len() > MAX_DESCRIPTOR_PERMISSIONS_JSON_BYTES {
+        return Err(DescriptorPermissionError::Invalid(format!(
+            "permissions_json size {} exceeds {MAX_DESCRIPTOR_PERMISSIONS_JSON_BYTES}-byte limit",
+            permissions_json.len()
+        )));
     }
-    let checker = authority.checker();
-    let canonical = normalize_permission_id_cow(name_trimmed);
-    let canon = canonical.as_ref();
-    let rules = checker.rules();
-    if rules.denied_permissions().contains(canon) {
-        return false;
+    let perms_raw = permissions_json.trim();
+    if perms_raw.is_empty() {
+        return Ok(());
     }
-    let scope_trimmed = scope.trim();
-    if !scope_trimmed.is_empty() && scope_trimmed != "*" {
-        let scoped_raw = format!("{canon}:{scope_trimmed}");
-        let scoped_canon = normalize_permission_id_cow(&scoped_raw);
-        if rules.denied_permissions().contains(scoped_canon.as_ref()) {
-            return false;
+    let parsed: serde_json::Value = serde_json::from_str(perms_raw).map_err(|err| {
+        DescriptorPermissionError::Invalid(format!(
+            "invalid permissions_json in plugin descriptor: {err}"
+        ))
+    })?;
+    match parsed {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                let (cap_name, cap_scope) = match item {
+                    serde_json::Value::String(name) if !name.trim().is_empty() => (name, None),
+                    serde_json::Value::Object(map) => {
+                        let Some(name) = map
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                        else {
+                            return Err(DescriptorPermissionError::Invalid(
+                                "permissions_json object entry missing non-empty `name`".into(),
+                            ));
+                        };
+                        let scope = match map.get("scope") {
+                            None | Some(serde_json::Value::Null) => None,
+                            Some(serde_json::Value::String(s)) => Some(s.clone()),
+                            Some(_) => {
+                                return Err(DescriptorPermissionError::Invalid(
+                                    "permissions_json `scope` must be a string".into(),
+                                ));
+                            }
+                        };
+                        (name.to_owned(), scope)
+                    }
+                    _ => {
+                        return Err(DescriptorPermissionError::Invalid(
+                            "permissions_json array contains invalid capability entry".into(),
+                        ));
+                    }
+                };
+                let permitted = match cap_scope.as_deref() {
+                    Some(scope_str) => {
+                        check_scoped_authority_capability(authority, &cap_name, scope_str)
+                    }
+                    None => authority.checker().check_scoped_permission(&cap_name),
+                };
+                if !permitted {
+                    if let Some(m) = metrics {
+                        m.record_permission_denial();
+                    }
+                    return Err(DescriptorPermissionError::Denied {
+                        name: cap_name,
+                        scope: cap_scope.unwrap_or_default(),
+                    });
+                }
+            }
+            Ok(())
         }
-        if checker.check_permission(scoped_canon.as_ref()).is_ok() {
-            return true;
+        serde_json::Value::Object(_) => {
+            let entitlements: cordis_permissions::PermissionEntitlements =
+                serde_json::from_value(parsed).map_err(|err| {
+                    DescriptorPermissionError::Invalid(format!(
+                        "invalid PermissionEntitlements object in permissions_json: {err}"
+                    ))
+                })?;
+            entitlements
+                .validate(authority.plugin_id())
+                .map_err(|reason| {
+                    DescriptorPermissionError::Invalid(format!(
+                        "invalid PermissionEntitlements in permissions_json: {reason}"
+                    ))
+                })?;
+            let required_only = cordis_permissions::PermissionEntitlements {
+                optional: Vec::new(),
+                ..entitlements
+            };
+            let items = authority.checker().audit_entitlements(&required_only, "en");
+            if let Some(denied) = items.into_iter().find(|item| !item.granted) {
+                if let Some(m) = metrics {
+                    m.record_permission_denial();
+                }
+                return Err(DescriptorPermissionError::Denied {
+                    name: denied.id,
+                    scope: denied.description,
+                });
+            }
+            Ok(())
         }
-        // Target-scoped built-in domains must enforce their concrete target
-        // allowlists, SSRF guards, and portless/path denies directly without
-        // falling back to the unscoped domain permission.
-        match canon {
-            "net:listen" => return false,
-            "net:connect" => {
-                return checker
-                    .check_net_connect(NetConnectTarget::new(scope_trimmed))
-                    .is_ok();
-            }
-            "net:https" => {
-                return checker
-                    .check_net_connect(NetConnectTarget::new(scope_trimmed).with_https(true))
-                    .is_ok();
-            }
-            "net:http" => {
-                return checker
-                    .check_net_connect(NetConnectTarget::new(scope_trimmed).with_https(false))
-                    .is_ok();
-            }
-            "fs:read" => {
-                return checker
-                    .check_fs_path(std::path::Path::new(scope_trimmed), FsAccessMode::Read)
-                    .is_ok();
-            }
-            "fs:write" => {
-                return checker
-                    .check_fs_path(std::path::Path::new(scope_trimmed), FsAccessMode::Write)
-                    .is_ok();
-            }
-            "env:read" => return checker.check_env_var(scope_trimmed).is_ok(),
-            _ => {}
-        }
+        _ => Err(DescriptorPermissionError::Invalid(
+            "permissions_json must be a JSON array or PermissionEntitlements object".into(),
+        )),
     }
-    checker.check_permission(canon).is_ok()
 }
 
 thread_local! {
@@ -182,33 +242,31 @@ pub fn build_confined_wasi_ctx(
     let mut builder = WasiCtxBuilder::new();
     let grant = checker.grant();
 
-    // 1. Preopen only the plugin's isolated container directories.
-    let read_explicitly_denied = grant.denied_permissions().contains("fs:read");
-    let can_read = checker.check_permission("fs.read").is_ok() && !read_explicitly_denied;
-    if can_read {
-        std::fs::create_dir_all(&grant.container_dirs().data_dir)
+    // 1. Preopen only the plugin's isolated container directories when configured.
+    if checker.is_domain_active("fs:read")
+        && let Some(dirs) = grant.container_dirs()
+    {
+        cordis_bundle::safe_fs::ensure_private_dir(&dirs.data_dir)
             .map_err(|e| format!("failed to create data_dir: {e}"))?;
-        std::fs::create_dir_all(&grant.container_dirs().cache_dir)
+        cordis_bundle::safe_fs::ensure_private_dir(&dirs.cache_dir)
             .map_err(|e| format!("failed to create cache_dir: {e}"))?;
-        std::fs::create_dir_all(&grant.container_dirs().tmp_dir)
+        cordis_bundle::safe_fs::ensure_private_dir(&dirs.tmp_dir)
             .map_err(|e| format!("failed to create tmp_dir: {e}"))?;
 
-        let write_explicitly_denied = grant.denied_permissions().contains("fs:write");
-        let can_write = checker.check_permission("fs.write").is_ok() && !write_explicitly_denied;
-        let dir_perms = if can_write {
+        let dir_perms = if checker.is_domain_active("fs:write") {
             FsPerms::ReadWrite
         } else {
             FsPerms::ReadOnly
         };
 
         builder
-            .preopened_dir(&grant.container_dirs().data_dir, "/data", dir_perms)
+            .preopened_dir(&dirs.data_dir, "/data", dir_perms)
             .map_err(|e| format!("failed to preopen /data: {e}"))?;
         builder
-            .preopened_dir(&grant.container_dirs().cache_dir, "/cache", dir_perms)
+            .preopened_dir(&dirs.cache_dir, "/cache", dir_perms)
             .map_err(|e| format!("failed to preopen /cache: {e}"))?;
         builder
-            .preopened_dir(&grant.container_dirs().tmp_dir, "/tmp", dir_perms)
+            .preopened_dir(&dirs.tmp_dir, "/tmp", dir_perms)
             .map_err(|e| format!("failed to preopen /tmp: {e}"))?;
     }
 
@@ -229,183 +287,39 @@ pub fn build_confined_wasi_ctx(
     Ok(builder.build())
 }
 
-/// Evaluates whether a WASI socket operation to `addr` is permitted under `checker`.
+/// Evaluates whether a WASI socket operation to `addr` is permitted under `checker`
+/// in `O(1)` with zero heap allocations.
 pub fn check_wasi_socket_addr(
     checker: &PermissionChecker,
     addr: SocketAddr,
     addr_use: SocketAddrUse,
 ) -> bool {
     let grant = checker.grant();
-    let canonical_addr_ip = match addr.ip() {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        v4 => v4,
-    };
-    let ip_rule_matches = |rule: &str| -> bool {
-        let Some((rule_host, rule_port)) = cordis_permissions::parse_host_rule(rule) else {
-            return false;
-        };
-        let Ok(rule_ip) = rule_host.parse::<IpAddr>() else {
-            return false;
-        };
-        let canonical_rule_ip = match rule_ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-            v4 => v4,
-        };
-        canonical_rule_ip == canonical_addr_ip && rule_port.is_none_or(|p| p == addr.port())
-    };
-    let ip_rule_matches_host = |rule: &str| -> bool {
-        let Some((rule_host, _)) = cordis_permissions::parse_host_rule(rule) else {
-            return false;
-        };
-        let Ok(rule_ip) = rule_host.parse::<IpAddr>() else {
-            return false;
-        };
-        let canonical_rule_ip = match rule_ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-            v4 => v4,
-        };
-        canonical_rule_ip == canonical_addr_ip
-    };
+    let canonical_addr_ip = canonicalize_ip_addr(addr.ip());
 
     let inbound_peer_allowed = || -> bool {
-        if grant.denied_permissions().contains("net:listen") {
-            return false;
-        }
-        let has_listen_grant = grant
-            .granted_permissions()
-            .iter()
-            .filter_map(|p| p.strip_prefix("net:listen:"))
-            .any(|target| {
-                let Some((rule_host, _)) = cordis_permissions::parse_host_rule(target) else {
-                    return false;
-                };
-                let Ok(rule_ip) = rule_host.parse::<IpAddr>() else {
-                    return false;
-                };
-                (!is_private_or_metadata_ip(rule_ip) || grant.allow_private_listen())
-                    && !grant
-                        .denied_permissions()
-                        .iter()
-                        .filter_map(|p| p.strip_prefix("net:listen:"))
-                        .any(|denied| cordis_permissions::host_rule_matches(denied, target))
-                    && !grant
-                        .denied_hosts()
-                        .iter()
-                        .any(|denied| cordis_permissions::host_rule_matches(denied, target))
-            });
-        if !has_listen_grant {
-            return false;
-        }
-        if is_private_or_metadata_ip(addr.ip()) && !grant.allow_private_listen() {
-            return false;
-        }
-        !grant.denied_hosts().iter().any(|denied| ip_rule_matches(denied))
+        checker.has_usable_listen_ip_grant()
+            && (!is_non_public_ip(canonical_addr_ip) || grant.allow_private_listen())
+            && !checker.is_outbound_ip_denied(canonical_addr_ip, Some(addr.port()))
     };
 
     match addr_use {
-        SocketAddrUse::TcpAccept => {
-            return inbound_peer_allowed();
-        }
+        SocketAddrUse::TcpAccept => inbound_peer_allowed(),
         SocketAddrUse::UdpReceive => {
-            if inbound_peer_allowed() {
-                return true;
-            }
-            // Fall through to outbound `net.connect` / `granted_hosts` checks so
-            // outbound-only UDP clients can still receive replies from allowed peers.
+            inbound_peer_allowed() || checker.allows_outbound_ip(canonical_addr_ip, addr.port())
         }
         SocketAddrUse::TcpBind | SocketAddrUse::UdpBind
             if canonical_addr_ip.is_unspecified() && addr.port() == 0 =>
         {
-            // Wasmtime performs an implicit ephemeral bind (`0.0.0.0:0` or `[::]:0`)
-            // before outbound `TcpConnect` / `UdpSend` on unbound sockets. Permit
-            // this only when outbound networking is granted; actual listening is
-            // still gated by `SocketAddrUse::TcpListen`.
-            let has_usable_ip_target = grant.granted_hosts().iter().any(|rule| {
-                let Some((rule_host, _)) = cordis_permissions::parse_host_rule(rule) else {
-                    return false;
-                };
-                let Ok(rule_ip) = rule_host.parse::<IpAddr>() else {
-                    return false;
-                };
-                (!is_private_or_metadata_ip(rule_ip) || grant.allow_private_net())
-                    && !grant
-                        .denied_hosts()
-                        .iter()
-                        .any(|denied| cordis_permissions::host_rule_matches(denied, rule))
-            });
-            if checker.check_permission("net.connect").is_ok()
-                && !grant.denied_permissions().contains("net:https")
-                && has_usable_ip_target
-            {
-                return true;
-            }
-            // Fall through to explicit `net.listen` check so listen-only plugins
-            // can bind an ephemeral port on `0.0.0.0:0` / `[::]:0` when permitted.
-            if grant
-                .denied_hosts()
-                .iter()
-                .any(|denied| ip_rule_matches_host(denied))
-            {
-                return false;
-            }
-            let host = canonical_addr_ip.to_string();
-            return checker
-                .check_net_listen(NetListenTarget {
-                    host: &host,
-                    port: None,
-                    resolved_ip: Some(addr.ip()),
-                })
-                .is_ok();
+            checker.has_usable_outbound_ip_grant()
+                || checker.allows_net_listen_ip(canonical_addr_ip, None)
         }
         SocketAddrUse::TcpBind | SocketAddrUse::TcpListen | SocketAddrUse::UdpBind => {
-            let denied = if addr.port() == 0 {
-                grant
-                    .denied_hosts()
-                    .iter()
-                    .any(|denied| ip_rule_matches_host(denied))
-            } else {
-                grant
-                    .denied_hosts()
-                    .iter()
-                    .any(|denied| ip_rule_matches(denied))
-            };
-            if denied {
-                return false;
-            }
-            let host = canonical_addr_ip.to_string();
             let port = (addr.port() != 0).then_some(addr.port());
-            return checker
-                .check_net_listen(NetListenTarget {
-                    host: &host,
-                    port,
-                    resolved_ip: Some(addr.ip()),
-                })
-                .is_ok();
+            checker.allows_net_listen_ip(canonical_addr_ip, port)
         }
-        _ => {}
+        _ => checker.allows_outbound_ip(canonical_addr_ip, addr.port()),
     }
-
-    if checker.check_permission("net.connect").is_err() {
-        return false;
-    }
-    if grant.denied_permissions().contains("net:https") {
-        return false;
-    }
-    if is_private_or_metadata_ip(addr.ip()) && !grant.allow_private_net() {
-        return false;
-    }
-    if grant.denied_hosts().iter().any(|denied| ip_rule_matches(denied)) {
-        return false;
-    }
-    if grant.granted_hosts().is_empty() {
-        return false;
-    }
-    // Fail-closed at the raw socket layer: only permit outbound connections to IPs
-    // explicitly matched by an IP rule in `granted_hosts` (with matching
-    // port when specified). Hostname rules must be validated via
-    // `check_wasm_outbound_connect` with verified DNS resolution rather than
-    // allowing arbitrary public IPs that happen to share a port.
-    grant.granted_hosts().iter().any(|rule| ip_rule_matches(rule))
 }
 
 /// Host-side check for Wasm outbound network connect (host allowlist + DNS-resolved IP SSRF guard).
@@ -425,7 +339,12 @@ pub fn check_wasm_outbound_connect(
         });
     }
     for &ip in resolved_ips {
-        checker.check_net_connect(NetConnectTarget { host: host_port, port: None, resolved_ip: Some(ip), is_https: None })?;
+        checker.check_net_connect(NetConnectTarget {
+            host: host_port,
+            port: None,
+            resolved_ip: Some(ip),
+            is_https: None,
+        })?;
     }
     Ok(())
 }
@@ -482,7 +401,10 @@ pub fn link_permissioned_host_imports(
                 return -2;
             };
             let state = caller.data_mut();
-            match state.checker.check_fs_path(std::path::Path::new(&path_str), FsAccessMode::Read) {
+            match state
+                .checker
+                .check_fs_path(std::path::Path::new(&path_str), FsAccessMode::Read)
+            {
                 Ok(_) => 0,
                 Err(err) => {
                     state.last_denial = Some(err.to_string());
@@ -605,4 +527,132 @@ fn read_guest_str(
     let end = start.checked_add(len_usize)?;
     let slice = data.get(start..end)?;
     std::str::from_utf8(slice).ok().map(str::to_owned)
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::sandbox::ExecutorMetrics;
+    use cordis_permissions::{
+        PermissionEntitlements, PermissionGrant, PermissionPolicyConfig, PermissionPreset,
+    };
+
+    fn test_authority(allow: &[&str]) -> Arc<PluginAuthority> {
+        let grant = PermissionGrant::compile(
+            "org.example.wasiunit",
+            &PermissionEntitlements::default(),
+            None,
+            &PermissionPolicyConfig {
+                preset: PermissionPreset::Restricted,
+                allow: allow.iter().copied().map(str::to_owned).collect(),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("compile test authority");
+        Arc::new(PluginAuthority::from_grant(grant))
+    }
+
+    #[test]
+    fn authority_capability_and_descriptor_permissions_json_contracts_hold() {
+        let auth = test_authority(&["fs:read", "service:call:svc.ok", "event:emit"]);
+        assert!(check_domain_authority_capability(&auth, "fs:read"));
+        assert!(!check_domain_authority_capability(&auth, "fs:write"));
+        assert!(check_scoped_authority_capability(
+            &auth,
+            "service:call",
+            "svc.ok"
+        ));
+        assert!(!check_scoped_authority_capability(
+            &auth,
+            "service:call",
+            "svc.no"
+        ));
+        assert!(!check_scoped_authority_capability(
+            &auth,
+            "service:call",
+            "*"
+        ));
+
+        let metrics = ExecutorMetrics::new();
+        assert_eq!(
+            validate_descriptor_permissions_json(&auth, Some(&metrics), "   "),
+            Ok(())
+        );
+        assert_eq!(
+            validate_descriptor_permissions_json(
+                &auth,
+                Some(&metrics),
+                r#"["event:emit", {"name":"service:call","scope":"svc.ok"}, {"name":"fs:read","scope":null}]"#,
+            ),
+            Ok(())
+        );
+        assert_eq!(metrics.snapshot().permission_denials_total, 0);
+
+        assert_eq!(
+            validate_descriptor_permissions_json(&auth, Some(&metrics), r#"["sys:exec:rm"]"#),
+            Err(DescriptorPermissionError::Denied {
+                name: "sys:exec:rm".to_owned(),
+                scope: String::new(),
+            })
+        );
+        assert_eq!(metrics.snapshot().permission_denials_total, 1);
+
+        assert_eq!(
+            validate_descriptor_permissions_json(
+                &auth,
+                Some(&metrics),
+                r#"[{"name":"service:call","scope":"svc.no"}]"#,
+            ),
+            Err(DescriptorPermissionError::Denied {
+                name: "service:call".to_owned(),
+                scope: "svc.no".to_owned(),
+            })
+        );
+        assert_eq!(metrics.snapshot().permission_denials_total, 2);
+
+        assert_eq!(
+            validate_descriptor_permissions_json(
+                &auth,
+                Some(&metrics),
+                r#"{"schema_version":1,"defines":[],"required":[],"optional":[{"domain":"env.read","targets":["SECRET"]}]}"#,
+            ),
+            Ok(())
+        );
+        assert!(matches!(
+            validate_descriptor_permissions_json(
+                &auth,
+                Some(&metrics),
+                r#"{"schema_version":1,"required":[{"domain":"env.read","targets":["SECRET"]}]}"#,
+            ),
+            Err(DescriptorPermissionError::Denied { .. })
+        ));
+        assert_eq!(metrics.snapshot().permission_denials_total, 3);
+
+        for bad_json in [
+            "{bad",
+            "42",
+            "[123]",
+            r#"[""]"#,
+            r#"["  "]"#,
+            r#"[{"name":"  "}]"#,
+            r#"[{"name":"event:emit","scope":123}]"#,
+            r#"{"schema_version":1,"unknown_field":[]}"#,
+            r#"{"schema_version":2,"required":[]}"#,
+        ] {
+            assert!(
+                matches!(
+                    validate_descriptor_permissions_json(&auth, Some(&metrics), bad_json),
+                    Err(DescriptorPermissionError::Invalid(_))
+                ),
+                "must reject malformed descriptor permissions_json: {bad_json}"
+            );
+        }
+
+        let oversized = " ".repeat(MAX_DESCRIPTOR_PERMISSIONS_JSON_BYTES + 1);
+        assert!(matches!(
+            validate_descriptor_permissions_json(&auth, Some(&metrics), &oversized),
+            Err(DescriptorPermissionError::Invalid(_))
+        ));
+    }
 }

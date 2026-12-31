@@ -7,27 +7,21 @@
 //! subprocesses per `AP-40`).
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
+use cordis_bundle::fetcher::DEFAULT_MAX_FETCH_BYTES;
 use parking_lot::Mutex;
 use thiserror::Error;
 
 pub use cordis_bundle::fetcher::RuntimeFetcher;
 pub use cordis_bundle::runtime_store::{
     AbiHashInputs, GcReport, RUNTIME_ARCHIVE_MAGIC, RUNTIME_ARCHIVE_VERSION, RuntimeArchive,
-    RuntimeCacheKey, RuntimeDeps, SdkMetaCrateEntry, SdkMetaManifest,
-    read_elf_soname, verify_elf_soname,
+    RuntimeCacheKey, RuntimeDeps, SdkMetaCrateEntry, SdkMetaManifest, read_elf_soname,
+    verify_elf_soname,
 };
 pub use cordis_bundle::types::{SafeRelPath, Sha256Digest, TargetTriple};
-
-/// Computes the lowercase hex SHA-256 digest of `bytes`.
-#[must_use]
-pub fn compute_sha256_hex(bytes: &[u8]) -> String {
-    Sha256Digest::from_bytes(bytes).as_hex().to_owned()
-}
 
 /// Errors returned by [`RuntimeStore`] operations in `cordis-executor`.
 #[derive(Debug, Error)]
@@ -48,31 +42,55 @@ pub enum RuntimeStoreError {
     Io(#[from] io::Error),
 }
 
+/// Inner native runtime handle list executing reverse-topological (LIFO: `sdk`
+/// before `std`) `dlclose` on drop.
+struct PreloadedNativeRuntimeInner {
+    #[cfg(target_os = "linux")]
+    loaded_handles: Vec<libloading::Library>,
+    #[cfg(target_os = "windows")]
+    dll_dir_cookie: Option<usize>,
+    #[cfg(test)]
+    drop_labels: Vec<&'static str>,
+    #[cfg(test)]
+    drop_sink: Option<Arc<Mutex<Vec<&'static str>>>>,
+}
+
+impl Drop for PreloadedNativeRuntimeInner {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        if let Some(ref sink) = self.drop_sink {
+            while let Some(label) = self.drop_labels.pop() {
+                sink.lock().push(label);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        while let Some(handle) = self.loaded_handles.pop() {
+            drop(handle);
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(cookie) = self.dll_dir_cookie.take() {
+            // SAFETY: `cookie` was returned by `AddDllDirectory` for `self.store_dir`.
+            unsafe {
+                windows_dll_dir::remove_dll_directory(cookie);
+            }
+        }
+    }
+}
+
 /// Active lease over a preloaded shared native runtime (`libstd` + optional
-/// `cordis-plugin-sdk` dylib) tied to `StabbyLoadedLibrary`.
-///
-/// - **Linux**: holds `RTLD_NOW | RTLD_LOCAL` `libloading::Library` handles in
-///   dependency order so `DT_NEEDED` resolution succeeds by `DT_SONAME` without
-///   global symbol interposition across coexisting runtime hashes.
-/// - **macOS**: records the store directory and library filenames so per-load
-///   staging directories symlink them for `@loader_path` resolution.
-/// - **Windows**: holds the `DLL_DIRECTORY_COOKIE` from `AddDllDirectory` and
-///   releases it via `RemoveDllDirectory` on drop.
+/// `cordis-plugin-sdk` dylib) tied to `LoadedNativeLibraryHandle`.
 pub struct PreloadedRuntime {
     abi_hash: String,
     bundle_sha256: Sha256Digest,
     store_dir: PathBuf,
     std_filename: SafeRelPath,
     sdk_filename: Option<SafeRelPath>,
-    #[cfg(target_os = "linux")]
-    _loaded_handles: Vec<libloading::Library>,
-    #[cfg(target_os = "windows")]
-    dll_dir_cookie: Option<usize>,
+    _native: PreloadedNativeRuntimeInner,
 }
 
 // SAFETY: `PreloadedRuntime` only holds immutable metadata, OS library handles
-// that remain mapped for its lifetime, or a Windows `DLL_DIRECTORY_COOKIE`
-// released on final `Drop`.
+// that remain mapped for its lifetime (dropped LIFO on final `Drop`), or a
+// Windows `DLL_DIRECTORY_COOKIE` released on final `Drop`.
 unsafe impl Send for PreloadedRuntime {}
 unsafe impl Sync for PreloadedRuntime {}
 
@@ -85,18 +103,6 @@ impl std::fmt::Debug for PreloadedRuntime {
             .field("std_filename", &self.std_filename)
             .field("sdk_filename", &self.sdk_filename)
             .finish()
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl Drop for PreloadedRuntime {
-    fn drop(&mut self) {
-        if let Some(cookie) = self.dll_dir_cookie.take() {
-            // SAFETY: `cookie` was returned by `AddDllDirectory` for `self.store_dir`.
-            unsafe {
-                windows_dll_dir::remove_dll_directory(cookie);
-            }
-        }
     }
 }
 
@@ -131,34 +137,86 @@ impl PreloadedRuntime {
         self.sdk_filename.as_ref().map(SafeRelPath::as_str)
     }
 
-    /// On macOS, creates `@loader_path` symlinks inside `stage_dir` pointing to
-    /// this runtime's shared libraries in the hash-addressed store.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn stage_macos_symlinks(&self, stage_dir: &Path) -> Result<(), RuntimeStoreError> {
-        use std::os::unix::fs::symlink;
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    pub(crate) fn stage_unix_symlinks_into(
+        &self,
+        stage_dir: &Path,
+    ) -> Result<(), RuntimeStoreError> {
+        fn link_or_replace(src: &Path, dst: &Path) -> io::Result<()> {
+            use std::os::unix::fs::symlink;
+            match symlink(src, dst) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = std::fs::symlink_metadata(dst)?;
+                    if meta.file_type().is_symlink()
+                        && std::fs::read_link(dst).ok().as_deref() == Some(src)
+                    {
+                        return Ok(());
+                    }
+                    let tmp = dst.with_extension(format!("cordis-link-tmp-{}", std::process::id()));
+                    let _ = std::fs::remove_file(&tmp);
+                    symlink(src, &tmp)?;
+                    std::fs::rename(&tmp, dst)
+                }
+                Err(err) => Err(err),
+            }
+        }
+
         let std_src = self.store_dir.join(self.std_filename.as_str());
         let std_dst = stage_dir.join(self.std_filename.as_str());
-        if !std_dst.exists() {
-            symlink(&std_src, &std_dst)?;
-        }
+        link_or_replace(&std_src, &std_dst)?;
         if let Some(ref sdk_file) = self.sdk_filename {
             let sdk_src = self.store_dir.join(sdk_file.as_str());
             let sdk_dst = stage_dir.join(sdk_file.as_str());
-            if !sdk_dst.exists() {
-                symlink(&sdk_src, &sdk_dst)?;
-            }
+            link_or_replace(&sdk_src, &sdk_dst)?;
         }
         Ok(())
+    }
+
+    /// On macOS, atomically creates `@loader_path` symlinks inside `stage_dir`
+    /// pointing to this runtime's shared libraries in the hash-addressed store.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn stage_macos_symlinks(&self, stage_dir: &Path) -> Result<(), RuntimeStoreError> {
+        self.stage_unix_symlinks_into(stage_dir)
+    }
+}
+
+#[derive(Debug)]
+struct PreloadedCache {
+    entries: HashMap<RuntimeCacheKey, Weak<PreloadedRuntime>>,
+    next_sweep_len: usize,
+}
+
+impl PreloadedCache {
+    const INITIAL_SWEEP_LEN: usize = 8;
+
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_sweep_len: Self::INITIAL_SWEEP_LEN,
+        }
+    }
+
+    fn insert(&mut self, key: RuntimeCacheKey, weak: Weak<PreloadedRuntime>) {
+        if self.entries.len() >= self.next_sweep_len {
+            self.entries.retain(|_, v| v.strong_count() > 0);
+            self.next_sweep_len = self
+                .entries
+                .len()
+                .max(Self::INITIAL_SWEEP_LEN)
+                .saturating_mul(2);
+        }
+        self.entries.insert(key, weak);
     }
 }
 
 /// Content- and ABI-hash-addressed shared native runtime store (`S2`) with
-/// in-process `PreloadedRuntime` deduplication keyed by [`RuntimeCacheKey`]
-/// (including `sdk_filename` and `sdk_soname`, `AP-62`).
+/// in-process `PreloadedRuntime` deduplication keyed by [`RuntimeCacheKey`].
 #[derive(Debug)]
 pub struct RuntimeStore {
     inner: cordis_bundle::runtime_store::RuntimeStore,
-    preloaded: Mutex<HashMap<RuntimeCacheKey, Weak<PreloadedRuntime>>>,
+    max_fetch_bytes: u64,
+    preloaded: Mutex<PreloadedCache>,
     gc_lock: parking_lot::RwLock<()>,
 }
 
@@ -176,7 +234,8 @@ impl RuntimeStore {
         };
         Self {
             inner: cordis_bundle::runtime_store::RuntimeStore::new(abs_root),
-            preloaded: Mutex::new(HashMap::new()),
+            max_fetch_bytes: DEFAULT_MAX_FETCH_BYTES,
+            preloaded: Mutex::new(PreloadedCache::new()),
             gc_lock: parking_lot::RwLock::new(()),
         }
     }
@@ -188,11 +247,19 @@ impl RuntimeStore {
         self
     }
 
-    /// Sets the maximum allowed archive download size in bytes.
+    /// Sets the maximum allowed archive download and on-disk runtime library
+    /// verification size in bytes.
     #[must_use]
     pub fn with_max_fetch_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_fetch_bytes = max_bytes;
         self.inner = self.inner.with_max_fetch_bytes(max_bytes);
         self
+    }
+
+    /// Returns the configured maximum fetch / verification byte limit.
+    #[must_use]
+    pub const fn max_fetch_bytes(&self) -> u64 {
+        self.max_fetch_bytes
     }
 
     /// Returns the underlying pure [`cordis_bundle::runtime_store::RuntimeStore`].
@@ -247,25 +314,24 @@ impl RuntimeStore {
     }
 
     /// Ensures the runtime is installed and returns a shared [`Arc<PreloadedRuntime>`]
-    /// lease keyed by [`RuntimeCacheKey`] (covering `abi_hash`, `bundle_sha256`,
-    /// `filename`, `sdk_filename`, and `sdk_soname`).
+    /// lease keyed by [`RuntimeCacheKey`].
     pub fn preload(&self, deps: &RuntimeDeps) -> Result<Arc<PreloadedRuntime>, RuntimeStoreError> {
         let _gc = self.gc_lock.read();
         let store_dir = self.inner.ensure_runtime(deps)?;
         let key = deps.cache_key();
         {
             let cache = self.preloaded.lock();
-            if let Some(weak) = cache.get(&key)
+            if let Some(weak) = cache.entries.get(&key)
                 && let Some(existing) = weak.upgrade()
             {
                 return Ok(existing);
             }
         }
 
-        let preloaded = preload_from_dir(deps, store_dir)?;
+        let preloaded = preload_from_dir(deps, store_dir, self.max_fetch_bytes)?;
         let arc = Arc::new(preloaded);
         let mut cache = self.preloaded.lock();
-        if let Some(weak) = cache.get(&key)
+        if let Some(weak) = cache.entries.get(&key)
             && let Some(existing) = weak.upgrade()
         {
             return Ok(existing);
@@ -281,7 +347,7 @@ impl RuntimeStore {
         let mut effective = referenced_hashes.clone();
         {
             let mut cache = self.preloaded.lock();
-            cache.retain(|_, weak| {
+            cache.entries.retain(|_, weak| {
                 if let Some(rt) = weak.upgrade() {
                     effective.insert(format!("{}/{}", rt.abi_hash, rt.bundle_sha256.as_hex()));
                     true
@@ -289,6 +355,11 @@ impl RuntimeStore {
                     false
                 }
             });
+            cache.next_sweep_len = cache
+                .entries
+                .len()
+                .max(PreloadedCache::INITIAL_SWEEP_LEN)
+                .saturating_mul(2);
         }
         Ok(self.inner.gc(&effective)?)
     }
@@ -297,19 +368,33 @@ impl RuntimeStore {
 fn preload_from_dir(
     deps: &RuntimeDeps,
     store_dir: PathBuf,
+    max_fetch_bytes: u64,
 ) -> Result<PreloadedRuntime, RuntimeStoreError> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = max_fetch_bytes;
+
     #[cfg(target_os = "linux")]
-    let _loaded_handles = {
+    let loaded_handles = {
         let mut handles = Vec::new();
-        let std_path = store_dir.join(deps.filename.as_str());
-        verify_elf_soname_on_disk(&std_path, &deps.soname)?;
+        let std_path =
+            verify_elf_soname_on_disk(&store_dir, &deps.filename, &deps.soname, max_fetch_bytes)?;
         handles.push(dlopen_rtld_local(&std_path)?);
 
         if let Some(ref sdk_file) = deps.sdk_filename {
-            let sdk_path = store_dir.join(sdk_file.as_str());
-            if let Some(ref expected_sdk_soname) = deps.sdk_soname {
-                verify_elf_soname_on_disk(&sdk_path, expected_sdk_soname)?;
-            }
+            let sdk_path = match deps.sdk_soname {
+                Some(ref expected_sdk_soname) => verify_elf_soname_on_disk(
+                    &store_dir,
+                    sdk_file,
+                    expected_sdk_soname,
+                    max_fetch_bytes,
+                )?,
+                None => {
+                    let (confined_path, _file) =
+                        cordis_bundle::safe_fs::open_confined_file(&store_dir, sdk_file)
+                            .map_err(cordis_bundle::runtime_store::RuntimeStoreError::from)?;
+                    confined_path
+                }
+            };
             handles.push(dlopen_rtld_local(&sdk_path)?);
         }
         handles
@@ -318,12 +403,13 @@ fn preload_from_dir(
     #[cfg(target_os = "windows")]
     let dll_dir_cookie = {
         // SAFETY: `store_dir` is a valid existing directory path.
-        let cookie = unsafe { windows_dll_dir::add_dll_directory(&store_dir) }.map_err(|detail| {
-            RuntimeStoreError::PreloadFailed {
-                path: store_dir.clone(),
-                detail,
-            }
-        })?;
+        let cookie =
+            unsafe { windows_dll_dir::add_dll_directory(&store_dir) }.map_err(|detail| {
+                RuntimeStoreError::PreloadFailed {
+                    path: store_dir.clone(),
+                    detail,
+                }
+            })?;
         Some(cookie)
     };
 
@@ -333,10 +419,16 @@ fn preload_from_dir(
         store_dir,
         std_filename: deps.filename.clone(),
         sdk_filename: deps.sdk_filename.clone(),
-        #[cfg(target_os = "linux")]
-        _loaded_handles,
-        #[cfg(target_os = "windows")]
-        dll_dir_cookie,
+        _native: PreloadedNativeRuntimeInner {
+            #[cfg(target_os = "linux")]
+            loaded_handles,
+            #[cfg(target_os = "windows")]
+            dll_dir_cookie,
+            #[cfg(test)]
+            drop_labels: Vec::new(),
+            #[cfg(test)]
+            drop_sink: None,
+        },
     })
 }
 
@@ -347,20 +439,38 @@ pub(crate) fn dlopen_rtld_local(path: &Path) -> Result<libloading::Library, Runt
     let flags = libc::RTLD_NOW | libc::RTLD_LOCAL;
     // SAFETY: Loading a verified shared library from the hash-addressed store
     // with `RTLD_NOW | RTLD_LOCAL` isolates unmangled symbols per runtime hash.
-    let unix_lib = unsafe { libloading::os::unix::Library::open(Some(path), flags) }.map_err(
-        |err| RuntimeStoreError::PreloadFailed {
-            path: path.to_path_buf(),
-            detail: err.to_string(),
-        },
-    )?;
+    let unix_lib =
+        unsafe { libloading::os::unix::Library::open(Some(path), flags) }.map_err(|err| {
+            RuntimeStoreError::PreloadFailed {
+                path: path.to_path_buf(),
+                detail: err.to_string(),
+            }
+        })?;
     Ok(unix_lib.into())
 }
 
 #[cfg(target_os = "linux")]
-fn verify_elf_soname_on_disk(path: &Path, expected: &str) -> Result<(), RuntimeStoreError> {
-    let bytes = fs::read(path)?;
-    verify_elf_soname(&bytes, expected, path)?;
-    Ok(())
+fn verify_elf_soname_on_disk(
+    store_dir: &Path,
+    rel_path: &SafeRelPath,
+    expected: &str,
+    max_bytes: u64,
+) -> Result<PathBuf, RuntimeStoreError> {
+    let (confined_path, mut file) = cordis_bundle::safe_fs::open_confined_file(store_dir, rel_path)
+        .map_err(cordis_bundle::runtime_store::RuntimeStoreError::from)?;
+    let bytes =
+        cordis_bundle::safe_fs::read_open_file_bounded(&mut file, &confined_path, max_bytes)
+            .map_err(cordis_bundle::runtime_store::RuntimeStoreError::from)?;
+    let is_valid_elf = object::read::elf::ElfFile64::<object::Endianness>::parse(&bytes).is_ok()
+        || object::read::elf::ElfFile32::<object::Endianness>::parse(&bytes).is_ok();
+    if !is_valid_elf {
+        return Err(RuntimeStoreError::PreloadFailed {
+            path: confined_path,
+            detail: "runtime store artifact is not a valid ELF shared object".to_owned(),
+        });
+    }
+    verify_elf_soname(&bytes, expected, &confined_path)?;
+    Ok(confined_path)
 }
 
 #[cfg(target_os = "windows")]
@@ -393,5 +503,171 @@ mod windows_dll_dir {
 
     pub unsafe fn remove_dll_directory(cookie: usize) {
         let _ = unsafe { RemoveDllDirectory(cookie as *mut core::ffi::c_void) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_runtime(
+        store_dir: PathBuf,
+        sink: Option<Arc<Mutex<Vec<&'static str>>>>,
+    ) -> PreloadedRuntime {
+        PreloadedRuntime {
+            abi_hash: "0123456789abcdef".to_owned(),
+            bundle_sha256: Sha256Digest::from_bytes(b"runtime-bundle"),
+            store_dir,
+            std_filename: SafeRelPath::parse("libstd.so").unwrap(),
+            sdk_filename: Some(SafeRelPath::parse("libcordis_plugin_sdk.so").unwrap()),
+            _native: PreloadedNativeRuntimeInner {
+                #[cfg(target_os = "linux")]
+                loaded_handles: Vec::new(),
+                #[cfg(target_os = "windows")]
+                dll_dir_cookie: None,
+                drop_labels: vec!["std", "sdk"],
+                drop_sink: sink,
+            },
+        }
+    }
+
+    #[test]
+    fn preloaded_native_runtime_drops_handles_in_lifo_reverse_topological_order() {
+        #[cfg(not(miri))]
+        let _fd_guard = crate::test_harness::FdLeakGuard::capture(
+            "preloaded_native_runtime_drops_handles_in_lifo_reverse_topological_order",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let rt = dummy_runtime(dir.path().to_path_buf(), Some(Arc::clone(&sink)));
+        drop(rt);
+        assert_eq!(
+            *sink.lock(),
+            vec!["sdk", "std"],
+            "dependent SDK dylib must unload strictly before libstd"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_unix_symlinks_atomically_creates_and_replaces_stale_targets() {
+        #[cfg(not(miri))]
+        let _fd_guard = crate::test_harness::FdLeakGuard::capture(
+            "stage_unix_symlinks_atomically_creates_and_replaces_stale_targets",
+        );
+        let store_a = tempfile::tempdir().unwrap();
+        let store_b = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+
+        let rt_a = dummy_runtime(store_a.path().to_path_buf(), None);
+        let rt_b = dummy_runtime(store_b.path().to_path_buf(), None);
+
+        rt_a.stage_unix_symlinks_into(stage.path())
+            .expect("initial link");
+        assert_eq!(
+            std::fs::read_link(stage.path().join("libstd.so")).unwrap(),
+            store_a.path().join("libstd.so")
+        );
+
+        // Idempotent when target matches.
+        rt_a.stage_unix_symlinks_into(stage.path())
+            .expect("idempotent link");
+
+        // Atomically replaces existing symlink pointing to older store_a.
+        rt_b.stage_unix_symlinks_into(stage.path())
+            .expect("atomic replace link");
+        assert_eq!(
+            std::fs::read_link(stage.path().join("libstd.so")).unwrap(),
+            store_b.path().join("libstd.so")
+        );
+        assert_eq!(
+            std::fs::read_link(stage.path().join("libcordis_plugin_sdk.so")).unwrap(),
+            store_b.path().join("libcordis_plugin_sdk.so")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verify_elf_soname_on_disk_rejects_symlinks_oversize_and_tampered_soname() {
+        #[cfg(not(miri))]
+        let _fd_guard = crate::test_harness::FdLeakGuard::capture(
+            "verify_elf_soname_on_disk_rejects_symlinks_oversize_and_tampered_soname",
+        );
+        let store = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("outside.so");
+        std::fs::write(&outside_file, b"\x7fELF-fake").unwrap();
+
+        let link_rel = SafeRelPath::parse("liblink.so").unwrap();
+        std::os::unix::fs::symlink(&outside_file, store.path().join("liblink.so")).unwrap();
+        assert!(
+            verify_elf_soname_on_disk(store.path(), &link_rel, "libstd.so", 1024).is_err(),
+            "symlink inside runtime store must fail closed"
+        );
+
+        let regular_rel = SafeRelPath::parse("libbad.so").unwrap();
+        std::fs::write(store.path().join("libbad.so"), vec![0x7fu8; 64]).unwrap();
+        assert!(
+            verify_elf_soname_on_disk(store.path(), &regular_rel, "libstd.so", 16).is_err(),
+            "file exceeding max_fetch_bytes must fail closed"
+        );
+        assert!(
+            verify_elf_soname_on_disk(store.path(), &regular_rel, "libstd.so", 1024).is_err(),
+            "invalid/tampered ELF without expected DT_SONAME must fail closed"
+        );
+    }
+
+    #[test]
+    fn runtime_store_max_fetch_bytes_and_preloaded_geometric_sweep() {
+        #[cfg(not(miri))]
+        let _fd_guard = crate::test_harness::FdLeakGuard::capture(
+            "runtime_store_max_fetch_bytes_and_preloaded_geometric_sweep",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::new(dir.path()).with_max_fetch_bytes(4096);
+        assert_eq!(store.max_fetch_bytes(), 4096);
+
+        let mut cache = PreloadedCache::new();
+        let live_key = RuntimeDeps {
+            abi_hash: "0123456789abcdef".to_owned(),
+            bundle_sha256: Sha256Digest::from_bytes(&[250]),
+            soname: "libstd.so".to_owned(),
+            filename: SafeRelPath::parse("libstd.so").unwrap(),
+            url: None,
+            sdk_soname: None,
+            sdk_filename: None,
+        }
+        .cache_key();
+        let live_arc = Arc::new(dummy_runtime(dir.path().to_path_buf(), None));
+        cache.insert(live_key.clone(), Arc::downgrade(&live_arc));
+
+        for i in 0..15u8 {
+            let key = RuntimeDeps {
+                abi_hash: "0123456789abcdef".to_owned(),
+                bundle_sha256: Sha256Digest::from_bytes(&[i]),
+                soname: "libstd.so".to_owned(),
+                filename: SafeRelPath::parse("libstd.so").unwrap(),
+                url: None,
+                sdk_soname: None,
+                sdk_filename: None,
+            }
+            .cache_key();
+            let temp = Arc::new(dummy_runtime(dir.path().to_path_buf(), None));
+            cache.insert(key, Arc::downgrade(&temp));
+            drop(temp);
+        }
+        assert!(
+            cache
+                .entries
+                .get(&live_key)
+                .and_then(Weak::upgrade)
+                .is_some(),
+            "live Weak entry with strong_count > 0 must be retained across sweep"
+        );
+        assert!(
+            cache.entries.len() <= 5,
+            "geometric high-water sweep must reap dead Weak entries automatically"
+        );
+        drop(live_arc);
     }
 }

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use cordis_core::{Context, FiberState};
 use cordis_loader::LoadPlanBuilder;
-use cordis_package::PreparedTargetCatalogBuilder;
+use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
 use d7_plain_events::register_plain_event_matrix;
 use portable_event_matrix_t106::{
     register_around_matrix, register_query_matrix, verify_around_matrix,
@@ -73,13 +73,20 @@ async fn main() {
             };
             assert_eq!(fiber_handle.state(), FiberState::Active);
         }
-        verify_service_realms(
-            &services,
-            &root,
-            &catalog,
-            &outcome,
-            &query.facade_provider(&outcome),
-        );
+        let (realms, occurrences) = verify_service_realms(&services, &root, &catalog, &outcome);
+        let facade_provider = query.facade_provider(&outcome);
+        let snapshot = root.runtime_snapshot();
+        let facade = snapshot
+            .services()
+            .iter()
+            .find(|slot| {
+                slot.visible()
+                    && slot.service() == "cordis.fixture.portable.echo"
+                    && slot.provider() == &facade_provider.id()
+            })
+            .expect("unchanged JS provider must publish one explicit portable facade");
+        assert!(!occurrences.contains(facade.id()));
+        assert!(!realms.contains(facade.realm()));
         let (receipts, rollback_owners) =
             verify_capability_matrix(&capabilities, &outcome, &root).await;
         verify_query_matrix(query, &root, &outcome).await;

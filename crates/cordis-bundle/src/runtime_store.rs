@@ -5,19 +5,19 @@
 //! OS `dlopen` preloading (`PreloadedRuntime`) remains in `cordis-executor`.
 
 use std::collections::HashSet;
-use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use cordis_permissions_contract::is_symlink_or_reparse;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::fetcher::{DEFAULT_MAX_FETCH_BYTES, FetchError, RuntimeFetcher};
-use crate::safe_fs::{self, SafeFsError};
+use crate::safe_fs::{self, ConfinedDir, SafeFsError};
 use crate::types::{SafeRelPath, Sha256Digest, TargetTriple, validate_abi_hash};
 
 /// Magic header for deterministic Cordis native runtime archives.
@@ -76,6 +76,7 @@ pub enum RuntimeStoreError {
 
 /// Non-circular build-input metadata used to compute the 16-hex `abi_hash`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AbiHashInputs {
     /// Full `rustc --version --verbose` release/commit identifier.
     pub rustc_version: String,
@@ -105,16 +106,13 @@ impl AbiHashInputs {
         hasher.update(b"\0");
         hasher.update(self.sdk_lockfile_sha256.as_bytes());
         let digest = hasher.finalize();
-        let mut hex = String::with_capacity(16);
-        for byte in &digest[..8] {
-            let _ = write!(&mut hex, "{byte:02x}");
-        }
-        hex
+        crate::types::lower_hex_string::<16>(&digest[..8])
     }
 }
 
 /// Single crate entry inside `sdk-meta/manifest.json` (dev-only archive).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SdkMetaCrateEntry {
     /// Rust crate name (underscores, e.g. `cordis_plugin_sdk`, `serde_derive`).
     pub crate_name: String,
@@ -131,6 +129,7 @@ pub struct SdkMetaCrateEntry {
 
 /// Build-time-only `(host_triple, target_triple)`-keyed dev archive manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SdkMetaManifest {
     /// Developer host triple (must match when compiling with `--shared-runtime`).
     pub host_triple: TargetTriple,
@@ -199,6 +198,7 @@ pub struct RuntimeCacheKey {
 ///
 /// Read from `cordis.bundle.json` **before** calling `dlopen` on a native plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuntimeDeps {
     /// 16-lowercase-hex deterministic ABI input hash.
     pub abi_hash: String,
@@ -319,11 +319,8 @@ impl RuntimeArchive {
 
     /// Encodes the archive deterministically and returns `(archive_bytes, bundle_sha256)`.
     pub fn encode(&self) -> Result<(Vec<u8>, Sha256Digest), RuntimeStoreError> {
-        let mut sorted: Vec<(&SafeRelPath, &[u8])> = self
-            .files
-            .iter()
-            .map(|(n, b)| (n, b.as_slice()))
-            .collect();
+        let mut sorted: Vec<(&SafeRelPath, &[u8])> =
+            self.files.iter().map(|(n, b)| (n, b.as_slice())).collect();
         sorted.sort_by(|a, b| a.0.cmp(b.0));
 
         let header = RuntimeArchiveHeader {
@@ -338,8 +335,9 @@ impl RuntimeArchive {
         };
         let header_json = serde_json::to_vec(&header)
             .map_err(|e| RuntimeStoreError::InvalidArchive(e.to_string()))?;
-        let header_len = u32::try_from(header_json.len())
-            .map_err(|_| RuntimeStoreError::InvalidArchive("archive header too large".to_owned()))?;
+        let header_len = u32::try_from(header_json.len()).map_err(|_| {
+            RuntimeStoreError::InvalidArchive("archive header too large".to_owned())
+        })?;
 
         let total_payload: usize = sorted.iter().map(|(_, b)| b.len()).sum();
         let mut out = Vec::with_capacity(8 + 1 + 4 + header_json.len() + total_payload);
@@ -368,16 +366,18 @@ impl RuntimeArchive {
             )));
         }
         let header_len = u32::from_le_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]) as usize;
-        let header_end = 13usize
-            .checked_add(header_len)
-            .ok_or_else(|| RuntimeStoreError::InvalidArchive("header length overflow".to_owned()))?;
+        let header_end = 13usize.checked_add(header_len).ok_or_else(|| {
+            RuntimeStoreError::InvalidArchive("header length overflow".to_owned())
+        })?;
         if header_end > bytes.len() {
             return Err(RuntimeStoreError::InvalidArchive(
                 "truncated archive header".to_owned(),
             ));
         }
-        let header: RuntimeArchiveHeader = serde_json::from_slice(&bytes[13..header_end])
-            .map_err(|e| RuntimeStoreError::InvalidArchive(format!("malformed header JSON: {e}")))?;
+        let header: RuntimeArchiveHeader =
+            serde_json::from_slice(&bytes[13..header_end]).map_err(|e| {
+                RuntimeStoreError::InvalidArchive(format!("malformed header JSON: {e}"))
+            })?;
         validate_abi_hash(&header.abi_hash)
             .map_err(|e| RuntimeStoreError::InvalidArchive(e.to_string()))?;
 
@@ -589,12 +589,6 @@ impl RuntimeStore {
     pub fn is_installed_complete(&self, deps: &RuntimeDeps) -> Result<bool, RuntimeStoreError> {
         deps.validate()?;
         let target_dir = self.runtime_dir(&deps.abi_hash, &deps.bundle_sha256);
-        let Ok(meta) = fs::symlink_metadata(&target_dir) else {
-            return Ok(false);
-        };
-        if is_symlink_or_reparse(&meta) || !meta.is_dir() {
-            return Ok(false);
-        }
         verify_installed_dir(&target_dir, deps, self.max_fetch_bytes)
     }
 
@@ -622,7 +616,7 @@ impl RuntimeStore {
         }
 
         let abi_parent = self.root.join("runtimes").join(&deps.abi_hash);
-        safe_fs::create_private_dir_all(&abi_parent)?;
+        safe_fs::ensure_private_dir(&abi_parent)?;
 
         struct TempDirGuard {
             path: Option<PathBuf>,
@@ -682,7 +676,7 @@ impl RuntimeStore {
         // Serialize commit and stale-directory recovery per (abi_hash, bundle_sha256)
         // across threads and processes via an exclusive advisory lock file outside `runtimes/`.
         let locks_dir = self.root.join(".locks");
-        fs::create_dir_all(&locks_dir)?;
+        safe_fs::ensure_private_dir(&locks_dir)?;
         let lock_path = locks_dir.join(format!(
             "{}-{}.lock",
             deps.abi_hash,
@@ -792,7 +786,10 @@ impl RuntimeStore {
 
         let mut abi_dirs: Vec<PathBuf> = fs::read_dir(&runtimes_root)?
             .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir() && !ft.is_symlink()))
+            .filter(|e| {
+                e.file_type()
+                    .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+            })
             .map(|e| e.path())
             .collect();
         abi_dirs.sort();
@@ -803,7 +800,10 @@ impl RuntimeStore {
             };
             let mut bundle_dirs: Vec<PathBuf> = fs::read_dir(&abi_dir)?
                 .filter_map(Result::ok)
-                .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir() && !ft.is_symlink()))
+                .filter(|e| {
+                    e.file_type()
+                        .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+                })
                 .map(|e| e.path())
                 .collect();
             bundle_dirs.sort();
@@ -816,7 +816,8 @@ impl RuntimeStore {
                     continue;
                 }
                 let composite = format!("{abi_name}/{bundle_name}");
-                if referenced_hashes.contains(bundle_name) || referenced_hashes.contains(&composite) {
+                if referenced_hashes.contains(bundle_name) || referenced_hashes.contains(&composite)
+                {
                     report.preserved.push(composite);
                 } else {
                     let bytes = dir_size_bytes(&bundle_dir);
@@ -840,40 +841,41 @@ impl RuntimeStore {
     }
 }
 
-fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
-}
-
-fn verify_installed_dir(
+fn verify_runtime_dir_files(
     dir: &Path,
     deps: &RuntimeDeps,
     max_bytes: u64,
-) -> Result<bool, RuntimeStoreError> {
-    let std_bytes = match safe_fs::read_confined_file_bounded(dir, &deps.filename, max_bytes) {
+) -> Result<Result<(), String>, RuntimeStoreError> {
+    let confined = match ConfinedDir::open_root(dir) {
+        Ok(d) => d,
+        Err(SafeFsError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return Ok(Err(format!(
+                "installed runtime directory `{}` is missing",
+                dir.display()
+            )));
+        }
+        Err(err) => return Err(RuntimeStoreError::SafeFs(err)),
+    };
+
+    let std_bytes = match confined.read_file_bounded(&deps.filename, max_bytes) {
         Ok(b) => b,
         Err(SafeFsError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-            return Ok(false);
+            return Ok(Err(format!(
+                "installed runtime missing declared file `{}`",
+                deps.filename
+            )));
         }
         Err(err) => return Err(RuntimeStoreError::SafeFs(err)),
     };
     verify_elf_soname(&std_bytes, &deps.soname, &dir.join(deps.filename.as_path()))?;
 
     if let Some(ref sdk_file) = deps.sdk_filename {
-        let sdk_bytes = match safe_fs::read_confined_file_bounded(dir, sdk_file, max_bytes) {
+        let sdk_bytes = match confined.read_file_bounded(sdk_file, max_bytes) {
             Ok(b) => b,
             Err(SafeFsError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-                return Ok(false);
+                return Ok(Err(format!(
+                    "installed runtime missing declared sdk_filename `{sdk_file}`"
+                )));
             }
             Err(err) => return Err(RuntimeStoreError::SafeFs(err)),
         };
@@ -885,7 +887,15 @@ fn verify_installed_dir(
             )?;
         }
     }
-    Ok(true)
+    Ok(Ok(()))
+}
+
+fn verify_installed_dir(
+    dir: &Path,
+    deps: &RuntimeDeps,
+    max_bytes: u64,
+) -> Result<bool, RuntimeStoreError> {
+    Ok(verify_runtime_dir_files(dir, deps, max_bytes)?.is_ok())
 }
 
 fn verify_staged_dir(
@@ -893,39 +903,7 @@ fn verify_staged_dir(
     deps: &RuntimeDeps,
     max_bytes: u64,
 ) -> Result<(), RuntimeStoreError> {
-    let std_bytes = safe_fs::read_confined_file_bounded(dir, &deps.filename, max_bytes).map_err(
-        |err| match err {
-            SafeFsError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound => {
-                RuntimeStoreError::InvalidArchive(format!(
-                    "installed runtime missing declared file `{}`",
-                    deps.filename
-                ))
-            }
-            other => RuntimeStoreError::SafeFs(other),
-        },
-    )?;
-    verify_elf_soname(&std_bytes, &deps.soname, &dir.join(deps.filename.as_path()))?;
-
-    if let Some(ref sdk_file) = deps.sdk_filename {
-        let sdk_bytes = safe_fs::read_confined_file_bounded(dir, sdk_file, max_bytes).map_err(
-            |err| match err {
-                SafeFsError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound => {
-                    RuntimeStoreError::InvalidArchive(format!(
-                        "installed runtime missing declared sdk_filename `{sdk_file}`"
-                    ))
-                }
-                other => RuntimeStoreError::SafeFs(other),
-            },
-        )?;
-        if let Some(ref expected_sdk_soname) = deps.sdk_soname {
-            verify_elf_soname(
-                &sdk_bytes,
-                expected_sdk_soname,
-                &dir.join(sdk_file.as_path()),
-            )?;
-        }
-    }
-    Ok(())
+    verify_runtime_dir_files(dir, deps, max_bytes)?.map_err(RuntimeStoreError::InvalidArchive)
 }
 
 fn dir_size_bytes(path: &Path) -> u64 {

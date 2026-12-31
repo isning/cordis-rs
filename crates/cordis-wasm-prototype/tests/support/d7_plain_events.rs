@@ -9,7 +9,7 @@ use cordis_core::{Context, Plugin, PreparedPlugin};
 use cordis_executor::NativePortableEventError;
 use cordis_js_exact_prototype::V8GuestConfig;
 use cordis_loader::LoadPlanBuilder;
-use cordis_package::PreparedTargetCatalogBuilder;
+use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
 use cordis_wasm_prototype::{
     ValueNode as WasmValueNode, WasmExecutor, WasmOutputService, WasmResourceSnapshot,
 };

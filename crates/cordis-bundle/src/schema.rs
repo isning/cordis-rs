@@ -1,11 +1,13 @@
 //! Single canonical `cordis.bundle.json` schema and fail-closed validator.
 //!
-//! Compatibility rules:
-//! - **Must-Ignore (non-security extensions)**: unknown top-level fields and unknown
-//!   `extensions.*` entries are tolerated so older hosts/CLIs can inspect newer bundles.
-//! - **Fail-Closed (security & schema invariants)**: `bundle_schema > BUNDLE_SCHEMA_VERSION`,
-//!   `permissions.schema_version > PERMISSIONS_SCHEMA_VERSION`, invalid `plugin_id`,
-//!   malformed SemVer `version` or `host_compat`, invalid `abi`/`triple` pairs, unsafe paths,
+//! Validation rules:
+//! - **Fail-Closed top-level & nested structs**: `#[serde(deny_unknown_fields)]` rejects
+//!   unknown keys on `BundleManifest`, `ArtifactEntry`, `WasmBundleExtension`, and
+//!   `PermissionEntitlements`; only `extensions.*` (`BTreeMap<String, Value>`) carries
+//!   explicit extension keys.
+//! - **Exact schema version & strict primitives**: `bundle_schema != BUNDLE_SCHEMA_VERSION`,
+//!   `permissions.schema_version != PERMISSIONS_SCHEMA_VERSION`, missing or invalid SemVer
+//!   `version`, non-comma-separated `host_compat`, invalid `abi`/`triple` pairs, unsafe paths,
 //!   or malformed `runtime_deps` are rejected immediately.
 
 use std::collections::BTreeMap;
@@ -38,8 +40,14 @@ pub const WASM_GUEST_STACK_SIZE_BYTES: u32 = 32_768;
 /// Default Cargo `opt-level` for Wasm guest artifacts (`"z"` for minimal size/RSS).
 pub const WASM_GUEST_OPT_LEVEL: &str = "z";
 
+/// Minimum per-plugin Wasm linear memory ceiling (1 Wasm page = 64 KiB).
+pub const MIN_WASM_MEMORY_CAP_BYTES: u64 = 64 * 1024;
+
 /// Default per-plugin linear memory ceiling in the low-footprint profile (2 MiB).
-pub const DEFAULT_WASM_MEMORY_CAP_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_WASM_MEMORY_CAP_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum per-plugin 32-bit Wasm linear memory ceiling (4 GiB).
+pub const MAX_WASM_LINEAR_MEMORY_BYTES: u64 = 1_u64 << 32;
 
 /// Errors returned when parsing or validating a [`BundleManifest`].
 #[derive(Debug, Error)]
@@ -90,6 +98,7 @@ impl std::fmt::Display for ArtifactKind {
 
 /// Single target artifact entry inside `cordis.bundle.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactEntry {
     /// Logical target kind (`"wasm"` or `"native"`).
     #[serde(rename = "target")]
@@ -137,10 +146,8 @@ impl ArtifactEntry {
 }
 
 /// Typed `extensions.wasm` metadata for Wasm guest builds and load-time `.cwasm` caching.
-///
-/// Intentionally omits the dead build-time `--precompile` flag; `.cwasm` caching is a
-/// load-time host concern governed by `cache_compiled_module` and `cwasm_cache_subdir`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WasmBundleExtension {
     /// Guest stack size enforced at link time (default: 32 KiB).
     #[serde(default = "default_wasm_stack_size")]
@@ -148,9 +155,9 @@ pub struct WasmBundleExtension {
     /// Cargo optimization level used to compile the guest (`"0"`, `"1"`, `"2"`, `"3"`, `"s"`, `"z"`).
     #[serde(default = "default_wasm_opt_level")]
     pub opt_level: String,
-    /// Per-plugin linear memory ceiling in bytes (default: 2 MiB).
+    /// Per-plugin linear memory ceiling in bytes (`64 KiB ..= 4 GiB`, default: 2 MiB).
     #[serde(default = "default_wasm_max_memory")]
-    pub max_memory_bytes: usize,
+    pub max_memory_bytes: u64,
     /// Whether the plugin explicitly opts into idle `Store` hibernation.
     #[serde(default)]
     pub hibernatable: bool,
@@ -176,7 +183,8 @@ impl Default for WasmBundleExtension {
 }
 
 impl WasmBundleExtension {
-    /// Validates Wasm extension invariants (non-zero stack, valid opt-level, >= 1 Wasm page memory).
+    /// Validates Wasm extension invariants (non-zero stack, valid opt-level,
+    /// `64 KiB ..= 4 GiB` linear memory ceiling, and `stack_size_bytes <= max_memory_bytes`).
     pub fn validate(&self) -> Result<(), BundleError> {
         if self.stack_size_bytes == 0 {
             return Err(BundleError::Invalid(
@@ -189,17 +197,25 @@ impl WasmBundleExtension {
                 self.opt_level
             )));
         }
-        if self.max_memory_bytes < 64 * 1024 {
-            return Err(BundleError::Invalid(
-                "extensions.wasm.max_memory_bytes must be at least 65536 bytes (1 Wasm page)"
-                    .to_owned(),
-            ));
+        if !(MIN_WASM_MEMORY_CAP_BYTES..=MAX_WASM_LINEAR_MEMORY_BYTES)
+            .contains(&self.max_memory_bytes)
+        {
+            return Err(BundleError::Invalid(format!(
+                "extensions.wasm.max_memory_bytes {} must be within {}..={}",
+                self.max_memory_bytes, MIN_WASM_MEMORY_CAP_BYTES, MAX_WASM_LINEAR_MEMORY_BYTES
+            )));
+        }
+        if u64::from(self.stack_size_bytes) > self.max_memory_bytes {
+            return Err(BundleError::Invalid(format!(
+                "extensions.wasm.stack_size_bytes ({}) must not exceed max_memory_bytes ({})",
+                self.stack_size_bytes, self.max_memory_bytes
+            )));
         }
         Ok(())
     }
 }
 
-fn default_wasm_stack_size() -> u32 {
+const fn default_wasm_stack_size() -> u32 {
     WASM_GUEST_STACK_SIZE_BYTES
 }
 
@@ -207,39 +223,35 @@ fn default_wasm_opt_level() -> String {
     WASM_GUEST_OPT_LEVEL.to_owned()
 }
 
-fn default_wasm_max_memory() -> usize {
+const fn default_wasm_max_memory() -> u64 {
     DEFAULT_WASM_MEMORY_CAP_BYTES
 }
 
 /// Canonical versioned multi-target plugin bundle descriptor (`cordis.bundle.json`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BundleManifest {
-    /// Bundle schema version (`1`).
+    /// Bundle schema version (must equal [`BUNDLE_SCHEMA_VERSION`]).
     pub bundle_schema: u32,
     /// Canonical plugin ID.
     pub plugin_id: String,
-    /// Plugin strict SemVer version.
-    #[serde(default = "default_version")]
+    /// Plugin strict SemVer version (required).
     pub version: String,
-    /// SemVer host compatibility range (e.g. `">=0.6.0 <1.0.0"`).
+    /// SemVer host compatibility range (e.g. `">=0.6.0, <1.0.0"`).
     #[serde(default)]
     pub host_compat: HostCompatReq,
     /// Optional confined relative locales directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locales: Option<SafeRelPath>,
-    /// Declarative sandbox permissions (Fail-Closed on unknown domains or higher `schema_version`).
+    /// Declarative sandbox permissions (Fail-Closed on unknown fields/domains or mismatched `schema_version`).
     #[serde(default)]
     pub permissions: PermissionEntitlements,
     /// Candidate target artifacts.
     #[serde(default)]
     pub artifacts: Vec<ArtifactEntry>,
-    /// Forward-compatible non-security extension metadata (Must-Ignore for unknown keys).
+    /// Explicit non-security extension metadata namespace.
     #[serde(default)]
     pub extensions: BTreeMap<String, serde_json::Value>,
-}
-
-fn default_version() -> String {
-    "0.1.0".to_owned()
 }
 
 impl BundleManifest {
@@ -261,7 +273,11 @@ impl BundleManifest {
 
     /// Reads, parses, and validates a `cordis.bundle.json` file with `O_NOFOLLOW` and size bounds.
     pub fn from_file(path: &Path) -> Result<Self, BundleError> {
-        let bytes = safe_fs::read_regular_file_bounded_nofollow(path, MAX_BUNDLE_MANIFEST_BYTES)?;
+        let bytes = safe_fs::read_regular_file_bounded(
+            path,
+            MAX_BUNDLE_MANIFEST_BYTES,
+            safe_fs::SymlinkPolicy::NoFollow,
+        )?;
         let raw = String::from_utf8(bytes).map_err(|err| {
             BundleError::Invalid(format!("bundle manifest is not valid UTF-8: {err}"))
         })?;
@@ -270,36 +286,34 @@ impl BundleManifest {
 
     /// Single canonical fail-closed validator for `cordis.bundle.json`.
     pub fn validate(&self) -> Result<(), BundleError> {
-        if self.bundle_schema == 0 || self.bundle_schema > BUNDLE_SCHEMA_VERSION {
+        if self.bundle_schema != BUNDLE_SCHEMA_VERSION {
             return Err(BundleError::Invalid(format!(
-                "unsupported bundle_schema {} (max supported: {BUNDLE_SCHEMA_VERSION})",
+                "unsupported bundle_schema {} (expected {BUNDLE_SCHEMA_VERSION})",
                 self.bundle_schema
             )));
         }
-        if self.permissions.schema_version == 0
-            || self.permissions.schema_version > PERMISSIONS_SCHEMA_VERSION
-        {
+        if self.permissions.schema_version != PERMISSIONS_SCHEMA_VERSION {
             return Err(BundleError::Invalid(format!(
-                "unsupported permissions.schema_version {} (max supported: {PERMISSIONS_SCHEMA_VERSION})",
+                "unsupported permissions.schema_version {} (expected {PERMISSIONS_SCHEMA_VERSION})",
                 self.permissions.schema_version
             )));
         }
         validate_semver_version(&self.version)?;
-        validate_plugin_id(&self.plugin_id)
-            .map_err(|e| BundleError::Invalid(format!("invalid plugin_id `{}`: {e}", self.plugin_id)))?;
+        validate_plugin_id(&self.plugin_id).map_err(|e| {
+            BundleError::Invalid(format!("invalid plugin_id `{}`: {e}", self.plugin_id))
+        })?;
         self.permissions
             .validate(&self.plugin_id)
             .map_err(|e| BundleError::Invalid(format!("invalid permissions manifest: {e}")))?;
         if let Some(ref locales) = self.locales {
-            validate_relative_locales_path(locales.as_str())
-                .map_err(|e| BundleError::Invalid(format!("invalid locales path `{locales}`: {e}")))?;
+            validate_relative_locales_path(locales.as_str()).map_err(|e| {
+                BundleError::Invalid(format!("invalid locales path `{locales}`: {e}"))
+            })?;
         }
         for art in &self.artifacts {
             art.validate()?;
         }
-        if self.extensions.contains_key("wasm") {
-            let _ = self.wasm_extension()?;
-        }
+        let _ = self.wasm_extension()?;
         Ok(())
     }
 
@@ -314,12 +328,12 @@ impl BundleManifest {
         Ok(())
     }
 
-    /// Extracts and validates the typed `extensions.wasm` block, if present.
+    /// Extracts and validates the typed `extensions.wasm` block without cloning the JSON AST.
     pub fn wasm_extension(&self) -> Result<Option<WasmBundleExtension>, BundleError> {
         let Some(val) = self.extensions.get("wasm") else {
             return Ok(None);
         };
-        let ext: WasmBundleExtension = serde_json::from_value(val.clone())?;
+        let ext = WasmBundleExtension::deserialize(val)?;
         ext.validate()?;
         Ok(Some(ext))
     }
@@ -349,53 +363,49 @@ impl BundleManifest {
         });
     }
 
-    /// Computes a deterministic combined digest string for lockfile recording.
+    /// Computes a deterministic combined [`Sha256Digest`] across `artifacts` for lockfile recording,
+    /// returning `None` when `artifacts` is empty.
     #[must_use]
-    pub fn primary_digest(&self) -> String {
-        if self.artifacts.is_empty() {
-            return self.version.clone();
+    pub fn primary_digest(&self) -> Option<Sha256Digest> {
+        match self.artifacts.as_slice() {
+            [] => None,
+            [single] => Some(single.artifact_digest.clone()),
+            many => {
+                let mut sorted: Vec<&ArtifactEntry> = many.iter().collect();
+                sorted.sort_by(|a, b| {
+                    (&a.kind, &a.triple, &a.abi, &a.entry, &a.artifact_digest).cmp(&(
+                        &b.kind,
+                        &b.triple,
+                        &b.abi,
+                        &b.entry,
+                        &b.artifact_digest,
+                    ))
+                });
+                let mut hasher = Sha256::new();
+                for art in sorted {
+                    hasher.update(art.kind.as_str().as_bytes());
+                    hasher.update(b"\0");
+                    hasher.update(art.triple.as_str().as_bytes());
+                    hasher.update(b"\0");
+                    hasher.update(art.abi.as_bytes());
+                    hasher.update(b"\0");
+                    hasher.update(art.entry.as_str().as_bytes());
+                    hasher.update(b"\0sha256:");
+                    hasher.update(art.artifact_digest.as_hex().as_bytes());
+                    hasher.update(b"\n");
+                }
+                let digest = hasher.finalize();
+                Some(Sha256Digest::from_digest_output(&digest))
+            }
         }
-        if self.artifacts.len() == 1 {
-            return self.artifacts[0].artifact_digest.to_prefixed_string();
-        }
-        let mut sorted: Vec<&ArtifactEntry> = self.artifacts.iter().collect();
-        sorted.sort_by(|a, b| {
-            (&a.kind, &a.triple, &a.abi, &a.entry, &a.artifact_digest)
-                .cmp(&(&b.kind, &b.triple, &b.abi, &b.entry, &b.artifact_digest))
-        });
-        let mut hasher = Sha256::new();
-        for art in sorted {
-            hasher.update(art.kind.as_str().as_bytes());
-            hasher.update(b"\0");
-            hasher.update(art.triple.as_str().as_bytes());
-            hasher.update(b"\0");
-            hasher.update(art.abi.as_bytes());
-            hasher.update(b"\0");
-            hasher.update(art.entry.as_str().as_bytes());
-            hasher.update(b"\0");
-            hasher.update(art.artifact_digest.to_prefixed_string().as_bytes());
-            hasher.update(b"\n");
-        }
-        let digest = hasher.finalize();
-        let mut hex = String::with_capacity(64);
-        for byte in digest {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{byte:02x}");
-        }
-        format!("sha256:{hex}")
     }
 }
 
 /// Validates that `version` is a strict SemVer string without leading or trailing whitespace.
 pub fn validate_semver_version(version: &str) -> Result<(), BundleError> {
-    if version.is_empty() || version.trim() != version {
-        return Err(BundleError::Invalid(format!(
-            "invalid semver version `{version}`: must be non-empty without leading/trailing whitespace"
-        )));
-    }
-    semver::Version::parse(version)
-        .map(|_| ())
-        .map_err(|e| BundleError::Invalid(format!("invalid semver version `{version}`: {e}")))
+    cordis_permissions_contract::validate_semver_version(version).map_err(|reason| {
+        BundleError::Invalid(format!("invalid semver version `{version}`: {reason}"))
+    })
 }
 
 /// Validates that `(kind, abi, triple)` form a supported Cordis artifact target contract.

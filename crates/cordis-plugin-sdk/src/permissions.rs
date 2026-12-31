@@ -110,7 +110,10 @@ impl<T: 'static, F: Future> Future for ScopedOptionalTlsFuture<T, F> {
 }
 
 /// Executes `future` with `caller` bound as the active caller context.
-pub fn with_caller_context<F: Future>(caller: CallerContext, future: F) -> impl Future<Output = F::Output> {
+pub fn with_caller_context<F: Future>(
+    caller: CallerContext,
+    future: F,
+) -> impl Future<Output = F::Output> {
     ScopedTlsFuture {
         key: &ACTIVE_CALLER,
         value: Box::new(caller),
@@ -133,7 +136,10 @@ pub fn with_optional_caller_context<F: Future>(
 }
 
 /// Executes `future` with `dirs` bound as the active plugin container directories.
-pub fn with_container_dirs<F: Future>(dirs: ContainerDirs, future: F) -> impl Future<Output = F::Output> {
+pub fn with_container_dirs<F: Future>(
+    dirs: ContainerDirs,
+    future: F,
+) -> impl Future<Output = F::Output> {
     ScopedTlsFuture {
         key: &ACTIVE_CONTAINER_DIRS,
         value: Box::new(dirs),

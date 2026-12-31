@@ -67,10 +67,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 return Ok(());
             }
             "-o" | "--out" => {
-                out_parent = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--out")?));
+                out_parent = Some(PathBuf::from(take_opt_value(
+                    args, &mut i, inline, "--out",
+                )?));
             }
             "-d" | "--dir" => {
-                exact_dir = Some(PathBuf::from(take_opt_value(args, &mut i, inline, "--dir")?));
+                exact_dir = Some(PathBuf::from(take_opt_value(
+                    args, &mut i, inline, "--dir",
+                )?));
             }
             "-t" | "--template" | "--lang" => {
                 let raw = take_opt_value(args, &mut i, inline, "--template")?;
@@ -101,8 +105,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     let plugin_id = plugin_id.ok_or_else(|| "missing <plugin-id> for cordis new".to_owned())?;
-    validate_plugin_id(&plugin_id)
-        .map_err(|e| format!("invalid plugin_id '{plugin_id}': {e}"))?;
+    validate_plugin_id(&plugin_id).map_err(|e| format!("invalid plugin_id '{plugin_id}': {e}"))?;
     let provided_perm = format!("{plugin_id}:read");
     validate_custom_permission_id(&provided_perm)
         .map_err(|e| format!("invalid generated permission id '{provided_perm}': {e}"))?;

@@ -21,38 +21,33 @@ pub(super) async fn evaluate_loader_catalog_provider(
     ))?;
     let mut source = format!(
         r#"import {{ Context }} from 'cordis';
+import {{ ops, loaderHooks, loaderState }} from 'cordis:internal-bridge';
 const environment = Object.freeze({});
 const seeds = {};
-const ctx = globalThis.__cordisOps.op_host_context_factory()(BigInt({instance}), undefined, {{
+const ctx = ops.op_host_context_factory()(BigInt({instance}), undefined, {{
   baseUrl: seeds[0]?.base_url ?? import.meta.url,
 }});
-const profiles = globalThis.__cordisLoaderProfiles ??= new Map();
-const liveOccurrences = globalThis.__cordisLoaderLiveOccurrences ??= new Map();
-const pendingOwners = globalThis.__cordisLoaderPendingOwners ??= new Map();
+const {{ profiles, liveOccurrences, pendingOwners }} = loaderState;
 const profileKey = BigInt({instance});
+const initialOccurrences = new Map();
+const initialOccurrenceIdsByInstance = new Map();
+for (const [occInstance, value] of liveOccurrences.entries()) {{
+  initialOccurrences.set(value.id, value.occurrence);
+  initialOccurrenceIdsByInstance.set(occInstance, value.id);
+}}
 const profile = {{
   active: false,
   disposed: false,
   revision: 0,
+  catalogById: new Map(),
   pending: new Map(),
-  occurrences: new Map([...liveOccurrences.values()].map(value => [value.id, value.occurrence])),
+  pendingById: new Map(),
+  occurrences: initialOccurrences,
+  occurrenceIdsByInstance: initialOccurrenceIdsByInstance,
   settlementScheduled: false,
   waiters: new Set(),
 }};
 profiles.set(profileKey, profile);
-globalThis.__cordisLoaderProfileRetire = (key) => {{
-  const owner = profiles.get(key);
-  if (!owner) return;
-  owner.disposed = true;
-  profiles.delete(key);
-  for (const occurrence of owner.pending.keys()) pendingOwners.delete(occurrence);
-  owner.pending.clear();
-  owner.occurrences.clear();
-  const error = new Error('loader generation was disposed while awaiting settlement');
-  owner.bootstrap?.reject(error);
-  for (const waiter of owner.waiters) waiter.reject(error);
-  owner.waiters.clear();
-}};
 const settle = (owner) => {{
   if (owner.disposed || owner.waiters.size === 0 || owner.settlementScheduled) return;
   owner.settlementScheduled = true;
@@ -71,11 +66,42 @@ const settle = (owner) => {{
     }});
   }});
 }};
-const selectedProfile = () => {{
-  const owned = [...profiles].filter(([, candidate]) => !candidate.disposed);
-  return owned.length === 1 ? owned[0] : undefined;
+const removePendingFromOwner = (owner, occInstance) => {{
+  const pending = owner.pending.get(occInstance);
+  if (!pending) return false;
+  owner.pending.delete(occInstance);
+  const bucket = owner.pendingById.get(pending.id);
+  if (bucket) {{
+    bucket.delete(occInstance);
+    if (bucket.size === 0) owner.pendingById.delete(pending.id);
+  }}
+  return true;
 }};
-globalThis.__cordisLoaderOccurrenceBegin = (id, occurrence) => {{
+const retireProfileHook = (key) => {{
+  const owner = profiles.get(key);
+  if (!owner) return;
+  owner.disposed = true;
+  profiles.delete(key);
+  for (const occurrence of owner.pending.keys()) pendingOwners.delete(occurrence);
+  owner.pending.clear();
+  owner.pendingById.clear();
+  owner.occurrences.clear();
+  owner.occurrenceIdsByInstance.clear();
+  const error = new Error('loader generation was disposed while awaiting settlement');
+  owner.bootstrap?.reject(error);
+  for (const waiter of owner.waiters) waiter.reject(error);
+  owner.waiters.clear();
+}};
+const selectedProfile = () => {{
+  let found;
+  for (const pair of profiles) {{
+    if (pair[1].disposed) continue;
+    if (found !== undefined) return undefined;
+    found = pair;
+  }}
+  return found;
+}};
+const beginHook = (id, occurrence) => {{
   const selected = selectedProfile();
   if (!selected) return;
   const [ownerKey, owner] = selected;
@@ -84,9 +110,12 @@ globalThis.__cordisLoaderOccurrenceBegin = (id, occurrence) => {{
     fiber: occurrence.ctx.fiber,
   }});
   owner.pending.set(occurrence.instance, {{ id, occurrence: projected }});
+  let bucket = owner.pendingById.get(id);
+  if (!bucket) owner.pendingById.set(id, bucket = new Map());
+  bucket.set(occurrence.instance, projected);
   pendingOwners.set(occurrence.instance, ownerKey);
   owner.revision += 1;
-  const entry = catalog.find(entry => entry.id === id);
+  const entry = owner.catalogById.get(id);
   if (entry) {{
     const next = {{ ...(projected.options ?? {{}}), id: entry.options.id, name: entry.options.name, disabled: entry.options.disabled }};
     for (const key of Reflect.ownKeys(entry.options)) delete entry.options[key];
@@ -100,69 +129,120 @@ globalThis.__cordisLoaderOccurrenceBegin = (id, occurrence) => {{
       for (const name in inject) projected.fiber.inject[name] = inject[name] ?? null;
     }}
   }}
-  ctx.emit('internal/plugin', projected.fiber);
+  owner.ctx.emit('internal/plugin', projected.fiber);
   settle(owner);
 }};
-globalThis.__cordisLoaderOccurrenceCommit = (id, occurrence) => {{
+const commitHook = (id, occurrence) => {{
   const ownerKey = pendingOwners.get(occurrence.instance);
   const owner = profiles.get(ownerKey);
   const pending = owner?.pending.get(occurrence.instance);
-  if (!owner || !pending || !owner.pending.delete(occurrence.instance)) return;
+  if (!owner || !pending || !removePendingFromOwner(owner, occurrence.instance)) return;
   pendingOwners.delete(occurrence.instance);
   const committed = Object.freeze({{
     ...pending.occurrence,
     options: occurrence.options,
   }});
-  liveOccurrences.set(occurrence.instance, {{ id, occurrence: committed }});
+  liveOccurrences.set(occurrence.instance, {{ id, ownerKey, occurrence: committed }});
   owner.occurrences.set(id, committed);
+  owner.occurrenceIdsByInstance.set(occurrence.instance, id);
   owner.revision += 1;
   settle(owner);
 }};
-globalThis.__cordisLoaderOccurrenceAbort = (occurrenceInstance) => {{
+const abortHook = (occurrenceInstance) => {{
   const ownerKey = pendingOwners.get(occurrenceInstance);
   const owner = profiles.get(ownerKey);
   pendingOwners.delete(occurrenceInstance);
   if (!owner) return;
-  if (owner.pending.delete(occurrenceInstance)) owner.revision += 1;
+  if (removePendingFromOwner(owner, occurrenceInstance)) owner.revision += 1;
   settle(owner);
 }};
-globalThis.__cordisLoaderOccurrenceRemove = (occurrenceInstance) => {{
+const removeHook = (occurrenceInstance) => {{
   pendingOwners.delete(occurrenceInstance);
   liveOccurrences.delete(occurrenceInstance);
   for (const owner of profiles.values()) {{
-    const changed = owner.pending.delete(occurrenceInstance);
-    let removed = changed;
-    for (const [id, occurrence] of owner.occurrences) {{
-      if (occurrence.instance !== occurrenceInstance) continue;
-      owner.occurrences.delete(id);
-      removed = true;
+    let removed = removePendingFromOwner(owner, occurrenceInstance);
+    const id = owner.occurrenceIdsByInstance.get(occurrenceInstance);
+    if (id !== undefined) {{
+      owner.occurrenceIdsByInstance.delete(occurrenceInstance);
+      if (owner.occurrences.get(id)?.instance === occurrenceInstance) {{
+        owner.occurrences.delete(id);
+        removed = true;
+      }}
     }}
     if (removed) owner.revision += 1;
     settle(owner);
   }}
 }};
+loaderHooks.begin = beginHook;
+loaderHooks.commit = commitHook;
+loaderHooks.abort = abortHook;
+loaderHooks.remove = removeHook;
+loaderHooks.retireProfile = retireProfileHook;
+if (!loaderState.hooksInstalled.value) {{
+  loaderState.hooksInstalled.value = true;
+  ops.op_loader_hooks_install(abortHook, retireProfileHook);
+}}
+profile.ctx = ctx;
+
+const configsDeepEqual = (left, right, seen = new WeakMap()) => {{
+  if (Object.is(left, right)) return true;
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') {{
+    return false;
+  }}
+  if (left instanceof Date || right instanceof Date) {{
+    return left instanceof Date && right instanceof Date && Object.is(left.getTime(), right.getTime());
+  }}
+  if (left instanceof RegExp || right instanceof RegExp) {{
+    return left instanceof RegExp && right instanceof RegExp && left.source === right.source && left.flags === right.flags;
+  }}
+  if (ArrayBuffer.isView(left) || ArrayBuffer.isView(right)) {{
+    if (!ArrayBuffer.isView(left) || !ArrayBuffer.isView(right)) return false;
+    if (left.constructor !== right.constructor || left.byteLength !== right.byteLength) return false;
+    const uLeft = new Uint8Array(left.buffer, left.byteOffset, left.byteLength);
+    const uRight = new Uint8Array(right.buffer, right.byteOffset, right.byteLength);
+    for (let i = 0; i < uLeft.length; i += 1) if (uLeft[i] !== uRight[i]) return false;
+    return true;
+  }}
+  if (Array.isArray(left) !== Array.isArray(right)) return false;
+  let rightMap = seen.get(left);
+  if (rightMap?.has(right)) return true;
+  if (!rightMap) seen.set(left, rightMap = new WeakSet());
+  rightMap.add(right);
+  if (Array.isArray(left)) {{
+    if (left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {{
+      if (!configsDeepEqual(left[i], right[i], seen)) return false;
+    }}
+    return true;
+  }}
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (let i = 0; i < leftKeys.length; i += 1) {{
+    const key = leftKeys[i];
+    if (!Object.hasOwn(right, key) || !configsDeepEqual(left[key], right[key], seen)) return false;
+  }}
+  return true;
+}};
+
 const rootEntries = new Map();
 const rootStore = Object.create(null);
 const entryKey = Symbol.for('cordis.entry');
 const treeContext = ctx.extend({{ baseUrl: seeds[0]?.base_url ?? import.meta.url }});
 const managedTree = {{ ctx: treeContext, store: rootStore }};
 const managedGroup = {{ ctx: treeContext, tree: managedTree, data: [] }};
-const managedMode = globalThis.__cordisOps.op_loader_managed_enabled();
 const withManagedLiveUpdate = async (id, config, update) => {{
-  const token = await globalThis.__cordisOps.op_loader_managed_begin_update(id, config);
+  const token = await ops.op_loader_managed_begin_update(id, config);
   try {{
     await update();
   }} catch (error) {{
-    globalThis.__cordisOps.op_loader_managed_abort_update(token);
+    ops.op_loader_managed_abort_update(token);
     throw error;
   }}
-  globalThis.__cordisOps.op_loader_managed_finish_update(token);
+  ops.op_loader_managed_finish_update(token);
 }};
 const packageResolutionBaseUrl = treeContext.baseUrl;
 const loader = {{ ctx }};
-// The facade owns the same Entry lifecycle boundary as Loader's built-in
-// isolate hook. Entry contexts receive inherited maps at construction and
-// resolve declared realms immediately before their Fiber is admitted.
 const localRealms = new WeakMap();
 const labeledRealms = new Map();
 ctx.on('internal/plugin', (fiber) => {{
@@ -182,10 +262,12 @@ ctx.on('loader/entry-init', (entry) => {{
       if (!label) continue;
       let realm;
       if (label === true) {{
-        realm = localRealms.get(entry);
-        if (!realm) localRealms.set(entry, realm = Symbol(`${{name}}#${{entry.id}}`));
+        let entryRealms = localRealms.get(entry);
+        if (!entryRealms) localRealms.set(entry, entryRealms = new Map());
+        realm = entryRealms.get(name);
+        if (!realm) entryRealms.set(name, realm = Symbol(`${{name}}#${{entry.id}}`));
       }} else {{
-        const key = `${{name}}@${{label}}`;
+        const key = JSON.stringify([name, String(label)]);
         realm = labeledRealms.get(key);
         if (!realm) labeledRealms.set(key, realm = Symbol(key));
       }}
@@ -198,8 +280,6 @@ ctx.on('loader/entry-init', (entry) => {{
     await patchContext(diff);
   }};
 }});
-// Matches the official Loader expression boundary: the raw expression stays
-// on Entry.options and is evaluated against that Entry's Context.
 const evaluateDisabled = new Function('ctx', 'expr', `with (ctx) {{ return eval(expr) }}`);
 const catalog = seeds.map((seed) => {{
   const occurrence = profile.occurrences.get(seed.id);
@@ -229,25 +309,28 @@ const catalog = seeds.map((seed) => {{
   }},
   get fiber() {{
     if (!profile.active || profile.disposed) return Object.freeze({{}});
-    const occurrence = profile.occurrences.get(seed.id)
-      ?? [...profile.pending.values()].find(candidate => candidate.id === seed.id)?.occurrence;
+    let occurrence = profile.occurrences.get(seed.id);
+    if (!occurrence) {{
+      const bucket = profile.pendingById.get(seed.id);
+      if (bucket) occurrence = bucket.values().next().value;
+    }}
     return occurrence?.fiber;
   }},
   async update(change) {{
-    if (!globalThis.__cordisOps.op_loader_managed_enabled()) {{
+    if (!ops.op_loader_managed_enabled()) {{
       throw new Error('Loader occurrence is not lifecycle-managed');
     }}
     const next = structuredClone(change?.config ?? {{}});
     await withManagedLiveUpdate(seed.id, next, () => this.fiber.update(next, true));
     const trace = {{ provider: 'loader-managed-fiber', operation: 'update', id: seed.id, noSave: true }};
-    (globalThis.__cordisManagedLoaderUpdates ??= []).push(trace);
-    globalThis.__cordisOps.op_record_trace(trace);
+    ops.op_record_trace(trace);
     entry.options.config = structuredClone(next);
   }},
   }};
   entry.ctx = treeContext.extend({{ [entryKey]: entry, baseUrl: seed.base_url }});
   rootStore[seed.id] = entry;
   rootEntries.set(seed.id, entry);
+  profile.catalogById.set(seed.id, entry);
   managedGroup.data.push(options);
   return entry;
 }});
@@ -293,18 +376,17 @@ ctx.on('loader/entry-init', (entry) => {{
       return;
     }}
     const next = structuredClone(
-      Object.prototype.hasOwnProperty.call(options ?? {{}}, 'config')
+      Object.hasOwn(options ?? {{}}, 'config')
         ? options?.config ?? {{}}
         : entry.options.config ?? {{}},
     );
-    if (JSON.stringify(next) === JSON.stringify(managed.options.config ?? {{}})) {{
+    if (configsDeepEqual(next, managed.options.config ?? {{}})) {{
       await update(...args);
       return;
     }}
     await withManagedLiveUpdate(managed.id, next, () => update(...args));
     const trace = {{ provider: 'loader-managed-fiber', operation: 'update', id: managed.id, noSave: true }};
-    (globalThis.__cordisManagedLoaderUpdates ??= []).push(trace);
-    globalThis.__cordisOps.op_record_trace(trace);
+    ops.op_record_trace(trace);
     managed.options.config = structuredClone(next);
   }};
 }}, {{ global: true }});
@@ -347,8 +429,8 @@ Object.assign(loader, {{
   }},
   async create(options) {{
     let id = options.id && String(options.id);
-    if (!id) do id = Math.random().toString(16).slice(2, 10);
-    while (rootEntries.has(id) || catalog.some(entry => entry.id === id));
+    if (!id) do id = Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, '0');
+    while (rootEntries.has(id) || profile.catalogById.has(id));
     options.id = id;
     if (rootEntries.has(id)) throw new Error(`duplicate Loader entry: ${{id}}`);
     const builtin = String(options.name).startsWith('cordis:')
@@ -356,10 +438,9 @@ Object.assign(loader, {{
       : undefined;
     const imported = builtin ? undefined : await import(
       resolutions.get(options.name)
-        ?? globalThis.__cordisOps.op_node_package_resolve(options.name, packageResolutionBaseUrl)
+        ?? ops.op_node_package_resolve(options.name, packageResolutionBaseUrl)
     );
     const component = builtin ?? imported.default ?? imported;
-    // Import yields, so another create may have published this entry meanwhile.
     if (rootEntries.has(id)) throw new Error(`duplicate Loader entry: ${{id}}`);
     let fiber;
     const projection = {{
@@ -385,7 +466,6 @@ Object.assign(loader, {{
     rootStore[id] = projection;
     const entryContext = treeContext.extend({{ [entryKey]: projection }});
     fiber = entryContext.use(component, options.config);
-    // Bind the admitted Core Fiber to the exact entry created by this Loader.
     const admitted = fiber.ctx.fiber;
     admitted.parent = entryContext;
     admitted.entry = projection;
@@ -404,8 +484,6 @@ Object.assign(loader, {{
   }},
   entriesManaged: catalog,
   async drainDshAgentLoop() {{
-    // The pinned factory stops admission, cancels live agents, and joins their
-    // drivers. Its regular Effect disposer runs after the Core gate closes.
     await ctx.get('agentLoop', true).ownership.dispose();
   }},
   async awaitBootstrapInclude() {{
@@ -454,8 +532,6 @@ Object.assign(loader, {{
     }}
   }},
   activateEnvironment(requireBootstrapInclude = false) {{
-    // Guest readiness consumers can subscribe during composition, before the
-    // foreground host mounts the root Include.
     if (requireBootstrapInclude && !profile.bootstrap) {{
       profile.bootstrap = Promise.withResolvers();
       profile.bootstrap.promise.catch(() => {{}});
@@ -473,18 +549,18 @@ Object.assign(loader, {{
     version: 'v2',
     async import(specifier, baseUrl) {{
       const url = resolutions.get(specifier)
-        ?? globalThis.__cordisOps.op_node_package_resolve(specifier, baseUrl);
+        ?? ops.op_node_package_resolve(specifier, baseUrl);
       return import(url);
     }},
     resolveSync(baseUrl, request) {{
       const url = resolutions.get(request.specifier)
-        ?? globalThis.__cordisOps.op_node_package_resolve(request.specifier, baseUrl);
+        ?? ops.op_node_package_resolve(request.specifier, baseUrl);
       return {{ url }};
     }},
   }}),
 }});
 ctx.provide('loader', loader);
-globalThis.__cordisOps.op_record_trace({{ provider: 'loader', entries: catalog.length }});
+ops.op_record_trace({{ provider: 'loader', entries: catalog.length }});
 "#,
         serde_json::to_string(environment)?,
         serde_json::to_string(entries)?,
@@ -511,18 +587,22 @@ pub(super) async fn evaluate_cmdline_provider(
     ))?;
     let source = format!(
         r#"import 'cordis';
-const ctx = globalThis.__cordisOps.op_host_context_factory()(BigInt({instance}));
+import {{ ops }} from 'cordis:internal-bridge';
+const ctx = ops.op_host_context_factory()(BigInt({instance}));
 const args = Object.freeze({});
 ctx.provide('cmdlineArgs', Object.freeze({{ get() {{ return args; }} }}));
 ctx.provide('appExit', () => {{}});
 ctx.provide('appReady', Object.freeze({{
   onReady(listener) {{
     if (typeof listener !== 'function') throw new TypeError('appReady listener must be a function');
-    queueMicrotask(listener);
-    return () => {{}};
+    let cancelled = false;
+    queueMicrotask(() => {{
+      if (!cancelled) listener();
+    }});
+    return () => {{ cancelled = true; }};
   }},
 }}));
-globalThis.__cordisOps.op_record_trace({{ provider: 'cmdlineArgs', args: args.length }});
+ops.op_record_trace({{ provider: 'cmdlineArgs', args: args.length }});
 "#,
         serde_json::to_string(args)?,
     );

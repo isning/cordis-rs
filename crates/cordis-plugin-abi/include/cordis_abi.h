@@ -19,14 +19,6 @@ extern "C" {
 #define CORDIS_ABI_MAJOR 1u
 #define CORDIS_ABI_MINOR 0u
 
-/* Capability bitmask (1-to-1 with cordis_plugin_abi::v1::caps) */
-#define CORDIS_CAP_RPC             (UINT64_C(1) << 0)
-#define CORDIS_CAP_EVENTS          (UINT64_C(1) << 1)
-#define CORDIS_CAP_STREAMS         (UINT64_C(1) << 2)
-#define CORDIS_CAP_CONFIG_SCHEMA   (UINT64_C(1) << 3)
-#define CORDIS_CAP_TRACING_CONTEXT (UINT64_C(1) << 4)
-#define CORDIS_CAP_PERMISSIONS     (UINT64_C(1) << 5)
-
 /* Unified ABI v1 status codes (1-to-1 with cordis_plugin_abi::v1::AbiStatusCode) */
 typedef uint32_t cordis_status_t;
 #define CORDIS_STATUS_OK                      0u
@@ -58,7 +50,7 @@ typedef uint32_t cordis_container_dir_t;
 #define CORDIS_CONTAINER_CACHE 1u
 #define CORDIS_CONTAINER_TMP   2u
 
-/* Log levels (1-to-1 with tracing/log severity) */
+/* Log levels (1-to-1 with cordis_plugin_abi::v1::LogLevel) */
 #define CORDIS_LOG_ERROR 0u
 #define CORDIS_LOG_WARN  1u
 #define CORDIS_LOG_INFO  2u

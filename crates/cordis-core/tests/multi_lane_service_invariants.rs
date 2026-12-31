@@ -50,7 +50,7 @@ fn int_packet(v: i64) -> ValuePacket {
     }
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn multi_lane_publication_and_atomic_set_share_occurrence_and_preserve_codec_mask() {
     let root = Context::new();
     let observed = Arc::new(Mutex::new(Vec::new()));
@@ -159,6 +159,7 @@ async fn multi_lane_publication_and_atomic_set_share_occurrence_and_preserve_cod
         foreign.try_portable(&name, &p_c),
         Err(PortableServiceError::Unavailable { .. })
     ));
+}
 }
 
 #[test]
@@ -327,7 +328,7 @@ impl Plugin for MultiProviderPlugin {
     }
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn fiber_teardown_withdraws_multi_lane_slot_and_allows_clean_republish() {
     let root = Context::new();
     let captured = Arc::new(Mutex::new(None));
@@ -355,6 +356,7 @@ async fn fiber_teardown_withdraws_multi_lane_slot_and_allows_clean_republish() {
         )
         .unwrap();
     assert_eq!(root.try_service::<MultiSvc>().unwrap().0, 100);
+}
 }
 
 #[test]

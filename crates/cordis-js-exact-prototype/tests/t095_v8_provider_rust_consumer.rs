@@ -19,11 +19,10 @@ use cordis_js_exact_prototype::{
     V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
 };
 use cordis_loader::outcome::EntryOutcome;
+use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, PluginEntry};
-use cordis_package::{
-    PreparedTargetCatalogBuilder, PreparedTargetIdentity, Sha256Digest, TargetFailure,
-};
+use cordis_package::{PreparedTargetIdentity, Sha256Digest, TargetFailure};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::convert::Infallible;
@@ -180,11 +179,7 @@ async fn load_plan_v8_providers_serve_generated_rust_consumers_through_core() {
         let registered = Arc::clone(&listener_registered);
         let unregistered = Arc::clone(&listener_unregistered);
         move |_, record| {
-            if let RuntimeObservation::ListenerRegistration {
-                change,
-                event,
-                ..
-            } = record
+            if let RuntimeObservation::ListenerRegistration { change, event, .. } = record
                 && event == event_name
             {
                 match change {
@@ -203,7 +198,13 @@ async fn load_plan_v8_providers_serve_generated_rust_consumers_through_core() {
     .unwrap();
 
     let domain = V8CompatibilityDomainId::new("t095/v8-to-rust").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let service_facts = Arc::new(Mutex::new(ServiceFacts::default()));
     let event_facts = Arc::new(Mutex::new(EventFacts::default()));
     let service_provider_resolutions = Arc::new(AtomicUsize::new(0));

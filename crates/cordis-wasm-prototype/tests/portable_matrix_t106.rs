@@ -20,12 +20,13 @@ use cordis_js_exact_prototype::{
     V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
 };
 use cordis_loader::outcome::{EntryOutcome, LoadOutcome, LoaderFailure};
+use cordis_loader::package_catalog::{
+    PreparedTargetCatalog, PreparedTargetCatalogBuilder, PreparedTargetIdentity,
+    PreparedTargetSpec, Sha256Digest, TargetFailure, TargetPhase,
+};
 use cordis_loader::plan::{InjectEntry, IsolateEntry, RealmPolicy};
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, PluginEntry};
-use cordis_package::{
-    PreparedTargetCatalogBuilder, PreparedTargetIdentity, Sha256Digest, TargetFailure, TargetPhase,
-};
 use cordis_wasm_prototype::{
     BASE_WORLD, VALUE_PACKET_SCHEMA, ValueNode as WasmValueNode, ValuePacket as WasmValuePacket,
     WASMTIME_VERSION, WasmExecutor, WasmOutputService, WasmPluginConfig, WasmQueryEvent,
@@ -36,6 +37,9 @@ use serde_json::Value;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+fn start_v8(id: V8CompatibilityDomainId) -> Arc<V8ActorExecutor> {
+    Arc::new(V8ActorExecutor::start_compatibility_domain(id, Default::default()).unwrap())
+}
 
 const RUST_COMPONENT: &[u8] = include_bytes!("fixtures/rust-guest.component.wasm");
 #[path = "support/component_import_graph.rs"]
@@ -191,7 +195,8 @@ impl Plugin for NativeProvider {
                     return Err(PortableServiceFailure {
                         code: "echo/native-refused".into(),
                         message: "native provider rejected the request".into(),
-                        receipt: None, status: None,
+                        receipt: None,
+                        status: None,
                     });
                 }
                 Ok::<_, PortableServiceFailure>(GeneratedEchoResponse {
@@ -599,18 +604,18 @@ fn identity(
     abi: &str,
     profile: &str,
 ) -> PreparedTargetIdentity {
-    PreparedTargetIdentity::new(
-        key,
-        package,
-        Some("1.0.0"),
-        artifact,
+    PreparedTargetIdentity::new(PreparedTargetSpec {
+        resolve_key: key,
+        package_name: package,
+        package_version: Some("1.0.0"),
+        artifact_sha256: artifact,
         entrypoint,
-        graph,
-        executor,
-        abi,
-        profile,
-        "trusted-host",
-    )
+        module_graph_sha256: Some(graph),
+        executor_id: executor,
+        executor_abi: abi,
+        semantic_profile: profile,
+        environment_profile: "trusted-host",
+    })
     .unwrap()
 }
 struct CellGraph {
@@ -778,7 +783,7 @@ fn portable_occurrence(target: &LoadedTarget) -> ServicePublicationId {
 }
 
 async fn assert_real_target_rejects_corrupt_config(
-    catalog: &cordis_package::PreparedTargetCatalog,
+    catalog: &PreparedTargetCatalog,
     key: &str,
     realm: &str,
     valid: &Value,
@@ -862,9 +867,7 @@ pub(crate) fn register_service_matrix(
                 Language::JavaScript => {
                     let domain =
                         V8CompatibilityDomainId::new(format!("matrix/{ordinal}/provider")).unwrap();
-                    let executor = Arc::new(
-                        V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap(),
-                    );
+                    let executor = start_v8(domain.clone());
                     provider_js = Some(Arc::clone(&executor));
                     let target = Arc::clone(&provider_target);
                     let key = provider_key.clone();
@@ -948,9 +951,7 @@ pub(crate) fn register_service_matrix(
                 Language::JavaScript => {
                     let domain =
                         V8CompatibilityDomainId::new(format!("matrix/{ordinal}/consumer")).unwrap();
-                    let executor = Arc::new(
-                        V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap(),
-                    );
+                    let executor = start_v8(domain.clone());
                     consumer_js = Some(Arc::clone(&executor));
                     let (guest_config, barrier) =
                         V8GuestConfig::portable_service_consumer_checkpoint(domain.clone());
@@ -1165,80 +1166,9 @@ pub(crate) async fn restart_at_service_checkpoints(matrix: &ServiceMatrix) {
     }
 }
 
-pub(crate) fn verify_service_realms(
-    matrix: &ServiceMatrix,
-    root: &Context,
-    catalog: &cordis_package::PreparedTargetCatalog,
-    outcome: &LoadOutcome,
-    facade_provider: &FiberHandle,
-) {
-    let snapshot = root.runtime_snapshot();
-    let contract = GeneratedEcho::contract();
-    let name = GeneratedEcho::service_name();
-    let mut realms = std::collections::HashSet::new();
-    let mut occurrences = std::collections::HashSet::new();
-    for cell in &matrix.0 {
-        let EntryOutcome::Spawned {
-            fiber_handle,
-            resolve_key,
-            ..
-        } = outcome.entry(&cell.provider_id).unwrap()
-        else {
-            panic!("missing planned Service provider");
-        };
-        let binding = catalog.binding(resolve_key).unwrap();
-        assert_eq!(
-            binding.identity().executor_id(),
-            target_identity(resolve_key, cell.provider).executor_id(),
-        );
-        let provider = cell.provider_target.lock().clone().unwrap();
-        let consumer = cell.consumer_target.lock().clone().unwrap();
-        let publication = snapshot
-            .services()
-            .iter()
-            .find(|slot| {
-                slot.visible()
-                    && slot.service() == name.as_str()
-                    && slot.provider() == &fiber_handle.id()
-            })
-            .unwrap();
-        assert_eq!(publication.id(), &portable_occurrence(&provider));
-        assert!(realms.insert(publication.realm().clone()));
-        assert!(occurrences.insert(publication.id().clone()));
-        let context = cordis_core::__internal::capture_foreign_context(&consumer.context).unwrap();
-        assert!(context.try_portable(&name, &contract).is_ok());
-        if cell.provider == Language::Rust && cell.consumer == Language::Rust {
-            assert_eq!(cell.provider_calls.load(Ordering::SeqCst), 0);
-            let isolated = consumer.context.with_isolated_service(name.as_str());
-            let isolated = cordis_core::__internal::capture_foreign_context(&isolated).unwrap();
-            assert_eq!(
-                isolated.fiber_projection().unwrap().fiber_id(),
-                context.fiber_projection().unwrap().fiber_id(),
-            );
-            assert!(matches!(
-                isolated.try_portable(&name, &contract),
-                Err(PortableServiceError::Unavailable { service }) if service == name
-            ));
-            assert_eq!(cell.provider_calls.load(Ordering::SeqCst), 0);
-            assert!(matches!(
-                consumer.context.try_native::<WrongEcho>(),
-                Err(PortableServiceError::ContractMismatch { service }) if service == name
-            ));
-            assert_eq!(cell.provider_calls.load(Ordering::SeqCst), 0);
-        }
-    }
-    let facade = snapshot
-        .services()
-        .iter()
-        .find(|slot| {
-            slot.visible()
-                && slot.service() == name.as_str()
-                && slot.provider() == &facade_provider.id()
-        })
-        .expect("unchanged JS provider must publish one explicit portable facade");
-    assert!(!occurrences.contains(facade.id()));
-    assert!(!realms.contains(facade.realm()));
-}
+#[path = "portable_matrix_parts/realm_checks.rs"]
+mod realm_checks;
+pub(crate) use realm_checks::verify_service_realms;
 
 pub(crate) async fn verify_service_matrix(matrix: ServiceMatrix, outcome: &LoadOutcome) {
     let cells = matrix.0;

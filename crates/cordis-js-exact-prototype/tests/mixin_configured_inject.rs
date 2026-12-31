@@ -43,7 +43,13 @@ async fn mixin_required_optional_and_configured_inject_match_official_lifecycle(
     );
     assert_eq!(official["pendingBeforeRequired"].as_bool(), Some(true));
 
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
 
     let mixin = root
@@ -223,7 +229,13 @@ async fn mixin_required_optional_and_configured_inject_match_official_lifecycle(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mixins_are_isolated_by_runtime_root_and_never_follow_a_replaced_generation() {
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let first_root = Context::new();
     let second_root = Context::new();
 

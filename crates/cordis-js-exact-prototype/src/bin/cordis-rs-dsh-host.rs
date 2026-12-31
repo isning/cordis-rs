@@ -3,11 +3,17 @@
 #[cfg(all(unix, feature = "v8"))]
 #[path = "../../tests/dsh_static_client_t067.rs"]
 mod acceptance;
-#[cfg(all(unix, any(feature = "v8", feature = "bun-catalog")))]
+#[cfg(all(
+    unix,
+    any(feature = "v8", all(feature = "bun-catalog", target_os = "linux"))
+))]
 #[path = "dsh_foreground/mod.rs"]
 mod foreground;
 
-#[cfg(all(unix, any(feature = "v8", feature = "bun-catalog")))]
+#[cfg(all(
+    unix,
+    any(feature = "v8", all(feature = "bun-catalog", target_os = "linux"))
+))]
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> anyhow::Result<()> {
     let command = std::env::args_os().nth(1);
@@ -56,7 +62,10 @@ fn main() -> anyhow::Result<()> {
     anyhow::bail!("the DSH foreground host requires Unix process signals")
 }
 
-#[cfg(all(unix, not(any(feature = "v8", feature = "bun-catalog"))))]
+#[cfg(all(
+    unix,
+    not(any(feature = "v8", all(feature = "bun-catalog", target_os = "linux")))
+))]
 fn main() -> anyhow::Result<()> {
     anyhow::bail!("enable dsh-host for Deno/V8 or bun-catalog for Bun")
 }

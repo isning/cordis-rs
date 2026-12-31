@@ -82,6 +82,7 @@ pub struct PreparedPackageGraph {
     entry_package: Arc<str>,
     namespace: Arc<str>,
     packages: Arc<BTreeMap<String, PreparedPackageNode>>,
+    logical_modules: Arc<BTreeMap<String, Arc<[u8]>>>,
     modules: Arc<BTreeMap<String, Arc<[u8]>>>,
     redirects: Arc<BTreeMap<(String, String), String>>,
     externals: Arc<BTreeMap<String, HostExternal>>,
@@ -97,21 +98,34 @@ impl PreparedPackageGraph {
         let entry_package = entry_package.into();
         let externals = externals.into_iter().collect::<BTreeMap<_, _>>();
         let mut packages = BTreeMap::new();
+        let pkg_json_rel = cordis_bundle::SafeRelPath::parse("package.json")
+            .expect("static package.json relative path");
         for input in inputs {
-            let manifest = std::fs::read(input.root.join("package.json")).map_err(|error| {
+            let pkg_dir = cordis_bundle::ConfinedDir::open_root(&input.root).map_err(|error| {
                 failure(
                     PackageGraphPhase::Prepare,
                     input.root.display().to_string(),
                     error,
                 )
             })?;
-            let package = PackageReader::new().read(&manifest).map_err(|error| {
-                failure(
-                    PackageGraphPhase::Prepare,
-                    input.root.display().to_string(),
-                    error,
-                )
-            })?;
+            let manifest = pkg_dir
+                .read_file_bounded(&pkg_json_rel, crate::MAX_JS_MANIFEST_BYTES as u64)
+                .map_err(|error| {
+                    failure(
+                        PackageGraphPhase::Prepare,
+                        input.root.display().to_string(),
+                        error,
+                    )
+                })?;
+            let package = PackageReader::new()
+                .read(cordis_package::PackageSource::bytes(&manifest))
+                .map_err(|error| {
+                    failure(
+                        PackageGraphPhase::Prepare,
+                        input.root.display().to_string(),
+                        error,
+                    )
+                })?;
             let graph = ModuleGraphBuilder::new()
                 .build_package_subpath(&package, &input.root, ".", ["import", "default"])
                 .map_err(|error| failure(PackageGraphPhase::Prepare, package.name(), error))?;
@@ -226,17 +240,21 @@ impl PreparedPackageGraph {
         for (name, external) in &externals {
             hash_external(&mut digest, name, external);
         }
-        let namespace = format!("{:x}", digest.finalize());
-        let modules = modules
-            .into_iter()
-            .map(|(url, source)| (namespaced_url(&url, &namespace), source))
+        let raw_digest: [u8; 32] = digest.finalize().into();
+        let mut hex_buf = [0_u8; 64];
+        cordis_bundle::encode_lower_hex(&raw_digest, &mut hex_buf);
+        let namespace = std::str::from_utf8(&hex_buf).expect("lower hex is valid ASCII");
+        let logical_modules = Arc::new(modules);
+        let modules = logical_modules
+            .iter()
+            .map(|(url, source)| (namespaced_url(url, namespace), Arc::clone(source)))
             .collect();
         let redirects = redirects
             .into_iter()
             .map(|((referrer, request), target)| {
-                let referrer = namespaced_url(&referrer, &namespace);
+                let referrer = namespaced_url(&referrer, namespace);
                 let target = if target != "cordis:host" {
-                    namespaced_url(&target, &namespace)
+                    namespaced_url(&target, namespace)
                 } else {
                     target
                 };
@@ -247,6 +265,7 @@ impl PreparedPackageGraph {
             entry_package: entry_package.into(),
             namespace: namespace.into(),
             packages: Arc::new(packages),
+            logical_modules,
             modules: Arc::new(modules),
             redirects: Arc::new(redirects),
             externals: Arc::new(externals),
@@ -313,8 +332,7 @@ impl PreparedPackageGraph {
         }
         for ((referrer, request), target) in self.redirects.iter() {
             check_file_url(referrer, "redirect referrer")?;
-            if target == "cordis:host"
-                && (request == "cordis" || request == "@deepseek-ai/cordis")
+            if target == "cordis:host" && (request == "cordis" || request == "@deepseek-ai/cordis")
             {
                 continue;
             }
@@ -392,16 +410,37 @@ impl PreparedPackageGraph {
         })
     }
 
+    pub(crate) fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    pub(crate) fn logical_modules(&self) -> &BTreeMap<String, Arc<[u8]>> {
+        &self.logical_modules
+    }
+
+    pub(crate) fn module_urls(&self) -> impl Iterator<Item = &str> {
+        self.modules.keys().map(String::as_str)
+    }
+
+    pub(crate) fn external_urls(&self) -> impl Iterator<Item = String> + '_ {
+        let ns = self.namespace.as_ref();
+        self.externals
+            .keys()
+            .map(move |name| format!("cordis:external/{name}?cordis-graph={ns}"))
+    }
+
+    /// Number of unique unchanged module sources in the closure.
+    #[cfg(test)]
     pub(crate) fn conflicts_with(&self, other: &Self) -> Option<String> {
-        self.modules.iter().find_map(|(url, source)| {
-            let logical = url.split('?').next().unwrap_or(url);
-            other.modules.iter().find_map(|(other_url, other_source)| {
-                (other_url.split('?').next().unwrap_or(other_url) == logical
-                    && other_source.as_ref() != source.as_ref())
-                .then(|| logical.to_owned())
-            })
+        self.logical_modules.iter().find_map(|(logical, source)| {
+            other
+                .logical_modules
+                .get(logical)
+                .is_some_and(|other_source| other_source.as_ref() != source.as_ref())
+                .then(|| logical.clone())
         })
     }
+
     /// Number of unique unchanged module sources in the closure.
     pub fn module_count(&self) -> usize {
         self.modules.len()
@@ -735,5 +774,58 @@ mod tests {
                 .unwrap(),
             installed
         );
+    }
+
+    #[test]
+    fn prepare_rejects_missing_root_missing_manifest_and_duplicate_package_identity() {
+        let missing_dir = std::env::temp_dir().join(format!(
+            "cordis-pkg-graph-missing-{:016x}",
+            getrandom::u64().unwrap()
+        ));
+        let missing_url = ModuleSpecifier::parse("file:///tmp/cordis-pkg-graph-missing/").unwrap();
+        let err_missing = PreparedPackageGraph::prepare(
+            "@fixture/missing",
+            [PackageInput::new(&missing_dir, missing_url)],
+            [],
+        )
+        .unwrap_err();
+        assert_eq!(err_missing.phase(), PackageGraphPhase::Prepare);
+
+        let scratch = std::env::temp_dir().join(format!(
+            "cordis-pkg-graph-bounds-{:016x}",
+            getrandom::u64().unwrap()
+        ));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let scratch_url = ModuleSpecifier::from_directory_path(&scratch).unwrap();
+        let err_no_pkg = PreparedPackageGraph::prepare(
+            "@fixture/no-manifest",
+            [PackageInput::new(&scratch, scratch_url.clone())],
+            [],
+        )
+        .unwrap_err();
+        assert_eq!(err_no_pkg.phase(), PackageGraphPhase::Prepare);
+
+        std::fs::write(scratch.join("package.json"), b"{invalid-json").unwrap();
+        let err_bad_json = PreparedPackageGraph::prepare(
+            "@fixture/bad-manifest",
+            [PackageInput::new(&scratch, scratch_url.clone())],
+            [],
+        )
+        .unwrap_err();
+        assert_eq!(err_bad_json.phase(), PackageGraphPhase::Prepare);
+
+        std::fs::write(
+            scratch.join("package.json"),
+            br#"{"name":"@fixture/dup","version":"1.0.0","type":"module","exports":"./index.js"}"#,
+        )
+        .unwrap();
+        std::fs::write(scratch.join("index.js"), b"export default 1;\n").unwrap();
+        let dup_input = PackageInput::new(&scratch, scratch_url);
+        let err_dup =
+            PreparedPackageGraph::prepare("@fixture/dup", [dup_input.clone(), dup_input], [])
+                .unwrap_err();
+        assert_eq!(err_dup.phase(), PackageGraphPhase::Prepare);
+        assert_eq!(err_dup.specifier(), "@fixture/dup");
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

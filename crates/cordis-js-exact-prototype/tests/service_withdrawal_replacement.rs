@@ -45,7 +45,13 @@ async fn withdrawal_parks_the_consumer_and_replacement_uses_a_fresh_occurrence_a
     assert_eq!(official["activeAfterReplacement"].as_bool(), Some(true));
     assert_eq!(official["activeAfterRestart"].as_bool(), Some(true));
 
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
 
     let first_provider = root

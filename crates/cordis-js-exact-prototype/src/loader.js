@@ -2,8 +2,8 @@
 // reside in Rust; JavaScript keeps only the current asynchronous coordination.
 
 import { Context } from 'cordis'
+import { ops } from 'cordis:internal-bridge'
 
-const ops = globalThis.__cordisOps
 const loaderEntry = Symbol.for('cordis.loader.entry')
 
 
@@ -57,9 +57,19 @@ export class EntryTree {
   constructor(context, baseUrl) {
     this._context = context
     this._baseUrl = baseUrl
-    this._pending = Promise.resolve()
+    this._inFlight = new Set()
   }
-  await() { return this._pending }
+  #track(promise) {
+    const settled = Promise.resolve(promise).then(() => undefined, () => undefined)
+    this._inFlight.add(settled)
+    settled.finally(() => {
+      this._inFlight.delete(settled)
+    })
+  }
+  await() {
+    if (this._inFlight.size === 0) return Promise.resolve()
+    return Promise.all([...this._inFlight]).then(() => undefined)
+  }
   get context() { return this._context }
   async create(options) {
     const id = String(options.id)
@@ -75,7 +85,7 @@ export class EntryTree {
       }
       return id
     })()
-    this._pending = task.then(() => undefined)
+    this.#track(task)
     return task
   }
   ensureId() {}
@@ -88,9 +98,10 @@ export class EntryTree {
     const projection = ops.op_loader_entry_resolve(String(id))
     if (!projection) return
     const fiber = ops.op_host_context_factory()(projection.child).fiber
-    this._pending = Promise.resolve(fiber.dispose()).then(() => {
+    const task = Promise.resolve(fiber.dispose()).then(() => {
       ops.op_loader_entry_remove(String(id))
     })
+    this.#track(task)
   }
   resolve(id) {
     const projection = ops.op_loader_entry_resolve(String(id))
@@ -102,7 +113,7 @@ export class EntryTree {
     if (!projection) throw new Error(`unknown Loader entry: ${id}`)
     const fiber = ops.op_host_context_factory()(projection.child).fiber
     const task = Promise.resolve(fiber.update(change.config))
-    this._pending = task.then(() => undefined)
+    this.#track(task)
     return task
   }
 }

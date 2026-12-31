@@ -1,5 +1,6 @@
 import { core, primordials } from 'ext:core/mod.js'
 import { op_timer_ownership_install, op_timer_owner_count } from 'ext:core/ops'
+import { installTimerOwnership } from 'cordis:internal-bridge'
 
 // Web timers keep Deno's native IDs, scheduling, nesting and async propagation.
 const { converters } = core.loadExtScript('ext:deno_webidl/00_webidl.js')
@@ -72,6 +73,16 @@ function assertTimerReceiver(receiver) {
   if (receiver != null && receiver !== globalThis) throw new TypeError('Illegal invocation')
 }
 
+const INERT_RETIRED_TIMER = Object.freeze({
+  ref() { return this },
+  unref() { return this },
+  refresh() { return this },
+  hasRef() { return false },
+  close() { return this },
+  [Symbol.dispose]() {},
+  [Symbol.toPrimitive]() { return 0 },
+})
+
 function schedule(receiver, native, clear, repeat, callback, delay, args) {
   assertTimerReceiver(receiver)
   const owner = scope.get() ?? host
@@ -79,7 +90,7 @@ function schedule(receiver, native, clear, repeat, callback, delay, args) {
   if (typeof callback !== 'function') throw new TypeError('callback must be a function')
   // Native I/O callbacks may already be in flight when their Fiber retires.
   // Any timer they request belongs to that retired owner and is cancelled.
-  if (owner.retired) return 0
+  if (owner.retired) return INERT_RETIRED_TIMER
   const handle = native.call(globalThis, function (...firedArgs) {
     if (!repeat) forget(owner, handle)
     return Reflect.apply(callback, this, firedArgs)
@@ -113,56 +124,55 @@ function retire(owner, errors) {
   }
 }
 
-Object.defineProperty(globalThis, '__cordisTimerOwnership', {
-  value: Object.freeze({
-    run(context, callback) {
-      const registry = typeof context === 'bigint' ? instances : contexts
-      let owner = registry.get(context)
-      if (!owner) {
-        owner = { handles: new Set(), retired: false }
-        registry.set(context, owner)
-      }
-      const previous = scope.enter(owner)
-      try {
+const timerOwnership = Object.freeze({
+  run(context, callback) {
+    const registry = typeof context === 'bigint' ? instances : contexts
+    let owner = registry.get(context)
+    if (!owner) {
+      owner = { handles: new Set(), retired: false }
+      registry.set(context, owner)
+    }
+    const previous = scope.enter(owner)
+    try {
+      return callback()
+    } finally {
+      core.setAsyncContext(previous)
+    }
+  },
+  async activate(context, callback) {
+    const failure = Promise.withResolvers()
+    let owner
+    try {
+      const activation = this.run(context, () => {
+        owner = scope.get()
+        owner.microtaskFailure = failure
         return callback()
-      } finally {
-        core.setAsyncContext(previous)
-      }
-    },
-    async activate(context, callback) {
-      const failure = Promise.withResolvers()
-      let owner
-      try {
-        const activation = this.run(context, () => {
-          owner = scope.get()
-          owner.microtaskFailure = failure
-          return callback()
-        })
-        await Promise.race([
-          activation,
-          failure.promise.then(error => { throw error }),
-        ])
-      } finally {
-        if (owner) owner.microtaskFailure = undefined
-      }
-    },
-    retire(context) {
-      const registry = typeof context === 'bigint' ? instances : contexts
-      const owner = registry.get(context)
-      if (!owner) return
-      const errors = []
-      retire(owner, errors)
-      registry.delete(context)
-      if (errors.length === 1) throw errors[0]
-      if (errors.length > 1) {
-        throw new AggregateError(errors, `Timer retirement failed for ${errors.length} timeout(s)`, {
-          __proto__: null,
-          cause: errors[0],
-        })
-      }
-    },
-  }),
+      })
+      await Promise.race([
+        activation,
+        failure.promise.then(error => { throw error }),
+      ])
+    } finally {
+      if (owner) owner.microtaskFailure = undefined
+    }
+  },
+  retire(context) {
+    const registry = typeof context === 'bigint' ? instances : contexts
+    const owner = registry.get(context)
+    if (!owner) return
+    const errors = []
+    retire(owner, errors)
+    registry.delete(context)
+    if (errors.length === 1) throw errors[0]
+    if (errors.length > 1) {
+      throw new AggregateError(errors, `Timer retirement failed for ${errors.length} timeout(s)`, {
+        __proto__: null,
+        cause: errors[0],
+      })
+    }
+  },
 })
+installTimerOwnership(timerOwnership)
 
 globalThis.queueMicrotask = function queueMicrotask(callback) {
   if (typeof callback !== 'function') throw new TypeError('callback must be a function')
@@ -224,4 +234,6 @@ op_timer_ownership_install(timerIds => {
     if (getActiveTimer(id) !== undefined) ArrayPrototypePush(ids, id)
   }
   return ids
+}, instance => {
+  timerOwnership.retire(instance)
 })

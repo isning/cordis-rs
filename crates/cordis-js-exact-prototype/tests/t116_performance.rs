@@ -4,8 +4,7 @@ use anyhow::{Context as _, Result, ensure};
 use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
 use cordis_executor::ForeignPlugin;
 use cordis_js_exact_prototype::{
-    V8ActorExecutor, V8ActorSnapshot, V8ActorTerminal, V8GuestConfig,
-    run_fixture_probe_with_bridge_ns,
+    V8ActorExecutor, V8ActorSnapshot, V8ActorTerminal, V8GuestConfig, run_fixture_probe,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -20,6 +19,7 @@ fn elapsed(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_nanos()).expect("sample fits in u64")
 }
 
+#[cfg(target_os = "linux")]
 fn rss_kib() -> Result<u64> {
     let status = std::fs::read_to_string("/proc/self/status").context("read Linux process RSS")?;
     let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
@@ -27,6 +27,11 @@ fn rss_kib() -> Result<u64> {
     let value = fields.next().context("VmRSS value missing")?.parse()?;
     ensure!(fields.next() == Some("kB"), "unexpected VmRSS unit");
     Ok(value)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rss_kib() -> Result<u64> {
+    Ok(0)
 }
 
 fn terminal(snapshot: &V8ActorSnapshot, expected: V8ActorTerminal) -> Result<Value> {
@@ -225,15 +230,13 @@ async fn t116_performance() -> Result<()> {
         let baseline_rss_kib = rss_kib()?;
         let actor = actor_sample().await?;
         stage("direct-fixture-bridge");
-        let (bridge, sync_bridge_ns) = run_fixture_probe_with_bridge_ns()
-            .await
-            .context("direct-fixture-bridge")?;
+        let bridge = run_fixture_probe().await.context("direct-fixture-bridge")?;
         println!("T116 {}", json!({"directFixtureCounters": bridge.counters}));
         ensure!(
             bridge.counters.created_runtimes > 0
                 && bridge.counters.live_runtimes == 0
                 && bridge.counters.live_context_handles == 0
-                && !sync_bridge_ns.is_empty(),
+                && !bridge.sync_bridge_ns.is_empty(),
             "direct fixture did not exercise and release its bridge resources"
         );
         let interrupt = interrupt_sample().await?;
@@ -243,7 +246,7 @@ async fn t116_performance() -> Result<()> {
             json!({
                 "iteration": iteration, "status": "complete",
                 "baselineRssKiB": baseline_rss_kib, "terminalRssKiB": rss_kib()?,
-                "actor": actor, "syncBridgeNs": sync_bridge_ns, "bridge": bridge.measurements, "bridgeCounters": bridge.counters,
+                "actor": actor, "syncBridgeNs": bridge.sync_bridge_ns, "bridge": bridge.measurements, "bridgeCounters": bridge.counters,
                 "interrupt": interrupt,
             })
         );

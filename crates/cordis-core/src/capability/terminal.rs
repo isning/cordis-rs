@@ -45,7 +45,6 @@ pub(super) struct TerminalOccurrence {
 }
 
 impl TerminalOccurrence {
-
     pub(super) fn new() -> Self {
         let (admission_done, _) = tokio::sync::watch::channel(false);
         let (task_ready, _) = tokio::sync::watch::channel(false);

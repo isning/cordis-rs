@@ -168,10 +168,7 @@ impl ServiceSlot {
             #[cfg(feature = "internal-api")]
             executor_local: self.executor_local.as_ref().map(|entry| entry.0.clone()),
             #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
-            portable: self
-                .portable
-                .as_ref()
-                .map(|entry| entry.contract.clone()),
+            portable: self.portable.as_ref().map(|entry| entry.contract.clone()),
             #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
             portable_fingerprint: self
                 .portable
@@ -297,8 +294,8 @@ impl CommittedServiceDrift {
                 && probe.root.ptr_eq(&Arc::downgrade(root))
                 && probe.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
             {
-                probe.reached.wait();
-                probe.resume.wait();
+                crate::test_barrier_wait(&probe.reached);
+                crate::test_barrier_wait(&probe.resume);
             }
         }
         for fiber in affected {
@@ -446,15 +443,11 @@ impl ServiceStore {
             state.contracts.insert(name.clone(), incoming_binding);
         }
 
-        let evicted = state
-            .slots
-            .entry(key)
-            .or_default()
-            .insert(
-                name.clone(),
-                slot.take()
-                    .expect("validated slot remains owned by the publish step"),
-            );
+        let evicted = state.slots.entry(key).or_default().insert(
+            name.clone(),
+            slot.take()
+                .expect("validated slot remains owned by the publish step"),
+        );
 
         // ABA cleanup: on every eviction (whether the old Fiber Arc was dropped
         // or is dead), remove its `(key, name)` entry from `slots_by_fiber`
@@ -962,9 +955,9 @@ impl ServiceStore {
                         service: name.clone(),
                     }
                 })?;
-            resolved_gen = Some(gen_id.clone());
-            Ok(gen_id)
-        };
+                resolved_gen = Some(gen_id.clone());
+                Ok(gen_id)
+            };
         if let Some((ref contract, ref value)) = payload.executor_local {
             if value.contract() != contract {
                 return Err(MultiLaneSetError::ContractMismatch {
@@ -1069,7 +1062,10 @@ impl ServiceStore {
         let incoming_binding = ServiceContractBinding {
             mode: BindingMode::MultiLane,
             native: incoming.native.as_ref().map(|(ty, _)| *ty),
-            executor_local: incoming.executor_local.as_ref().map(|entry| entry.0.clone()),
+            executor_local: incoming
+                .executor_local
+                .as_ref()
+                .map(|entry| entry.0.clone()),
             #[cfg(feature = "experimental-foreign")]
             portable: incoming
                 .portable
@@ -1110,8 +1106,7 @@ impl ServiceStore {
         let lanes_match = slot.native.is_some() == incoming.native.is_some()
             && slot.executor_local.is_some() == incoming.executor_local.is_some();
         #[cfg(feature = "experimental-foreign")]
-        let lanes_match =
-            lanes_match && (slot.portable.is_some() == incoming.portable.is_some());
+        let lanes_match = lanes_match && (slot.portable.is_some() == incoming.portable.is_some());
         if !lanes_match {
             return Err((
                 MultiLaneSetError::ContractMismatch {
@@ -1338,7 +1333,6 @@ pub(crate) struct ServiceOccurrenceSnapshot {
     pub(crate) portable: Option<(PortableContract, crate::codec::WireCodecMask)>,
 }
 
-
 #[cfg(test)]
 mod c1_index_invariants {
     use super::*;
@@ -1404,7 +1398,7 @@ mod c1_index_invariants {
         }
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn aba_safe_eviction_cleans_dead_fiber_index_entries() {
         struct NoopPlugin;
         impl crate::Plugin for NoopPlugin {
@@ -1446,7 +1440,14 @@ mod c1_index_invariants {
         });
         root.root
             .services
-            .install(&root.root, &dead_fiber, &mut dead_slot, key, &name, BindingMode::SingleLane)
+            .install(
+                &root.root,
+                &dead_fiber,
+                &mut dead_slot,
+                key,
+                &name,
+                BindingMode::SingleLane,
+            )
             .unwrap();
         assert_eq!(
             indexed_slot_count(&root.root.services.state.read(), dead_ptr),
@@ -1485,7 +1486,14 @@ mod c1_index_invariants {
             });
             root.root
                 .services
-                .install(&root.root, &ephemeral, &mut slot, key, &name, BindingMode::SingleLane)
+                .install(
+                    &root.root,
+                    &ephemeral,
+                    &mut slot,
+                    key,
+                    &name,
+                    BindingMode::SingleLane,
+                )
                 .unwrap();
             ptr
         };
@@ -1514,6 +1522,7 @@ mod c1_index_invariants {
             assert_eq!(indexed_slot_count(&state, root_ptr), Some(1));
         }
         replacement2.remove().unwrap();
+    }
     }
 
     use crate::test_harness::{self as harness, SplitMix64, cordis_test};

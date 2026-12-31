@@ -69,7 +69,13 @@ fn prepared_v8_provider_config(
 async fn generated_v8_provider_serves_the_exact_native_consumer_occurrence() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/portable-v8-provider").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
 
     let provider = root
         .spawn(prepared_v8_provider(&executor, domain.clone(), "first"))
@@ -170,7 +176,13 @@ async fn generated_v8_provider_serves_the_exact_native_consumer_occurrence() {
 async fn provider_disposal_waits_for_the_actor_callback_to_finish() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/portable-v8-provider-cancel").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let (config, checkpoint) =
         V8GuestConfig::portable_service_provider_checkpoint(domain, "blocked");
     let provider = root
@@ -222,7 +234,13 @@ async fn hard_interrupt_joins_a_pending_provider_turn() {
 
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/portable-interrupted-provider").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let (config, checkpoint) =
         V8GuestConfig::portable_service_provider_checkpoint(domain, "pending-provider");
     let provider = root
@@ -266,7 +284,13 @@ async fn disposing_provider_cancels_an_admitted_pending_promise() {
     let root = Context::new();
     let peer_root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/portable-pending-provider").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let (config, checkpoint) =
         V8GuestConfig::portable_service_provider_checkpoint(domain.clone(), "pending-provider");
     let provider = root
@@ -339,7 +363,13 @@ async fn disposing_parked_provider_preserves_the_pending_nested_peer() {
     let root = Context::new();
     let peer_root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/portable-parked-provider").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let (config, outer_entered) =
         V8GuestConfig::portable_service_provider_checkpoint(domain.clone(), "pending-provider");
     let provider = root

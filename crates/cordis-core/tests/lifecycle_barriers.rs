@@ -1065,11 +1065,7 @@ async fn disposed_fiber_ready_terminates_without_livelock() {
             Ok(())
         }
 
-        async fn apply(
-            &self,
-            _ctx: Context,
-            _input: &Self::Input,
-        ) -> Result<(), Self::ApplyError> {
+        async fn apply(&self, _ctx: Context, _input: &Self::Input) -> Result<(), Self::ApplyError> {
             Ok(())
         }
     }

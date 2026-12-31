@@ -26,12 +26,13 @@ use cordis_js_exact_prototype::{
     V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
 };
 use cordis_loader::outcome::{EntryOutcome, LoadOutcome};
+use cordis_loader::package_catalog::{
+    PreparedTargetCatalog, PreparedTargetCatalogBuilder, PreparedTargetIdentity,
+    PreparedTargetSpec, Sha256Digest, TargetFailure, TargetPhase,
+};
 use cordis_loader::plan::{InjectEntry, IsolateEntry, RealmPolicy};
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{EntryId, LoadPlanBuilder, PluginEntry};
-use cordis_package::{
-    PreparedTargetCatalogBuilder, PreparedTargetIdentity, Sha256Digest, TargetFailure, TargetPhase,
-};
 use cordis_wasm_prototype::{
     BASE_WORLD, VALUE_PACKET_SCHEMA, ValueNode as WasmValueNode, ValuePacket as WasmValuePacket,
     WasmActorInvocationObservation, WasmExecutor, WasmFlowEvent, WasmGenerationControlPort,
@@ -44,6 +45,9 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context as TaskContext, Poll};
+fn start_v8(id: V8CompatibilityDomainId) -> Arc<V8ActorExecutor> {
+    Arc::new(V8ActorExecutor::start_compatibility_domain(id, Default::default()).unwrap())
+}
 
 const RUST: &[u8] = include_bytes!("fixtures/rust-guest.component.wasm");
 
@@ -520,7 +524,8 @@ impl Plugin for Provider {
                     return Err(PortableServiceFailure {
                         code: "echo/refused".into(),
                         message: "requested Wasm domain failure".into(),
-                        receipt: None, status: None,
+                        receipt: None,
+                        status: None,
                     });
                 }
                 Ok(GeneratedEchoResponse {
@@ -1087,18 +1092,18 @@ fn matrix_identity(key: &str, language: MatrixLanguage) -> PreparedTargetIdentit
             BASE_WORLD,
         ),
     };
-    PreparedTargetIdentity::new(
-        key,
-        package,
-        Some("1.0.0"),
-        artifact,
+    PreparedTargetIdentity::new(PreparedTargetSpec {
+        resolve_key: key,
+        package_name: package,
+        package_version: Some("1.0.0"),
+        artifact_sha256: artifact,
         entrypoint,
-        graph,
-        executor,
-        abi,
-        "generated-portable-capability",
-        "trusted-host",
-    )
+        module_graph_sha256: Some(graph),
+        executor_id: executor,
+        executor_abi: abi,
+        semantic_profile: "generated-portable-capability",
+        environment_profile: "trusted-host",
+    })
     .unwrap()
 }
 
@@ -1308,9 +1313,7 @@ async fn generated_capability_adapters_complete_all_nine_provider_consumer_cells
                         "capability-matrix/{ordinal}/provider"
                     ))
                     .unwrap();
-                    let executor = Arc::new(
-                        V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap(),
-                    );
+                    let executor = start_v8(domain.clone());
                     let fiber = cell
                         .spawn(matrix_v8(
                             &executor,
@@ -1362,18 +1365,13 @@ async fn generated_capability_adapters_complete_all_nine_provider_consumer_cells
                     let domain =
                         V8CompatibilityDomainId::new(format!("capability-matrix/{ordinal}/source"))
                             .unwrap();
-                    let executor = Arc::new(
-                        V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap(),
-                    );
+                    let executor = start_v8(domain.clone());
                     let fiber = if destination_language == MatrixLanguage::Wasm {
                         let controller_domain = V8CompatibilityDomainId::new(format!(
                             "capability-matrix/{ordinal}/stream-controller"
                         ))
                         .unwrap();
-                        let controller_executor = Arc::new(
-                            V8ActorExecutor::start_compatibility_domain(controller_domain.clone())
-                                .unwrap(),
-                        );
+                        let controller_executor = start_v8(controller_domain.clone());
                         stream_controller = Some(
                             cell.spawn(matrix_v8(
                                 &controller_executor,
@@ -2181,11 +2179,9 @@ async fn generated_v8_stream_controller_restart_and_interrupt_require_fresh_boot
         .await
         .unwrap();
     let controller_domain = V8CompatibilityDomainId::new("generated-v8-controller").unwrap();
-    let controller_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(controller_domain.clone()).unwrap());
+    let controller_executor = start_v8(controller_domain.clone());
     let bootstrap_domain = V8CompatibilityDomainId::new("generated-v8-bootstrap").unwrap();
-    let bootstrap_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(bootstrap_domain.clone()).unwrap());
+    let bootstrap_executor = start_v8(bootstrap_domain.clone());
     let controller = cell
         .spawn(matrix_v8(
             &controller_executor,
@@ -2253,8 +2249,7 @@ async fn generated_v8_stream_controller_restart_and_interrupt_require_fresh_boot
         V8ActorTerminal::Interrupted
     );
     assert_matrix_v8_zero(&controller_executor);
-    let replacement_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(controller_domain.clone()).unwrap());
+    let replacement_executor = start_v8(controller_domain.clone());
     assert!(replacement_executor.snapshot().owner_lease_live());
     let controller = cell
         .spawn(matrix_v8(
@@ -2481,9 +2476,7 @@ pub(crate) fn register_capability_matrix(
                         "capability-matrix/{ordinal}/provider"
                     ))
                     .unwrap();
-                    let executor = Arc::new(
-                        V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap(),
-                    );
+                    let executor = start_v8(domain.clone());
                     provider_v8 = Some(Arc::clone(&executor));
                     let expected = provider_config.clone();
                     let target = Arc::clone(&provider_target);
@@ -2557,9 +2550,7 @@ pub(crate) fn register_capability_matrix(
                     let domain =
                         V8CompatibilityDomainId::new(format!("capability-matrix/{ordinal}/source"))
                             .unwrap();
-                    let executor = Arc::new(
-                        V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap(),
-                    );
+                    let executor = start_v8(domain.clone());
                     source_v8 = Some(Arc::clone(&executor));
                     let expected = source_config.clone();
                     let target = Arc::clone(&source_target);
@@ -2569,10 +2560,7 @@ pub(crate) fn register_capability_matrix(
                             "capability-matrix/{ordinal}/stream-controller"
                         ))
                         .unwrap();
-                        let controller_executor = Arc::new(
-                            V8ActorExecutor::start_compatibility_domain(controller_domain.clone())
-                                .unwrap(),
-                        );
+                        let controller_executor = start_v8(controller_domain.clone());
                         controller_v8 = Some(Arc::clone(&controller_executor));
                         let expected = controller_config.clone();
                         let target = Arc::new(Mutex::new(None));
@@ -3073,7 +3061,7 @@ impl PendingCapabilityShutdown {
 
 pub(crate) async fn arm_capability_shutdown(
     cells: &[MatrixCell],
-    catalog: &cordis_package::PreparedTargetCatalog,
+    catalog: &PreparedTargetCatalog,
     outcome: &cordis_loader::outcome::LoadOutcome,
 ) -> PendingCapabilityShutdown {
     let cell = cells

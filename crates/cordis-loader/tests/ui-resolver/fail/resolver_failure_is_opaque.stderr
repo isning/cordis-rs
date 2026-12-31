@@ -8,4 +8,10 @@ error[E0599]: no method named `downcast_ref` found for struct `ResolverFailure` 
  --> tests/ui-resolver/fail/resolver_failure_is_opaque.rs:4:21
   |
 4 |     let _ = failure.downcast_ref::<std::io::Error>();
-  |                     ^^^^^^^^^^^^ method not found in `ResolverFailure`
+  |                     ^^^^^^^^^^^^
+  |
+help: there is a method `on_red` with a similar name
+  |
+4 -     let _ = failure.downcast_ref::<std::io::Error>();
+4 +     let _ = failure.on_red::<std::io::Error>();
+  |

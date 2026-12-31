@@ -1272,6 +1272,8 @@ mod tests {
         CallerDriven, DisposableList, EffectFailureKind, EffectTestCompletionHook, execute_cleanup,
         normalized_async_cleanup, sync_cleanup,
     };
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_harness as harness;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::Arc;
@@ -1350,12 +1352,13 @@ mod tests {
         receipt.wait().await;
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn cleanup_receipt_publishes_once_after_success_returns() {
         assert_receipt_waits_for_outer_return(normalized_async_cleanup(|| async {}), None).await;
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn cleanup_receipt_publishes_once_after_error_returns() {
         assert_receipt_waits_for_outer_return(
             normalized_async_cleanup(|| async {
@@ -1365,8 +1368,9 @@ mod tests {
         )
         .await;
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn cleanup_receipt_publishes_once_after_panic_is_contained() {
         assert_receipt_waits_for_outer_return(
             normalized_async_cleanup(|| async {
@@ -1378,74 +1382,87 @@ mod tests {
         )
         .await;
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn dropping_an_unexecuted_claim_retires_its_receipt() {
         let cleanup = sync_cleanup(|| panic!("unexecuted cleanup must not run"));
         let receipt = cleanup.completion_receipt();
         drop(cleanup);
         receipt.wait().await;
     }
+    }
 
     /// The synchronous prefix runs in the caller's poll; after the owner's
     /// first `Pending` it progresses without another caller poll (issue #232).
     #[test]
     fn caller_driven_owner_progresses_after_first_pending_without_caller_polls() {
-        let caller = std::thread::current().id();
-        let (prefix_tx, prefix_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let mut owner = Box::pin(CallerDriven::new(
-            crate::runtime::RuntimeBinding::new(None),
-            None,
-            async move {
-                prefix_tx.send(std::thread::current().id()).unwrap();
-                let _ = release_rx.await;
-                done_tx.send(()).unwrap();
+        crate::run_serialized_core_test(
+            "caller_driven_owner_progresses_after_first_pending_without_caller_polls",
+            || {
+                let caller = std::thread::current().id();
+                let (prefix_tx, prefix_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let mut owner = Box::pin(CallerDriven::new(
+                    crate::runtime::RuntimeBinding::new(None),
+                    None,
+                    async move {
+                        prefix_tx.send(std::thread::current().id()).unwrap();
+                        let _ = release_rx.await;
+                        done_tx.send(()).unwrap();
+                    },
+                ));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+
+                assert!(owner.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(prefix_rx.try_recv(), Ok(caller), "prefix ran inline");
+                release_tx.send(()).unwrap();
+                done_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the owner completes while its caller future is held unpolled");
+
+                let completed = current_thread().block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), owner).await
+                });
+                assert!(completed.is_ok(), "the held caller observes completion");
             },
-        ));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-
-        assert!(owner.as_mut().poll(&mut cx).is_pending());
-        assert_eq!(prefix_rx.try_recv(), Ok(caller), "prefix ran inline");
-        release_tx.send(()).unwrap();
-        done_rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the owner completes while its caller future is held unpolled");
-
-        let completed = current_thread().block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(10), owner).await
-        });
-        assert!(completed.is_ok(), "the held caller observes completion");
+        );
     }
 
     /// An owner panic after the hand-off still resumes in the caller that
     /// awaits it, with the original payload.
     #[test]
     fn caller_driven_relays_an_owner_panic_after_first_pending() {
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let mut owner = Box::pin(CallerDriven::new(
-            crate::runtime::RuntimeBinding::new(None),
-            None,
-            async move {
-                let _ = release_rx.await;
-                std::panic::panic_any("caller-driven owner probe");
-            },
-        ));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(owner.as_mut().poll(&mut cx).is_pending());
-        release_tx.send(()).unwrap();
+        crate::run_serialized_core_test(
+            "caller_driven_relays_an_owner_panic_after_first_pending",
+            || {
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+                let mut owner = Box::pin(CallerDriven::new(
+                    crate::runtime::RuntimeBinding::new(None),
+                    None,
+                    async move {
+                        let _ = release_rx.await;
+                        std::panic::panic_any("caller-driven owner probe");
+                    },
+                ));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(owner.as_mut().poll(&mut cx).is_pending());
+                release_tx.send(()).unwrap();
 
-        let runtime = current_thread();
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            runtime.block_on(async {
-                tokio::time::timeout(std::time::Duration::from_secs(10), owner.as_mut()).await
-            })
-        }));
-        let payload = outcome.expect_err("the owner panic reaches the caller");
-        assert_eq!(
-            payload.downcast_ref::<&str>(),
-            Some(&"caller-driven owner probe")
+                let runtime = current_thread();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    runtime.block_on(async {
+                        tokio::time::timeout(std::time::Duration::from_secs(10), owner.as_mut())
+                            .await
+                    })
+                }));
+                let payload = outcome.expect_err("the owner panic reaches the caller");
+                assert_eq!(
+                    payload.downcast_ref::<&str>(),
+                    Some(&"caller-driven owner probe")
+                );
+            },
         );
     }
 
@@ -1453,49 +1470,54 @@ mod tests {
     /// through the owner's Runtime logger before its task ends as panicked.
     #[test]
     fn caller_driven_reports_an_owner_panic_after_its_caller_left() {
-        use crate::logger::{BufferExporter, Level, Logger, LoggerService};
+        crate::run_serialized_core_test(
+            "caller_driven_reports_an_owner_panic_after_its_caller_left",
+            || {
+                use crate::logger::{BufferExporter, Level, Logger, LoggerService};
 
-        let service = LoggerService::new();
-        let buffer = std::sync::Arc::new(BufferExporter::new(16, Level::Debug).unwrap());
-        let id = service.reserve_exporter();
-        service.insert_reserved(id, buffer.clone());
-        let report = crate::framework_task::PanicReport {
-            logger: Logger::new_for_test(std::sync::Arc::new(service)),
-            operation: "probe owner",
-            context: "caller gone".to_owned(),
-        };
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let mut owner = Box::pin(CallerDriven::new(
-            crate::runtime::RuntimeBinding::new(None),
-            Some(report),
-            async move {
-                let _ = release_rx.await;
-                std::panic::panic_any("orphaned owner probe");
+                let service = LoggerService::new();
+                let buffer = std::sync::Arc::new(BufferExporter::new(16, Level::Debug).unwrap());
+                let id = service.reserve_exporter();
+                service.insert_reserved(id, buffer.clone());
+                let report = crate::framework_task::PanicReport {
+                    logger: Logger::new_for_test(std::sync::Arc::new(service)),
+                    operation: "probe owner",
+                    context: "caller gone".to_owned(),
+                };
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+                let mut owner = Box::pin(CallerDriven::new(
+                    crate::runtime::RuntimeBinding::new(None),
+                    Some(report),
+                    async move {
+                        let _ = release_rx.await;
+                        std::panic::panic_any("orphaned owner probe");
+                    },
+                ));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(owner.as_mut().poll(&mut cx).is_pending());
+                drop(owner);
+                release_tx.send(()).unwrap();
+
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while buffer.snapshot().is_empty() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "orphaned owner panic was not reported"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                let records = buffer.snapshot();
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].level(), Level::Error);
+                assert_eq!(
+                    records[0].text(),
+                    "cordis: framework task probe owner panicked (caller gone): orphaned owner probe"
+                );
             },
-        ));
-        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(owner.as_mut().poll(&mut cx).is_pending());
-        drop(owner);
-        release_tx.send(()).unwrap();
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while buffer.snapshot().is_empty() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "orphaned owner panic was not reported"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let records = buffer.snapshot();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].level(), Level::Error);
-        assert_eq!(
-            records[0].text(),
-            "cordis: framework task probe owner panicked (caller gone): orphaned owner probe"
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    crate::test_harness::cordis_test! {
     #[cfg(feature = "internal-api")]
     async fn coalesced_caller_driven_preserves_canonical_string_panic() {
         let owner = std::sync::Arc::new(super::CoalescedCallerDriven::<bool>::default());
@@ -1539,6 +1561,7 @@ mod tests {
             Some("coalesced caller-driven owner failed: shared string panic")
         );
     }
+    }
 
     #[cfg(feature = "internal-api")]
     #[derive(Debug, PartialEq)]
@@ -1556,7 +1579,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    crate::test_harness::cordis_test! {
     #[cfg(feature = "internal-api")]
     async fn coalesced_caller_driven_preserves_original_non_string_panic() {
         let owner = super::CoalescedCallerDriven::<bool>::default();
@@ -1575,8 +1598,9 @@ mod tests {
             Some(&NonStringOwnerPanic(42))
         );
     }
+    }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    crate::test_harness::cordis_test! {
     #[cfg(feature = "internal-api")]
     async fn coalesced_caller_driven_reports_orphan_after_every_waiter_cancels() {
         use crate::logger::{BufferExporter, Level, Logger, LoggerService};
@@ -1640,8 +1664,9 @@ mod tests {
                 .contains("orphaned shared owner")
         );
     }
+    }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    crate::test_harness::cordis_test! {
     #[cfg(feature = "internal-api")]
     async fn coalesced_owner_without_reporter_resumes_original_orphan_panic() {
         let owner = std::sync::Arc::new(super::CoalescedCallerDriven::<bool>::default());
@@ -1684,6 +1709,7 @@ mod tests {
                 .unwrap(),
             73
         );
+    }
     }
 
     /// A panic in the inline prefix unwinds through the caller's poll and is
@@ -1758,7 +1784,7 @@ mod tests {
         assert_eq!(failure.diagnostic(), "cleanup boom");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    crate::test_harness::cordis_test! {
     async fn cleanup_can_reenter_same_generation_registration() {
         use crate::Context;
         use std::sync::Arc;
@@ -1789,8 +1815,9 @@ mod tests {
         }
         assert!(reentered.load(Ordering::SeqCst));
     }
+    }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    crate::test_harness::cordis_test! {
     async fn cleanup_error_conversion_can_reenter_generation_bookkeeping() {
         use crate::Context;
         use std::fmt;
@@ -1835,8 +1862,9 @@ mod tests {
         assert_eq!(failure.kind(), EffectFailureKind::ReturnedError);
         assert_eq!(failure.diagnostic(), "issue55 reentrant cleanup error");
     }
+    }
 
-    #[tokio::test(flavor = "current_thread")]
+    crate::test_harness::cordis_test! {
     async fn cleanup_completion_fast_path_skips_waiter_allocation_and_is_idempotent() {
         let completion = super::CleanupCompletion::new();
         assert!(!completion.done.load(Ordering::SeqCst));
@@ -1870,8 +1898,9 @@ mod tests {
         completion.wait().await;
         assert!(completion.waiter.lock().is_none());
     }
+    }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    crate::test_harness::cordis_test! {
     async fn cleanup_completion_dekker_stress_zero_lost_wakeups() {
         use std::time::Duration;
 
@@ -1906,5 +1935,6 @@ mod tests {
             );
             assert!(completion.done.load(Ordering::SeqCst));
         }
+    }
     }
 }

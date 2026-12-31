@@ -6,7 +6,9 @@
 //! module provides:
 //!
 //! - [`catch_boundary_panic`] and [`PanicSafeFuture`] to contain synchronous,
-//!   poll-time, and drop-time panics as structured [`BoundaryError`] values.
+//!   poll-time, and drop-time panics as structured [`BoundaryError`] values
+//!   with double-panic payload destruction containment via
+//!   [`cordis_plugin_abi::ffi_util`].
 //! - [`HostDrivenFuture`] so foreign futures can be polled directly by the
 //!   host executor with explicit cancellation/drop hooks.
 //! - [`HostAsyncScope`] bound to a [`ForeignContext`] generation so all
@@ -22,12 +24,94 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 
+use cordis_plugin_abi::ffi_util::{drop_panic_payload, normalize_and_drop_panic};
+use cordis_plugin_abi::v1::IntoBoundedString;
 use parking_lot::Mutex;
 use thiserror::Error;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::foreign::{ForeignContext, ForeignHandleError};
+
+/// Stack-inline small stack spilling to heap only above `N` elements.
+///
+/// Used by task-local reentrancy trackers (`ACTIVE_SCOPE_IDS` and Wasm slot
+/// stacks) so common call depths `<= N` allocate zero heap memory while
+/// preserving by-value `Clone` isolation across concurrent `join!`/`select!`
+/// sub-futures within a single Tokio task.
+#[derive(Clone, Debug)]
+pub(crate) struct InlineStack<T: Copy, const N: usize> {
+    inline: [Option<T>; N],
+    inline_len: usize,
+    spill: Vec<T>,
+}
+
+impl<T: Copy, const N: usize> Default for InlineStack<T, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Copy, const N: usize> InlineStack<T, N> {
+    /// Creates an empty stack with zero heap allocation.
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            inline: [None; N],
+            inline_len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    /// Pushes `item` onto the stack without heap allocation when `len < N`.
+    #[inline]
+    pub(crate) fn push(&mut self, item: T) {
+        if self.inline_len < N {
+            self.inline[self.inline_len] = Some(item);
+            self.inline_len += 1;
+        } else {
+            self.spill.push(item);
+        }
+    }
+
+    /// Pops the most recently pushed item.
+    #[cfg(test)]
+    pub(crate) fn pop(&mut self) -> Option<T> {
+        if let Some(spilled) = self.spill.pop() {
+            return Some(spilled);
+        }
+        if self.inline_len == 0 {
+            return None;
+        }
+        self.inline_len -= 1;
+        self.inline[self.inline_len].take()
+    }
+
+    /// Total number of elements on the stack.
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inline_len + self.spill.len()
+    }
+
+    /// Counts occurrences matching `predicate`.
+    pub(crate) fn count_matching(&self, mut predicate: impl FnMut(&T) -> bool) -> usize {
+        let mut count = 0usize;
+        for slot in &self.inline[..self.inline_len] {
+            if let Some(val) = slot
+                && predicate(val)
+            {
+                count += 1;
+            }
+        }
+        for val in &self.spill {
+            if predicate(val) {
+                count += 1;
+            }
+        }
+        count
+    }
+}
 
 /// Lifecycle or dispatch phase at which a boundary panic or fault occurred.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -72,16 +156,8 @@ pub enum BoundaryError {
     Panicked {
         /// Phase where the panic occurred.
         phase: BoundaryPhase,
-        /// Normalized panic payload message.
+        /// Normalized `64 KiB`-bounded panic payload message.
         diagnostic: String,
-    },
-    /// The guest returned a structured domain or protocol failure.
-    #[error("foreign guest failed ({code}): {message}")]
-    GuestFailed {
-        /// Machine-readable error code.
-        code: String,
-        /// Human-readable error message.
-        message: String,
     },
     /// Underlying `ForeignContext` handle validation or effect registration
     /// failed.
@@ -89,29 +165,41 @@ pub enum BoundaryError {
     Context(#[from] ForeignHandleError),
 }
 
-/// Normalizes a panic payload caught by [`std::panic::catch_unwind`] into a
-/// diagnostic string.
+/// Normalizes a borrowed panic payload caught by [`std::panic::catch_unwind`]
+/// into a `64 KiB`-bounded diagnostic string.
 pub fn normalize_panic_payload(payload: &(dyn Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_owned()
+        (*message).into_bounded_string()
     } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
+        message.as_str().into_bounded_string()
     } else {
         "non-string panic payload".to_owned()
     }
 }
 
-/// Executes a synchronous guest closure behind a panic-containment boundary.
+#[inline]
+fn drop_guarded<T>(value: T) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
+        drop_panic_payload(payload);
+    }
+}
+
+/// Executes a synchronous guest closure behind a double-panic-safe containment
+/// boundary.
 ///
-/// Any unwind is caught and converted into [`BoundaryError::Panicked`] tagged
-/// with `phase`, preventing panics from crossing FFI boundaries.
+/// Any unwind is caught, its payload is normalized and dropped inside an inner
+/// unwind guard, and converted into [`BoundaryError::Panicked`] tagged with
+/// `phase`.
 pub fn catch_boundary_panic<F, T>(phase: BoundaryPhase, f: F) -> Result<T, BoundaryError>
 where
     F: FnOnce() -> T,
 {
-    catch_unwind(AssertUnwindSafe(f)).map_err(|payload| BoundaryError::Panicked {
-        phase,
-        diagnostic: normalize_panic_payload(payload.as_ref()),
+    catch_unwind(AssertUnwindSafe(f)).map_err(|payload| {
+        let diag = normalize_and_drop_panic(payload);
+        BoundaryError::Panicked {
+            phase,
+            diagnostic: diag.as_str().to_owned(),
+        }
     })
 }
 
@@ -119,7 +207,7 @@ where
 ///
 /// If the inner future panics while polled, `PanicSafeFuture` resolves to
 /// `Err(BoundaryError::Panicked { .. })` and drops the inner future behind a
-/// panic guard without unwinding into the host Tokio executor.
+/// double-panic-safe guard without unwinding into the host Tokio executor.
 pub struct PanicSafeFuture<F> {
     phase: BoundaryPhase,
     future: Option<Pin<Box<F>>>,
@@ -151,15 +239,13 @@ where
         match catch_boundary_panic(phase, || inner.as_mut().poll(cx)) {
             Ok(Poll::Pending) => Poll::Pending,
             Ok(Poll::Ready(value)) => {
-                // Drop the completed future behind a panic guard before returning.
                 let completed = self.future.take();
-                let _ = catch_unwind(AssertUnwindSafe(move || drop(completed)));
+                drop_guarded(completed);
                 Poll::Ready(Ok(value))
             }
             Err(err) => {
-                // Drop the panicked future safely so it cannot double-panic.
                 let poisoned = self.future.take();
-                let _ = catch_unwind(AssertUnwindSafe(move || drop(poisoned)));
+                drop_guarded(poisoned);
                 Poll::Ready(Err(err))
             }
         }
@@ -169,7 +255,7 @@ where
 impl<F> Drop for PanicSafeFuture<F> {
     fn drop(&mut self) {
         if let Some(future) = self.future.take() {
-            let _ = catch_unwind(AssertUnwindSafe(move || drop(future)));
+            drop_guarded(future);
         }
     }
 }
@@ -182,12 +268,12 @@ pub type GuestPollFn<T> =
 /// is dropped before completing.
 pub type GuestCancelFn = Box<dyn FnOnce() + Send>;
 
-/// Host-driven future seam for foreign runtimes (e.g., `stabby` `DynFuture` or
-/// Wasm/C async state machines).
+/// Host-driven future seam for foreign runtimes (e.g., `stabby` or Wasm/C async
+/// state machines).
 ///
 /// The host Tokio executor drives [`Future::poll`] directly; the foreign
 /// plugin never spawns its own Tokio runtime. Every poll and cancellation hook
-/// is guarded against panics.
+/// is guarded against panics and double-panics on payload drop.
 pub struct HostDrivenFuture<T> {
     poll_fn: Option<GuestPollFn<T>>,
     on_cancel: Option<GuestCancelFn>,
@@ -228,16 +314,13 @@ impl<T> Future for HostDrivenFuture<T> {
                 self.completed = true;
                 let poll_fn = self.poll_fn.take();
                 let on_cancel = self.on_cancel.take();
-                let _ = catch_unwind(AssertUnwindSafe(move || {
-                    drop(poll_fn);
-                    drop(on_cancel);
-                }));
+                drop_guarded((poll_fn, on_cancel));
                 Poll::Ready(result)
             }
             Err(panic_err) => {
                 self.completed = true;
                 let poll_fn = self.poll_fn.take();
-                let _ = catch_unwind(AssertUnwindSafe(move || drop(poll_fn)));
+                drop_guarded(poll_fn);
                 if let Some(on_cancel) = self.on_cancel.take() {
                     let _ = catch_boundary_panic(BoundaryPhase::Dispose, on_cancel);
                 }
@@ -255,7 +338,7 @@ impl<T> Drop for HostDrivenFuture<T> {
             let _ = catch_boundary_panic(BoundaryPhase::Dispose, on_cancel);
         }
         if let Some(poll_fn) = self.poll_fn.take() {
-            let _ = catch_unwind(AssertUnwindSafe(move || drop(poll_fn)));
+            drop_guarded(poll_fn);
         }
     }
 }
@@ -263,19 +346,17 @@ impl<T> Drop for HostDrivenFuture<T> {
 static NEXT_SCOPE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 tokio::task_local! {
-    static ACTIVE_SCOPE_IDS: Vec<u64>;
+    static ACTIVE_SCOPE_IDS: InlineStack<u64, 8>;
 }
 
 fn current_task_scope_depth(scope_id: u64) -> usize {
     ACTIVE_SCOPE_IDS
-        .try_with(|ids| ids.iter().filter(|&&id| id == scope_id).count())
+        .try_with(|ids| ids.count_matching(|&id| id == scope_id))
         .unwrap_or(0)
 }
 
 async fn with_active_scope<F: Future>(scope_id: u64, future: F) -> F::Output {
-    let mut ids = ACTIVE_SCOPE_IDS
-        .try_with(Clone::clone)
-        .unwrap_or_default();
+    let mut ids = ACTIVE_SCOPE_IDS.try_with(Clone::clone).unwrap_or_default();
     ids.push(scope_id);
     ACTIVE_SCOPE_IDS.scope(ids, future).await
 }
@@ -308,7 +389,10 @@ impl ScopeInner {
         if state.closing {
             return Err(BoundaryError::StaleGeneration);
         }
-        state.active_tasks += 1;
+        state.active_tasks = state
+            .active_tasks
+            .checked_add(1)
+            .expect("HostAsyncScope active_tasks counter overflowed usize");
         Ok(ActiveTaskGuard {
             inner: Some(Arc::clone(self)),
         })
@@ -321,9 +405,6 @@ impl ScopeInner {
         }
         self.cancel_notify.notify_waiters();
 
-        // If generation disposal is triggered reentrantly from inside a task or
-        // guarded invocation owned by this scope, exclude this task's own active
-        // guard count from the drain target so draining never self-deadlocks.
         let self_depth = current_task_scope_depth(self.id);
 
         loop {
@@ -347,7 +428,10 @@ impl Drop for ActiveTaskGuard {
         if let Some(inner) = self.inner.take() {
             let should_notify = {
                 let mut state = inner.state.lock();
-                state.active_tasks = state.active_tasks.saturating_sub(1);
+                state.active_tasks = state
+                    .active_tasks
+                    .checked_sub(1)
+                    .expect("HostAsyncScope active_tasks counter underflowed");
                 state.closing || state.active_tasks == 0
             };
             if should_notify {
@@ -359,18 +443,27 @@ impl Drop for ActiveTaskGuard {
 
 /// Handle to a generation-owned async task spawned on the host runtime via
 /// [`HostAsyncScope::spawn_task`].
+///
+/// Backed directly by a single [`JoinHandle<Result<T, BoundaryError>>`] with
+/// zero auxiliary `oneshot` allocation.
 pub struct HostTaskHandle<T> {
-    result_rx: oneshot::Receiver<Result<T, BoundaryError>>,
-    join: JoinHandle<()>,
+    join: JoinHandle<Result<T, BoundaryError>>,
 }
 
 impl<T> HostTaskHandle<T> {
-    /// Awaits the task outcome, returning [`BoundaryError::Cancelled`] if the
-    /// owning generation was retired or the task was aborted.
+    /// Awaits the task outcome, preserving any task panic as
+    /// [`BoundaryError::Panicked`] and mapping explicit/generation cancellation
+    /// to [`BoundaryError::Cancelled`].
     pub async fn await_result(self) -> Result<T, BoundaryError> {
-        let _ = self.join.await;
-        match self.result_rx.await {
+        match self.join.await {
             Ok(result) => result,
+            Err(join_err) if join_err.is_panic() => {
+                let diag = normalize_and_drop_panic(join_err.into_panic());
+                Err(BoundaryError::Panicked {
+                    phase: BoundaryPhase::FuturePoll,
+                    diagnostic: diag.as_str().to_owned(),
+                })
+            }
             Err(_) => Err(BoundaryError::Cancelled),
         }
     }
@@ -382,14 +475,6 @@ impl<T> HostTaskHandle<T> {
 }
 
 /// Generation-owned host async execution scope attached to a [`ForeignContext`].
-///
-/// Creating a `HostAsyncScope` registers a generation cleanup `effect` on the
-/// underlying `Fiber`. When the `Fiber` generation disposes, updates, or
-/// restarts, the scope:
-/// 1. Marks itself closing so no new tasks or guarded calls can be admitted.
-/// 2. Broadcasts cancellation to all in-flight tasks and guarded futures.
-/// 3. Awaits until every active task/invocation has dropped and drained before
-///    allowing generation teardown to complete.
 #[derive(Clone)]
 pub struct HostAsyncScope {
     context: ForeignContext,
@@ -424,6 +509,12 @@ impl HostAsyncScope {
         self.inner.state.lock().closing
     }
 
+    /// Transitions this scope to closing, aborts all generation-owned tasks,
+    /// and waits until all active tasks and guarded invocations finish dropping.
+    pub async fn close_and_drain(&self) {
+        self.inner.close_and_drain().await;
+    }
+
     /// Spawns a generation-owned async task onto the host Tokio runtime with
     /// panic containment and deterministic cancellation on generation disposal.
     pub fn spawn_task<F, T>(&self, future: F) -> Result<HostTaskHandle<T>, BoundaryError>
@@ -434,19 +525,14 @@ impl HostAsyncScope {
         self.context.validate()?;
         let guard = self.inner.try_enter_arc()?;
         let inner = Arc::clone(&self.inner);
-        let (tx, rx) = oneshot::channel();
-
         let scope_id = inner.id;
+
         let join = tokio::spawn(with_active_scope(scope_id, async move {
             let _guard = guard;
-            let outcome = run_cancellable(&inner, BoundaryPhase::FuturePoll, future).await;
-            let _ = tx.send(outcome);
+            run_cancellable(&inner, BoundaryPhase::FuturePoll, future).await
         }));
 
-        Ok(HostTaskHandle {
-            result_rx: rx,
-            join,
-        })
+        Ok(HostTaskHandle { join })
     }
 
     /// Spawns a host-driven foreign future ([`HostDrivenFuture`]) onto the
@@ -477,11 +563,7 @@ impl HostAsyncScope {
         self.context.validate()?;
         let _guard = self.inner.try_enter_arc()?;
         let future = catch_boundary_panic(phase, f)??;
-        with_active_scope(
-            self.inner.id,
-            run_cancellable(&self.inner, phase, future),
-        )
-        .await
+        with_active_scope(self.inner.id, run_cancellable(&self.inner, phase, future)).await
     }
 
     /// Invokes a synchronous guest callback behind generation validation and
@@ -520,3 +602,6 @@ where
         },
     }
 }
+
+#[cfg(test)]
+mod tests;

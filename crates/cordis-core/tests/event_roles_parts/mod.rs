@@ -2,7 +2,7 @@
 //! and serialized portable waterfall reentrancy verification.
 
 #[path = "../../../../tests/support/harness.rs"]
-mod harness;
+pub(crate) mod harness;
 
 use cordis_core::Context;
 use cordis_core::event::{
@@ -410,6 +410,7 @@ cordis_test! {
                     ));
                 }
             }
+                    drop(narrow_slot.lock().take());
         }
 
         assert_all_ok("WATERFALL_TAIL_MASK_CASES", failures);

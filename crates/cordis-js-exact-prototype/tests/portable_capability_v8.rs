@@ -66,8 +66,13 @@ fn matrix_v8(
 async fn matrix_source_transfers_into_retaining_provider_and_completes_after_trigger() {
     let root = Context::new();
     let provider_domain = V8CompatibilityDomainId::new("matrix-retained-provider").unwrap();
-    let provider_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(provider_domain.clone()).unwrap());
+    let provider_executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            provider_domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let provider = root
         .spawn(matrix_v8(
             &provider_executor,
@@ -77,8 +82,13 @@ async fn matrix_source_transfers_into_retaining_provider_and_completes_after_tri
         .await
         .unwrap();
     let source_domain = V8CompatibilityDomainId::new("matrix-retained-source").unwrap();
-    let source_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(source_domain.clone()).unwrap());
+    let source_executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            source_domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let source = root
         .spawn(matrix_v8(
             &source_executor,
@@ -183,7 +193,13 @@ fn call_source(executor: &Arc<V8ActorExecutor>, domain: V8CompatibilityDomainId)
 async fn same_actor_capability_recursion_is_rejected_before_callback_work() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/portable-capability-v8").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
 
     let failure = root.spawn(prepared(&executor, domain)).await.unwrap_err();
     assert!(
@@ -215,7 +231,13 @@ async fn one_domain_reports_actor_local_representations_for_two_runtimes() {
     let first_root = Context::new();
     let second_root = Context::new();
     let domain = V8CompatibilityDomainId::new("fixture/portable-capability-two-runtimes").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
 
     let first = first_root
         .spawn(retained(&executor, domain.clone()))
@@ -247,12 +269,27 @@ async fn capability_call_crosses_two_v8_actors_with_core_owned_transfer_and_cred
         V8CompatibilityDomainId::new("fixture/portable-capability-call-consumer").unwrap();
     let source_domain =
         V8CompatibilityDomainId::new("fixture/portable-capability-call-source").unwrap();
-    let provider_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(provider_domain.clone()).unwrap());
-    let consumer_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(consumer_domain.clone()).unwrap());
-    let source_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(source_domain.clone()).unwrap());
+    let provider_executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            provider_domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
+    let consumer_executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            consumer_domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
+    let source_executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            source_domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
 
     let provider = root
         .spawn(call_provider(&provider_executor, provider_domain))
@@ -332,10 +369,20 @@ async fn callback_failures_return_exact_receipts_and_outer_turn_recovers() {
     let root = Context::new();
     let provider_domain = V8CompatibilityDomainId::new("fixture/t129-error-provider").unwrap();
     let source_domain = V8CompatibilityDomainId::new("fixture/t129-error-source").unwrap();
-    let provider_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(provider_domain.clone()).unwrap());
-    let source_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(source_domain.clone()).unwrap());
+    let provider_executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            provider_domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
+    let source_executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            source_domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let provider = root
         .spawn(call_provider(&provider_executor, provider_domain))
         .await
@@ -372,8 +419,13 @@ async fn callback_failures_return_exact_receipts_and_outer_turn_recovers() {
         ),
     ] {
         let domain = V8CompatibilityDomainId::new(format!("fixture/t129-error-{request}")).unwrap();
-        let executor =
-            Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+        let executor = Arc::new(
+            V8ActorExecutor::start_compatibility_domain(
+                domain.clone(),
+                cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+            )
+            .unwrap(),
+        );
         let plugin = ForeignPlugin::new("fixture/t129-error-consumer", Arc::clone(&executor));
         let definition = Plugin::prepare(
             &plugin,
@@ -390,8 +442,13 @@ async fn callback_failures_return_exact_receipts_and_outer_turn_recovers() {
     }
 
     let healthy_domain = V8CompatibilityDomainId::new("fixture/t129-error-healthy").unwrap();
-    let healthy_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(healthy_domain.clone()).unwrap());
+    let healthy_executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            healthy_domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let healthy = root
         .spawn(call_consumer(&healthy_executor, healthy_domain))
         .await

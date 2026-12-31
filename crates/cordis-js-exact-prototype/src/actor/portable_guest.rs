@@ -937,13 +937,13 @@ pub(super) async fn evaluate_portable_service_provider(
     let event_binding = ModuleSpecifier::from_file_path(event_binding)
         .map_err(|_| anyhow::anyhow!("generated portable Event binding path is not a file URL"))?;
     #[cfg(feature = "test-support")]
-    let test_setup = if label == "active-waterfall-double" {
-        "globalThis.__cordisTestDoubleWaterfallResume = true;"
-    } else {
-        ""
-    };
-    #[cfg(not(feature = "test-support"))]
-    let test_setup = "";
+    if label == "active-waterfall-double" {
+        isolate
+            .op_state()
+            .borrow_mut()
+            .borrow_mut::<crate::v8_host::DomainState>()
+            .test_double_waterfall_resume = true;
+    }
     #[cfg(feature = "test-support")]
     let test_behavior = if label == "pending-provider" {
         format!(
@@ -972,7 +972,6 @@ import {{ waterfallLookup }} from {};
 import {{ ops }} from 'cordis:internal-bridge';
 const context = ops.op_host_context_factory()(BigInt({}));
 const label = {};
-{test_setup}
 provideEcho(context, async request => {{
   {test_behavior}
   if (request.text === 'domain' || request.text === 'fail-wasm') {{
@@ -1004,7 +1003,7 @@ pub(super) async fn evaluate_portable_event_callback(
     checkpoint: Option<&V8ActorBarrier>,
 ) -> anyhow::Result<Option<crate::v8_host::PortableEventCallbackOutcome>> {
     let request = crate::v8_host::PortablePacketProjection::try_from(args)?;
-    let dispatcher = {
+    let (dispatcher, invocation_id) = {
         let state = isolate.op_state();
         let mut state = state.borrow_mut();
         let domain = state.borrow_mut::<crate::v8_host::DomainState>();
@@ -1015,29 +1014,38 @@ pub(super) async fn evaluate_portable_event_callback(
         if domain.portable_event_invocation.is_some() {
             anyhow::bail!("portable Event invocation slot is occupied");
         }
-        let next = next.map(|next| {
-            domain.next_portable_event_next = domain
-                .next_portable_event_next
-                .checked_add(1)
-                .expect("portable Event Next handle overflow");
-            let handle = domain.next_portable_event_next;
-            let previous = domain.portable_event_next.insert(handle, next);
-            assert!(previous.is_none(), "portable Event Next handle collision");
-            handle
-        });
-        domain.next_portable_event_invocation = domain
+        let invocation_id = domain
             .next_portable_event_invocation
             .checked_add(1)
-            .expect("portable Event invocation overflow");
+            .context("portable Event invocation overflow")?;
+        let owner_instance = domain
+            .portable_event_callbacks
+            .get(&callback)
+            .map_or(0, |record| record.instance);
+        let next_handle = match next {
+            Some(next) => {
+                let handle = domain
+                    .next_portable_event_next
+                    .checked_add(1)
+                    .context("portable Event Next handle overflow")?;
+                domain.next_portable_event_next = handle;
+                let previous =
+                    domain.insert_portable_event_next(handle, invocation_id, owner_instance, next);
+                assert!(previous.is_none(), "portable Event Next handle collision");
+                Some(handle)
+            }
+            None => None,
+        };
+        domain.next_portable_event_invocation = invocation_id;
         domain.portable_event_invocation =
             Some(crate::v8_host::PortableEventInvocationProjection {
-                invocation: domain.next_portable_event_invocation,
+                invocation: invocation_id,
                 callback,
                 request,
-                next,
+                next: next_handle,
             });
-        domain.portable_event_active_next = next;
-        dispatcher
+        domain.portable_event_active_next = next_handle;
+        (dispatcher, invocation_id)
     };
     let dispatched = {
         let interrupted = async {
@@ -1047,15 +1055,19 @@ pub(super) async fn evaluate_portable_event_callback(
             }
         };
         let evaluation = async {
-            #[allow(
-                deprecated,
-                reason = "the reusable dispatcher is a zero-argument V8 function"
-            )]
-            let result = isolate.call_and_await(&dispatcher).await;
-            // The pending-listener fixtures deliberately return a Promise
-            // without any event-loop work that could settle it.
+            let call = isolate.call(&dispatcher);
+            let result = isolate
+                .with_event_loop_promise(call, deno_core::PollEventLoopOptions::default())
+                .await;
             if checkpoint.is_some_and(|checkpoint| checkpoint.inner.state.lock().entered)
-                && matches!(&result, Err(error) if matches!(*error.0, deno_core::error::CoreErrorKind::PendingPromiseResolution))
+                && matches!(
+                    &result,
+                    Err(error)
+                        if matches!(
+                            *error.0,
+                            deno_core::error::CoreErrorKind::PendingPromiseResolution
+                        )
+                )
             {
                 return std::future::pending().await;
             }
@@ -1074,10 +1086,8 @@ pub(super) async fn evaluate_portable_event_callback(
         domain.portable_event_invocation.take();
         domain.portable_event_active_invocation.take();
         domain.portable_event_active_callback.take();
-        if let Some(next) = domain.portable_event_active_next.take() {
-            domain.portable_event_next.remove(&next);
-        }
-        domain.portable_event_next_failures.clear();
+        domain.portable_event_active_next.take();
+        domain.remove_portable_event_next_for_invocation(invocation_id);
         domain.portable_event_outcome.take()
     };
     let Some(dispatched) = dispatched else {

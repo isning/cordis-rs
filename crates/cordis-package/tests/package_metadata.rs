@@ -3,7 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use cordis_package::{ExportTarget, PackageError, PackageKind, PackageReader, PackageSource, Sha256Digest};
+use cordis_package::{
+    ExportTarget, PackageError, PackageKind, PackageReader, PackageSource, Sha256Digest,
+};
 
 type ErrorPredicate = fn(&PackageError) -> bool;
 
@@ -31,7 +33,9 @@ fn root_conditions(target: &ExportTarget) -> Vec<(&str, &str)> {
 #[test]
 fn reads_unmodified_cordis_package_metadata() {
     let package = PackageReader::new()
-        .read(PackageSource::path(&fixture("official-cordis-core/package.json")))
+        .read(PackageSource::path(&fixture(
+            "official-cordis-core/package.json",
+        )))
         .expect("the pinned Cordis package should parse directly");
 
     assert_eq!(package.name(), "cordis");
@@ -70,10 +74,14 @@ fn preserves_existing_cordis_and_dsh_declarations_without_interpreting_them() {
         .capture_extension("cordis")
         .capture_extension("dsh");
     let cordis = reader
-        .read(PackageSource::path(&fixture("cordis-package-manager-0.1.0.package.json")))
+        .read(PackageSource::path(&fixture(
+            "cordis-package-manager-0.1.0.package.json",
+        )))
         .expect("the pinned Cordis plugin should parse directly");
     let dsh = reader
-        .read(PackageSource::path(&fixture("dsh-ui-session-0.2.2-rc.1.package.json")))
+        .read(PackageSource::path(&fixture(
+            "dsh-ui-session-0.2.2-rc.1.package.json",
+        )))
         .expect("the pinned DSH plugin should parse directly");
 
     assert_eq!(
@@ -131,7 +139,9 @@ fn preserves_existing_cordis_and_dsh_declarations_without_interpreting_them() {
 fn normalizes_exports_without_choosing_runtime_conditions() {
     let reader = PackageReader::new();
     let string = reader
-        .read(PackageSource::bytes(br#"{"name":"plain","exports":"./index.js"}"#))
+        .read(PackageSource::bytes(
+            br#"{"name":"plain","exports":"./index.js"}"#,
+        ))
         .expect("string exports");
     let conditional = reader
         .read(PackageSource::bytes(br#"{"name":"conditions","exports":{"browser":"./browser.js","import":["./esm.js",null],"default":"./index.js"}}"#))

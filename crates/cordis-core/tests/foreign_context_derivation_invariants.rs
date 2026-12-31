@@ -55,8 +55,14 @@ fn service_realm_allocation_isolation_and_atomic_batch_mapping_invariants() {
     let cap = capture_foreign_context(&root).unwrap();
 
     // Default realm publications.
-    let _default_cache = cap.provide_typed(Arc::new(CacheSvc("default"))).unwrap().unwrap();
-    let _default_db = cap.provide_typed(Arc::new(DbSvc("default-db"))).unwrap().unwrap();
+    let _default_cache = cap
+        .provide_typed(Arc::new(CacheSvc("default")))
+        .unwrap()
+        .unwrap();
+    let _default_db = cap
+        .provide_typed(Arc::new(DbSvc("default-db")))
+        .unwrap()
+        .unwrap();
 
     // 1. with_isolated_service isolates only the named service.
     let isolated_cache = cap
@@ -87,7 +93,10 @@ fn service_realm_allocation_isolation_and_atomic_batch_mapping_invariants() {
             .0,
         "isolated"
     );
-    assert_eq!(cap.try_typed_service::<CacheSvc>().unwrap().unwrap().0, "default");
+    assert_eq!(
+        cap.try_typed_service::<CacheSvc>().unwrap().unwrap().0,
+        "default"
+    );
 
     // 2. new_service_realm allocates distinct realms; with_service_realms joins exact slots.
     let r1 = cap.enter().unwrap().new_service_realm();

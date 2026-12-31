@@ -888,6 +888,8 @@ mod tests {
     use crate::fiber::{Fiber, FiberHandle, FiberState};
     use crate::logger::{BufferExporter, Level};
     use crate::service::Service;
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_harness as harness;
     use std::future::Future;
     use std::sync::Arc;
     use std::task::{Context as TaskContext, Poll, Waker};
@@ -1009,7 +1011,7 @@ mod tests {
         fiber
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn a_convergence_winner_leaves_the_first_apply_to_the_initial_pass() {
         let ctx = Context::new();
         let root = ctx.root.clone();
@@ -1043,8 +1045,9 @@ mod tests {
             "the creation applied exactly once (LF-01's single transition)"
         );
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn a_first_apply_failure_is_the_creations_initial_apply_ending() {
         let ctx = Context::new();
         let root = ctx.root.clone();
@@ -1071,8 +1074,9 @@ mod tests {
         );
         assert!(!fiber.is_alive(), "the attempted fiber was torn down");
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn detached_convergence_invariant_panic_is_reported_and_remains_panicked() {
         let ctx = Context::new();
         let buffer = Arc::new(BufferExporter::new(8, Level::Debug).unwrap());
@@ -1141,8 +1145,9 @@ mod tests {
         // recover the corrupt protocol state.
         fiber.slot.abandon();
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn a_convergence_applies_a_never_applied_fiber_after_handoff() {
         let ctx = Context::new();
         let root = ctx.root.clone();
@@ -1163,6 +1168,7 @@ mod tests {
             "post-handoff convergence runs the first apply normally"
         );
         assert_eq!(fiber.state(), FiberState::Active);
+    }
     }
 
     #[test]
@@ -1209,7 +1215,7 @@ mod tests {
         assert!(!fiber.slot.has_committed_recheck());
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn target_neutral_idle_recheck_does_not_reapply_the_settled_target() {
         let ctx = Context::new();
         let root = ctx.root.clone();
@@ -1232,6 +1238,7 @@ mod tests {
             "same SemanticTarget rechecks must not trigger another apply"
         );
         assert!(!fiber.slot.has_committed_recheck());
+    }
     }
 
     #[test]
@@ -1265,7 +1272,7 @@ mod tests {
         fiber.slot.abandon();
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn ready_rechecks_after_an_old_wake_before_returning() {
         let ctx = Context::new();
         let fiber = fiber_requiring(&ctx, &[RetryWakeService::NAME]);
@@ -1318,8 +1325,9 @@ mod tests {
         assert!(!fiber.slot.has_committed_recheck());
         drop(publication);
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn cancelling_one_ready_waiter_does_not_block_another() {
         let ctx = Context::new();
         let fiber = fiber_requiring(&ctx, &[]);
@@ -1347,8 +1355,9 @@ mod tests {
             Poll::Ready(Ok(FiberState::Active))
         ));
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn cancelling_one_claim_waiter_does_not_consume_release_for_another() {
         let ctx = Context::new();
         let fiber = fiber_requiring(&ctx, &[]);
@@ -1373,6 +1382,7 @@ mod tests {
             "surviving claimant owns the released slot"
         );
         fiber.slot.abandon();
+    }
     }
 
     #[test]
@@ -1469,7 +1479,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn abandon_wakes_waiters() {
         let ctx = Context::new();
         let fiber = fiber_requiring(&ctx, &[]);
@@ -1484,8 +1494,9 @@ mod tests {
             .expect("every IDLE store owes a notify_waiters")
             .unwrap();
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn initial_spawn_pass_stays_pending_and_releases_when_services_missing() {
         let ctx = Context::new();
         let root = ctx.root.clone();
@@ -1504,8 +1515,9 @@ mod tests {
         // idle, or a spawn racing a provide would hang on the claim
         assert!(fiber.slot.is_idle());
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn initial_spawn_pass_on_an_invalidated_fiber_reports_interrupted() {
         let ctx = Context::new();
         let root = ctx.root.clone();
@@ -1529,6 +1541,7 @@ mod tests {
             0,
             "no resident attempted Fiber remains observable"
         );
+    }
     }
 
     #[test]

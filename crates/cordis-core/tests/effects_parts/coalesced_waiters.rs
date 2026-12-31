@@ -104,11 +104,11 @@ async fn run_coalesced_partial_cancel_table(cases: &[CoalescedPartialCancelCase]
         let (surviving_registered_tx, surviving_registered_rx) = tokio::sync::oneshot::channel();
         let surviving_cell = Arc::clone(&coalesced);
         let surviving_task = tokio::spawn(async move {
-            let fut = AssertUnwindSafe(
-                surviving_cell
-                    .start_or_observe(async { unreachable!("secondary observer never runs work") }),
-            )
-            .catch_unwind();
+            let fut =
+                AssertUnwindSafe(surviving_cell.start_or_observe(async {
+                    unreachable!("secondary observer never runs work")
+                }))
+                .catch_unwind();
             tokio::pin!(fut);
             let mut registered_tx = Some(surviving_registered_tx);
             std::future::poll_fn(|cx| {

@@ -1,6 +1,6 @@
-//! Ticket 09 integration tests: zero-edit tri-target compilation (`static`,
-//! native `stabby` `.so`, and `cordis:plugin@0.3.0` Wasm Component backend)
-//! plus automatic `rkyv` vs `CBOR`/`JSON` multi-codec negotiation.
+//! Zero-edit tri-target compilation (`static`, native `stabby` `.so`, and
+//! `cordis:plugin@0.4.0` Wasm Component backend) plus automatic `rkyv` vs
+//! `CBOR`/`JSON` multi-codec negotiation.
 #![allow(missing_docs)]
 
 use std::future::Future;
@@ -14,9 +14,8 @@ use cordis_plugin_sdk::entry::stabby_plugin_descriptor;
 use cordis_plugin_sdk::prelude::*;
 use cordis_plugin_sdk::{
     AbiBytes, BoxFuture, CodecMask, ConfigError, ContractFingerprint, CordisPluginEntry,
-    CordisService, PluginConfig, PluginError, PluginResult, PortableTransport,
-    WasmGuestPlugin, WireCodec, cordis_data, cordis_plugin, cordis_service, decode_portable,
-    encode_portable,
+    CordisService, PluginConfig, PluginError, PluginResult, PortableTransport, WasmGuestPlugin,
+    WireCodec, cordis_data, cordis_plugin, cordis_service, decode_portable, encode_portable,
 };
 use parking_lot::Mutex;
 
@@ -93,16 +92,14 @@ impl PluginConfig for ProviderCfg {
 }
 
 // Single unmodified plugin source usable as static `Plugin`, native `stabby`
-// `cdylib` (`stabby_plugin_entry`), and `WasmGuestPlugin` (`cordis:plugin@0.3.0`).
+// `cdylib` (`stabby_plugin_entry`), and `WasmGuestPlugin` (`cordis:plugin@0.4.0`).
 #[cordis_plugin(name = "dual.provider")]
 async fn dual_provider(ctx: Context, cfg: ProviderCfg) -> PluginResult {
     let _ = ctx.provide(DualCalcService::new(DualCalcImpl { factor: cfg.factor }))?;
     let factor = cfg.factor;
     let _ = ctx.on_with::<DualPingEvent, _>(
         responder_sync(move |_ctx: CoreContext, payload: String| {
-            Ok::<Option<String>, std::convert::Infallible>(Some(format!(
-                "pong:{factor}:{payload}"
-            )))
+            Ok::<Option<String>, std::convert::Infallible>(Some(format!("pong:{factor}:{payload}")))
         }),
         ListenerOptions::default().global(),
     )?;
@@ -152,7 +149,7 @@ impl PortableTransport for NegotiatedPortableTransport {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unmodified_plugin_exposes_static_stabby_and_wasm_component_backends() {
-    // 1. Fixed WIT world descriptor (`cordis:plugin@0.3.0`) — zero hand-written `.wit`
+    // 1. Fixed WIT world descriptor (`cordis:plugin@0.4.0`) — zero hand-written `.wit`
     let wasm_guest = WasmGuestPlugin::<dual_provider>::new();
     let desc = wasm_guest.descriptor();
     assert_eq!(desc.id, "dual.provider");
@@ -167,11 +164,16 @@ async fn unmodified_plugin_exposes_static_stabby_and_wasm_component_backends() {
         ]
     );
     assert!(desc.inject.is_empty());
+    assert!(desc.permissions_json.is_none());
+    assert!(desc.locales.is_none());
 
     // 2. Native `stabby` cdylib descriptor & entry table come from the exact same plugin
     let stabby_desc = stabby_plugin_descriptor::<dual_provider>();
     assert_eq!(stabby_desc.name.as_str(), "dual.provider");
-    assert_eq!(stabby_desc.version.as_str(), <dual_provider as CordisPluginEntry>::VERSION);
+    assert_eq!(
+        stabby_desc.version.as_str(),
+        <dual_provider as CordisPluginEntry>::VERSION
+    );
 
     // 3. Static `cordis_core::Plugin` works identically
     let root = CoreContext::new();
@@ -207,20 +209,31 @@ async fn rust_wasm_negotiates_rkyv_while_non_rust_peer_negotiates_cbor_and_json(
     let provider = DualCalcService::new(DualCalcImpl { factor: 3 });
 
     let rust_mask = CodecMask::ALL;
-    let rust_preferred = [WireCodec::Rkyv, WireCodec::Postcard, WireCodec::Cbor, WireCodec::Json];
+    let rust_preferred = [
+        WireCodec::Rkyv,
+        WireCodec::Postcard,
+        WireCodec::Cbor,
+        WireCodec::Json,
+    ];
     let polyglot_preferred = [WireCodec::Cbor, WireCodec::Json];
     let json_only_preferred = [WireCodec::Json];
 
     // Rust Wasm Component <-> Rust Host negotiates `WireCodec::Rkyv`
-    let rust_codec = rust_mask.negotiate(&rust_preferred).expect("rkyv negotiated");
+    let rust_codec = rust_mask
+        .negotiate(&rust_preferred)
+        .expect("rkyv negotiated");
     assert_eq!(rust_codec, WireCodec::Rkyv);
 
     // Rust Wasm Component <-> Non-Rust peer (Go/C/TS) negotiates `WireCodec::Cbor`
-    let cbor_codec = rust_mask.negotiate(&polyglot_preferred).expect("cbor negotiated");
+    let cbor_codec = rust_mask
+        .negotiate(&polyglot_preferred)
+        .expect("cbor negotiated");
     assert_eq!(cbor_codec, WireCodec::Cbor);
 
     // Rust Wasm Component <-> JSON-only peer negotiates `WireCodec::Json`
-    let json_codec = rust_mask.negotiate(&json_only_preferred).expect("json negotiated");
+    let json_codec = rust_mask
+        .negotiate(&json_only_preferred)
+        .expect("json negotiated");
     assert_eq!(json_codec, WireCodec::Json);
 
     for codec in [rust_codec, cbor_codec, json_codec] {
@@ -259,8 +272,8 @@ async fn rust_wasm_negotiates_rkyv_while_non_rust_peer_negotiates_cbor_and_json(
 
         // Verify wire bytes match the negotiated codec format
         let wire = last_wire.lock().clone();
-        let (decoded,): (DualRequest,) =
-            decode_portable(codec, &AbiBytes::from_slice(&wire)).expect("wire decode matches codec");
+        let (decoded,): (DualRequest,) = decode_portable(codec, &AbiBytes::from_slice(&wire))
+            .expect("wire decode matches codec");
         assert_eq!(decoded.tenant, "wasm");
         if codec == WireCodec::Json {
             let text = std::str::from_utf8(&wire).expect("json wire is utf-8");
@@ -274,7 +287,8 @@ async fn wasm_guest_activation_preserves_pending_convergence_events_and_service_
     // Verify config validation rejects invalid CBOR/JSON configs before activation
     let bad_cbor = encode_portable(WireCodec::Cbor, &ProviderCfg { factor: 0 }).expect("cbor");
     let decoded_bad: ProviderCfg = decode_portable(WireCodec::Cbor, &bad_cbor).unwrap();
-    let err = <dual_provider as CordisPluginEntry>::prepare(decoded_bad).expect_err("invalid config must fail");
+    let err = <dual_provider as CordisPluginEntry>::prepare(decoded_bad)
+        .expect_err("invalid config must fail");
     assert!(err.to_string().contains("factor must be positive"));
 
     // Verify ServiceRealm isolation across two isolated realms activated via

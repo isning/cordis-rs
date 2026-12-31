@@ -93,8 +93,6 @@ impl WebReadiness {
                     result = load.wait_occurrence_state(id, fiber, FiberState::Active) => result,
                 };
                 observed.with_context(|| format!("Web row {name} changed occurrence"))??;
-                // A publication records an observed transition. Current state
-                // can already have moved on before the waiting task resumes.
             }
         }
         ready.verify(load, ids)?;
@@ -141,8 +139,6 @@ impl WebReadiness {
 pub(super) const STARTUP_TIMEOUT: Duration = Duration::from_secs(40);
 pub(super) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
-// Guest effects may still need live Contexts. Complete that drain under Core's
-// graph disposal transaction, then release the managed roster even on failure.
 async fn dispose_composition(
     root: &Context,
     managed: Option<&ManagedLoad>,
@@ -218,8 +214,6 @@ async fn load_profile_environment(
     terminate: &mut tokio::signal::unix::Signal,
     interrupt: &mut tokio::signal::unix::Signal,
 ) -> Result<ProfileInputs> {
-    // Use the pinned CLI's configuration-only initialization. Plugin activation
-    // and ownership remain in Core, and the official profile stays in DSH_HOME.
     let node = env::var_os("CORDIS_T067_NODE").unwrap_or_else(|| "node".into());
     let mut command = tokio::process::Command::new(node);
     command
@@ -352,7 +346,7 @@ async fn start(
         root,
         executor,
         "environment/loader-catalog",
-        V8GuestConfig::managed_loader_catalog_provider_with_builtins(
+        V8GuestConfig::managed_loader_catalog_provider(
             domain.clone(),
             entries,
             environment,
@@ -381,11 +375,11 @@ async fn start(
     .await?;
     phase("activate-environment");
     executor
-        .call_service_json_with_args(&loader, "loader", "activateEnvironment", vec![json!(true)])
+        .call_service_json(&loader, "loader", "activateEnvironment", vec![json!(true)])
         .await?;
     let disabled: BTreeMap<String, bool> = serde_json::from_value(
         executor
-            .call_service_json(&loader, "loader", "effectiveDisabled")
+            .call_service_json(&loader, "loader", "effectiveDisabled", Vec::new())
             .await?,
     )?;
     let (plan, catalog, ids) = composition.into_managed_plan(&disabled)?;
@@ -404,7 +398,7 @@ async fn start(
     phase("settle-composition");
     bridge.bind(load.clone(), catalog, ids.clone());
     executor
-        .call_service_json(&loader, "loader", "awaitComposition")
+        .call_service_json(&loader, "loader", "awaitComposition", Vec::new())
         .await?;
     phase("mount-profile");
     web.mount = Some(
@@ -426,13 +420,13 @@ async fn start(
         .await?,
     );
     executor
-        .call_service_json(&loader, "loader", "awaitComposition")
+        .call_service_json(&loader, "loader", "awaitComposition", Vec::new())
         .await?;
 
     let web_readiness = WebReadiness::wait(load, &ids).await?;
     phase("read-web-origin");
     let origin = executor
-        .call_service_json(&loader, "webServer", "getOrigin")
+        .call_service_json(&loader, "webServer", "getOrigin", Vec::new())
         .await?;
     let origin = ModuleSpecifier::parse(origin.as_str().context("Web origin")?)?;
     ensure!(
@@ -443,7 +437,7 @@ async fn start(
     );
     phase("create-launch-url");
     let launch = executor
-        .call_service_json_with_args(
+        .call_service_json(
             &loader,
             "connection",
             "authenticatedUrl",
@@ -453,7 +447,7 @@ async fn start(
     let launch = launch.as_str().context("authenticated Web URL")?.to_owned();
     phase("await-bootstrap-include");
     executor
-        .call_service_json(&loader, "loader", "awaitBootstrapInclude")
+        .call_service_json(&loader, "loader", "awaitBootstrapInclude", Vec::new())
         .await?;
     web_readiness.verify(load, &ids)?;
     if !capture_receipt {
@@ -482,7 +476,13 @@ async fn start(
         let path = declaration["runtime"]["modulePath"]
             .as_str()
             .context("built entry path")?;
-        let digest = Sha256::digest(fs::read(upstream.join(path))?);
+        let mut entry_file = cordis_bundle::safe_fs::open_regular_file(
+            &upstream.join(path),
+            cordis_bundle::safe_fs::SymlinkPolicy::Follow,
+        )?;
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut entry_file, &mut hasher)?;
+        let digest = hasher.finalize();
         let mut row = json!({"declaration": declaration, "builtEntrySha256": format!("{digest:x}"), "state": state});
         if declaration["enablement"] == "conditional" {
             row["condition"] = json!(!disabled);
@@ -495,6 +495,7 @@ async fn start(
     ))
 }
 
+#[cfg(any(feature = "v8", all(feature = "bun-catalog", target_os = "linux")))]
 pub async fn run() -> Result<()> {
     #[cfg(all(not(feature = "v8"), feature = "bun-catalog", target_os = "linux"))]
     {
@@ -504,6 +505,15 @@ pub async fn run() -> Result<()> {
     {
         run_v8().await
     }
+}
+
+#[cfg(feature = "v8")]
+fn should_drain_agent_loop<T: PartialEq>(
+    id: &T,
+    agent_loop: &T,
+    state: Option<FiberState>,
+) -> bool {
+    id == agent_loop && state == Some(FiberState::Active)
 }
 
 #[cfg(feature = "v8")]
@@ -569,8 +579,6 @@ async fn run_v8() -> Result<()> {
         Err(error) => Err(error),
     };
     let cleanup = async {
-        // Stop ingress and let the agent factory drain its owned transactions
-        // while the Session, persistence and projection providers are live.
         let mut failures = Vec::new();
         if let Some(load) = &managed {
             for (stage, id) in [
@@ -578,10 +586,14 @@ async fn run_v8() -> Result<()> {
                 ("Agent Loop", &load.agent_loop),
             ] {
                 if let Some(entry) = load.managed.entry(id) {
-                    if id == &load.agent_loop
-                        && entry.state() == Some(FiberState::Active)
+                    if should_drain_agent_loop(id, &load.agent_loop, entry.state())
                         && let Err(error) = executor
-                            .call_service_json(&load.loader, "loader", "drainDshAgentLoop")
+                            .call_service_json(
+                                &load.loader,
+                                "loader",
+                                "drainDshAgentLoop",
+                                Vec::new(),
+                            )
                             .await
                     {
                         failures.push(format!("Agent Loop drain: {error}"));
@@ -671,7 +683,6 @@ async fn run_v8() -> Result<()> {
         Err(_) => {
             executor.abort_foreground_execution();
             let Ok(result) = timeout(Duration::from_secs(5), cleanup.as_mut()).await else {
-                // The executor's destructor joins its thread synchronously.
                 eprintln!("DSH shutdown timed out and V8 did not finish retiring");
                 std::process::exit(1);
             };
@@ -690,4 +701,48 @@ async fn run_v8() -> Result<()> {
         serde_json::to_writer(&mut file, &receipt)?;
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "v8"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_rejects_missing_profile_context_directory() {
+        let domain = V8CompatibilityDomainId::new("dsh/foreground-start-check").unwrap();
+        let executor = Arc::new(
+            V8ActorExecutor::start_compatibility_domain(
+                domain.clone(),
+                cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+            )
+            .unwrap(),
+        );
+        let root = Context::new();
+        let spec = ModuleSpecifier::parse("file:///nonexistent/package.json").unwrap();
+        let mut managed = None;
+        let env_map: Map<String, Value> =
+            serde_json::from_value(json!({ "profileContext": {} })).unwrap();
+        let result = futures::executor::block_on(start(
+            Path::new("/nonexistent"),
+            (spec, env_map, Vec::new()),
+            &root,
+            domain,
+            &executor,
+            &mut managed,
+            false,
+        ));
+        drop(executor);
+        assert!(result.is_err());
+        assert!(should_drain_agent_loop(
+            &"agent-loop",
+            &"agent-loop",
+            Some(FiberState::Active)
+        ));
+        assert!(!should_drain_agent_loop(
+            &"listener",
+            &"agent-loop",
+            Some(FiberState::Active)
+        ));
+        assert!(!should_drain_agent_loop(&"agent-loop", &"agent-loop", None));
+    }
 }

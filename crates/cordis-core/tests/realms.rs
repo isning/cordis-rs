@@ -469,7 +469,6 @@ async fn clone_preserves_fiber_realm_scope_and_intercept_exactly() {
     );
 }
 
-
 #[test]
 fn realm_batch_validation_perturbation_table_and_effective_realm_queries_hold() {
     #[derive(Clone, Copy)]
@@ -500,7 +499,10 @@ fn realm_batch_validation_perturbation_table_and_effective_realm_queries_hold() 
         },
         RealmBatchValidationCase {
             label: "duplicate_precedes_foreign_when_foreign_is_first_row",
-            rows: &[("svc.dup", RowRealm::Foreign), ("svc.dup", RowRealm::LocalA)],
+            rows: &[
+                ("svc.dup", RowRealm::Foreign),
+                ("svc.dup", RowRealm::LocalA),
+            ],
             expected: ExpectedBatchOutcome::Duplicate("svc.dup"),
         },
         RealmBatchValidationCase {

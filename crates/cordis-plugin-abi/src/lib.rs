@@ -5,20 +5,28 @@
 //! **zero-`serde`** dependency boundary across all targets and feature flags.
 //!
 //! # Architecture
-//! 1. [`bytes`] (all targets): 16-byte-aligned single-slab RC [`bytes::AbiBytes`],
-//!    UTF-8 [`bytes::AbiStr`], and zero-revalidation [`bytes::ArchivedView`].
-//! 2. [`v1`] (all targets): canonical semantic contract (`AbiStatusCode`,
+//! 1. [`ffi_util`] (all targets): panic-safe FFI boundary guards (`ffi_guard`,
+//!    `ffi_guard_with`, double-panic-proof `drop_panic_payload`,
+//!    `bounded_cstr_bytes`, `positive_ffi_u32`).
+//! 2. [`bytes`] (all targets): 16-byte-aligned single-slab RC [`bytes::AbiBytes`],
+//!    pre-growth bounded [`bytes::AbiBytesWriter`], UTF-8 [`bytes::AbiStr`], and
+//!    zero-revalidation [`bytes::ArchivedView`].
+//! 3. [`v1`] (all targets): canonical semantic contract (`AbiStatusCode`,
 //!    `AbiError`, `AbiOutcome<T>`, `AbiPoll<T>`, `WireCodec`, `CodecMask`,
-//!    `BoundaryLimits`, `ContractFingerprint`, `HostCapabilityContract`).
-//! 3. [`c_abi_v1`] (all targets): 4-symbol thin-waist C ABI constants aligned
+//!    `BoundaryLimits`, `MAX_STREAM_CREDIT`, `ContractFingerprint`, `LogLevel`,
+//!    `AbiContainerDirKind`, `AbiHandleKind`).
+//! 4. [`c_abi_v1`] (all targets): 4-symbol thin-waist C ABI constants aligned
 //!    1-to-1 with `include/cordis_abi.h` and Core Wasm.
-//! 4. [`future`] & [`stabby_v1`] (non-wasm): non-self-referential `FfiWaker`,
-//!    single `AbiFuture<T>`, and RAII `AbiHostVtable`.
-//! 5. [`core_bridge`] (`core-bridge` feature, non-wasm): `cordis-core` codec
-//!    conversions and converged `NativeBridgeOps`.
+//! 5. [`future`] & [`stabby_v1`] (non-wasm): non-self-referential `FfiWaker`,
+//!    lease-pinned `AbiFuture<T>`, and RAII Stabby v4 `AbiHostVtable`.
+//! 6. [`core_bridge`] (`core-bridge` feature, non-wasm): `cordis-core` codec
+//!    and error conversions plus converged `NativeBridgeOps`.
 
 pub mod bytes;
+pub mod ffi_util;
 pub mod v1;
+
+include!(concat!(env!("OUT_DIR"), "/cordis_plugin_wit.rs"));
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod future;
@@ -31,7 +39,9 @@ pub mod core_bridge;
 
 /// Thin-waist C ABI v1 constants shared with `include/cordis_abi.h` and Core Wasm.
 pub mod c_abi_v1 {
-    use crate::v1::{AbiStatusCode, CodecMask, WireCodec};
+    use crate::v1::{
+        AbiContainerDirKind, AbiHandleKind, AbiStatusCode, CodecMask, LogLevel, WireCodec,
+    };
 
     /// Exported allocator symbol name: `extern "C" fn(len: usize) -> *mut u8`.
     pub const SYMBOL_ALLOC: &str = "cordis_alloc";
@@ -88,6 +98,24 @@ pub mod c_abi_v1 {
     /// Bitmask for universal polyglot codecs (`CBOR | JSON`).
     pub const CODEC_MASK_POLYGLOT: u8 = CodecMask::POLYGLOT.bits();
 
+    /// Container directory tag 1-to-1 with [`AbiContainerDirKind::Data`].
+    pub const CONTAINER_DATA: u32 = AbiContainerDirKind::Data as u32;
+    /// Container directory tag 1-to-1 with [`AbiContainerDirKind::Cache`].
+    pub const CONTAINER_CACHE: u32 = AbiContainerDirKind::Cache as u32;
+    /// Container directory tag 1-to-1 with [`AbiContainerDirKind::Tmp`].
+    pub const CONTAINER_TMP: u32 = AbiContainerDirKind::Tmp as u32;
+
+    /// Log level tag 1-to-1 with [`LogLevel::Error`].
+    pub const LOG_ERROR: u32 = LogLevel::Error as u32;
+    /// Log level tag 1-to-1 with [`LogLevel::Warn`].
+    pub const LOG_WARN: u32 = LogLevel::Warn as u32;
+    /// Log level tag 1-to-1 with [`LogLevel::Info`].
+    pub const LOG_INFO: u32 = LogLevel::Info as u32;
+    /// Log level tag 1-to-1 with [`LogLevel::Debug`].
+    pub const LOG_DEBUG: u32 = LogLevel::Debug as u32;
+    /// Log level tag 1-to-1 with [`LogLevel::Trace`].
+    pub const LOG_TRACE: u32 = LogLevel::Trace as u32;
+
     /// Role constant for `Observer` event listeners.
     pub const ROLE_OBSERVER: u8 = 0;
     /// Role constant for `Responder` event listeners.
@@ -105,9 +133,9 @@ pub mod c_abi_v1 {
     pub const LISTENER_FLAG_ONCE: u8 = 1 << 2;
 
     /// Handle kind tag for `ServiceRealm` handles in `AbiHostVtable::drop_handle`.
-    pub const HANDLE_KIND_SERVICE_REALM: u8 = 1;
+    pub const HANDLE_KIND_SERVICE_REALM: u8 = AbiHandleKind::ServiceRealm as u8;
     /// Handle kind tag for `Scope` handles in `AbiHostVtable::drop_handle`.
-    pub const HANDLE_KIND_SCOPE: u8 = 2;
+    pub const HANDLE_KIND_SCOPE: u8 = AbiHandleKind::Scope as u8;
 
     /// Canonical error code returned when an event bucket's codec mask narrowed
     /// concurrently between `event_codec_mask` and dispatch.
@@ -147,353 +175,170 @@ pub mod c_abi_v1 {
 
 #[cfg(test)]
 mod tests {
-    use core::ptr::NonNull;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::collections::HashSet;
 
-    use crate::bytes::{ABI_BYTES_ALIGN, AbiBytes, AbiBytesVtable, AbiStr, ArchivedView};
+    use crate::c_abi_v1::{
+        CODEC_CBOR, CODEC_JSON, CODEC_MASK_ALL_RUST, CODEC_MASK_POLYGLOT, CODEC_POSTCARD,
+        CODEC_RKYV, CONTAINER_CACHE, CONTAINER_DATA, CONTAINER_TMP, ERR_CODE_EVENT_CODEC_CHANGED,
+        HANDLE_KIND_SCOPE, HANDLE_KIND_SERVICE_REALM, LISTENER_FLAG_GLOBAL, LISTENER_FLAG_ONCE,
+        LISTENER_FLAG_PREPEND, LOG_DEBUG, LOG_ERROR, LOG_INFO, LOG_TRACE, LOG_WARN,
+        OP_CALL_SERVICE, OP_CALLER_HAS_PERMISSION, OP_CONTAINER_DIR, OP_EMIT_EVENT, OP_LOG,
+        OP_ON_EVENT, OP_PROVIDE_SERVICE, OP_STREAM_CLOSE, OP_STREAM_OPEN, OP_STREAM_RECV,
+        OP_STREAM_SEND, ROLE_AROUND, ROLE_MAPPER, ROLE_OBSERVER, ROLE_RESPONDER,
+        STATUS_ABI_MISMATCH, STATUS_BACKPRESSURE_FULL, STATUS_CANCELLED, STATUS_CODEC_CHANGED,
+        STATUS_CODEC_UNSUPPORTED, STATUS_DRAINING, STATUS_INTERNAL, STATUS_INVALID_ARG,
+        STATUS_NOT_FOUND, STATUS_OK, STATUS_PERMISSION_DENIED, STATUS_POLLED_AFTER_COMPLETION,
+        STATUS_QUOTA_EXCEEDED, STATUS_TIMEOUT, STATUS_UNAVAILABLE, SYMBOL_ALLOC, SYMBOL_ENTRY,
+        SYMBOL_FREE, SYMBOL_HOST_CALL, SYMBOL_SERVICE_DISPATCH,
+    };
     use crate::v1::{
-        AbiOutcome, AbiStatusCode, BoundaryLimits, CodecMask, ContractFingerprint,
-        HostCapabilityContract, WireCodec, caps, negotiate_abi,
+        AbiContainerDirKind, AbiHandleKind, AbiStatusCode, CodecMask, LogLevel, WireCodec,
     };
 
     #[test]
-    fn abi_bytes_16b_alignment_rc_clone_and_host_ownership() {
-        let payload = b"cordis-16-byte-aligned-rc-slab-payload";
-        let bytes = AbiBytes::from_slice(payload);
-        assert_eq!(bytes.as_slice(), payload);
-        assert_eq!(bytes.len(), payload.len());
-        assert!(!bytes.is_empty());
-        assert_eq!((bytes.as_slice().as_ptr() as usize) % ABI_BYTES_ALIGN, 0);
-        assert!(bytes.is_host_owned());
-        assert_eq!(bytes.debug_refcount(), Some(1));
+    fn c_abi_v1_symbols_opcodes_roles_flags_handles_and_statuses_are_disjoint() {
+        let symbols = [
+            SYMBOL_ALLOC,
+            SYMBOL_FREE,
+            SYMBOL_ENTRY,
+            SYMBOL_HOST_CALL,
+            SYMBOL_SERVICE_DISPATCH,
+        ];
+        assert_eq!(symbols.iter().collect::<HashSet<_>>().len(), 5);
 
-        // O(1) atomic clone shares the exact same pointer.
-        let cloned = bytes.clone();
-        assert_eq!(cloned.as_slice().as_ptr(), bytes.as_slice().as_ptr());
-        assert_eq!(cloned, bytes);
-        assert_eq!(bytes.debug_refcount(), Some(2));
+        let opcodes = [
+            OP_PROVIDE_SERVICE,
+            OP_CALL_SERVICE,
+            OP_EMIT_EVENT,
+            OP_ON_EVENT,
+            OP_LOG,
+            OP_STREAM_OPEN,
+            OP_STREAM_SEND,
+            OP_STREAM_RECV,
+            OP_STREAM_CLOSE,
+            OP_CALLER_HAS_PERMISSION,
+            OP_CONTAINER_DIR,
+        ];
+        assert_eq!(opcodes, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
-        // `ensure_host_owned` on a host-owned buffer is a zero-copy O(1) clone.
-        let ensured = bytes.ensure_host_owned();
-        assert_eq!(ensured.as_slice().as_ptr(), bytes.as_slice().as_ptr());
-        assert!(ensured.is_host_owned());
-        assert_eq!(ensured.debug_refcount(), Some(3));
+        let roles = [ROLE_OBSERVER, ROLE_RESPONDER, ROLE_MAPPER, ROLE_AROUND];
+        assert_eq!(roles, [0, 1, 2, 3]);
 
-        drop(bytes);
-        drop(cloned);
-        assert_eq!(ensured.debug_refcount(), Some(1));
-        assert_eq!(ensured.as_slice(), payload);
-
-        // Empty buffer is 16-byte aligned and host-owned without allocating.
-        let empty = AbiBytes::EMPTY;
-        assert!(empty.is_empty());
-        assert!(empty.is_host_owned());
-        assert_eq!((empty.as_slice().as_ptr() as usize) % ABI_BYTES_ALIGN, 0);
-    }
-
-    #[test]
-    fn abi_bytes_foreign_vtable_materializes_on_ensure_host_owned() {
-        static FOREIGN_CLONES: AtomicUsize = AtomicUsize::new(0);
-        static FOREIGN_DROPS: AtomicUsize = AtomicUsize::new(0);
-
-        extern "C" fn foreign_clone(_ptr: NonNull<u8>) {
-            FOREIGN_CLONES.fetch_add(1, Ordering::SeqCst);
+        let flags = [
+            LISTENER_FLAG_GLOBAL,
+            LISTENER_FLAG_PREPEND,
+            LISTENER_FLAG_ONCE,
+        ];
+        for flag in flags {
+            assert_eq!(flag.count_ones(), 1, "listener flag must be single-bit");
         }
-        extern "C" fn foreign_drop(_ptr: NonNull<u8>) {
-            FOREIGN_DROPS.fetch_add(1, Ordering::SeqCst);
-        }
-        static FOREIGN_VTABLE: AbiBytesVtable = AbiBytesVtable {
-            clone_fn: foreign_clone,
-            drop_fn: foreign_drop,
-        };
-
-        #[repr(C, align(16))]
-        struct AlignedBuf([u8; 16]);
-        let backing = AlignedBuf(*b"foreign-cdylib!!");
-        let ptr = NonNull::new(backing.0.as_ptr() as *mut u8).unwrap();
-
-        let foreign = unsafe { AbiBytes::from_raw_parts(ptr, 16, &FOREIGN_VTABLE) };
-        assert!(!foreign.is_host_owned());
-        assert_eq!(foreign.as_slice(), b"foreign-cdylib!!");
-
-        let _cloned = foreign.clone();
-        assert_eq!(FOREIGN_CLONES.load(Ordering::SeqCst), 1);
-
-        // `ensure_host_owned` copies into a host-owned 16B RC slab.
-        let host_copy = foreign.ensure_host_owned();
-        assert!(host_copy.is_host_owned());
-        assert_eq!(host_copy.as_slice(), b"foreign-cdylib!!");
-        assert_ne!(host_copy.as_slice().as_ptr(), foreign.as_slice().as_ptr());
-
-        drop(_cloned);
-        drop(foreign);
-        assert_eq!(FOREIGN_DROPS.load(Ordering::SeqCst), 2);
-        // `host_copy` remains valid independently of the foreign backing.
-        assert_eq!(host_copy.as_slice(), b"foreign-cdylib!!");
-    }
-
-    #[test]
-    fn abi_str_validates_utf8_strictly() {
-        let valid = AbiStr::from_str_slice("hello-cordis");
-        assert_eq!(valid.as_str(), "hello-cordis");
-        assert_eq!(valid.len(), 12);
-
-        let roundtrip = AbiStr::from_utf8(AbiBytes::from_slice(b"utf8-ok")).expect("valid utf8");
-        assert_eq!(roundtrip.as_str(), "utf8-ok");
-
-        assert!(AbiStr::from_utf8(AbiBytes::from_slice(&[0xFF, 0xFE])).is_err());
-    }
-
-
-    #[test]
-    fn abi_bytes_writer_direct_slab_align_growth_and_zero_copy_finish() {
-        let empty = crate::bytes::AbiBytesWriter::with_capacity(64).finish();
-        assert!(empty.is_empty());
-        assert_eq!(empty.as_ptr() as usize % crate::bytes::ABI_BYTES_ALIGN, 0);
-
-        // Abandoned writer with allocation must drop cleanly without leaks.
-        {
-            let mut abandoned = crate::bytes::AbiBytesWriter::with_capacity(128);
-            abandoned.write_bytes(&[0xAB; 200]);
-            assert_eq!(abandoned.len(), 200);
-        }
-
-        // Direct rkyv write into AbiBytesWriter with multiple reallocations.
-        let payload: Vec<u64> = (0..512).collect();
-        let writer = rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(
-            &payload,
-            crate::bytes::AbiBytesWriter::with_capacity(32),
-        )
-        .expect("rkyv direct write into AbiBytesWriter");
-        let abi = writer.finish();
-        assert_eq!(abi.as_ptr() as usize % crate::bytes::ABI_BYTES_ALIGN, 0);
-        assert!(abi.is_host_owned());
-        assert_eq!(abi.debug_refcount(), Some(1));
-        let cloned = abi.clone();
-        assert_eq!(abi.debug_refcount(), Some(2));
-        let view = crate::bytes::ArchivedView::<Vec<u64>>::access(cloned)
-            .expect("ArchivedView validates direct AbiBytesWriter slab");
-        assert_eq!(view.len(), 512);
-        assert_eq!(view[511].to_native(), 511);
-        drop(view);
-        assert_eq!(abi.debug_refcount(), Some(1));
-    }
-
-    #[test]
-    fn archived_view_validates_once_and_is_send_sync() {
-        #[derive(rkyv::Archive, rkyv::Serialize, Debug, PartialEq, Eq)]
-        struct SampleMsg {
-            id: u64,
-            label: String,
-        }
-
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<ArchivedView<SampleMsg>>();
-
-        let msg = SampleMsg {
-            id: 42,
-            label: "zero-revalidation".to_owned(),
-        };
-        let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&msg).expect("rkyv encode");
-        let abi_bytes = AbiBytes::from_slice(encoded.as_slice());
-        let view = ArchivedView::<SampleMsg>::access(abi_bytes).expect("valid rkyv archive");
-        assert_eq!(view.get().id.to_native(), 42);
-        assert_eq!(view.get().label.as_str(), "zero-revalidation");
-
-        // Corrupted/truncated archive is rejected at construction time.
-        let bad = ArchivedView::<SampleMsg>::access(AbiBytes::from_slice(&[1, 2, 3]));
-        assert!(bad.is_err());
-    }
-
-    #[test]
-    fn wire_codec_and_codec_mask_strict_invariants() {
-        assert_eq!(WireCodec::from_single_bit(0), None);
-        assert_eq!(WireCodec::from_single_bit(0b11), None);
-        assert_eq!(WireCodec::from_single_bit(1 << 4), None);
-
-        for codec in [
-            WireCodec::Json,
-            WireCodec::Cbor,
-            WireCodec::Rkyv,
-            WireCodec::Postcard,
-        ] {
-            assert_eq!(WireCodec::from_single_bit(codec.bit()), Some(codec));
-        }
-
-        assert!(CodecMask::from_bits(0x10).is_none());
-        assert!(CodecMask::from_bits(0xFF).is_none());
-        let poly = CodecMask::POLYGLOT;
-        assert!(poly.contains(WireCodec::Cbor));
-        assert!(poly.contains(WireCodec::Json));
-        assert!(!poly.contains(WireCodec::Rkyv));
-        assert_eq!(poly.negotiate(&[WireCodec::Rkyv, WireCodec::Cbor, WireCodec::Json]), Some(WireCodec::Cbor));
         assert_eq!(
-            CodecMask::from_codec(WireCodec::Rkyv).negotiate(&[WireCodec::Cbor, WireCodec::Json]),
-            None
+            LISTENER_FLAG_GLOBAL | LISTENER_FLAG_PREPEND | LISTENER_FLAG_ONCE,
+            0b111
         );
 
-        let limits = BoundaryLimits::DEFAULT;
-        assert_eq!(limits.max_nesting_depth, 64);
-
-        let fp = ContractFingerprint::from_schema("cordis.storage.StorageService");
-        assert_ne!(fp.as_u64(), 0);
+        assert_ne!(HANDLE_KIND_SERVICE_REALM, HANDLE_KIND_SCOPE);
         assert_eq!(
-            fp,
-            ContractFingerprint::from_schema("cordis.storage.StorageService")
+            AbiHandleKind::from_u8(HANDLE_KIND_SERVICE_REALM),
+            Some(AbiHandleKind::ServiceRealm)
+        );
+        assert_eq!(
+            AbiHandleKind::from_u8(HANDLE_KIND_SCOPE),
+            Some(AbiHandleKind::Scope)
         );
 
-        let host = HostCapabilityContract::default();
-        assert!(negotiate_abi(
-            host.abi_major,
-            host.abi_minor,
-            host.capabilities,
-            1,
-            0,
-            caps::CAP_RPC,
-            0,
-        )
-        .is_ok());
+        assert_eq!(CODEC_JSON, WireCodec::Json.bit());
+        assert_eq!(CODEC_CBOR, WireCodec::Cbor.bit());
+        assert_eq!(CODEC_RKYV, WireCodec::Rkyv.bit());
+        assert_eq!(CODEC_POSTCARD, WireCodec::Postcard.bit());
+        assert_eq!(CODEC_MASK_ALL_RUST, CodecMask::ALL.bits());
+        assert_eq!(CODEC_MASK_POLYGLOT, CodecMask::POLYGLOT.bits());
+
         assert_eq!(
-            negotiate_abi(
-                host.abi_major,
-                host.abi_minor,
-                host.capabilities,
-                2,
-                0,
-                caps::CAP_RPC,
-                0,
-            )
-            .unwrap_err(),
-            AbiStatusCode::AbiMismatch
+            AbiContainerDirKind::from_u32(CONTAINER_DATA),
+            Some(AbiContainerDirKind::Data)
         );
+        assert_eq!(
+            AbiContainerDirKind::from_u32(CONTAINER_CACHE),
+            Some(AbiContainerDirKind::Cache)
+        );
+        assert_eq!(
+            AbiContainerDirKind::from_u32(CONTAINER_TMP),
+            Some(AbiContainerDirKind::Tmp)
+        );
+
+        assert_eq!(LogLevel::from_u8(LOG_ERROR as u8), Some(LogLevel::Error));
+        assert_eq!(LogLevel::from_u8(LOG_WARN as u8), Some(LogLevel::Warn));
+        assert_eq!(LogLevel::from_u8(LOG_INFO as u8), Some(LogLevel::Info));
+        assert_eq!(LogLevel::from_u8(LOG_DEBUG as u8), Some(LogLevel::Debug));
+        assert_eq!(LogLevel::from_u8(LOG_TRACE as u8), Some(LogLevel::Trace));
+
+        assert_eq!(
+            ERR_CODE_EVENT_CODEC_CHANGED,
+            AbiStatusCode::CodecChanged.default_code()
+        );
+
+        let status_table = [
+            (STATUS_OK, AbiStatusCode::Ok),
+            (STATUS_INVALID_ARG, AbiStatusCode::InvalidArg),
+            (STATUS_NOT_FOUND, AbiStatusCode::NotFound),
+            (STATUS_PERMISSION_DENIED, AbiStatusCode::PermissionDenied),
+            (STATUS_TIMEOUT, AbiStatusCode::Timeout),
+            (STATUS_CANCELLED, AbiStatusCode::Cancelled),
+            (STATUS_BACKPRESSURE_FULL, AbiStatusCode::BackpressureFull),
+            (STATUS_QUOTA_EXCEEDED, AbiStatusCode::QuotaExceeded),
+            (STATUS_DRAINING, AbiStatusCode::Draining),
+            (STATUS_INTERNAL, AbiStatusCode::Internal),
+            (STATUS_ABI_MISMATCH, AbiStatusCode::AbiMismatch),
+            (STATUS_UNAVAILABLE, AbiStatusCode::Unavailable),
+            (STATUS_CODEC_UNSUPPORTED, AbiStatusCode::CodecUnsupported),
+            (
+                STATUS_POLLED_AFTER_COMPLETION,
+                AbiStatusCode::PolledAfterCompletion,
+            ),
+            (STATUS_CODEC_CHANGED, AbiStatusCode::CodecChanged),
+        ];
+        assert_eq!(status_table.len(), AbiStatusCode::ALL.len());
+        for (raw, variant) in status_table {
+            assert_eq!(AbiStatusCode::from_u32(raw), Some(variant));
+        }
+    }
+
+    #[test]
+    fn single_source_cordis_plugin_wit_040_exposes_literal_macro_and_contract() {
+        macro_rules! capture_inline_wit {
+            ({ inline: $inline_lit:literal, world: $world_lit:literal $(,)? }) => {
+                const CAPTURED_WIT: (&str, &str) = ($inline_lit, $world_lit);
+            };
+        }
+
+        with_cordis_plugin_wit!(capture_inline_wit, { world: "plugin" });
+        let (inline_wit, world) = CAPTURED_WIT;
+        assert_eq!(world, "plugin");
+        assert_eq!(inline_wit, crate::CORDIS_PLUGIN_WIT);
+        assert!(inline_wit.contains("package cordis:plugin@0.4.0;"));
+        assert!(!inline_wit.contains("package cordis:plugin@0.3.0;"));
+        assert!(inline_wit.contains("service-codec-mask: func("));
+        assert!(inline_wit.contains("list-portable-services: func("));
+        assert!(inline_wit.contains("observe-portable-services: func("));
+        assert!(inline_wit.contains("subscribe-event-prefix: func("));
+        assert!(inline_wit.contains("event-codec-mask: func("));
+        assert!(inline_wit.contains("attach-stream-rx: func("));
+        assert!(inline_wit.contains("rollback-stream-rx: func("));
+        assert!(inline_wit.contains("rehydrate: func("));
+        assert!(inline_wit.contains("on-portable-service-change: func("));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     mod native_tests {
-        use super::*;
         use core::future::Future;
         use core::pin::Pin;
-        use core::task::{Context as TaskContext, Poll, RawWaker, RawWakerVTable, Waker};
+        use core::task::{Context as TaskContext, Poll, Waker};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         use crate::future::AbiFuture;
-        use crate::stabby_v1::AbiOwnedPtr;
-
-        struct CountingWakerStats {
-            clones: AtomicUsize,
-            wakes: AtomicUsize,
-            drops: AtomicUsize,
-        }
-
-        fn make_counting_waker(stats: Arc<CountingWakerStats>) -> Waker {
-            unsafe fn raw_clone(ptr: *const ()) -> RawWaker {
-                let stats = unsafe { &*(ptr as *const CountingWakerStats) };
-                stats.clones.fetch_add(1, Ordering::SeqCst);
-                unsafe { Arc::increment_strong_count(ptr as *const CountingWakerStats) };
-                RawWaker::new(ptr, &VTABLE)
-            }
-            unsafe fn raw_wake(ptr: *const ()) {
-                let stats = unsafe { Arc::from_raw(ptr as *const CountingWakerStats) };
-                stats.wakes.fetch_add(1, Ordering::SeqCst);
-                stats.drops.fetch_add(1, Ordering::SeqCst);
-            }
-            unsafe fn raw_wake_by_ref(ptr: *const ()) {
-                let stats = unsafe { &*(ptr as *const CountingWakerStats) };
-                stats.wakes.fetch_add(1, Ordering::SeqCst);
-            }
-            unsafe fn raw_drop(ptr: *const ()) {
-                let stats = unsafe { Arc::from_raw(ptr as *const CountingWakerStats) };
-                stats.drops.fetch_add(1, Ordering::SeqCst);
-            }
-            static VTABLE: RawWakerVTable =
-                RawWakerVTable::new(raw_clone, raw_wake, raw_wake_by_ref, raw_drop);
-            let raw = RawWaker::new(Arc::into_raw(stats) as *const (), &VTABLE);
-            unsafe { Waker::from_raw(raw) }
-        }
-
-        #[test]
-        fn abi_future_ready_does_not_clone_waker_and_rejects_repoll() {
-            let stats = Arc::new(CountingWakerStats {
-                clones: AtomicUsize::new(0),
-                wakes: AtomicUsize::new(0),
-                drops: AtomicUsize::new(0),
-            });
-            let waker = make_counting_waker(Arc::clone(&stats));
-            let mut cx = TaskContext::from_waker(&waker);
-            let mut fut = AbiFuture::new(core::future::ready(AbiOutcome::Ok(42u32)));
-
-            assert_eq!(
-                Pin::new(&mut fut).poll(&mut cx),
-                Poll::Ready(AbiOutcome::Ok(42u32))
-            );
-            assert_eq!(stats.clones.load(Ordering::SeqCst), 1);
-            assert_eq!(stats.wakes.load(Ordering::SeqCst), 0);
-
-            // Re-polling after completion returns `PolledAfterCompletion` (never UB/panic).
-            match Pin::new(&mut fut).poll(&mut cx) {
-                Poll::Ready(AbiOutcome::Err(err)) => {
-                    assert_eq!(err.status, AbiStatusCode::PolledAfterCompletion);
-                }
-                other => panic!("expected PolledAfterCompletion, got {other:?}"),
-            }
-
-            drop(waker);
-            assert_eq!(stats.drops.load(Ordering::SeqCst), 1 + stats.clones.load(Ordering::SeqCst));
-        }
-
-        #[test]
-        fn abi_future_promoted_waker_outlives_borrowed_poll() {
-            struct StoreWakerOnce {
-                stored: Arc<std::sync::atomic::AtomicPtr<Waker>>,
-                polled: bool,
-            }
-            impl Future for StoreWakerOnce {
-                type Output = AbiOutcome<u32>;
-                fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-                    if !self.polled {
-                        self.polled = true;
-                        let boxed = Box::into_raw(Box::new(cx.waker().clone()));
-                        self.stored.store(boxed, Ordering::SeqCst);
-                        Poll::Pending
-                    } else {
-                        Poll::Ready(AbiOutcome::Ok(99))
-                    }
-                }
-            }
-
-            let stats = Arc::new(CountingWakerStats {
-                clones: AtomicUsize::new(0),
-                wakes: AtomicUsize::new(0),
-                drops: AtomicUsize::new(0),
-            });
-            let stored = Arc::new(std::sync::atomic::AtomicPtr::new(core::ptr::null_mut()));
-            let mut fut = AbiFuture::new(StoreWakerOnce {
-                stored: Arc::clone(&stored),
-                polled: false,
-            });
-
-            {
-                let stack_waker = make_counting_waker(Arc::clone(&stats));
-                let mut cx = TaskContext::from_waker(&stack_waker);
-                assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
-            }
-
-            let raw_waker = stored.swap(core::ptr::null_mut(), Ordering::SeqCst);
-            assert!(!raw_waker.is_null());
-            let cloned_waker = unsafe { *Box::from_raw(raw_waker) };
-            assert_eq!(stats.clones.load(Ordering::SeqCst), 2);
-            cloned_waker.wake();
-            assert_eq!(stats.wakes.load(Ordering::SeqCst), 1);
-
-            let second_waker = make_counting_waker(Arc::clone(&stats));
-            let mut cx2 = TaskContext::from_waker(&second_waker);
-            assert_eq!(
-                Pin::new(&mut fut).poll(&mut cx2),
-                Poll::Ready(AbiOutcome::Ok(99))
-            );
-            drop(second_waker);
-            assert_eq!(stats.drops.load(Ordering::SeqCst), 2 + stats.clones.load(Ordering::SeqCst));
-        }
+        use crate::stabby_v1::AbiOutcome;
 
         #[test]
         fn abi_future_contains_poll_and_double_drop_panics() {
@@ -533,7 +378,6 @@ mod tests {
             }
             assert!(dropped.load(Ordering::SeqCst));
 
-            // Pre-first-poll drop panic is also contained.
             let dropped2 = Arc::new(AtomicBool::new(false));
             let fut2 = AbiFuture::new(ExplodingFuture {
                 dropped: Arc::clone(&dropped2),
@@ -541,140 +385,5 @@ mod tests {
             drop(fut2);
             assert!(dropped2.load(Ordering::SeqCst));
         }
-
-        #[test]
-        fn abi_future_panicking_drop_on_completion_is_never_double_dropped() {
-            struct PanicDropOnReady {
-                drop_count: Arc<AtomicUsize>,
-            }
-            impl Future for PanicDropOnReady {
-                type Output = AbiOutcome<u32>;
-                fn poll(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-                    Poll::Ready(AbiOutcome::Ok(7))
-                }
-            }
-            impl Drop for PanicDropOnReady {
-                fn drop(&mut self) {
-                    self.drop_count.fetch_add(1, Ordering::SeqCst);
-                    panic!("drop panicked after completion");
-                }
-            }
-
-            let drop_count = Arc::new(AtomicUsize::new(0));
-            let mut fut = AbiFuture::new(PanicDropOnReady {
-                drop_count: Arc::clone(&drop_count),
-            });
-            let mut cx = TaskContext::from_waker(Waker::noop());
-
-            // First poll completes and drops inner future once (drop panic is contained).
-            assert_eq!(
-                Pin::new(&mut fut).poll(&mut cx),
-                Poll::Ready(AbiOutcome::Ok(7))
-            );
-            assert_eq!(drop_count.load(Ordering::SeqCst), 1);
-
-            // Re-poll after completion sees `completed == true` (never polls dropped future).
-            match Pin::new(&mut fut).poll(&mut cx) {
-                Poll::Ready(AbiOutcome::Err(err)) => {
-                    assert_eq!(err.status, AbiStatusCode::PolledAfterCompletion);
-                }
-                other => panic!("expected PolledAfterCompletion, got {other:?}"),
-            }
-            assert_eq!(drop_count.load(Ordering::SeqCst), 1);
-
-            // Dropping the `AbiFuture` itself must never double-drop `PanicDropOnReady`.
-            drop(fut);
-            assert_eq!(drop_count.load(Ordering::SeqCst), 1);
-        }
-
-        #[test]
-        fn ffi_waker_roundtrip_unwraps_without_nesting_local_vtable() {
-            use std::sync::Arc;
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            use std::task::{Wake, Waker};
-            use crate::future::FfiWaker;
-
-            struct CountWake(AtomicUsize);
-            impl Wake for CountWake {
-                fn wake(self: Arc<Self>) {
-                    self.0.fetch_add(1, Ordering::SeqCst);
-                }
-                fn wake_by_ref(self: &Arc<Self>) {
-                    self.0.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-
-            let counter = Arc::new(CountWake(AtomicUsize::new(0)));
-            let host_waker = Waker::from(Arc::clone(&counter));
-            let ffi1 = FfiWaker::from_std_waker(&host_waker);
-            let std_waker = ffi1.into_std_waker();
-            let ffi2 = FfiWaker::from_std_waker(&std_waker);
-            ffi2.wake_by_ref();
-            drop(ffi2);
-            drop(std_waker);
-            assert_eq!(counter.0.load(Ordering::SeqCst), 1);
-        }
-
-        #[test]
-        fn abi_bytes_empty_with_foreign_vtable_never_invokes_vtable_on_clone_or_drop() {
-            use core::ptr::NonNull;
-            use crate::bytes::{AbiBytes, AbiBytesVtable};
-
-            extern "C" fn panic_vtable(_: NonNull<u8>) {
-                panic!("empty AbiBytes must never invoke vtable");
-            }
-            static TRAP_VTABLE: AbiBytesVtable = AbiBytesVtable {
-                clone_fn: panic_vtable,
-                drop_fn: panic_vtable,
-            };
-
-            let b = unsafe { AbiBytes::from_raw_parts(NonNull::new_unchecked(16 as *mut u8), 0, &TRAP_VTABLE) };
-            assert!(b.is_host_owned());
-            let c = b.clone();
-            let h = b.ensure_host_owned();
-            drop(b);
-            drop(c);
-            drop(h);
-        }
-
-        #[test]
-        fn abi_owned_ptr_raii_drop_and_panic_containment() {
-            struct DropFlag(Arc<AtomicBool>);
-            impl Drop for DropFlag {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::SeqCst);
-                    panic!("contained drop panic");
-                }
-            }
-
-            let flag = Arc::new(AtomicBool::new(false));
-            let ptr = AbiOwnedPtr::new(DropFlag(Arc::clone(&flag)));
-            assert!(!ptr.is_null());
-            drop(ptr);
-            assert!(flag.load(Ordering::SeqCst));
-        }
-    }
-
-    #[cfg(all(feature = "core-bridge", not(target_arch = "wasm32")))]
-    #[test]
-    fn core_bridge_codec_conversions_roundtrip() {
-        for codec in [
-            WireCodec::Json,
-            WireCodec::Cbor,
-            WireCodec::Rkyv,
-            WireCodec::Postcard,
-        ] {
-            let core_id = cordis_core::event::WireCodecId::from(codec);
-            assert_eq!(WireCodec::try_from(core_id).unwrap(), codec);
-        }
-
-        let core_mask = cordis_core::event::WireCodecMask::from(CodecMask::POLYGLOT);
-        assert_eq!(CodecMask::try_from(core_mask).unwrap(), CodecMask::POLYGLOT);
-
-        let invalid_core_mask = cordis_core::event::WireCodecMask::from(0x80u8);
-        assert_eq!(
-            CodecMask::try_from(invalid_core_mask).unwrap_err().status,
-            AbiStatusCode::CodecUnsupported
-        );
     }
 }

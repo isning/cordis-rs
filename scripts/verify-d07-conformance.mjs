@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { createReadStream } from 'node:fs'
 import { mkdir, mkdtemp, open, readFile, realpath, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -151,9 +153,16 @@ export async function verifyD07Cases(root, semantic, record = () => {}) {
   const binaries = [...logText.matchAll(/^\s*Running unittests src\/lib\.rs \(([^\r\n]+)\)$/gm)]
   assert.equal(binaries.length, 1, 'D07 log lacks the unique native test executable')
   const binary = resolve(root, binaries[0][1])
-  const nativeArtifactSha256 = execFileSync('sha256sum', [binary], { encoding: 'utf8' }).split(/\s+/)[0]
+  const nativeArtifactSha256 = await new Promise((resolveDigest, rejectDigest) => {
+    const hash = createHash('sha256')
+    const stream = createReadStream(binary)
+    stream.on('error', rejectDigest)
+    stream.on('data', chunk => hash.update(chunk))
+    stream.on('end', () => resolveDigest(hash.digest('hex')))
+  })
+  const bridgePrelude = "import { core as __cordisBridgeCore, ops as __cordisBridgeOps, timerOwnership as __cordisBridgeTimerOwnership } from 'cordis:internal-bridge';\n"
   const hostSource = await readFile(join(root, hostPath), 'utf8')
-  const hostSha256 = sha256(hostSource.replaceAll('/* cordis-test-support:waterfall-second-resume */', ''))
+  const hostSha256 = sha256(bridgePrelude + hostSource)
   validateD07Trace(JSON.parse(traceBytes), JSON.parse(inventoryBytes), nativeArtifactSha256, hostSha256)
   assertPin()
   assertEvidenceTree(root, tree)

@@ -239,6 +239,7 @@ async fn run_cross_task_expiry_table(cases: &[CrossTaskExpiryCase]) {
         }
 
         handle.dispose().await.unwrap();
+        *handle_slot.lock() = None;
     }
 
     assert!(
@@ -281,6 +282,7 @@ cordis_test! {
             assert_eq!(reported_op, operation);
             assert_recursion(observation, operation, &id);
             fiber_handle.dispose().await.unwrap();
+            *fiber_handle_cell.lock() = None;
         }
 
         let ctx2 = Context::new();
@@ -411,5 +413,6 @@ cordis_test! {
         );
         assert_eq!(outer.ready().await.unwrap(), FiberState::Active);
         outer.dispose().await.unwrap();
+        *outer_handle_cell.lock() = None;
     }
 }

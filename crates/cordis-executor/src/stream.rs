@@ -2,42 +2,33 @@
 //! cross-ABI host stream registry (`HostStreamRegistry`) for Static, Stabby,
 //! and Wasm plugins.
 //!
-//! - Same-process `Native` streams transfer `T` directly through a bounded
-//!   credit queue (zero serialization), anchored to `cordis-core`'s
-//!   `PortableCapability` stream ledger so provider `Fiber::restart()` /
-//!   disposal deterministically terminates the stream and zeroes
-//!   `PortableCapabilitySnapshot.streams`.
 //! - Cross-ABI (`Stabby` / `Wasm` / `Portable`) streams transfer codec-tagged
-//!   16-byte-aligned frames (`(codec, AbiOwnedBytes)`) through the same
-//!   generation-bound bounded credit queue, supporting raw byte passthrough
-//!   with zero hardcoded CBOR or `ValuePacket` allocation.
+//!   16-byte-aligned frames (`(codec, AbiBytes)`) through a generation-bound
+//!   bounded credit queue anchored to `cordis-core`'s `PortableCapability`
+//!   stream ledger, supporting raw byte passthrough with zero hardcoded CBOR
+//!   or `ValuePacket` allocation.
 
 use std::collections::{HashMap, VecDeque};
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
 
 use cordis_core::__internal::{
-    PortableCapabilityCleanup, PortableCapabilityEndpoint,
-    PortableCapabilityError, PortableCapabilityOwned,
-    PortableStreamReceiver, PortableStreamSender,
+    PortableCapabilityCleanup, PortableCapabilityEndpoint, PortableCapabilityError,
+    PortableCapabilityOwned, PortableStreamReceiver, PortableStreamSender,
 };
 use cordis_core::service::PortableContract;
+use cordis_plugin_abi::v1::MAX_STREAM_CREDIT;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 use tokio::sync::Notify;
 
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_plugin_abi::core_bridge::WireStreamRxOps;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_plugin_abi::bytes::AbiBytes;
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_plugin_abi::v1::{AbiOutcome, WireCodec};
-
 use crate::ForeignContext;
 use crate::dual_lane::CodecId;
+
+const MAX_STREAM_CREDIT_USIZE: usize = MAX_STREAM_CREDIT as usize;
 
 /// Per-plugin resource caps governing phased Static, Stabby, and Wasm streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +52,7 @@ impl Default for CordisStreamLimits {
 }
 
 /// Errors returned by [`CordisStreamHub`], [`CordisStreamTx`], [`CordisStreamRx`],
-/// and [`HostStreamRegistry`].
+/// and `HostStreamRegistry`.
 #[derive(Debug, Error)]
 pub enum CordisStreamError {
     /// Opening another stream would exceed the plugin's `max_concurrent_streams` cap.
@@ -78,15 +69,12 @@ pub enum CordisStreamError {
         /// Configured `max_frame_bytes` cap.
         limit: usize,
     },
-    /// Frame serialization or deserialization failed.
+    /// Frame serialization, deserialization, or credit parameter validation failed.
     #[error("stream codec error: {0}")]
     Codec(String),
     /// Underlying `cordis-core` portable stream capability error.
     #[error(transparent)]
     Capability(#[from] PortableCapabilityError),
-    /// The underlying stream frame was malformed.
-    #[error("stream frame was malformed")]
-    MalformedFrame,
     /// The stream was closed or its owning Fiber generation was disposed.
     #[error("stream is closed")]
     Closed,
@@ -96,7 +84,7 @@ pub enum CordisStreamError {
 }
 
 // ---------------------------------------------------------------------------
-// Bounded credit queue (zero-serialization in-memory channel)
+// Bounded credit queue
 // ---------------------------------------------------------------------------
 
 struct CreditQueueState<Item> {
@@ -113,8 +101,13 @@ pub(crate) struct BoundedCreditQueue<Item> {
 }
 
 impl<Item> BoundedCreditQueue<Item> {
-    pub(crate) fn new(initial_credit: usize) -> Self {
-        Self {
+    pub(crate) fn new(initial_credit: usize) -> Result<Self, CordisStreamError> {
+        if initial_credit > MAX_STREAM_CREDIT_USIZE {
+            return Err(CordisStreamError::Capability(
+                PortableCapabilityError::CreditOverflow,
+            ));
+        }
+        Ok(Self {
             state: Mutex::new(CreditQueueState {
                 credits: initial_credit,
                 queue: VecDeque::new(),
@@ -123,7 +116,12 @@ impl<Item> BoundedCreditQueue<Item> {
             }),
             credit_notify: Notify::new(),
             item_notify: Notify::new(),
-        }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_credits(&self) -> usize {
+        self.state.lock().credits
     }
 
     pub(crate) async fn send(&self, item: Item) -> Result<(), CordisStreamError> {
@@ -135,7 +133,10 @@ impl<Item> BoundedCreditQueue<Item> {
                     return Err(CordisStreamError::Closed);
                 }
                 if state.credits > 0 {
-                    state.credits -= 1;
+                    state.credits = state
+                        .credits
+                        .checked_sub(1)
+                        .expect("checked state.credits > 0");
                     state.queue.push_back(item);
                     drop(state);
                     self.item_notify.notify_one();
@@ -165,18 +166,28 @@ impl<Item> BoundedCreditQueue<Item> {
     }
 
     pub(crate) fn grant(&self, credit: usize) -> Result<(), CordisStreamError> {
-        const MAX_STREAM_CREDIT: usize = 65_536;
+        if credit == 0 {
+            return Err(CordisStreamError::Codec(
+                "stream credit grant must be > 0".into(),
+            ));
+        }
         let mut state = self.state.lock();
         if state.closed {
             return Err(CordisStreamError::Closed);
         }
-        let next = state.credits.saturating_add(credit).min(MAX_STREAM_CREDIT);
-        let added = next.saturating_sub(state.credits);
+        let Some(next) = state.credits.checked_add(credit) else {
+            return Err(CordisStreamError::Capability(
+                PortableCapabilityError::CreditOverflow,
+            ));
+        };
+        if next > MAX_STREAM_CREDIT_USIZE {
+            return Err(CordisStreamError::Capability(
+                PortableCapabilityError::CreditOverflow,
+            ));
+        }
         state.credits = next;
         drop(state);
-        if added > 0 {
-            self.credit_notify.notify_waiters();
-        }
+        self.credit_notify.notify_waiters();
         Ok(())
     }
 
@@ -205,18 +216,6 @@ fn stream_contract() -> PortableContract {
         .expect("static stream contract must be valid")
 }
 
-/// Anchors any in-memory stream to `cordis-core`'s portable capability stream
-/// ledger so `PortableCapabilitySnapshot.streams` tracks the stream and
-/// provider Fiber disposal/restart deterministically runs `on_close`.
-///
-/// For reentrant execution domains (Static / Stabby), the stream is anchored
-/// directly in `cordis-core`'s portable capability stream ledger via
-/// `open_stream_with_cleanup`. For serialized execution domains (e.g. Wasmtime),
-/// `cordis-core` forbids same-domain reentrant `open_stream_with_cleanup`
-/// (`ExecutionDomainReentryUnsupported`); in that case we attach a
-/// generation-scoped `effect_sync` cleanup directly onto the owning Fiber so
-/// Fiber disposal/restart still deterministically tears down the stream, and
-/// disarm the effect on explicit early close to prevent effect accumulation.
 /// Cache of one shared `PortableCapabilityOwned` per Fiber generation so
 /// opening and closing streams on reentrant domains (Static / Stabby) is O(1)
 /// in `PortableCapabilityOccurrence` and Fiber disposables instead of leaking
@@ -268,6 +267,7 @@ impl Drop for CoreStreamAnchor {
 }
 
 impl CoreStreamAnchor {
+    #[cfg(any(feature = "native-dlopen", feature = "wasm-host", test))]
     pub(crate) fn open_on_core_context(
         ctx: &cordis_core::Context,
         initial_credit: usize,
@@ -281,6 +281,7 @@ impl CoreStreamAnchor {
         Self::open_on_foreign_context(&fctx, initial_credit, on_close)
     }
 
+    #[cfg(any(feature = "native-dlopen", feature = "wasm-host", test))]
     pub(crate) fn open_generation_effect(
         ctx: &ForeignContext,
         on_close: Box<dyn FnOnce() + Send + Sync>,
@@ -288,14 +289,13 @@ impl CoreStreamAnchor {
         let on_close = Arc::new(Mutex::new(Some(on_close)));
         let effect = ctx
             .effect_sync(move || {
-                if let Some(f) = on_close.lock().take() {
+                let cb = on_close.lock().take();
+                if let Some(f) = cb {
                     f();
                 }
                 Ok::<(), std::convert::Infallible>(())
             })
-            .map_err(|_| {
-                CordisStreamError::Capability(PortableCapabilityError::StaleGeneration)
-            })?;
+            .map_err(|_| CordisStreamError::Capability(PortableCapabilityError::StaleGeneration))?;
         Ok(Self::GenerationEffect {
             effect: Some(effect),
         })
@@ -311,14 +311,16 @@ impl CoreStreamAnchor {
             .clone();
         let root_caps = RootFiberStreamCapabilities::for_context(ctx)?;
         // Fast path: borrow the cached capability for this Fiber generation.
-        {
+        let cached = {
             let cache = root_caps.entries.lock();
-            if let Some(entry) = cache.get(&fiber_id)
-                && let Ok(cap_ref) = ctx.borrow_portable_capability(&entry.capability)
-            {
-                return Ok(cap_ref);
-            }
+            cache
+                .get(&fiber_id)
+                .and_then(|entry| ctx.borrow_portable_capability(&entry.capability).ok())
+        };
+        if let Some(cap_ref) = cached {
+            return Ok(cap_ref);
         }
+
         // Slow path: issue one capability for this generation and register a
         // generation-scoped cleanup to evict the cache entry on disposal/restart.
         let capability = ctx.issue_portable_capability(
@@ -332,7 +334,8 @@ impl CoreStreamAnchor {
         let cleanup_caps = Arc::downgrade(&root_caps);
         let disposed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let disposed_cb = Arc::clone(&disposed);
-        ctx.effect_sync(move || {
+        let effect = ctx
+            .effect_sync(move || {
                 let removed = cleanup_caps.upgrade().and_then(|caps| {
                     let mut cache = caps.entries.lock();
                     disposed_cb.store(true, Ordering::Release);
@@ -345,22 +348,69 @@ impl CoreStreamAnchor {
                 drop(removed);
                 Ok::<(), std::convert::Infallible>(())
             })
-            .map_err(|_| {
-                CordisStreamError::Capability(PortableCapabilityError::StaleGeneration)
-            })?;
-        let previous = {
+            .map_err(|_| CordisStreamError::Capability(PortableCapabilityError::StaleGeneration))?;
+
+        enum RaceOutcome {
+            Won(Option<FiberCapabilityEntry>),
+            Lost {
+                winner_ref: cordis_core::__internal::PortableCapabilityRef,
+                loser_cap: PortableCapabilityOwned,
+                loser_effect: cordis_core::effect::EffectRegistration,
+            },
+            Disposed {
+                loser_cap: PortableCapabilityOwned,
+                loser_effect: cordis_core::effect::EffectRegistration,
+            },
+        }
+
+        let outcome = {
             let mut cache = root_caps.entries.lock();
             if disposed.load(Ordering::Acquire) {
-                drop(cache);
-                drop(capability);
-                return Err(CordisStreamError::Capability(
-                    PortableCapabilityError::StaleGeneration,
-                ));
+                RaceOutcome::Disposed {
+                    loser_cap: capability,
+                    loser_effect: effect,
+                }
+            } else if let Some(existing) = cache.get(&fiber_id)
+                && let Ok(winner_ref) = ctx.borrow_portable_capability(&existing.capability)
+            {
+                RaceOutcome::Lost {
+                    winner_ref,
+                    loser_cap: capability,
+                    loser_effect: effect,
+                }
+            } else {
+                let previous = cache.insert(fiber_id, FiberCapabilityEntry { token, capability });
+                RaceOutcome::Won(previous)
             }
-            cache.insert(fiber_id, FiberCapabilityEntry { token, capability })
         };
-        drop(previous);
-        Ok(cap_ref)
+
+        match outcome {
+            RaceOutcome::Won(previous) => {
+                drop(previous);
+                Ok(cap_ref)
+            }
+            RaceOutcome::Lost {
+                winner_ref,
+                loser_cap,
+                loser_effect,
+            } => {
+                let _ = loser_effect.disarm();
+                drop(cap_ref);
+                drop(loser_cap);
+                Ok(winner_ref)
+            }
+            RaceOutcome::Disposed {
+                loser_cap,
+                loser_effect,
+            } => {
+                let _ = loser_effect.disarm();
+                drop(cap_ref);
+                drop(loser_cap);
+                Err(CordisStreamError::Capability(
+                    PortableCapabilityError::StaleGeneration,
+                ))
+            }
+        }
     }
 
     pub(crate) fn open_on_foreign_context(
@@ -368,6 +418,16 @@ impl CoreStreamAnchor {
         initial_credit: usize,
         on_close: Box<dyn FnOnce() + Send + Sync>,
     ) -> Result<Self, CordisStreamError> {
+        if initial_credit == 0 {
+            return Err(CordisStreamError::Codec(
+                "stream initial_credit must be > 0".into(),
+            ));
+        }
+        if initial_credit > MAX_STREAM_CREDIT_USIZE {
+            return Err(CordisStreamError::Capability(
+                PortableCapabilityError::CreditOverflow,
+            ));
+        }
         let cap_ref = Self::borrow_or_issue_shared_capability(ctx)?;
         let on_close = Arc::new(Mutex::new(Some(on_close)));
         let on_close_portable = Arc::clone(&on_close);
@@ -389,7 +449,8 @@ impl CoreStreamAnchor {
                 // the stream deterministically.
                 let effect = ctx
                     .effect_sync(move || {
-                        if let Some(f) = on_close.lock().take() {
+                        let cb = on_close.lock().take();
+                        if let Some(f) = cb {
                             f();
                         }
                         Ok::<(), std::convert::Infallible>(())
@@ -467,9 +528,12 @@ impl CordisStreamHub {
                     limit: self.limits.max_concurrent_streams,
                 });
             }
+            let next = current
+                .checked_add(1)
+                .expect("active_streams counter overflow");
             match self.active_streams.compare_exchange_weak(
                 current,
-                current + 1,
+                next,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
@@ -481,27 +545,29 @@ impl CordisStreamHub {
 
     /// Open a typed bidirectional-credit stream pair `(CordisStreamTx<T>, CordisStreamRx<T>)`
     /// using the hub's default `initial_credit`.
-    pub fn open_stream<T>(&self) -> Result<(CordisStreamTx<T>, CordisStreamRx<T>), CordisStreamError> {
-        self.open_stream_with_credit(self.limits.initial_credit)
-    }
-
-    /// Open a typed stream pair with an explicit `initial_credit` and codec.
-    pub fn open_stream_with_credit<T>(
+    pub fn open_stream<T>(
         &self,
-        initial_credit: usize,
     ) -> Result<(CordisStreamTx<T>, CordisStreamRx<T>), CordisStreamError> {
-        self.open_stream_with_codec(initial_credit, CodecId::Json)
-    }
-
-    /// Open a typed stream pair using an explicit negotiated [`CodecId`].
-    pub fn open_stream_with_codec<T>(
-        &self,
-        initial_credit: usize,
-        codec: CodecId,
-    ) -> Result<(CordisStreamTx<T>, CordisStreamRx<T>), CordisStreamError> {
+        let initial_credit = self.limits.initial_credit;
+        if initial_credit == 0 {
+            return Err(CordisStreamError::Codec(
+                "stream initial_credit must be > 0".into(),
+            ));
+        }
+        if initial_credit > MAX_STREAM_CREDIT_USIZE {
+            return Err(CordisStreamError::Capability(
+                PortableCapabilityError::CreditOverflow,
+            ));
+        }
         self.claim_slot()?;
         let queue: Arc<BoundedCreditQueue<StreamFrame>> =
-            Arc::new(BoundedCreditQueue::new(initial_credit));
+            match BoundedCreditQueue::new(initial_credit) {
+                Ok(q) => Arc::new(q),
+                Err(err) => {
+                    self.active_streams.fetch_sub(1, Ordering::AcqRel);
+                    return Err(err);
+                }
+            };
         let close_q = Arc::clone(&queue);
         let anchor = match CoreStreamAnchor::open_on_foreign_context(
             &self.context,
@@ -521,7 +587,7 @@ impl CordisStreamHub {
         Ok((
             CordisStreamTx {
                 queue: Arc::clone(&queue),
-                codec,
+                codec: CodecId::Json,
                 max_frame_bytes: self.limits.max_frame_bytes,
                 _permit: Arc::clone(&permit),
                 _marker: PhantomData,
@@ -533,96 +599,6 @@ impl CordisStreamHub {
                 _marker: PhantomData,
             },
         ))
-    }
-
-    /// Open a zero-serialization same-process native stream pair carrying `T`
-    /// directly through a bounded credit queue anchored to `cordis-core`.
-    pub fn open_native_stream<T: Send + 'static>(
-        &self,
-        initial_credit: usize,
-    ) -> Result<(NativeStreamTx<T>, NativeStreamRx<T>), CordisStreamError> {
-        self.claim_slot()?;
-        let queue: Arc<BoundedCreditQueue<T>> = Arc::new(BoundedCreditQueue::new(initial_credit));
-        let close_q = Arc::clone(&queue);
-        let anchor = match CoreStreamAnchor::open_on_foreign_context(
-            &self.context,
-            initial_credit,
-            Box::new(move || close_q.close()),
-        ) {
-            Ok(a) => a,
-            Err(err) => {
-                self.active_streams.fetch_sub(1, Ordering::AcqRel);
-                return Err(err);
-            }
-        };
-        let permit = Arc::new(StreamSlotPermit {
-            active_streams: Arc::clone(&self.active_streams),
-            _anchor: Some(anchor),
-        });
-        Ok((
-            NativeStreamTx {
-                queue: Arc::clone(&queue),
-                _permit: Arc::clone(&permit),
-            },
-            NativeStreamRx {
-                queue,
-                _permit: permit,
-            },
-        ))
-    }
-}
-
-/// Zero-serialization in-memory native stream sender.
-pub struct NativeStreamTx<T> {
-    queue: Arc<BoundedCreditQueue<T>>,
-    _permit: Arc<StreamSlotPermit>,
-}
-
-impl<T> NativeStreamTx<T> {
-    /// Send a native `T` directly into the bounded credit queue (zero serialization).
-    pub async fn send(&self, item: T) -> Result<(), CordisStreamError> {
-        self.queue.send(item).await
-    }
-
-    /// Gracefully finish the sending half of the stream.
-    pub fn finish(self) {
-        self.queue.finish_sender();
-    }
-}
-
-impl<T> Drop for NativeStreamTx<T> {
-    fn drop(&mut self) {
-        self.queue.finish_sender();
-    }
-}
-
-/// Zero-serialization in-memory native stream receiver.
-pub struct NativeStreamRx<T> {
-    queue: Arc<BoundedCreditQueue<T>>,
-    _permit: Arc<StreamSlotPermit>,
-}
-
-impl<T> NativeStreamRx<T> {
-    /// Grant additional producer credit.
-    pub fn grant(&self, credit: usize) -> Result<(), CordisStreamError> {
-        self.queue.grant(credit)
-    }
-
-    /// Receive the next native `T`, returning `Ok(None)` on clean EOF.
-    pub async fn recv(&mut self) -> Result<Option<T>, CordisStreamError> {
-        self.queue.recv().await
-    }
-
-    /// Close the receiving half of the stream.
-    pub async fn close(&self) -> Result<(), CordisStreamError> {
-        self.queue.close();
-        Ok(())
-    }
-}
-
-impl<T> Drop for NativeStreamRx<T> {
-    fn drop(&mut self) {
-        self.queue.close();
     }
 }
 
@@ -676,8 +652,9 @@ impl<T> CordisStreamTx<T> {
         T: Serialize,
     {
         let buf = match self.codec {
-            CodecId::Json => serde_json::to_vec(item)
-                .map_err(|err| CordisStreamError::Codec(err.to_string()))?,
+            CodecId::Json => {
+                serde_json::to_vec(item).map_err(|err| CordisStreamError::Codec(err.to_string()))?
+            }
             CodecId::Cbor => {
                 let mut out = Vec::new();
                 ciborium::into_writer(item, &mut out)
@@ -754,8 +731,8 @@ impl<T> CordisStreamRx<T> {
             });
         }
         let item = match frame.codec {
-            CodecId::Json => serde_json::from_slice(&frame.bytes)
-                .map_err(|err| CordisStreamError::Codec(err.to_string()))?,
+            CodecId::Json => crate::dual_lane::decode_json_bounded(&frame.bytes)
+                .map_err(CordisStreamError::Codec)?,
             CodecId::Cbor => crate::dual_lane::decode_cbor_bounded(frame.bytes.as_slice())
                 .map_err(CordisStreamError::Codec)?,
             CodecId::Rkyv | CodecId::Postcard => {
@@ -785,468 +762,607 @@ impl<T> Drop for CordisStreamRx<T> {
 // Cross-ABI HostStreamRegistry (Static <-> Stabby <-> Wasm)
 // ---------------------------------------------------------------------------
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct WireFrame {
-    pub codec: WireCodec,
-    pub payload: AbiBytes,
-}
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(feature = "native-dlopen", feature = "wasm-host", test)
+))]
+mod host_stream_registry {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::Weak;
 
-#[cfg(not(target_arch = "wasm32"))]
-struct HostStreamSlotPermit {
-    owner: cordis_core::FiberId,
-    owner_streams: Arc<Mutex<HashMap<cordis_core::FiberId, usize>>>,
-}
+    use cordis_plugin_abi::bytes::AbiBytes;
+    use cordis_plugin_abi::core_bridge::WireStreamRxOps;
+    use cordis_plugin_abi::v1::{AbiOutcome, WireCodec};
 
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for HostStreamSlotPermit {
-    fn drop(&mut self) {
-        let mut map = self.owner_streams.lock();
-        if let Some(count) = map.get_mut(&self.owner) {
-            if *count <= 1 {
-                map.remove(&self.owner);
-            } else {
-                *count -= 1;
+    use super::*;
+
+    pub(crate) struct WireFrame {
+        pub codec: WireCodec,
+        pub payload: AbiBytes,
+    }
+
+    struct HostStreamSlotPermit {
+        owner: cordis_core::FiberId,
+        owner_streams: Arc<Mutex<HashMap<cordis_core::FiberId, usize>>>,
+    }
+
+    impl Drop for HostStreamSlotPermit {
+        fn drop(&mut self) {
+            let mut map = self.owner_streams.lock();
+            if let Some(count) = map.get_mut(&self.owner) {
+                if *count <= 1 {
+                    map.remove(&self.owner);
+                } else {
+                    *count = count.checked_sub(1).expect("checked *count > 1");
+                }
             }
         }
     }
-}
 
-#[cfg(not(target_arch = "wasm32"))]
-struct WireAnchorState {
-    closed: bool,
-    anchor: Option<CoreStreamAnchor>,
-}
+    struct WireAnchorState {
+        closed: bool,
+        anchor: Option<CoreStreamAnchor>,
+    }
 
-#[cfg(not(target_arch = "wasm32"))]
-struct HostTxEntry {
-    queue: Arc<BoundedCreditQueue<WireFrame>>,
-    max_frame_bytes: usize,
-    _paired_rx: u64,
-    _anchor: Arc<Mutex<WireAnchorState>>,
-    _permit: Arc<HostStreamSlotPermit>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-enum HostRxKind {
-    Wire {
+    pub(super) struct HostTxEntry {
         queue: Arc<BoundedCreditQueue<WireFrame>>,
         max_frame_bytes: usize,
-        paired_tx: u64,
+        _paired_rx: u64,
         _anchor: Arc<Mutex<WireAnchorState>>,
         _permit: Arc<HostStreamSlotPermit>,
-    },
-    NativeBridge {
-        ops: Arc<dyn WireStreamRxOps>,
-        preferred_codec: WireCodec,
-        max_frame_bytes: usize,
-        cleanup: Arc<Mutex<WireAnchorState>>,
-        _permit: Arc<HostStreamSlotPermit>,
-    },
-}
-
-/// Process-wide handle-indexed registry backing `AbiHostVtable::stream_*`,
-/// WIT `host::stream-*`, and `NativeBridgeOps::stream_*` so Static, Stabby,
-/// and Wasm plugins share one generation-bound stream handle space.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct HostStreamRegistry {
-    next_id: AtomicU64,
-    id_seed: u64,
-    owner_streams: Arc<Mutex<HashMap<cordis_core::FiberId, usize>>>,
-    tx_table: Mutex<HashMap<u64, Arc<HostTxEntry>>>,
-    rx_table: Mutex<HashMap<u64, Arc<HostRxKind>>>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl cordis_core::Service for HostStreamRegistry {
-    const NAME: &'static str = "cordis.internal.host_stream_registry";
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl HostStreamRegistry {
-    /// Resolves or initializes the Root-Context-scoped [`HostStreamRegistry`] (`AP-39`).
-    pub(crate) fn for_context(ctx: &ForeignContext) -> Result<Arc<Self>, CordisStreamError> {
-        ctx.root_service_or_init(|| Arc::new(Self::new()))
-            .map_err(|_| CordisStreamError::Capability(PortableCapabilityError::StaleGeneration))
     }
 
-    /// Resolves or initializes the Root-Context-scoped [`HostStreamRegistry`] from a native [`cordis_core::Context`] (`AP-39`).
-    pub(crate) fn for_core_context(ctx: &cordis_core::Context) -> Result<Arc<Self>, CordisStreamError> {
-        let root_ctx = ctx.root();
-        if let Ok(existing) = root_ctx.try_service::<Self>() {
-            return Ok(existing);
+    /// Transactional ownership state of a registered `rx_handle` across cross-ABI
+    /// `StreamRxTransferGuard` handoffs (`Owned -> InTransit -> Owned | Closed`).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum RxTransferState {
+        Owned(cordis_core::FiberId),
+        InTransit {
+            from: cordis_core::FiberId,
+            token: u64,
+        },
+    }
+
+    enum HostRxKind {
+        Wire {
+            queue: Arc<BoundedCreditQueue<WireFrame>>,
+            paired_tx: u64,
+            _anchor: Arc<Mutex<WireAnchorState>>,
+            _permit: Arc<HostStreamSlotPermit>,
+        },
+        NativeBridge {
+            ops: Arc<dyn WireStreamRxOps>,
+            preferred_codec: WireCodec,
+            max_frame_bytes: usize,
+            cleanup: Arc<Mutex<WireAnchorState>>,
+            _permit: Arc<HostStreamSlotPermit>,
+        },
+    }
+
+    pub(super) struct HostRxEntry {
+        transfer_state: Mutex<RxTransferState>,
+        kind: HostRxKind,
+    }
+
+    /// Process-wide handle-indexed registry backing `AbiHostVtable::stream_*`,
+    /// WIT `host::stream-*`, and `NativeBridgeOps::stream_*` so Static, Stabby,
+    /// and Wasm plugins share one generation-bound stream handle space.
+    pub(crate) struct HostStreamRegistry {
+        pub(super) next_id: AtomicU64,
+        pub(super) id_seed: u64,
+        pub(super) hash_builder: RandomState,
+        pub(super) owner_streams: Arc<Mutex<HashMap<cordis_core::FiberId, usize>>>,
+        pub(super) tx_table: Mutex<HashMap<u64, Arc<HostTxEntry>>>,
+        pub(super) rx_table: Mutex<HashMap<u64, Arc<HostRxEntry>>>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl cordis_core::Service for HostStreamRegistry {
+        const NAME: &'static str = "cordis.internal.host_stream_registry";
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl HostStreamRegistry {
+        /// Resolves or initializes the Root-Context-scoped [`HostStreamRegistry`] (`AP-39`).
+        pub(crate) fn for_context(ctx: &ForeignContext) -> Result<Arc<Self>, CordisStreamError> {
+            ctx.root_service_or_init(|| Arc::new(Self::new()))
+                .map_err(|_| {
+                    CordisStreamError::Capability(PortableCapabilityError::StaleGeneration)
+                })
         }
-        let instance = Arc::new(Self::new());
-        let _ = root_ctx.provide(instance);
-        root_ctx
-            .try_service::<Self>()
-            .map_err(|_| CordisStreamError::Capability(PortableCapabilityError::StaleGeneration))
-    }
 
-    fn new() -> Self {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        use std::time::{SystemTime, UNIX_EPOCH};
+        fn new() -> Self {
+            use std::time::{SystemTime, UNIX_EPOCH};
 
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u32(std::process::id());
-        if let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) {
-            hasher.write_u128(dur.as_nanos());
-        }
-        let id_seed = hasher.finish();
-        Self {
-            next_id: AtomicU64::new(1),
-            id_seed,
-            owner_streams: Arc::new(Mutex::new(HashMap::new())),
-            tx_table: Mutex::new(HashMap::new()),
-            rx_table: Mutex::new(HashMap::new()),
-        }
-    }
-
-    #[inline]
-    fn splitmix64(mut z: u64) -> u64 {
-        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn alloc_id(&self) -> u64 {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-
-        loop {
-            let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
-            // Fresh OS-entropy-seeded SipHash per allocation -> non-invertible capability token.
-            let mut h = RandomState::new().build_hasher();
-            h.write_u64(seq);
-            h.write_u64(self.id_seed);
-            let token = Self::splitmix64(h.finish());
-            if token != 0
-                && !self.tx_table.lock().contains_key(&token)
-                && !self.rx_table.lock().contains_key(&token)
-            {
-                return token;
+            let hash_builder = RandomState::new();
+            let mut hasher = hash_builder.build_hasher();
+            hasher.write_u32(std::process::id());
+            if let Ok(dur) = SystemTime::now().duration_since(UNIX_EPOCH) {
+                hasher.write_u128(dur.as_nanos());
+            }
+            let id_seed = hasher.finish();
+            Self {
+                next_id: AtomicU64::new(1),
+                id_seed,
+                hash_builder,
+                owner_streams: Arc::new(Mutex::new(HashMap::new())),
+                tx_table: Mutex::new(HashMap::new()),
+                rx_table: Mutex::new(HashMap::new()),
             }
         }
-    }
 
-    fn claim_live_stream(
-        &self,
-        owner: cordis_core::FiberId,
-        max_concurrent_streams: usize,
-    ) -> Result<Arc<HostStreamSlotPermit>, CordisStreamError> {
-        let mut map = self.owner_streams.lock();
-        let current = map.get(&owner).copied().unwrap_or(0);
-        if current >= max_concurrent_streams {
-            return Err(CordisStreamError::MaxConcurrentStreamsExceeded {
-                limit: max_concurrent_streams,
-            });
+        #[inline]
+        pub(super) fn splitmix64(mut z: u64) -> u64 {
+            z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
         }
-        map.insert(owner.clone(), current + 1);
-        drop(map);
-        Ok(Arc::new(HostStreamSlotPermit {
-            owner,
-            owner_streams: Arc::clone(&self.owner_streams),
-        }))
-    }
 
-    pub(crate) fn is_live(&self, handle: u64) -> bool {
-        self.tx_table.lock().contains_key(&handle) || self.rx_table.lock().contains_key(&handle)
-    }
-
-    /// Open a generation-bound wire stream pair `(tx_handle, rx_handle)` on
-    /// `ctx`, anchored to `cordis-core`'s portable capability stream ledger,
-    /// enforcing `limits.max_concurrent_streams` and `limits.max_frame_bytes`.
-    pub(crate) fn open_wire_stream(
-        self: &Arc<Self>,
-        ctx: &ForeignContext,
-        initial_credit: u32,
-        limits: CordisStreamLimits,
-    ) -> Result<(u64, u64), CordisStreamError> {
-        self.open_wire_stream_inner(ctx, initial_credit, limits, false)
-    }
-
-    /// Open a generation-bound wire stream for a serialized execution domain
-    /// (such as Wasmtime) without issuing a doomed `PortableCapabilityOwned`.
-    pub(crate) fn open_wire_stream_for_serialized_domain(
-        self: &Arc<Self>,
-        ctx: &ForeignContext,
-        initial_credit: u32,
-        limits: CordisStreamLimits,
-    ) -> Result<(u64, u64), CordisStreamError> {
-        self.open_wire_stream_inner(ctx, initial_credit, limits, true)
-    }
-
-    fn open_wire_stream_inner(
-        self: &Arc<Self>,
-        ctx: &ForeignContext,
-        initial_credit: u32,
-        limits: CordisStreamLimits,
-        serialized_domain: bool,
-    ) -> Result<(u64, u64), CordisStreamError> {
-        let owner = ctx
-            .fiber_projection()
-            .map_err(|_| CordisStreamError::Capability(PortableCapabilityError::StaleGeneration))?
-            .fiber_id()
-            .clone();
-        let permit = self.claim_live_stream(owner, limits.max_concurrent_streams)?;
-        let tx_handle = self.alloc_id();
-        let rx_handle = self.alloc_id();
-        const MAX_STREAM_CREDIT: usize = 65_536;
-        let capped_credit = (initial_credit as usize).min(MAX_STREAM_CREDIT);
-        let queue = Arc::new(BoundedCreditQueue::new(capped_credit));
-        let anchor_state = Arc::new(Mutex::new(WireAnchorState {
-            closed: false,
-            anchor: None,
-        }));
-
-        let close_q = Arc::clone(&queue);
-        let cleanup_state = Arc::clone(&anchor_state);
-        let weak_reg: Weak<Self> = Arc::downgrade(self);
-        let on_close: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
-            close_q.close();
-            let (taken_anchor, removed_tx, removed_rx) = {
-                let mut state = cleanup_state.lock();
-                state.closed = true;
-                let taken_anchor = state.anchor.take();
-                if let Some(reg) = weak_reg.upgrade() {
-                    let removed_tx = reg.tx_table.lock().remove(&tx_handle);
-                    let removed_rx = reg.rx_table.lock().remove(&rx_handle);
-                    (taken_anchor, removed_tx, removed_rx)
-                } else {
-                    (taken_anchor, None, None)
+        pub(super) fn alloc_id(&self) -> u64 {
+            loop {
+                let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let hashed = self.hash_builder.hash_one((seq, self.id_seed));
+                let token = Self::splitmix64(hashed);
+                if token != 0
+                    && !self.tx_table.lock().contains_key(&token)
+                    && !self.rx_table.lock().contains_key(&token)
+                {
+                    return token;
                 }
-            };
-            drop(taken_anchor);
-            drop(removed_tx);
-            drop(removed_rx);
-        });
-        let anchor = if serialized_domain {
-            CoreStreamAnchor::open_generation_effect(ctx, on_close)?
-        } else {
-            CoreStreamAnchor::open_on_foreign_context(ctx, initial_credit as usize, on_close)?
-        };
-
-        let tx_entry = Arc::new(HostTxEntry {
-            queue: Arc::clone(&queue),
-            max_frame_bytes: limits.max_frame_bytes,
-            _paired_rx: rx_handle,
-            _anchor: Arc::clone(&anchor_state),
-            _permit: Arc::clone(&permit),
-        });
-        let rx_entry = Arc::new(HostRxKind::Wire {
-            queue,
-            max_frame_bytes: limits.max_frame_bytes,
-            paired_tx: tx_handle,
-            _anchor: Arc::clone(&anchor_state),
-            _permit: permit,
-        });
-        {
-            let mut state = anchor_state.lock();
-            if state.closed {
-                drop(state);
-                drop(anchor);
-                drop(tx_entry);
-                drop(rx_entry);
-                return Err(CordisStreamError::Closed);
             }
-            state.anchor = Some(anchor);
-            self.tx_table.lock().insert(tx_handle, tx_entry);
-            self.rx_table.lock().insert(rx_handle, rx_entry);
         }
-        Ok((tx_handle, rx_handle))
-    }
 
-    /// Register a static Rust plugin's `WireStreamRxOps` into the registry,
-    /// attaching a generation-scoped `effect_sync` cleanup onto `ctx` so the
-    /// entry is deterministically reaped on Fiber disposal/restart, and
-    /// returning a transferable `rx_handle` consumable by Stabby/Wasm/Static.
-    pub(crate) fn register_native_rx(
-        self: &Arc<Self>,
-        ctx: &cordis_core::Context,
-        rx: Arc<dyn WireStreamRxOps>,
-        preferred_codec: WireCodec,
-        limits: CordisStreamLimits,
-    ) -> Result<u64, CordisStreamError> {
-        let fctx = ForeignContext::try_new(ctx.clone())
-            .map_err(|_| CordisStreamError::Capability(PortableCapabilityError::StaleGeneration))?;
-        let owner = fctx
-            .fiber_projection()
-            .map_err(|_| CordisStreamError::Capability(PortableCapabilityError::StaleGeneration))?
-            .fiber_id()
-            .clone();
-        let permit = self.claim_live_stream(owner, limits.max_concurrent_streams)?;
-        let rx_handle = self.alloc_id();
-        let cleanup_ops = Arc::clone(&rx);
-        let cleanup_state = Arc::new(Mutex::new(WireAnchorState {
-            closed: false,
-            anchor: None,
-        }));
-        let cleanup_state_cb = Arc::clone(&cleanup_state);
-        let weak_reg: Weak<Self> = Arc::downgrade(self);
-        let anchor = CoreStreamAnchor::open_on_core_context(
-            ctx,
-            1,
-            Box::new(move || {
-                let (taken_anchor, removed) = {
-                    let mut state = cleanup_state_cb.lock();
+        fn claim_live_stream(
+            &self,
+            owner: cordis_core::FiberId,
+            max_concurrent_streams: usize,
+        ) -> Result<Arc<HostStreamSlotPermit>, CordisStreamError> {
+            let mut map = self.owner_streams.lock();
+            let current = map.get(&owner).copied().unwrap_or(0);
+            if current >= max_concurrent_streams {
+                return Err(CordisStreamError::MaxConcurrentStreamsExceeded {
+                    limit: max_concurrent_streams,
+                });
+            }
+            let next = current
+                .checked_add(1)
+                .expect("owner_streams count overflow");
+            map.insert(owner.clone(), next);
+            drop(map);
+            Ok(Arc::new(HostStreamSlotPermit {
+                owner,
+                owner_streams: Arc::clone(&self.owner_streams),
+            }))
+        }
+
+        pub(crate) fn is_live(&self, handle: u64) -> bool {
+            self.tx_table.lock().contains_key(&handle) || self.rx_table.lock().contains_key(&handle)
+        }
+
+        /// Open a generation-bound wire stream pair `(tx_handle, rx_handle)` on
+        /// `ctx`, anchored to `cordis-core`'s portable capability stream ledger,
+        /// enforcing `limits.max_concurrent_streams` and `limits.max_frame_bytes`.
+        pub(crate) fn open_wire_stream(
+            self: &Arc<Self>,
+            ctx: &ForeignContext,
+            initial_credit: u32,
+            limits: CordisStreamLimits,
+        ) -> Result<(u64, u64), CordisStreamError> {
+            self.open_wire_stream_inner(ctx, initial_credit, limits, false)
+        }
+
+        /// Open a generation-bound wire stream for a serialized execution domain
+        /// (such as Wasmtime) without issuing a doomed `PortableCapabilityOwned`.
+        pub(crate) fn open_wire_stream_for_serialized_domain(
+            self: &Arc<Self>,
+            ctx: &ForeignContext,
+            initial_credit: u32,
+            limits: CordisStreamLimits,
+        ) -> Result<(u64, u64), CordisStreamError> {
+            self.open_wire_stream_inner(ctx, initial_credit, limits, true)
+        }
+
+        fn open_wire_stream_inner(
+            self: &Arc<Self>,
+            ctx: &ForeignContext,
+            initial_credit: u32,
+            limits: CordisStreamLimits,
+            serialized_domain: bool,
+        ) -> Result<(u64, u64), CordisStreamError> {
+            if initial_credit == 0 {
+                return Err(CordisStreamError::Codec(
+                    "stream initial_credit must be > 0".into(),
+                ));
+            }
+            if initial_credit > MAX_STREAM_CREDIT {
+                return Err(CordisStreamError::Capability(
+                    PortableCapabilityError::CreditOverflow,
+                ));
+            }
+            let checked_credit = initial_credit as usize;
+            let owner = ctx
+                .fiber_projection()
+                .map_err(|_| {
+                    CordisStreamError::Capability(PortableCapabilityError::StaleGeneration)
+                })?
+                .fiber_id()
+                .clone();
+            let permit = self.claim_live_stream(owner.clone(), limits.max_concurrent_streams)?;
+            let tx_handle = self.alloc_id();
+            let rx_handle = self.alloc_id();
+            let queue = Arc::new(BoundedCreditQueue::new(checked_credit)?);
+            let anchor_state = Arc::new(Mutex::new(WireAnchorState {
+                closed: false,
+                anchor: None,
+            }));
+
+            let close_q = Arc::clone(&queue);
+            let cleanup_state = Arc::clone(&anchor_state);
+            let weak_reg: Weak<Self> = Arc::downgrade(self);
+            let on_close: Box<dyn FnOnce() + Send + Sync> = Box::new(move || {
+                close_q.close();
+                let (taken_anchor, removed_tx, removed_rx) = {
+                    let mut state = cleanup_state.lock();
                     state.closed = true;
                     let taken_anchor = state.anchor.take();
-                    let removed = weak_reg
-                        .upgrade()
-                        .and_then(|reg| reg.rx_table.lock().remove(&rx_handle));
-                    (taken_anchor, removed)
-                };
-                let _ = cleanup_ops.close();
-                drop(taken_anchor);
-                drop(removed);
-            }),
-        )?;
-        let entry = Arc::new(HostRxKind::NativeBridge {
-            ops: rx,
-            preferred_codec,
-            max_frame_bytes: limits.max_frame_bytes,
-            cleanup: Arc::clone(&cleanup_state),
-            _permit: permit,
-        });
-        {
-            let mut state = cleanup_state.lock();
-            if state.closed {
-                drop(state);
-                drop(anchor);
-                drop(entry);
-                return Err(CordisStreamError::Closed);
-            }
-            state.anchor = Some(anchor);
-            self.rx_table.lock().insert(rx_handle, entry);
-        }
-        Ok(rx_handle)
-    }
-
-    pub(crate) fn tx_max_frame_bytes(&self, tx_handle: u64) -> Result<usize, CordisStreamError> {
-        self.tx_table
-            .lock()
-            .get(&tx_handle)
-            .map(|entry| entry.max_frame_bytes)
-            .ok_or(CordisStreamError::InvalidHandle(tx_handle))
-    }
-
-    pub(crate) async fn send(
-        &self,
-        tx_handle: u64,
-        codec: WireCodec,
-        payload: AbiBytes,
-    ) -> Result<(), CordisStreamError> {
-        let entry = self
-            .tx_table
-            .lock()
-            .get(&tx_handle)
-            .cloned()
-            .ok_or(CordisStreamError::InvalidHandle(tx_handle))?;
-        let len = payload.as_slice().len();
-        if len > entry.max_frame_bytes {
-            return Err(CordisStreamError::FrameTooLarge {
-                len,
-                limit: entry.max_frame_bytes,
-            });
-        }
-        entry.queue.send(WireFrame { codec, payload }).await
-    }
-
-    pub(crate) async fn recv(
-        &self,
-        rx_handle: u64,
-    ) -> Result<Option<(WireCodec, AbiBytes)>, CordisStreamError> {
-        let entry = self
-            .rx_table
-            .lock()
-            .get(&rx_handle)
-            .cloned()
-            .ok_or(CordisStreamError::InvalidHandle(rx_handle))?;
-        match entry.as_ref() {
-            HostRxKind::Wire {
-                queue,
-                max_frame_bytes,
-                ..
-            } => {
-                let Some(frame) = queue.recv().await? else {
-                    // Stream reached clean EOF: reclaim rx_table entry & quota permit immediately.
-                    let _ = self.close(rx_handle);
-                    return Ok(None);
-                };
-                let len = frame.payload.as_slice().len();
-                if len > *max_frame_bytes {
-                    return Err(CordisStreamError::FrameTooLarge {
-                        len,
-                        limit: *max_frame_bytes,
-                    });
-                }
-                Ok(Some((frame.codec, frame.payload)))
-            }
-            HostRxKind::NativeBridge {
-                ops,
-                preferred_codec,
-                max_frame_bytes,
-                ..
-            } => match ops.recv_wire(*preferred_codec).await {
-                AbiOutcome::Ok(maybe_env) => match Option::<cordis_plugin_abi::stabby_v1::AbiEnvelope>::from(maybe_env) {
-                    Some(env) => {
-                        let len = env.payload.as_slice().len();
-                        if len > *max_frame_bytes {
-                            return Err(CordisStreamError::FrameTooLarge {
-                                len,
-                                limit: *max_frame_bytes,
-                            });
-                        }
-                        Ok(Some((env.codec, env.payload.ensure_host_owned())))
+                    if let Some(reg) = weak_reg.upgrade() {
+                        let removed_tx = reg.tx_table.lock().remove(&tx_handle);
+                        let removed_rx = reg.rx_table.lock().remove(&rx_handle);
+                        (taken_anchor, removed_tx, removed_rx)
+                    } else {
+                        (taken_anchor, None, None)
                     }
-                    None => {
+                };
+                drop(taken_anchor);
+                drop(removed_tx);
+                drop(removed_rx);
+            });
+            let anchor = if serialized_domain {
+                CoreStreamAnchor::open_generation_effect(ctx, on_close)?
+            } else {
+                CoreStreamAnchor::open_on_foreign_context(ctx, checked_credit, on_close)?
+            };
+
+            let tx_entry = Arc::new(HostTxEntry {
+                queue: Arc::clone(&queue),
+                max_frame_bytes: limits.max_frame_bytes,
+                _paired_rx: rx_handle,
+                _anchor: Arc::clone(&anchor_state),
+                _permit: Arc::clone(&permit),
+            });
+            let rx_entry = Arc::new(HostRxEntry {
+                transfer_state: Mutex::new(RxTransferState::Owned(owner)),
+                kind: HostRxKind::Wire {
+                    queue,
+                    paired_tx: tx_handle,
+                    _anchor: Arc::clone(&anchor_state),
+                    _permit: permit,
+                },
+            });
+            {
+                let mut state = anchor_state.lock();
+                if state.closed {
+                    drop(state);
+                    drop(anchor);
+                    drop(tx_entry);
+                    drop(rx_entry);
+                    return Err(CordisStreamError::Closed);
+                }
+                state.anchor = Some(anchor);
+                self.tx_table.lock().insert(tx_handle, tx_entry);
+                self.rx_table.lock().insert(rx_handle, rx_entry);
+            }
+            Ok((tx_handle, rx_handle))
+        }
+
+        /// Register a static Rust plugin's `WireStreamRxOps` into the registry,
+        /// attaching a generation-scoped cleanup onto `ctx` so the entry is
+        /// deterministically reaped on Fiber disposal/restart, and returning a
+        /// transferable `rx_handle` consumable by Stabby/Wasm/Static.
+        pub(crate) fn register_native_rx(
+            self: &Arc<Self>,
+            ctx: &cordis_core::Context,
+            rx: Arc<dyn WireStreamRxOps>,
+            preferred_codec: WireCodec,
+            limits: CordisStreamLimits,
+        ) -> Result<u64, CordisStreamError> {
+            let fctx = ForeignContext::try_new(ctx.clone()).map_err(|_| {
+                CordisStreamError::Capability(PortableCapabilityError::StaleGeneration)
+            })?;
+            let owner = fctx
+                .fiber_projection()
+                .map_err(|_| {
+                    CordisStreamError::Capability(PortableCapabilityError::StaleGeneration)
+                })?
+                .fiber_id()
+                .clone();
+            let permit = self.claim_live_stream(owner.clone(), limits.max_concurrent_streams)?;
+            let rx_handle = self.alloc_id();
+            let cleanup_ops = Arc::clone(&rx);
+            let cleanup_state = Arc::new(Mutex::new(WireAnchorState {
+                closed: false,
+                anchor: None,
+            }));
+            let cleanup_state_cb = Arc::clone(&cleanup_state);
+            let weak_reg: Weak<Self> = Arc::downgrade(self);
+            let anchor = CoreStreamAnchor::open_on_core_context(
+                ctx,
+                1,
+                Box::new(move || {
+                    let (taken_anchor, removed) = {
+                        let mut state = cleanup_state_cb.lock();
+                        state.closed = true;
+                        let taken_anchor = state.anchor.take();
+                        let removed = weak_reg
+                            .upgrade()
+                            .and_then(|reg| reg.rx_table.lock().remove(&rx_handle));
+                        (taken_anchor, removed)
+                    };
+                    let _ = cleanup_ops.close();
+                    drop(taken_anchor);
+                    drop(removed);
+                }),
+            )?;
+            let entry = Arc::new(HostRxEntry {
+                transfer_state: Mutex::new(RxTransferState::Owned(owner)),
+                kind: HostRxKind::NativeBridge {
+                    ops: rx,
+                    preferred_codec,
+                    max_frame_bytes: limits.max_frame_bytes,
+                    cleanup: Arc::clone(&cleanup_state),
+                    _permit: permit,
+                },
+            });
+            {
+                let mut state = cleanup_state.lock();
+                if state.closed {
+                    drop(state);
+                    drop(anchor);
+                    drop(entry);
+                    return Err(CordisStreamError::Closed);
+                }
+                state.anchor = Some(anchor);
+                self.rx_table.lock().insert(rx_handle, entry);
+            }
+            Ok(rx_handle)
+        }
+
+        /// Rotates `rx_handle` from `Owned(caller_fiber)` into `InTransit { from, token }`.
+        ///
+        /// Allocates `token` outside `rx_table.lock()` to prevent reentrant lock recursion.
+        pub(crate) fn prepare_export_rx(
+            &self,
+            caller_fiber: &cordis_core::FiberId,
+            rx_handle: u64,
+        ) -> Result<u64, CordisStreamError> {
+            let token = self.alloc_id();
+            let entry = self
+                .rx_table
+                .lock()
+                .get(&rx_handle)
+                .cloned()
+                .ok_or(CordisStreamError::InvalidHandle(rx_handle))?;
+            let mut st = entry.transfer_state.lock();
+            match &*st {
+                RxTransferState::Owned(owner) if owner == caller_fiber => {
+                    *st = RxTransferState::InTransit {
+                        from: owner.clone(),
+                        token,
+                    };
+                    Ok(token)
+                }
+                RxTransferState::Owned(_) => Err(CordisStreamError::Capability(
+                    PortableCapabilityError::MissingOwnedClaim,
+                )),
+                RxTransferState::InTransit { .. } => Err(CordisStreamError::Capability(
+                    PortableCapabilityError::DuplicateOwnedClaim,
+                )),
+            }
+        }
+
+        /// Claims an `InTransit` `rx_handle` matching `transfer_token` into `dest_fiber`.
+        pub(crate) fn claim_rx(
+            &self,
+            dest_fiber: cordis_core::FiberId,
+            rx_handle: u64,
+            transfer_token: u64,
+        ) -> Result<(), CordisStreamError> {
+            if transfer_token == 0 {
+                return Err(CordisStreamError::Capability(
+                    PortableCapabilityError::MissingOwnedClaim,
+                ));
+            }
+            let rx_map = self.rx_table.lock();
+            let entry = rx_map
+                .get(&rx_handle)
+                .ok_or(CordisStreamError::InvalidHandle(rx_handle))?;
+            let mut st = entry.transfer_state.lock();
+            match &*st {
+                RxTransferState::InTransit { token, .. } if *token == transfer_token => {
+                    *st = RxTransferState::Owned(dest_fiber);
+                    Ok(())
+                }
+                RxTransferState::InTransit { .. } | RxTransferState::Owned(_) => Err(
+                    CordisStreamError::Capability(PortableCapabilityError::MissingOwnedClaim),
+                ),
+            }
+        }
+
+        /// Closes `rx_handle` if and only if it remains unclaimed with `transfer_token`.
+        pub(crate) fn close_if_unclaimed(
+            &self,
+            rx_handle: u64,
+            transfer_token: u64,
+        ) -> Result<(), CordisStreamError> {
+            if transfer_token == 0 {
+                return Err(CordisStreamError::Capability(
+                    PortableCapabilityError::MissingOwnedClaim,
+                ));
+            }
+            let removed_rx = {
+                let mut rx_map = self.rx_table.lock();
+                let Some(entry) = rx_map.get(&rx_handle) else {
+                    return Ok(());
+                };
+                let should_remove = match &*entry.transfer_state.lock() {
+                    RxTransferState::InTransit { token, .. } if *token == transfer_token => true,
+                    RxTransferState::InTransit { .. } => {
+                        return Err(CordisStreamError::Capability(
+                            PortableCapabilityError::MissingOwnedClaim,
+                        ));
+                    }
+                    RxTransferState::Owned(_) => false,
+                };
+                if should_remove {
+                    rx_map.remove(&rx_handle)
+                } else {
+                    None
+                }
+            };
+            if let Some(rx) = removed_rx {
+                self.close_removed_rx_entry(rx);
+            }
+            Ok(())
+        }
+
+        pub(crate) fn tx_max_frame_bytes(
+            &self,
+            tx_handle: u64,
+        ) -> Result<usize, CordisStreamError> {
+            self.tx_table
+                .lock()
+                .get(&tx_handle)
+                .map(|entry| entry.max_frame_bytes)
+                .ok_or(CordisStreamError::InvalidHandle(tx_handle))
+        }
+
+        pub(crate) async fn send(
+            &self,
+            tx_handle: u64,
+            codec: WireCodec,
+            payload: AbiBytes,
+        ) -> Result<(), CordisStreamError> {
+            let entry = self
+                .tx_table
+                .lock()
+                .get(&tx_handle)
+                .cloned()
+                .ok_or(CordisStreamError::InvalidHandle(tx_handle))?;
+            let len = payload.as_slice().len();
+            if len > entry.max_frame_bytes {
+                return Err(CordisStreamError::FrameTooLarge {
+                    len,
+                    limit: entry.max_frame_bytes,
+                });
+            }
+            entry.queue.send(WireFrame { codec, payload }).await
+        }
+
+        pub(crate) async fn recv(
+            &self,
+            rx_handle: u64,
+        ) -> Result<Option<(WireCodec, AbiBytes)>, CordisStreamError> {
+            let entry = self
+                .rx_table
+                .lock()
+                .get(&rx_handle)
+                .cloned()
+                .ok_or(CordisStreamError::InvalidHandle(rx_handle))?;
+            if matches!(
+                *entry.transfer_state.lock(),
+                RxTransferState::InTransit { .. }
+            ) {
+                return Err(CordisStreamError::Capability(
+                    PortableCapabilityError::MissingOwnedClaim,
+                ));
+            }
+            match &entry.kind {
+                HostRxKind::Wire { queue, .. } => {
+                    let Some(frame) = queue.recv().await? else {
                         let _ = self.close(rx_handle);
-                        Ok(None)
+                        return Ok(None);
+                    };
+                    Ok(Some((frame.codec, frame.payload)))
+                }
+                HostRxKind::NativeBridge {
+                    ops,
+                    preferred_codec,
+                    max_frame_bytes,
+                    ..
+                } => match ops.recv_wire(*preferred_codec).await {
+                    AbiOutcome::Ok(maybe_env) => {
+                        match Option::<cordis_plugin_abi::stabby_v1::AbiEnvelope>::from(maybe_env) {
+                            Some(env) => {
+                                let len = env.payload.as_slice().len();
+                                if len > *max_frame_bytes {
+                                    return Err(CordisStreamError::FrameTooLarge {
+                                        len,
+                                        limit: *max_frame_bytes,
+                                    });
+                                }
+                                Ok(Some((env.codec, env.payload.ensure_host_owned())))
+                            }
+                            None => {
+                                let _ = self.close(rx_handle);
+                                Ok(None)
+                            }
+                        }
+                    }
+                    AbiOutcome::Err(err) => Err(CordisStreamError::Codec(format!(
+                        "{}: {}",
+                        err.code.as_str(),
+                        err.message.as_str()
+                    ))),
+                    AbiOutcome::Panicked(diagnostic) => {
+                        Err(CordisStreamError::Codec(diagnostic.as_str().to_owned()))
                     }
                 },
-                AbiOutcome::Err(err) => Err(CordisStreamError::Codec(format!(
-                    "{}: {}",
-                    err.code.as_str(),
-                    err.message.as_str()
-                ))),
-                AbiOutcome::Panicked(diagnostic) => {
-                    Err(CordisStreamError::Codec(diagnostic.as_str().to_owned()))
-                }
-            },
-        }
-    }
-
-    pub(crate) fn grant(&self, rx_handle: u64, credit: u32) -> Result<(), CordisStreamError> {
-        let entry = self
-            .rx_table
-            .lock()
-            .get(&rx_handle)
-            .cloned()
-            .ok_or(CordisStreamError::InvalidHandle(rx_handle))?;
-        match entry.as_ref() {
-            HostRxKind::Wire { queue, .. } => queue.grant(credit as usize),
-            HostRxKind::NativeBridge { ops, .. } => {
-                ops.grant(credit).map_err(|e| CordisStreamError::Codec(e.message.as_str().to_owned()))
             }
         }
-    }
 
-    pub(crate) fn close(&self, handle: u64) -> Result<(), CordisStreamError> {
-        if let Some(tx) = self.tx_table.lock().remove(&handle) {
-            tx.queue.finish_sender();
-            return Ok(());
+        pub(crate) fn grant(&self, rx_handle: u64, credit: u32) -> Result<(), CordisStreamError> {
+            if credit == 0 {
+                return Err(CordisStreamError::Codec(
+                    "stream credit grant must be > 0".into(),
+                ));
+            }
+            if credit > MAX_STREAM_CREDIT {
+                return Err(CordisStreamError::Capability(
+                    PortableCapabilityError::CreditOverflow,
+                ));
+            }
+            let entry = self
+                .rx_table
+                .lock()
+                .get(&rx_handle)
+                .cloned()
+                .ok_or(CordisStreamError::InvalidHandle(rx_handle))?;
+            if matches!(
+                *entry.transfer_state.lock(),
+                RxTransferState::InTransit { .. }
+            ) {
+                return Err(CordisStreamError::Capability(
+                    PortableCapabilityError::MissingOwnedClaim,
+                ));
+            }
+            match &entry.kind {
+                HostRxKind::Wire { queue, .. } => queue.grant(credit as usize),
+                HostRxKind::NativeBridge { ops, .. } => ops
+                    .grant(credit)
+                    .map_err(|e| CordisStreamError::Codec(e.message.as_str().to_owned())),
+            }
         }
-        if let Some(rx) = self.rx_table.lock().remove(&handle) {
-            match rx.as_ref() {
+
+        fn close_removed_rx_entry(&self, rx: Arc<HostRxEntry>) {
+            match &rx.kind {
                 HostRxKind::Wire {
                     queue,
                     paired_tx,
                     _anchor,
                     ..
                 } => {
-                    // Take anchor out of mutex BEFORE dropping so CoreStreamAnchor
-                    // is never dropped while holding `_anchor.lock()`.
                     let (anchor, paired) = {
                         let mut state = _anchor.lock();
                         state.closed = true;
@@ -1268,11 +1384,29 @@ impl HostStreamRegistry {
                     drop(anchor);
                 }
             }
-            return Ok(());
         }
-        // Idempotent close on an already-closed handle is harmless.
-        Ok(())
+
+        pub(crate) fn close(&self, handle: u64) -> Result<(), CordisStreamError> {
+            let removed_tx = self.tx_table.lock().remove(&handle);
+            if let Some(tx) = removed_tx {
+                tx.queue.finish_sender();
+                return Ok(());
+            }
+            let removed_rx = self.rx_table.lock().remove(&handle);
+            if let Some(rx) = removed_rx {
+                self.close_removed_rx_entry(rx);
+                return Ok(());
+            }
+            Ok(())
+        }
     }
 }
 
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(feature = "native-dlopen", feature = "wasm-host", test)
+))]
+pub(crate) use host_stream_registry::HostStreamRegistry;
 
+#[cfg(test)]
+mod tests;

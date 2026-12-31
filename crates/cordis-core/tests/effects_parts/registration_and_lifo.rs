@@ -418,6 +418,7 @@ pub(crate) async fn verify_loading_and_active_generations_admit_cleanup() {
         vec!["active", "loading"],
         "both admitted, drained LIFO"
     );
+    *slot.lock() = None;
 }
 
 pub(crate) async fn verify_pending_fiber_refuses_new_cleanup() {
@@ -448,6 +449,9 @@ pub(crate) async fn verify_pending_fiber_refuses_new_cleanup() {
         ),
         "the async path shares the gate"
     );
+    drop(pending_ctx);
+    *slot.lock() = None;
+    dependent.dispose().await.unwrap();
 }
 
 pub(crate) async fn verify_failed_fiber_refuses_new_cleanup() {
@@ -484,6 +488,9 @@ pub(crate) async fn verify_failed_fiber_refuses_new_cleanup() {
         ),
         "a stable Failed fiber rejects new generation-owned cleanup"
     );
+    drop(failed_ctx);
+    *slot.lock() = None;
+    fiber_handle.dispose().await.unwrap();
 }
 
 pub(crate) async fn verify_effect_cleanup_runs_on_unload_and_on_dispose() {

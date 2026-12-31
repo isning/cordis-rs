@@ -203,6 +203,7 @@ where
     }
 }
 
+#[cfg(any(test, feature = "internal-api"))]
 static SHARED_UNATTACHED: OnceLock<Arc<RuntimeBinding>> = OnceLock::new();
 
 #[cfg(not(target_family = "wasm"))]
@@ -242,6 +243,7 @@ impl RuntimeBinding {
     /// so it never poisons unrelated callers with an earlier caller's runtime)
     /// across unattached completion helpers, giving zero threads when unused
     /// and a fixed fallback runtime once needed (ADR 0029).
+    #[cfg(any(test, feature = "internal-api"))]
     pub(crate) fn shared_unattached() -> Arc<Self> {
         Arc::clone(SHARED_UNATTACHED.get_or_init(|| {
             Arc::new(Self {
@@ -510,84 +512,95 @@ mod tests {
 
     #[test]
     fn runtime_binding_dual_handle_capture_and_filtering_table() {
-        let mut failures = Vec::new();
-        for c in RUNTIME_CAPTURE_CASES {
-            let explicit_rt = make_mt();
-            let ambient_mt = make_mt();
-            let create_ct = make_ct();
-            let query_ct = make_ct();
-            let other_mt = make_mt();
+        crate::run_serialized_core_test(
+            "runtime_binding_dual_handle_capture_and_filtering_table",
+            || {
+                let mut failures = Vec::new();
+                for c in RUNTIME_CAPTURE_CASES {
+                    let explicit_rt = make_mt();
+                    let ambient_mt = make_mt();
+                    let create_ct = make_ct();
+                    let query_ct = make_ct();
+                    let other_mt = make_mt();
 
-            let binding = match c.create {
-                CreateScope::ExplicitMultiThread => {
-                    let _g = create_ct.enter();
-                    RuntimeBinding::new(Some(explicit_rt.handle().clone()))
-                }
-                CreateScope::AmbientMultiThread => {
-                    let _g = ambient_mt.enter();
-                    RuntimeBinding::new(None)
-                }
-                CreateScope::EphemeralCurrentThread => {
-                    let _g = create_ct.enter();
-                    RuntimeBinding::new(None)
-                }
-                CreateScope::SharedUnattached => RuntimeBinding::shared_unattached(),
-            };
+                    let binding = match c.create {
+                        CreateScope::ExplicitMultiThread => {
+                            let _g = create_ct.enter();
+                            RuntimeBinding::new(Some(explicit_rt.handle().clone()))
+                        }
+                        CreateScope::AmbientMultiThread => {
+                            let _g = ambient_mt.enter();
+                            RuntimeBinding::new(None)
+                        }
+                        CreateScope::EphemeralCurrentThread => {
+                            let _g = create_ct.enter();
+                            RuntimeBinding::new(None)
+                        }
+                        CreateScope::SharedUnattached => RuntimeBinding::shared_unattached(),
+                    };
 
-            let (comp, exec) = match c.query {
-                QueryScope::OffRuntime => (binding.completion_handle(), binding.execution_handle()),
-                QueryScope::EphemeralCurrentThread => {
-                    let _g = query_ct.enter();
-                    (binding.completion_handle(), binding.execution_handle())
-                }
-                QueryScope::OtherMultiThread => {
-                    let _g = other_mt.enter();
-                    (binding.completion_handle(), binding.execution_handle())
-                }
-            };
+                    let (comp, exec) = match c.query {
+                        QueryScope::OffRuntime => {
+                            (binding.completion_handle(), binding.execution_handle())
+                        }
+                        QueryScope::EphemeralCurrentThread => {
+                            let _g = query_ct.enter();
+                            (binding.completion_handle(), binding.execution_handle())
+                        }
+                        QueryScope::OtherMultiThread => {
+                            let _g = other_mt.enter();
+                            (binding.completion_handle(), binding.execution_handle())
+                        }
+                    };
 
-            if comp.runtime_flavor() != RuntimeFlavor::MultiThread {
-                failures.push(format!(
-                    "[{}] completion_handle returned non-MultiThread {:?}",
-                    c.name,
-                    comp.runtime_flavor()
-                ));
-            }
-            if exec.runtime_flavor() != RuntimeFlavor::MultiThread {
-                failures.push(format!(
-                    "[{}] execution_handle returned non-MultiThread {:?}",
-                    c.name,
-                    exec.runtime_flavor()
-                ));
-            }
+                    if comp.runtime_flavor() != RuntimeFlavor::MultiThread {
+                        failures.push(format!(
+                            "[{}] completion_handle returned non-MultiThread {:?}",
+                            c.name,
+                            comp.runtime_flavor()
+                        ));
+                    }
+                    if exec.runtime_flavor() != RuntimeFlavor::MultiThread {
+                        failures.push(format!(
+                            "[{}] execution_handle returned non-MultiThread {:?}",
+                            c.name,
+                            exec.runtime_flavor()
+                        ));
+                    }
 
-            let classify = |h: &Handle| -> ExpectedHandle {
-                if h.id() == explicit_rt.handle().id() {
-                    ExpectedHandle::Explicit
-                } else if h.id() == ambient_mt.handle().id() {
-                    ExpectedHandle::Captured
-                } else if h.id() == other_mt.handle().id() {
-                    ExpectedHandle::QueryOther
-                } else {
-                    assert_ne!(h.id(), create_ct.handle().id());
-                    assert_ne!(h.id(), query_ct.handle().id());
-                    ExpectedHandle::DedicatedFallback
+                    let classify = |h: &Handle| -> ExpectedHandle {
+                        if h.id() == explicit_rt.handle().id() {
+                            ExpectedHandle::Explicit
+                        } else if h.id() == ambient_mt.handle().id() {
+                            ExpectedHandle::Captured
+                        } else if h.id() == other_mt.handle().id() {
+                            ExpectedHandle::QueryOther
+                        } else {
+                            assert_ne!(h.id(), create_ct.handle().id());
+                            assert_ne!(h.id(), query_ct.handle().id());
+                            ExpectedHandle::DedicatedFallback
+                        }
+                    };
+
+                    let actual_comp = classify(&comp);
+                    let actual_exec = classify(&exec);
+                    if actual_comp != c.expect_completion || actual_exec != c.expect_execution {
+                        failures.push(format!(
+                            "[{}] expected (comp={:?}, exec={:?}), got (comp={:?}, exec={:?})",
+                            c.name,
+                            c.expect_completion,
+                            c.expect_execution,
+                            actual_comp,
+                            actual_exec
+                        ));
+                    }
                 }
-            };
-
-            let actual_comp = classify(&comp);
-            let actual_exec = classify(&exec);
-            if actual_comp != c.expect_completion || actual_exec != c.expect_execution {
-                failures.push(format!(
-                    "[{}] expected (comp={:?}, exec={:?}), got (comp={:?}, exec={:?})",
-                    c.name, c.expect_completion, c.expect_execution, actual_comp, actual_exec
-                ));
-            }
-        }
-        assert!(
-            failures.is_empty(),
-            "RuntimeCaptureCase table failures:\n{}",
-            failures.join("\n")
+                assert!(
+                    failures.is_empty(),
+                    "RuntimeCaptureCase table failures:\n{}",
+                    failures.join("\n")
+                );
+            },
         );
     }
 

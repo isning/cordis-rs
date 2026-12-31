@@ -68,12 +68,27 @@ impl ParkedCycle {
         let provider_domain = V8CompatibilityDomainId::new("t129/provider").unwrap();
         let source_domain = V8CompatibilityDomainId::new("t129/source").unwrap();
         let consumer_domain = V8CompatibilityDomainId::new("t129/consumer").unwrap();
-        let provider_executor =
-            Arc::new(V8ActorExecutor::start_compatibility_domain(provider_domain.clone()).unwrap());
-        let source_executor =
-            Arc::new(V8ActorExecutor::start_compatibility_domain(source_domain.clone()).unwrap());
-        let consumer_executor =
-            Arc::new(V8ActorExecutor::start_compatibility_domain(consumer_domain.clone()).unwrap());
+        let provider_executor = Arc::new(
+            V8ActorExecutor::start_compatibility_domain(
+                provider_domain.clone(),
+                cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+            )
+            .unwrap(),
+        );
+        let source_executor = Arc::new(
+            V8ActorExecutor::start_compatibility_domain(
+                source_domain.clone(),
+                cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+            )
+            .unwrap(),
+        );
+        let consumer_executor = Arc::new(
+            V8ActorExecutor::start_compatibility_domain(
+                consumer_domain.clone(),
+                cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+            )
+            .unwrap(),
+        );
         let provider = root
             .spawn(prepared(
                 "t129/provider",
@@ -132,8 +147,13 @@ impl ParkedCycle {
 
     async fn replacement_roundtrip(&self) -> FiberHandle {
         let domain = V8CompatibilityDomainId::new("t129/replacement-consumer").unwrap();
-        let executor =
-            Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+        let executor = Arc::new(
+            V8ActorExecutor::start_compatibility_domain(
+                domain.clone(),
+                cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+            )
+            .unwrap(),
+        );
         let consumer = self
             .root
             .spawn(prepared(
@@ -294,8 +314,13 @@ async fn hard_interrupt_retires_parked_actor_and_replacement_remains_healthy() {
         V8ActorTerminal::Interrupted
     );
     assert_eq!(old_executor.snapshot().unjoined_actor_threads(), 0);
-    cycle.source_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    cycle.source_executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     cycle.source = cycle
         .root
         .spawn(prepared(
@@ -386,12 +411,27 @@ async fn harness_shutdown_joins_real_parked_v8_callback_before_domain_shutdown()
     let provider_domain = V8CompatibilityDomainId::new("t131/provider").unwrap();
     let source_domain = V8CompatibilityDomainId::new("t131/source").unwrap();
     let consumer_domain = V8CompatibilityDomainId::new("t131/consumer").unwrap();
-    let provider_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(provider_domain.clone()).unwrap());
-    let source_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(source_domain.clone()).unwrap());
-    let consumer_executor =
-        Arc::new(V8ActorExecutor::start_compatibility_domain(consumer_domain.clone()).unwrap());
+    let provider_executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            provider_domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
+    let source_executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            source_domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
+    let consumer_executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            consumer_domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let (cleanup, mut infrastructure_terminal) = tokio::sync::oneshot::channel();
     let infrastructure = root
         .spawn(PreparedPlugin::from_input(
@@ -548,7 +588,13 @@ async fn retained_outcome(
 async fn shared_v8_domain_retires_only_after_every_outcome_and_direct_member_end() {
     let root = Context::new();
     let domain = V8CompatibilityDomainId::new("t131/shared-domain").unwrap();
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain.clone()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain.clone(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let first = retained_outcome(&root, &executor, domain.clone(), "t131/first").await;
     let second = retained_outcome(&root, &executor, domain.clone(), "t131/second").await;
     let direct = root

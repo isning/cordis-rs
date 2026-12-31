@@ -7,6 +7,8 @@ use std::ffi::c_void;
 use std::ptr;
 
 const STATUS_OK: u32 = 0;
+const CORDIS_STATUS_INVALID_ARG: u32 = 1;
+const CORDIS_STATUS_UNAVAILABLE: u32 = 11;
 
 /// Allocate a guest-owned byte buffer of `len` bytes.
 #[unsafe(no_mangle)]
@@ -52,15 +54,17 @@ pub unsafe extern "C" fn cordis_service_dispatch(
     out_len: *mut usize,
 ) -> u32 {
     const RESP: &[u8] = b"ok";
-    if !out_ptr.is_null() && !out_len.is_null() {
-        let buf = unsafe { cordis_alloc(RESP.len()) };
-        if !buf.is_null() {
-            unsafe {
-                ptr::copy_nonoverlapping(RESP.as_ptr(), buf, RESP.len());
-                *out_ptr = buf;
-                *out_len = RESP.len();
-            }
-        }
+    if out_ptr.is_null() || out_len.is_null() {
+        return CORDIS_STATUS_INVALID_ARG;
+    }
+    let buf = unsafe { cordis_alloc(RESP.len()) };
+    if buf.is_null() {
+        return CORDIS_STATUS_UNAVAILABLE;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(RESP.as_ptr(), buf, RESP.len());
+        *out_ptr = buf;
+        *out_len = RESP.len();
     }
     STATUS_OK
 }

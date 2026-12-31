@@ -69,7 +69,6 @@ syn = { version = "2", features = ["full"] }
 semver = "1"
 sha2 = "0.10"
 url = "2.5"
-ipnet = "2.12"
 tempfile = "3.27"
 trybuild = "1"
 loom = "0.7.2"

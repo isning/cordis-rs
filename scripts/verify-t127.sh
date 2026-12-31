@@ -8,7 +8,12 @@ verify_bindings() {
   cd "$repo_root"
   node crates/cordis-executor/scripts/generate-portable-event.mjs --check
   bash scripts/build-component-fixtures.sh rust --verify
-  sha256sum -c - <<'HASHES'
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256_check=(sha256sum -c -)
+  else
+    sha256_check=(shasum -a 256 -c -)
+  fi
+  "${sha256_check[@]}" <<'HASHES'
 e384f25a454c83b0ea4d51248df1f36d71addc8d2de39953077ac6306626c73f  crates/cordis-wasm-prototype/wit/world.wit
 8f56adf744f9f3974002d75ffb804a8a5472092a6b0d38fbe8e272c770441a40  crates/cordis-executor/fixtures/portable/generated_lookup.rs
 6ddbf5086424b1eab3f5cb17a3639b1ef9d27da9dd90291a335c36c6863da9c3  crates/cordis-js-exact-prototype/fixtures/portable/generated-lookup.mjs

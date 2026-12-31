@@ -14,25 +14,38 @@ struct PendingPackageActivation {
     reply: oneshot::Sender<Result<(), V8ActorError>>,
 }
 
-// The actor owns these channel handles and shared state for its full lifetime.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn actor_main(
-    mut receiver: ActorCommandReceiver,
-    ready: mpsc::SyncSender<Result<v8::IsolateHandle, V8ActorError>>,
-    snapshot: Arc<Mutex<SnapshotState>>,
-    domain_control: Arc<Mutex<DomainControlState>>,
-    domain: V8CompatibilityDomainId,
-    portable_invocations: Arc<PortableInvocationRegistry>,
-    next_parked_callback_barrier: Arc<Mutex<Option<V8ActorBarrier>>>,
-    host: (
-        V8EnvironmentProfile,
-        BTreeMap<String, ModuleSpecifier>,
-        bool,
-        Option<crate::v8_host::dsh_pty::DshPtyAddon>,
-        Option<crate::permissions::JsPackageSandboxConfig>,
-    ),
-) {
-    let (environment, host_modules, drive_event_loop_while_idle, dsh_pty_addon, sandbox) = host;
+pub(super) struct ActorBootstrap {
+    pub(super) receiver: ActorCommandReceiver,
+    pub(super) ready: mpsc::SyncSender<Result<v8::IsolateHandle, V8ActorError>>,
+    pub(super) snapshot: Arc<Mutex<SnapshotState>>,
+    pub(super) node_event_loop_wakes: Arc<AtomicU64>,
+    pub(super) domain_control: Arc<Mutex<DomainControlState>>,
+    pub(super) domain: V8CompatibilityDomainId,
+    pub(super) portable_invocations: Arc<PortableInvocationRegistry>,
+    pub(super) next_parked_callback_barrier: Arc<Mutex<Option<V8ActorBarrier>>>,
+    pub(super) environment: V8EnvironmentProfile,
+    pub(super) host_modules: BTreeMap<String, ModuleSpecifier>,
+    pub(super) drive_event_loop_while_idle: bool,
+    pub(super) dsh_pty_addon: Option<crate::v8_host::dsh_pty::DshPtyAddon>,
+    pub(super) sandbox: Option<crate::permissions::JsPackageSandboxConfig>,
+}
+
+pub(super) fn actor_main(bootstrap: ActorBootstrap) {
+    let ActorBootstrap {
+        mut receiver,
+        ready,
+        snapshot,
+        node_event_loop_wakes,
+        domain_control,
+        domain,
+        portable_invocations,
+        next_parked_callback_barrier,
+        environment,
+        host_modules,
+        drive_event_loop_while_idle,
+        dsh_pty_addon,
+        sandbox,
+    } = bootstrap;
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -43,10 +56,6 @@ pub(super) fn actor_main(
             return;
         }
     };
-    // deno_core captures the current Tokio handle when it creates the isolate.
-    // V8 may post delayed foreground work (for example its memory reducer)
-    // long after construction, so creating the JsRuntime outside this guard
-    // makes deno_core abort instead of silently dropping that work.
     let _runtime_guard = runtime.enter();
     let mut package_resolver = None;
     let mut isolate = match environment {
@@ -74,7 +83,14 @@ pub(super) fn actor_main(
                 )));
                 return;
             }
-            let (mut worker, resolver) = crate::v8_host::compatibility_node_worker(host_modules);
+            let (mut worker, resolver) =
+                match crate::v8_host::compatibility_node_worker(host_modules) {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        let _ = ready.send(Err(V8ActorError::Startup(format!("{error:#}"))));
+                        return;
+                    }
+                };
             package_resolver = Some(resolver);
             if let Some(addon) = dsh_pty_addon {
                 worker.js_runtime.op_state().borrow_mut().put(addon);
@@ -93,9 +109,9 @@ pub(super) fn actor_main(
     {
         let state = isolate.op_state();
         let mut state = state.borrow_mut();
-        let domain = state.borrow_mut::<crate::v8_host::DomainState>();
-        domain.portable_invocations = Some(Arc::clone(&portable_invocations));
-        domain.portable_event_actor_callback_active =
+        let domain_state = state.borrow_mut::<crate::v8_host::DomainState>();
+        domain_state.portable_invocations = Some(Arc::clone(&portable_invocations));
+        domain_state.portable_event_actor_callback_active =
             Some(Arc::clone(&portable_event_actor_callback_active));
     }
     let isolate_handle = isolate.v8_isolate().thread_safe_handle();
@@ -122,10 +138,8 @@ pub(super) fn actor_main(
         let command = match pending_commands.pop_front() {
             Some(command) => command,
             None if package_resolver.is_some() && !instances.is_empty() => {
-                // Keep command dispatch allocation-free on the actor loop.
-                #[allow(clippy::large_enum_variant)]
                 enum IdleWork {
-                    Command(Option<ActorCommand>),
+                    Command(Option<Box<ActorCommand>>),
                     ChildEffect(crate::v8_host::ChildExternalClaim),
                     PackageActivation(u64, Result<(), V8ActorError>),
                 }
@@ -173,7 +187,7 @@ pub(super) fn actor_main(
                             }
                             control.polling_package_events = !package_activations.is_empty();
                         }
-                        snapshot.lock().node_event_loop_wakes += 1;
+                        node_event_loop_wakes.fetch_add(1, Ordering::Relaxed);
                         let events = isolate.poll_event_loop(cx, Default::default());
                         let mut control = domain_control.lock();
                         control.polling_package_events = false;
@@ -199,26 +213,24 @@ pub(super) fn actor_main(
                         }
                     }
                     if let Poll::Ready(command) = receiver.poll_recv(cx) {
-                        return Poll::Ready(Ok(IdleWork::Command(command)));
+                        return Poll::Ready(Ok(IdleWork::Command(command.map(Box::new))));
                     }
-                    let state = isolate.op_state();
-                    let mut state = state.borrow_mut();
-                    let domain = state.borrow_mut::<crate::v8_host::DomainState>();
-                    if let Some(channel) = &domain.child_external_effect_rx
-                        && let Some(mut channel) = channel.try_lock()
+                    let queue = {
+                        let state = isolate.op_state();
+                        let state = state.borrow();
+                        state
+                            .borrow::<crate::v8_host::DomainState>()
+                            .child_external_effect_queue
+                            .clone()
+                    };
+                    if let Some(queue) = queue
+                        && let Poll::Ready(claim) = queue.poll_pop_front(cx)
                     {
-                        if !domain.child_external_effect_pending.is_empty() {
-                            return Poll::Ready(Ok(IdleWork::ChildEffect(
-                                domain.child_external_effect_pending.remove(0),
-                            )));
-                        }
-                        if let Poll::Ready(Some(claim)) = channel.poll_recv(cx) {
-                            return Poll::Ready(Ok(IdleWork::ChildEffect(claim)));
-                        }
+                        return Poll::Ready(Ok(IdleWork::ChildEffect(claim)));
                     }
                     Poll::Pending
                 })) {
-                    Ok(IdleWork::Command(Some(command))) => command,
+                    Ok(IdleWork::Command(Some(command))) => *command,
                     Ok(IdleWork::Command(None)) => break,
                     Ok(IdleWork::PackageActivation(instance, settlement)) => {
                         let pending = package_activations.remove(&instance).unwrap();
@@ -239,13 +251,9 @@ pub(super) fn actor_main(
                             &domain_control,
                             first,
                         ));
-                        let (callbacks, _) = effect_resources(&mut isolate);
-                        let children = effect_child_resources(&mut isolate);
                         let trace = take_recorded_trace(&mut isolate);
                         let mut state = snapshot.lock();
-                        state.live_effect_callbacks = callbacks;
-                        state.live_effect_tokens = callbacks;
-                        state.live_effect_children = children;
+                        refresh_actor_domain_snapshot(&mut isolate, &mut state);
                         if let Some(trace) = trace {
                             state.last_trace = Some(trace);
                         }
@@ -272,27 +280,19 @@ pub(super) fn actor_main(
         };
         match command {
             ActorCommand::InterruptTurn | ActorCommand::WakePackageRetirement => {}
+            ActorCommand::RetireCapabilityProvider => {
+                isolate
+                    .op_state()
+                    .borrow_mut()
+                    .borrow_mut::<crate::v8_host::DomainState>()
+                    .drain_retired_capability_providers();
+                let mut snap = snapshot.lock();
+                refresh_actor_domain_snapshot(&mut isolate, &mut snap);
+            }
             #[cfg(test)]
             ActorCommand::CrashForTest { barrier } => {
                 barrier.block_actor();
                 panic!("deterministic actor crash probe")
-            }
-            #[cfg(feature = "test-support")]
-            ActorCommand::FiberProjectionUid {
-                instance,
-                fiber,
-                reply,
-            } => {
-                let result =
-                    if crate::v8_host::matches_service_route(&mut isolate, instance, &fiber) {
-                        Ok(crate::v8_host::foreign_context_fiber_uid(
-                            &mut isolate.op_state().borrow_mut(),
-                            instance,
-                        ))
-                    } else {
-                        Err(V8ActorError::StaleGeneration)
-                    };
-                let _ = reply.send(result);
             }
             ActorCommand::CallServiceJson {
                 instance,
@@ -441,6 +441,7 @@ pub(super) fn actor_main(
                         continue;
                     };
                     if *used {
+                        remove_prepared_config(&mut isolate, prepared);
                         let result = runtime
                             .block_on(evaluate_config_preparation(
                                 &mut isolate,
@@ -582,12 +583,27 @@ pub(super) fn actor_main(
                         | V8Workload::PortableEventWaterfallConsumer { .. }
                         | V8Workload::PortableEventListener { .. }
                         | V8Workload::MixinConfiguredInject { .. }
-                ) {
-                    install_foreign_context(&mut isolate, instance, context, fiber.clone());
+                ) && let Err(error) =
+                    install_foreign_context(&mut isolate, instance, context, fiber.clone())
+                {
+                    complete_actor_turn(&domain_control, &mut isolate, turn);
+                    let err = V8ActorError::Guest {
+                        phase: "activate",
+                        diagnostic: format!("{error:#}"),
+                    };
+                    record_activation_result(
+                        &mut isolate,
+                        &snapshot,
+                        instance,
+                        Some(&Err(err.clone())),
+                    );
+                    let _ = reply.send(Err(err));
+                    if let Some(barrier) = &barrier {
+                        barrier.mark_cleaned();
+                    }
+                    continue;
                 }
-                next_generation_correlation = next_generation_correlation
-                    .checked_add(1)
-                    .expect("diagnostic generation correlation overflow");
+                next_generation_correlation = next_generation_correlation.wrapping_add(1);
                 install_host_diagnostic_correlation(
                     &mut isolate,
                     HostDiagnosticCorrelation::new(
@@ -783,8 +799,6 @@ pub(super) fn actor_main(
                         (priority, instance, generation.group.clone())
                     })
                     .collect::<Vec<_>>();
-                // The mount removes the root Include and its adopted rows.
-                // Run their effects first and keep the Loader available to the mount.
                 groups.sort_by_key(|(priority, _, _)| *priority);
                 let _ = reply.send(
                     groups
@@ -852,18 +866,30 @@ pub(super) fn actor_main(
                 reply,
             } => {
                 let expected = dispatch_batch.wait_all_dispatched();
-                let mut batch = vec![(instance, token, barrier, reply)];
+                let mut batch = Vec::with_capacity(expected);
+                batch.push((instance, token, barrier, reply));
+                if batch.len() < expected && !pending_commands.is_empty() {
+                    let mut retained = VecDeque::with_capacity(pending_commands.len());
+                    while let Some(cmd) = pending_commands.pop_front() {
+                        match cmd {
+                            ActorCommand::RunEffect {
+                                instance: inst,
+                                token: tok,
+                                dispatch_batch: candidate,
+                                barrier: bar,
+                                reply: rep,
+                            } if batch.len() < expected
+                                && Arc::ptr_eq(&dispatch_batch, &candidate) =>
+                            {
+                                batch.push((inst, tok, bar, rep));
+                            }
+                            other => retained.push_back(other),
+                        }
+                    }
+                    pending_commands = retained;
+                }
                 while batch.len() < expected {
-                    let deferred = pending_commands.iter().position(|command| {
-                        matches!(command, ActorCommand::RunEffect { dispatch_batch: candidate, .. }
-                            if Arc::ptr_eq(&dispatch_batch, candidate))
-                    });
-                    let command = if let Some(index) = deferred {
-                        pending_commands.remove(index)
-                    } else {
-                        runtime.block_on(receiver.recv())
-                    };
-                    let Some(command) = command else {
+                    let Some(command) = runtime.block_on(receiver.recv()) else {
                         break 'actor;
                     };
                     match command {
@@ -925,13 +951,9 @@ pub(super) fn actor_main(
                 if let Some(trace) = take_recorded_trace(&mut isolate) {
                     snapshot.lock().last_trace = Some(trace);
                 }
-                // This ledger includes JS child generations as well as actor instances.
-                let (callbacks, _) = effect_resources(&mut isolate);
                 {
                     let mut state = snapshot.lock();
-                    state.live_effect_callbacks = callbacks;
-                    state.live_effect_children = effect_child_resources(&mut isolate);
-                    state.live_effect_tokens = callbacks;
+                    refresh_actor_domain_snapshot(&mut isolate, &mut state);
                 }
                 for (index, (_, _, barrier, reply)) in batch.into_iter().enumerate() {
                     let result = if interrupted {
@@ -1052,7 +1074,7 @@ pub(super) fn actor_main(
         }
     }
     snapshot.lock().terminal_domain_ledger =
-        crate::v8_host::observe_domain_ledger_with_guest(&mut isolate, guest_available);
+        crate::v8_host::observe_domain_ledger(&mut isolate, guest_available);
     drop(isolate);
     let foreground_aborted = domain_control.lock().foreground_aborted;
     {
@@ -1116,8 +1138,6 @@ fn finish_pending_package_activation(
 ) {
     {
         let mut control = domain_control.lock();
-        // Packages can settle in any order. Portable call frames continue to
-        // use the stack discipline of resume_turn.
         let index = control
             .parked
             .iter()
@@ -1149,8 +1169,6 @@ fn finish_pending_package_activation(
         return;
     }
     if settlement.is_err() {
-        // This export is synchronous. Dropping the evaluation alone would
-        // still let a later promise settlement publish an occurrence or trace.
         drop(isolate.call(&pending.cancel));
     }
     let V8Workload::PackageModulePlugin(package) = &definition.config.workload else {
@@ -1183,68 +1201,18 @@ fn finish_pending_package_activation(
     }
 }
 
-fn record_activation_result(
-    isolate: &mut JsRuntime,
-    snapshot: &Mutex<SnapshotState>,
-    instance: u64,
-    result: Option<&Result<crate::v8_host::FixtureEvaluation, V8ActorError>>,
-) {
-    if let Some(Ok(evaluation)) = result {
-        let counters = isolate
-            .op_state()
-            .borrow()
-            .borrow::<crate::v8_host::DomainState>()
-            .counters();
-        let mut snapshot = snapshot.lock();
-        snapshot.last_trace = Some(evaluation.trace.clone());
-        snapshot.completed_traces.push(evaluation.trace.clone());
-        snapshot.live_context_handles = counters.live_context_handles;
-        snapshot.live_explicit_runtimes = counters.live_runtimes;
-        snapshot.created_explicit_runtimes = counters.created_runtimes;
-        snapshot.live_dispatch_sessions = evaluation.live_dispatch_sessions;
-        snapshot.live_event_callbacks = evaluation.live_event_callbacks;
-        snapshot.live_event_registrations = evaluation.live_event_registrations;
-        snapshot.live_next_tokens = evaluation.live_next_tokens;
-        snapshot.live_portable_event_waterfalls =
-            crate::v8_host::portable_event_waterfalls(isolate);
-        push_event(
-            &mut snapshot,
-            V8ActorPhase::TaskCompleted,
-            Some(instance),
-            None,
-        );
-    } else if let Some(Err(error)) = result {
-        let state = isolate.op_state();
-        let mut state = state.borrow_mut();
-        let domain = state.borrow_mut::<crate::v8_host::DomainState>();
-        let counters = domain.counters();
-        let live_dispatch_sessions = domain.dispatch_sessions.len();
-        let live_event_callbacks = domain.event_callbacks.len();
-        let live_next_tokens = domain.consumed_next_tokens.len();
-        let live_portable_event_waterfalls = domain.portable_event_waterfalls.len();
-        drop(state);
-        let mut snapshot = snapshot.lock();
-        if let Some(trace) = take_recorded_trace(isolate) {
-            snapshot.last_trace = Some(trace.clone());
-            snapshot.completed_traces.push(trace);
-        }
-        snapshot.live_context_handles = counters.live_context_handles;
-        snapshot.live_dispatch_sessions = live_dispatch_sessions;
-        snapshot.live_event_callbacks = live_event_callbacks;
-        snapshot.live_event_registrations = live_event_callbacks;
-        snapshot.live_next_tokens = live_next_tokens;
-        snapshot.live_portable_event_waterfalls = live_portable_event_waterfalls;
-        push_event(
-            &mut snapshot,
-            V8ActorPhase::TaskFailed,
-            Some(instance),
-            Some(error.to_string()),
-        );
-    }
-    let (effects, contexts, service_values, mixins, portable_providers, portable_events) =
-        function_plugin_resources(isolate);
+pub(super) fn refresh_actor_domain_snapshot(isolate: &mut JsRuntime, snapshot: &mut SnapshotState) {
+    let FunctionPluginResources {
+        effects,
+        contexts,
+        service_values,
+        mixins,
+        portable_providers,
+        portable_events,
+    } = function_plugin_resources(isolate);
     let capability = crate::v8_host::portable_capability_actor_resources(isolate);
     let (effect_callbacks, _) = effect_resources(isolate);
+    let effect_children = effect_child_resources(isolate);
     let (
         children,
         created_children,
@@ -1254,27 +1222,82 @@ fn record_activation_result(
         js_registry_runtimes,
         js_child_fibers,
     ) = child_fiber_resources(isolate);
-    {
-        let mut snapshot = snapshot.lock();
-        snapshot.live_function_effects = effects;
-        snapshot.live_foreign_contexts = contexts;
-        snapshot.live_service_values = service_values;
-        snapshot.live_portable_providers = portable_providers;
-        update_capability_snapshot(&mut snapshot, capability);
-        snapshot.live_event_callbacks = snapshot.live_event_callbacks.max(portable_events);
-        snapshot.live_event_registrations = snapshot.live_event_registrations.max(portable_events);
-        snapshot.live_mixin_registrations = mixins;
-        snapshot.live_effect_callbacks = effect_callbacks;
-        snapshot.live_effect_children = effect_child_resources(isolate);
-        snapshot.live_effect_tokens = effect_callbacks;
-        snapshot.live_child_fibers = children;
-        snapshot.created_child_fibers = created_children;
-        snapshot.closed_child_instances = closed_children;
-        snapshot.retained_child_records = child_records;
-        snapshot.retained_registry_identities = registry_identities;
-        snapshot.js_registry_runtime_projections = js_registry_runtimes;
-        snapshot.js_child_fiber_projections = js_child_fibers;
+    let (
+        counters,
+        live_dispatch_sessions,
+        live_js_event_callbacks,
+        live_next_tokens,
+        live_portable_event_waterfalls,
+    ) = {
+        let state = isolate.op_state();
+        let state = state.borrow();
+        let domain = state.borrow::<crate::v8_host::DomainState>();
+        (
+            domain.counters(),
+            domain.dispatch_sessions.len(),
+            domain.event_callbacks.len(),
+            domain.consumed_next_tokens.len() + domain.portable_event_next.len(),
+            domain.portable_event_waterfalls.len(),
+        )
+    };
+    let total_event_callbacks = live_js_event_callbacks + portable_events;
+    snapshot.live_context_handles = counters.live_context_handles;
+    snapshot.live_explicit_runtimes = counters.live_runtimes;
+    snapshot.created_explicit_runtimes = counters.created_runtimes;
+    snapshot.live_function_effects = effects;
+    snapshot.live_foreign_contexts = contexts;
+    snapshot.live_service_values = service_values;
+    snapshot.live_portable_providers = portable_providers;
+    update_capability_snapshot(snapshot, capability);
+    snapshot.live_dispatch_sessions = live_dispatch_sessions;
+    snapshot.live_event_callbacks = total_event_callbacks;
+    snapshot.live_event_registrations = total_event_callbacks;
+    snapshot.live_next_tokens = live_next_tokens;
+    snapshot.live_portable_event_waterfalls = live_portable_event_waterfalls;
+    snapshot.live_mixin_registrations = mixins;
+    snapshot.live_effect_callbacks = effect_callbacks;
+    snapshot.live_effect_children = effect_children;
+    snapshot.live_effect_tokens = effect_callbacks;
+    snapshot.live_child_fibers = children;
+    snapshot.created_child_fibers = created_children;
+    snapshot.closed_child_instances = closed_children;
+    snapshot.retained_child_records = child_records;
+    snapshot.retained_registry_identities = registry_identities;
+    snapshot.js_registry_runtime_projections = js_registry_runtimes;
+    snapshot.js_child_fiber_projections = js_child_fibers;
+}
+
+fn record_activation_result(
+    isolate: &mut JsRuntime,
+    snapshot: &Mutex<SnapshotState>,
+    instance: u64,
+    result: Option<&Result<crate::v8_host::FixtureEvaluation, V8ActorError>>,
+) {
+    let extra_error_trace = if matches!(result, Some(Err(_))) {
+        take_recorded_trace(isolate)
+    } else {
+        None
+    };
+    let mut snap = snapshot.lock();
+    if let Some(Ok(evaluation)) = result {
+        if !evaluation.trace.is_null() {
+            snap.last_trace = Some(evaluation.trace.clone());
+            snap.completed_traces.push(evaluation.trace.clone());
+        }
+        push_event(&mut snap, V8ActorPhase::TaskCompleted, Some(instance), None);
+    } else if let Some(Err(error)) = result {
+        if let Some(trace) = extra_error_trace {
+            snap.last_trace = Some(trace.clone());
+            snap.completed_traces.push(trace);
+        }
+        push_event(
+            &mut snap,
+            V8ActorPhase::TaskFailed,
+            Some(instance),
+            Some(error.to_string()),
+        );
     }
+    refresh_actor_domain_snapshot(isolate, &mut snap);
 }
 
 pub(super) fn complete_actor_turn(
@@ -1282,7 +1305,6 @@ pub(super) fn complete_actor_turn(
     isolate: &mut JsRuntime,
     turn: u64,
 ) -> bool {
-    // A descendant may already have removed a cancelled parked turn.
     if !domain_control
         .lock()
         .active

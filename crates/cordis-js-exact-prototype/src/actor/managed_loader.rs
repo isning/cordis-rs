@@ -106,10 +106,14 @@ impl V8ManagedLoaderBridge {
         let pending = {
             let mut state = self.state.lock();
             let state = state.as_mut().ok_or(ManagedMutationError::Disposed)?;
-            state
+            let pending = state
                 .live_updates
                 .remove(token)
-                .ok_or(ManagedMutationError::Conflict)?
+                .ok_or(ManagedMutationError::Conflict)?;
+            if !Arc::ptr_eq(&pending.binding, &state.binding) {
+                return Err(ManagedMutationError::Conflict);
+            }
+            pending
         };
         let PendingManagedUpdate {
             binding,
@@ -132,7 +136,7 @@ impl V8ManagedLoaderBridge {
         let mut state = self.state.lock();
         let state = state.as_mut().ok_or(ManagedMutationError::Disposed)?;
         if !Arc::ptr_eq(binding, &state.binding) {
-            return Ok(());
+            return Err(ManagedMutationError::Conflict);
         }
         state.entries.insert(id, (entry_id, declaration));
         Ok(())

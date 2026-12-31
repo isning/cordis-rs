@@ -57,10 +57,7 @@ impl ForeignInstance for CaptureInstance {
     }
 }
 
-async fn mount_foreign(
-    root: &Context,
-    name: &str,
-) -> (FiberHandle, ForeignContext, Arc<Captures>) {
+async fn mount_foreign(root: &Context, name: &str) -> (FiberHandle, ForeignContext, Arc<Captures>) {
     let captures = Arc::new(Captures::default());
     let plugin = ForeignPlugin::new(name, Arc::new(CaptureExecutor(Arc::clone(&captures))));
     let input = Plugin::prepare(&plugin, ()).unwrap();
@@ -95,7 +92,11 @@ async fn host_driven_future_and_spawned_tasks_drain_deterministically_on_dispose
         },
         None,
     );
-    let result = scope.spawn_host_driven(driven).unwrap().await_result().await;
+    let result = scope
+        .spawn_host_driven(driven)
+        .unwrap()
+        .await_result()
+        .await;
     assert_eq!(result, Ok(42));
     assert_eq!(polls.load(Ordering::SeqCst), 3);
 
@@ -130,7 +131,11 @@ async fn host_driven_future_and_spawned_tasks_drain_deterministically_on_dispose
     );
 
     // Post-disposal task admission must fail deterministically.
-    assert!(scope.spawn_task(async { Ok::<(), BoundaryError>(()) }).is_err());
+    assert!(
+        scope
+            .spawn_task(async { Ok::<(), BoundaryError>(()) })
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -250,9 +255,12 @@ async fn panics_across_all_phases_are_contained_without_poisoning_sibling_fibers
 
     // 3. Synchronous panic during an event callback.
     let event_err = faulty_scope
-        .invoke_sync(BoundaryPhase::EventCallback, || -> Result<(), BoundaryError> {
-            panic!("event listener exploded");
-        })
+        .invoke_sync(
+            BoundaryPhase::EventCallback,
+            || -> Result<(), BoundaryError> {
+                panic!("event listener exploded");
+            },
+        )
         .unwrap_err();
     assert_eq!(
         event_err,
@@ -309,7 +317,10 @@ async fn panics_across_all_phases_are_contained_without_poisoning_sibling_fibers
     faulty_handle.dispose().await.unwrap();
     assert!(drop_ran.load(Ordering::SeqCst));
     assert_eq!(faulty_scope.active_tasks(), 0);
-    assert_eq!(drop_task.await_result().await, Err(BoundaryError::Cancelled));
+    assert_eq!(
+        drop_task.await_result().await,
+        Err(BoundaryError::Cancelled)
+    );
 
     // 6. Unrelated sibling Fiber remains completely healthy and unaffected.
     let healthy_out = healthy_scope

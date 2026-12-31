@@ -4,6 +4,8 @@
 //! Tests assert assignment and receipt semantics without inventing a global
 //! callback ordering guarantee.
 
+#[cfg(not(target_family = "wasm"))]
+use logger_parts::cow_and_alloc::harness;
 mod common;
 
 use common::deadlock_watchdog;
@@ -196,7 +198,7 @@ fn named_loggers_are_independent_channels() {
 }
 
 // IU-05: the default channel name is the exact hyphenation of the Fiber name.
-#[tokio::test]
+harness::cordis_test! {
 async fn logger_names_default_to_the_hyphenated_fiber_name() {
     let ctx = Context::new();
     assert_eq!(ctx.logger().name(), "root", "the root fiber's name");
@@ -213,12 +215,14 @@ async fn logger_names_default_to_the_hyphenated_fiber_name() {
         .unwrap();
     fiber_handle.ready().await.unwrap();
 
-    let plugin_ctx = captured.lock().clone().expect("apply ran");
+    let plugin_ctx = captured.lock().take().expect("apply ran");
     assert_eq!(
         plugin_ctx.logger().name(),
         "probe-exporter",
         "the plugin fiber's name, hyphenated like upstream's cosmokit hyphenate"
     );
+    fiber_handle.dispose().await.unwrap();
+}
 }
 
 #[test]
@@ -237,7 +241,7 @@ fn sequence_numbers_are_monotonic() {
     assert!(msgs[2].timestamp() >= msgs[0].timestamp());
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn exporter_is_removed_when_its_fiber_disposes() {
     struct ExporterPlugin {
         counting: Arc<Counting>,
@@ -290,6 +294,7 @@ async fn exporter_is_removed_when_its_fiber_disposes() {
         "a disposed plugin's exporter must stop receiving messages"
     );
 }
+}
 
 // Review 2026-08-27, finding 12 (carried): a zero capacity is rejected
 // with a typed error instead of being quietly clamped to 1.
@@ -330,7 +335,7 @@ fn buffer_exporter_clear_empties_the_ring() {
 // back instead of leaking in the shared LoggerService.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+harness::cordis_test! {
 async fn add_exporter_on_disposed_fiber_errors_and_rolls_back() {
     let root = Context::new();
     let captured: Captured = Default::default();
@@ -343,7 +348,7 @@ async fn add_exporter_on_disposed_fiber_errors_and_rolls_back() {
         ))
         .await
         .unwrap();
-    let dead = captured.lock().clone().expect("apply ran");
+    let dead = captured.lock().take().expect("apply ran");
     fiber_handle.dispose().await.unwrap();
 
     let err = dead
@@ -357,6 +362,7 @@ async fn add_exporter_on_disposed_fiber_errors_and_rolls_back() {
     // the live root still accepts exporters
     root.add_exporter(Arc::new(BufferExporter::new(4, Level::Info).unwrap()))
         .expect("live context accepts exporters");
+}
 }
 
 // ADR 0010 probe (race suite, reentrancy watchdog logger ×1 — ADR 0012
@@ -385,7 +391,7 @@ impl Drop for DroppingExporter {
     }
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn exporter_removal_drops_the_exporter_outside_the_list_lock() {
     let root = Context::new();
     let captured: Captured = Default::default();
@@ -398,7 +404,7 @@ async fn exporter_removal_drops_the_exporter_outside_the_list_lock() {
         ))
         .await
         .unwrap();
-    let scoped = captured.lock().clone().expect("apply ran");
+    let scoped = captured.lock().take().expect("apply ran");
 
     scoped
         .add_exporter(Arc::new(DroppingExporter {
@@ -417,6 +423,7 @@ async fn exporter_removal_drops_the_exporter_outside_the_list_lock() {
                 .expect("dispose itself succeeds");
         },
     );
+}
 }
 
 // ---------------------------------------------------------------------------
@@ -456,7 +463,7 @@ fn exporter_registration_removes_one_exact_duplicate_occurrence() {
 // receiving.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+harness::cordis_test! {
 async fn refused_exporter_registration_leaves_no_trace() {
     let root = Context::new();
     let captured: Captured = Default::default();
@@ -469,7 +476,7 @@ async fn refused_exporter_registration_leaves_no_trace() {
         ))
         .await
         .unwrap();
-    let dead = captured.lock().clone().expect("apply ran");
+    let dead = captured.lock().take().expect("apply ran");
     fiber_handle.dispose().await.unwrap();
 
     let leaked = Arc::new(BufferExporter::new(4, Level::Info).unwrap());
@@ -481,6 +488,7 @@ async fn refused_exporter_registration_leaves_no_trace() {
         leaked.snapshot().is_empty(),
         "the refused exporter must not be attached to the runtime-wide service"
     );
+}
 }
 
 #[test]
@@ -700,7 +708,7 @@ fn buffer_retains_exporter_receipt_order_not_sequence_order() {
     );
 }
 
-#[tokio::test]
+harness::cordis_test! {
 async fn logger_remains_foundation_available_across_generation_phases() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -784,6 +792,8 @@ async fn logger_remains_foundation_available_across_generation_phases() {
         texts.iter().any(|text| text == "failed-state"),
         "Logger remains available on a Failed Fiber"
     );
+    drop(captured.lock().take()); fiber_handle.dispose().await.unwrap();
+}
 }
 
 #[test]

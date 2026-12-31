@@ -9,7 +9,51 @@ import { activateBunPackage, inspectBunPackage } from './bun_package_activation.
 import { registerCordisHostModules } from './bun_host_modules.mjs'
 import { childProjectionOps, effectProjectionOps, eventProjectionOps, fiberProjectionOps, loadCordisFacade, serviceProjectionOps } from './bridge_bun.mjs'
 
-async function installFacade(nativeOps) {
+const floatScratch = new DataView(new ArrayBuffer(8))
+
+function encodePortablePacket(packet) {
+  let hasFloat = false
+  const nodes = packet.nodes
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i]
+    if (node.kind === 'float64' && typeof node.value === 'number') {
+      hasFloat = true
+      break
+    }
+  }
+  if (!hasFloat) return packet
+  return {
+    root: packet.root,
+    nodes: nodes.map(node => {
+      if (node.kind !== 'float64' || typeof node.value !== 'number') return node
+      floatScratch.setFloat64(0, node.value)
+      return { kind: 'float64Bits', value: [floatScratch.getUint32(0), floatScratch.getUint32(4)] }
+    }),
+  }
+}
+
+function decodePortablePacket(packet) {
+  let hasBits = false
+  const nodes = packet.nodes
+  for (let i = 0; i < nodes.length; i++) {
+    if (nodes[i].kind === 'float64Bits') {
+      hasBits = true
+      break
+    }
+  }
+  if (!hasBits) return packet
+  return {
+    root: packet.root,
+    nodes: nodes.map(node => {
+      if (node.kind !== 'float64Bits') return node
+      floatScratch.setUint32(0, node.value[0])
+      floatScratch.setUint32(4, node.value[1])
+      return { kind: 'float64', value: floatScratch.getFloat64(0) }
+    }),
+  }
+}
+
+async function installFacade(nativeOps, timers) {
   let createContext
   const dispatchers = new Map()
   const register = name => callback => {
@@ -25,22 +69,25 @@ async function installFacade(nativeOps) {
     op_context_portable_event_dispatcher_set: register('event'),
     op_host_pending_child_retirement_set: register('retirement'),
     op_host_context_factory_set(callback) { createContext = callback },
-  })
+  }, timers)
   if (!createContext) throw new Error('Cordis facade did not register its Context factory')
   registerCordisHostModules(facade)
   return { createContext, facade, dispatchers }
 }
 
 export async function startBunWorker(workerData, port, probe) {
-  const register = new CFunction({ ptr: workerData.register, args: [], returns: 'i32' })
-  if (register() !== 0) throw new Error('cannot bind Bun Worker authority')
+  const runtimeId = workerData.runtimeId >>> 0
+  const register = new CFunction({ ptr: workerData.register, args: ['u32'], returns: 'i32' })
+  if (register(runtimeId) !== 0) throw new Error('cannot bind Bun Worker authority')
   const read = new CFunction({ ptr: workerData.read, args: ['i32'], returns: 'ptr' })
   const release = new CFunction({ ptr: workerData.release, args: ['ptr'], returns: 'void' })
   const validate = new CFunction({ ptr: workerData.validateGeneration, args: ['i32'], returns: 'i32' })
   const readState = new CFunction({ ptr: workerData.readFiberState, args: ['i32'], returns: 'i32' })
   const timers = installTimerOwnership(validate)
   const projections = fiberProjectionOps(read, release, validate, readState, ptr => JSON.parse(new CString(ptr)))
-  const service = new CFunction({ ptr: workerData.service, args: ['i32', 'ptr', 'i32', 'i32'], returns: 'i32' })
+  const lookupService = new CFunction({ ptr: workerData.lookupService, args: ['i32', 'ptr', 'u8'], returns: 'u64' })
+  const provideService = new CFunction({ ptr: workerData.provideService, args: ['i32', 'ptr', 'u32'], returns: 'u8' })
+  const setService = new CFunction({ ptr: workerData.setService, args: ['i32', 'ptr', 'u32'], returns: 'u8' })
   const encodeName = name => {
     if (name.includes('\0')) throw new TypeError('invalid host operation key')
     return Buffer.from(name + '\0')
@@ -79,23 +126,6 @@ export async function startBunWorker(workerData, port, probe) {
   const retirePortable = new CFunction({ ptr: workerData.retirePortableReferences, args: ['i32'], returns: 'void' })
   const portableInvocations = new Map()
   let nextPortable = 0
-  function encodePortablePacket(packet) {
-    const bits = new DataView(new ArrayBuffer(8))
-    return { root: packet.root, nodes: packet.nodes.map(node => {
-      if (node.kind !== 'float64' || typeof node.value !== 'number') return node
-      bits.setFloat64(0, node.value)
-      return { kind: 'float64Bits', value: [bits.getUint32(0), bits.getUint32(4)] }
-    }) }
-  }
-  function decodePortablePacket(packet) {
-    const bits = new DataView(new ArrayBuffer(8))
-    return { root: packet.root, nodes: packet.nodes.map(node => {
-      if (node.kind !== 'float64Bits') return node
-      bits.setUint32(0, node.value[0])
-      bits.setUint32(4, node.value[1])
-      return { kind: 'float64', value: bits.getFloat64(0) }
-    }) }
-  }
   function readPortableResult(pointer) {
     if (!pointer) throw new TypeError('invalid or stale Bun portable Service operation')
     try {
@@ -121,7 +151,27 @@ export async function startBunWorker(workerData, port, probe) {
   const finishProviderCall = new CFunction({ ptr: workerData.finishPortableProviderCall, args: ['i32', 'ptr'], returns: 'void' })
   const configureProvider = new CFunction({ ptr: workerData.configurePortableProvider, args: ['ptr'], returns: 'void' })
   const portableProviders = new Map()
+  const portableProvidersByHandle = new Map()
   let nextProvider = 0
+  function setPortableProvider(provider, record) {
+    portableProviders.set(provider, record)
+    let bucket = portableProvidersByHandle.get(record.handle)
+    if (!bucket) {
+      bucket = new Set()
+      portableProvidersByHandle.set(record.handle, bucket)
+    }
+    bucket.add(provider)
+  }
+  function deletePortableProvider(provider) {
+    const record = portableProviders.get(provider)
+    if (!record) return
+    portableProviders.delete(provider)
+    const bucket = portableProvidersByHandle.get(record.handle)
+    if (bucket) {
+      bucket.delete(provider)
+      if (bucket.size === 0) portableProvidersByHandle.delete(record.handle)
+    }
+  }
   const claims = Object.freeze({
     owners: Object.freeze([]), borrows: Object.freeze([]),
     senders: Object.freeze([]), receivers: Object.freeze([]),
@@ -132,12 +182,14 @@ export async function startBunWorker(workerData, port, probe) {
   const ackProviderRetirement = new CFunction({
     ptr: workerData.ackProviderRetirement, args: ['i32'], returns: 'void',
   })
-  const providerWake = new JSCallback(async id => {
-    if (id < 0) {
-      portableProviders.delete(-id)
-      ackProviderRetirement(-id)
+  const providerWake = new JSCallback(async (op, rawId) => {
+    const id = rawId >>> 0
+    if (op === 1) {
+      deletePortableProvider(id)
+      ackProviderRetirement(id)
       return
     }
+    if (op !== 0) return
     const pointer = takeProviderCall(id)
     if (!pointer) return
     let payload
@@ -148,7 +200,11 @@ export async function startBunWorker(workerData, port, probe) {
       if (!record) throw new Error('Bun portable provider generation is stale')
       if (admitted) {
         claimedProviderCall = { invocation: id, instance, provider, request: decodePortablePacket(request), ...admitted }
-        await timers.run(record.handle, dispatchers.get('provider'))
+        try {
+          await timers.run(record.handle, dispatchers.get('provider'))
+        } finally {
+          claimedProviderCall = undefined
+        }
         return
       }
       event = !!record.event
@@ -185,7 +241,7 @@ export async function startBunWorker(workerData, port, probe) {
       }
     }
     finishProviderCall(id, payload)
-  }, { args: ['i32'], returns: 'void', threadsafe: true })
+  }, { args: ['u8', 'u32'], returns: 'void', threadsafe: true })
   configureProvider(providerWake.ptr)
   const startPortableWaterfall = new CFunction({ ptr: workerData.startPortableWaterfall, args: ['i32', 'i32', 'ptr'], returns: 'i32' })
   const resumePortableWaterfall = new CFunction({ ptr: workerData.resumePortableWaterfall, args: ['i32', 'i32', 'ptr'], returns: 'i32' })
@@ -194,14 +250,14 @@ export async function startBunWorker(workerData, port, probe) {
   })
   const queryPortableEvent = new CFunction({ ptr: workerData.queryPortableEvent, args: ['i32', 'i32', 'ptr'], returns: 'i32' })
   const registerPortableEvent = new CFunction({ ptr: workerData.registerPortableEvent, args: ['i32', 'i32', 'i32', 'ptr'], returns: 'ptr' })
-  const removePortableEvent = new CFunction({ ptr: workerData.removePortableEvent, args: ['i32', 'i32'], returns: 'i32' })
+  const removePortableEvent = new CFunction({ ptr: workerData.removePortableEvent, args: ['i32', 'i32'], returns: 'u8' })
   function registerEvent(kind, handle, descriptor, callback) {
     if (nextProvider === 0x7fffffff) throw new RangeError('Bun portable callback IDs exhausted')
     const listener = ++nextProvider
     const result = readPortableResult(
       registerPortableEvent(Number(handle), listener, kind, encodeName(JSON.stringify(descriptor))),
     )
-    if (result.status === 'ok') portableProviders.set(listener, { handle, callback, event: true })
+    if (result.status === 'ok') setPortableProvider(listener, { handle, callback, event: true })
     return result
   }
   async function portableRequest(start, authority, data) {
@@ -227,6 +283,7 @@ export async function startBunWorker(workerData, port, probe) {
   const grantCapabilityStream = new CFunction({ ptr: workerData.grantCapabilityStream, args: ['u32', 'u32'], returns: 'ptr' })
   const receiveCapabilityStream = new CFunction({ ptr: workerData.receiveCapabilityStream, args: ['i32', 'u32'], returns: 'i32' })
   const closeCapabilityStream = new CFunction({ ptr: workerData.closeCapabilityStream, args: ['i32', 'u32', 'u32'], returns: 'i32' })
+  const closeCapabilityReceiver = new CFunction({ ptr: workerData.closeCapabilityReceiver, args: ['i32', 'u32'], returns: 'i32' })
   function streamCredit(amount) {
     if (!Number.isInteger(amount) || amount < 0 || amount > 0xffffffff) {
       throw new RangeError('portable stream credit must be an unsigned 32-bit integer')
@@ -235,12 +292,14 @@ export async function startBunWorker(workerData, port, probe) {
   }
   function retirePortableGeneration(handle) {
     retirePortable(Number(handle))
-    for (const [provider, record] of portableProviders) {
-      if (record.handle === handle) portableProviders.delete(provider)
+    const bucket = portableProvidersByHandle.get(handle)
+    if (bucket) {
+      portableProvidersByHandle.delete(handle)
+      for (const provider of bucket) portableProviders.delete(provider)
     }
   }
-  const rootService = new CFunction({ ptr: workerData.rootService, args: ['u32', 'ptr'], returns: 'i32' })
-  const services = serviceProjectionOps(service, rootService, encodeName)
+  const rootService = new CFunction({ ptr: workerData.rootService, args: ['u32', 'ptr'], returns: 'u32' })
+  const services = serviceProjectionOps(lookupService, provideService, setService, rootService, encodeName)
   const openEffect = new CFunction({ ptr: workerData.openEffect, args: ['i32'], returns: 'i32' })
   const closeEffect = new CFunction({ ptr: workerData.closeEffect, args: ['i32', 'i32'], returns: 'i32' })
   const configureEffect = new CFunction({ ptr: workerData.configureEffectWake, args: ['ptr'], returns: 'i32' })
@@ -263,6 +322,7 @@ export async function startBunWorker(workerData, port, probe) {
   const replaceRegistryIdentity = new CFunction({ ptr: workerData.replaceRegistryIdentity, args: ['u32', 'i32', 'i32'], returns: 'i32' })
   const releaseRegistryIdentity = new CFunction({ ptr: workerData.releaseRegistryIdentity, args: ['i32'], returns: 'i32' })
   const registryFibers = new CFunction({ ptr: workerData.registryFibers, args: ['i32'], returns: 'ptr' })
+  const registryIdentityLive = new CFunction({ ptr: workerData.registryIdentityLive, args: ['i32'], returns: 'i32' })
   const registrySize = new CFunction({ ptr: workerData.registrySize, args: ['u32'], returns: 'u32' })
   const replaceChildren = new CFunction({ ptr: workerData.replaceChildren, args: ['u32', 'i32', 'i32', 'ptr'], returns: 'i32' })
   const readRegistryFibers = token => {
@@ -275,7 +335,7 @@ export async function startBunWorker(workerData, port, probe) {
     }
   }
   const startChild = new CFunction({ ptr: workerData.startChild, args: ['i32', 'i32', 'ptr'], returns: 'i32' })
-  const waitChild = new CFunction({ ptr: workerData.waitChild, args: ['i32', 'ptr'], returns: 'i32' })
+  const waitChild = new CFunction({ ptr: workerData.waitChild, args: ['i32', 'ptr'], returns: 'u64' })
   const restartChild = new CFunction({ ptr: workerData.restartChild, args: ['i32'], returns: 'i32' })
   const readyChild = new CFunction({ ptr: workerData.readyChild, args: ['i32', 'ptr'], returns: 'i32' })
   const disposeChild = new CFunction({ ptr: workerData.disposeChild, args: ['i32', 'ptr'], returns: 'i32' })
@@ -294,7 +354,7 @@ export async function startBunWorker(workerData, port, probe) {
     op_registry_identity_replace: replaceRegistryIdentity,
     op_registry_identity_release_if_empty: token => releaseRegistryIdentity(token) === 1,
     op_registry_fibers: readRegistryFibers,
-    op_registry_identity_live: token => readRegistryFibers(token).length > 0,
+    op_registry_identity_live: token => registryIdentityLive(token) === 1,
     op_registry_size: registrySize,
     op_registry_replace_children: (root, source, target, handles, inject) =>
       replaceChildren(root, source, target, encodeName(JSON.stringify([handles.map(Number), inject]))) === 1,
@@ -306,7 +366,7 @@ export async function startBunWorker(workerData, port, probe) {
         issueCapability(Number(handle), provider, encodeName(JSON.stringify(descriptor))),
       )
       if (result.status === 'ok') {
-        portableProviders.set(provider, { handle, callback })
+        setPortableProvider(provider, { handle, callback })
       }
       return result
     },
@@ -329,7 +389,7 @@ export async function startBunWorker(workerData, port, probe) {
     op_context_portable_capability_close_stream: (sender, receiver) =>
       portableRequest((id, handle) => closeCapabilityStream(id, sender, handle), receiver, null),
     op_context_portable_capability_close_receiver: receiver =>
-      portableRequest((id, handle) => closeCapabilityStream(id, 0, handle), receiver, null),
+      portableRequest((id, handle) => closeCapabilityReceiver(id, handle), receiver, null),
     op_context_portable_capability_release: owner =>
       portableRequest((id, handle) => releaseCapability(id, handle), owner, null),
     op_context_portable_provide(handle, descriptor, callback) {
@@ -338,7 +398,7 @@ export async function startBunWorker(workerData, port, probe) {
       const result = readPortableResult(
         providePortable(Number(handle), provider, encodeName(JSON.stringify(descriptor))),
       )
-      if (result.status === 'ok') portableProviders.set(provider, { handle, callback })
+      if (result.status === 'ok') setPortableProvider(provider, { handle, callback })
       return result
     },
     op_context_portable_resolve: (handle, descriptor) =>
@@ -380,7 +440,7 @@ export async function startBunWorker(workerData, port, probe) {
       registerEvent(3, handle, descriptor, callback),
     op_context_portable_event_registration_remove(handle, registration) {
       const result = removePortableEvent(Number(handle), registration)
-      return result > 0 ? 'removed' : result < 0 ? 'staleGeneration' : 'alreadyRemoved'
+      return result === 0 ? 'removed' : result === 1 ? 'alreadyRemoved' : 'staleRegistration'
     },
     op_context_child_retire_projection(handle) {
       retirePortableGeneration(handle)
@@ -409,17 +469,19 @@ export async function startBunWorker(workerData, port, probe) {
         release(ptr)
       }
     },
-  })
-  const childReactivation = new JSCallback(id => {
-    if (id < 0) timers.retire(BigInt(-id))
-    else facade.reactivateHostChild(BigInt(id))
-  }, { args: ['i32'], returns: 'void', threadsafe: true })
+  }, timers)
+  const childReactivation = new JSCallback((op, rawId) => {
+    const id = BigInt(rawId >>> 0)
+    if (op === 1) timers.retire(id)
+    else if (op === 0) facade.reactivateHostChild(id)
+  }, { args: ['u8', 'u32'], returns: 'void', threadsafe: true })
   if (!configureChildReactivation(childReactivation.ptr)) {
     childReactivation.close()
     throw new Error('cannot initialize child reactivation')
   }
   if (workerData.nodeTypeParser) registerNodeTypeStripper(workerData.nodeTypeParser)
   const live = new Map()
+  const bunWebOwners = new Map()
 
   const publishPackage = new CFunction({ ptr: workerData.publishPackageReply, args: ['ptr'], returns: 'i32' })
   function publishPackageReply(value) {
@@ -436,6 +498,7 @@ export async function startBunWorker(workerData, port, probe) {
           baseUrl: pathToFileURL(definition.configSource?.base ?? definition.module).href,
         })
         live.set(id, ctx)
+        if (ctx.fiber.name === 'environment/bun-web') bunWebOwners.set(id, ctx)
         if (definition.loaderOccurrence) bindBunDshOccurrence(ctx, definition.loaderOccurrence, updateManagedConfig)
         await timers.run(handle, () => activateBunPackage(ctx, definition, facade))
         if (ctx.fiber.entry) ctx.emit('internal/plugin', ctx.fiber)
@@ -447,6 +510,7 @@ export async function startBunWorker(workerData, port, probe) {
         if (ctx) releaseBunDshOccurrence(ctx)
         events.retire(handle)
         services.retire(handle)
+        bunWebOwners.delete(id)
         live.delete(id)
       } else if (action === 'resolve-profile-packages') {
         const [profile, specifiers] = definition
@@ -462,17 +526,16 @@ export async function startBunWorker(workerData, port, probe) {
           try {
             return [module, await inspectBunPackage(module, facade)]
           } catch {
-            // Admission reports the original module import failure for its occurrence.
             return [module, null]
           }
         }))
         publishPackageReply(Object.fromEntries(entries))
       } else if (action === 'loader-settle') {
-        const owner = [...live.values()].find(ctx => ctx.fiber.name === 'environment/bun-web')
+        const owner = bunWebOwners.values().next().value
         if (!owner) throw new Error('managed Bun Loader owner is unavailable')
         settleBunDshComposition(owner, id === 1)
       } else if (action === 'verify-web-origin') {
-        const owner = [...live.values()].find(ctx => ctx.fiber.name === 'environment/bun-web')
+        const owner = bunWebOwners.values().next().value
         const server = owner?.root.get('webServer', true)
         if (!server) throw new Error('Bun Web server service is unavailable')
         const origin = new URL(await server.getOrigin())
@@ -480,7 +543,7 @@ export async function startBunWorker(workerData, port, probe) {
           throw new Error('Bun Web listener did not bind to the requested loopback endpoint')
         }
       } else if (action === 'agent-loop-drain') {
-        const owner = [...live.values()].find(ctx => ctx.fiber.name === 'environment/bun-web')
+        const owner = bunWebOwners.values().next().value
         if (!owner) throw new Error('Bun foreground environment is unavailable')
         const agentLoop = owner.root.get('agentLoop', true)
         if (!agentLoop) throw new Error('Bun Agent Loop service is unavailable')
@@ -494,6 +557,7 @@ export async function startBunWorker(workerData, port, probe) {
         detachPortable()
         portableReply.close()
         providerWake.close()
+        portableProvidersByHandle.clear()
         portableProviders.clear()
         for (const claim of portableInvocations.values()) claim.resolve({ status: 'cancelled' })
         portableInvocations.clear()
@@ -503,11 +567,11 @@ export async function startBunWorker(workerData, port, probe) {
         children.close()
         childReactivation.close()
         effects.close()
+        events.close()
         if (live.size || effects.liveCount || events.liveCount || services.liveCount) {
           console.error('Bun terminal projections', live.size, effects.liveCount, events.liveCount, services.liveCount)
           throw new Error('Bun Worker shutdown reached live Cordis state')
         }
-        events.close()
       } else if (action !== 'ready') {
         if (!probe) throw new Error(`unsupported Bun Worker action: ${action}`)
         value = await probe(action, { facade, live })

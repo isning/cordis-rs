@@ -1124,16 +1124,8 @@ impl V8GuestConfig {
         }
     }
 
-    /// Publish the Loader catalog required by unchanged Loader-aware plugins.
-    pub fn loader_catalog_provider(
-        domain: V8CompatibilityDomainId,
-        entries: Vec<V8LoaderCatalogEntry>,
-    ) -> Self {
-        Self::loader_catalog_provider_with_environment(domain, entries, serde_json::Map::new())
-    }
-
     /// Publish Loader plus immutable values supplied by the selected host profile.
-    pub fn loader_catalog_provider_with_environment(
+    pub fn loader_catalog_provider(
         domain: V8CompatibilityDomainId,
         entries: Vec<V8LoaderCatalogEntry>,
         environment: serde_json::Map<String, serde_json::Value>,
@@ -1150,24 +1142,8 @@ impl V8GuestConfig {
         }
     }
 
-    /// Publish Loader with an exact Core-owned managed occurrence authority.
-    pub fn managed_loader_catalog_provider(
-        domain: V8CompatibilityDomainId,
-        entries: Vec<V8LoaderCatalogEntry>,
-        environment: serde_json::Map<String, serde_json::Value>,
-        managed: V8ManagedLoaderBridge,
-    ) -> Self {
-        Self::managed_loader_catalog_provider_with_builtins(
-            domain,
-            entries,
-            environment,
-            managed,
-            Vec::new(),
-        )
-    }
-
     /// Publish Loader with exact managed occurrences and ambient builtins.
-    pub fn managed_loader_catalog_provider_with_builtins(
+    pub fn managed_loader_catalog_provider(
         domain: V8CompatibilityDomainId,
         entries: Vec<V8LoaderCatalogEntry>,
         environment: serde_json::Map<String, serde_json::Value>,

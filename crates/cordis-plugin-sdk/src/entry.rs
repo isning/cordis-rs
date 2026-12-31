@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 use std::sync::Arc;
 
 use cordis_plugin_abi::bytes::AbiBytes;
-use cordis_plugin_abi::v1::{AbiStatusCode, WireCodec};
+use cordis_plugin_abi::v1::{AbiStatusCode, BoundaryLimits, WireCodec};
 use serde::de::DeserializeOwned;
 
 use crate::BoxFuture;
@@ -14,6 +14,7 @@ use crate::context::Context;
 use crate::error::{ConfigError, PluginError, PluginResult};
 use crate::wasm_host::{
     WasmCloseReason, WasmContextResource, WasmExecutor, WasmPluginDescriptor, WasmPluginRuntime,
+    WasmPortableServiceEntry,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -57,10 +58,10 @@ pub trait CordisPluginEntry: 'static {
 }
 
 // ---------------------------------------------------------------------------
-// Native `cdylib` (Stabby v3) entrypoint adapter
+// Native `cdylib` (Stabby v4) entrypoint adapter
 // ---------------------------------------------------------------------------
 
-/// `stabby`-verified plugin entrypoint table returned by `cordis_stabby_plugin_entry_v1`.
+/// `stabby`-verified plugin entrypoint table returned by `cordis_stabby_plugin_entry`.
 #[cfg(not(target_arch = "wasm32"))]
 pub use cordis_plugin_abi::stabby_v1::StabbyPluginEntry;
 
@@ -72,10 +73,16 @@ pub fn stabby_plugin_descriptor<P: CordisPluginEntry>() -> AbiPluginDescriptor {
     for &dep in P::INJECT {
         inject.push(AbiStr::from(dep));
     }
-    let permissions_json = if P::PERMISSIONS.is_empty() {
-        String::new()
+    let permissions = if P::PERMISSIONS.is_empty() {
+        stabby::option::Option::None()
     } else {
-        serde_json::to_string(P::PERMISSIONS).unwrap_or_default()
+        let json = serde_json::to_string(P::PERMISSIONS)
+            .expect("static permission slice JSON serialization is infallible");
+        stabby::option::Option::Some(AbiStr::from(json))
+    };
+    let locales = match P::LOCALES {
+        Some(loc) => stabby::option::Option::Some(AbiStr::from(loc)),
+        None => stabby::option::Option::None(),
     };
     let flags = if P::SAFE_UNLOAD {
         ABI_FLAG_SAFE_UNLOAD
@@ -86,14 +93,14 @@ pub fn stabby_plugin_descriptor<P: CordisPluginEntry>() -> AbiPluginDescriptor {
         name: AbiStr::from(P::NAME),
         version: AbiStr::from(P::VERSION),
         inject,
-        permissions: AbiStr::from(permissions_json),
-        locales: AbiStr::from(P::LOCALES.unwrap_or("")),
+        permissions,
+        locales,
         flags,
     }
 }
 
 /// Runs [`CordisPluginEntry::prepare`] and [`CordisPluginEntry::apply`] over the
-/// Stabby v3 ABI, returning an [`AbiFuture<()>`].
+/// Stabby v4 ABI, returning an [`AbiFuture<()>`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn stabby_plugin_apply<P: CordisPluginEntry>(
     host: AbiHostContext,
@@ -159,22 +166,13 @@ where
         ));
     }
 
-    extern "C" fn desc_trampoline<P: CordisPluginEntry>() -> AbiPluginDescriptor {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            stabby_plugin_descriptor::<P>,
-        )) {
-            Ok(desc) => desc,
+    extern "C" fn desc_trampoline<P: CordisPluginEntry>() -> AbiOutcome<AbiPluginDescriptor> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(stabby_plugin_descriptor::<P>))
+        {
+            Ok(desc) => AbiOutcome::Ok(desc),
             Err(payload) => {
                 let msg = cordis_plugin_abi::future::normalize_and_drop_panic(payload);
-                let _ = msg;
-                AbiPluginDescriptor {
-                    name: AbiStr::from_str_slice("<panicked>"),
-                    version: AbiStr::from_str_slice("0.0.0"),
-                    inject: stabby::vec::Vec::new(),
-                    permissions: AbiStr::empty(),
-                    locales: AbiStr::empty(),
-                    flags: 0,
-                }
+                AbiOutcome::Err(AbiError::plugin_panicked(msg))
             }
         }
     }
@@ -208,11 +206,19 @@ where
 // Wasm Component guest adapter (target-agnostic so testable natively too)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuestLifecycleState {
+    Uninitialized,
+    Active,
+    Disposed,
+}
+
 /// Guest-side adapter turning any [`CordisPluginEntry`] into a Wasm Component
-/// guest lifecycle controller backed by [`WasmPluginRuntime`] and [`WasmExecutor`].
+/// guest lifecycle controller (`cordis:plugin@0.4.0`) backed by
+/// [`WasmPluginRuntime`] and [`WasmExecutor`].
 pub struct WasmGuestPlugin<P: CordisPluginEntry> {
     runtime: Arc<WasmPluginRuntime>,
-    last_config: crate::sync_lock::FastMutex<Option<(WireCodec, Vec<u8>)>>,
+    lifecycle: crate::sync_lock::FastMutex<GuestLifecycleState>,
     _marker: PhantomData<fn() -> P>,
 }
 
@@ -228,7 +234,7 @@ impl<P: CordisPluginEntry> WasmGuestPlugin<P> {
     pub fn new() -> Self {
         Self {
             runtime: Arc::new(WasmPluginRuntime::new()),
-            last_config: crate::sync_lock::FastMutex::new(None),
+            lifecycle: crate::sync_lock::FastMutex::new(GuestLifecycleState::Uninitialized),
             _marker: PhantomData,
         }
     }
@@ -237,9 +243,12 @@ impl<P: CordisPluginEntry> WasmGuestPlugin<P> {
     #[must_use]
     pub fn descriptor(&self) -> WasmPluginDescriptor {
         let permissions_json = if P::PERMISSIONS.is_empty() {
-            String::new()
+            None
         } else {
-            serde_json::to_string(P::PERMISSIONS).unwrap_or_default()
+            Some(
+                serde_json::to_string(P::PERMISSIONS)
+                    .expect("static permission slice JSON serialization is infallible"),
+            )
         };
         WasmPluginDescriptor {
             id: P::NAME.to_owned(),
@@ -253,17 +262,30 @@ impl<P: CordisPluginEntry> WasmGuestPlugin<P> {
             ],
             inject: P::INJECT.iter().map(|s| (*s).to_owned()).collect(),
             permissions_json,
-            locales: P::LOCALES.unwrap_or("").to_owned(),
+            locales: P::LOCALES.map(str::to_owned),
         }
     }
 
-    fn decode_and_prepare(
-        config_codec: WireCodec,
-        config_bytes: &[u8],
-    ) -> PluginResult<P::Config>
+    fn decode_and_prepare(config_codec: WireCodec, config_bytes: &[u8]) -> PluginResult<P::Config>
     where
         P::Config: DeserializeOwned,
     {
+        if config_bytes.len() > BoundaryLimits::DEFAULT.max_payload_bytes {
+            return Err(PluginError::with_status(
+                AbiStatusCode::QuotaExceeded,
+                format!(
+                    "config payload size {} exceeds max_payload_bytes ({})",
+                    config_bytes.len(),
+                    BoundaryLimits::DEFAULT.max_payload_bytes
+                ),
+            ));
+        }
+        if config_codec == WireCodec::Rkyv {
+            return Err(PluginError::with_status(
+                AbiStatusCode::CodecUnsupported,
+                "rkyv config deserialization is not supported for serde PluginConfig",
+            ));
+        }
         let cfg: P::Config = if config_bytes.is_empty() {
             serde_json::from_str("null")
                 .or_else(|_| serde_json::from_str("{}"))
@@ -280,8 +302,12 @@ impl<P: CordisPluginEntry> WasmGuestPlugin<P> {
             .map_err(|e| PluginError::with_status(AbiStatusCode::InvalidArg, e.to_string()))
     }
 
-    /// Initializes the guest plugin with `host_ctx`, wire `config_codec`, and `config_bytes`.
-    pub fn init_with_codec(
+    /// Activates the guest plugin with `host_ctx`, wire `config_codec`, and
+    /// `config_bytes` (`guest.activate`).
+    ///
+    /// Commits the `Active` state only after `P::apply` completes without error;
+    /// on failure, drains any partial runtime state and remains `Uninitialized`.
+    pub fn init(
         &self,
         host_ctx: WasmContextResource,
         config_codec: WireCodec,
@@ -290,62 +316,72 @@ impl<P: CordisPluginEntry> WasmGuestPlugin<P> {
     where
         P::Config: DeserializeOwned,
     {
+        match *self.lifecycle.lock() {
+            GuestLifecycleState::Active => {
+                return Err(PluginError::with_status(
+                    AbiStatusCode::InvalidArg,
+                    "Wasm guest plugin is already active",
+                ));
+            }
+            GuestLifecycleState::Disposed => {
+                return Err(PluginError::with_status(
+                    AbiStatusCode::Unavailable,
+                    "Wasm guest plugin has been disposed",
+                ));
+            }
+            GuestLifecycleState::Uninitialized => {}
+        }
         let prepared = Self::decode_and_prepare(config_codec, config_bytes)?;
-        *self.last_config.lock() = Some((config_codec, config_bytes.to_vec()));
         let ctx = Context::from_wasm(host_ctx, Arc::clone(&self.runtime));
         let exec = WasmExecutor::new();
-        exec.block_on(P::apply(ctx, prepared))?
-    }
-
-    /// Initializes the guest plugin with `host_ctx` and JSON `config_json`.
-    pub fn init(&self, host_ctx: WasmContextResource, config_json: &[u8]) -> PluginResult<()>
-    where
-        P::Config: DeserializeOwned,
-    {
-        self.init_with_codec(host_ctx, WireCodec::Json, config_json)
+        match exec.block_on(P::apply(ctx, prepared)) {
+            Ok(Ok(())) => {
+                *self.lifecycle.lock() = GuestLifecycleState::Active;
+                Ok(())
+            }
+            Ok(Err(err)) | Err(err) => {
+                let _ = self.runtime.reset_for_rehydrate();
+                Err(err)
+            }
+        }
     }
 
     /// Rebuilds the guest's [`WasmPluginRuntime`] callback tables after
-    /// hibernation Store re-instantiation (`#11`) with explicit `config_codec`.
+    /// hibernation Store re-instantiation (`guest.rehydrate`).
     ///
     /// Decodes and validates the incoming configuration *before* resetting live
-    /// runtime tables or overwriting `last_config` so invalid configs fail cleanly.
-    pub fn rehydrate_with_codec(
-        &self,
-        host_ctx: WasmContextResource,
-        config_codec: WireCodec,
-        config_bytes: Option<&[u8]>,
-    ) -> PluginResult<()>
-    where
-        P::Config: DeserializeOwned,
-    {
-        let (codec, stored) = match config_bytes {
-            Some(bytes) => (config_codec, bytes.to_vec()),
-            None => self
-                .last_config
-                .lock()
-                .clone()
-                .unwrap_or_else(|| (config_codec, Vec::new())),
-        };
-        let prepared = Self::decode_and_prepare(codec, &stored)?;
-        *self.last_config.lock() = Some((codec, stored));
-        self.runtime.reset_for_rehydrate();
-        let ctx = Context::from_wasm(host_ctx, Arc::clone(&self.runtime));
-        let exec = WasmExecutor::new();
-        exec.block_on(P::apply(ctx, prepared))?
-    }
-
-    /// Rebuilds the guest's [`WasmPluginRuntime`] callback tables after
-    /// hibernation Store re-instantiation (`#11`).
+    /// runtime tables so invalid configurations fail cleanly without clobbering
+    /// active guest state.
     pub fn rehydrate(
         &self,
         host_ctx: WasmContextResource,
-        config_json: Option<&[u8]>,
+        config_codec: WireCodec,
+        config_bytes: &[u8],
     ) -> PluginResult<()>
     where
         P::Config: DeserializeOwned,
     {
-        self.rehydrate_with_codec(host_ctx, WireCodec::Json, config_json)
+        if *self.lifecycle.lock() == GuestLifecycleState::Disposed {
+            return Err(PluginError::with_status(
+                AbiStatusCode::Unavailable,
+                "cannot rehydrate a disposed Wasm guest plugin",
+            ));
+        }
+        let prepared = Self::decode_and_prepare(config_codec, config_bytes)?;
+        self.runtime.reset_for_rehydrate()?;
+        let ctx = Context::from_wasm(host_ctx, Arc::clone(&self.runtime));
+        let exec = WasmExecutor::new();
+        match exec.block_on(P::apply(ctx, prepared)) {
+            Ok(Ok(())) => {
+                *self.lifecycle.lock() = GuestLifecycleState::Active;
+                Ok(())
+            }
+            Ok(Err(err)) | Err(err) => {
+                *self.lifecycle.lock() = GuestLifecycleState::Uninitialized;
+                let _ = self.runtime.reset_for_rehydrate();
+                Err(err)
+            }
+        }
     }
 
     /// Dispatches an inbound `guest.invoke-service` call.
@@ -367,28 +403,48 @@ impl<P: CordisPluginEntry> WasmGuestPlugin<P> {
         event_name: String,
         codec: WireCodec,
         payload: AbiBytes,
+        origin_tag: Option<u64>,
     ) -> PluginResult<Option<(WireCodec, AbiBytes)>> {
         self.runtime
-            .invoke_event(callback_id, event_name, codec, payload)
+            .invoke_event(callback_id, event_name, codec, payload, origin_tag)
     }
 
-    /// Drains cleanups in LIFO order and releases guest callback tables.
+    /// Dispatches an inbound `guest.on-portable-service-change` notification.
+    pub fn on_portable_service_change(
+        &self,
+        callback_id: u32,
+        service_name: String,
+        entry: Option<WasmPortableServiceEntry>,
+    ) -> PluginResult<()> {
+        self.runtime
+            .on_portable_service_change(callback_id, service_name, entry)
+    }
+
+    /// Drains cleanups in LIFO order, aggregates teardown failures, and marks
+    /// this guest controller disposed.
     pub fn dispose(&self, reason: WasmCloseReason) -> PluginResult<()> {
+        *self.lifecycle.lock() = GuestLifecycleState::Disposed;
         self.runtime.dispose(reason)
     }
 }
 
 /// Unified single macro exporting a [`CordisPluginEntry`] for both native
-/// `cdylib` (`cordis_stabby_plugin_entry_v1`) and `wasm32` (`WasmGuestPlugin`).
+/// `cdylib` (`cordis_stabby_plugin_entry` + `cordis_stabby_plugin_entry_type_report`)
+/// and `wasm32` (`WasmGuestPlugin`).
 #[macro_export]
 macro_rules! export_plugin {
     ($plugin:ty $(,)?) => {
         #[cfg(not(target_arch = "wasm32"))]
         const _: () = {
-            use $crate::__private::cordis_plugin_abi::stabby_v1::stabby;
+            #[unsafe(no_mangle)]
+            pub extern "C" fn cordis_stabby_plugin_entry_type_report()
+            -> &'static $crate::__private::cordis_plugin_abi::stabby_v1::stabby::abi::report::TypeReport
+            {
+                <$crate::__private::cordis_plugin_abi::stabby_v1::PluginEntryFn as $crate::__private::cordis_plugin_abi::stabby_v1::stabby::IStable>::REPORT
+            }
 
-            #[stabby::export]
-            pub extern "C" fn cordis_stabby_plugin_entry_v1(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn cordis_stabby_plugin_entry(
                 abi_version: u32,
             ) -> $crate::__private::cordis_plugin_abi::v1::AbiOutcome<
                 $crate::entry::StabbyPluginEntry,

@@ -1,4 +1,4 @@
-error: invalid #[cordis_plugin] name `../evil`: plugin id must start with [a-z0-9]
+error: invalid #[cordis_plugin] name `../evil`: plugin id must be 1..=64 ASCII bytes matching [a-z0-9][a-z0-9._-]* without '..' or trailing '.'/'-'
  --> tests/ui/01_plugin_invalid_id_traversal.rs:3:24
   |
 3 | #[cordis_plugin(name = "../evil")]

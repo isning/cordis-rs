@@ -515,9 +515,9 @@ impl ManagedLoad {
                 if ACTIVE_MUTATIONS
                     .try_with(|stack| {
                         let self_ptr = Arc::as_ptr(&self.state) as usize;
-                        stack
-                            .iter()
-                            .any(|(owner_ptr, active)| *owner_ptr == self_ptr && active.as_ref() == Some(id))
+                        stack.iter().any(|(owner_ptr, active)| {
+                            *owner_ptr == self_ptr && active.as_ref() == Some(id)
+                        })
                     })
                     .unwrap_or(false)
                 {
@@ -555,9 +555,9 @@ impl ManagedLoad {
                 if ACTIVE_MUTATIONS
                     .try_with(|stack| {
                         let self_ptr = Arc::as_ptr(&self.state) as usize;
-                        stack
-                            .iter()
-                            .any(|(owner_ptr, active)| *owner_ptr == self_ptr && active.as_ref() == Some(id))
+                        stack.iter().any(|(owner_ptr, active)| {
+                            *owner_ptr == self_ptr && active.as_ref() == Some(id)
+                        })
                     })
                     .unwrap_or(false)
                 {
@@ -845,7 +845,8 @@ impl ManagedLoad {
         let owner = self.clone();
         let id = token.id.clone();
         let revision = token.revision;
-        let active_stack = push_active_mutation(Arc::as_ptr(&self.state) as usize, Some(id.clone()));
+        let active_stack =
+            push_active_mutation(Arc::as_ptr(&self.state) as usize, Some(id.clone()));
         cordis_core::__internal::caller_driven_completion(async move {
             let _reservation = reservation;
             ACTIVE_MUTATIONS
@@ -894,7 +895,8 @@ impl ManagedLoad {
         let owner = self.clone();
         let id = token.id.clone();
         let revision = token.revision;
-        let active_stack = push_active_mutation(Arc::as_ptr(&self.state) as usize, Some(id.clone()));
+        let active_stack =
+            push_active_mutation(Arc::as_ptr(&self.state) as usize, Some(id.clone()));
         cordis_core::__internal::caller_driven_completion(async move {
             let _reservation = reservation;
             ACTIVE_MUTATIONS
@@ -948,10 +950,8 @@ impl ManagedLoad {
         };
         let owner = self.clone();
         let reserved_id = removed.id.clone();
-        let active_stack = push_active_mutation(
-            Arc::as_ptr(&self.state) as usize,
-            Some(reserved_id.clone()),
-        );
+        let active_stack =
+            push_active_mutation(Arc::as_ptr(&self.state) as usize, Some(reserved_id.clone()));
         cordis_core::__internal::caller_driven_completion(async move {
             let _reservation = reservation;
             ACTIVE_MUTATIONS
@@ -1235,7 +1235,10 @@ mod panic_completion_tests {
             .scope(dispose_stack, async { managed_a.dispose().await })
             .await;
         assert!(
-            matches!(reentrant_dispose, Err(super::ManagedMutationError::Conflict)),
+            matches!(
+                reentrant_dispose,
+                Err(super::ManagedMutationError::Conflict)
+            ),
             "re-entrant dispose inside dispose_owned must fail fast with Conflict, got: {reentrant_dispose:?}"
         );
 

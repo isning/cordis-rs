@@ -1,16 +1,16 @@
-//! Wasm Component Model (`cordis:plugin@0.3.0`) guest macro & embedded WIT.
+//! Wasm Component Model (`cordis:plugin@0.4.0`) guest macro & single-source WIT.
 //!
-//! Exposes [`CORDIS_PLUGIN_WIT`] (the canonical `cordis:plugin@0.3.0` WIT
-//! definition) and [`crate::export_wasm_component_guest!`], which expands
-//! `::wit_bindgen::generate!` inside a `wasm32` plugin crate to export
-//! `cordis:plugin/guest@0.3.0` and bridge `cordis:plugin/host@0.3.0` resources
-//! to [`crate::wasm_host::WasmHostOps`] and [`crate::entry::WasmGuestPlugin`].
+//! Re-exports [`CORDIS_PLUGIN_WIT`] and [`with_cordis_plugin_wit`] from
+//! `cordis-plugin-abi`, and provides [`crate::export_wasm_component_guest!`],
+//! which expands `::wit_bindgen::generate!` inside a single-threaded `wasm32`
+//! plugin crate to export `cordis:plugin/guest@0.4.0` and bridge
+//! `cordis:plugin/host@0.4.0` resources to [`crate::wasm_host::WasmHostOps`]
+//! and [`crate::entry::WasmGuestPlugin`] with zero `std::any::Any` downcasting.
 
-/// Canonical `cordis:plugin@0.3.0` WIT world definition bundled with the SDK.
-pub const CORDIS_PLUGIN_WIT: &str = include_str!("../../cordis-plugin-abi/wit/cordis-plugin.wit");
+pub use cordis_plugin_abi::{CORDIS_PLUGIN_WIT, with_cordis_plugin_wit};
 
-/// Exports the `cordis:plugin/guest@0.3.0` WIT Component Model guest interface
-/// for a [`crate::CordisPluginEntry`] type on `wasm32`.
+/// Exports the `cordis:plugin/guest@0.4.0` WIT Component Model guest interface
+/// for a [`crate::CordisPluginEntry`] type on single-threaded `wasm32`.
 ///
 /// Invoked automatically by [`crate::export_plugin!`] on `wasm32` targets.
 /// Downstream `wasm32` plugin crates should depend on `wit-bindgen` under
@@ -18,108 +18,37 @@ pub const CORDIS_PLUGIN_WIT: &str = include_str!("../../cordis-plugin-abi/wit/co
 #[macro_export]
 macro_rules! export_wasm_component_guest {
     ($plugin:ty $(,)?) => {
+        #[cfg(not(target_arch = "wasm32"))]
+        compile_error!("`export_wasm_component_guest!` can only be expanded on `wasm32` targets");
+
+        #[cfg(target_feature = "atomics")]
+        compile_error!(
+            "`export_wasm_component_guest!` requires single-threaded `wasm32` without `+atomics`"
+        );
+
         #[doc(hidden)]
         type __CordisWasmExportedPlugin = $plugin;
 
         #[doc(hidden)]
         mod __cordis_wit_bindings {
             use super::__CordisWasmExportedPlugin;
-            use ::std::any::Any;
-            use ::std::sync::Arc;
+            use ::core::num::NonZeroU64;
+            use ::std::sync::{Arc, OnceLock};
 
             use $crate::error::{PluginError, PluginResult};
             use $crate::permissions::ContainerDirKind;
             use $crate::wasm_host::{
-                WasmCloseReason, WasmContextResource, WasmEventRole, WasmHostOps,
-                WasmListenerFlags, WasmLogLevel, WasmPluginDescriptor, WasmRegistrationOps,
-                WasmRegistrationResource, WasmScopeOps, WasmScopeResource, WasmServiceRealmOps,
+                TypedHandleSlab, WasmCloseReason, WasmContextResource, WasmEventRole, WasmHostOps,
+                WasmListenerFlags, WasmPluginDescriptor, WasmPortableServiceEntry,
+                WasmRegistrationOps, WasmRegistrationResource, WasmScopeResource,
                 WasmServiceRealmResource, WasmStreamRxOps, WasmStreamRxResource, WasmStreamTxOps,
                 WasmStreamTxResource,
             };
-            use $crate::{AbiBytes, AbiStatusCode, CodecMask, ContractFingerprint, WireCodec};
+            use $crate::{
+                AbiBytes, AbiStatusCode, CodecMask, ContractFingerprint, LogLevel, WireCodec,
+            };
 
-            ::wit_bindgen::generate!({
-                inline: r#"
-package cordis:plugin@0.3.0;
-
-interface types {
-    enum codec { json, cbor, rkyv, postcard }
-    enum status-code {
-        ok, invalid-arg, not-found, permission-denied, timeout, cancelled,
-        backpressure-full, quota-exceeded, draining, internal, abi-mismatch,
-        unavailable, codec-unsupported, polled-after-completion, codec-changed,
-    }
-    enum event-role { observer, responder, mapper, around }
-    flags listener-flags { global, prepend, once }
-    enum log-level { error, warn, info, debug, trace }
-    enum container-dir-kind { data, cache, tmp }
-    enum close-reason { dispose, rollback, cancel, trap }
-    record service-envelope { codec: codec, method: string, payload: list<u8> }
-    record event-envelope { codec: codec, event-name: string, payload: list<u8> }
-    record stream-frame { codec: codec, payload: list<u8> }
-    record plugin-error { status: status-code, code: string, message: string }
-    record plugin-descriptor {
-        id: string, name: string, version: string, codecs: list<codec>,
-        inject: list<string>, permissions-json: string, locales: string,
-    }
-}
-
-interface host {
-    use types.{
-        codec, container-dir-kind, event-envelope, event-role, listener-flags,
-        log-level, plugin-error, service-envelope, stream-frame,
-    };
-    resource registration { unregister: func() -> result<_, plugin-error>; }
-    resource service-realm;
-    resource scope;
-    record realm-mapping { service-name: string, realm: borrow<service-realm> }
-    resource stream-tx {
-        send: func(codec: codec, payload: list<u8>) -> result<_, plugin-error>;
-        close: func() -> result<_, plugin-error>;
-    }
-    resource stream-rx {
-        recv: func() -> result<option<stream-frame>, plugin-error>;
-        grant: func(credit: u32) -> result<_, plugin-error>;
-        close: func() -> result<_, plugin-error>;
-    }
-    record stream-pair { tx: stream-tx, rx: stream-rx }
-    resource context {
-        generation: func() -> u64;
-        provide-service: func(service-name: string, contract-fingerprint: u64, codecs: list<codec>, callback-id: u32) -> result<registration, plugin-error>;
-        negotiate-service-codec: func(service-name: string, contract-fingerprint: u64, preferred-codecs: list<codec>) -> result<codec, plugin-error>;
-        call-service: func(service-name: string, contract-fingerprint: u64, codec: codec, method: string, payload: list<u8>) -> result<service-envelope, plugin-error>;
-        subscribe-event: func(event-name: string, role: event-role, codecs: list<codec>, callback-id: u32, %flags: listener-flags) -> result<registration, plugin-error>;
-        emit-event: func(event-name: string, scoped: bool, codec: codec, payload: list<u8>, origin-tag: option<u64>) -> result<_, plugin-error>;
-        query-event: func(event-name: string, scoped: bool, codec: codec, payload: list<u8>, origin-tag: option<u64>) -> result<option<event-envelope>, plugin-error>;
-        waterfall-event: func(event-name: string, scoped: bool, codec: codec, payload: list<u8>, origin-tag: option<u64>) -> result<event-envelope, plugin-error>;
-        with-isolated-service: func(service-name: string) -> result<context, plugin-error>;
-        with-service-realms: func(mappings: list<realm-mapping>) -> result<context, plugin-error>;
-        scope: func() -> result<scope, plugin-error>;
-        with-child-scope: func() -> result<context, plugin-error>;
-        log: func(level: log-level, target: string, message: string);
-        caller-plugin-id: func() -> option<string>;
-        caller-has-permission: func(permission-id: string) -> bool;
-        container-dir: func(kind: container-dir-kind) -> result<string, plugin-error>;
-        stream-open: func(initial-credit: u32) -> result<stream-pair, plugin-error>;
-    }
-    new-service-realm: func() -> result<service-realm, plugin-error>;
-}
-
-interface guest {
-    use host.{context};
-    use types.{close-reason, codec, event-envelope, plugin-descriptor, plugin-error, service-envelope};
-    descriptor: func() -> plugin-descriptor;
-    activate: func(ctx: context, config-codec: codec, config: list<u8>) -> result<_, plugin-error>;
-    invoke-service: func(callback-id: u32, request: service-envelope) -> result<service-envelope, plugin-error>;
-    invoke-event: func(callback-id: u32, event: event-envelope) -> result<option<event-envelope>, plugin-error>;
-    dispose: func(reason: close-reason) -> result<_, plugin-error>;
-}
-
-world plugin {
-    import host;
-    export guest;
-}
-"#,
+            $crate::wit_guest::with_cordis_plugin_wit!(::wit_bindgen::generate, {
                 world: "plugin",
             });
 
@@ -128,11 +57,24 @@ world plugin {
             use self::exports::cordis::plugin::guest::Guest as WitGuest;
 
             struct WasmThreadBound<T>(T);
-            // SAFETY: Cordis Wasm Component guests execute on single-threaded `wasm32`
-            // linear memory without shared-memory threads (`atomics`).
+            // SAFETY: Enforced at compile time above (`target_arch = "wasm32"` and
+            // `not(target_feature = "atomics")`).
             unsafe impl<T> Send for WasmThreadBound<T> {}
             // SAFETY: Same single-threaded `wasm32` invariant as `Send`.
             unsafe impl<T> Sync for WasmThreadBound<T> {}
+
+            static REALM_SLAB: OnceLock<TypedHandleSlab<WasmThreadBound<wit_host::ServiceRealm>>> =
+                OnceLock::new();
+            static SCOPE_SLAB: OnceLock<TypedHandleSlab<WasmThreadBound<wit_host::Scope>>> =
+                OnceLock::new();
+
+            fn realm_slab() -> &'static TypedHandleSlab<WasmThreadBound<wit_host::ServiceRealm>> {
+                REALM_SLAB.get_or_init(TypedHandleSlab::new)
+            }
+
+            fn scope_slab() -> &'static TypedHandleSlab<WasmThreadBound<wit_host::Scope>> {
+                SCOPE_SLAB.get_or_init(TypedHandleSlab::new)
+            }
 
             fn codec_to_wit(c: WireCodec) -> wit_types::Codec {
                 match c {
@@ -154,12 +96,39 @@ world plugin {
 
             fn codec_mask_to_wit(mask: CodecMask) -> Vec<wit_types::Codec> {
                 let mut out = Vec::with_capacity(4);
-                for c in [WireCodec::Rkyv, WireCodec::Postcard, WireCodec::Cbor, WireCodec::Json] {
+                for c in [
+                    WireCodec::Rkyv,
+                    WireCodec::Postcard,
+                    WireCodec::Cbor,
+                    WireCodec::Json,
+                ] {
                     if mask.contains(c) {
                         out.push(codec_to_wit(c));
                     }
                 }
                 out
+            }
+
+            fn codec_mask_from_wit_list(list: &[wit_types::Codec]) -> CodecMask {
+                let mut bits = 0u8;
+                for &c in list {
+                    bits |= codec_from_wit(c).bit();
+                }
+                CodecMask::from_bits(bits).unwrap_or(CodecMask::EMPTY)
+            }
+
+            fn listener_flags_to_wit(flags: WasmListenerFlags) -> wit_types::ListenerFlags {
+                let mut wf = wit_types::ListenerFlags::empty();
+                if flags.global {
+                    wf |= wit_types::ListenerFlags::GLOBAL;
+                }
+                if flags.prepend {
+                    wf |= wit_types::ListenerFlags::PREPEND;
+                }
+                if flags.once {
+                    wf |= wit_types::ListenerFlags::ONCE;
+                }
+                wf
             }
 
             fn status_to_wit(s: AbiStatusCode) -> wit_types::StatusCode {
@@ -177,7 +146,9 @@ world plugin {
                     AbiStatusCode::AbiMismatch => wit_types::StatusCode::AbiMismatch,
                     AbiStatusCode::Unavailable => wit_types::StatusCode::Unavailable,
                     AbiStatusCode::CodecUnsupported => wit_types::StatusCode::CodecUnsupported,
-                    AbiStatusCode::PolledAfterCompletion => wit_types::StatusCode::PolledAfterCompletion,
+                    AbiStatusCode::PolledAfterCompletion => {
+                        wit_types::StatusCode::PolledAfterCompletion
+                    }
                     AbiStatusCode::CodecChanged => wit_types::StatusCode::CodecChanged,
                 }
             }
@@ -197,26 +168,56 @@ world plugin {
                     wit_types::StatusCode::AbiMismatch => AbiStatusCode::AbiMismatch,
                     wit_types::StatusCode::Unavailable => AbiStatusCode::Unavailable,
                     wit_types::StatusCode::CodecUnsupported => AbiStatusCode::CodecUnsupported,
-                    wit_types::StatusCode::PolledAfterCompletion => AbiStatusCode::PolledAfterCompletion,
+                    wit_types::StatusCode::PolledAfterCompletion => {
+                        AbiStatusCode::PolledAfterCompletion
+                    }
                     wit_types::StatusCode::CodecChanged => AbiStatusCode::CodecChanged,
                 }
             }
 
             fn error_to_wit(err: PluginError) -> wit_types::PluginError {
                 let status = status_to_wit(err.status_code());
+                let code = err
+                    .code
+                    .unwrap_or_else(|| err.status_code().default_code().to_owned());
                 wit_types::PluginError {
                     status,
-                    code: err.code.unwrap_or_default(),
+                    code,
                     message: err.message,
                 }
             }
 
             fn error_from_wit(err: wit_types::PluginError) -> PluginError {
+                let status = status_from_wit(err.status);
                 PluginError {
-                    status: status_from_wit(err.status) as u32,
-                    code: if err.code.is_empty() { None } else { Some(err.code) },
+                    status: status as u32,
+                    code: if err.code.is_empty() {
+                        Some(status.default_code().to_owned())
+                    } else {
+                        Some(err.code)
+                    },
                     message: err.message,
                 }
+            }
+
+            fn portable_entry_from_wit(
+                e: wit_types::PortableServiceEntry,
+            ) -> PluginResult<WasmPortableServiceEntry> {
+                let contract_fingerprint = match e.contract_fingerprint {
+                    Some(0) => {
+                        return Err(PluginError::with_status(
+                            AbiStatusCode::InvalidArg,
+                            "portable service contract_fingerprint cannot be zero",
+                        ));
+                    }
+                    Some(nz) => NonZeroU64::new(nz).map(ContractFingerprint),
+                    None => None,
+                };
+                Ok(WasmPortableServiceEntry {
+                    name: e.name,
+                    codecs: codec_mask_from_wit_list(&e.codecs),
+                    contract_fingerprint,
+                })
             }
 
             struct WitReg(WasmThreadBound<wit_host::Registration>);
@@ -226,20 +227,13 @@ world plugin {
                 }
             }
 
-            struct WitRealm(WasmThreadBound<wit_host::ServiceRealm>);
-            impl WasmServiceRealmOps for WitRealm {
-                fn as_any(&self) -> &dyn Any { self }
-            }
-
-            struct WitScope(WasmThreadBound<wit_host::Scope>);
-            impl WasmScopeOps for WitScope {
-                fn as_any(&self) -> &dyn Any { self }
-            }
-
             struct WitTx(WasmThreadBound<wit_host::StreamTx>);
             impl WasmStreamTxOps for WitTx {
                 fn send(&self, codec: WireCodec, payload: AbiBytes) -> PluginResult<()> {
-                    self.0.0.send(codec_to_wit(codec), payload.as_slice()).map_err(error_from_wit)
+                    self.0
+                        .0
+                        .send(codec_to_wit(codec), payload.as_slice())
+                        .map_err(error_from_wit)
                 }
                 fn close(&self) -> PluginResult<()> {
                     self.0.0.close().map_err(error_from_wit)
@@ -249,8 +243,12 @@ world plugin {
             struct WitRx(WasmThreadBound<wit_host::StreamRx>);
             impl WasmStreamRxOps for WitRx {
                 fn recv(&self) -> PluginResult<Option<(WireCodec, AbiBytes)>> {
-                    self.0.0.recv()
-                        .map(|opt| opt.map(|f| (codec_from_wit(f.codec), AbiBytes::from_slice(&f.payload))))
+                    self.0
+                        .0
+                        .recv()
+                        .map(|opt| {
+                            opt.map(|f| (codec_from_wit(f.codec), AbiBytes::from_slice(&f.payload)))
+                        })
                         .map_err(error_from_wit)
                 }
                 fn grant(&self, credit: u32) -> PluginResult<()> {
@@ -258,6 +256,9 @@ world plugin {
                 }
                 fn close(&self) -> PluginResult<()> {
                     self.0.0.close().map_err(error_from_wit)
+                }
+                fn export(&self) -> PluginResult<(u64, u64)> {
+                    self.0.0.export().map_err(error_from_wit)
                 }
             }
 
@@ -269,83 +270,303 @@ world plugin {
             }
 
             impl WasmHostOps for WitCtx {
-                fn generation(&self) -> u64 { self.0.0.generation() }
-                fn provide_service(&self, service_name: &str, fp: ContractFingerprint, codecs: CodecMask, cb_id: u32) -> PluginResult<WasmRegistrationResource> {
+                fn generation(&self) -> u64 {
+                    self.0.0.generation()
+                }
+                fn provide_service(
+                    &self,
+                    service_name: &str,
+                    fp: Option<ContractFingerprint>,
+                    codecs: CodecMask,
+                    cb_id: u32,
+                ) -> PluginResult<WasmRegistrationResource> {
                     let c = codec_mask_to_wit(codecs);
-                    let r = self.0.0.provide_service(service_name, fp.0, &c, cb_id).map_err(error_from_wit)?;
+                    let r = self
+                        .0
+                        .0
+                        .provide_service(
+                            service_name,
+                            fp.map(ContractFingerprint::as_u64),
+                            &c,
+                            cb_id,
+                        )
+                        .map_err(error_from_wit)?;
                     Ok(WasmRegistrationResource::new(WitReg(WasmThreadBound(r))))
                 }
-                fn negotiate_service_codec(&self, service_name: &str, fp: ContractFingerprint, preferred: &[WireCodec]) -> PluginResult<WireCodec> {
-                    let c: Vec<_> = preferred.iter().copied().map(codec_to_wit).collect();
-                    self.0.0.negotiate_service_codec(service_name, fp.0, &c).map(codec_from_wit).map_err(error_from_wit)
+                fn service_codec_mask(&self, service_name: &str) -> PluginResult<CodecMask> {
+                    let bits = self
+                        .0
+                        .0
+                        .service_codec_mask(service_name)
+                        .map_err(error_from_wit)?;
+                    CodecMask::from_bits(bits).ok_or_else(|| {
+                        PluginError::with_status(
+                            AbiStatusCode::CodecUnsupported,
+                            format!("host returned unknown service codec mask bits {bits:#04x}"),
+                        )
+                    })
                 }
-                fn call_service(&self, service_name: &str, fp: ContractFingerprint, codec: WireCodec, method: &str, payload: AbiBytes) -> PluginResult<(WireCodec, AbiBytes)> {
-                    let e = self.0.0.call_service(service_name, fp.0, codec_to_wit(codec), method, payload.as_slice()).map_err(error_from_wit)?;
+                fn list_portable_services(&self) -> PluginResult<Vec<WasmPortableServiceEntry>> {
+                    let raw = self.0.0.list_portable_services().map_err(error_from_wit)?;
+                    raw.into_iter().map(portable_entry_from_wit).collect()
+                }
+                fn observe_portable_services(
+                    &self,
+                    callback_id: u32,
+                ) -> PluginResult<WasmRegistrationResource> {
+                    let reg = self
+                        .0
+                        .0
+                        .observe_portable_services(callback_id)
+                        .map_err(error_from_wit)?;
+                    Ok(WasmRegistrationResource::new(WitReg(WasmThreadBound(reg))))
+                }
+                fn call_service(
+                    &self,
+                    service_name: &str,
+                    fp: Option<ContractFingerprint>,
+                    codec: WireCodec,
+                    method: &str,
+                    payload: AbiBytes,
+                ) -> PluginResult<(WireCodec, AbiBytes)> {
+                    let e = self
+                        .0
+                        .0
+                        .call_service(
+                            service_name,
+                            fp.map(ContractFingerprint::as_u64),
+                            codec_to_wit(codec),
+                            method,
+                            payload.as_slice(),
+                        )
+                        .map_err(error_from_wit)?;
                     Ok((codec_from_wit(e.codec), AbiBytes::from_slice(&e.payload)))
                 }
-                fn subscribe_event(&self, event_name: &str, role: WasmEventRole, codecs: CodecMask, cb_id: u32, flags: WasmListenerFlags) -> PluginResult<WasmRegistrationResource> {
+                fn subscribe_event(
+                    &self,
+                    event_name: &str,
+                    role: WasmEventRole,
+                    codecs: CodecMask,
+                    cb_id: u32,
+                    flags: WasmListenerFlags,
+                ) -> PluginResult<WasmRegistrationResource> {
                     let c = codec_mask_to_wit(codecs);
                     let r = match role {
                         WasmEventRole::Observer => wit_types::EventRole::Observer,
                         WasmEventRole::Responder => wit_types::EventRole::Responder,
                         WasmEventRole::Mapper => wit_types::EventRole::Mapper,
-                        WasmEventRole::Around => wit_types::EventRole::Around,
                     };
-                    let mut wf = wit_types::ListenerFlags::empty();
-                    if flags.global { wf |= wit_types::ListenerFlags::GLOBAL; }
-                    if flags.prepend { wf |= wit_types::ListenerFlags::PREPEND; }
-                    if flags.once { wf |= wit_types::ListenerFlags::ONCE; }
-                    let reg = self.0.0.subscribe_event(event_name, r, &c, cb_id, wf).map_err(error_from_wit)?;
+                    let reg = self
+                        .0
+                        .0
+                        .subscribe_event(event_name, r, &c, cb_id, listener_flags_to_wit(flags))
+                        .map_err(error_from_wit)?;
                     Ok(WasmRegistrationResource::new(WitReg(WasmThreadBound(reg))))
                 }
-                fn emit_event(&self, event_name: &str, scoped: bool, codec: WireCodec, payload: AbiBytes, origin_tag: Option<u64>) -> PluginResult<()> {
-                    self.0.0.emit_event(event_name, scoped, codec_to_wit(codec), payload.as_slice(), origin_tag).map_err(error_from_wit)
+                fn subscribe_event_prefix(
+                    &self,
+                    prefix: &str,
+                    codecs: CodecMask,
+                    cb_id: u32,
+                    flags: WasmListenerFlags,
+                ) -> PluginResult<WasmRegistrationResource> {
+                    let c = codec_mask_to_wit(codecs);
+                    let reg = self
+                        .0
+                        .0
+                        .subscribe_event_prefix(
+                            prefix,
+                            &c,
+                            cb_id,
+                            listener_flags_to_wit(flags),
+                        )
+                        .map_err(error_from_wit)?;
+                    Ok(WasmRegistrationResource::new(WitReg(WasmThreadBound(reg))))
                 }
-                fn query_event(&self, event_name: &str, scoped: bool, codec: WireCodec, payload: AbiBytes, origin_tag: Option<u64>) -> PluginResult<Option<(WireCodec, AbiBytes)>> {
-                    self.0.0.query_event(event_name, scoped, codec_to_wit(codec), payload.as_slice(), origin_tag)
-                        .map(|opt| opt.map(|e| (codec_from_wit(e.codec), AbiBytes::from_slice(&e.payload))))
-                        .map_err(error_from_wit)
+                fn event_codec_mask(
+                    &self,
+                    event_name: &str,
+                    target_scope: Option<&WasmScopeResource>,
+                ) -> CodecMask {
+                    let bits = match target_scope {
+                        None => self.0.0.event_codec_mask(event_name, None),
+                        Some(sc) => match scope_slab().with(sc.lease(), |s| {
+                            self.0.0.event_codec_mask(event_name, Some(&s.0))
+                        }) {
+                            Ok(b) => b,
+                            Err(_) => return CodecMask::EMPTY,
+                        },
+                    };
+                    CodecMask::from_bits(bits & CodecMask::ALL.bits()).unwrap_or(CodecMask::EMPTY)
                 }
-                fn waterfall_event(&self, event_name: &str, scoped: bool, codec: WireCodec, payload: AbiBytes, origin_tag: Option<u64>) -> PluginResult<(WireCodec, AbiBytes)> {
-                    let e = self.0.0.waterfall_event(event_name, scoped, codec_to_wit(codec), payload.as_slice(), origin_tag).map_err(error_from_wit)?;
+                fn emit_event(
+                    &self,
+                    event_name: &str,
+                    target_scope: Option<&WasmScopeResource>,
+                    codec: WireCodec,
+                    payload: AbiBytes,
+                    origin_tag: Option<u64>,
+                ) -> PluginResult<()> {
+                    match target_scope {
+                        None => self
+                            .0
+                            .0
+                            .emit_event(
+                                event_name,
+                                None,
+                                codec_to_wit(codec),
+                                payload.as_slice(),
+                                origin_tag,
+                            )
+                            .map_err(error_from_wit),
+                        Some(sc) => scope_slab().with(sc.lease(), |s| {
+                            self.0
+                                .0
+                                .emit_event(
+                                    event_name,
+                                    Some(&s.0),
+                                    codec_to_wit(codec),
+                                    payload.as_slice(),
+                                    origin_tag,
+                                )
+                                .map_err(error_from_wit)
+                        })?,
+                    }
+                }
+                fn query_event(
+                    &self,
+                    event_name: &str,
+                    target_scope: Option<&WasmScopeResource>,
+                    codec: WireCodec,
+                    payload: AbiBytes,
+                    origin_tag: Option<u64>,
+                ) -> PluginResult<Option<(WireCodec, AbiBytes)>> {
+                    let res = match target_scope {
+                        None => self
+                            .0
+                            .0
+                            .query_event(
+                                event_name,
+                                None,
+                                codec_to_wit(codec),
+                                payload.as_slice(),
+                                origin_tag,
+                            )
+                            .map_err(error_from_wit)?,
+                        Some(sc) => scope_slab()
+                            .with(sc.lease(), |s| {
+                                self.0.0.query_event(
+                                    event_name,
+                                    Some(&s.0),
+                                    codec_to_wit(codec),
+                                    payload.as_slice(),
+                                    origin_tag,
+                                )
+                            })?
+                            .map_err(error_from_wit)?,
+                    };
+                    Ok(res.map(|e| (codec_from_wit(e.codec), AbiBytes::from_slice(&e.payload))))
+                }
+                fn waterfall_event(
+                    &self,
+                    event_name: &str,
+                    target_scope: Option<&WasmScopeResource>,
+                    codec: WireCodec,
+                    payload: AbiBytes,
+                    origin_tag: Option<u64>,
+                ) -> PluginResult<(WireCodec, AbiBytes)> {
+                    let e = match target_scope {
+                        None => self
+                            .0
+                            .0
+                            .waterfall_event(
+                                event_name,
+                                None,
+                                codec_to_wit(codec),
+                                payload.as_slice(),
+                                origin_tag,
+                            )
+                            .map_err(error_from_wit)?,
+                        Some(sc) => scope_slab()
+                            .with(sc.lease(), |s| {
+                                self.0.0.waterfall_event(
+                                    event_name,
+                                    Some(&s.0),
+                                    codec_to_wit(codec),
+                                    payload.as_slice(),
+                                    origin_tag,
+                                )
+                            })?
+                            .map_err(error_from_wit)?,
+                    };
                     Ok((codec_from_wit(e.codec), AbiBytes::from_slice(&e.payload)))
                 }
                 fn new_service_realm(&self) -> PluginResult<WasmServiceRealmResource> {
                     let r = wit_host::new_service_realm().map_err(error_from_wit)?;
-                    Ok(WasmServiceRealmResource::new(WitRealm(WasmThreadBound(r))))
+                    Ok(WasmServiceRealmResource::from_lease(
+                        realm_slab().insert(WasmThreadBound(r)),
+                    ))
                 }
-                fn with_isolated_service(&self, service_name: &str) -> PluginResult<WasmContextResource> {
-                    self.0.0.with_isolated_service(service_name).map(Self::into_resource).map_err(error_from_wit)
+                fn with_isolated_service(
+                    &self,
+                    service_name: &str,
+                ) -> PluginResult<WasmContextResource> {
+                    self.0
+                        .0
+                        .with_isolated_service(service_name)
+                        .map(Self::into_resource)
+                        .map_err(error_from_wit)
                 }
-                fn with_service_realms(&self, mappings: &[(&str, &WasmServiceRealmResource)]) -> PluginResult<WasmContextResource> {
-                    let mut wit_m = Vec::with_capacity(mappings.len());
-                    for (name, realm) in mappings {
-                        let Some(wr) = realm.ops().as_any().downcast_ref::<WitRealm>() else {
-                            return Err(PluginError::with_status(AbiStatusCode::InvalidArg, "non-WIT service realm"));
-                        };
-                        wit_m.push(wit_host::RealmMapping { service_name: (*name).to_owned(), realm: &wr.0.0 });
-                    }
-                    self.0.0.with_service_realms(&wit_m).map(Self::into_resource).map_err(error_from_wit)
+                fn with_service_realms(
+                    &self,
+                    mappings: &[(&str, &WasmServiceRealmResource)],
+                ) -> PluginResult<WasmContextResource> {
+                    let leases: Vec<_> = mappings.iter().map(|(_, r)| r.lease()).collect();
+                    realm_slab().with_many(&leases, |realms| {
+                        let wit_m: Vec<_> = mappings
+                            .iter()
+                            .zip(realms.iter())
+                            .map(|((name, _), wr)| wit_host::RealmMapping {
+                                service_name: (*name).to_owned(),
+                                realm: &wr.0,
+                            })
+                            .collect();
+                        self.0
+                            .0
+                            .with_service_realms(&wit_m)
+                            .map(Self::into_resource)
+                            .map_err(error_from_wit)
+                    })?
                 }
                 fn scope(&self) -> PluginResult<WasmScopeResource> {
                     let s = self.0.0.scope().map_err(error_from_wit)?;
-                    Ok(WasmScopeResource::new(WitScope(WasmThreadBound(s))))
+                    Ok(WasmScopeResource::from_lease(
+                        scope_slab().insert(WasmThreadBound(s)),
+                    ))
                 }
                 fn with_child_scope(&self) -> PluginResult<WasmContextResource> {
-                    self.0.0.with_child_scope().map(Self::into_resource).map_err(error_from_wit)
+                    self.0
+                        .0
+                        .with_child_scope()
+                        .map(Self::into_resource)
+                        .map_err(error_from_wit)
                 }
-                fn log(&self, level: WasmLogLevel, target: &str, message: &str) {
+                fn log(&self, level: LogLevel, target: &str, message: &str) {
                     let l = match level {
-                        WasmLogLevel::Error => wit_types::LogLevel::Error,
-                        WasmLogLevel::Warn => wit_types::LogLevel::Warn,
-                        WasmLogLevel::Info => wit_types::LogLevel::Info,
-                        WasmLogLevel::Debug => wit_types::LogLevel::Debug,
-                        WasmLogLevel::Trace => wit_types::LogLevel::Trace,
+                        LogLevel::Error => wit_types::LogLevel::Error,
+                        LogLevel::Warn => wit_types::LogLevel::Warn,
+                        LogLevel::Info => wit_types::LogLevel::Info,
+                        LogLevel::Debug => wit_types::LogLevel::Debug,
+                        LogLevel::Trace => wit_types::LogLevel::Trace,
                     };
                     self.0.0.log(l, target, message);
                 }
-                fn caller_plugin_id(&self) -> Option<String> { self.0.0.caller_plugin_id() }
-                fn caller_has_permission(&self, permission_id: &str) -> bool { self.0.0.caller_has_permission(permission_id) }
+                fn caller_plugin_id(&self) -> Option<String> {
+                    self.0.0.caller_plugin_id()
+                }
+                fn caller_has_permission(&self, permission_id: &str) -> bool {
+                    self.0.0.caller_has_permission(permission_id)
+                }
                 fn container_dir(&self, kind: ContainerDirKind) -> PluginResult<String> {
                     let k = match kind {
                         ContainerDirKind::Data => wit_types::ContainerDirKind::Data,
@@ -354,20 +575,44 @@ world plugin {
                     };
                     self.0.0.container_dir(k).map_err(error_from_wit)
                 }
-                fn stream_open(&self, initial_credit: u32) -> PluginResult<(WasmStreamTxResource, WasmStreamRxResource)> {
+                fn stream_open(
+                    &self,
+                    initial_credit: u32,
+                ) -> PluginResult<(WasmStreamTxResource, WasmStreamRxResource)> {
                     let p = self.0.0.stream_open(initial_credit).map_err(error_from_wit)?;
                     Ok((
                         WasmStreamTxResource::new(WitTx(WasmThreadBound(p.tx))),
                         WasmStreamRxResource::new(WitRx(WasmThreadBound(p.rx))),
                     ))
                 }
+                fn attach_stream_rx(
+                    &self,
+                    rx_handle: u64,
+                    transfer_token: u64,
+                ) -> PluginResult<WasmStreamRxResource> {
+                    let rx = self
+                        .0
+                        .0
+                        .attach_stream_rx(rx_handle, transfer_token)
+                        .map_err(error_from_wit)?;
+                    Ok(WasmStreamRxResource::new(WitRx(WasmThreadBound(rx))))
+                }
+                fn rollback_stream_rx(
+                    &self,
+                    rx_handle: u64,
+                    transfer_token: u64,
+                ) -> PluginResult<()> {
+                    self.0
+                        .0
+                        .rollback_stream_rx(rx_handle, transfer_token)
+                        .map_err(error_from_wit)
+                }
             }
 
             struct ComponentGuest;
-            static GUEST: ::std::sync::OnceLock<
+            static GUEST: OnceLock<
                 $crate::entry::WasmGuestPlugin<__CordisWasmExportedPlugin>,
-            > = ::std::sync::OnceLock::new();
-            static ACTIVATED: ::std::sync::atomic::AtomicBool = ::std::sync::atomic::AtomicBool::new(false);
+            > = OnceLock::new();
 
             fn guest() -> &'static $crate::entry::WasmGuestPlugin<__CordisWasmExportedPlugin> {
                 GUEST.get_or_init($crate::entry::WasmGuestPlugin::<__CordisWasmExportedPlugin>::new)
@@ -394,13 +639,17 @@ world plugin {
                 ) -> Result<(), wit_types::PluginError> {
                     let res = WitCtx::into_resource(ctx);
                     let codec = codec_from_wit(config_codec);
-                    let already = ACTIVATED.swap(true, ::std::sync::atomic::Ordering::AcqRel);
-                    let out = if already {
-                        guest().rehydrate_with_codec(res, codec, Some(&config))
-                    } else {
-                        guest().init_with_codec(res, codec, &config)
-                    };
-                    out.map_err(error_to_wit)
+                    guest().init(res, codec, &config).map_err(error_to_wit)
+                }
+
+                fn rehydrate(
+                    ctx: wit_host::Context,
+                    config_codec: wit_types::Codec,
+                    config: Vec<u8>,
+                ) -> Result<(), wit_types::PluginError> {
+                    let res = WitCtx::into_resource(ctx);
+                    let codec = codec_from_wit(config_codec);
+                    guest().rehydrate(res, codec, &config).map_err(error_to_wit)
                 }
 
                 fn invoke_service(
@@ -425,18 +674,39 @@ world plugin {
                 ) -> Result<Option<wit_types::EventEnvelope>, wit_types::PluginError> {
                     let codec = codec_from_wit(event.codec);
                     let payload = AbiBytes::from_slice(&event.payload);
+                    let origin_tag = event.origin_tag;
                     let out = guest()
-                        .invoke_event(callback_id, event.event_name.clone(), codec, payload)
+                        .invoke_event(
+                            callback_id,
+                            event.event_name.clone(),
+                            codec,
+                            payload,
+                            origin_tag,
+                        )
                         .map_err(error_to_wit)?;
                     Ok(out.map(|(c, b)| wit_types::EventEnvelope {
                         codec: codec_to_wit(c),
                         event_name: event.event_name,
                         payload: b.as_slice().to_vec(),
+                        origin_tag,
                     }))
                 }
 
+                fn on_portable_service_change(
+                    callback_id: u32,
+                    service_name: String,
+                    entry: Option<wit_types::PortableServiceEntry>,
+                ) -> Result<(), wit_types::PluginError> {
+                    let mapped = entry
+                        .map(portable_entry_from_wit)
+                        .transpose()
+                        .map_err(error_to_wit)?;
+                    guest()
+                        .on_portable_service_change(callback_id, service_name, mapped)
+                        .map_err(error_to_wit)
+                }
+
                 fn dispose(reason: wit_types::CloseReason) -> Result<(), wit_types::PluginError> {
-                    ACTIVATED.store(false, ::std::sync::atomic::Ordering::Release);
                     let r = match reason {
                         wit_types::CloseReason::Dispose => WasmCloseReason::Dispose,
                         wit_types::CloseReason::Rollback => WasmCloseReason::Rollback,

@@ -43,20 +43,22 @@ fn run_permissioned_wasm_probe(
     let rc = func.call(&mut store, ()).map_err(|e| e.to_string())?;
     Ok((rc, store.data().last_denial.clone()))
 }
-use cordis_permissions::{PermissionChecker, PermissionGrant, PermissionPolicyConfig, PermissionPreset};
+use cordis_permissions::{
+    ContainerDirs, PermissionChecker, PermissionGrant, PermissionPolicyConfig, PermissionPreset,
+};
 use cordis_plugin_abi::v1::{LocalizedText, PermissionEntitlements, PermissionRequirement};
-use cordis_plugin_sdk::permissions::ContainerDirs;
 use wasmtime_wasi::sockets::SocketAddrUse;
 
 fn sample_checker(
     allow_private_ips: bool,
 ) -> (Arc<PermissionChecker>, ContainerDirs, tempfile::TempDir) {
     let root = tempfile::tempdir().expect("create temp dir");
-    let dirs = ContainerDirs {
-        data_dir: root.path().join("data"),
-        cache_dir: root.path().join("cache"),
-        tmp_dir: root.path().join("tmp"),
-    };
+    let dirs = ContainerDirs::try_new(
+        root.path().join("data"),
+        root.path().join("cache"),
+        root.path().join("tmp"),
+    )
+    .expect("valid ContainerDirs");
     let entitlements = PermissionEntitlements {
         schema_version: 1,
         defines: vec![],
@@ -88,12 +90,21 @@ fn sample_checker(
             .chain(allow_private_ips.then_some("127.0.0.1:443"))
             .map(str::to_owned)
             .collect(),
-        allow_env: ["CORDIS_PUBLIC_FLAG"].into_iter().map(str::to_owned).collect(),
+        allow_env: ["CORDIS_PUBLIC_FLAG"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         allow_private_net: allow_private_ips,
         ..Default::default()
     };
-    let grant =
-        PermissionGrant::compile("demo.wasm", &entitlements, None, &policy, dirs.clone()).unwrap();
+    let grant = PermissionGrant::compile(
+        "demo.wasm",
+        &entitlements,
+        None,
+        &policy,
+        Some(dirs.clone()),
+    )
+    .unwrap();
     (Arc::new(PermissionChecker::new(grant)), dirs, root)
 }
 
@@ -102,7 +113,10 @@ fn wasi_ctx_preopens_containers_and_filters_env_and_ssrf_sockets() {
     let (checker, dirs, _root) = sample_checker(false);
     let mut host_env = BTreeMap::new();
     host_env.insert("CORDIS_PUBLIC_FLAG".to_owned(), "1".to_owned());
-    host_env.insert("AWS_SECRET_ACCESS_KEY".to_owned(), "super-secret".to_owned());
+    host_env.insert(
+        "AWS_SECRET_ACCESS_KEY".to_owned(),
+        "super-secret".to_owned(),
+    );
 
     // Building the confined WASI context creates the container dirs and filters env vars.
     assert!(checker.check_env_var("CORDIS_PUBLIC_FLAG").is_ok());
@@ -118,10 +132,18 @@ fn wasi_ctx_preopens_containers_and_filters_env_and_ssrf_sockets() {
 
     // Public IP outbound TCP connect is allowed under `net.connect`.
     let public_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
-    assert!(check_wasi_socket_addr(&checker, public_addr, SocketAddrUse::TcpConnect));
+    assert!(check_wasi_socket_addr(
+        &checker,
+        public_addr,
+        SocketAddrUse::TcpConnect
+    ));
 
     // Bind (`net.listen`) is NOT granted, so even public bind is denied.
-    assert!(!check_wasi_socket_addr(&checker, public_addr, SocketAddrUse::TcpBind));
+    assert!(!check_wasi_socket_addr(
+        &checker,
+        public_addr,
+        SocketAddrUse::TcpBind
+    ));
 
     // Private / loopback / cloud metadata IPs are blocked fail-closed by default.
     for blocked_ip in [
@@ -248,9 +270,14 @@ fn real_wasm_guest_is_enforced_for_fs_env_and_network_ssrf() {
     let wasm_bytes = wat::parse_str(&wat_src).expect("parse WAT probe module");
 
     assert_eq!(
-        run_permissioned_wasm_probe(&wasm_bytes, "probe_fs_ok", Arc::clone(&checker), host_env.clone())
-            .unwrap()
-            .0,
+        run_permissioned_wasm_probe(
+            &wasm_bytes,
+            "probe_fs_ok",
+            Arc::clone(&checker),
+            host_env.clone()
+        )
+        .unwrap()
+        .0,
         0
     );
     let (rc, denial) = run_permissioned_wasm_probe(
@@ -264,9 +291,14 @@ fn real_wasm_guest_is_enforced_for_fs_env_and_network_ssrf() {
     assert!(denial.is_some());
 
     assert_eq!(
-        run_permissioned_wasm_probe(&wasm_bytes, "probe_env_ok", Arc::clone(&checker), host_env.clone())
-            .unwrap()
-            .0,
+        run_permissioned_wasm_probe(
+            &wasm_bytes,
+            "probe_env_ok",
+            Arc::clone(&checker),
+            host_env.clone()
+        )
+        .unwrap()
+        .0,
         0
     );
     assert_eq!(
@@ -282,9 +314,14 @@ fn real_wasm_guest_is_enforced_for_fs_env_and_network_ssrf() {
     );
 
     assert_eq!(
-        run_permissioned_wasm_probe(&wasm_bytes, "probe_net_ok", Arc::clone(&checker), host_env.clone())
-            .unwrap()
-            .0,
+        run_permissioned_wasm_probe(
+            &wasm_bytes,
+            "probe_net_ok",
+            Arc::clone(&checker),
+            host_env.clone()
+        )
+        .unwrap()
+        .0,
         0
     );
     assert_eq!(
@@ -314,11 +351,12 @@ fn real_wasm_guest_is_enforced_for_fs_env_and_network_ssrf() {
 #[test]
 fn net_listen_is_decoupled_from_outbound_connect_and_private_net() {
     let root = tempfile::tempdir().expect("create temp dir");
-    let dirs = ContainerDirs {
-        data_dir: root.path().join("data"),
-        cache_dir: root.path().join("cache"),
-        tmp_dir: root.path().join("tmp"),
-    };
+    let dirs = ContainerDirs::try_new(
+        root.path().join("data"),
+        root.path().join("cache"),
+        root.path().join("tmp"),
+    )
+    .expect("valid ContainerDirs");
     let entitlements = PermissionEntitlements {
         schema_version: 1,
         defines: vec![],
@@ -330,47 +368,78 @@ fn net_listen_is_decoupled_from_outbound_connect_and_private_net() {
     };
     let lock = cordis_permissions::lock_entry_from_entitlements(
         "demo.listen",
-        "sha256:test",
+        format!("sha256:{}", "a".repeat(64)),
         &entitlements,
-    );
+    )
+    .unwrap();
     let policy = PermissionPolicyConfig {
         preset: PermissionPreset::Standard,
-        allow_hosts: ["93.184.216.34:443"].into_iter().map(str::to_owned).collect(),
+        allow_hosts: ["93.184.216.34:443"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
         allow_private_net: false,
         allow_private_listen: true,
         ..Default::default()
     };
-    let grant =
-        PermissionGrant::compile("demo.listen", &entitlements, Some(&lock), &policy, dirs).unwrap();
+    let grant = PermissionGrant::compile(
+        "demo.listen",
+        &entitlements,
+        Some(&lock),
+        &policy,
+        Some(dirs),
+    )
+    .unwrap();
     assert!(!grant.allow_private_net());
     assert!(grant.allow_private_listen());
     let checker = PermissionChecker::new(grant);
 
     // Loopback listen on granted target succeeds even though `allow_private_net` is false.
     let listen_ok = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
-    assert!(check_wasi_socket_addr(&checker, listen_ok, SocketAddrUse::TcpBind));
-    assert!(check_wasi_socket_addr(&checker, listen_ok, SocketAddrUse::TcpListen));
+    assert!(check_wasi_socket_addr(
+        &checker,
+        listen_ok,
+        SocketAddrUse::TcpBind
+    ));
+    assert!(check_wasi_socket_addr(
+        &checker,
+        listen_ok,
+        SocketAddrUse::TcpListen
+    ));
 
     // Unlisted port on loopback is rejected for listen.
     let listen_wrong_port = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 9090);
-    assert!(!check_wasi_socket_addr(&checker, listen_wrong_port, SocketAddrUse::TcpBind));
+    assert!(!check_wasi_socket_addr(
+        &checker,
+        listen_wrong_port,
+        SocketAddrUse::TcpBind
+    ));
 
     // Outbound `granted_hosts` IP is NOT permitted for `net.listen`.
     let outbound_only = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443);
-    assert!(!check_wasi_socket_addr(&checker, outbound_only, SocketAddrUse::TcpBind));
+    assert!(!check_wasi_socket_addr(
+        &checker,
+        outbound_only,
+        SocketAddrUse::TcpBind
+    ));
 
     // Loopback target granted for `net.listen` does NOT grant outbound `net.connect`.
-    assert!(!check_wasi_socket_addr(&checker, listen_ok, SocketAddrUse::TcpConnect));
+    assert!(!check_wasi_socket_addr(
+        &checker,
+        listen_ok,
+        SocketAddrUse::TcpConnect
+    ));
 }
 
 #[test]
 fn wasi_ctx_does_not_create_container_dirs_when_fs_read_is_omitted() {
     let root = tempfile::tempdir().expect("create temp dir");
-    let dirs = ContainerDirs {
-        data_dir: root.path().join("no_fs_data"),
-        cache_dir: root.path().join("no_fs_cache"),
-        tmp_dir: root.path().join("no_fs_tmp"),
-    };
+    let dirs = ContainerDirs::try_new(
+        root.path().join("no_fs_data"),
+        root.path().join("no_fs_cache"),
+        root.path().join("no_fs_tmp"),
+    )
+    .expect("valid ContainerDirs");
     let entitlements = PermissionEntitlements {
         schema_version: 1,
         defines: vec![],
@@ -381,8 +450,14 @@ fn wasi_ctx_does_not_create_container_dirs_when_fs_read_is_omitted() {
         preset: PermissionPreset::Standard,
         ..Default::default()
     };
-    let grant =
-        PermissionGrant::compile("demo.nofs", &entitlements, None, &policy, dirs.clone()).unwrap();
+    let grant = PermissionGrant::compile(
+        "demo.nofs",
+        &entitlements,
+        None,
+        &policy,
+        Some(dirs.clone()),
+    )
+    .unwrap();
     let checker = Arc::new(PermissionChecker::new(grant));
     let _wasi_ctx = build_confined_wasi_ctx(checker, &BTreeMap::new())
         .expect("build_confined_wasi_ctx should succeed without fs.read");
@@ -394,11 +469,12 @@ fn wasi_ctx_does_not_create_container_dirs_when_fs_read_is_omitted() {
 #[test]
 fn target_specific_net_listen_policy_allow_works_without_bare_net_listen() {
     let root = tempfile::tempdir().expect("create temp dir");
-    let dirs = ContainerDirs {
-        data_dir: root.path().join("data"),
-        cache_dir: root.path().join("cache"),
-        tmp_dir: root.path().join("tmp"),
-    };
+    let dirs = ContainerDirs::try_new(
+        root.path().join("data"),
+        root.path().join("cache"),
+        root.path().join("tmp"),
+    )
+    .expect("valid ContainerDirs");
     let entitlements = PermissionEntitlements {
         schema_version: 1,
         defines: vec![],
@@ -407,11 +483,19 @@ fn target_specific_net_listen_policy_allow_works_without_bare_net_listen() {
     };
     let policy = PermissionPolicyConfig {
         preset: PermissionPreset::Standard,
-        allow: ["net:listen:93.184.216.34:8080".to_owned()].into_iter().collect(),
+        allow: ["net:listen:93.184.216.34:8080".to_owned()]
+            .into_iter()
+            .collect(),
         ..Default::default()
     };
-    let grant = PermissionGrant::compile("demo.listen_target", &entitlements, None, &policy, dirs)
-        .expect("compile grant");
+    let grant = PermissionGrant::compile(
+        "demo.listen_target",
+        &entitlements,
+        None,
+        &policy,
+        Some(dirs),
+    )
+    .expect("compile grant");
     let checker = PermissionChecker::new(grant);
 
     let allowed = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 8080);
@@ -443,11 +527,12 @@ fn target_specific_net_listen_policy_allow_works_without_bare_net_listen() {
 #[test]
 fn tcp_accept_allows_remote_peer_for_granted_listener_and_enforces_denials() {
     let root = tempfile::tempdir().expect("create temp dir");
-    let dirs = ContainerDirs {
-        data_dir: root.path().join("data"),
-        cache_dir: root.path().join("cache"),
-        tmp_dir: root.path().join("tmp"),
-    };
+    let dirs = ContainerDirs::try_new(
+        root.path().join("data"),
+        root.path().join("cache"),
+        root.path().join("tmp"),
+    )
+    .expect("valid ContainerDirs");
     let entitlements = PermissionEntitlements {
         schema_version: 1,
         defines: vec![],
@@ -462,9 +547,14 @@ fn tcp_accept_allows_remote_peer_for_granted_listener_and_enforces_denials() {
         deny_hosts: ["8.8.8.8".to_owned()].into_iter().collect(),
         ..Default::default()
     };
-    let grant =
-        PermissionGrant::compile("demo.accept", &entitlements, None, &policy, dirs.clone())
-            .expect("compile grant");
+    let grant = PermissionGrant::compile(
+        "demo.accept",
+        &entitlements,
+        None,
+        &policy,
+        Some(dirs.clone()),
+    )
+    .expect("compile grant");
     let checker = PermissionChecker::new(grant);
 
     // Remote client with ephemeral source port is accepted on a granted listener.
@@ -496,9 +586,14 @@ fn tcp_accept_allows_remote_peer_for_granted_listener_and_enforces_denials() {
         preset: PermissionPreset::Standard,
         ..Default::default()
     };
-    let no_listen_grant =
-        PermissionGrant::compile("demo.no_listen", &entitlements, None, &no_listen_policy, dirs)
-            .expect("compile no-listen grant");
+    let no_listen_grant = PermissionGrant::compile(
+        "demo.no_listen",
+        &entitlements,
+        None,
+        &no_listen_policy,
+        Some(dirs),
+    )
+    .expect("compile no-listen grant");
     let no_listen_checker = PermissionChecker::new(no_listen_grant);
     assert!(!check_wasi_socket_addr(
         &no_listen_checker,
@@ -510,11 +605,12 @@ fn tcp_accept_allows_remote_peer_for_granted_listener_and_enforces_denials() {
 #[test]
 fn outbound_only_plugin_allows_implicit_ephemeral_bind_but_blocks_explicit_listen() {
     let root = tempfile::tempdir().expect("create temp dir");
-    let dirs = ContainerDirs {
-        data_dir: root.path().join("data"),
-        cache_dir: root.path().join("cache"),
-        tmp_dir: root.path().join("tmp"),
-    };
+    let dirs = ContainerDirs::try_new(
+        root.path().join("data"),
+        root.path().join("cache"),
+        root.path().join("tmp"),
+    )
+    .expect("valid ContainerDirs");
     let entitlements = PermissionEntitlements {
         schema_version: 1,
         defines: vec![],
@@ -527,7 +623,7 @@ fn outbound_only_plugin_allows_implicit_ephemeral_bind_but_blocks_explicit_liste
         allow_hosts: ["93.184.216.34:443".to_owned()].into_iter().collect(),
         ..Default::default()
     };
-    let grant = PermissionGrant::compile("demo.outbound", &entitlements, None, &policy, dirs)
+    let grant = PermissionGrant::compile("demo.outbound", &entitlements, None, &policy, Some(dirs))
         .expect("compile outbound grant");
     let checker = PermissionChecker::new(grant);
 
@@ -575,11 +671,12 @@ fn outbound_only_plugin_allows_implicit_ephemeral_bind_but_blocks_explicit_liste
 #[test]
 fn udp_receive_and_strict_listen_grant_parity_are_enforced() {
     let root = tempfile::tempdir().expect("create temp dir");
-    let dirs = ContainerDirs {
-        data_dir: root.path().join("data"),
-        cache_dir: root.path().join("cache"),
-        tmp_dir: root.path().join("tmp"),
-    };
+    let dirs = ContainerDirs::try_new(
+        root.path().join("data"),
+        root.path().join("cache"),
+        root.path().join("tmp"),
+    )
+    .expect("valid ContainerDirs");
     let entitlements = PermissionEntitlements {
         schema_version: 1,
         defines: vec![],
@@ -602,7 +699,7 @@ fn udp_receive_and_strict_listen_grant_parity_are_enforced() {
             &entitlements,
             None,
             &listen_policy,
-            dirs.clone(),
+            Some(dirs.clone()),
         )
         .expect("compile listen grant"),
     );
@@ -638,7 +735,7 @@ fn udp_receive_and_strict_listen_grant_parity_are_enforced() {
             &entitlements,
             None,
             &outbound_policy,
-            dirs.clone(),
+            Some(dirs.clone()),
         )
         .expect("compile outbound grant"),
     );
@@ -664,7 +761,7 @@ fn udp_receive_and_strict_listen_grant_parity_are_enforced() {
                 preset: PermissionPreset::Trusted,
                 ..Default::default()
             },
-            dirs.clone(),
+            Some(dirs.clone()),
         )
         .expect("compile trusted grant"),
     );
@@ -684,7 +781,7 @@ fn udp_receive_and_strict_listen_grant_parity_are_enforced() {
                 allow: ["net:listen".to_owned()].into_iter().collect(),
                 ..Default::default()
             },
-            dirs,
+            Some(dirs),
         )
         .expect("compile bare listen grant"),
     );
@@ -700,274 +797,9 @@ fn udp_receive_and_strict_listen_grant_parity_are_enforced() {
     ));
 }
 
-#[test]
-fn trusted_preset_with_empty_granted_hosts_fails_closed_for_wasi_outbound_sockets() {
-    let root = tempfile::tempdir().expect("create temp dir");
-    let dirs = ContainerDirs {
-        data_dir: root.path().join("data"),
-        cache_dir: root.path().join("cache"),
-        tmp_dir: root.path().join("tmp"),
-    };
-    let entitlements = PermissionEntitlements {
-        schema_version: 1,
-        defines: vec![],
-        required: vec![],
-        optional: vec![],
-    };
-    let policy = PermissionPolicyConfig {
-        preset: PermissionPreset::Trusted,
-        ..Default::default()
-    };
-    let grant =
-        PermissionGrant::compile("demo.trusted_empty", &entitlements, None, &policy, dirs)
-            .expect("compile trusted grant");
-    assert!(grant.granted_hosts().is_empty());
-    let checker = PermissionChecker::new(grant);
-
-    let public_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
-    let unspec_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-
-    assert!(!check_wasi_socket_addr(
-        &checker,
-        public_peer,
-        SocketAddrUse::TcpConnect
-    ));
-    assert!(!check_wasi_socket_addr(
-        &checker,
-        unspec_v4,
-        SocketAddrUse::TcpBind
-    ));
-    assert!(!check_wasi_socket_addr(
-        &checker,
-        unspec_v4,
-        SocketAddrUse::UdpBind
-    ));
-    assert!(!check_wasi_socket_addr(
-        &checker,
-        public_peer,
-        SocketAddrUse::UdpReceive
-    ));
-}
-
-#[test]
-fn unbindable_listen_entries_and_non_ip_hosts_do_not_unlock_wasi_accept_or_ephemeral_bind() {
-    let root = tempfile::tempdir().expect("create temp dir");
-    let dirs = ContainerDirs {
-        data_dir: root.path().join("data"),
-        cache_dir: root.path().join("cache"),
-        tmp_dir: root.path().join("tmp"),
-    };
-    let entitlements = PermissionEntitlements {
-        schema_version: 1,
-        defines: vec![],
-        required: vec![],
-        optional: vec![],
-    };
-    let public_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 54_321);
-    let unspec_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-
-    // Private listen target without `allow_private_listen` cannot unlock TcpAccept/UdpReceive.
-    let unbindable_private = PermissionChecker::new(
-        PermissionGrant::compile(
-            "demo.unbindable_private",
-            &entitlements,
-            None,
-            &PermissionPolicyConfig {
-                preset: PermissionPreset::Standard,
-                allow: ["net:listen:127.0.0.1:8080".to_owned()].into_iter().collect(),
-                allow_private_listen: false,
-                ..Default::default()
-            },
-            dirs.clone(),
-        )
-        .expect("compile grant"),
-    );
-    assert!(!check_wasi_socket_addr(
-        &unbindable_private,
-        public_peer,
-        SocketAddrUse::TcpAccept
-    ));
-    assert!(!check_wasi_socket_addr(
-        &unbindable_private,
-        public_peer,
-        SocketAddrUse::UdpReceive
-    ));
-
-    // Listen target blocked by `deny_hosts` cannot unlock TcpAccept/UdpReceive.
-    let denied_listen = PermissionChecker::new(
-        PermissionGrant::compile(
-            "demo.denied_listen",
-            &entitlements,
-            None,
-            &PermissionPolicyConfig {
-                preset: PermissionPreset::Standard,
-                allow: ["net:listen:93.184.216.34:8080".to_owned()]
-                    .into_iter()
-                    .collect(),
-                deny_hosts: ["93.184.216.34:8080".to_owned()].into_iter().collect(),
-                ..Default::default()
-            },
-            dirs.clone(),
-        )
-        .expect("compile grant"),
-    );
-    assert!(!check_wasi_socket_addr(
-        &denied_listen,
-        public_peer,
-        SocketAddrUse::TcpAccept
-    ));
-    assert!(!check_wasi_socket_addr(
-        &denied_listen,
-        public_peer,
-        SocketAddrUse::UdpReceive
-    ));
-
-    // Hostname-only `net:listen:<host>` cannot unlock raw-socket TcpAccept/UdpReceive.
-    let hostname_listen = PermissionChecker::new(
-        PermissionGrant::compile(
-            "demo.hostname_listen",
-            &entitlements,
-            None,
-            &PermissionPolicyConfig {
-                preset: PermissionPreset::Standard,
-                allow: ["net:listen:api.example.com:8080".to_owned()]
-                    .into_iter()
-                    .collect(),
-                ..Default::default()
-            },
-            dirs.clone(),
-        )
-        .expect("compile grant"),
-    );
-    assert!(!check_wasi_socket_addr(
-        &hostname_listen,
-        public_peer,
-        SocketAddrUse::TcpAccept
-    ));
-    assert!(!check_wasi_socket_addr(
-        &hostname_listen,
-        public_peer,
-        SocketAddrUse::UdpReceive
-    ));
-
-    // Hostname-only `allow_hosts` cannot unlock raw-socket ephemeral TcpBind/UdpBind.
-    let hostname_only = PermissionChecker::new(
-        PermissionGrant::compile(
-            "demo.hostname_only",
-            &entitlements,
-            None,
-            &PermissionPolicyConfig {
-                preset: PermissionPreset::Standard,
-                allow: ["net:connect".to_owned()].into_iter().collect(),
-                allow_hosts: ["api.example.com:443".to_owned()].into_iter().collect(),
-                ..Default::default()
-            },
-            dirs,
-        )
-        .expect("compile grant"),
-    );
-    assert!(!check_wasi_socket_addr(
-        &hostname_only,
-        unspec_v4,
-        SocketAddrUse::TcpBind
-    ));
-    assert!(!check_wasi_socket_addr(
-        &hostname_only,
-        unspec_v4,
-        SocketAddrUse::UdpBind
-    ));
-}
-
-#[test]
-fn portless_listen_grant_with_single_port_denial_still_allows_accept_on_other_ports() {
-    let root = tempfile::tempdir().expect("create temp dir");
-    let dirs = ContainerDirs {
-        data_dir: root.path().join("data"),
-        cache_dir: root.path().join("cache"),
-        tmp_dir: root.path().join("tmp"),
-    };
-    let entitlements = PermissionEntitlements {
-        schema_version: 1,
-        defines: vec![],
-        required: vec![],
-        optional: vec![],
-    };
-    let public_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 54_321);
-    let allowed_listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 9090);
-    let denied_listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 8080);
-
-    let checker = PermissionChecker::new(
-        PermissionGrant::compile(
-            "demo.portless_listen_partial_deny",
-            &entitlements,
-            None,
-            &PermissionPolicyConfig {
-                preset: PermissionPreset::Standard,
-                allow: ["net:listen:93.184.216.34".to_owned()].into_iter().collect(),
-                deny: ["net:listen:93.184.216.34:8080".to_owned()]
-                    .into_iter()
-                    .collect(),
-                ..Default::default()
-            },
-            dirs.clone(),
-        )
-        .expect("compile grant"),
-    );
-
-    assert!(check_wasi_socket_addr(
-        &checker,
-        allowed_listen,
-        SocketAddrUse::TcpBind
-    ));
-    assert!(check_wasi_socket_addr(
-        &checker,
-        allowed_listen,
-        SocketAddrUse::TcpListen
-    ));
-    assert!(!check_wasi_socket_addr(
-        &checker,
-        denied_listen,
-        SocketAddrUse::TcpBind
-    ));
-    assert!(check_wasi_socket_addr(
-        &checker,
-        public_peer,
-        SocketAddrUse::TcpAccept
-    ));
-    assert!(check_wasi_socket_addr(
-        &checker,
-        public_peer,
-        SocketAddrUse::UdpReceive
-    ));
-
-    // Exact-port denial shadowing the only listen grant must still block TcpAccept/UdpReceive.
-    let fully_shadowed = PermissionChecker::new(
-        PermissionGrant::compile(
-            "demo.fully_shadowed_listen",
-            &entitlements,
-            None,
-            &PermissionPolicyConfig {
-                preset: PermissionPreset::Standard,
-                allow: ["net:listen:93.184.216.34:8080".to_owned()]
-                    .into_iter()
-                    .collect(),
-                deny: ["net:listen:93.184.216.34:8080".to_owned()]
-                    .into_iter()
-                    .collect(),
-                ..Default::default()
-            },
-            dirs,
-        )
-        .expect("compile grant"),
-    );
-    assert!(!check_wasi_socket_addr(
-        &fully_shadowed,
-        public_peer,
-        SocketAddrUse::TcpAccept
-    ));
-    assert!(!check_wasi_socket_addr(
-        &fully_shadowed,
-        public_peer,
-        SocketAddrUse::UdpReceive
-    ));
-}
+#[path = "../../../tests/support/harness.rs"]
+mod harness;
+#[path = "wasm_wasi_permissions_parts/listen_grants.rs"]
+mod listen_grants;
+#[path = "wasm_wasi_permissions_parts/wasi_policy_tables.rs"]
+mod wasi_policy_tables;

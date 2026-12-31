@@ -20,11 +20,11 @@ use serde::{Deserialize, Serialize};
 
 /// Standalone `cordis.plugin.json` source manifest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PluginManifestFile {
     /// Canonical plugin ID.
     pub plugin_id: String,
-    /// Plugin SemVer version.
-    #[serde(default = "default_version")]
+    /// Plugin SemVer version (required).
     pub version: String,
     /// Optional confined relative locales directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -32,10 +32,6 @@ pub struct PluginManifestFile {
     /// Declarative sandbox permissions.
     #[serde(default)]
     pub permissions: PermissionEntitlements,
-}
-
-fn default_version() -> String {
-    "0.1.0".to_owned()
 }
 
 /// Unified loaded manifest input (either `cordis.plugin.json` or `cordis.bundle.json`).
@@ -149,8 +145,12 @@ pub fn validate_plugin_manifest(manifest: &PluginManifestFile) -> Result<(), Str
 
 /// Loads a `cordis.plugin.json` using `safe_fs` (`O_NOFOLLOW` + bounded read).
 pub fn load_manifest(path: &Path) -> Result<PluginManifestFile, String> {
-    let bytes = safe_fs::read_regular_file_bounded_nofollow(path, MAX_BUNDLE_MANIFEST_BYTES)
-        .map_err(|e| format!("failed to read manifest '{}': {e}", path.display()))?;
+    let bytes = safe_fs::read_regular_file_bounded(
+        path,
+        MAX_BUNDLE_MANIFEST_BYTES,
+        safe_fs::SymlinkPolicy::NoFollow,
+    )
+    .map_err(|e| format!("failed to read manifest '{}': {e}", path.display()))?;
     let raw = String::from_utf8(bytes)
         .map_err(|e| format!("manifest '{}' is not valid UTF-8: {e}", path.display()))?;
     serde_json::from_str(&raw)
@@ -160,8 +160,12 @@ pub fn load_manifest(path: &Path) -> Result<PluginManifestFile, String> {
 /// Loads and validates either a `cordis.bundle.json` or a `cordis.plugin.json`
 /// via `safe_fs` (`O_NOFOLLOW` + bounded read).
 pub fn load_manifest_or_bundle(path: &Path) -> Result<LoadedInput, String> {
-    let bytes = safe_fs::read_regular_file_bounded_nofollow(path, MAX_BUNDLE_MANIFEST_BYTES)
-        .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+    let bytes = safe_fs::read_regular_file_bounded(
+        path,
+        MAX_BUNDLE_MANIFEST_BYTES,
+        safe_fs::SymlinkPolicy::NoFollow,
+    )
+    .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
     let raw = String::from_utf8(bytes)
         .map_err(|e| format!("'{}' is not valid UTF-8: {e}", path.display()))?;
     let val: serde_json::Value = serde_json::from_str(&raw)
@@ -213,11 +217,7 @@ pub fn bcp47_fallback_candidates(locale: &str) -> Vec<String> {
             out.push(tag);
         }
     };
-    if !norm.is_empty()
-        && norm
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
+    if !norm.is_empty() && norm.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         let mut cur = norm.as_str();
         loop {
             push_unique(cur.to_owned());
@@ -245,18 +245,15 @@ pub fn load_locale_catalog(
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let Ok((canon_locales_dir, _dir_fd)) = safe_fs::open_confined_dir(parent, rel_locales) else {
+    let Ok(root_dir) = safe_fs::ConfinedDir::open_root(parent) else {
         return BTreeMap::new();
     };
-
-    let Ok(entries) = fs::read_dir(&canon_locales_dir) else {
+    let Ok(locales_confined) = root_dir.open_subdir(rel_locales) else {
         return BTreeMap::new();
     };
-    let mut file_names: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect();
-    file_names.sort();
+    let Ok(file_names) = locales_confined.read_entry_names() else {
+        return BTreeMap::new();
+    };
 
     let mut available: BTreeMap<String, SafeRelPath> = BTreeMap::new();
     for name in file_names {
@@ -275,8 +272,7 @@ pub fn load_locale_catalog(
         let Some(rel_file) = available.get(&tag) else {
             continue;
         };
-        let Ok(bytes) =
-            safe_fs::read_confined_file_bounded(&canon_locales_dir, rel_file, MAX_BUNDLE_MANIFEST_BYTES)
+        let Ok(bytes) = locales_confined.read_file_bounded(rel_file, MAX_BUNDLE_MANIFEST_BYTES)
         else {
             continue;
         };
@@ -409,29 +405,6 @@ pub fn derive_rust_pkg_and_crate_name(plugin_id: &str) -> (String, String) {
     } else {
         (base, crate_cand)
     }
-}
-
-/// Sets explicit Unix permission bits on a staged `NamedTempFile` before atomic persist.
-#[cfg(unix)]
-pub fn set_temp_file_mode(
-    tmp: &tempfile::NamedTempFile,
-    mode: u32,
-    dest: &Path,
-) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt as _;
-    tmp.as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))
-        .map_err(|e| format!("failed to set permissions on '{}': {e}", dest.display()))
-}
-
-/// No-op permission setter on non-Unix platforms.
-#[cfg(not(unix))]
-pub fn set_temp_file_mode(
-    _tmp: &tempfile::NamedTempFile,
-    _mode: u32,
-    _dest: &Path,
-) -> Result<(), String> {
-    Ok(())
 }
 
 /// Writes UTF-8 content to `path` with a contextual error message.

@@ -1,7 +1,7 @@
 //! Contract-mismatch, ErrorKind mapping, and mixed-lane dispatch boundary tables.
 
 #[path = "../../../../tests/support/harness.rs"]
-mod harness;
+pub(crate) mod harness;
 
 use super::{
     CalcEvent, ConflictingCalcEvent, Context, DispatchError, Event, Infallible, ListenerOptions,

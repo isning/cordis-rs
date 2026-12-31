@@ -19,6 +19,12 @@ use cordis_js_exact_prototype::{
 
 const EVENT_STREAM_ID: &str = "events";
 
+#[cfg(not(target_os = "linux"))]
+fn owned_loopback_listeners() -> BTreeMap<u64, u16> {
+    BTreeMap::new()
+}
+
+#[cfg(target_os = "linux")]
 fn owned_loopback_listeners() -> BTreeMap<u64, u16> {
     let owned = fs::read_dir("/proc/self/fd")
         .expect("T061 stage listener-observation: read process descriptors")
@@ -290,13 +296,14 @@ async fn unchanged_connection_and_event_path_establishes_delivers_and_closes() {
     let before = owned_loopback_listeners();
     let domain = V8CompatibilityDomainId::new("dsh/t061-connection-events").unwrap();
     let executor = Arc::new(
-        V8ActorExecutor::start_compatibility_domain_with_host_modules(
+        V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            V8EnvironmentProfile::WebT059,
-            BTreeMap::from([(
-                "@deepseek-ai/cordis".to_owned(),
-                ModuleSpecifier::parse("cordis:host").unwrap(),
-            )]),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default()
+                .with_environment(V8EnvironmentProfile::WebT059)
+                .with_host_modules(BTreeMap::from([(
+                    "@deepseek-ai/cordis".to_owned(),
+                    ModuleSpecifier::parse("cordis:host").unwrap(),
+                )])),
         )
         .unwrap(),
     );

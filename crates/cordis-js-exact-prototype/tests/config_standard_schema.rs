@@ -69,7 +69,13 @@ async fn official_config_schema_values_errors_and_recovery_cross_one_core_lifecy
     .to_hex();
     assert_eq!(oracle["fixtureSha256"].as_str(), Some(digest.as_str()));
 
-    let executor = Arc::new(V8ActorExecutor::start_compatibility_domain(domain()).unwrap());
+    let executor = Arc::new(
+        V8ActorExecutor::start_compatibility_domain(
+            domain(),
+            cordis_js_exact_prototype::V8CompatibilityDomainOptions::default(),
+        )
+        .unwrap(),
+    );
     let root = Context::new();
     let cases = [
         (V8ComponentShape::Function, "function"),

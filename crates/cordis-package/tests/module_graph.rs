@@ -157,7 +157,9 @@ fn fails_closed_with_an_exact_phase_and_no_partial_graph() {
 fn exact_export_resolution_is_ordered_and_fail_closed() {
     let root = adversarial_root();
     let blocked = PackageReader::new()
-        .read(PackageSource::bytes(br#"{"name":"blocked","exports":{"import":null,"default":"./missing.mjs"}}"#))
+        .read(PackageSource::bytes(
+            br#"{"name":"blocked","exports":{"import":null,"default":"./missing.mjs"}}"#,
+        ))
         .unwrap();
     let error = ModuleGraphBuilder::new()
         .build_package_subpath(&blocked, &root, ".", ["import"])

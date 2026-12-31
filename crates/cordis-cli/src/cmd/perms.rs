@@ -6,11 +6,13 @@ use std::process::ExitCode;
 
 use cordis_bundle::{MAX_BUNDLE_MANIFEST_BYTES, safe_fs};
 use cordis_permissions::{PermissionLockfile, diff_lock_entries, lock_entry_from_entitlements};
-use cordis_permissions_contract::{FsAccessMode, FsScopeRule, PermissionEntitlements, PermissionRequirement};
+use cordis_permissions_contract::{
+    FsAccessMode, FsScopeRule, PermissionEntitlements, PermissionRequirement,
+};
 
 use crate::cmd::{
     LoadedInput, load_locale_catalog, load_manifest_or_bundle, resolve_with_catalog,
-    set_temp_file_mode, split_long_flag, take_opt_value,
+    split_long_flag, take_opt_value,
 };
 
 /// Prints usage help for `cordis perms`.
@@ -167,51 +169,50 @@ fn parse_single_perms_args(args: &[String], sub: &str) -> Result<Option<PermsArg
 }
 
 fn load_lockfile_if_exists(path: &Path) -> Result<PermissionLockfile, String> {
-    if !path.exists() {
+    if let Err(err) = std::fs::symlink_metadata(path)
+        && err.kind() == std::io::ErrorKind::NotFound
+    {
         return Ok(PermissionLockfile::default());
     }
-    let bytes = safe_fs::read_regular_file_bounded_nofollow(path, MAX_BUNDLE_MANIFEST_BYTES)
-        .map_err(|e| format!("failed to read lockfile '{}': {e}", path.display()))?;
+    let bytes = safe_fs::read_regular_file_bounded(
+        path,
+        MAX_BUNDLE_MANIFEST_BYTES,
+        safe_fs::SymlinkPolicy::NoFollow,
+    )
+    .map_err(|e| format!("failed to read lockfile '{}': {e}", path.display()))?;
     let lockfile: PermissionLockfile = serde_json::from_slice(&bytes)
         .map_err(|e| format!("failed to parse lockfile '{}': {e}", path.display()))?;
-    if lockfile.schema_version != 1 {
-        return Err(format!(
-            "unsupported lockfile schema_version {} in '{}' (expected 1)",
-            lockfile.schema_version,
-            path.display()
-        ));
-    }
+    lockfile
+        .validate()
+        .map_err(|e| format!("invalid lockfile '{}': {e}", path.display()))?;
     Ok(lockfile)
 }
 
 fn save_lockfile_atomic(path: &Path, lockfile: &PermissionLockfile) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("failed to create directory '{}': {e}", parent.display()))?;
+    lockfile.validate().map_err(|e| {
+        format!(
+            "refusing to persist invalid lockfile '{}': {e}",
+            path.display()
+        )
+    })?;
+    safe_fs::ensure_parent_dirs_nofollow(path).map_err(|e| {
+        format!(
+            "failed to create parent directory for '{}': {e}",
+            path.display()
+        )
+    })?;
     let json = serde_json::to_string_pretty(lockfile)
         .map_err(|e| format!("failed to serialize lockfile: {e}"))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|e| format!("failed to stage lockfile in '{}': {e}", parent.display()))?;
-    set_temp_file_mode(&tmp, 0o600, path)?;
-    tmp.write_all(format!("{json}\n").as_bytes())
-        .map_err(|e| format!("failed to write staged lockfile: {e}"))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| format!("failed to sync staged lockfile: {e}"))?;
-    tmp.persist(path)
-        .map_err(|e| format!("failed to persist lockfile '{}': {}", path.display(), e.error))?;
-    Ok(())
+    safe_fs::write_file_atomic(path, format!("{json}\n").as_bytes(), 0o600)
+        .map_err(|e| format!("failed to persist lockfile '{}': {e}", path.display()))
 }
 
 fn artifact_digest_for_lock(loaded: &LoadedInput) -> String {
     loaded
         .bundle
         .as_ref()
-        .map(cordis_bundle::BundleManifest::primary_digest)
-        .unwrap_or_else(|| loaded.manifest.version.clone())
+        .and_then(cordis_bundle::BundleManifest::primary_digest)
+        .map_or_else(|| loaded.manifest.version.clone(), |d| d.to_string())
 }
 
 fn run_diff_core(opts: &PermsArgs) -> Result<ExitCode, String> {
@@ -226,7 +227,8 @@ fn run_diff_core(opts: &PermsArgs) -> Result<ExitCode, String> {
         &loaded.manifest.plugin_id,
         artifact_digest_for_lock(&loaded),
         &loaded.manifest.permissions,
-    );
+    )
+    .map_err(|e| e.to_string())?;
     let existing = lockfile.plugins.get(&loaded.manifest.plugin_id);
     let diff = diff_lock_entries(existing, &desired);
 
@@ -242,7 +244,9 @@ fn run_diff_core(opts: &PermsArgs) -> Result<ExitCode, String> {
         }
         for host in &diff.added_hosts {
             let safe_host = cordis_permissions_contract::sanitize_localized_display(host);
-            if let Some(reason) = find_host_reason(&loaded.manifest.permissions, host, &opts.locale, &catalog) {
+            if let Some(reason) =
+                find_host_reason(&loaded.manifest.permissions, host, &opts.locale, &catalog)
+            {
                 println!("  + host: {safe_host}: {reason}");
             } else {
                 println!("  + host: {safe_host}");
@@ -250,7 +254,9 @@ fn run_diff_core(opts: &PermsArgs) -> Result<ExitCode, String> {
         }
         for env in &diff.added_env {
             let safe_env = cordis_permissions_contract::sanitize_localized_display(env);
-            if let Some(reason) = find_env_reason(&loaded.manifest.permissions, env, &opts.locale, &catalog) {
+            if let Some(reason) =
+                find_env_reason(&loaded.manifest.permissions, env, &opts.locale, &catalog)
+            {
                 println!("  + env: {safe_env}: {reason}");
             } else {
                 println!("  + env: {safe_env}");
@@ -263,7 +269,9 @@ fn run_diff_core(opts: &PermsArgs) -> Result<ExitCode, String> {
                 rule.mode.permission_id(),
                 norm_path.display()
             ));
-            if let Some(reason) = find_path_reason(&loaded.manifest.permissions, rule, &opts.locale, &catalog) {
+            if let Some(reason) =
+                find_path_reason(&loaded.manifest.permissions, rule, &opts.locale, &catalog)
+            {
                 println!("  + path: {scope_id}: {reason}");
             } else {
                 println!("  + path: {scope_id}");
@@ -319,7 +327,8 @@ fn run_approve(args: &[String]) -> Result<(), String> {
         &loaded.manifest.plugin_id,
         artifact_digest_for_lock(&loaded),
         &loaded.manifest.permissions,
-    );
+    )
+    .map_err(|e| e.to_string())?;
     if !opts.yes {
         let existing = lockfile.plugins.get(&loaded.manifest.plugin_id);
         let diff = diff_lock_entries(existing, &entry);
@@ -372,7 +381,8 @@ fn run_approve(args: &[String]) -> Result<(), String> {
         let bytes = std::io::stdin()
             .read_line(&mut answer)
             .map_err(|e| format!("failed to read confirmation from stdin: {e}"))?;
-        let accepted = bytes > 0 && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+        let accepted =
+            bytes > 0 && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
         if !accepted {
             return Err(
                 "permission approval cancelled (pass -y/--yes for non-interactive approval)"
@@ -413,9 +423,17 @@ fn find_host_reason(
     catalog: &std::collections::BTreeMap<String, String>,
 ) -> Option<String> {
     let host_lc = host.trim().to_ascii_lowercase();
-    for req in entitlements.required.iter().chain(entitlements.optional.iter()) {
-        if let PermissionRequirement::NetConnect { targets, reason, .. } = req
-            && targets.iter().any(|t| t.trim().to_ascii_lowercase() == host_lc)
+    for req in entitlements
+        .required
+        .iter()
+        .chain(entitlements.optional.iter())
+    {
+        if let PermissionRequirement::NetConnect {
+            targets, reason, ..
+        } = req
+            && targets
+                .iter()
+                .any(|t| t.trim().to_ascii_lowercase() == host_lc)
         {
             let resolved = resolve_with_catalog(reason, locale, catalog);
             if !resolved.is_empty() {
@@ -432,7 +450,11 @@ fn find_env_reason(
     locale: &str,
     catalog: &std::collections::BTreeMap<String, String>,
 ) -> Option<String> {
-    for req in entitlements.required.iter().chain(entitlements.optional.iter()) {
+    for req in entitlements
+        .required
+        .iter()
+        .chain(entitlements.optional.iter())
+    {
         if let PermissionRequirement::EnvRead { targets, reason } = req
             && targets.iter().any(|t| t == env)
         {
@@ -451,14 +473,24 @@ fn find_path_reason(
     locale: &str,
     catalog: &std::collections::BTreeMap<String, String>,
 ) -> Option<String> {
-    for req in entitlements.required.iter().chain(entitlements.optional.iter()) {
+    for req in entitlements
+        .required
+        .iter()
+        .chain(entitlements.optional.iter())
+    {
         let matched = match (rule.mode, req) {
-            (FsAccessMode::Read, PermissionRequirement::FsRead { targets, reason }) => Some((targets, reason)),
-            (FsAccessMode::Write, PermissionRequirement::FsWrite { targets, reason }) => Some((targets, reason)),
+            (FsAccessMode::Read, PermissionRequirement::FsRead { targets, reason }) => {
+                Some((targets, reason))
+            }
+            (FsAccessMode::Write, PermissionRequirement::FsWrite { targets, reason }) => {
+                Some((targets, reason))
+            }
             _ => None,
         };
         if let Some((targets, reason)) = matched
-            && targets.iter().any(|t| normalize_fs_target_rel(t) == normalize_fs_target_rel(&rule.path.to_string_lossy()))
+            && targets.iter().any(|t| {
+                normalize_fs_target_rel(t) == normalize_fs_target_rel(&rule.path.to_string_lossy())
+            })
         {
             let resolved = resolve_with_catalog(reason, locale, catalog);
             if !resolved.is_empty() {

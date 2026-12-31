@@ -166,6 +166,7 @@ impl TryFrom<PortableValueNode> for PortableNodeProjection {
     }
 }
 
+#[cfg(feature = "v8")]
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PortablePacketProjection {
@@ -239,8 +240,17 @@ impl From<PortableCapabilityError> for PortableErrorProjection {
 
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
+pub(super) type BunCapabilityHandleProjection = PortableCapabilityHandleProjection;
+
 pub(super) enum PortableCapabilityHandleProjection {
-    Ok { handle: u32 },
+    Ok { handle: std::num::NonZeroU32 },
+    Error { error: PortableErrorProjection },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub(super) enum PortableCapabilityUnitProjection {
+    Ok,
     Error { error: PortableErrorProjection },
 }
 
@@ -660,6 +670,7 @@ pub(super) enum PortableProviderOutcomeProjection {
     },
 }
 
+#[cfg(feature = "v8")]
 impl TryFrom<PortablePacketProjection> for ValuePacket {
     type Error = deno_error::JsErrorBox;
 
@@ -675,6 +686,7 @@ impl TryFrom<PortablePacketProjection> for ValuePacket {
     }
 }
 
+#[cfg(feature = "v8")]
 impl TryFrom<ValuePacket> for PortablePacketProjection {
     type Error = deno_error::JsErrorBox;
 
@@ -687,5 +699,91 @@ impl TryFrom<ValuePacket> for PortablePacketProjection {
                 .map(PortableNodeProjection::try_from)
                 .collect::<Result<_, _>>()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn capability_handle_and_unit_projections_are_sentinel_free() {
+        let handle = NonZeroU32::new(7).expect("non-zero handle");
+        let ok_handle =
+            serde_json::to_value(PortableCapabilityHandleProjection::Ok { handle }).unwrap();
+        assert_eq!(
+            ok_handle,
+            serde_json::json!({ "status": "ok", "handle": 7 })
+        );
+
+        let ok_unit = serde_json::to_value(PortableCapabilityUnitProjection::Ok).unwrap();
+        assert_eq!(ok_unit, serde_json::json!({ "status": "ok" }));
+        assert!(ok_unit.get("handle").is_none());
+
+        let err_unit = serde_json::to_value(PortableCapabilityUnitProjection::Error {
+            error: PortableCapabilityError::StreamClosed.into(),
+        })
+        .unwrap();
+        assert_eq!(err_unit["status"], "error");
+        assert_eq!(err_unit["error"]["kind"], "streamClosed");
+    }
+
+    #[test]
+    fn packet_and_contract_projections_enforce_exact_bounds_table() {
+        struct PacketCase {
+            name: &'static str,
+            node: PortableNodeProjection,
+            expect_ok: bool,
+        }
+        let cases = [
+            PacketCase {
+                name: "unit",
+                node: PortableNodeProjection::Unit,
+                expect_ok: true,
+            },
+            PacketCase {
+                name: "signed_min",
+                node: PortableNodeProjection::Signed(i64::MIN.to_string()),
+                expect_ok: true,
+            },
+            PacketCase {
+                name: "signed_overflow",
+                node: PortableNodeProjection::Signed("9223372036854775808".into()),
+                expect_ok: false,
+            },
+            PacketCase {
+                name: "unsigned_max",
+                node: PortableNodeProjection::Unsigned(u64::MAX.to_string()),
+                expect_ok: true,
+            },
+            PacketCase {
+                name: "unsigned_negative",
+                node: PortableNodeProjection::Unsigned("-1".into()),
+                expect_ok: false,
+            },
+        ];
+        for case in cases {
+            let proj = PortablePacketProjection {
+                root: 0,
+                nodes: vec![case.node],
+            };
+            let converted = ValuePacket::try_from(proj);
+            assert_eq!(converted.is_ok(), case.expect_ok, "case={}", case.name);
+            if let Ok(core_pkt) = converted {
+                let round = PortablePacketProjection::try_from(core_pkt).unwrap();
+                assert_eq!(round.nodes.len(), 1, "case={}", case.name);
+            }
+        }
+
+        let short_contract = PortableContractProjection {
+            service: "svc".into(),
+            namespace: "ns".into(),
+            package: "pkg".into(),
+            interface: "iface".into(),
+            version: "1.0.0".into(),
+            schema_sha256: vec![0u8; 31],
+        };
+        assert!(short_contract.into_core().is_err());
     }
 }

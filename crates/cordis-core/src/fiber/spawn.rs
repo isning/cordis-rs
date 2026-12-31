@@ -526,7 +526,7 @@ fn commit_prepared(
         })
         .collect::<Vec<_>>();
 
-    let fiber = Fiber::new_with_edges(name.clone(), dependency_edges);
+    let fiber = Fiber::new_with_runtime(name.clone(), dependency_edges, root.runtime.clone());
     #[cfg(any(test, feature = "internal-api"))]
     if let Some(domain) = runtime_domain_shutdown {
         let member = domain
@@ -536,7 +536,9 @@ fn commit_prepared(
     }
     // the spawn transaction's window: from allocation until handoff (or a
     // teardown), only the initial pass may run the first apply
-    fiber.runtime_flags.set(super::FiberRuntimeFlags::CREATION_PENDING);
+    fiber
+        .runtime_flags
+        .set(super::FiberRuntimeFlags::CREATION_PENDING);
     // attach under one registry critical section: linearizes against
     // typed group detach (see attach_fiber) — removal racing the spawn
     // either disposes this fiber or leaves it visible, never detached.
@@ -564,13 +566,13 @@ fn commit_prepared(
                     .register_child_while_gated(ctx.fiber(), generation, &fiber_handle)
                     .map_err(|_| SpawnError::InactiveContext)?;
             } else {
-                let parent_token = ctx
-                    .fiber()
-                    .disposables
-                    .lock()
-                    .push(crate::effect::normalized_async_cleanup(
-                        crate::__internal::foreign_child_cleanup(&fiber_handle),
-                    ));
+                let parent_token =
+                    ctx.fiber()
+                        .disposables
+                        .lock()
+                        .push(crate::effect::normalized_async_cleanup(
+                            crate::__internal::foreign_child_cleanup(&fiber_handle),
+                        ));
                 *fiber.parent_disposable.lock() = Some((Arc::downgrade(ctx.fiber()), parent_token));
             }
             Some(gate)
@@ -737,6 +739,8 @@ mod tests {
     use super::{FiberHandle, HANDOFF_PROBE, HandoffPhase, HandoffProbe, spawn_prepared};
     use crate::context::Context;
     use crate::plugin::{Plugin, PreparedPlugin};
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_harness as harness;
     use std::convert::Infallible;
     use std::sync::Arc;
 
@@ -862,11 +866,11 @@ mod tests {
         .expect("caller cancellation completed disposal and unlink");
     }
 
+    crate::test_harness::cordis_test! {
     /// The handoff barrier discriminates framework invalidation from caller
     /// cancellation without scheduler timing: only invalidation can surface
     /// `Interrupted`, while cancellation completes cleanup under framework
     /// ownership and reports nothing through the abandoned spawn future.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn handoff_barrier_discriminates_invalidation_from_caller_cancellation() {
         assert!(matches!(
             handoff_race(HandoffPhase::BeforeRecheck).await,
@@ -881,6 +885,7 @@ mod tests {
         assert_eq!(handed_off.state(), crate::FiberState::Disposed);
 
         era_framework_invalidation_is_successor_lost_after_complete_unlink().await;
+    }
     }
 
     struct EraHandoffProbe {

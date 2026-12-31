@@ -27,9 +27,9 @@ use cordis_core::event::{
 use cordis_core::service::{PortableContract, Service, ServiceName};
 use cordis_core::{Context as CoreContext, FiberState, Plugin, PreparedPlugin};
 use cordis_executor::{
-    AbiHashInputs, CAbiDefinition, CAbiExecutor, CAbiUnloadPolicy, CodecId, CodecSet,
-    ForeignContext, ForeignInstance, ForeignPlugin, NativeAbiTable, PluginExecutor, RuntimeArchive,
-    RuntimeDeps, RuntimeStore, StabbyExecutor, StabbyUnloadPolicy, StagePolicy,
+    AbiHashInputs, CAbiDefinition, CAbiExecutor, CodecId, CodecSet, ForeignContext,
+    ForeignInstance, ForeignPlugin, NativeAbiTable, NativeUnloadPolicy, PluginExecutor,
+    RuntimeArchive, RuntimeDeps, RuntimeStore, StabbyExecutor, StabbyLoadOptions, StagePolicy,
     WasmComponentDefinition, WasmResourceLimits, WasmtimeExecutor, bind_codec_service,
     install_native_bridge,
 };
@@ -47,11 +47,7 @@ fn standard_gate_authority(plugin_id: &str) -> Arc<cordis_permissions::PluginAut
         &cordis_plugin_abi::v1::PermissionEntitlements::default(),
         None,
         &policy,
-        cordis_plugin_abi::v1::ContainerDirs {
-            data_dir: std::path::PathBuf::new(),
-            cache_dir: std::path::PathBuf::new(),
-            tmp_dir: std::path::PathBuf::new(),
-        },
+        None,
     )
     .expect("compile standard gate authority");
     Arc::new(cordis_permissions::PluginAuthority::from_grant(grant))
@@ -190,221 +186,9 @@ impl PluginExecutor for HostBridgeExecutor {
     }
 }
 
-// --- Shared WIT Wasm component (identical bytes across all 120 Wasm plugins -> 100% Weak<Component> dedup) ---
-
-fn build_dedup_wit_component() -> Vec<u8> {
-    let wat_src = r#"
-(component
-  (import "cordis:plugin/types@0.3.0" (instance $types
-    (type $d-codec (enum "json" "cbor" "rkyv" "postcard"))
-    (export "codec" (type $i-codec (eq $d-codec)))
-    (type $d-status-code (enum
-      "ok" "invalid-arg" "not-found" "permission-denied" "timeout" "cancelled"
-      "backpressure-full" "quota-exceeded" "draining" "internal" "abi-mismatch"
-      "unavailable" "codec-unsupported" "polled-after-completion" "codec-changed"
-    ))
-    (export "status-code" (type $i-status-code (eq $d-status-code)))
-    (type $d-event-role (enum "observer" "responder" "mapper" "around"))
-    (export "event-role" (type $i-event-role (eq $d-event-role)))
-    (type $d-close-reason (enum "dispose" "rollback" "cancel" "trap"))
-    (export "close-reason" (type $i-close-reason (eq $d-close-reason)))
-    (type $d-service-envelope (record (field "codec" $i-codec) (field "method" string) (field "payload" (list u8))))
-    (export "service-envelope" (type $i-service-envelope (eq $d-service-envelope)))
-    (type $d-event-envelope (record (field "codec" $i-codec) (field "event-name" string) (field "payload" (list u8))))
-    (export "event-envelope" (type $i-event-envelope (eq $d-event-envelope)))
-    (type $d-plugin-error (record (field "status" $i-status-code) (field "code" string) (field "message" string)))
-    (export "plugin-error" (type $i-plugin-error (eq $d-plugin-error)))
-    (type $d-plugin-descriptor (record
-      (field "id" string)
-      (field "name" string)
-      (field "version" string)
-      (field "codecs" (list $i-codec))
-      (field "inject" (list string))
-      (field "permissions-json" string)
-      (field "locales" string)
-    ))
-    (export "plugin-descriptor" (type $i-plugin-descriptor (eq $d-plugin-descriptor)))
-  ))
-
-  (alias export $types "codec" (type $t-codec))
-  (alias export $types "event-role" (type $t-event-role))
-  (alias export $types "close-reason" (type $t-close-reason))
-  (alias export $types "service-envelope" (type $t-service-envelope))
-  (alias export $types "event-envelope" (type $t-event-envelope))
-  (alias export $types "plugin-error" (type $t-plugin-error))
-  (alias export $types "plugin-descriptor" (type $t-plugin-descriptor))
-
-  (import "cordis:plugin/host@0.3.0" (instance $host
-    (export "codec" (type $h-codec (eq $t-codec)))
-    (export "service-envelope" (type $h-service-envelope (eq $t-service-envelope)))
-    (export "event-envelope" (type $h-event-envelope (eq $t-event-envelope)))
-    (export "plugin-error" (type $h-plugin-error (eq $t-plugin-error)))
-
-    (export "registration" (type $h-reg (sub resource)))
-    (export "context" (type $h-ctx (sub resource)))
-
-    (export "[method]context.provide-service" (func
-      (param "self" (borrow $h-ctx))
-      (param "service-name" string)
-      (param "contract-fingerprint" u64)
-      (param "codecs" (list $h-codec))
-      (param "callback-id" u32)
-      (result (result (own $h-reg) (error $h-plugin-error)))
-    ))
-  ))
-
-  (alias export $host "context" (type $t-ctx))
-
-  (core module $mem_mod
-    (memory (export "memory") 2)
-    (global $bump (mut i32) (i32.const 4096))
-
-    (func (export "cabi_realloc") (param $old i32) (param $old_len i32) (param $align i32) (param $new_len i32) (result i32)
-      (local $ptr i32)
-      (local.set $ptr (global.get $bump))
-      (global.set $bump (i32.add (local.get $ptr) (i32.and (i32.add (local.get $new_len) (i32.const 7)) (i32.const -8))))
-      (local.get $ptr)
-    )
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $mem))
-  (alias core export $mem_inst "cabi_realloc" (core func $realloc))
-
-  (alias export $host "[method]context.provide-service" (func $f_provide_service))
-  (core func $c_provide_service (canon lower (func $f_provide_service) (memory $mem) (realloc $realloc)))
-
-  (core module $guest_mod
-    (import "env" "memory" (memory 2))
-    (import "host" "provide-service" (func $host_provide_service (param i32 i32 i32 i64 i32 i32 i32 i32)))
-
-    (global $calls (mut i32) (i32.const 0))
-
-    (data (i32.const 0) "gate-wasm-plugin")
-    (data (i32.const 20) "Gate Wasm Plugin")
-    (data (i32.const 40) "0.3.0")
-    (data (i32.const 160) "\00")
-    (data (i32.const 180) "ping")
-
-    (func (export "descriptor") (result i32)
-      (i32.store (i32.const 600) (i32.const 0))
-      (i32.store (i32.const 604) (i32.const 16))
-      (i32.store (i32.const 608) (i32.const 20))
-      (i32.store (i32.const 612) (i32.const 16))
-      (i32.store (i32.const 616) (i32.const 40))
-      (i32.store (i32.const 620) (i32.const 5))
-      (i32.store (i32.const 624) (i32.const 160))
-      (i32.store (i32.const 628) (i32.const 1))
-      (i32.store (i32.const 632) (i32.const 0))
-      (i32.store (i32.const 636) (i32.const 0))
-      (i32.store (i32.const 640) (i32.const 0))
-      (i32.store (i32.const 644) (i32.const 0))
-      (i32.store (i32.const 648) (i32.const 0))
-      (i32.store (i32.const 652) (i32.const 0))
-      (i32.const 600)
-    )
-
-    ;; Uses the passed config UTF-8 bytes directly as the unique service name!
-    (func (export "activate") (param $ctx i32) (param $codec i32) (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
-      (call $host_provide_service
-        (local.get $ctx)
-        (local.get $cfg_ptr) (local.get $cfg_len)
-        (i64.const 0)
-        (i32.const 160) (i32.const 1)
-        (i32.const 1)
-        (i32.const 800))
-      (i32.store8 (i32.const 900) (i32.const 0))
-      (i32.const 900)
-    )
-
-    (func (export "invoke-service")
-      (param $cb_id i32)
-      (param $codec i32)
-      (param $method_ptr i32)
-      (param $method_len i32)
-      (param $payload_ptr i32)
-      (param $payload_len i32)
-      (result i32)
-      (global.set $calls (i32.add (global.get $calls) (i32.const 1)))
-      (i32.store8 (i32.const 940) (global.get $calls))
-      (i32.store8 (i32.const 960) (i32.const 0))
-      (i32.store8 (i32.const 964) (local.get $codec))
-      (i32.store (i32.const 968) (i32.const 180))
-      (i32.store (i32.const 972) (i32.const 4))
-      (i32.store (i32.const 976) (i32.const 940))
-      (i32.store (i32.const 980) (i32.const 1))
-      (i32.const 960)
-    )
-
-    (func (export "invoke-event")
-      (param $cb_id i32)
-      (param $codec i32)
-      (param $name_ptr i32)
-      (param $name_len i32)
-      (param $payload_ptr i32)
-      (param $payload_len i32)
-      (result i32)
-      (i32.store8 (i32.const 1024) (i32.const 0))
-      (i32.store8 (i32.const 1028) (i32.const 0))
-      (i32.const 1024)
-    )
-
-    (func (export "dispose") (param $reason i32) (result i32)
-      (i32.store8 (i32.const 1100) (i32.const 0))
-      (i32.const 1100)
-    )
-
-    (func (export "rehydrate") (result i32)
-      (i32.store8 (i32.const 1120) (i32.const 0))
-      (i32.const 1120)
-    )
-  )
-
-  (core instance $guest_inst (instantiate $guest_mod
-    (with "env" (instance (export "memory" (memory $mem))))
-    (with "host" (instance
-      (export "provide-service" (func $c_provide_service))
-    ))
-  ))
-
-  (func $l_descriptor (result $t-plugin-descriptor)
-    (canon lift (core func $guest_inst "descriptor") (memory $mem) (realloc $realloc))
-  )
-  (func $l_activate (param "ctx" (own $t-ctx)) (param "config-codec" $t-codec) (param "config" (list u8)) (result (result (error $t-plugin-error)))
-    (canon lift (core func $guest_inst "activate") (memory $mem) (realloc $realloc))
-  )
-  (func $l_invoke_service (param "callback-id" u32) (param "request" $t-service-envelope) (result (result $t-service-envelope (error $t-plugin-error)))
-    (canon lift (core func $guest_inst "invoke-service") (memory $mem) (realloc $realloc))
-  )
-  (func $l_invoke_event (param "callback-id" u32) (param "event" $t-event-envelope) (result (result (option $t-event-envelope) (error $t-plugin-error)))
-    (canon lift (core func $guest_inst "invoke-event") (memory $mem) (realloc $realloc))
-  )
-  (func $l_dispose (param "reason" $t-close-reason) (result (result (error $t-plugin-error)))
-    (canon lift (core func $guest_inst "dispose") (memory $mem) (realloc $realloc))
-  )
-  (func $l_rehydrate (result (result (error $t-plugin-error)))
-    (canon lift (core func $guest_inst "rehydrate") (memory $mem) (realloc $realloc))
-  )
-
-  (instance $guest_export
-    (export "context" (type $t-ctx))
-    (export "codec" (type $t-codec))
-    (export "close-reason" (type $t-close-reason))
-    (export "service-envelope" (type $t-service-envelope))
-    (export "event-envelope" (type $t-event-envelope))
-    (export "plugin-descriptor" (type $t-plugin-descriptor))
-    (export "plugin-error" (type $t-plugin-error))
-    (export "descriptor" (func $l_descriptor))
-    (export "activate" (func $l_activate))
-    (export "invoke-service" (func $l_invoke_service))
-    (export "invoke-event" (func $l_invoke_event))
-    (export "dispose" (func $l_dispose))
-    (export "rehydrate" (func $l_rehydrate))
-  )
-  (export "cordis:plugin/guest@0.3.0" (instance $guest_export))
-)
-"#;
-    wat::parse_str(wat_src).expect("valid dedup WIT component WAT")
-}
+#[path = "thousand_plugin_rss_gate_parts/wat_fixture.rs"]
+mod wat_fixture;
+use wat_fixture::build_dedup_wit_component;
 
 // --- Native fixture builder ---
 
@@ -576,10 +360,11 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
 
     let shared_native_table = Arc::new(NativeAbiTable::new());
     let native_provider_exec = Arc::new(
-        StabbyExecutor::load_with_runtime(
+        StabbyExecutor::load(
             provider_so_path(),
-            StabbyUnloadPolicy::RetainMapping,
-            Arc::clone(&preloaded_rt),
+            StabbyLoadOptions::new()
+                .with_unload_policy(NativeUnloadPolicy::RetainMapping)
+                .with_preloaded_runtime(Arc::clone(&preloaded_rt)),
         )
         .expect("load stabby provider")
         .with_native_abi_table(Arc::clone(&shared_native_table))
@@ -593,17 +378,18 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
                 &cordis_permissions::PermissionEntitlements::default(),
                 None,
                 &policy,
-                cordis_permissions::ContainerDirs::new("", "", ""),
+                None,
             )
             .expect("compile standard gate authority");
             Arc::new(cordis_permissions::PluginAuthority::from_grant(grant))
         }),
     );
     let native_lifecycle_exec = Arc::new(
-        StabbyExecutor::load_with_runtime(
+        StabbyExecutor::load(
             lifecycle_so_path(),
-            StabbyUnloadPolicy::RetainMapping,
-            Arc::clone(&preloaded_rt),
+            StabbyLoadOptions::new()
+                .with_unload_policy(NativeUnloadPolicy::RetainMapping)
+                .with_preloaded_runtime(Arc::clone(&preloaded_rt)),
         )
         .expect("load stabby lifecycle")
         .with_native_abi_table(Arc::clone(&shared_native_table)),
@@ -731,7 +517,8 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
     let shared_c_abi_lib = CAbiExecutor::load_library(
         c_abi_so_path(),
         StagePolicy::StageCopy,
-        CAbiUnloadPolicy::RetainMapping,
+        NativeUnloadPolicy::RetainMapping,
+        None,
     )
     .expect("load shared C-ABI fixture once");
     for i in 0..C_ABI_COUNT {
@@ -813,7 +600,6 @@ async fn thousand_plugin_mixed_polyglot_host_stays_under_100mb_rss() {
             &wasm_contract,
             &CodecSet::new([CodecId::Json]),
         )
-        .await
         .expect("bind Wasm service");
         for call_n in 1u8..=2u8 {
             let resp = bound
