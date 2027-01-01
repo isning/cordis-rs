@@ -538,9 +538,7 @@ for fpath, headers, hunks in file_sections:
 def package_features(pkg: str, crate_dir: str) -> str:
     table = {
         "cordis-core": ["experimental-foreign"],
-        "cordis-executor": ["experimental-foreign", "embedded-bun"],
         "cordis-loader": ["polyglot-routing"],
-        "cordis-js-exact-prototype": ["dsh-host", "test-support"],
         "cordis-plugin-sdk": ["host-static", "shared-runtime"],
         "cordis-bundle": ["http-fetch"],
     }
@@ -561,6 +559,7 @@ def package_features(pkg: str, crate_dir: str) -> str:
 
 def package_test_packages(pkg: str, pkg_dirs: dict[str, str]) -> str:
     cross_map: dict[str, list[str]] = {
+        "cordis-loader": ["cordis-conformance"],
         "cordis-foreign": ["cordis-conformance"],
         "cordis-js-wire": ["cordis-backend-v8", "cordis-backend-bun", "cordis-dsh-host"],
         "cordis-wit-bindings": ["cordis-backend-wasm", "cordis-conformance"],

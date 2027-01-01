@@ -1092,6 +1092,127 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "147be55d677052dabc6b22252d5dd0fd4c29c8c27aa4f2fbef0f94aa003b406f"
 
 [[package]]
+name = "cordis-backend-bun"
+version = "0.6.1"
+dependencies = [
+ "anyhow",
+ "cordis-core",
+ "cordis-foreign",
+ "cordis-js-wire",
+ "cordis-loader",
+ "cordis-package",
+ "cordis-permissions",
+ "cordis-plugin-abi",
+ "getrandom 0.3.4",
+ "libc",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "cordis-backend-native"
+version = "0.6.1"
+dependencies = [
+ "ciborium",
+ "cordis-bundle",
+ "cordis-core",
+ "cordis-foreign",
+ "cordis-loader",
+ "cordis-permissions",
+ "cordis-plugin-abi",
+ "cordis-plugin-sdk",
+ "libc",
+ "libloading 0.8.9",
+ "object 0.36.7",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2",
+ "stabby",
+ "stabby-interop-contract",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "cordis-backend-v8"
+version = "0.6.1"
+dependencies = [
+ "anyhow",
+ "cordis-bundle",
+ "cordis-core",
+ "cordis-foreign",
+ "cordis-js-wire",
+ "cordis-loader",
+ "cordis-package",
+ "cordis-permissions",
+ "cordis-permissions-contract",
+ "cordis-plugin-abi",
+ "deno_core",
+ "deno_crypto",
+ "deno_error",
+ "deno_fetch",
+ "deno_fs",
+ "deno_media_type",
+ "deno_net",
+ "deno_node",
+ "deno_permissions",
+ "deno_resolver",
+ "deno_runtime",
+ "deno_web",
+ "deno_webidl",
+ "futures",
+ "getrandom 0.3.4",
+ "libc",
+ "node_resolver",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sourcemap",
+ "sys_traits",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "wat",
+]
+
+[[package]]
+name = "cordis-backend-wasm"
+version = "0.6.1"
+dependencies = [
+ "ciborium",
+ "cordis-bundle",
+ "cordis-core",
+ "cordis-foreign",
+ "cordis-loader",
+ "cordis-permissions",
+ "cordis-permissions-contract",
+ "cordis-plugin-abi",
+ "cordis-plugin-sdk",
+ "cordis-wit-bindings",
+ "libc",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "wasmtime",
+ "wasmtime-wasi",
+ "wat",
+]
+
+[[package]]
 name = "cordis-bundle"
 version = "0.6.1"
 dependencies = [
@@ -1126,6 +1247,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "cordis-conformance"
+version = "0.6.1"
+dependencies = [
+ "ciborium",
+ "cordis-backend-bun",
+ "cordis-backend-native",
+ "cordis-backend-v8",
+ "cordis-backend-wasm",
+ "cordis-bundle",
+ "cordis-core",
+ "cordis-foreign",
+ "cordis-loader",
+ "cordis-package",
+ "cordis-permissions",
+ "cordis-permissions-contract",
+ "cordis-plugin-abi",
+ "cordis-plugin-sdk",
+ "libc",
+ "libloading 0.8.9",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2",
+ "stabby-interop-contract",
+ "tempfile",
+ "tokio",
+ "url",
+ "wasmtime",
+ "wasmtime-wasi",
+ "wat",
+]
+
+[[package]]
 name = "cordis-core"
 version = "0.6.1"
 dependencies = [
@@ -1140,76 +1294,63 @@ dependencies = [
 ]
 
 [[package]]
-name = "cordis-executor"
+name = "cordis-dsh-host"
+version = "0.6.1"
+dependencies = [
+ "anyhow",
+ "cordis-backend-bun",
+ "cordis-backend-v8",
+ "cordis-bundle",
+ "cordis-core",
+ "cordis-foreign",
+ "cordis-js-wire",
+ "cordis-loader",
+ "cordis-package",
+ "cordis-permissions",
+ "cordis-permissions-contract",
+ "deno_core",
+ "deno_napi",
+ "deno_v8",
+ "futures",
+ "getrandom 0.3.4",
+ "libc",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "cordis-foreign"
 version = "0.6.1"
 dependencies = [
  "ciborium",
- "cordis-bundle",
  "cordis-core",
  "cordis-permissions",
+ "cordis-permissions-contract",
  "cordis-plugin-abi",
- "cordis-plugin-sdk",
- "cordis-wit-bindings",
- "libc",
- "libloading 0.8.9",
- "object 0.36.7",
  "parking_lot",
  "serde",
  "serde_json",
  "sha2",
  "stabby",
- "stabby-interop-contract",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "wasmtime",
- "wasmtime-wasi",
- "wat",
 ]
 
 [[package]]
-name = "cordis-js-exact-prototype"
+name = "cordis-js-wire"
 version = "0.6.1"
 dependencies = [
- "anyhow",
- "cordis-bundle",
  "cordis-core",
- "cordis-executor",
- "cordis-loader",
- "cordis-package",
- "cordis-permissions",
- "cordis-permissions-contract",
- "cordis-plugin-abi",
- "deno_core",
- "deno_crypto",
- "deno_error",
- "deno_fetch",
- "deno_fs",
- "deno_media_type",
- "deno_napi",
- "deno_net",
- "deno_node",
- "deno_permissions",
- "deno_resolver",
- "deno_runtime",
- "deno_v8",
- "deno_web",
- "deno_webidl",
- "futures",
- "getrandom 0.3.4",
- "libc",
- "node_resolver",
- "parking_lot",
+ "cordis-foreign",
  "serde",
  "serde_json",
- "sha2",
- "sourcemap",
- "sys_traits",
- "tempfile",
  "thiserror 2.0.21",
- "tokio",
- "url",
- "wat",
 ]
 
 [[package]]
@@ -1219,13 +1360,11 @@ dependencies = [
  "ciborium",
  "cordis-bundle",
  "cordis-core",
- "cordis-executor",
+ "cordis-foreign",
  "cordis-package",
  "cordis-permissions",
  "cordis-permissions-contract",
- "cordis-plugin-abi",
  "futures",
- "object 0.36.7",
  "parking_lot",
  "semver",
  "serde",
@@ -1236,7 +1375,6 @@ dependencies = [
  "tokio",
  "toml",
  "trybuild",
- "wat",
 ]
 
 [[package]]

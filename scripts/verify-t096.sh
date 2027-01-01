@@ -76,8 +76,8 @@ if (JSON.stringify(receipt) !== JSON.stringify(expected)) {
 }
 NODE
 
-node crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs --check
-node crates/cordis-executor/scripts/generate-portable-event.mjs --check
+node crates/cordis-backend-v8/scripts/generate-portable-echo.mjs --check
+node crates/cordis-foreign/scripts/generate-portable-event.mjs --check
 node crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs --check
 node crates/cordis-executor/scripts/generate-portable-abi-wit.mjs --check
 

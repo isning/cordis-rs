@@ -11,9 +11,10 @@ on:
       - "crates/cordis-permissions/**"
       - "crates/cordis-bundle/**"
       - "crates/cordis-package/**"
-      - "crates/cordis-executor/**"
+      - "crates/cordis-foreign/**"
+      - "crates/cordis-js-wire/**"
       - "crates/cordis-loader/**"
-      - "crates/cordis-js-exact-prototype/**"
+      - "crates/cordis-backend-v8/**"
       - "crates/cordis-cli/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -29,11 +30,11 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CORDIS_SDK_FAST_FEATURES: "cordis-permissions-contract/fs,cordis-bundle/http-fetch,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-executor/experimental-foreign,cordis-loader/polyglot-routing,cordis-js-exact-prototype/dsh-host,cordis-js-exact-prototype/test-support"
+  CORDIS_SDK_FAST_FEATURES: "cordis-permissions-contract/fs,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim,cordis-loader/polyglot-routing"
 
 jobs:
   fast-gate:
-    name: PR Fast Gate (Unified Feature Slice)
+    name: PR Fast Gate (Zero-VM Inner Loop + Minimal V8 Sandbox)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -55,9 +56,9 @@ jobs:
             'crates/cordis-plugin-*' \
             crates/cordis-permissions \
             crates/cordis-cli \
-            crates/cordis-js-exact-prototype)"
+            crates/cordis-backend-v8)"
           if [ -n "$core_diff" ] && [ -n "$sdk_only_diff" ] && \
-             [ -z "$(git diff --stat "origin/${GITHUB_BASE_REF}"...HEAD -- crates/cordis-executor crates/cordis-loader)" ]; then
+             [ -z "$(git diff --stat "origin/${GITHUB_BASE_REF}"...HEAD -- crates/cordis-foreign crates/cordis-loader)" ]; then
             echo "::error::crates/cordis-core must not be modified by Plugin SDK-only PRs"
             echo "$core_diff"
             exit 1
@@ -80,7 +81,7 @@ jobs:
           fixture_dir="$(./scripts/build-test-fixtures.sh | tail -n1)"
           echo "CORDIS_FIXTURE_DIR=${fixture_dir}" >> "$GITHUB_ENV"
 
-      - name: Run unified Plugin SDK, ABI, permissions, bundle, executor, Wasm, JS, loader & CLI tests
+      - name: Run zero-VM Plugin SDK, ABI, permissions, bundle, foreign, JS-wire, loader & CLI tests
         run: |
           cargo test --locked \
             -p cordis-permissions-contract \
@@ -90,11 +91,12 @@ jobs:
             -p cordis-plugin-abi \
             -p cordis-plugin-macros \
             -p cordis-plugin-sdk \
-            -p cordis-executor \
+            -p cordis-foreign \
+            -p cordis-js-wire \
             -p cordis-loader \
             -p cordis-cli \
             --features "${{ env.CORDIS_SDK_FAST_FEATURES }}"
-          cargo test --locked -p cordis-js-exact-prototype --test v8_core_suite js_permissions_sandbox
+          cargo test --locked -p cordis-backend-v8 --test v8_core_suite js_permissions_sandbox
 
       - name: Strict Clippy & wasm32 boundary gate (-D warnings)
         run: |
@@ -106,7 +108,8 @@ jobs:
             -p cordis-plugin-abi \
             -p cordis-plugin-macros \
             -p cordis-plugin-sdk \
-            -p cordis-executor \
+            -p cordis-foreign \
+            -p cordis-js-wire \
             -p cordis-loader \
             -p cordis-cli \
             --features "${{ env.CORDIS_SDK_FAST_FEATURES }}" \
@@ -116,6 +119,4 @@ jobs:
             -p cordis-plugin-abi \
             -p cordis-plugin-sdk \
             -- -D warnings
-          # Narrow `-A deprecated` exemption limited to the V8 prototype target
-          # while upstream `v8` crate deprecation migrations are tracked separately.
-          cargo clippy --locked --no-deps -p cordis-js-exact-prototype --features v8 --lib --test v8_core_suite -- -D warnings -A deprecated
+          cargo clippy --locked --no-deps -p cordis-backend-v8 --lib --test v8_core_suite -- -D warnings -A deprecated

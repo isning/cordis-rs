@@ -1,5 +1,8 @@
 {
   "frozen_historical_targets": [
+    "crates/cordis-backend-v8/src/actor/t059_tests.rs",
+    "crates/cordis-backend-v8/tests/support/t058_adapters.rs",
+    "crates/cordis-backend-v8/tests/support/t109.rs",
     "crates/cordis-core/tests/ui-service/fail/issue26_no_raw_dependency_authority.rs",
     "crates/cordis-core/tests/ui/fail/issue33_aggregate_error_removed.rs",
     "crates/cordis-core/tests/ui/fail/issue33_emit_parallel_requires_clone.rs",
@@ -14,10 +17,9 @@
     "crates/cordis-core/tests/ui/fail/issue34_old_waterfall_surface.rs",
     "crates/cordis-core/tests/ui/fail/issue34_waterfall_query_requires_clone.rs",
     "crates/cordis-core/tests/ui/pass/issue33_dispatch_bounds.rs",
-    "crates/cordis-js-exact-prototype/src/actor/t059_tests.rs",
-    "crates/cordis-js-exact-prototype/src/d07.rs",
-    "crates/cordis-js-exact-prototype/tests/support/t058_adapters.rs",
-    "crates/cordis-js-exact-prototype/tests/support/t109.rs"
+    "crates/cordis-dsh-host/src/d07.rs",
+    "crates/cordis-dsh-host/tests/support/t058_adapters.rs",
+    "crates/cordis-dsh-host/tests/support/t109.rs"
   ],
   "legacy_migration_ticket_paths": [],
   "legacy_oversized_test_file_ceilings": {
@@ -45,19 +47,6 @@
     "crates/cordis-core/src/service/portable_admission_tests.rs": 13,
     "crates/cordis-core/src/service/semantic_commit_tests.rs": 2,
     "crates/cordis-core/src/service/slot.rs": 1,
-    "crates/cordis-executor/src/dual_lane.rs": 1,
-    "crates/cordis-executor/src/embedded_bun/projections.rs": 1,
-    "crates/cordis-executor/src/foreign.rs": 7,
-    "crates/cordis-executor/src/stabby_executor.rs": 3,
-    "crates/cordis-executor/tests/embedded_bun.rs": 1,
-    "crates/cordis-js-exact-prototype/src/actor/cleanup_progress_tests.rs": 9,
-    "crates/cordis-js-exact-prototype/src/actor/portable_crash_tests.rs": 2,
-    "crates/cordis-js-exact-prototype/src/actor/t059_tests.rs": 1,
-    "crates/cordis-js-exact-prototype/src/d07.rs": 1,
-    "crates/cordis-js-exact-prototype/src/dsh_web.rs": 5,
-    "crates/cordis-js-exact-prototype/src/native_descriptors.rs": 6,
-    "crates/cordis-js-exact-prototype/src/node_stat.rs": 1,
-    "crates/cordis-js-exact-prototype/src/v8_host.rs": 1,
     "crates/cordis-loader/src/managed.rs": 5,
     "crates/cordis-loader/src/routing.rs": 1,
     "crates/cordis-plugin-sdk/tests/aligned_zero_copy.rs": 1,
@@ -68,6 +57,17 @@
     "crates/cordis-plugin-sdk/tests/wasm_guest_runtime.rs": 2
   },
   "legacy_ticket_fn_allowlist": {
+    "crates/cordis-backend-v8/src/actor.rs": [
+      "evaluate_t109_disposer_activation"
+    ],
+    "crates/cordis-backend-v8/src/actor/guest_config.rs": [
+      "t109_infinite_apply",
+      "t109_infinite_disposer"
+    ],
+    "crates/cordis-backend-v8/tests/support/t058_adapters.rs": [
+      "dsh_node_crypto_t058_adapter",
+      "dsh_node_path_t058_adapter"
+    ],
     "crates/cordis-core/src/capability/tests.rs": [
       "t111_close_wins_at_issue_admission",
       "t111_dispose_closes_generation_at_capability_issue_admission",
@@ -89,14 +89,7 @@
     "crates/cordis-core/src/service/portable_admission_tests.rs": [
       "t105_provider_drift_preserves_accepted_settlement"
     ],
-    "crates/cordis-js-exact-prototype/src/actor.rs": [
-      "evaluate_t109_disposer_activation"
-    ],
-    "crates/cordis-js-exact-prototype/src/actor/guest_config.rs": [
-      "t109_infinite_apply",
-      "t109_infinite_disposer"
-    ],
-    "crates/cordis-js-exact-prototype/tests/support/t058_adapters.rs": [
+    "crates/cordis-dsh-host/tests/support/t058_adapters.rs": [
       "dsh_node_crypto_t058_adapter",
       "dsh_node_path_t058_adapter"
     ]

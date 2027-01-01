@@ -1,0 +1,86 @@
+[package]
+name = "cordis-backend-v8"
+description = "Cordis V8 JavaScript compatibility backend (deno_core minimal default, optional node-compat closure)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+autobins = false
+autotests = false
+
+[features]
+default = []
+node-compat = [
+    "dep:deno_crypto",
+    "dep:deno_fetch",
+    "dep:deno_fs",
+    "dep:deno_media_type",
+    "dep:deno_net",
+    "dep:deno_node",
+    "dep:deno_permissions",
+    "dep:deno_resolver",
+    "dep:deno_runtime",
+    "dep:deno_web",
+    "dep:deno_webidl",
+    "dep:node_resolver",
+    "dep:sys_traits",
+]
+test-support = []
+
+[dependencies]
+anyhow = "1"
+url = "2"
+cordis-bundle = { workspace = true }
+cordis-core = { workspace = true, features = ["experimental-foreign"] }
+cordis-foreign = { workspace = true }
+cordis-js-wire = { workspace = true }
+cordis-loader = { workspace = true, features = ["internal-api", "package-catalog", "polyglot-routing"] }
+cordis-package = { workspace = true }
+cordis-permissions = { workspace = true }
+cordis-permissions-contract = { workspace = true, features = ["serde", "fs"] }
+cordis-plugin-abi = { workspace = true }
+deno_core = "0.413.0"
+deno_error = "0.7.1"
+futures = { workspace = true }
+getrandom = "0.3"
+libc = "0.2"
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+sourcemap = "9.3.2"
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "signal", "time"] }
+
+deno_crypto = { version = "0.274.0", optional = true }
+deno_fetch = { version = "0.284.0", optional = true }
+deno_net = { version = "0.252.0", optional = true }
+deno_node = { version = "0.198.0", optional = true }
+deno_fs = { version = "0.170.0", optional = true }
+deno_resolver = { version = "0.91.0", features = ["deno_ast"], optional = true }
+deno_media_type = { version = "0.4.0", optional = true }
+deno_runtime = { version = "0.268.0", features = ["transpile"], optional = true }
+node_resolver = { version = "0.98.0", optional = true }
+deno_permissions = { version = "0.119.0", optional = true }
+deno_web = { version = "0.291.0", optional = true }
+deno_webidl = { version = "0.260.0", optional = true }
+sys_traits = { version = "0.1.29", features = ["libc", "real"], optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["time"] }
+tempfile.workspace = true
+wat.workspace = true
+
+[lints]
+workspace = true
+
+[[test]]
+name = "v8_core_suite"
+path = "tests/v8_core_suite/main.rs"
+
+[[test]]
+name = "v8_runtime_suite"
+path = "tests/v8_runtime_suite/main.rs"
+required-features = ["node-compat", "test-support"]

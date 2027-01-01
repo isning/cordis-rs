@@ -32,16 +32,16 @@ if (provenanceLines.length !== 1) throw new Error('expected exactly one T098 pro
 const provenance = JSON.parse(provenanceLines[0].slice(provenancePrefix.length))
 const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex')
 const identity = path => ({path,sha256:hash(path)})
-const schema = 'crates/cordis-executor/fixtures/portable/contracts.schema.mjs'
-const echoGenerator = 'crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs'
+const schema = 'crates/cordis-foreign/fixtures/portable/contracts.schema.mjs'
+const echoGenerator = 'crates/cordis-backend-v8/scripts/generate-portable-echo.mjs'
 const witGenerator = 'crates/cordis-executor/scripts/generate-portable-abi-wit.mjs'
 const wasmGenerator = 'crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs'
-const eventGenerator = 'crates/cordis-executor/scripts/generate-portable-event.mjs'
-const echoContract = 'crates/cordis-js-exact-prototype/fixtures/portable/echo.contract.json'
-const lookupContract = 'crates/cordis-executor/fixtures/portable/lookup.event.json'
+const eventGenerator = 'crates/cordis-foreign/scripts/generate-portable-event.mjs'
+const echoContract = 'crates/cordis-backend-v8/fixtures/portable/echo.contract.json'
+const lookupContract = 'crates/cordis-foreign/fixtures/portable/lookup.event.json'
 const wit = 'crates/cordis-plugin-abi/wit/cordis-plugin.wit'
-const rustBinding = 'crates/cordis-js-exact-prototype/fixtures/portable/generated_echo.rs'
-const v8Binding = 'crates/cordis-js-exact-prototype/fixtures/portable/generated-echo.mjs'
+const rustBinding = 'crates/cordis-backend-v8/fixtures/portable/generated_echo.rs'
+const v8Binding = 'crates/cordis-backend-v8/fixtures/portable/generated-echo.mjs'
 const component = 'crates/cordis-executor/tests/fixtures/rust-guest.component.wasm'
 const guestInputs = [
   'crates/cordis-executor/fixtures/rust-guest/Cargo.lock',

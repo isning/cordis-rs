@@ -197,6 +197,40 @@ impl ManagedEntry {
         self.owner.replace(self, entry, resolver).await
     }
 
+    /// Atomically replace this occurrence after asynchronously resolving `entry`
+    /// via [`crate::routing::UnifiedArtifactResolver::resolve_with_backends`].
+    #[cfg(feature = "polyglot-routing")]
+    pub async fn update_with_backends(
+        &self,
+        entry: PluginEntry,
+        resolver: &crate::routing::UnifiedArtifactResolver,
+    ) -> Result<Self, ManagedMutationError> {
+        let old_entry = {
+            let state = self.owner.state.lock();
+            if state.disposed {
+                return Err(ManagedMutationError::Disposed);
+            }
+            state
+                .occurrences
+                .get(&self.id)
+                .filter(|row| row.revision == self.revision)
+                .map(|row| row.entry.clone())
+                .ok_or(ManagedMutationError::Conflict)?
+        };
+        let old_req = crate::resolver::PluginRequest::from_entry(&old_entry);
+        let old_prepared = resolver
+            .resolve_with_backends(old_req)
+            .await
+            .map_err(|err| err.to_string());
+        let new_req = crate::resolver::PluginRequest::from_entry(&entry);
+        let new_prepared = resolver
+            .resolve_with_backends(new_req)
+            .await
+            .map_err(|err| err.to_string());
+        let single = SinglePreResolved::pair(old_prepared, new_prepared);
+        self.owner.replace(self, entry, &single).await
+    }
+
     /// Record a configuration change already committed by this occurrence's
     /// executor-owned live-update transaction.
     ///
@@ -225,6 +259,39 @@ impl ManagedEntry {
         R: PluginResolver + ?Sized,
     {
         self.owner.replace_inner(self, None, resolver).await
+    }
+
+    /// Recreate the current declaration after asynchronously resolving it via
+    /// [`crate::routing::UnifiedArtifactResolver::resolve_with_backends`].
+    #[cfg(feature = "polyglot-routing")]
+    pub async fn restart_with_backends(
+        &self,
+        resolver: &crate::routing::UnifiedArtifactResolver,
+    ) -> Result<Self, ManagedMutationError> {
+        let entry = {
+            let state = self.owner.state.lock();
+            if state.disposed {
+                return Err(ManagedMutationError::Disposed);
+            }
+            state
+                .occurrences
+                .get(&self.id)
+                .filter(|row| row.revision == self.revision)
+                .map(|row| row.entry.clone())
+                .ok_or(ManagedMutationError::Conflict)?
+        };
+        let req_a = crate::resolver::PluginRequest::from_entry(&entry);
+        let prep_a = resolver
+            .resolve_with_backends(req_a)
+            .await
+            .map_err(|err| err.to_string());
+        let req_b = crate::resolver::PluginRequest::from_entry(&entry);
+        let prep_b = resolver
+            .resolve_with_backends(req_b)
+            .await
+            .map_err(|err| err.to_string());
+        let single = SinglePreResolved::pair(prep_a, prep_b);
+        self.owner.replace_inner(self, None, &single).await
     }
 
     /// Remove this exact occurrence and wait for Core's terminal barrier.
@@ -277,6 +344,22 @@ impl RemovedEntry {
         R: PluginResolver + ?Sized,
     {
         self.owner.clone().readd(self, resolver).await
+    }
+
+    /// Re-admit the removed row after asynchronously resolving it via
+    /// [`crate::routing::UnifiedArtifactResolver::resolve_with_backends`].
+    #[cfg(feature = "polyglot-routing")]
+    pub async fn readd_with_backends(
+        self,
+        resolver: &crate::routing::UnifiedArtifactResolver,
+    ) -> Result<ManagedEntry, ManagedMutationError> {
+        let req = crate::resolver::PluginRequest::from_entry(&self.entry);
+        let prepared = resolver
+            .resolve_with_backends(req)
+            .await
+            .map_err(|err| err.to_string());
+        let single = SinglePreResolved::single(prepared);
+        self.owner.clone().readd(self, &single).await
     }
 }
 
@@ -1245,5 +1328,55 @@ mod panic_completion_tests {
         // Outside active frames, dispose succeeds cleanly.
         managed_a.dispose().await.unwrap();
         managed_b.dispose().await.unwrap();
+    }
+}
+
+#[cfg(feature = "polyglot-routing")]
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{0}")]
+struct SinglePreResolvedError(String);
+
+#[cfg(feature = "polyglot-routing")]
+struct SinglePreResolved {
+    queue: parking_lot::Mutex<
+        std::collections::VecDeque<Result<Option<cordis_core::PreparedPlugin>, String>>,
+    >,
+}
+
+#[cfg(feature = "polyglot-routing")]
+impl SinglePreResolved {
+    fn single(item: Result<Option<cordis_core::PreparedPlugin>, String>) -> Self {
+        let mut queue = std::collections::VecDeque::with_capacity(1);
+        queue.push_back(item);
+        Self {
+            queue: parking_lot::Mutex::new(queue),
+        }
+    }
+
+    fn pair(
+        first: Result<Option<cordis_core::PreparedPlugin>, String>,
+        second: Result<Option<cordis_core::PreparedPlugin>, String>,
+    ) -> Self {
+        let mut queue = std::collections::VecDeque::with_capacity(2);
+        queue.push_back(first);
+        queue.push_back(second);
+        Self {
+            queue: parking_lot::Mutex::new(queue),
+        }
+    }
+}
+
+#[cfg(feature = "polyglot-routing")]
+impl PluginResolver for SinglePreResolved {
+    type Error = SinglePreResolvedError;
+
+    fn resolve(
+        &self,
+        _request: crate::resolver::PluginRequest<'_>,
+    ) -> Result<Option<cordis_core::PreparedPlugin>, Self::Error> {
+        match self.queue.lock().pop_front() {
+            Some(val) => val.map_err(SinglePreResolvedError),
+            None => Ok(None),
+        }
     }
 }

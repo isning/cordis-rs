@@ -4,8 +4,8 @@ error[E0599]: no method named `downcast_ref` found for reference `&ResolverFailu
 2 | fn inspect(failure: &ResolverFailure) { let _ = failure.downcast_ref::<std::io::Error>(); }
   |                                                         ^^^^^^^^^^^^
   |
-help: there is a method `on_red` with a similar name
+help: there is a method `as_ref` with a similar name
   |
 2 - fn inspect(failure: &ResolverFailure) { let _ = failure.downcast_ref::<std::io::Error>(); }
-2 + fn inspect(failure: &ResolverFailure) { let _ = failure.on_red::<std::io::Error>(); }
+2 + fn inspect(failure: &ResolverFailure) { let _ = failure.as_ref::<std::io::Error>(); }
   |

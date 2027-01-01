@@ -73,7 +73,7 @@ verify_inventory() {
 
 verify_bindings() {
   cd "$repo_root"
-  node crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs --check
+  node crates/cordis-backend-v8/scripts/generate-portable-echo.mjs --check
   node crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs --check
   bash scripts/build-component-fixtures.sh rust --verify
 }

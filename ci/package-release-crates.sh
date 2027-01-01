@@ -92,7 +92,10 @@ if [ -n "$unpub_report" ]; then
     fi
     echo "warning: ALLOW_UNPUBLISHED_WORKSPACE_DEPS=1 set; applying local Plugin SDK patches to cordis-loader only." >&2
     loader_patches+=(
-        --config 'patch.crates-io.cordis-executor.path="crates/cordis-executor"'
+        --config 'patch.crates-io.cordis-bundle.path="crates/cordis-bundle"'
+        --config 'patch.crates-io.cordis-foreign.path="crates/cordis-foreign"'
+        --config 'patch.crates-io.cordis-package.path="crates/cordis-package"'
+        --config 'patch.crates-io.cordis-permissions-contract.path="crates/cordis-permissions-contract"' 
         --config 'patch.crates-io.cordis-permissions.path="crates/cordis-permissions"'
         --config 'patch.crates-io.cordis-plugin-abi.path="crates/cordis-plugin-abi"'
         --config 'patch.crates-io.cordis-plugin-macros.path="crates/cordis-plugin-macros"'

@@ -1,0 +1,45 @@
+[package]
+name = "cordis-backend-native"
+description = "Native dynamic-library runtime backend (Stabby and C-ABI) for Cordis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+ciborium.workspace = true
+cordis-bundle.workspace = true
+cordis-core = { workspace = true, features = ["experimental-foreign"] }
+cordis-foreign.workspace = true
+cordis-loader = { workspace = true, features = ["polyglot-routing"] }
+cordis-permissions.workspace = true
+cordis-plugin-abi = { workspace = true, features = ["core-bridge"] }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+stabby = { workspace = true, features = ["libloading"] }
+thiserror.workspace = true
+tokio.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libloading.workspace = true
+object = { version = "0.36.7", default-features = false, features = ["read_core", "elf", "macho", "pe"] }
+sha2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[dev-dependencies]
+cordis-plugin-sdk = { workspace = true, features = ["host-static"] }
+stabby-interop-contract = { path = "fixtures/stabby-interop-contract", features = ["host-static"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "native_runtime_suite"
+path = "tests/native_runtime_suite/main.rs"

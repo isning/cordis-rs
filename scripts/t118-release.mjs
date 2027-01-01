@@ -9,7 +9,7 @@ export const t117V8ArchiveSha256 = '8c65c63246328268277bbc87e2a32128dd07f54c6e54
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
 const matrixPath = 'conformance/matrix.json'
 const planPath = 'docs/production/dependency-plan.json'
-const exactPath = 'crates/cordis-js-exact-prototype/artifacts/exact-conformance-matrix.json'
+const exactPath = 'crates/cordis-backend-v8/artifacts/exact-conformance-matrix.json'
 const inventoryPath = 'docs/research/cordis-rs/dsh-web-inventory.json'
 const witDirectory = 'crates/cordis-plugin-abi/wit'
 const witPaths = ['world.wit', 'event-registration.wit'].map(file => `${witDirectory}/${file}`)

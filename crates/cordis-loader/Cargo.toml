@@ -14,15 +14,13 @@ readme = "README.md"
 default = []
 internal-api = ["dep:futures", "dep:parking_lot", "dep:tokio"]
 package-catalog = ["internal-api", "dep:cordis-package", "dep:sha2"]
-embedded-bun = ["polyglot-routing", "cordis-executor/embedded-bun"]
+backend-api = ["polyglot-routing"]
 polyglot-routing = [
     "package-catalog",
     "dep:cordis-bundle",
-    "dep:cordis-executor",
+    "dep:cordis-foreign",
     "dep:cordis-permissions",
     "dep:cordis-permissions-contract",
-    "dep:cordis-plugin-abi",
-    "dep:object",
     "dep:parking_lot",
     "dep:semver",
     "dep:sha2",
@@ -30,18 +28,17 @@ polyglot-routing = [
     "dep:tokio",
     "dep:toml",
     "cordis-core/experimental-foreign",
+    "cordis-permissions-contract/fs",
 ]
 
 [dependencies]
 cordis-bundle = { workspace = true, optional = true }
 cordis-core = { workspace = true, features = ["internal-api"] }
-cordis-executor = { workspace = true, features = ["experimental-foreign"], optional = true }
+cordis-foreign = { workspace = true, optional = true }
 cordis-package = { workspace = true, optional = true }
 cordis-permissions = { workspace = true, optional = true }
 cordis-permissions-contract = { workspace = true, features = ["serde"], optional = true }
-cordis-plugin-abi = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
-object = { version = "0.36.7", default-features = false, features = ["read_core", "elf", "macho", "pe"], optional = true }
 parking_lot = { workspace = true, optional = true }
 semver = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
@@ -61,7 +58,6 @@ ciborium = { workspace = true }
 parking_lot = { workspace = true }
 tokio = { workspace = true }
 trybuild = { workspace = true }
-wat = { workspace = true }
 
 [[test]]
 name = "loader_polyglot_suite"
@@ -74,6 +70,6 @@ path = "tests/loader_catalog_suite/main.rs"
 required-features = ["package-catalog"]
 
 [[test]]
-name = "thousand_plugin_rss_gate"
-path = "tests/thousand_plugin_rss_gate.rs"
+name = "compile_fail_ui"
+path = "tests/compile_fail_ui.rs"
 required-features = ["polyglot-routing"]

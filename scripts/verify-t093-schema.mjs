@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { echoContract, lookupEvents, portableAbi, PORTABLE_SCHEMA_VERSION } from '../crates/cordis-executor/fixtures/portable/contracts.schema.mjs'
+import { echoContract, lookupEvents, portableAbi, PORTABLE_SCHEMA_VERSION } from '../crates/cordis-foreign/fixtures/portable/contracts.schema.mjs'
 
 const root = new URL('../', import.meta.url)
 const requiredValueKinds = ['record', 'variant', 'bytes']
@@ -23,11 +23,11 @@ for (const operation of ['capability-owner.borrow-reference', 'capability-refere
 }
 
 const files = [
-  'crates/cordis-executor/fixtures/portable/contracts.schema.mjs',
-  'crates/cordis-executor/fixtures/portable/generated_lookup.rs',
-  'crates/cordis-js-exact-prototype/fixtures/portable/generated-echo.mjs',
-  'crates/cordis-js-exact-prototype/fixtures/portable/generated-lookup.mjs',
-  'crates/cordis-js-exact-prototype/fixtures/portable/generated_echo.rs',
+  'crates/cordis-foreign/fixtures/portable/contracts.schema.mjs',
+  'crates/cordis-foreign/fixtures/portable/generated_lookup.rs',
+  'crates/cordis-backend-v8/fixtures/portable/generated-echo.mjs',
+  'crates/cordis-backend-v8/fixtures/portable/generated-lookup.mjs',
+  'crates/cordis-backend-v8/fixtures/portable/generated_echo.rs',
   'crates/cordis-executor/fixtures/rust-guest/src/generated_echo.rs',
   'crates/cordis-executor/fixtures/rust-guest/src/generated_lookup_event.rs',
   'crates/cordis-plugin-abi/wit/cordis-plugin.wit',

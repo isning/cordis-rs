@@ -39,8 +39,8 @@ const expected = {
   artifacts:{
     component:{path:'crates/cordis-executor/tests/fixtures/rust-guest.component.wasm',sha256:'8cc23fd02080d5f2b81ed0c30305d6783778d896dc5a9514ed036b104d297687'},
     world:{path:'crates/cordis-plugin-abi/wit/cordis-plugin.wit',sha256:'e384f25a454c83b0ea4d51248df1f36d71addc8d2de39953077ac6306626c73f'},
-    serviceBinding:{path:'crates/cordis-js-exact-prototype/fixtures/portable/generated-echo.mjs',sha256:'af2985ce527c5fa45d56bbeb253253dd2582113b9b1729d61e273b29660aeca6'},
-    eventBinding:{path:'crates/cordis-js-exact-prototype/fixtures/portable/generated-lookup.mjs',sha256:'6ddbf5086424b1eab3f5cb17a3639b1ef9d27da9dd90291a335c36c6863da9c3'},
+    serviceBinding:{path:'crates/cordis-backend-v8/fixtures/portable/generated-echo.mjs',sha256:'af2985ce527c5fa45d56bbeb253253dd2582113b9b1729d61e273b29660aeca6'},
+    eventBinding:{path:'crates/cordis-backend-v8/fixtures/portable/generated-lookup.mjs',sha256:'6ddbf5086424b1eab3f5cb17a3639b1ef9d27da9dd90291a335c36c6863da9c3'},
   },
   contracts:{
     service:contract('cordis.test','generated','echo','3857e2358d9a8b771cf95b483f10d3f9cecc8a03e09e5d4d0546cca36c5ebc52'),
@@ -56,8 +56,8 @@ const expected = {
 if (JSON.stringify(r) !== JSON.stringify(expected)) throw new Error(`T097 receipt differs\nexpected=${JSON.stringify(expected)}\nactual=${JSON.stringify(r)}`)
 NODE
 
-node crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs --check
-node crates/cordis-executor/scripts/generate-portable-event.mjs --check
+node crates/cordis-backend-v8/scripts/generate-portable-echo.mjs --check
+node crates/cordis-foreign/scripts/generate-portable-event.mjs --check
 node crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs --check
 node crates/cordis-executor/scripts/generate-portable-abi-wit.mjs --check
 if [[ "${CORDIS_T097_REBUILD_FIXTURE:-0}" == "1" ]]; then

@@ -224,11 +224,11 @@ def stage(out, root, graph, source, host, node, shell, libraries, build):
     compare(graph, inventory(dsh))
     shutil.copyfile(host, out / HOST)
     (out / HOST).chmod(0o755)
-    shutil.copytree(source / "crates/cordis-js-exact-prototype/fixtures/scenarios/t072-profile-mount",
+    shutil.copytree(source / "crates/cordis-backend-v8/fixtures/scenarios/t072-profile-mount",
                     out / "profile-mount")
     effects = out / "effect-fixtures"
     effects.mkdir()
-    scenarios = source / "crates/cordis-js-exact-prototype/fixtures/scenarios"
+    scenarios = source / "crates/cordis-backend-v8/fixtures/scenarios"
     for name in ("promise-effects.mjs", "iterator-effects.mjs"):
         shutil.copyfile(scenarios / name, effects / name)
     launcher = out / "launch"
@@ -414,7 +414,7 @@ def smoke(artifact, state):
     check(cleanup.get("pid") == child.pid, "cleanup receipt came from another Host process")
     ledger = cleanup["preDropDomainLedger"]
     schema = Path(__file__).resolve().parents[1] / (
-        "crates/cordis-js-exact-prototype/scripts/t082-terminal-ledger.json")
+        "crates/cordis-backend-v8/scripts/t082-terminal-ledger.json")
     check(isinstance(ledger, dict) and set(ledger) == set(json.loads(schema.read_bytes()))
           and all(type(count) is int and count == 0 for count in ledger.values()),
           "Host pre-drop Domain ledger did not settle")

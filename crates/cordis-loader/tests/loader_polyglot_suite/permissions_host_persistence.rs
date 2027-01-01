@@ -1,6 +1,7 @@
 //! Four-section specification tests for `HostPermissionsConfig::from_toml_file` and
 //! `HostPermissionStore` atomic `0o600` persistence, rollback, and no-follow confinement.
 
+use crate::harness;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -111,15 +112,16 @@ fn run_positive_case(case: &HostTomlAndStoreCase) -> Result<(), String> {
     Ok(())
 }
 
-#[test]
-fn positive_host_toml_and_store_persistence_table_holds() {
-    let mut failures = Vec::new();
-    for case in HOST_TOML_AND_STORE_CASES {
-        if let Err(detail) = run_positive_case(case) {
-            failures.push(format!("[{}] {detail}", case.name));
+crate::harness::cordis_test! {
+    async fn positive_host_toml_and_store_persistence_table_holds() {
+        let mut failures = Vec::new();
+        for case in HOST_TOML_AND_STORE_CASES {
+            if let Err(detail) = run_positive_case(case) {
+                failures.push(format!("[{}] {detail}", case.name));
+            }
         }
+        assert_table_clean("positive_host_toml_and_store_persistence_table", failures);
     }
-    assert_table_clean("positive_host_toml_and_store_persistence_table", failures);
 }
 
 // === 3. Boundary & Fail-Closed Table ===
@@ -268,88 +270,91 @@ fn run_fail_closed_case(case: &HostFailClosedCase) -> Result<(), String> {
     Ok(())
 }
 
-#[test]
-fn boundary_and_fail_closed_host_store_table_holds() {
-    let mut failures = Vec::new();
-    for case in HOST_FAIL_CLOSED_CASES {
-        if let Err(detail) = run_fail_closed_case(case) {
-            failures.push(format!("[{}] {detail}", case.name));
+crate::harness::cordis_test! {
+    async fn boundary_and_fail_closed_host_store_table_holds() {
+        let mut failures = Vec::new();
+        for case in HOST_FAIL_CLOSED_CASES {
+            if let Err(detail) = run_fail_closed_case(case) {
+                failures.push(format!("[{}] {detail}", case.name));
+            }
         }
+        assert_table_clean("boundary_and_fail_closed_host_store_table", failures);
     }
-    assert_table_clean("boundary_and_fail_closed_host_store_table", failures);
 }
 
 // === 4. Concurrency Probe ===
 
-#[test]
-fn concurrent_lockfile_readers_observe_only_valid_atomic_snapshots() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let lock_path = Arc::new(tmp.path().join("cordis.permissions.lock.json"));
-    let mut writer_store =
-        HostPermissionStore::open(&*lock_path, HostPermissionsConfig::default()).expect("open");
-    writer_store
-        .approve_and_persist(
-            "org.example.snap",
-            Some(
-                "sha256:3333333333333333333333333333333333333333333333333333333333333333"
-                    .parse()
-                    .expect("digest"),
-            ),
-            &sample_entitlements(),
-        )
-        .expect("initial approve");
-
-    let reader_path = Arc::clone(&lock_path);
-    let reader = thread::spawn(move || {
-        for _ in 0..32 {
-            let opened = HostPermissionStore::open(&*reader_path, HostPermissionsConfig::default())
-                .expect("atomic snapshot must always parse cleanly");
-            assert!(opened.lockfile().plugins.contains_key("org.example.snap"));
-        }
-    });
-
-    for idx in 0..16u8 {
-        let digest = format!("sha256:{:064x}", u64::from(idx) + 1)
-            .parse()
-            .expect("digest");
+crate::harness::cordis_test! {
+    async fn concurrent_lockfile_readers_observe_only_valid_atomic_snapshots() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lock_path = Arc::new(tmp.path().join("cordis.permissions.lock.json"));
+        let mut writer_store =
+            HostPermissionStore::open(&*lock_path, HostPermissionsConfig::default()).expect("open");
         writer_store
-            .approve_and_persist("org.example.snap", Some(digest), &sample_entitlements())
-            .expect("atomic overwrite");
+            .approve_and_persist(
+                "org.example.snap",
+                Some(
+                    "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+                        .parse()
+                        .expect("digest"),
+                ),
+                &sample_entitlements(),
+            )
+            .expect("initial approve");
+
+        let reader_path = Arc::clone(&lock_path);
+        let reader = thread::spawn(move || {
+            for _ in 0..32 {
+                let opened = HostPermissionStore::open(&*reader_path, HostPermissionsConfig::default())
+                    .expect("atomic snapshot must always parse cleanly");
+                assert!(opened.lockfile().plugins.contains_key("org.example.snap"));
+            }
+        });
+
+        for idx in 0..16u8 {
+            let digest = format!("sha256:{:064x}", u64::from(idx) + 1)
+                .parse()
+                .expect("digest");
+            writer_store
+                .approve_and_persist("org.example.snap", Some(digest), &sample_entitlements())
+                .expect("atomic overwrite");
+        }
+        reader.join().expect("reader join");
     }
-    reader.join().expect("reader join");
 }
 
-#[test]
-fn unsealed_to_unsealed_and_unsealed_to_sealed_allowed_but_sealed_to_unsealed_rejected() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let lock_path = tmp.path().join("permissions.lock");
-    let mut store =
-        HostPermissionStore::open(&lock_path, HostPermissionsConfig::default()).expect("open");
-    let ent = sample_entitlements();
-    let sealed = Some(cordis_bundle::sha256_of(b"sealed-artifact"));
+crate::harness::cordis_test! {
+    async fn unsealed_to_unsealed_and_unsealed_to_sealed_allowed_but_sealed_to_unsealed_rejected() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lock_path = tmp.path().join("permissions.lock");
+        let mut store =
+            HostPermissionStore::open(&lock_path, HostPermissionsConfig::default()).expect("open");
+        let ent = sample_entitlements();
+        let sealed = Some(cordis_bundle::sha256_of(b"sealed-artifact"));
 
-    // None -> None succeeds.
-    store
-        .approve_and_persist("org.example.dev", None, &ent)
-        .expect("approve unsealed");
-    store
-        .evaluate_hot_reload_upgrade("org.example.dev", None, &ent, None)
-        .expect("unsealed -> unsealed reload");
+        // None -> None succeeds.
+        store
+            .approve_and_persist("org.example.dev", None, &ent)
+            .expect("approve unsealed");
+        store
+            .evaluate_hot_reload_upgrade("org.example.dev", None, &ent, None)
+            .expect("unsealed -> unsealed reload");
 
-    // None -> Some(d) succeeds.
-    store
-        .evaluate_hot_reload_upgrade("org.example.dev", sealed, &ent, None)
-        .expect("unsealed -> sealed upgrade");
+        // None -> Some(d) succeeds.
+        store
+            .evaluate_hot_reload_upgrade("org.example.dev", sealed, &ent, None)
+            .expect("unsealed -> sealed upgrade");
 
-    // Persist sealed digest; subsequent Some(d) -> None MUST fail closed.
-    store
-        .approve_and_persist("org.example.dev", sealed, &ent)
-        .expect("approve sealed");
-    let err = store
-        .evaluate_hot_reload_upgrade("org.example.dev", None, &ent, None)
-        .expect_err("sealed -> unsealed downgrade must be rejected");
-    assert!(
-        err.to_string().contains("unsealed downgrade"),
-        "unexpected error: {err}"
-    );
+        // Persist sealed digest; subsequent Some(d) -> None MUST fail closed.
+        store
+            .approve_and_persist("org.example.dev", sealed, &ent)
+            .expect("approve sealed");
+        let err = store
+            .evaluate_hot_reload_upgrade("org.example.dev", None, &ent, None)
+            .expect_err("sealed -> unsealed downgrade must be rejected");
+        assert!(
+            err.to_string().contains("unsealed downgrade"),
+            "unexpected error: {err}"
+        );
+    }
 }

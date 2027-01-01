@@ -42,7 +42,7 @@ done
 
 harness_stream_body=$(sed -n \
   '/^async fn run_harness_stream_shutdown/,/^#\[tokio::test/p' \
-  crates/cordis-executor/tests/wasm_runtime_suite/wasm_sdk_dual_build.rs)
+  crates/cordis-conformance/tests/cross_backend_suite/wasm_sdk_dual_build.rs)
 grep -Fq 'wait_for_portable_stream_waiters(1, 0)' <<<"$harness_stream_body"
 if grep -Fq 'tokio::task::yield_now' <<<"$harness_stream_body" \
   || grep -Fq 'while snapshot' <<<"$harness_stream_body"; then

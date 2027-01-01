@@ -3,19 +3,25 @@ resolver = "3"
 members = [
     "crates/cordis",
     "crates/cordis-core",
-    "crates/cordis-executor",
-    "crates/cordis-wit-bindings",
-    "crates/cordis-plugin-abi",
-    "crates/cordis-plugin-macros",
-    "crates/cordis-plugin-sdk",
+    "crates/cordis-timer",
     "crates/cordis-permissions-contract",
     "crates/cordis-permissions",
     "crates/cordis-bundle",
-    "crates/cordis-cli",
-    "crates/cordis-timer",
-    "crates/cordis-loader",
     "crates/cordis-package",
-    "crates/cordis-js-exact-prototype",
+    "crates/cordis-plugin-abi",
+    "crates/cordis-plugin-macros",
+    "crates/cordis-plugin-sdk",
+    "crates/cordis-foreign",
+    "crates/cordis-js-wire",
+    "crates/cordis-loader",
+    "crates/cordis-cli",
+    "crates/cordis-wit-bindings",
+    "crates/cordis-backend-native",
+    "crates/cordis-backend-wasm",
+    "crates/cordis-backend-bun",
+    "crates/cordis-backend-v8",
+    "crates/cordis-dsh-host",
+    "crates/cordis-conformance",
     "examples/common",
     "examples/hello_plugin",
     "examples/gateway",
@@ -35,6 +41,8 @@ default-members = [
     "crates/cordis-plugin-abi",
     "crates/cordis-plugin-macros",
     "crates/cordis-plugin-sdk",
+    "crates/cordis-foreign",
+    "crates/cordis-js-wire",
     "crates/cordis-loader",
     "crates/cordis-cli",
     "examples/common",
@@ -55,8 +63,15 @@ repository = "https://github.com/dshbox/cordis-rs"
 
 [workspace.dependencies]
 cordis-core = { path = "crates/cordis-core", version = "0.6.1" }
-cordis-executor = { path = "crates/cordis-executor", version = "0.6.1" }
+cordis-foreign = { path = "crates/cordis-foreign", version = "0.6.1" }
+cordis-js-wire = { path = "crates/cordis-js-wire", version = "0.6.1" }
 cordis-wit-bindings = { path = "crates/cordis-wit-bindings", version = "0.6.1" }
+cordis-backend-native = { path = "crates/cordis-backend-native", version = "0.6.1" }
+cordis-backend-wasm = { path = "crates/cordis-backend-wasm", version = "0.6.1" }
+cordis-backend-bun = { path = "crates/cordis-backend-bun", version = "0.6.1" }
+cordis-backend-v8 = { path = "crates/cordis-backend-v8", version = "0.6.1" }
+cordis-dsh-host = { path = "crates/cordis-dsh-host", version = "0.6.1" }
+cordis-conformance = { path = "crates/cordis-conformance", version = "0.6.1" }
 cordis-plugin-sdk = { path = "crates/cordis-plugin-sdk", version = "0.6.1" }
 cordis-plugin-abi = { path = "crates/cordis-plugin-abi", version = "0.6.1" }
 cordis-plugin-macros = { path = "crates/cordis-plugin-macros", version = "0.6.1" }
@@ -82,7 +97,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ciborium = "0.2"
 rkyv = { version = "0.8", features = ["bytecheck"] }
-stabby = { version = "72", features = ["libloading"] }
+stabby = "72"
 libloading = "0.8"
 wat = "1"
 proc-macro2 = "1"

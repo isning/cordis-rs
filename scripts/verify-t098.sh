@@ -31,16 +31,16 @@ const lines = fs.readFileSync(process.argv[2], 'utf8').split(/\r?\n/)
 if (lines.length !== 1) throw new Error('T098 requires exactly one receipt')
 const receipt = JSON.parse(lines[0].slice(prefix.length))
 const identity = path => ({path,sha256:crypto.createHash('sha256').update(fs.readFileSync(path)).digest('hex')})
-const schema = 'crates/cordis-executor/fixtures/portable/contracts.schema.mjs'
-const echoGenerator = 'crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs'
+const schema = 'crates/cordis-foreign/fixtures/portable/contracts.schema.mjs'
+const echoGenerator = 'crates/cordis-backend-v8/scripts/generate-portable-echo.mjs'
 const witGenerator = 'crates/cordis-executor/scripts/generate-portable-abi-wit.mjs'
 const wasmGenerator = 'crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs'
-const eventGenerator = 'crates/cordis-executor/scripts/generate-portable-event.mjs'
+const eventGenerator = 'crates/cordis-foreign/scripts/generate-portable-event.mjs'
 const wit = 'crates/cordis-plugin-abi/wit/cordis-plugin.wit'
-const echoContract = 'crates/cordis-js-exact-prototype/fixtures/portable/echo.contract.json'
-const lookupContract = 'crates/cordis-executor/fixtures/portable/lookup.event.json'
-const rustBinding = 'crates/cordis-js-exact-prototype/fixtures/portable/generated_echo.rs'
-const v8Binding = 'crates/cordis-js-exact-prototype/fixtures/portable/generated-echo.mjs'
+const echoContract = 'crates/cordis-backend-v8/fixtures/portable/echo.contract.json'
+const lookupContract = 'crates/cordis-foreign/fixtures/portable/lookup.event.json'
+const rustBinding = 'crates/cordis-backend-v8/fixtures/portable/generated_echo.rs'
+const v8Binding = 'crates/cordis-backend-v8/fixtures/portable/generated-echo.mjs'
 const component = 'crates/cordis-executor/tests/fixtures/rust-guest.component.wasm'
 const guestInputs = [
   'crates/cordis-executor/fixtures/rust-guest/Cargo.lock',
@@ -73,7 +73,7 @@ cargo test --locked -p cordis-core --features 'internal-api experimental-foreign
 cargo test --locked -p cordis-executor --features experimental-foreign \
   --test portable_capability_native caller_cancel_and_provider_teardown_have_one_terminal_winner -- --exact
 
-node crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs --check
+node crates/cordis-backend-v8/scripts/generate-portable-echo.mjs --check
 node crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs --check
 node crates/cordis-executor/scripts/generate-portable-abi-wit.mjs --check
 expected_guest_sources=$'crates/cordis-executor/fixtures/rust-guest/src/generated_echo.rs\ncrates/cordis-executor/fixtures/rust-guest/src/generated_lookup_event.rs\ncrates/cordis-executor/fixtures/rust-guest/src/lib.rs'

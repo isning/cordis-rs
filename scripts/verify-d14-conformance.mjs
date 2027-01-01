@@ -60,7 +60,7 @@ export async function verifyD14(selected = phases, record = () => {}) {
         case 'coordinates': {
           const read = async path => JSON.parse(await readFile(join(root, path), 'utf8'))
           await verifyVersionCoordinates(root, await read('conformance/profiles.json'),
-            await read('crates/cordis-js-exact-prototype/artifacts/exact-conformance-matrix.json'))
+            await read('crates/cordis-backend-v8/artifacts/exact-conformance-matrix.json'))
           break
         }
         case 'native-msrv':

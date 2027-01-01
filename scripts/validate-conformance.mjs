@@ -44,7 +44,7 @@ const expectedAuthorityPaths = [
   'conformance/requirements.json', 'conformance/profiles.json', 'conformance/platforms.json',
   'conformance/exclusions.json', 'conformance/owner-tests.json', 'conformance/negative-cases.json',
   'conformance/performance.json', 'conformance/semantic-cases.json',
-  'crates/cordis-js-exact-prototype/artifacts/exact-conformance-matrix.json',
+  'crates/cordis-backend-v8/artifacts/exact-conformance-matrix.json',
 ]
 const authorityDigests = new Map()
 const [matrix, requirements, profiles, platforms, exclusions, owners, negative, performance, semantic, exact] =
@@ -177,12 +177,12 @@ if (mode === 'release') {
     }
     const { env } = await canonicalCompiler(root)
     for (const stage of ['source', 'exact']) {
-      execFileSync('bash', ['crates/cordis-js-exact-prototype/verify.sh', stage], {
+      execFileSync('bash', ['crates/cordis-backend-v8/verify.sh', stage], {
         cwd: root, stdio: 'inherit', env: { ...env, R5_ROOT: evidenceRoot },
       })
     }
     assertEvidenceTree(root, sourceTree)
-    const fresh = await read('target/cordis-js-exact-prototype/verify/exact-conformance-matrix.json')
+    const fresh = await read('target/cordis-backend-v8/verify/exact-conformance-matrix.json')
     const applicable = matrixRows.filter(({ applicability }) => applicability === 'applicable')
     const freshIds = fresh.rows.filter(({ profile }) => profile.included).map(({ id }) => id).sort()
     if (JSON.stringify(freshIds) !== JSON.stringify(applicable.map(({ sourceRowId }) => sourceRowId).sort())) {
@@ -192,7 +192,7 @@ if (mode === 'release') {
     verified.add('requirement/D08/js')
     record([...applicable.map(row => row.id), 'requirement/D08/js'],
       ['exact-evidence-receipt.json', 'exact-conformance-matrix.json']
-        .map(file => join('target/cordis-js-exact-prototype/verify', file)))
+        .map(file => join('target/cordis-backend-v8/verify', file)))
   }
   if (suites.length) {
     for (const caseId of await verifyExactCases(root, semantic, suites, record)) verified.add(caseId)

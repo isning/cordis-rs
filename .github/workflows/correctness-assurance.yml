@@ -15,7 +15,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  CORDIS_LANE1_FEATURES: "cordis-permissions-contract/fs,cordis-bundle/http-fetch,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-executor/experimental-foreign,cordis-loader/polyglot-routing,cordis-js-exact-prototype/dsh-host,cordis-js-exact-prototype/test-support"
+  CORDIS_LANE1_FEATURES: "cordis-permissions-contract/fs,cordis-bundle/http-fetch,cordis-cli/http-fetch,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim,cordis-loader/polyglot-routing,cordis-backend-v8/node-compat,cordis-backend-v8/test-support,cordis-dsh-host/v8,cordis-dsh-host/bun-catalog"
 
 jobs:
   deeper-loom:
@@ -92,11 +92,10 @@ jobs:
           cargo llvm-cov report --branch --html \
             --output-dir target/correctness-assurance/html
           cargo llvm-cov clean --workspace
-          cargo llvm-cov --no-report --locked -p cordis-js-exact-prototype \
-            --no-default-features --features "bun-catalog,test-support" \
+          cargo llvm-cov --no-report --locked -p cordis-dsh-host \
+            --no-default-features --features "bun-catalog" \
             2>&1 | tee target/correctness-assurance/coverage-lane3.log
-          cargo llvm-cov --no-report --locked -p cordis-executor \
-            --features embedded-bun --lib \
+          cargo llvm-cov --no-report --locked -p cordis-backend-bun \
             2>&1 | tee -a target/correctness-assurance/coverage-lane3.log
           cargo llvm-cov report --branch --lcov \
             --output-path target/correctness-assurance/lane3.lcov

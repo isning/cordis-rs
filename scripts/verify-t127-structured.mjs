@@ -5,10 +5,10 @@ import { readFileSync } from 'node:fs'
 const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8')
 const sources = {
   core: read('crates/cordis-core/src/events/types.rs'),
-  foreign: read('crates/cordis-executor/src/foreign.rs'),
-  v8Host: read('crates/cordis-js-exact-prototype/src/host.js'),
-  v8Bridge: read('crates/cordis-js-exact-prototype/src/v8_host.rs') + read('crates/cordis-js-exact-prototype/src/portable_ops/event.rs'),
-  wasmBridge: read('crates/cordis-executor/src/wasm_executor.rs') + read('crates/cordis-executor/src/wasm_executor.rs'),
+  foreign: read('crates/cordis-foreign/src/foreign.rs'),
+  v8Host: read('crates/cordis-backend-v8/src/host.js'),
+  v8Bridge: read('crates/cordis-backend-v8/src/v8_host.rs') + read('crates/cordis-backend-v8/src/portable_ops/event.rs'),
+  wasmBridge: read('crates/cordis-backend-wasm/src/wasm_executor.rs') + read('crates/cordis-backend-wasm/src/wasm_executor.rs'),
   guest: read('crates/cordis-executor/fixtures/rust-guest/src/lib.rs'),
   matrix: read('crates/cordis-loader/tests/loader_polyglot_suite/polyglot_conformance_matrix.rs'),
 }

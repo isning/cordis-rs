@@ -28,20 +28,20 @@ cargo test --locked -p cordis-executor --features experimental-foreign \
   -- --exact --nocapture 2>&1 | tee "$receipt_log"
 node scripts/verify-t100-receipt.mjs "$receipt_log"
 
-node crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs --check
+node crates/cordis-backend-v8/scripts/generate-portable-echo.mjs --check
 node crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs --check
 node crates/cordis-executor/scripts/generate-portable-abi-wit.mjs --check
 CORDIS_COMPONENT_OUT="$component_out" \
   bash scripts/build-component-fixtures.sh rust --verify
 sha256sum -c - <<'HASHES'
-092d386dfd04baa3f2edd95ed9f1301d39aef0d7b86255be5c4210795883a444  crates/cordis-executor/fixtures/portable/contracts.schema.mjs
-c30fee12a94739d58589dadd3d1f98483de5efb646d9c5893b2d5128bade9ff7  crates/cordis-js-exact-prototype/fixtures/portable/generated_echo.rs
-af2985ce527c5fa45d56bbeb253253dd2582113b9b1729d61e273b29660aeca6  crates/cordis-js-exact-prototype/fixtures/portable/generated-echo.mjs
+092d386dfd04baa3f2edd95ed9f1301d39aef0d7b86255be5c4210795883a444  crates/cordis-foreign/fixtures/portable/contracts.schema.mjs
+c30fee12a94739d58589dadd3d1f98483de5efb646d9c5893b2d5128bade9ff7  crates/cordis-backend-v8/fixtures/portable/generated_echo.rs
+af2985ce527c5fa45d56bbeb253253dd2582113b9b1729d61e273b29660aeca6  crates/cordis-backend-v8/fixtures/portable/generated-echo.mjs
 e384f25a454c83b0ea4d51248df1f36d71addc8d2de39953077ac6306626c73f  crates/cordis-plugin-abi/wit/cordis-plugin.wit
 8cc23fd02080d5f2b81ed0c30305d6783778d896dc5a9514ed036b104d297687  crates/cordis-executor/tests/fixtures/rust-guest.component.wasm
 HASHES
 grep -Fq 'portable_service_contract_mismatch' \
-  crates/cordis-js-exact-prototype/src/actor/guest_config.rs
+  crates/cordis-backend-v8/src/actor/guest_config.rs
 grep -Fq 'command == "portable-consume-mismatch"' \
   crates/cordis-executor/fixtures/rust-guest/src/lib.rs
 node <<'NODE'
@@ -62,7 +62,7 @@ if (!native.includes('try_native::<WrongEcho>()') || native.includes('.invoke(')
   throw new Error('native mismatch must remain lookup-only before value work')
 }
 const v8 = slice(
-  'crates/cordis-js-exact-prototype/src/actor/portable_guest.rs',
+  'crates/cordis-backend-v8/src/actor/portable_guest.rs',
   'let mismatch_source = mismatch.then',
   'let source = mismatch_source.unwrap_or_else',
 )

@@ -2,12 +2,12 @@
 
 import { readFileSync } from 'node:fs'
 
-const source = readFileSync(new URL('../crates/cordis-executor/tests/wasm_runtime_suite/wasm_sdk_dual_build.rs', import.meta.url), 'utf8')
-const actor = readFileSync(new URL('../crates/cordis-js-exact-prototype/src/actor/portable_guest.rs', import.meta.url), 'utf8')
-const v8Test = readFileSync(new URL('../crates/cordis-js-exact-prototype/tests/portable_capability_v8.rs', import.meta.url), 'utf8')
+const source = readFileSync(new URL('../crates/cordis-conformance/tests/cross_backend_suite/wasm_sdk_dual_build.rs', import.meta.url), 'utf8')
+const actor = readFileSync(new URL('../crates/cordis-backend-v8/src/actor/portable_guest.rs', import.meta.url), 'utf8')
+const v8Test = readFileSync(new URL('../crates/cordis-backend-v8/tests/v8_core_suite/portable_capability_v8.rs', import.meta.url), 'utf8')
 const core = readFileSync(new URL('../crates/cordis-core/src/capability/tests.rs', import.meta.url), 'utf8')
 const wasmGuest = readFileSync(new URL('../crates/cordis-executor/fixtures/rust-guest/src/lib.rs', import.meta.url), 'utf8')
-const schema = JSON.parse(readFileSync(new URL('../crates/cordis-js-exact-prototype/fixtures/portable/echo.contract.json', import.meta.url)))
+const schema = JSON.parse(readFileSync(new URL('../crates/cordis-backend-v8/fixtures/portable/echo.contract.json', import.meta.url)))
 const required = [
   'exercise_generated_wasm_stream',
   'generated_capability_adapters_complete_all_nine_provider_consumer_cells',

@@ -30,7 +30,7 @@ artifacts=()
 
 if [[ "$stage" == all || "$stage" == rust ]]; then
   node "$crate/scripts/generate-portable-echo-wasm.mjs" --check
-  node "$repo_root/crates/cordis-executor/scripts/generate-portable-event.mjs" --check
+  node "$repo_root/crates/cordis-foreign/scripts/generate-portable-event.mjs" --check
   nix shell "$nixpkgs_ref#rustc" "$nixpkgs_ref#cargo" "$nixpkgs_ref#lld" -c env \
     -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS CARGO_HOME="$cargo_home" cargo build \
       --manifest-path "$crate/fixtures/rust-guest/Cargo.toml" \

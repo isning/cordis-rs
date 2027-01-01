@@ -624,6 +624,74 @@ impl LoadPlan {
         handoff.finish()
     }
 
+
+    /// Asynchronously pre-resolves every non-disabled entry via
+    /// [`crate::routing::UnifiedArtifactResolver::resolve_with_backends`] and executes
+    /// [`Self::load_managed`] without blocking a worker thread.
+    #[cfg(feature = "polyglot-routing")]
+    pub async fn load_managed_with_backends(
+        &self,
+        ctx: &cordis_core::Context,
+        resolver: &crate::routing::UnifiedArtifactResolver,
+    ) -> crate::ManagedLoad {
+        let pre = self.pre_resolve_with_backends(resolver).await;
+        self.load_managed(ctx, &pre).await
+    }
+
+    /// Asynchronously pre-resolves every non-disabled entry via
+    /// [`crate::routing::UnifiedArtifactResolver::resolve_with_backends`] and executes
+    /// [`Self::load`] without blocking a worker thread.
+    #[cfg(feature = "polyglot-routing")]
+    pub async fn load_with_backends(
+        &self,
+        ctx: &cordis_core::Context,
+        resolver: &crate::routing::UnifiedArtifactResolver,
+    ) -> crate::outcome::LoadOutcome {
+        let pre = self.pre_resolve_with_backends(resolver).await;
+        self.load(ctx, &pre).await
+    }
+
+    #[cfg(feature = "polyglot-routing")]
+    async fn pre_resolve_with_backends(
+        &self,
+        resolver: &crate::routing::UnifiedArtifactResolver,
+    ) -> PreResolvedBackendMap {
+        let mut results: HashMap<
+            String,
+            Result<Option<cordis_core::PreparedPlugin>, String>,
+        > = HashMap::new();
+        let mut disabled_by_entry = HashMap::<EntryId, EntryId>::new();
+        for index in self.execution_order() {
+            let node = &self.inner.nodes[index];
+            let inherited_disabled = node
+                .parent
+                .as_ref()
+                .and_then(|parent| disabled_by_entry.get(parent))
+                .cloned();
+            if let Some(disabled_ancestor) = inherited_disabled {
+                disabled_by_entry.insert(node.id.clone(), disabled_ancestor);
+                continue;
+            }
+            if let PlanEntry::Plugin(entry) = &node.entry {
+                if entry.disabled {
+                    disabled_by_entry.insert(node.id.clone(), node.id.clone());
+                    continue;
+                }
+                let req = crate::resolver::PluginRequest::from_entry(entry);
+                let key = req.resolve_key().to_owned();
+                let res = resolver
+                    .resolve_with_backends(req)
+                    .await
+                    .map_err(|err| err.to_string());
+                results.insert(key, res);
+            }
+        }
+        PreResolvedBackendMap {
+            results: parking_lot::Mutex::new(results),
+        }
+    }
+
+
     /// Execute this frozen plan partially and return one semantic outcome per entry.
     ///
     /// Traversal is deterministic depth-first plan order: every parent precedes
@@ -848,5 +916,33 @@ mod tests {
         let cloned = plan.clone();
         assert!(cloned.inner.nodes.iter().any(|node| node.id == root));
         assert!(cloned.inner.nodes.iter().any(|node| node.id == child));
+    }
+}
+
+#[cfg(feature = "polyglot-routing")]
+struct PreResolvedBackendMap {
+    results: parking_lot::Mutex<
+        HashMap<String, Result<Option<cordis_core::PreparedPlugin>, String>>,
+    >,
+}
+
+#[cfg(feature = "polyglot-routing")]
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{0}")]
+struct PreResolvedBackendError(String);
+
+#[cfg(feature = "polyglot-routing")]
+impl crate::resolver::PluginResolver for PreResolvedBackendMap {
+    type Error = PreResolvedBackendError;
+
+    fn resolve(
+        &self,
+        request: crate::resolver::PluginRequest<'_>,
+    ) -> Result<Option<cordis_core::PreparedPlugin>, Self::Error> {
+        match self.results.lock().remove(request.resolve_key()) {
+            Some(Ok(opt)) => Ok(opt),
+            Some(Err(msg)) => Err(PreResolvedBackendError(msg)),
+            None => Ok(None),
+        }
     }
 }

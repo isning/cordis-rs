@@ -27,14 +27,14 @@ const protocolFacts = {
 }
 const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex')
 const fileIdentity = path => ({path,sha256:hash(path)})
-const schema = 'crates/cordis-executor/fixtures/portable/contracts.schema.mjs'
-const echoGenerator = 'crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs'
+const schema = 'crates/cordis-foreign/fixtures/portable/contracts.schema.mjs'
+const echoGenerator = 'crates/cordis-backend-v8/scripts/generate-portable-echo.mjs'
 const witGenerator = 'crates/cordis-executor/scripts/generate-portable-abi-wit.mjs'
 const wasmGenerator = 'crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs'
-const eventGenerator = 'crates/cordis-executor/scripts/generate-portable-event.mjs'
+const eventGenerator = 'crates/cordis-foreign/scripts/generate-portable-event.mjs'
 const wit = 'crates/cordis-plugin-abi/wit/cordis-plugin.wit'
-const echoContract = 'crates/cordis-js-exact-prototype/fixtures/portable/echo.contract.json'
-const lookupContract = 'crates/cordis-executor/fixtures/portable/lookup.event.json'
+const echoContract = 'crates/cordis-backend-v8/fixtures/portable/echo.contract.json'
+const lookupContract = 'crates/cordis-foreign/fixtures/portable/lookup.event.json'
 const rustGuestInputs = [
   'crates/cordis-executor/fixtures/rust-guest/Cargo.lock',
   'crates/cordis-executor/fixtures/rust-guest/Cargo.toml',
@@ -42,12 +42,12 @@ const rustGuestInputs = [
   'crates/cordis-executor/fixtures/rust-guest/src/generated_lookup_event.rs',
   'crates/cordis-executor/fixtures/rust-guest/src/lib.rs',
 ]
-const rustBinding = 'crates/cordis-js-exact-prototype/fixtures/portable/generated_echo.rs'
-const v8Binding = 'crates/cordis-js-exact-prototype/fixtures/portable/generated-echo.mjs'
+const rustBinding = 'crates/cordis-backend-v8/fixtures/portable/generated_echo.rs'
+const v8Binding = 'crates/cordis-backend-v8/fixtures/portable/generated-echo.mjs'
 const component = 'crates/cordis-executor/tests/fixtures/rust-guest.component.wasm'
 const receipt = {
   ticket:'T098',authority:'core-capability-occurrences',
-  contract:{path:'crates/cordis-js-exact-prototype/fixtures/portable/echo.contract.json',sha256:hash('crates/cordis-js-exact-prototype/fixtures/portable/echo.contract.json')},
+  contract:{path:'crates/cordis-backend-v8/fixtures/portable/echo.contract.json',sha256:hash('crates/cordis-backend-v8/fixtures/portable/echo.contract.json')},
   bindings:{
     rust:{...fileIdentity(rustBinding),generator:`node ${echoGenerator} --check`,sourceChain:[schema,echoGenerator,rustBinding].map(fileIdentity)},
     v8:{...fileIdentity(v8Binding),generator:`node ${echoGenerator} --check`,sourceChain:[schema,echoGenerator,v8Binding].map(fileIdentity)},

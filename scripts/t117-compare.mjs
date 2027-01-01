@@ -1,4 +1,4 @@
-import { ledgerNames } from '../crates/cordis-js-exact-prototype/scripts/t082-terminal-ledger.mjs'
+import { ledgerNames } from '../crates/cordis-backend-v8/scripts/t082-terminal-ledger.mjs'
 import { compareLiveInventory } from './t117-compare-live-inventory.mjs'
 import { strict as assert } from 'node:assert'
 import { execFileSync } from 'node:child_process'

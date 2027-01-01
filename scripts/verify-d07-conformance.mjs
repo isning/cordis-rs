@@ -5,18 +5,18 @@ import { createReadStream } from 'node:fs'
 import { mkdir, mkdtemp, open, readFile, realpath, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { ledgerNames } from '../crates/cordis-js-exact-prototype/scripts/t082-terminal-ledger.mjs'
+import { ledgerNames } from '../crates/cordis-backend-v8/scripts/t082-terminal-ledger.mjs'
 import { assertAuditedCases, assertEvidenceTree } from './conformance-authority.mjs'
 import { canonicalCompiler, sha256 } from './p4-conformance-evidence.mjs'
 
 export const d07Owner = 'mixed-package-plan'
-export const d07Path = 'crates/cordis-js-exact-prototype/src/d07.rs'
+export const d07Path = 'crates/cordis-dsh-host/src/d07.rs'
 const verifier = 'scripts/verify-d07-conformance.mjs'
-const testName = 'v8_host::d07::mixed_pinned_plan'
+const testName = 'd07::mixed_pinned_plan'
 const pin = 'fcc0ad462172522aaf5c93a7b2e01f6b9f0b0159'
 const inventoryPath = 'docs/research/cordis-rs/dsh-web-inventory.json'
 const packageGraphPin = '49e657501ee5848265cf2a156171ec3fcc1cb30f86b111a9534fca9e7b54daaa'
-const hostPath = 'crates/cordis-js-exact-prototype/src/host.js'
+const hostPath = 'crates/cordis-backend-v8/src/host.js'
 const statePin = '5e273bd6b4840976464a626325578de9ba138928e7feb2f5733827cb68252c26'
 const restartRow = 'ui-brand-official'
 const nativeRow = 'd07-native'
@@ -65,7 +65,7 @@ export function validateD07Trace(trace, inventory) {
     [id, state, [...missingServices].sort()])), statePin, 'per-entry runtime state drift')
   const [native, ...js] = trace.rows
   assert.deepEqual(native.identity, {
-    package: 'cordis-js-exact-prototype',
+    package: 'cordis-dsh-host',
     entrypoint: 'd07::Native',
   })
   assert.equal(native.instance, null)
@@ -123,8 +123,7 @@ export async function verifyD07Cases(root, semantic, record = () => {}) {
   const directory = await mkdtemp(join(output, 'd07-'))
   const tracePath = join(directory, 'trace.json')
   const log = await open(join(directory, 'run.log'), 'wx')
-  const args = ['test', '--locked', '-p', 'cordis-js-exact-prototype', '--features',
-    'dsh-host', '--lib', '--', '--ignored', '--exact', testName, '--nocapture']
+  const args = ['test', '--locked', '-p', 'cordis-dsh-host', '--lib', '--', '--exact', testName, '--nocapture']
   try {
     await log.write(version)
     const result = spawnSync(cargo, args, {
@@ -139,7 +138,7 @@ export async function verifyD07Cases(root, semantic, record = () => {}) {
   }
   const logBytes = await readFile(join(directory, 'run.log'))
   const logText = logBytes.toString()
-  assert.equal([...logText.matchAll(/^test v8_host::d07::mixed_pinned_plan \.\.\. ok$/gm)].length, 1,
+  assert.equal([...logText.matchAll(/^test d07::mixed_pinned_plan \.\.\. ok$/gm)].length, 1,
     'D07 log lacks a unique mixed-plan test pass')
   assert.equal([...logText.matchAll(/^test result: ok\. 1 passed; 0 failed;/gm)].length, 1,
     'D07 log lacks a unique single-test result')

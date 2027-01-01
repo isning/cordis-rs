@@ -40,7 +40,7 @@ verify_fixtures() {
 verify_tests() {
   cd "$repo_root"
   node crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs --check || return $?
-  node crates/cordis-executor/scripts/generate-portable-event.mjs --check || return $?
+  node crates/cordis-foreign/scripts/generate-portable-event.mjs --check || return $?
   cargo test --locked -p cordis-executor --features experimental-foreign \
     --test component_loader \
     --test shared_engine_store \

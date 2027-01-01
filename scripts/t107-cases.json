@@ -191,7 +191,7 @@
   {
     "package": "cordis-js-exact-prototype",
     "target": "v8_actor_lifecycle",
-    "source": "crates/cordis-js-exact-prototype/tests/v8_actor_lifecycle.rs",
+    "source": "crates/cordis-backend-v8/tests/v8_core_suite/v8_actor_lifecycle.rs",
     "tests": [
       "unchanged_fixture_runs_on_the_actor_and_closes_with_its_fiber",
       "restart_replaces_the_instance_and_stales_every_old_generation_handle",
@@ -214,7 +214,7 @@
   {
     "package": "cordis-js-exact-prototype",
     "target": "v8_domain_lease",
-    "source": "crates/cordis-js-exact-prototype/tests/v8_domain_lease.rs",
+    "source": "crates/cordis-backend-v8/tests/v8_core_suite/v8_domain_lease.rs",
     "tests": [
       "two_real_fibers_share_identity_and_only_the_last_lease_closes_the_domain",
       "restart_uses_a_fresh_generation_lease_without_replacing_module_identity",
@@ -225,7 +225,7 @@
   {
     "package": "cordis-js-exact-prototype",
     "target": "nested_mutation_differential",
-    "source": "crates/cordis-js-exact-prototype/tests/nested_mutation_differential.rs",
+    "source": "crates/cordis-backend-v8/tests/v8_core_suite/nested_mutation_differential.rs",
     "tests": [
       "nested_dispatch_and_listener_mutation_match_official_across_event_modes",
       "mutation_failure_closes_the_instance_and_a_fresh_generation_recovers"
@@ -234,7 +234,7 @@
   {
     "package": "cordis-js-exact-prototype",
     "target": "listener_routing_differential",
-    "source": "crates/cordis-js-exact-prototype/tests/listener_routing_differential.rs",
+    "source": "crates/cordis-backend-v8/tests/v8_core_suite/listener_routing_differential.rs",
     "tests": [
       "on_once_prepend_and_routing_match_official_and_close_every_resource",
       "throwing_once_listener_fails_activation_at_the_guest_phase_without_poisoning_v8"
@@ -243,7 +243,7 @@
   {
     "package": "cordis-js-exact-prototype",
     "target": "bail_waterfall_differential",
-    "source": "crates/cordis-js-exact-prototype/tests/bail_waterfall_differential.rs",
+    "source": "crates/cordis-backend-v8/tests/v8_core_suite/bail_waterfall_differential.rs",
     "tests": [
       "bail_uses_core_query_answer_and_miss_without_value_cloning",
       "waterfall_uses_core_around_cursor_while_values_remain_v8_local",
@@ -253,7 +253,7 @@
   {
     "package": "cordis-js-exact-prototype",
     "target": "around_next_differential",
-    "source": "crates/cordis-js-exact-prototype/tests/around_next_differential.rs",
+    "source": "crates/cordis-backend-v8/tests/v8_core_suite/around_next_differential.rs",
     "tests": [
       "unhandled_double_and_stale_next_fail_at_the_same_activation_phase",
       "double_and_stale_next_match_official_without_guest_cursor_authority"
@@ -262,7 +262,7 @@
   {
     "package": "cordis-js-exact-prototype",
     "target": "lifecycle_cleanup_differential",
-    "source": "crates/cordis-js-exact-prototype/tests/lifecycle_cleanup_differential.rs",
+    "source": "crates/cordis-backend-v8/tests/v8_core_suite/lifecycle_cleanup_differential.rs",
     "tests": [
       "every_child_lifecycle_uses_core_owned_cleanup_and_matches_official"
     ]
@@ -270,7 +270,7 @@
   {
     "package": "cordis-js-exact-prototype",
     "target": "promise_effects_differential",
-    "source": "crates/cordis-js-exact-prototype/tests/promise_effects_differential.rs",
+    "source": "crates/cordis-backend-v8/tests/v8_core_suite/promise_effects_differential.rs",
     "tests": [
       "official_disposer_and_promise_effect_trace_is_exact",
       "cancellation_after_dispose_commit_still_finishes_guest_effects",
@@ -281,7 +281,7 @@
   {
     "package": "cordis-js-exact-prototype",
     "target": "child_registry",
-    "source": "crates/cordis-js-exact-prototype/tests/child_registry.rs",
+    "source": "crates/cordis-backend-v8/tests/v8_core_suite/child_registry.rs",
     "tests": [
       "failed_child_apply_matches_the_official_failed_fiber_and_terminal_cleanup",
       "use_and_inject_match_the_official_registry_trace_with_real_child_fibers"
@@ -290,7 +290,7 @@
   {
     "package": "cordis-js-exact-prototype",
     "target": "child_update_replace",
-    "source": "crates/cordis-js-exact-prototype/tests/child_update_replace.rs",
+    "source": "crates/cordis-backend-v8/tests/v8_core_suite/child_update_replace.rs",
     "tests": [
       "update_restart_and_replace_match_official_identity_order_failure_and_recovery"
     ]
@@ -298,7 +298,7 @@
   {
     "package": "cordis-js-exact-prototype",
     "target": "portable_event_v8",
-    "source": "crates/cordis-js-exact-prototype/tests/portable_event_v8.rs",
+    "source": "crates/cordis-backend-v8/tests/v8_runtime_suite/portable_event_v8.rs",
     "tests": [
       "generated_v8_dispatcher_reaches_native_listener_through_core_event_store",
       "generated_v8_waterfall_resumes_its_tail_with_the_around_transformed_packet",
@@ -329,7 +329,7 @@
   {
     "package": "cordis-js-exact-prototype",
     "target": "t129_v8_park_lifecycle",
-    "source": "crates/cordis-js-exact-prototype/tests/t129_v8_park_lifecycle.rs",
+    "source": "crates/cordis-backend-v8/tests/t129_v8_park_lifecycle.rs",
     "tests": [
       "restart_joins_parked_callback_and_replacement_remains_healthy",
       "dispose_joins_parked_callback_and_new_source_replaces_stale_occurrence",
@@ -345,7 +345,7 @@
   {
     "package": "cordis-executor",
     "target": "component_lifecycle",
-    "source": "crates/cordis-executor/tests/wasm_runtime_suite/wasm_component_executor.rs",
+    "source": "crates/cordis-backend-wasm/tests/wasm_runtime_suite/wasm_component_executor.rs",
     "tests": [
       "fixed_wit_coordinates_generate_a_real_descriptor_owned_by_one_generation",
       "descriptor_mismatch_fails_at_descriptor_phase_and_drops_every_resource",
@@ -366,7 +366,7 @@
   {
     "package": "cordis-executor",
     "target": "shared_engine_store",
-    "source": "crates/cordis-executor/tests/wasm_runtime_suite/wasm_hibernation_and_rehydrate_invariants.rs",
+    "source": "crates/cordis-backend-wasm/tests/wasm_runtime_suite/wasm_hibernation_and_rehydrate_invariants.rs",
     "tests": [
       "one_engine_runs_two_fresh_generation_stores_and_retires_each_exactly",
       "restart_replaces_only_its_generation_and_stales_old_authority",
@@ -378,7 +378,7 @@
   {
     "package": "cordis-executor",
     "target": "trusted_profile_t090",
-    "source": "crates/cordis-executor/tests/wasm_runtime_suite/wasm_quotas_and_circuit_breaker.rs",
+    "source": "crates/cordis-backend-wasm/tests/wasm_runtime_suite/wasm_quotas_and_circuit_breaker.rs",
     "tests": [
       "trusted_profile_configuration_has_no_policy_or_budget_inputs",
       "hard_interrupt_reclaims_only_the_target_generation",
@@ -390,7 +390,7 @@
   {
     "package": "cordis-executor",
     "target": "portable_wasm",
-    "source": "crates/cordis-executor/tests/wasm_runtime_suite/wasm_sdk_dual_build.rs",
+    "source": "crates/cordis-conformance/tests/cross_backend_suite/wasm_sdk_dual_build.rs",
     "isolated": true,
     "tests": [
       "wasm_source_callback_ledger_rejects_extra_or_wrong_entry",
@@ -428,7 +428,7 @@
   {
     "package": "cordis-executor",
     "target": "portable_event_wasm",
-    "source": "crates/cordis-executor/tests/wasm_runtime_suite/wasm_component_executor.rs",
+    "source": "crates/cordis-backend-wasm/tests/wasm_runtime_suite/wasm_component_executor.rs",
     "isolated": true,
     "tests": [
       "wasm_query_consumer_reaches_native_listener_through_core_event_store",
@@ -465,7 +465,7 @@
   {
     "package": "cordis-js-exact-prototype",
     "target": "t094_rust_provider_v8_consumer",
-    "source": "crates/cordis-js-exact-prototype/tests/t094_rust_provider_v8_consumer.rs",
+    "source": "crates/cordis-backend-v8/tests/t094_rust_provider_v8_consumer.rs",
     "tests": [
       "cancelled_checkpoint_does_not_resume_portable_service_consumer",
       "v8_consumer_cancellation_leaves_admitted_rust_work_owned_by_provider"
@@ -474,7 +474,7 @@
   {
     "package": "cordis-executor",
     "target": "t097_v8_wasm_bidirectional",
-    "source": "crates/cordis-js-exact-prototype/tests/v8_runtime_suite/v8_wasm_bidirectional.rs",
+    "source": "crates/cordis-conformance/tests/cross_backend_suite/v8_wasm_bidirectional.rs",
     "tests": [
       "generated_v8_and_component_adapters_interoperate_both_directions",
       "wasm_consumer_cancellation_leaves_admitted_v8_work_owned_by_provider",
@@ -584,7 +584,7 @@
   {
     "package": "cordis-executor",
     "target": "portable_service",
-    "source": "crates/cordis-executor/tests/portable_service.rs",
+    "source": "crates/cordis-foreign/tests/portable_interop_suite/portable_service.rs",
     "tests": [
       "provider_drift_rejects_old_settlement"
     ]
@@ -609,7 +609,7 @@
   {
     "package": "cordis-executor",
     "target": "failure_rollback",
-    "source": "crates/cordis-executor/tests/failure_rollback.rs",
+    "source": "crates/cordis-foreign/tests/portable_interop_suite/failure_rollback.rs",
     "tests": [
       "instantiate_failure_returns_its_phase_and_leaves_no_resident_guest",
       "activate_failure_closes_the_delivered_instance_once_and_unlinks_the_fiber"
@@ -618,7 +618,7 @@
   {
     "package": "cordis-executor",
     "target": "generation_handles",
-    "source": "crates/cordis-executor/tests/generation_handles.rs",
+    "source": "crates/cordis-foreign/tests/portable_interop_suite/generation_handles.rs",
     "tests": [
       "restart_stales_every_old_handle_and_dispose_stales_the_replacement",
       "update_advances_the_generation_without_changing_fiber_identity",
@@ -631,7 +631,7 @@
   {
     "package": "cordis-executor",
     "target": "late_service_cleanup",
-    "source": "crates/cordis-executor/tests/late_service_cleanup.rs",
+    "source": "crates/cordis-foreign/tests/portable_interop_suite/late_service_cleanup.rs",
     "tests": [
       "publication_after_foreign_activate_waits_for_consumer_cleanup_before_close"
     ]
@@ -639,7 +639,7 @@
   {
     "package": "cordis-executor",
     "target": "pre_delivery_cancellation",
-    "source": "crates/cordis-executor/tests/pre_delivery_cancellation.rs",
+    "source": "crates/cordis-foreign/tests/portable_interop_suite/pre_delivery_cancellation.rs",
     "tests": [
       "cancellation_before_allocation_publishes_nothing_and_needs_no_close",
       "cancellation_after_allocation_before_delivery_releases_exactly_once"
@@ -648,7 +648,7 @@
   {
     "package": "cordis-executor",
     "target": "post_delivery_cancellation",
-    "source": "crates/cordis-executor/tests/post_delivery_cancellation.rs",
+    "source": "crates/cordis-foreign/tests/portable_interop_suite/post_delivery_cancellation.rs",
     "tests": [
       "caller_cancellation_after_delivery_still_closes_once_and_unlinks"
     ]

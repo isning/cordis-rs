@@ -44,8 +44,8 @@ run_ticket() {
 
 run_ticket T093 env CORDIS_T093_RECEIPT="$out/T093.receipt.json" \
   bash scripts/verify-t093-portable-schema.sh
-run_ticket T094 bash crates/cordis-js-exact-prototype/scripts/verify-t094.sh
-run_ticket T095 bash crates/cordis-js-exact-prototype/scripts/verify-t095.sh
+run_ticket T094 bash crates/cordis-backend-v8/scripts/verify-t094.sh
+run_ticket T095 bash crates/cordis-backend-v8/scripts/verify-t095.sh
 run_ticket T096 bash scripts/verify-t096.sh
 run_ticket T097 bash scripts/verify-t097.sh
 run_ticket T098 bash scripts/verify-t098.sh

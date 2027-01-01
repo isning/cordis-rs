@@ -13,6 +13,9 @@ mod managed;
 #[cfg(test)]
 mod vocabulary_inventory;
 
+/// Zero-VM asynchronous [`RuntimeBackend`] contract and registry for polyglot loading.
+#[cfg(feature = "polyglot-routing")]
+pub mod backend;
 /// Versioned multi-target `cordis.bundle.json` parsing, SHA-256 verification, and target routing.
 #[cfg(feature = "polyglot-routing")]
 pub mod bundle_routing;
@@ -35,6 +38,11 @@ pub mod resolver;
 #[cfg(feature = "polyglot-routing")]
 pub mod routing;
 
+#[cfg(feature = "polyglot-routing")]
+pub use backend::{
+    ArtifactProbe, BackendCapabilities, BackendLoadError, BackendLoadRequest, BackendRegistry,
+    BoxFuture, RuntimeBackend, SandboxLevel,
+};
 #[cfg(feature = "internal-api")]
 pub use managed::{
     ManagedEntry, ManagedLiveUpdate, ManagedLoad, ManagedMutationError, ManagedStartupEntry,
@@ -47,9 +55,3 @@ pub use outcome::{
 };
 pub use plan::{EntryGroup, EntryId, LoadPlan, LoadPlanBuilder, PluginEntry};
 pub use resolver::PluginResolver;
-
-#[cfg(feature = "polyglot-routing")]
-pub use cordis_executor::{
-    AbiHashInputs, GcReport, PreloadedRuntime, RuntimeArchive, RuntimeDeps, RuntimeStore,
-    RuntimeStoreError, SdkMetaCrateEntry, SdkMetaManifest,
-};

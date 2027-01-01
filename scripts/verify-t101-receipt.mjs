@@ -188,7 +188,7 @@ const receipt = {
     version: t093.schemaVersion,
     valueKinds: t093.valueKinds,
     shapes: t093.shapes,
-    schemaSha256: t093.hashes['crates/cordis-executor/fixtures/portable/contracts.schema.mjs'],
+    schemaSha256: t093.hashes['crates/cordis-foreign/fixtures/portable/contracts.schema.mjs'],
     worldSha256: t093.hashes['crates/cordis-plugin-abi/wit/cordis-plugin.wit'],
     componentSha256: t093.hashes['crates/cordis-executor/tests/fixtures/rust-guest.component.wasm'],
   },

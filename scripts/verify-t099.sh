@@ -52,10 +52,10 @@ for name in release_winning_between_precheck_and_child_admission_refuses_the_chi
 done
 
 node scripts/verify-t099-receipt.mjs "$out/matrix.log" "$out/lifecycle.log" "$out/provenance.log" | tee "$out/receipt.log"
-node crates/cordis-js-exact-prototype/scripts/generate-portable-echo.mjs --check
+node crates/cordis-backend-v8/scripts/generate-portable-echo.mjs --check
 node crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs --check
 node crates/cordis-executor/scripts/generate-portable-abi-wit.mjs --check
-node crates/cordis-executor/scripts/generate-portable-event.mjs --check
+node crates/cordis-foreign/scripts/generate-portable-event.mjs --check
 bash -n scripts/verify-t099.sh
 node --check scripts/verify-t099-receipt.mjs
 grep -Fq 'Core-owned' docs/prototypes/t099-backpressure-cancellation.md

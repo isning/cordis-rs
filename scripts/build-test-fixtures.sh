@@ -61,7 +61,7 @@ if [[ "${NEED_CARGO}" -eq 1 ]]; then
     for entry in "${RUST_FIXTURES[@]}"; do
         dir_name="${entry%%:*}"
         stem="${entry##*:}"
-        manifest="${REPO_ROOT}/crates/cordis-executor/fixtures/${dir_name}/Cargo.toml"
+        manifest="${REPO_ROOT}/crates/cordis-backend-native/fixtures/${dir_name}/Cargo.toml"
         dst="${OUT_DIR}/${DLL_PREFIX}${stem}${DLL_SUFFIX}"
         if [[ ! -f "${dst}" ]]; then
             fixture_dir="$(dirname "${manifest}")"

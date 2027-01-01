@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { readFileSync, realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { ledgerNames } from '../crates/cordis-js-exact-prototype/scripts/t082-terminal-ledger.mjs'
+import { ledgerNames } from '../crates/cordis-backend-v8/scripts/t082-terminal-ledger.mjs'
 import { assertEvidenceTree } from './conformance-authority.mjs'
 import { fileSha256, sha256, phase, t117V8ArchiveSha256 } from './t118-release.mjs'
 

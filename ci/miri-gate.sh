@@ -4,8 +4,8 @@
 # Runs Tree Borrows + symbolic alignment checks under Miri on:
 # 1. `cordis-plugin-abi --lib --no-default-features`
 # 2. `cordis-plugin-sdk --lib`
-# 3. Auto-activates `cordis-executor --lib --no-default-features --features embedded-bun-core -- miri_`
-#    as soon as `embedded-bun-core` is exposed in `crates/cordis-executor/Cargo.toml` (T07+).
+# 3. Auto-activates `cordis-backend-bun --lib --no-default-features --features embedded-bun-core -- miri_`
+#    as soon as `embedded-bun-core` is exposed in `crates/cordis-backend-bun/Cargo.toml` (T07+).
 #
 # Usage: ci/miri-gate.sh [--print-plan]
 set -euo pipefail
@@ -38,7 +38,7 @@ has_embedded_bun_core="$(
   python3 - <<'PY'
 import tomllib
 
-data = tomllib.loads(open("crates/cordis-executor/Cargo.toml", "r", encoding="utf-8").read())
+data = tomllib.loads(open("crates/cordis-backend-bun/Cargo.toml", "r", encoding="utf-8").read())
 print("1" if "embedded-bun-core" in data.get("features", {}) else "0")
 PY
 )"
@@ -50,7 +50,7 @@ commands=(
 )
 if [ "$has_embedded_bun_core" = "1" ]; then
   commands+=(
-    "RUSTUP_TOOLCHAIN=$miri_toolchain cargo miri test --locked ${offline_args[*]} -p cordis-executor --lib --no-default-features --features embedded-bun-core -- miri_"
+    "RUSTUP_TOOLCHAIN=$miri_toolchain cargo miri test --locked ${offline_args[*]} -p cordis-backend-bun --lib --no-default-features --features embedded-bun-core -- miri_"
   )
 fi
 
@@ -95,7 +95,7 @@ RUSTUP_TOOLCHAIN="$miri_toolchain" cargo miri test --locked "${offline_args[@]}"
 
 if [ "$has_embedded_bun_core" = "1" ]; then
   RUSTUP_TOOLCHAIN="$miri_toolchain" cargo miri test --locked "${offline_args[@]}" \
-    -p cordis-executor --lib --no-default-features --features embedded-bun-core -- miri_
+    -p cordis-backend-bun --lib --no-default-features --features embedded-bun-core -- miri_
 fi
 
 printf 'miri-gate: clean (embedded_bun_core=%s)\n' "$has_embedded_bun_core"

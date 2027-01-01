@@ -105,12 +105,12 @@ expect_fail "adding #[coverage(off)] in production src" \
   ./ci/guard-protected-paths.sh --base "$base_sha" --ticket T01
 
 reset_wt
-printf '\n#[allow(dead_code)]\n#[ignore]\nfn hidden_test() {}\n' >>"$wt_dir/crates/cordis-timer/tests/sleep_registration.rs"
+printf '\n#[allow(dead_code)]\n#[ignore]\nfn hidden_test() {}\n' >>"$wt_dir/crates/cordis-timer/tests/timer_suite/sleep_registration.rs"
 expect_fail "adding #[allow(...)] / #[ignore] in crate test" \
   ./ci/guard-protected-paths.sh --base "$base_sha" --ticket T01
 
 reset_wt
-python3 - "$wt_dir/crates/cordis-timer/tests/sleep_registration.rs" <<'PY'
+python3 - "$wt_dir/crates/cordis-timer/tests/timer_suite/sleep_registration.rs" <<'PY'
 import re, sys
 p = sys.argv[1]
 txt = open(p, "r", encoding="utf-8").read()
@@ -126,7 +126,7 @@ expect_pass "T01 narrow exemption on ci/internal-api-contract.sh" \
   ./ci/guard-protected-paths.sh --base "$base_sha" --ticket T01
 
 reset_wt
-sed -i 's/CORDIS_LANE1_FEATURES: "cordis-bundle\/http-fetch/CORDIS_LANE1_FEATURES: "cordis-permissions-contract\/fs,cordis-bundle\/http-fetch/' "$wt_dir/.github/workflows/ci.yml"
+sed -i 's/CORDIS_LANE1_FEATURES: "/CORDIS_LANE1_FEATURES: "cordis-permissions-contract\/fs,/' "$wt_dir/.github/workflows/ci.yml"
 expect_pass "T05 narrow exemption adding cordis-permissions-contract/fs to ci.yml" \
   ./ci/guard-protected-paths.sh --base "$base_sha" --ticket T05
 
@@ -145,12 +145,12 @@ expect_fail "new ticket-ID test filename rejected" \
   ./ci/policy-scan.sh --base "$base_sha" --skip-bench
 
 reset_wt
-printf '\n#[test]\nfn punchlist_regression_case() { assert_eq!(1, 1); }\n' >>"$wt_dir/crates/cordis-timer/tests/sleep_registration.rs"
+printf '\n#[test]\nfn punchlist_regression_case() { assert_eq!(1, 1); }\n' >>"$wt_dir/crates/cordis-timer/tests/timer_suite/sleep_registration.rs"
 expect_fail "new ticket-ID function name rejected" \
   ./ci/policy-scan.sh --base "$base_sha" --skip-bench
 
 reset_wt
-printf '\n#[tokio::test]\nasync fn raw_tokio_bypass() {}\n' >>"$wt_dir/crates/cordis-timer/tests/sleep_registration.rs"
+printf '\n#[tokio::test]\nasync fn raw_tokio_bypass() {}\n' >>"$wt_dir/crates/cordis-timer/tests/timer_suite/sleep_registration.rs"
 expect_fail "new raw #[tokio::test] attribute rejected" \
   ./ci/policy-scan.sh --base "$base_sha" --skip-bench
 
@@ -223,7 +223,7 @@ DA:2,0
 DA:3,4
 end_of_record
 EOF
-sed -i 's|"crates/cordis-permissions-contract/src/lib.rs" = 0.0|"crates/cordis-permissions-contract/src/lib.rs" = 95.0|' "$wt_dir/ci/coverage-floors.toml"
+sed -E -i 's|("crates/cordis-permissions-contract/src/lib.rs" = )[0-9.]+|\199.0|' "$wt_dir/ci/coverage-floors.toml"
 expect_fail "single-lane LCOV below 95% floor rejected" \
   ./ci/coverage-gate.sh --base "$base_sha" --lcov "$tmp_root/lane1.lcov"
 expect_pass "merged Lane 1 + Lane 3 LCOV (100% >= 95% floor) accepted" \
@@ -308,14 +308,13 @@ reset_wt
 expect_fail "miri-gate fails closed when nightly miri toolchain is unavailable" \
   env MIRI_TOOLCHAIN="nonexistent-miri-toolchain-0.0.0" ./ci/miri-gate.sh
 
-sed -i 's/embedded-bun = \["experimental-foreign"\]/embedded-bun-core = []\nembedded-bun = ["experimental-foreign", "embedded-bun-core"]/' "$wt_dir/crates/cordis-executor/Cargo.toml"
 plan_out="$(cd "$wt_dir" && ./ci/miri-gate.sh --print-plan)"
-printf '%s\n' "$plan_out" | grep -Fq -- '--features embedded-bun-core -- miri_' || {
-  echo "self-test-referee: FAIL — miri-gate did not auto-activate embedded-bun-core" >&2
+printf '%s\n' "$plan_out" | grep -Fq -- '-p cordis-backend-bun --lib --no-default-features --features embedded-bun-core -- miri_' || {
+  echo "self-test-referee: FAIL — miri-gate did not auto-activate cordis-backend-bun embedded-bun-core" >&2
   exit 1
 }
 pass_count=$((pass_count + 1))
-echo "  [PASS positive] miri-gate auto-activates cordis-executor embedded-bun-core"
+echo "  [PASS positive] miri-gate auto-activates cordis-backend-bun embedded-bun-core"
 
 reset_wt
 expect_fail "asan-ffi-gate refuses Wasmtime/V8 JIT target under global ASan" \
