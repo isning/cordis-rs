@@ -6,6 +6,11 @@
 
 use std::future::Future;
 
+pub use crate::context::caller_tls::{
+    CallerTlsState, HostCallerAuthority, LocalServiceHopFuture, TlsRestoreGuard,
+    current_caller_tls_state, enter_local_service_hop_async, enter_local_service_hop_sync,
+    with_caller_tls_state,
+};
 pub use cordis_permissions_contract::{
     CallerContext, CallerPermissionCheck, ContainerDirKind, ContainerDirs, FsAccessMode,
     FsScopeRule, LocalizedText, MAX_LOCALIZED_TEXT_CHARS, PERMISSIONS_SCHEMA_VERSION,

@@ -27,7 +27,7 @@ impl Future for NeverReady {
 fn wasm_executor_detects_pending_deadlock() {
     let exec = WasmExecutor::new();
     let err = exec.block_on(NeverReady).unwrap_err();
-    assert_eq!(err.code.as_deref(), Some("cordis/wasm-pending-deadlock"));
+    assert_eq!(err.code, "cordis/wasm-pending-deadlock");
 }
 
 #[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]

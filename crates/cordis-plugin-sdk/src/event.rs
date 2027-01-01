@@ -47,14 +47,19 @@ impl Routing {
 }
 
 #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
-impl From<cordis_core::event::Routing> for Routing {
-    fn from(routing: cordis_core::event::Routing) -> Self {
+impl TryFrom<cordis_core::event::Routing> for Routing {
+    type Error = crate::PluginError;
+
+    fn try_from(routing: cordis_core::event::Routing) -> Result<Self, Self::Error> {
         match routing {
-            cordis_core::event::Routing::Unscoped => Self::Unscoped,
+            cordis_core::event::Routing::Unscoped => Ok(Self::Unscoped),
             cordis_core::event::Routing::Scoped(scope) => {
-                Self::Scoped(crate::ScopeHandle::from_core(scope))
+                Ok(Self::Scoped(crate::ScopeHandle::from_core(scope)))
             }
-            _ => Self::Unscoped,
+            other => Err(crate::PluginError::with_status(
+                cordis_plugin_abi::v1::AbiStatusCode::InvalidArg,
+                format!("unsupported cordis_core::event::Routing variant: {other:?}"),
+            )),
         }
     }
 }
@@ -143,5 +148,72 @@ impl ListenerOptions {
     #[must_use]
     pub const fn is_once(self) -> bool {
         self.once
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CodecNegotiationCase {
+        local: CodecMask,
+        remote: CodecMask,
+        expected: Option<WireCodec>,
+    }
+
+    #[test]
+    fn codec_negotiation_priority_table() {
+        let cases = [
+            CodecNegotiationCase {
+                local: CodecMask::ALL,
+                remote: CodecMask::ALL,
+                expected: Some(WireCodec::Rkyv),
+            },
+            CodecNegotiationCase {
+                local: CodecMask::from_codec(WireCodec::Json)
+                    .union(CodecMask::from_codec(WireCodec::Cbor))
+                    .union(CodecMask::from_codec(WireCodec::Postcard)),
+                remote: CodecMask::from_codec(WireCodec::Json)
+                    .union(CodecMask::from_codec(WireCodec::Cbor)),
+                expected: Some(WireCodec::Cbor),
+            },
+            CodecNegotiationCase {
+                local: CodecMask::from_codec(WireCodec::Postcard)
+                    .union(CodecMask::from_codec(WireCodec::Json)),
+                remote: CodecMask::from_codec(WireCodec::Postcard),
+                expected: Some(WireCodec::Postcard),
+            },
+            CodecNegotiationCase {
+                local: CodecMask::from_codec(WireCodec::Json),
+                remote: CodecMask::from_codec(WireCodec::Rkyv),
+                expected: None,
+            },
+            CodecNegotiationCase {
+                local: CodecMask::EMPTY,
+                remote: CodecMask::ALL,
+                expected: None,
+            },
+        ];
+
+        for (i, case) in cases.iter().enumerate() {
+            assert_eq!(
+                select_event_codec(case.local, case.remote),
+                case.expected,
+                "codec negotiation case {i} mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn listener_options_defaults_and_flags() {
+        let opts = ListenerOptions::default();
+        assert!(!opts.is_prepend());
+        assert!(!opts.is_global());
+        assert!(!opts.is_once());
+
+        let flagged = opts.prepend().global().once();
+        assert!(flagged.is_prepend());
+        assert!(flagged.is_global());
+        assert!(flagged.is_once());
     }
 }

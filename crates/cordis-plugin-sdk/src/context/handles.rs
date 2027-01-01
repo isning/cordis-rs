@@ -10,6 +10,7 @@ use cordis_plugin_abi::v1::WireCodec;
 
 use crate::BoxFuture;
 use crate::error::{EventError, PluginResult, ServiceError};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::event::Routing;
 #[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
 use crate::wasm_host::{

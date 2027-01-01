@@ -426,7 +426,7 @@ cordis_test! {
                 .fail_rpc(format!("boom-{codec:?}"))
                 .await
                 .expect_err("fail_rpc should propagate error");
-            assert_eq!(err.code.as_deref(), Some("serde.demo/failed"));
+            assert_eq!(err.code, "serde.demo/failed");
 
             // Stream-returning RPC.
             let rx = proxy.stream_chunks(3).await.expect("stream_chunks");

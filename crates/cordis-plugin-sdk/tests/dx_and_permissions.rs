@@ -159,13 +159,10 @@ async fn require_permission_and_container_dirs_enforce_fail_closed_semantics() {
     assert_eq!(ctx.caller_plugin_id(), None);
     assert!(!ctx.caller_has_permission("db.sqlite:write"));
     let err = write_record("k1").await.unwrap_err();
-    assert_eq!(err.code.as_deref(), Some("cordis/permission-denied"));
+    assert_eq!(err.code, "cordis/permission-denied");
 
     // Fail-closed when container dirs are not mounted.
-    assert_eq!(
-        ctx.data_dir().unwrap_err().code.as_deref(),
-        Some("cordis/permission-denied")
-    );
+    assert_eq!(ctx.data_dir().unwrap_err().code, "cordis/permission-denied");
 
     // Granted caller passes both `ctx.caller_has_permission` and `#[cordis_require_permission]`.
     let mut grants = HashSet::new();
@@ -194,7 +191,7 @@ async fn require_permission_and_container_dirs_enforce_fail_closed_semantics() {
     let denied_err = with_caller_context(denied_caller, write_record("k3"))
         .await
         .unwrap_err();
-    assert_eq!(denied_err.code.as_deref(), Some("cordis/permission-denied"));
+    assert_eq!(denied_err.code, "cordis/permission-denied");
 
     // Mounted container dirs resolve cleanly.
     let dirs = ContainerDirs {

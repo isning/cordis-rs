@@ -177,9 +177,11 @@ macro_rules! export_wasm_component_guest {
 
             fn error_to_wit(err: PluginError) -> wit_types::PluginError {
                 let status = status_to_wit(err.status_code());
-                let code = err
-                    .code
-                    .unwrap_or_else(|| err.status_code().default_code().to_owned());
+                let code = if err.code.is_empty() {
+                    err.status_code().default_code().to_owned()
+                } else {
+                    err.code
+                };
                 wit_types::PluginError {
                     status,
                     code,
@@ -192,9 +194,9 @@ macro_rules! export_wasm_component_guest {
                 PluginError {
                     status: status as u32,
                     code: if err.code.is_empty() {
-                        Some(status.default_code().to_owned())
+                        status.default_code().to_owned()
                     } else {
-                        Some(err.code)
+                        err.code
                     },
                     message: err.message,
                 }

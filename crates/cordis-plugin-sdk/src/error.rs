@@ -28,8 +28,9 @@ pub type PluginResult<T = ()> = Result<T, PluginError>;
 pub struct PluginError {
     /// Machine-readable status code (u32 wire representation of [`AbiStatusCode`]).
     pub status: u32,
-    /// Optional canonical machine-readable error code (e.g. `"cordis/permission-denied"`).
-    pub code: Option<String>,
+    /// Canonical machine-readable error code (e.g. `"cordis/permission-denied"`).
+    /// Always non-empty; empty wire codes normalize to [`AbiStatusCode::default_code`].
+    pub code: String,
     /// Human-readable error diagnostic.
     pub message: String,
 }
@@ -40,7 +41,7 @@ impl PluginError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             status: AbiStatusCode::Internal as u32,
-            code: Some(AbiStatusCode::Internal.default_code().to_owned()),
+            code: AbiStatusCode::Internal.default_code().to_owned(),
             message: message.into(),
         }
     }
@@ -65,9 +66,14 @@ impl PluginError {
             "cordis/event-codec-changed" => AbiStatusCode::CodecChanged,
             _ => AbiStatusCode::Internal,
         };
+        let normalized_code = if code_str.is_empty() {
+            status.default_code().to_owned()
+        } else {
+            code_str
+        };
         Self {
             status: status as u32,
-            code: Some(code_str),
+            code: normalized_code,
             message: message.into(),
         }
     }
@@ -77,7 +83,7 @@ impl PluginError {
     pub fn with_status(status: AbiStatusCode, message: impl Into<String>) -> Self {
         Self {
             status: status as u32,
-            code: Some(status.default_code().to_owned()),
+            code: status.default_code().to_owned(),
             message: message.into(),
         }
     }
@@ -92,10 +98,11 @@ impl PluginError {
     #[must_use]
     pub fn to_abi_error(&self) -> AbiError {
         let status = self.status_code();
-        let code = self
-            .code
-            .as_deref()
-            .unwrap_or_else(|| status.default_code());
+        let code = if self.code.is_empty() {
+            status.default_code()
+        } else {
+            self.code.as_str()
+        };
         AbiError::new(
             status,
             AbiStr::from_str_slice(code),
@@ -106,9 +113,16 @@ impl PluginError {
 
 impl From<AbiError> for PluginError {
     fn from(err: AbiError) -> Self {
+        let status = err.status;
+        let raw_code = err.code.as_str();
+        let code = if raw_code.is_empty() {
+            status.default_code().to_owned()
+        } else {
+            raw_code.to_owned()
+        };
         Self {
-            status: err.status as u32,
-            code: Some(err.code.as_str().to_owned()),
+            status: status as u32,
+            code,
             message: err.message.as_str().to_owned(),
         }
     }
@@ -374,5 +388,42 @@ impl From<cordis_core::event::DispatchError> for PluginError {
             }
             _ => Self::new(err.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_error_fifteen_status_bijection_and_empty_code_fallback() {
+        assert_eq!(AbiStatusCode::ALL.len(), 15);
+        for status in AbiStatusCode::ALL {
+            let err = PluginError::with_status(status, "diag");
+            assert_eq!(err.status_code(), status);
+            assert_eq!(err.code, status.default_code());
+            assert!(!err.code.is_empty());
+
+            let abi = err.to_abi_error();
+            assert_eq!(abi.status, status);
+            assert_eq!(abi.code.as_str(), status.default_code());
+            assert_eq!(abi.message.as_str(), "diag");
+
+            let roundtrip = PluginError::from(abi);
+            assert_eq!(roundtrip.status_code(), status);
+            assert_eq!(roundtrip.code, status.default_code());
+
+            // Empty wire code normalizes to default_code.
+            let empty_abi = AbiError::new(
+                status,
+                AbiStr::from_str_slice(""),
+                AbiStr::from_str_slice("x"),
+            );
+            let normalized = PluginError::from(empty_abi);
+            assert_eq!(normalized.code, status.default_code());
+        }
+
+        let empty_explicit = PluginError::with_code("", "msg");
+        assert_eq!(empty_explicit.code, AbiStatusCode::Internal.default_code());
     }
 }

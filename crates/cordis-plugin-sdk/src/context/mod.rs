@@ -17,6 +17,7 @@ use crate::portable_codec::{PortableDispatch, PortableTransport};
 #[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
 use crate::wasm_host::{WasmContextResource, WasmPluginRuntime};
 
+pub mod caller_tls;
 mod handles;
 mod native_abi;
 #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]

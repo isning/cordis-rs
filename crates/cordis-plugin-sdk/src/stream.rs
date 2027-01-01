@@ -101,18 +101,22 @@ pub struct NativeBoundedQueue<T> {
 struct QueueState<T> {
     items: VecDeque<T>,
     credit: u32,
+    sender_finished: bool,
     closed: bool,
 }
 
 #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
 impl<T> NativeBoundedQueue<T> {
-    /// Creates a bounded queue with `initial_credit`.
+    /// Creates a bounded queue with `initial_credit` capped at `MAX_STREAM_CREDIT`.
     #[must_use]
     pub fn new(initial_credit: NonZeroU32) -> Arc<Self> {
         Arc::new(Self {
             state: parking_lot::Mutex::new(QueueState {
                 items: VecDeque::new(),
-                credit: initial_credit.get(),
+                credit: initial_credit
+                    .get()
+                    .min(cordis_plugin_abi::v1::MAX_STREAM_CREDIT),
+                sender_finished: false,
                 closed: false,
             }),
             notify_rx: tokio::sync::Notify::new(),
@@ -120,10 +124,20 @@ impl<T> NativeBoundedQueue<T> {
         })
     }
 
+    /// Marks the sender side as finished without discarding buffered items.
+    /// Receivers drain all queued items before observing `Ok(None)` EOF.
+    pub fn finish_sender(&self) {
+        let mut st = self.state.lock();
+        st.sender_finished = true;
+        drop(st);
+        self.notify_rx.notify_waiters();
+    }
+
     /// Closes the queue and wakes all waiting senders and receivers.
     pub fn close(&self) {
         let mut st = self.state.lock();
         st.closed = true;
+        st.sender_finished = true;
         drop(st);
         self.notify_rx.notify_waiters();
         self.notify_tx.notify_waiters();
@@ -132,7 +146,7 @@ impl<T> NativeBoundedQueue<T> {
     /// Grants additional producer credit.
     pub fn grant(&self, credit: NonZeroU32) -> PluginResult<()> {
         let mut st = self.state.lock();
-        if st.closed {
+        if st.closed || st.sender_finished {
             return Err(PluginError::with_status(
                 AbiStatusCode::Cancelled,
                 "stream is closed",
@@ -162,7 +176,7 @@ impl<T> NativeBoundedQueue<T> {
             notified.as_mut().enable();
             {
                 let mut st = self.state.lock();
-                if st.closed {
+                if st.closed || st.sender_finished {
                     return Err(PluginError::with_status(
                         AbiStatusCode::Cancelled,
                         "stream receiver closed",
@@ -191,7 +205,7 @@ impl<T> NativeBoundedQueue<T> {
                 if let Some(item) = st.items.pop_front() {
                     return Ok(Some(item));
                 }
-                if st.closed {
+                if st.closed || st.sender_finished {
                     return Ok(None);
                 }
             }
@@ -260,7 +274,7 @@ impl<T> Drop for CordisStreamTx<T> {
         match &self.backend {
             #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
             StreamTxBackend::Native { queue, .. } => {
-                queue.close();
+                queue.finish_sender();
             }
             #[cfg(not(target_arch = "wasm32"))]
             StreamTxBackend::Stabby {
@@ -1621,3 +1635,6 @@ impl<T: 'static> CordisFfiTransfer for CordisStreamRx<T> {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1196,10 +1196,11 @@ fn fold_cleanup_errors(errors: Vec<PluginError>) -> PluginResult<()> {
         return Ok(());
     };
     for err in iter {
-        let code = err
-            .code
-            .as_deref()
-            .unwrap_or_else(|| err.status_code().default_code());
+        let code = if err.code.is_empty() {
+            err.status_code().default_code()
+        } else {
+            err.code.as_str()
+        };
         first
             .message
             .push_str(&format!("; [{code}] {}", err.message));

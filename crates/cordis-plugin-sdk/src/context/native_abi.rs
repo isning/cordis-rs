@@ -12,7 +12,9 @@ use cordis_permissions_contract::ContainerDirKind;
 use cordis_plugin_abi::bytes::AbiBytes;
 #[cfg(not(target_arch = "wasm32"))]
 use cordis_plugin_abi::bytes::AbiStr;
-use cordis_plugin_abi::v1::{AbiStatusCode, CodecMask, ContractFingerprint, LogLevel, WireCodec};
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_plugin_abi::v1::ContractFingerprint;
+use cordis_plugin_abi::v1::{AbiStatusCode, CodecMask, LogLevel, WireCodec};
 use rkyv::Archive;
 use serde::{Deserialize, Serialize};
 
@@ -23,10 +25,11 @@ use crate::permissions::{
     current_caller_plugin_id, current_container_dirs, try_current_caller_has_permission,
 };
 use crate::portable_codec::{
-    ArchivedView, PortableDispatch, PortableRkyvSerializer, PortableTransport, decode_archived,
-    decode_portable, decode_serde_portable, encode_portable, encode_serde_portable,
-    mask_serde_codecs,
+    ArchivedView, PortableRkyvSerializer, decode_archived, decode_portable, decode_serde_portable,
+    encode_portable, encode_serde_portable, mask_serde_codecs,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::portable_codec::{PortableDispatch, PortableTransport};
 #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
 use crate::stream::NativeBoundedQueue;
 use crate::stream::{CordisStreamRx, CordisStreamTx};
@@ -330,7 +333,7 @@ impl Context {
         }
     }
 
-    /// Wraps a `cordis_core::Context` with explicit scoped [`ContainerDirs`] that persist
+    /// Wraps a `cordis_core::Context` with explicit scoped `ContainerDirs` that persist
     /// across clones, `spawn_task`, and callbacks.
     #[cfg(all(feature = "host-static", not(target_arch = "wasm32")))]
     #[must_use]
@@ -4065,10 +4068,13 @@ impl Context {
                 }
             }
             #[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
-            ContextBackend::Wasm { .. } => Err(EventError::CodecUnsupported {
-                event: event_name.to_owned(),
-                detail: "around middleware is not supported for Wasm guests".to_owned(),
-            }),
+            ContextBackend::Wasm { .. } => {
+                let _ = (opts, handler);
+                Err(EventError::CodecUnsupported {
+                    event: event_name.to_owned(),
+                    detail: "around middleware is not supported for Wasm guests".to_owned(),
+                })
+            }
         }
     }
 

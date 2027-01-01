@@ -93,7 +93,7 @@ fn wasm_executor_zero_box_waker_drains_ready_tasks_and_detects_deadlock() {
     let err = exec
         .block_on(NeverReady)
         .expect_err("pending root with empty ready queue must deadlock-fail");
-    assert_eq!(err.code.as_deref(), Some("cordis/wasm-pending-deadlock"));
+    assert_eq!(err.code, "cordis/wasm-pending-deadlock");
 }
 
 #[test]
@@ -174,7 +174,7 @@ fn wasm_plugin_runtime_skips_occupied_ids_rejects_saturation_and_aggregates_lifo
         ]
     );
     assert_eq!(err.status_code(), AbiStatusCode::Timeout);
-    assert_eq!(err.code.as_deref(), Some("cordis/timeout"));
+    assert_eq!(err.code, "cordis/timeout");
     assert!(
         err.message.contains("first failure")
             && err.message.contains("[cordis/internal] second failure"),
