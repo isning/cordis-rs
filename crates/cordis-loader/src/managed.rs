@@ -17,7 +17,7 @@ use cordis_core::logger::Logger;
 use cordis_core::{Context, FiberHandle, FiberId, FiberState, PreparedPlugin, UpdateOutcome};
 use futures::FutureExt;
 
-use crate::handoff::LoadRollbackGuard;
+use crate::handoff::{FiberRollbackGuard, OrderedRuntimeDomains};
 use crate::plan::{EntryId, PluginEntry};
 use crate::resolver::{PluginResolver, resolve_entry};
 
@@ -37,7 +37,7 @@ struct State {
     pending_mutations: usize,
     in_flight: HashSet<EntryId>,
     occurrences: HashMap<EntryId, Occurrence>,
-    domains: Vec<cordis_core::RuntimeDomainShutdown>,
+    domains: OrderedRuntimeDomains,
 }
 
 enum TerminalMember {
@@ -45,11 +45,65 @@ enum TerminalMember {
     Domain(cordis_core::RuntimeDomainShutdown),
 }
 
-tokio::task_local! {
-    static ACTIVE_MUTATIONS: Vec<(usize, Option<EntryId>)>;
+const INLINE_MUTATION_CAP: usize = 4;
+
+#[derive(Clone, Default)]
+enum InlineMutationStack {
+    #[default]
+    Empty,
+    Inline {
+        len: usize,
+        entries: [Option<(usize, Option<EntryId>)>; INLINE_MUTATION_CAP],
+    },
+    Spilled(Vec<(usize, Option<EntryId>)>),
 }
 
-fn push_active_mutation(owner_ptr: usize, id: Option<EntryId>) -> Vec<(usize, Option<EntryId>)> {
+impl InlineMutationStack {
+    fn push(&mut self, entry: (usize, Option<EntryId>)) {
+        match self {
+            Self::Empty => {
+                *self = Self::Inline {
+                    len: 1,
+                    entries: [Some(entry), None, None, None],
+                };
+            }
+            Self::Inline { len, entries } => {
+                if *len < INLINE_MUTATION_CAP {
+                    entries[*len] = Some(entry);
+                    *len += 1;
+                } else {
+                    let mut spilled = Vec::with_capacity(INLINE_MUTATION_CAP + 1);
+                    for slot in entries.iter_mut() {
+                        if let Some(item) = slot.take() {
+                            spilled.push(item);
+                        }
+                    }
+                    spilled.push(entry);
+                    *self = Self::Spilled(spilled);
+                }
+            }
+            Self::Spilled(vec) => vec.push(entry),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &(usize, Option<EntryId>)> {
+        let (inline_slice, spilled_slice) = match self {
+            Self::Empty => (&[][..], &[][..]),
+            Self::Inline { len, entries } => (&entries[..*len], &[][..]),
+            Self::Spilled(vec) => (&[][..], vec.as_slice()),
+        };
+        inline_slice
+            .iter()
+            .filter_map(Option::as_ref)
+            .chain(spilled_slice.iter())
+    }
+}
+
+tokio::task_local! {
+    static ACTIVE_MUTATIONS: InlineMutationStack;
+}
+
+fn push_active_mutation(owner_ptr: usize, id: Option<EntryId>) -> InlineMutationStack {
     let mut stack = ACTIVE_MUTATIONS.try_with(Clone::clone).unwrap_or_default();
     stack.push((owner_ptr, id));
     stack
@@ -312,7 +366,10 @@ impl ManagedLiveUpdate {
             .get_mut(&self.id)
             .filter(|row| row.revision == self.revision && row.fiber.id() == self.fiber_id)
             .ok_or(ManagedMutationError::Conflict)?;
-        row.revision += 1;
+        row.revision = row
+            .revision
+            .checked_add(1)
+            .expect("managed occurrence revision exhausted");
         row.entry = self.entry;
         Ok(ManagedEntry {
             owner: self.owner.clone(),
@@ -414,7 +471,7 @@ impl Drop for ManagedAdmissionResult {
         let Some(ManagedAdmissionOutcome::Ready { fiber, .. }) = self.outcome.take() else {
             return;
         };
-        let mut guard = LoadRollbackGuard::new(self.logger.clone());
+        let mut guard = FiberRollbackGuard::new(self.logger.clone());
         guard.push_fiber(fiber);
     }
 }
@@ -458,28 +515,40 @@ impl ManagedAdmissionBatch {
                     context,
                     prepared,
                 } = candidate;
-                let result = context.spawn(prepared).await;
+                let outcome = match AssertUnwindSafe(context.spawn(prepared))
+                    .catch_unwind()
+                    .await
+                {
+                    Ok(Ok(fiber)) => ManagedAdmissionOutcome::Ready {
+                        id,
+                        entry,
+                        context,
+                        fiber,
+                    },
+                    Ok(Err(error)) => ManagedAdmissionOutcome::Failed {
+                        id,
+                        diagnostic: error.to_string(),
+                    },
+                    Err(payload) => ManagedAdmissionOutcome::Failed {
+                        id,
+                        diagnostic: format!(
+                            "managed admission panicked: {}",
+                            cordis_core::__internal::consume_panic_payload(payload)
+                        ),
+                    },
+                };
                 ManagedAdmissionResult {
                     index,
-                    outcome: Some(match result {
-                        Ok(fiber) => ManagedAdmissionOutcome::Ready {
-                            id,
-                            entry,
-                            context,
-                            fiber,
-                        },
-                        Err(error) => ManagedAdmissionOutcome::Failed {
-                            id,
-                            diagnostic: error.to_string(),
-                        },
-                    }),
+                    outcome: Some(outcome),
                     logger: task_logger,
                 }
             });
         }
         let mut outcomes = Vec::new();
-        while let Some(outcome) = tasks.join_next().await {
-            outcomes.push(outcome.expect("managed admission task panicked"));
+        while let Some(join_result) = tasks.join_next().await {
+            if let Ok(result) = join_result {
+                outcomes.push(result);
+            }
         }
         outcomes.sort_by_key(|outcome| outcome.index);
         let mut batch = Self::new(logger);
@@ -501,7 +570,7 @@ impl Drop for ManagedAdmissionBatch {
         if rows.is_empty() {
             return;
         }
-        let mut guard = LoadRollbackGuard::new(self.logger.clone());
+        let mut guard = FiberRollbackGuard::new(self.logger.clone());
         for row in rows {
             if let ManagedAdmissionOutcome::Ready { fiber, .. } = row {
                 guard.push_fiber(fiber);
@@ -552,7 +621,7 @@ impl Drop for ManagedHandoff {
         let Some(rows) = self.rows.take() else {
             return;
         };
-        let mut guard = LoadRollbackGuard::new(self.logger.clone());
+        let mut guard = FiberRollbackGuard::new(self.logger.clone());
         for (_, _, _, fiber) in rows {
             guard.push_fiber(fiber);
         }
@@ -583,7 +652,10 @@ impl ManagedLoad {
                     .ok_or(ManagedMutationError::Conflict)?;
                 if !state.in_flight.contains(id) {
                     state.in_flight.insert(id.clone());
-                    state.pending_mutations += 1;
+                    state.pending_mutations = state
+                        .pending_mutations
+                        .checked_add(1)
+                        .expect("pending mutation counter exhausted");
                     return Ok((
                         row,
                         MutationReservation {
@@ -629,7 +701,10 @@ impl ManagedLoad {
                 }
                 if !state.in_flight.contains(id) {
                     state.in_flight.insert(id.clone());
-                    state.pending_mutations += 1;
+                    state.pending_mutations = state
+                        .pending_mutations
+                        .checked_add(1)
+                        .expect("pending mutation counter exhausted");
                     return Ok(MutationReservation {
                         owner: self.clone(),
                         id: id.clone(),
@@ -654,7 +729,7 @@ impl ManagedLoad {
     fn release_mutation(&self, id: &EntryId) {
         let mut state = self.state.lock();
         assert!(state.in_flight.remove(id), "reserved Loader mutation");
-        state.pending_mutations -= 1;
+        state.pending_mutations = state.pending_mutations.saturating_sub(1);
         drop(state);
         self.mutation_completed.notify_waiters();
     }
@@ -687,7 +762,7 @@ impl ManagedLoad {
         Self {
             state: Arc::new(Mutex::new({
                 let mut occurrences = HashMap::with_capacity(rows.len());
-                let mut domains = Vec::new();
+                let mut domains = OrderedRuntimeDomains::new();
                 for (id, entry, context, fiber) in rows {
                     domains.extend(fiber.executor_domain());
                     occurrences.insert(
@@ -823,17 +898,11 @@ impl ManagedLoad {
                 return Ok(());
             }
             state.disposed = true;
-            let mut seen = HashSet::new();
-            let domains = std::mem::take(&mut state.domains)
-                .into_iter()
-                .rev()
-                .filter(|domain| seen.insert(domain.identity()))
-                .collect::<Vec<_>>();
+            let domains = std::mem::take(&mut state.domains).into_vec();
             // The terminal driver reverses this roster. Domains follow all
             // Fiber barriers, even if one member reports a cleanup failure.
             let mut members = domains
                 .into_iter()
-                .rev()
                 .map(TerminalMember::Domain)
                 .collect::<Vec<_>>();
             members.extend(
@@ -851,12 +920,8 @@ impl ManagedLoad {
                         .dispose()
                         .await
                         .map_err(ManagedMutationError::Dispose)?;
-                    if let Some(failure) =
-                        cordis_core::__internal::terminal_cleanup_failures(&fiber).first()
-                    {
-                        return Err(ManagedMutationError::TerminalCleanup(
-                            failure.diagnostic.clone(),
-                        ));
+                    if let Some(error) = collect_fiber_cleanup_error(&fiber) {
+                        return Err(error);
                     }
                     Ok(())
                 }
@@ -922,7 +987,8 @@ impl ManagedLoad {
         };
         let rollback = match resolve_entry(&current.entry, resolver) {
             Ok(Some(prepared)) => prepared.into_change(),
-            _ => return Err(ManagedMutationError::RollbackUnavailable),
+            Ok(None) => return Err(ManagedMutationError::RollbackUnavailable(None)),
+            Err(error) => return Err(ManagedMutationError::RollbackUnavailable(Some(error))),
         };
         let change = prepared.into_change();
         let owner = self.clone();
@@ -958,7 +1024,10 @@ impl ManagedLoad {
                         .get_mut(&id)
                         .filter(|row| row.revision == revision)
                         .ok_or(ManagedMutationError::Conflict)?;
-                    row.revision += 1;
+                    row.revision = row
+                        .revision
+                        .checked_add(1)
+                        .expect("managed occurrence revision exhausted");
                     row.entry = entry;
                     Ok(ManagedEntry {
                         owner: owner.clone(),
@@ -1047,10 +1116,12 @@ impl ManagedLoad {
                     let id = removed.id;
                     let revision = removed.revision;
                     let mut candidate = Some(candidate);
-                    let rejected = {
+                    let reject_err = {
                         let mut state = owner.state.lock();
-                        if state.disposed || state.occurrences.contains_key(&id) {
-                            true
+                        if state.disposed {
+                            Some(ManagedMutationError::Disposed)
+                        } else if state.occurrences.contains_key(&id) {
+                            Some(ManagedMutationError::Conflict)
                         } else {
                             state
                                 .domains
@@ -1064,15 +1135,15 @@ impl ManagedLoad {
                                     fiber: candidate.take().expect("candidate inserted once"),
                                 },
                             );
-                            false
+                            None
                         }
                     };
-                    if rejected {
+                    if let Some(err) = reject_err {
                         let _ = candidate
                             .expect("rejected candidate remains owned")
                             .dispose()
                             .await;
-                        return Err(ManagedMutationError::Conflict);
+                        return Err(err);
                     }
                     Ok(ManagedEntry {
                         owner: owner.clone(),
@@ -1119,6 +1190,19 @@ where
     first_error.map_or(Ok(()), Err)
 }
 
+fn collect_fiber_cleanup_error(fiber: &FiberHandle) -> Option<ManagedMutationError> {
+    let failures = cordis_core::__internal::terminal_cleanup_failures(fiber);
+    if failures.is_empty() {
+        return None;
+    }
+    let combined = failures
+        .iter()
+        .map(|f| f.diagnostic.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(ManagedMutationError::TerminalCleanup(combined))
+}
+
 /// One transactional Loader mutation failure.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -1149,7 +1233,7 @@ pub enum ManagedMutationError {
     Vetoed,
     /// The previous declaration could not be reconstructed for rollback.
     #[error("the previous Loader occurrence could not be prepared for rollback")]
-    RollbackUnavailable,
+    RollbackUnavailable(Option<crate::resolver::ResolverFailure>),
     /// A failed replacement could not restore the previous declaration.
     #[error("Core update control vetoed restoration of the previous Loader occurrence")]
     RollbackVetoed,

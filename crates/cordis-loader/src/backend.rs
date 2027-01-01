@@ -214,11 +214,7 @@ impl BackendRegistry {
     }
 
     /// Returns the first registered backend supporting the given bundle `(target, abi)` pair.
-    pub fn match_bundle_target(
-        &self,
-        target: &str,
-        abi: &str,
-    ) -> Option<&Arc<dyn RuntimeBackend>> {
+    pub fn match_bundle_target(&self, target: &str, abi: &str) -> Option<&Arc<dyn RuntimeBackend>> {
         self.backends
             .iter()
             .find(|b| b.supports_bundle_target(target, abi))

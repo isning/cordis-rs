@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use cordis_core::{Context, FiberHandle, PreparedPlugin};
 use cordis_bundle::{RuntimeDeps, WasmBundleExtension};
+use cordis_core::{Context, FiberHandle, PreparedPlugin};
 use cordis_foreign::{ExecutorMetrics, StagedFileLease};
 use cordis_permissions::{PermissionChecker, PermissionGrant, PermissionLockEntry};
 use parking_lot::{Mutex as SyncMutex, RwLock};
@@ -18,31 +18,21 @@ use tokio::sync::{Notify, Semaphore};
 
 const LIFECYCLE_READ_PERMITS: u32 = 1 << 20;
 
+use crate::backend::SandboxLevel;
 use crate::bundle_routing::{
     BundleRoutingError, BundleSelectionPolicy, HostBundleManifest, MAX_BUNDLE_ARTIFACT_BYTES,
     read_regular_file_bounded_nofollow,
 };
 use crate::permissions_host::{
-    HostPermissionStore, PermissionHostError,
-    lock_entry_from_entitlements,
+    HostPermissionStore, PermissionHostError, lock_entry_from_entitlements,
 };
 use crate::plan::{InjectEntry, PluginEntry};
 use crate::resolver::PluginRequest;
-use crate::backend::SandboxLevel;
 use crate::routing::{
     ArtifactKind, ArtifactRoutingError, UnifiedArtifactResolver, detect_artifact_kind,
     detect_artifact_kind_from_bytes, locate_bundle_file, prepare_container_and_checker,
     prepare_container_dirs, validate_bundle_target_matches_kind,
 };
-
-#[cfg(unix)]
-fn current_euid() -> u32 {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: `geteuid(2)` is an infallible POSIX syscall with no preconditions.
-    unsafe { geteuid() }
-}
 
 /// Structured error returned during artifact staging or dynamic hot reload.
 #[derive(Debug, Error)]
@@ -81,6 +71,29 @@ pub enum HotReloadError {
         /// Diagnostic error detail.
         detail: String,
     },
+    /// Both the new generation spawn and rollback to the previous generation failed.
+    #[error(
+        "failed to spawn generation {failed_generation} of `{key}` ({spawn_detail}) and rollback to generation {previous_generation} failed: {rollback_error}"
+    )]
+    RollbackFailed {
+        /// Logical plugin key.
+        key: String,
+        /// New generation number that failed to spawn.
+        failed_generation: u64,
+        /// Previous generation number that failed to restore.
+        previous_generation: u64,
+        /// Diagnostic detail from the failed new generation spawn.
+        spawn_detail: String,
+        /// Underlying error from the failed rollback attempt.
+        #[source]
+        rollback_error: Box<HotReloadError>,
+    },
+    /// Multiple slots failed during `shutdown_all`.
+    #[error("hot-reload shutdown encountered {} failures", failures.len())]
+    ShutdownFailed {
+        /// Individual slot shutdown failures collected across all drained slots.
+        failures: Vec<HotReloadError>,
+    },
     /// Draining/disposing the retired `FiberHandle` generation failed.
     #[error("failed to drain generation {generation} of `{key}`: {detail}")]
     DrainFailed {
@@ -112,11 +125,11 @@ pub enum HotReloadError {
 pub struct HotReloadPolicy {
     /// Unload policy for native Rust `stabby` `cdylib` artifacts.
     ///
-    /// Defaults to [`NativeUnloadPolicy::RetainMapping`] so OS `dlclose` /
+    /// Defaults to `NativeUnloadPolicy::RetainMapping` so OS `dlclose` /
     /// TLS destructor hazards never segfault across repeated reloads.
     /// Unload policy for minimal `extern "C"` native `.so` artifacts.
     ///
-    /// Defaults to [`NativeUnloadPolicy::RetainMapping`] for maximum safety
+    /// Defaults to `NativeUnloadPolicy::RetainMapping` for maximum safety
     /// across arbitrary C/C++/Zig/Go shared libraries.
     /// Maximum duration to wait for in-flight calls to drain after flipping
     /// the generation admission gate from `Active` to `Draining` before
@@ -127,7 +140,6 @@ pub struct HotReloadPolicy {
 impl Default for HotReloadPolicy {
     fn default() -> Self {
         Self {
-
             drain_timeout: Duration::from_secs(5),
         }
     }
@@ -273,118 +285,12 @@ impl ArtifactStagingDir {
     /// owned by the current effective UID.
     pub fn new(root: impl AsRef<Path>) -> Result<Self, HotReloadError> {
         let root_path = root.as_ref().to_path_buf();
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
-        builder
-            .create(&root_path)
-            .map_err(|source| HotReloadError::Io {
+        cordis_bundle::safe_fs::ensure_private_dir(&root_path).map_err(|source| {
+            HotReloadError::Io {
                 path: root_path.clone(),
                 source,
-            })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-            let dir_file = {
-                let parent = root_path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-                let leaf = root_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .ok_or_else(|| HotReloadError::Io {
-                        path: root_path.clone(),
-                        source: std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "staging directory must have a valid directory name",
-                        ),
-                    })?;
-                let rel =
-                    cordis_bundle::SafeRelPath::parse(leaf).map_err(|err| HotReloadError::Io {
-                        path: root_path.clone(),
-                        source: std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            err.to_string(),
-                        ),
-                    })?;
-                let (_, file) =
-                    cordis_bundle::safe_fs::open_confined_dir(parent, &rel).map_err(|err| {
-                        let source = match err {
-                            cordis_bundle::SafeFsError::Io { source, .. } => source,
-                            other => std::io::Error::new(
-                                std::io::ErrorKind::PermissionDenied,
-                                other.to_string(),
-                            ),
-                        };
-                        HotReloadError::Io {
-                            path: root_path.clone(),
-                            source,
-                        }
-                    })?;
-                file
-            };
-            let meta = dir_file.metadata().map_err(|source| HotReloadError::Io {
-                path: root_path.clone(),
-                source,
-            })?;
-            if !meta.is_dir() {
-                return Err(HotReloadError::Io {
-                    path: root_path,
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "staging directory must be a real directory, not a symlink",
-                    ),
-                });
             }
-            let euid = current_euid();
-            if meta.uid() != euid {
-                return Err(HotReloadError::Io {
-                    path: root_path,
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!(
-                            "staging directory is owned by uid {}, expected current euid {euid}",
-                            meta.uid()
-                        ),
-                    ),
-                });
-            }
-            dir_file
-                .set_permissions(std::fs::Permissions::from_mode(0o700))
-                .map_err(|source| HotReloadError::Io {
-                    path: root_path.clone(),
-                    source,
-                })?;
-        }
-        #[cfg(not(unix))]
-        {
-            let meta =
-                std::fs::symlink_metadata(&root_path).map_err(|source| HotReloadError::Io {
-                    path: root_path.clone(),
-                    source,
-                })?;
-            #[cfg(windows)]
-            let is_reparse = {
-                use std::os::windows::fs::MetadataExt as _;
-                (meta.file_attributes() & 0x0400) != 0
-            };
-            #[cfg(not(windows))]
-            let is_reparse = false;
-            if meta.file_type().is_symlink() || is_reparse || !meta.is_dir() {
-                return Err(HotReloadError::Io {
-                    path: root_path,
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "staging directory must be a real directory, not a symlink",
-                    ),
-                });
-            }
-        }
+        })?;
         Ok(Self {
             root: root_path,
             next_generation: AtomicU64::new(0),
@@ -400,7 +306,7 @@ impl ArtifactStagingDir {
     /// publish a unique versioned copy inside the staging directory.
     ///
     /// Opens with `O_NOFOLLOW | O_NONBLOCK` on Unix, verifies a regular file,
-    /// and enforces [`MAX_BUNDLE_ARTIFACT_BYTES`].
+    /// and enforces `MAX_BUNDLE_ARTIFACT_BYTES`.
     pub fn stage_artifact(
         &self,
         logical_key: &str,
@@ -422,7 +328,24 @@ impl ArtifactStagingDir {
         source_path: &Path,
         bytes: &[u8],
     ) -> Result<StagedArtifact, HotReloadError> {
-        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let generation = {
+            let mut cur = self.next_generation.load(Ordering::SeqCst);
+            loop {
+                let next = cur.checked_add(1).ok_or_else(|| HotReloadError::Io {
+                    path: self.root.clone(),
+                    source: std::io::Error::other("staging generation counter exhausted"),
+                })?;
+                match self.next_generation.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break next,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
         let sha256_hex = format!("p{}-g{generation}", std::process::id());
         let sanitized_key: String = logical_key
             .chars()
@@ -1317,44 +1240,60 @@ impl HotReloadController {
                         permission_store_for_rb.as_ref(),
                         old_runtime_deps_rb.as_ref(),
                     )
-                    .await
-                    .ok();
+                    .await;
 
-                    let rolled_back = match old_prepared {
-                        Some(old_prepared) => root.spawn(old_prepared).await.ok(),
-                        None => None,
+                    let rollback_result = match old_prepared {
+                        Ok(old_prepared) => root.spawn(old_prepared).await.map_err(|err| {
+                            HotReloadError::SpawnFailed {
+                                key: key_owned.clone(),
+                                generation: prev_gen,
+                                detail: err.to_string(),
+                            }
+                        }),
+                        Err(err) => Err(err),
                     };
 
-                    if let Some(restored_handle) = rolled_back {
-                        slots.write().insert(
-                            key_owned.clone(),
-                            LiveReloadSlot {
-                                source_path,
-                                bundle_plugin_id: expected_plugin_id,
-                                bundle_lock_baseline: old_lock_baseline,
-                                selected_target_abi: old_target_abi,
-                                wasm_extension: old_wasm_extension,
-                                checker: old_checker,
-                                runtime_deps: old_runtime_deps,
-                                config: old_config,
-                                inject,
-                                generation: prev_gen,
-                                staged_lease: old_staged_lease,
-                                sha256_hex: old_sha256_hex,
-                                artifact_kind: old_artifact_kind,
-                                handle: restored_handle,
-                                gate: Arc::new(GenerationGate::new(prev_gen)),
-                            },
-                        );
-                        reload_guard.active = false;
+                    match rollback_result {
+                        Ok(restored_handle) => {
+                            slots.write().insert(
+                                key_owned.clone(),
+                                LiveReloadSlot {
+                                    source_path,
+                                    bundle_plugin_id: expected_plugin_id,
+                                    bundle_lock_baseline: old_lock_baseline,
+                                    selected_target_abi: old_target_abi,
+                                    wasm_extension: old_wasm_extension,
+                                    checker: old_checker,
+                                    runtime_deps: old_runtime_deps,
+                                    config: old_config,
+                                    inject,
+                                    generation: prev_gen,
+                                    staged_lease: old_staged_lease,
+                                    sha256_hex: old_sha256_hex,
+                                    artifact_kind: old_artifact_kind,
+                                    handle: restored_handle,
+                                    gate: Arc::new(GenerationGate::new(prev_gen)),
+                                },
+                            );
+                            reload_guard.active = false;
+                            return Err(HotReloadError::SpawnFailed {
+                                key: key_owned,
+                                generation: new_gen,
+                                detail: spawn_err.to_string(),
+                            });
+                        }
+                        Err(rollback_err) => {
+                            // Dropping `reload_guard` removes the dead slot, clears the resolver
+                            // entries, and drops `old_staged_lease`.
+                            return Err(HotReloadError::RollbackFailed {
+                                key: key_owned,
+                                failed_generation: new_gen,
+                                previous_generation: prev_gen,
+                                spawn_detail: spawn_err.to_string(),
+                                rollback_error: Box::new(rollback_err),
+                            });
+                        }
                     }
-                    // If rollback failed, dropping `reload_guard` removes the dead slot,
-                    // clears the resolver entries, and drops `old_staged_lease`.
-                    return Err(HotReloadError::SpawnFailed {
-                        key: key_owned,
-                        generation: new_gen,
-                        detail: spawn_err.to_string(),
-                    });
                 }
             };
 
@@ -1496,7 +1435,12 @@ impl HotReloadController {
         let _lifecycle = self
             .lifecycle_lock
             .acquire_many(LIFECYCLE_READ_PERMITS)
-            .await;
+            .await
+            .map_err(|err| HotReloadError::DrainFailed {
+                key: "<shutdown>".to_owned(),
+                generation: 0,
+                detail: err.to_string(),
+            })?;
         let drained: Vec<(String, LiveReloadSlot)> = self.slots.write().drain().collect();
         self.key_locks.lock().clear();
 
@@ -1534,24 +1478,16 @@ impl HotReloadController {
         }
         drop(_lifecycle);
 
-        let mut first_err: Option<HotReloadError> = None;
+        let mut failures: Vec<HotReloadError> = Vec::new();
         for handle in handles {
             match handle.await {
                 Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-                Err(join_err) => {
-                    if first_err.is_none() {
-                        first_err = Some(HotReloadError::DrainFailed {
-                            key: "<shutdown-task>".to_owned(),
-                            generation: 0,
-                            detail: join_err.to_string(),
-                        });
-                    }
-                }
+                Ok(Err(err)) => failures.push(err),
+                Err(join_err) => failures.push(HotReloadError::DrainFailed {
+                    key: "<shutdown-task>".to_owned(),
+                    generation: 0,
+                    detail: join_err.to_string(),
+                }),
             }
         }
 
@@ -1565,9 +1501,10 @@ impl HotReloadController {
             notified.await;
         }
 
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
+        match failures.len() {
+            0 => Ok(()),
+            1 => Err(failures.pop().expect("single failure present")),
+            _ => Err(HotReloadError::ShutdownFailed { failures }),
         }
     }
 }

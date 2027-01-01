@@ -12,8 +12,8 @@ use harness::cordis_test;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use cordis_core::{Context as CoreContext, FiberState};
 use cordis_backend_native::{StabbyExecutor, StabbyLoadOptions, install_native_bridge};
+use cordis_core::{Context as CoreContext, FiberState};
 use cordis_plugin_sdk::prelude::*;
 use serde_json::json;
 use stabby_interop_contract::{

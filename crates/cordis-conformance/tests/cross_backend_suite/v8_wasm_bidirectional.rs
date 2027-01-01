@@ -2,16 +2,19 @@
 //! (`WasmtimeExecutor`, `cordis:plugin@0.4.0`) through one `cordis-core` authority.
 
 use crate::harness::{self, cordis_test};
+use cordis_backend_v8::{
+    V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8CompatibilityDomainOptions,
+    V8GuestConfig,
+};
+use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
 use cordis_core::event::{
     ListenerOptions, OpaqueWirePayload, QueryOutcome, Routing, WireBytes, observer,
 };
 use cordis_core::service::{PortableContract, ServiceName};
 use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
-use cordis_foreign::{CodecId, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor, bind_codec_service};
-use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
-use cordis_backend_v8::{
-    V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8CompatibilityDomainOptions,
-    V8GuestConfig,
+use cordis_foreign::{
+    CodecId, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
+    bind_codec_service,
 };
 use parking_lot::Mutex;
 use std::collections::BTreeSet;

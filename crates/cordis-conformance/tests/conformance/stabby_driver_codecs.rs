@@ -5,8 +5,10 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use cordis_backend_native::{
+    NativeUnloadPolicy, StabbyExecutor, StabbyLoadOptions, install_native_bridge,
+};
 use cordis_core::Context as CoreContext;
-use cordis_backend_native::{NativeUnloadPolicy, StabbyExecutor, StabbyLoadOptions, install_native_bridge};
 use cordis_plugin_abi::bytes::{AbiBytes, AbiStr};
 use cordis_plugin_abi::core_bridge::{
     CallPortableRequest, NativeBridgeService, PortableLaneSpec, ProvideServiceRequest,

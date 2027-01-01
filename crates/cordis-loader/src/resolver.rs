@@ -247,7 +247,7 @@ where
     P: Plugin,
     P::Config: DeserializeOwned,
 {
-    let typed = serde_json::from_value::<P::Config>(config.clone())
+    let typed = <P::Config as serde::Deserialize>::deserialize(config)
         .map_err(JsonPrepareError::deserialize)?;
     let input = plugin.prepare(typed).map_err(JsonPrepareError::prepare)?;
     Ok(PreparedPlugin::from_input(plugin, input))
@@ -265,7 +265,7 @@ where
     S: ConfigurableService,
     S::Config: DeserializeOwned,
 {
-    let typed = serde_json::from_value::<S::Config>(config.clone())
+    let typed = <S::Config as serde::Deserialize>::deserialize(config)
         .map_err(JsonPrepareError::deserialize)?;
     S::prepare_config(typed).map_err(JsonPrepareError::prepare)
 }
@@ -286,13 +286,7 @@ pub(crate) fn resolve_entry<R: PluginResolver + ?Sized>(
         Ok(Ok(prepared)) => Ok(prepared),
         Ok(Err(diagnostic)) => Err(ResolverFailure::returned(diagnostic)),
         Err(payload) => {
-            let diagnostic = if let Some(message) = payload.downcast_ref::<&'static str>() {
-                (*message).to_owned()
-            } else if let Some(message) = payload.downcast_ref::<String>() {
-                message.clone()
-            } else {
-                "non-string panic payload".to_owned()
-            };
+            let diagnostic = cordis_core::__internal::consume_panic_payload(payload);
             Err(ResolverFailure::panicked(diagnostic))
         }
     }

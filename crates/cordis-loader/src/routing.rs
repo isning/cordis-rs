@@ -1,6 +1,6 @@
 //! Zero-VM polyglot artifact detection and async [`RuntimeBackend`] routing for [`crate::LoadPlan`].
 //!
-//! [`UnifiedArtifactResolver`] routes declarative Loader entries across:
+//! `UnifiedArtifactResolver` routes declarative Loader entries across:
 //! - static Rust plugin factories (`StaticFactory`),
 //! - native shared libraries (`NativeCdylib`, `StabbyCdylib`, `CAbiCdylib`) via a registered native backend,
 //! - Wasm Components (`WasmComponent`) and Core Wasm modules (`CoreWasmModule`) via a registered Wasm backend, and
@@ -16,8 +16,8 @@ use cordis_bundle::{SafeRelPath, WasmBundleExtension, safe_fs};
 use cordis_core::{InjectSpec, PreparedPlugin};
 use cordis_foreign::{ExecutorMetrics, NativeAbiTable, StagedFileLease, stage_bytes_to_temp_file};
 use cordis_permissions::{
-    ContainerDirs, PermissionChecker, PermissionGrant, PermissionPolicyInterner,
-    PermissionPreset, PluginAuthority, SharedPermissionRules,
+    ContainerDirs, PermissionChecker, PermissionGrant, PermissionPolicyInterner, PermissionPreset,
+    PluginAuthority, SharedPermissionRules,
 };
 use cordis_permissions_contract::validate_plugin_id;
 use parking_lot::RwLock;
@@ -61,7 +61,7 @@ pub enum ArtifactKind {
     JsPackage,
 }
 
-/// Structured error returned by [`detect_artifact_kind`] or [`UnifiedArtifactResolver`].
+/// Structured error returned by [`detect_artifact_kind`] or `UnifiedArtifactResolver`.
 #[derive(Debug, Error)]
 pub enum ArtifactRoutingError {
     /// Filesystem read or metadata inspection failed.
@@ -192,8 +192,26 @@ pub fn detect_artifact_kind(path: &Path) -> Result<ArtifactKind, ArtifactRouting
         });
     }
     if link_meta.is_dir() {
-        if path.join("package.json").is_file() {
-            return Ok(ArtifactKind::JsPackage);
+        let pkg_json = path.join("package.json");
+        match std::fs::symlink_metadata(&pkg_json) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(ArtifactRoutingError::Io {
+                    path: pkg_json,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing to follow symlink package.json",
+                    ),
+                });
+            }
+            Ok(meta) if meta.is_file() => return Ok(ArtifactKind::JsPackage),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(ArtifactRoutingError::Io {
+                    path: pkg_json,
+                    source,
+                });
+            }
         }
         return Err(ArtifactRoutingError::UnsupportedArtifact {
             path: path.to_path_buf(),
@@ -220,10 +238,12 @@ pub fn detect_artifact_kind(path: &Path) -> Result<ArtifactKind, ArtifactRouting
         source,
     })?;
     let mut header = [0u8; MAX_PROBE_HEADER_BYTES];
-    let n = file.read(&mut header).map_err(|source| ArtifactRoutingError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let n = file
+        .read(&mut header)
+        .map_err(|source| ArtifactRoutingError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
     let _ = file.seek(SeekFrom::Start(0));
 
     detect_artifact_kind_from_bytes(path, &header[..n])
@@ -286,7 +306,10 @@ pub fn validate_bundle_target_matches_kind(
         ("wasm", "wasm-component-v1") => matches!(kind, ArtifactKind::WasmComponent),
         ("wasm", "core-wasm-v1") => matches!(kind, ArtifactKind::CoreWasmModule),
         ("native", "stabby-v1") => {
-            matches!(kind, ArtifactKind::NativeCdylib | ArtifactKind::StabbyCdylib)
+            matches!(
+                kind,
+                ArtifactKind::NativeCdylib | ArtifactKind::StabbyCdylib
+            )
         }
         ("native", "c-abi-v1") => {
             matches!(kind, ArtifactKind::NativeCdylib | ArtifactKind::CAbiCdylib)
@@ -325,7 +348,7 @@ pub(crate) fn stage_verified_bytes_lease(
     })
 }
 
-/// Host-owned shared runtime environment injected into [`UnifiedArtifactResolver`].
+/// Host-owned shared runtime environment injected into `UnifiedArtifactResolver`.
 pub struct HostRuntimeEnv {
     permission_interner: Arc<PermissionPolicyInterner>,
     metrics: Arc<ExecutorMetrics>,
@@ -606,11 +629,7 @@ impl UnifiedArtifactResolver {
         }
     }
 
-    pub(crate) fn register_staged_lease(
-        &self,
-        key: &str,
-        lease: Option<Arc<StagedFileLease>>,
-    ) {
+    pub(crate) fn register_staged_lease(&self, key: &str, lease: Option<Arc<StagedFileLease>>) {
         let mut map = self.artifact_staged_leases.write();
         match lease {
             Some(lease) => {
@@ -826,10 +845,7 @@ impl UnifiedArtifactResolver {
                 }
                 other => ArtifactRoutingError::Io {
                     path: artifact_path.clone(),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        other.to_string(),
-                    ),
+                    source: std::io::Error::new(std::io::ErrorKind::InvalidData, other.to_string()),
                 },
             })?;
             verified_bytes = Some(bytes);
@@ -894,17 +910,19 @@ impl UnifiedArtifactResolver {
             let staged_lease = if let Some(existing) = pre_staged_lease {
                 Some(existing)
             } else if caps.requires_staged_lease {
-                let bytes = verified_bytes.as_deref().ok_or_else(|| {
-                    ArtifactRoutingError::BackendLoad {
-                        backend_id: backend.backend_id(),
-                        path: artifact_path.clone(),
-                        source: BackendLoadError::InvalidArtifact {
-                            backend: backend.backend_id(),
-                            detail: "directory artifact cannot be staged as a single file lease"
-                                .to_owned(),
-                        },
-                    }
-                })?;
+                let bytes =
+                    verified_bytes
+                        .as_deref()
+                        .ok_or_else(|| ArtifactRoutingError::BackendLoad {
+                            backend_id: backend.backend_id(),
+                            path: artifact_path.clone(),
+                            source: BackendLoadError::InvalidArtifact {
+                                backend: backend.backend_id(),
+                                detail:
+                                    "directory artifact cannot be staged as a single file lease"
+                                        .to_owned(),
+                            },
+                        })?;
                 Some(stage_verified_bytes_lease(bytes, &artifact_path)?)
             } else {
                 None
@@ -945,11 +963,12 @@ impl UnifiedArtifactResolver {
         if matches!(kind, ArtifactKind::JsPackage) {
             let js_handler = self.js_handler.read().clone();
             if let Some(handler) = js_handler {
-                let prepared =
-                    handler(&artifact_path, request).map_err(|err| ArtifactRoutingError::JsLoad {
+                let prepared = handler(&artifact_path, request).map_err(|err| {
+                    ArtifactRoutingError::JsLoad {
                         path: artifact_path,
                         message: err.to_string(),
-                    })?;
+                    }
+                })?;
                 return Ok(Some(prepared));
             }
         }

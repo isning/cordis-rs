@@ -9,12 +9,17 @@ mod opcode_and_drain;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use cordis_backend_native::{CAbiDefinition, CAbiExecutor, CAbiLoadError, NativeUnloadPolicy};
+use cordis_backend_wasm::{
+    WasmArtifactKind, WasmComponentDefinition, WasmtimeExecutor, detect_wasm_artifact_kind,
+};
 use cordis_core::event::{ListenerOptions, OpaqueWirePayload, observer};
 use cordis_core::service::{PortableContract, ServiceName};
 use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
-use cordis_backend_native::{CAbiDefinition, CAbiExecutor, CAbiLoadError, NativeUnloadPolicy};
-use cordis_foreign::{CodecId, CodecRequest, CodecResponse, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor, bind_codec_service, provide_codec_service};
-use cordis_backend_wasm::{WasmArtifactKind, WasmComponentDefinition, WasmtimeExecutor, detect_wasm_artifact_kind};
+use cordis_foreign::{
+    CodecId, CodecRequest, CodecResponse, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin,
+    PluginExecutor, bind_codec_service, provide_codec_service,
+};
 use cordis_plugin_abi::c_abi_v1::{STATUS_INVALID_ARG, STATUS_PERMISSION_DENIED};
 use harness::cordis_test;
 use opcode_and_drain::{build_core_wasm_c_abi_module, fixture_dylib_path};

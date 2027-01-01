@@ -29,13 +29,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use cordis_backend_native::install_native_bridge;
 use cordis_core::event::{
     ListenerOptions, OpaqueWirePayload, Routing as CoreRouting, WireCodecMask,
 };
 use cordis_core::service::PortableContract;
 use cordis_core::{Context as CoreContext, Plugin, PreparedPlugin};
 use cordis_foreign::{ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor};
-use cordis_backend_native::install_native_bridge;
 use cordis_plugin_abi::bytes::{AbiBytes, AbiStr};
 use cordis_plugin_abi::core_bridge::{
     BridgedPublicationHandle, NativeBridgeService, PortableLaneSpec, ProvideServiceRequest,

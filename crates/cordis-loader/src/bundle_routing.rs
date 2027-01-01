@@ -178,7 +178,7 @@ impl HostBundleManifest {
     /// Loads and validates a `cordis.bundle.json` file from disk.
     ///
     /// Opens with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` on Unix via `cordis-bundle::safe_fs`,
-    /// verifies a regular file, and enforces [`MAX_BUNDLE_MANIFEST_BYTES`].
+    /// verifies a regular file, and enforces `MAX_BUNDLE_MANIFEST_BYTES`.
     pub fn from_file(path: &Path) -> Result<Self, BundleRoutingError> {
         let bytes = safe_fs::read_regular_file_bounded(
             path,
@@ -328,7 +328,7 @@ impl HostBundleManifest {
     ) -> Result<SelectedBundleArtifact, BundleRoutingError> {
         let canonical = self.to_canonical()?;
         let wasm_extension = canonical.wasm_extension().map_err(map_bundle_err)?;
-        let host_triple = current_host_triple();
+        let host_triple = HOST_TARGET_TRIPLE;
         let caps_satisfied = |a: &HostBundleArtifact| {
             a.required_caps
                 .iter()
@@ -359,7 +359,7 @@ impl HostBundleManifest {
         }
         .ok_or_else(|| BundleRoutingError::NoCompatibleArtifact {
             plugin_id: self.plugin_id.clone(),
-            host_triple,
+            host_triple: host_triple.to_owned(),
         })?;
 
         let rel_entry = SafeRelPath::parse(&chosen.entry)

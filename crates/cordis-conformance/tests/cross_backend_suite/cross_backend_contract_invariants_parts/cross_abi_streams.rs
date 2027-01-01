@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use cordis_backend_native::install_native_bridge;
+use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
 use cordis_core::Context as CoreContext;
 use cordis_core::service::ServiceName;
 use cordis_foreign::{CodecId, CodecSet, bind_codec_service};
-use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
-use cordis_backend_native::install_native_bridge;
 use cordis_plugin_abi::bytes::AbiBytes;
 use cordis_plugin_abi::core_bridge::{NativeBridgeService, WireStreamRxOps};
 use cordis_plugin_abi::future::AbiFuture;

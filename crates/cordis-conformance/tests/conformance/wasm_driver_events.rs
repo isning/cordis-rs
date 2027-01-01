@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
+use cordis_backend_native::install_native_bridge;
+use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
 use cordis_core::Context as CoreContext;
 use cordis_core::event::{OpaqueWirePayload, Routing, WireBytes};
-use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
-use cordis_backend_native::install_native_bridge;
 use cordis_plugin_abi::bytes::AbiBytes;
 use cordis_plugin_abi::core_bridge::{CallPortableRequest, NativeBridgeService};
 use cordis_plugin_abi::stabby_v1::AbiEnvelope;

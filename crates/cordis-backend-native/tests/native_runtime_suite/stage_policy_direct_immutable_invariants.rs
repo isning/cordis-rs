@@ -19,8 +19,11 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::json;
 
+use cordis_backend_native::{
+    NativeUnloadPolicy, StabbyExecutor, StabbyLoadError, StabbyLoadOptions, StagePolicy,
+    stage_dynamic_library_bytes_lease,
+};
 use cordis_core::Context as CoreContext;
-use cordis_backend_native::{NativeUnloadPolicy, StabbyExecutor, StabbyLoadError, StabbyLoadOptions, StagePolicy, stage_dynamic_library_bytes_lease};
 
 fn build_fixture(_dir_name: &str, crate_stem: &str) -> PathBuf {
     use crate::fixtures;

@@ -7,10 +7,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use cordis_backend_native::NativeUnloadPolicy;
 use cordis_core::service::{PortableContract, ServiceName};
 use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
-use cordis_foreign::{CodecId, CodecRequest, CodecResponse, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor, bind_codec_service, provide_codec_service};
-use cordis_backend_native::NativeUnloadPolicy;
+use cordis_foreign::{
+    CodecId, CodecRequest, CodecResponse, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin,
+    PluginExecutor, bind_codec_service, provide_codec_service,
+};
 use cordis_loader::outcome::EntryOutcome;
 use cordis_loader::plan::{InjectEntry, IsolateEntry, LoadPlanBuilder, PluginEntry, RealmPolicy};
 use cordis_loader::routing::{ArtifactKind, UnifiedArtifactResolver, detect_artifact_kind};

@@ -4,11 +4,13 @@
 use crate::harness;
 use std::time::Duration;
 
+use cordis_backend_native::install_native_bridge;
+use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
 use cordis_core::Context as CoreContext;
 use cordis_core::service::ServiceName;
-use cordis_foreign::{CodecId, CodecSet, WasmAllocationMode, WasmResourceLimits, bind_codec_service};
-use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
-use cordis_backend_native::install_native_bridge;
+use cordis_foreign::{
+    CodecId, CodecSet, WasmAllocationMode, WasmResourceLimits, bind_codec_service,
+};
 use cordis_plugin_abi::bytes::AbiBytes;
 use cordis_plugin_abi::v1::CodecMask;
 

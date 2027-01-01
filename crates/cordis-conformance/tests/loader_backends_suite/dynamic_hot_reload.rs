@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 
 use cordis_core::service::{PortableContract, ServiceName};
 use cordis_core::{Context, FiberState, InjectSpec, Plugin, PreparedPlugin};
-use cordis_foreign::{CodecId, CodecResponse, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor, bind_codec_service};
+use cordis_foreign::{
+    CodecId, CodecResponse, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin,
+    PluginExecutor, bind_codec_service,
+};
 use cordis_loader::hot_reload::{HotReloadController, HotReloadError, HotReloadPolicy};
 use cordis_loader::routing::{ArtifactKind, ArtifactRoutingError};
 use parking_lot::Mutex;

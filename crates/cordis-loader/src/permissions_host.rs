@@ -361,7 +361,7 @@ impl HostPermissionStore {
         }
         let policy = self.policy.effective_policy_for(plugin_id);
         let narrowed_lock = existing_lock.map(|existing| {
-            let mut lock = requested.clone();
+            let mut lock = requested;
             if existing.allow_private_listen
                 && !lock.allow_private_listen
                 && lock

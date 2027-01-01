@@ -1,9 +1,9 @@
 //! Lightweight in-memory [`RuntimeBackend`] mocks for zero-VM `cordis-loader` tests.
 
 use std::collections::HashMap;
-use std::time::Duration;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use cordis_core::{Context, InjectSpec, Plugin, PreparedPlugin};
 use cordis_loader::backend::{
@@ -163,7 +163,9 @@ impl RuntimeBackend for MockBackend {
                 probe
                     .extension
                     .is_some_and(|e| matches!(e, "js" | "mjs" | "cjs" | "ts" | "mts" | "cts"))
-                    || probe.display_path.is_some_and(|p| p.join("package.json").is_file())
+                    || probe
+                        .display_path
+                        .is_some_and(|p| p.join("package.json").is_file())
             }
             SandboxLevel::UnsandboxedNative => {
                 probe
@@ -213,10 +215,12 @@ impl RuntimeBackend for MockBackend {
                 fail_activate,
                 live,
             };
-            let input = plugin.prepare(config_str).map_err(|e| BackendLoadError::Backend {
-                backend: backend_name,
-                source: Box::new(e),
-            })?;
+            let input = plugin
+                .prepare(config_str)
+                .map_err(|e| BackendLoadError::Backend {
+                    backend: backend_name,
+                    source: Box::new(e),
+                })?;
             Ok(PreparedPlugin::from_input(plugin, input))
         })
     }

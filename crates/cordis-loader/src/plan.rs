@@ -14,7 +14,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 #[cfg(feature = "internal-api")]
-use crate::handoff::LoadRollbackGuard;
+use crate::handoff::FiberRollbackGuard;
+use crate::handoff::LoadOutcomeHandoff;
 
 struct Lineage;
 struct Occurrence;
@@ -306,11 +307,6 @@ enum PlanEntry {
     Plugin(PluginEntry),
     Group,
 }
-impl PlanEntry {
-    fn is_parent_capable(&self) -> bool {
-        matches!(self, Self::Plugin(_) | Self::Group)
-    }
-}
 
 #[derive(Clone)]
 struct PlanNode {
@@ -327,18 +323,22 @@ struct PlanNode {
 pub struct LoadPlanBuilder {
     lineage: Arc<Lineage>,
     nodes: Vec<PlanNode>,
+    parent_capable: HashSet<EntryId>,
+}
+
+impl Default for LoadPlanBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LoadPlanBuilder {
     /// Start a fresh empty plan lineage.
-    ///
-    /// `new` is intentionally the sole frozen constructor; `Default` is not
-    /// part of the public plan contract.
-    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Self {
             lineage: Arc::new(Lineage),
             nodes: Vec::new(),
+            parent_capable: HashSet::new(),
         }
     }
 
@@ -351,6 +351,7 @@ impl LoadPlanBuilder {
         self.validate_parent(parent)?;
         let id = EntryId::new(&self.lineage);
         validate_plugin(&id, &entry)?;
+        self.parent_capable.insert(id.clone());
         self.nodes.push(PlanNode {
             id: id.clone(),
             parent: parent.cloned(),
@@ -369,6 +370,7 @@ impl LoadPlanBuilder {
         // Group names are source syntax; frozen group semantics are structural only.
         let _ = group;
         let id = EntryId::new(&self.lineage);
+        self.parent_capable.insert(id.clone());
         self.nodes.push(PlanNode {
             id: id.clone(),
             parent: parent.cloned(),
@@ -377,11 +379,14 @@ impl LoadPlanBuilder {
         Ok(id)
     }
 
-    /// Validate the complete lineage and freeze it without renumbering IDs.
+    /// Freeze the already-validated lineage and precompute execution order without renumbering IDs.
     pub fn finish(self) -> Result<LoadPlan, PlanError> {
-        validate_complete(&self.lineage, &self.nodes)?;
+        let execution_order = compute_execution_order(&self.nodes);
         Ok(LoadPlan {
-            inner: Arc::new(LoadPlanInner { nodes: self.nodes }),
+            inner: Arc::new(LoadPlanInner {
+                nodes: self.nodes,
+                execution_order,
+            }),
         })
     }
 
@@ -389,12 +394,7 @@ impl LoadPlanBuilder {
         let Some(parent) = parent else {
             return Ok(());
         };
-        let admitted = parent.belongs_to(&self.lineage)
-            && self
-                .nodes
-                .iter()
-                .any(|node| node.id == *parent && node.entry.is_parent_capable());
-        if admitted {
+        if parent.belongs_to(&self.lineage) && self.parent_capable.contains(parent) {
             Ok(())
         } else {
             Err(PlanError::ForeignParent {
@@ -422,6 +422,7 @@ pub struct LoadPlan {
 // publishing navigation or storage representation.
 struct LoadPlanInner {
     nodes: Vec<PlanNode>,
+    execution_order: Box<[usize]>,
 }
 
 /// Ephemeral realm-label interpretation for one `LoadPlan::load` call.
@@ -497,7 +498,7 @@ impl LoadPlan {
         let mut realms = RealmEnvironment::new();
         let mut startup = Vec::with_capacity(self.inner.nodes.len());
 
-        for index in self.execution_order() {
+        for &index in self.execution_order() {
             let node = &self.inner.nodes[index];
             let inherited_disabled = node
                 .parent
@@ -583,19 +584,19 @@ impl LoadPlan {
                 });
                 continue;
             };
-            let mut fiber_guard = LoadRollbackGuard::new(ctx.logger());
+            let mut fiber_guard = FiberRollbackGuard::new(ctx.logger());
             fiber_guard.push_fiber(fiber);
             let state = match ready.expect("ready outcome accompanies admitted Fiber") {
                 Ok(cordis_core::FiberState::Active) => {
                     let fiber = fiber_guard
-                        .take_single_fiber()
+                        .into_single_fiber()
                         .expect("rollback guard owns the admitted fiber");
                     handoff.push_owned(id.clone(), entry, context, fiber);
                     ManagedStartupState::Active
                 }
                 Ok(cordis_core::FiberState::Pending) => {
                     let fiber = fiber_guard
-                        .take_single_fiber()
+                        .into_single_fiber()
                         .expect("rollback guard owns the admitted fiber");
                     handoff.push_owned(id.clone(), entry, context, fiber);
                     ManagedStartupState::Pending
@@ -623,7 +624,6 @@ impl LoadPlan {
 
         handoff.finish()
     }
-
 
     /// Asynchronously pre-resolves every non-disabled entry via
     /// [`crate::routing::UnifiedArtifactResolver::resolve_with_backends`] and executes
@@ -656,12 +656,10 @@ impl LoadPlan {
         &self,
         resolver: &crate::routing::UnifiedArtifactResolver,
     ) -> PreResolvedBackendMap {
-        let mut results: HashMap<
-            String,
-            Result<Option<cordis_core::PreparedPlugin>, String>,
-        > = HashMap::new();
+        let mut results: HashMap<String, Result<Option<cordis_core::PreparedPlugin>, String>> =
+            HashMap::new();
         let mut disabled_by_entry = HashMap::<EntryId, EntryId>::new();
-        for index in self.execution_order() {
+        for &index in self.execution_order() {
             let node = &self.inner.nodes[index];
             let inherited_disabled = node
                 .parent
@@ -690,7 +688,6 @@ impl LoadPlan {
             results: parking_lot::Mutex::new(results),
         }
     }
-
 
     /// Execute this frozen plan partially and return one semantic outcome per entry.
     ///
@@ -722,14 +719,13 @@ impl LoadPlan {
     where
         R: crate::resolver::PluginResolver + ?Sized,
     {
-        use crate::handoff::ResultHandoff;
         use crate::outcome::{EntryOutcome, LoaderFailure};
 
-        let mut handoff = ResultHandoff::with_capacity(self.inner.nodes.len(), ctx.logger());
+        let mut handoff = LoadOutcomeHandoff::with_capacity(self.inner.nodes.len(), ctx.logger());
         let mut disabled_by_entry = HashMap::<EntryId, EntryId>::new();
         let mut realms = RealmEnvironment::new();
 
-        for index in self.execution_order() {
+        for &index in self.execution_order() {
             let node = &self.inner.nodes[index];
             let inherited_disabled = node
                 .parent
@@ -803,34 +799,38 @@ impl LoadPlan {
         handoff.finish()
     }
 
-    /// Compute semantic execution order without exposing or mutating topology.
-    ///
-    /// Child vectors are populated by frozen declaration order. Traversal only
-    /// reads those vectors, so HashMap bucket order can never influence outcomes.
-    fn execution_order(&self) -> Vec<usize> {
-        let nodes = &self.inner.nodes;
-        let mut roots = Vec::new();
-        let mut children = HashMap::<EntryId, Vec<usize>>::new();
-
-        for (index, node) in nodes.iter().enumerate() {
-            if let Some(parent) = &node.parent {
-                children.entry(parent.clone()).or_default().push(index);
-            } else {
-                roots.push(index);
-            }
-        }
-
-        let mut order = Vec::with_capacity(nodes.len());
-        let mut stack = roots.into_iter().rev().collect::<Vec<_>>();
-        while let Some(index) = stack.pop() {
-            order.push(index);
-            if let Some(descendants) = children.get(&nodes[index].id) {
-                stack.extend(descendants.iter().rev().copied());
-            }
-        }
-        debug_assert_eq!(order.len(), nodes.len());
-        order
+    /// Return precomputed semantic execution order without allocating.
+    fn execution_order(&self) -> &[usize] {
+        &self.inner.execution_order
     }
+}
+
+/// Compute semantic execution order without exposing or mutating topology.
+///
+/// Child vectors are populated by frozen declaration order. Traversal only
+/// reads those vectors, so HashMap bucket order can never influence outcomes.
+fn compute_execution_order(nodes: &[PlanNode]) -> Box<[usize]> {
+    let mut roots = Vec::new();
+    let mut children = HashMap::<EntryId, Vec<usize>>::new();
+
+    for (index, node) in nodes.iter().enumerate() {
+        if let Some(parent) = &node.parent {
+            children.entry(parent.clone()).or_default().push(index);
+        } else {
+            roots.push(index);
+        }
+    }
+
+    let mut order = Vec::with_capacity(nodes.len());
+    let mut stack = roots.into_iter().rev().collect::<Vec<_>>();
+    while let Some(index) = stack.pop() {
+        order.push(index);
+        if let Some(descendants) = children.get(&nodes[index].id) {
+            stack.extend(descendants.iter().rev().copied());
+        }
+    }
+    debug_assert_eq!(order.len(), nodes.len());
+    order.into_boxed_slice()
 }
 
 fn validate_plugin(id: &EntryId, entry: &PluginEntry) -> Result<(), PlanError> {
@@ -856,26 +856,6 @@ fn validate_plugin(id: &EntryId, entry: &PluginEntry) -> Result<(), PlanError> {
                 entry: id.clone(),
                 service: declaration.service.clone(),
             });
-        }
-    }
-    Ok(())
-}
-
-fn validate_complete(lineage: &Arc<Lineage>, nodes: &[PlanNode]) -> Result<(), PlanError> {
-    let mut parent_capable = HashSet::with_capacity(nodes.len());
-    for node in nodes {
-        if let Some(parent) = &node.parent
-            && (!parent.belongs_to(lineage) || !parent_capable.contains(parent))
-        {
-            return Err(PlanError::ForeignParent {
-                parent: parent.clone(),
-            });
-        }
-        if let PlanEntry::Plugin(entry) = &node.entry {
-            validate_plugin(&node.id, entry)?;
-        }
-        if node.entry.is_parent_capable() {
-            parent_capable.insert(node.id.clone());
         }
     }
     Ok(())
@@ -917,13 +897,30 @@ mod tests {
         assert!(cloned.inner.nodes.iter().any(|node| node.id == root));
         assert!(cloned.inner.nodes.iter().any(|node| node.id == child));
     }
+
+    #[test]
+    fn thousand_node_plan_builds_and_exposes_precomputed_execution_order() {
+        let mut builder = LoadPlanBuilder::default();
+        let root = builder.add_plugin(None, plugin("root")).unwrap();
+        for i in 1..1_024 {
+            builder
+                .add_plugin(Some(&root), plugin(&format!("child-{i}")))
+                .unwrap();
+        }
+
+        let plan = builder.finish().unwrap();
+        let order = plan.execution_order();
+        assert_eq!(order.len(), 1_024);
+        assert_eq!(order[0], 0);
+        // Repeated reads return the exact precomputed slice pointer with zero heap allocation.
+        assert_eq!(order.as_ptr(), plan.execution_order().as_ptr());
+    }
 }
 
 #[cfg(feature = "polyglot-routing")]
 struct PreResolvedBackendMap {
-    results: parking_lot::Mutex<
-        HashMap<String, Result<Option<cordis_core::PreparedPlugin>, String>>,
-    >,
+    results:
+        parking_lot::Mutex<HashMap<String, Result<Option<cordis_core::PreparedPlugin>, String>>>,
 }
 
 #[cfg(feature = "polyglot-routing")]

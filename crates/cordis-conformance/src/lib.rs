@@ -11,8 +11,8 @@ use cordis_loader::routing::UnifiedArtifactResolver;
 /// wiring `resolver.native_abi_table()` into [`NativeBackend`] for zero-copy dual-lane dispatch.
 pub fn register_default_backends(resolver: &UnifiedArtifactResolver) {
     let wasm = WasmBackend::new().expect("initialize WasmBackend");
-    let native = NativeBackend::new()
-        .with_native_abi_table(Arc::clone(resolver.native_abi_table()));
+    let native =
+        NativeBackend::new().with_native_abi_table(Arc::clone(resolver.native_abi_table()));
     resolver.register_backend(wasm);
     resolver.register_backend(native);
 }

@@ -1,8 +1,8 @@
 //! `FullCodecConformance` implementation for [`WasmComponent040Driver`].
 
-use cordis_core::Context as CoreContext;
-use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
 use cordis_backend_native::install_native_bridge;
+use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
+use cordis_core::Context as CoreContext;
 use cordis_plugin_abi::bytes::AbiBytes;
 use cordis_plugin_abi::core_bridge::{CallPortableRequest, NativeBridgeService};
 use cordis_plugin_abi::v1::{AbiOutcome, CodecMask, WireCodec};

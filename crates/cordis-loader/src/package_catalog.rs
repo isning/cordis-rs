@@ -226,22 +226,18 @@ fn fingerprint(bindings: &[PreparedTargetBinding]) -> CatalogFingerprint {
         ] {
             field(&mut digest, value.as_bytes());
         }
-        let mut hex_buf = [0u8; 64];
-        field(
-            &mut digest,
-            identity
-                .artifact_sha256()
-                .encode_hex_stack(&mut hex_buf)
-                .as_bytes(),
-        );
+        field(&mut digest, identity.artifact_sha256().as_raw());
         match identity.module_graph_sha256() {
-            Some(graph) => field(&mut digest, graph.encode_hex_stack(&mut hex_buf).as_bytes()),
-            None => field(&mut digest, b"entry-source-unavailable"),
+            Some(graph) => {
+                field(&mut digest, &[1u8]);
+                field(&mut digest, graph.as_raw());
+            }
+            None => field(&mut digest, &[0u8]),
         }
         match &binding.state {
-            BindingState::Ready(_) => field(&mut digest, b"ready"),
+            BindingState::Ready(_) => field(&mut digest, &[1u8]),
             BindingState::Failed(failure) => {
-                field(&mut digest, b"failed");
+                field(&mut digest, &[0u8]);
                 field(&mut digest, failure.phase().as_str().as_bytes());
                 field(&mut digest, failure.diagnostic().as_bytes());
             }

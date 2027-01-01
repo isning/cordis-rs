@@ -1,163 +1,251 @@
-//! Unified RAII rollback guard (`LoadRollbackGuard`) for Loader handoff and managed lifecycles.
+//! Single-purpose linear RAII rollback guards for Loader handoff and managed lifecycles.
 //!
-//! Abandoned or failed pre-delivery successes roll back every spawned [`FiberHandle`] in reverse
-//! order through core's framework-owned completion seam, and then deduplicate and retire any
-//! acquired [`RuntimeDomainShutdown`] handles in reverse order so neither fibers nor runtime
-//! domains can leak on panic, cancellation, or partial startup failure.
+//! - [`FiberRollbackGuard`] tracks individual fibers created during managed mutations and rolls
+//!   them back in reverse order unless moved out via [`Self::into_single_fiber`].
+//! - [`LoadOutcomeHandoff`] tracks `LoadPlan::load` entry outcomes and delivers them once via
+//!   [`Self::finish`].
+//! - Both guards share [`OrderedRuntimeDomains`], an `O(D)` deduplicated ordered set of
+//!   [`RuntimeDomainShutdown`] handles, logging any `Failed` or `Panicked` retirement outcomes.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap};
 
+#[cfg(feature = "internal-api")]
+use cordis_core::FiberHandle;
 use cordis_core::logger::Logger;
-use cordis_core::{FiberHandle, RuntimeDomainShutdown};
+use cordis_core::{RuntimeDomainIdentity, RuntimeDomainRetirement, RuntimeDomainShutdown};
 
 use crate::outcome::{EntryOutcome, LoadOutcome};
 
-/// Unified RAII guard that rolls back spawned fibers and retires deduplicated runtime domains
-/// unless explicitly committed via [`Self::finish`] or disarmed.
-pub(crate) struct LoadRollbackGuard {
-    entries: Option<Vec<EntryOutcome>>,
-    extra_fibers: Vec<FiberHandle>,
-    runtime_domains: Vec<RuntimeDomainShutdown>,
+/// `O(D)` deduplicated ordered set of [`RuntimeDomainShutdown`] handles.
+///
+/// Re-inserting an already-tracked domain refreshes its sequence slot to the tail so reverse
+/// retirement always proceeds in reverse-last-seen order without unbounded memory growth.
+#[derive(Default)]
+pub(crate) struct OrderedRuntimeDomains {
+    next_seq: u64,
+    by_seq: BTreeMap<u64, RuntimeDomainShutdown>,
+    seq_by_id: HashMap<RuntimeDomainIdentity, u64>,
+}
+
+impl OrderedRuntimeDomains {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.by_seq.len()
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_seq.is_empty()
+    }
+
+    pub(crate) fn push(&mut self, domain: RuntimeDomainShutdown) {
+        let id = domain.identity();
+        if let Some(prev_seq) = self.seq_by_id.insert(id, self.next_seq) {
+            self.by_seq.remove(&prev_seq);
+        }
+        self.by_seq.insert(self.next_seq, domain);
+        self.next_seq = self
+            .next_seq
+            .checked_add(1)
+            .expect("runtime domain sequence counter exhausted");
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub(crate) fn extend(&mut self, domains: impl IntoIterator<Item = RuntimeDomainShutdown>) {
+        for domain in domains {
+            self.push(domain);
+        }
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub(crate) fn clear(&mut self) {
+        self.by_seq.clear();
+        self.seq_by_id.clear();
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<RuntimeDomainShutdown> {
+        self.by_seq.into_values().collect()
+    }
+
+    pub(crate) async fn retire_all(mut self, logger: &Logger) {
+        while let Some((_seq, domain)) = self.by_seq.pop_last() {
+            match domain.shutdown().await {
+                RuntimeDomainRetirement::Failed { diagnostic } => {
+                    logger.warn(format!("runtime domain shutdown failed: {diagnostic}"));
+                }
+                RuntimeDomainRetirement::Panicked { diagnostic } => {
+                    logger.warn(format!("runtime domain shutdown panicked: {diagnostic}"));
+                }
+                RuntimeDomainRetirement::Shutdown | RuntimeDomainRetirement::Retained { .. } => {}
+            }
+        }
+    }
+}
+
+/// Single-purpose linear RAII guard for managed mutation fiber admissions.
+#[cfg(feature = "internal-api")]
+pub(crate) struct FiberRollbackGuard {
+    fibers: Vec<FiberHandle>,
+    runtime_domains: OrderedRuntimeDomains,
     logger: Logger,
     armed: bool,
 }
 
-/// Backwards-compatible internal alias for `LoadPlan::load`.
-pub(crate) type ResultHandoff = LoadRollbackGuard;
-
-impl LoadRollbackGuard {
-    #[cfg(feature = "internal-api")]
+#[cfg(feature = "internal-api")]
+impl FiberRollbackGuard {
     pub(crate) fn new(logger: Logger) -> Self {
         Self {
-            entries: None,
-            extra_fibers: Vec::new(),
-            runtime_domains: Vec::new(),
+            fibers: Vec::new(),
+            runtime_domains: OrderedRuntimeDomains::new(),
             logger,
             armed: true,
         }
     }
 
-    pub(crate) fn with_capacity(capacity: usize, logger: Logger) -> Self {
-        Self {
-            entries: Some(Vec::with_capacity(capacity)),
-            extra_fibers: Vec::new(),
-            runtime_domains: Vec::new(),
-            logger,
-            armed: true,
-        }
-    }
-
-    #[cfg(feature = "internal-api")]
     pub(crate) fn push_fiber(&mut self, fiber: FiberHandle) {
         if let Some(domain) = fiber.executor_domain() {
             self.runtime_domains.push(domain);
         }
-        self.extra_fibers.push(fiber);
+        self.fibers.push(fiber);
     }
 
-    #[cfg(feature = "internal-api")]
-    pub(crate) fn take_single_fiber(&mut self) -> Option<FiberHandle> {
-        let fiber = self.extra_fibers.pop();
-        if self.extra_fibers.is_empty() && self.entries.as_ref().is_none_or(Vec::is_empty) {
-            self.runtime_domains.clear();
+    /// Consume this guard when it holds a single admitted fiber, disarming rollback.
+    pub(crate) fn into_single_fiber(mut self) -> Option<FiberHandle> {
+        if self.fibers.len() == 1 {
             self.armed = false;
+            self.runtime_domains.clear();
+            self.fibers.pop()
+        } else {
+            None
         }
-        fiber
+    }
+
+    /// Deterministically roll back all tracked fibers and retire deduplicated runtime domains
+    /// inline on the caller's future. If cancelled mid-await, [`Drop`] detaches rollback for any
+    /// remaining fibers and domains.
+    pub(crate) async fn rollback_async(mut self) {
+        while let Some(fiber) = self.fibers.pop() {
+            cordis_core::__internal::rollback_fiber(fiber, &self.logger).await;
+        }
+        let domains = std::mem::take(&mut self.runtime_domains);
+        if !domains.is_empty() {
+            domains.retire_all(&self.logger).await;
+        }
+        self.armed = false;
+    }
+}
+
+#[cfg(feature = "internal-api")]
+impl Drop for FiberRollbackGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let fibers = std::mem::take(&mut self.fibers);
+        let domains = std::mem::take(&mut self.runtime_domains);
+        if fibers.is_empty() && domains.is_empty() {
+            return;
+        }
+        let logger = self.logger.clone();
+        cordis_core::__internal::detach_completion(async move {
+            for fiber in fibers.into_iter().rev() {
+                cordis_core::__internal::rollback_fiber(fiber, &logger).await;
+            }
+            domains.retire_all(&logger).await;
+        });
+    }
+}
+
+/// Single-purpose linear RAII guard for `LoadPlan::load` outcome delivery.
+pub(crate) struct LoadOutcomeHandoff {
+    entries: Vec<EntryOutcome>,
+    runtime_domains: OrderedRuntimeDomains,
+    logger: Logger,
+    armed: bool,
+}
+
+impl LoadOutcomeHandoff {
+    pub(crate) fn with_capacity(capacity: usize, logger: Logger) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
+            runtime_domains: OrderedRuntimeDomains::new(),
+            logger,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn push(&mut self, outcome: EntryOutcome) {
+        self.entries.push(outcome);
     }
 
     pub(crate) fn push_runtime_domain(&mut self, domain: RuntimeDomainShutdown) {
         self.runtime_domains.push(domain);
     }
 
-    pub(crate) fn push(&mut self, outcome: EntryOutcome) {
-        self.entries
-            .as_mut()
-            .expect("unfinished load rollback guard owns its entries")
-            .push(outcome);
-    }
-
     pub(crate) fn len(&self) -> usize {
-        self.entries
-            .as_ref()
-            .expect("unfinished load rollback guard owns its entries")
-            .len()
+        self.entries.len()
     }
 
     pub(crate) fn finish(mut self) -> LoadOutcome {
         self.armed = false;
-        let entries = self
-            .entries
-            .take()
-            .expect("load rollback guard finishes exactly once");
-        LoadOutcome::new(entries, std::mem::take(&mut self.runtime_domains))
-    }
-
-    /// Deterministically roll back all tracked fibers and retire deduplicated runtime domains
-    /// inline on the caller's future. If cancelled mid-await, [`Drop`] detaches rollback for any
-    /// remaining fibers and domains.
-    #[cfg(feature = "internal-api")]
-    pub(crate) async fn rollback_async(mut self) {
-        while let Some(fiber) = self.extra_fibers.pop() {
-            cordis_core::__internal::rollback_fiber(fiber, &self.logger).await;
-        }
-        if let Some(entries) = self.entries.as_mut() {
-            while let Some(entry) = entries.pop() {
-                if let EntryOutcome::Spawned { fiber_handle, .. } = entry {
-                    cordis_core::__internal::rollback_fiber(fiber_handle, &self.logger).await;
-                }
-            }
-        }
-        let domains = std::mem::take(&mut self.runtime_domains);
-        if !domains.is_empty() {
-            retire_domains_dedup(domains).await;
-        }
-        self.armed = false;
+        let entries = std::mem::take(&mut self.entries);
+        let domains = std::mem::take(&mut self.runtime_domains).into_vec();
+        LoadOutcome::new(entries, domains)
     }
 }
 
-/// If final delivery never happens, roll back every spawned fiber in reverse order and then
-/// retire every deduplicated `RuntimeDomainShutdown` in reverse order.
-impl Drop for LoadRollbackGuard {
+impl Drop for LoadOutcomeHandoff {
     fn drop(&mut self) {
         if !self.armed {
             return;
         }
-        let entries = self.entries.take().unwrap_or_default();
-        let extra_fibers = std::mem::take(&mut self.extra_fibers);
+        let entries = std::mem::take(&mut self.entries);
         let domains = std::mem::take(&mut self.runtime_domains);
-        if entries.is_empty() && extra_fibers.is_empty() && domains.is_empty() {
+        if entries.is_empty() && domains.by_seq.is_empty() {
             return;
         }
-        rollback_all(entries, extra_fibers, domains, self.logger.clone());
+        let logger = self.logger.clone();
+        cordis_core::__internal::detach_completion(async move {
+            for entry in entries.into_iter().rev() {
+                let EntryOutcome::Spawned { fiber_handle, .. } = entry else {
+                    continue;
+                };
+                cordis_core::__internal::rollback_fiber(fiber_handle, &logger).await;
+            }
+            domains.retire_all(&logger).await;
+        });
     }
 }
 
-pub(crate) async fn retire_domains_dedup(domains: Vec<RuntimeDomainShutdown>) {
-    let mut seen = HashSet::with_capacity(domains.len());
-    for domain in domains.into_iter().rev() {
-        let id = domain.identity();
-        if seen.insert(id) {
-            let _ = domain.shutdown().await;
-        }
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::OrderedRuntimeDomains;
+    use cordis_core::RuntimeDomainShutdown;
 
-fn rollback_all(
-    entries: Vec<EntryOutcome>,
-    extra_fibers: Vec<FiberHandle>,
-    domains: Vec<RuntimeDomainShutdown>,
-    logger: Logger,
-) {
-    cordis_core::__internal::detach_completion(async move {
-        for fiber in extra_fibers.into_iter().rev() {
-            cordis_core::__internal::rollback_fiber(fiber, &logger).await;
+    #[test]
+    fn ordered_runtime_domains_deduplicates_without_unbounded_growth() {
+        let mut domains = OrderedRuntimeDomains::new();
+        let d1 = RuntimeDomainShutdown::new(|| Box::pin(async { Ok(()) }));
+        let d2 = RuntimeDomainShutdown::new(|| Box::pin(async { Ok(()) }));
+        let d3 = RuntimeDomainShutdown::new(|| Box::pin(async { Ok(()) }));
+
+        for _ in 0..1_000 {
+            domains.push(d1.clone());
+            domains.push(d2.clone());
         }
-        for entry in entries.into_iter().rev() {
-            let EntryOutcome::Spawned { fiber_handle, .. } = entry else {
-                continue;
-            };
-            cordis_core::__internal::rollback_fiber(fiber_handle, &logger).await;
-        }
-        retire_domains_dedup(domains).await;
-    });
+        domains.push(d3.clone());
+        // Re-push d1 so last-seen order is [d2, d3, d1], reverse-last-seen is [d1, d3, d2].
+        domains.push(d1.clone());
+
+        assert_eq!(domains.len(), 3);
+        let ordered = domains.into_vec();
+        assert_eq!(ordered.len(), 3);
+        assert_eq!(ordered[0].identity(), d2.identity());
+        assert_eq!(ordered[1].identity(), d3.identity());
+        assert_eq!(ordered[2].identity(), d1.identity());
+    }
 }

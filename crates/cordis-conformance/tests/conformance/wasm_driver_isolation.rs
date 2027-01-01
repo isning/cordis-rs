@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
+use cordis_backend_native::install_native_bridge;
+use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
 use cordis_core::Context as CoreContext;
 use cordis_core::event::Routing;
 use cordis_core::service::{PortableContract, ServiceName};
 use cordis_foreign::{CodecId, CodecSet, bind_codec_service};
-use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
-use cordis_backend_native::install_native_bridge;
 use cordis_plugin_abi::bytes::AbiBytes;
 use cordis_plugin_abi::core_bridge::{CallPortableRequest, NativeBridgeService};
 use cordis_plugin_abi::v1::{AbiOutcome, WireCodec};

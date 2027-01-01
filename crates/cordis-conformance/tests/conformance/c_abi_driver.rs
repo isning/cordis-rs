@@ -6,13 +6,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use cordis_backend_native::{CAbiDefinition, CAbiExecutor, NativeUnloadPolicy, StagePolicy};
 use cordis_core::event::{ListenerOptions, OpaqueWirePayload, observer};
 use cordis_core::logger::{Exporter, LogRecord};
 use cordis_core::service::{PortableContract, ServiceName};
 use cordis_core::{Context, FiberState, Plugin, PreparedChange, PreparedPlugin};
 use cordis_foreign::error_map::map_codec_service_error;
-use cordis_backend_native::{CAbiDefinition, CAbiExecutor, NativeUnloadPolicy, StagePolicy};
-use cordis_foreign::{CodecId, CodecRequest, CodecResponse, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor, bind_codec_service, provide_codec_service};
+use cordis_foreign::{
+    CodecId, CodecRequest, CodecResponse, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin,
+    PluginExecutor, bind_codec_service, provide_codec_service,
+};
 use cordis_plugin_abi::c_abi_v1::{
     OP_CALL_SERVICE, OP_EMIT_EVENT, OP_LOG, OP_PROVIDE_SERVICE, STATUS_ABI_MISMATCH,
     STATUS_CODEC_UNSUPPORTED, STATUS_INVALID_ARG, STATUS_OK, STATUS_UNAVAILABLE,

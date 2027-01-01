@@ -2,10 +2,13 @@
 //! on top of `cordis:plugin@0.4.0` (`WasmtimeExecutor` + `cordis_permissions`).
 
 use crate::harness::{self, cordis_test};
+use cordis_backend_wasm::{
+    PermissionedWasmStoreState, WasmComponentDefinition, WasmtimeExecutor, build_confined_wasi_ctx,
+    check_wasi_socket_addr, link_permissioned_host_imports,
+};
 use cordis_core::lifecycle::FiberState;
 use cordis_core::{Context, InjectSpec, Plugin, PreparedPlugin};
 use cordis_foreign::ForeignPlugin;
-use cordis_backend_wasm::{PermissionedWasmStoreState, WasmComponentDefinition, WasmtimeExecutor, build_confined_wasi_ctx, check_wasi_socket_addr, link_permissioned_host_imports};
 use cordis_permissions::{
     ContainerDirs, PermissionChecker, PermissionGrant, PermissionPolicyConfig, PermissionPreset,
 };
@@ -23,8 +26,7 @@ fn build_minimal_component() -> Vec<u8> {
     let mut comp = vec![0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
     // Re-use `wasm_component_executor::build_raw_wit_component` pattern directly via minimal core module fallback?
     // Even better: build via the same helper already in this suite!
-    let bytes =
-        raw_component::build_raw_wit_component(false, false, false);
+    let bytes = raw_component::build_raw_wit_component(false, false, false);
     if !bytes.is_empty() {
         return bytes;
     }

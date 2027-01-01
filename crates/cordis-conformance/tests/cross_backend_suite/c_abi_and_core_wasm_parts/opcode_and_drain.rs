@@ -6,8 +6,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use cordis_backend_native::{
+    CAbiDefinition, CAbiExecutor, CordisServiceDispatchFn, NativeUnloadPolicy, StagePolicy,
+};
 use cordis_core::{Context, Plugin, PreparedPlugin};
-use cordis_backend_native::{CAbiDefinition, CAbiExecutor, CordisServiceDispatchFn, NativeUnloadPolicy, StagePolicy};
 use cordis_foreign::{CodecId, CodecSet, ForeignPlugin};
 use cordis_plugin_abi::c_abi_v1::{
     OP_CALL_SERVICE, OP_EMIT_EVENT, OP_LOG, OP_PROVIDE_SERVICE, STATUS_CODEC_UNSUPPORTED,

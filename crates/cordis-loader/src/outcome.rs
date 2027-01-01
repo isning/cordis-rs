@@ -11,6 +11,8 @@
 //! keys are repeatable execution metadata, so duplicate keys stay separate
 //! occurrences and this module deliberately provides no resolve-key lookup.
 
+use std::collections::HashMap;
+
 use cordis_core::FiberHandle;
 use cordis_core::RuntimeDomainShutdown;
 use cordis_core::lifecycle::SpawnError;
@@ -119,6 +121,8 @@ pub enum LoaderFailure {
 #[must_use = "LoadOutcome carries the caller's FiberHandle controls; inspect or retain it explicitly"]
 pub struct LoadOutcome {
     entries: Vec<EntryOutcome>,
+    index_by_id: HashMap<EntryId, usize>,
+    has_failed: bool,
     runtime_domains: Vec<RuntimeDomainShutdown>,
 }
 
@@ -127,8 +131,18 @@ impl LoadOutcome {
         entries: Vec<EntryOutcome>,
         runtime_domains: Vec<RuntimeDomainShutdown>,
     ) -> Self {
+        let mut index_by_id = HashMap::with_capacity(entries.len());
+        let mut has_failed = false;
+        for (idx, entry) in entries.iter().enumerate() {
+            index_by_id.insert(entry.id().clone(), idx);
+            if matches!(entry, EntryOutcome::Failed { .. }) {
+                has_failed = true;
+            }
+        }
         Self {
             entries,
+            index_by_id,
+            has_failed,
             runtime_domains,
         }
     }
@@ -140,7 +154,7 @@ impl LoadOutcome {
 
     /// Look up the one outcome carrying this exact plan-lineage identity.
     pub fn entry(&self, id: &EntryId) -> Option<&EntryOutcome> {
-        self.entries.iter().find(|entry| entry.id() == id)
+        self.index_by_id.get(id).map(|&idx| &self.entries[idx])
     }
 
     /// Iterate successful FiberHandles in their outcome/spawn order.
@@ -153,10 +167,7 @@ impl LoadOutcome {
 
     /// Whether this execution contains no [`EntryOutcome::Failed`] row.
     pub fn is_ok(&self) -> bool {
-        !self
-            .entries
-            .iter()
-            .any(|entry| matches!(entry, EntryOutcome::Failed { .. }))
+        !self.has_failed
     }
 
     /// End this delivered Loader graph in reverse execution order, then retire

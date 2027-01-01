@@ -14,9 +14,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use cordis_backend_native::{StabbyExecutor, StabbyLoadOptions, install_native_bridge};
 use cordis_core::logger::{Exporter, LogRecord};
 use cordis_core::{Context as CoreContext, FiberHandle, FiberState, Plugin, PreparedPlugin};
-use cordis_backend_native::{StabbyExecutor, StabbyLoadOptions, install_native_bridge};
 use cordis_plugin_abi::bytes::{AbiBytes, AbiStr};
 use cordis_plugin_abi::core_bridge::{
     CallPortableRequest, NativeBridgeService, PortableLaneSpec, ProvideServiceRequest,

@@ -130,24 +130,55 @@ use object::{FileKind, Object, ObjectSymbol};
 
 const MAX_NATIVE_PROBE_BYTES: u64 = 256 * 1024 * 1024;
 
-fn scan_object_symbols(file: &object::File<'_>) -> (bool, bool) {
-    let stabby_sym = std::str::from_utf8(stabby_v1::ENTRY_SYMBOL).unwrap_or("");
-    let c_abi_sym = c_abi_v1::SYMBOL_ENTRY;
-    let matches_symbol =
-        |raw: &str, target: &str| raw == target || raw.strip_prefix('_') == Some(target);
+fn matches_symbol_bytes(raw: &[u8], target: &[u8]) -> bool {
+    raw == target || raw.strip_prefix(b"_") == Some(target)
+}
+
+struct FileReadOps<'a>(&'a std::fs::File);
+
+impl object::ReadCacheOps for FileReadOps<'_> {
+    fn len(&mut self) -> Result<u64, ()> {
+        use std::io::{Seek, SeekFrom};
+        self.0.seek(SeekFrom::End(0)).map_err(|_| ())
+    }
+
+    fn seek(&mut self, pos: u64) -> Result<u64, ()> {
+        use std::io::{Seek, SeekFrom};
+        self.0.seek(SeekFrom::Start(pos)).map_err(|_| ())
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+        use std::io::Read;
+        self.0.read(buf).map_err(|_| ())
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), ()> {
+        use std::io::Read;
+        self.0.read_exact(buf).map_err(|_| ())
+    }
+}
+
+fn scan_object_symbols<'data, R: object::ReadRef<'data>>(
+    file: &object::File<'data, R>,
+) -> Result<(bool, bool), BackendLoadError> {
+    let stabby_sym = stabby_v1::ENTRY_SYMBOL;
+    let c_abi_sym = c_abi_v1::SYMBOL_ENTRY.as_bytes();
 
     let mut has_stabby = false;
     let mut has_c_abi = false;
 
-    if let Ok(exports) = file.exports() {
-        for export in exports {
-            if let Ok(name) = std::str::from_utf8(export.name()) {
-                if matches_symbol(name, stabby_sym) {
-                    has_stabby = true;
-                } else if matches_symbol(name, c_abi_sym) {
-                    has_c_abi = true;
-                }
-            }
+    let exports = file
+        .exports()
+        .map_err(|err| BackendLoadError::InvalidArtifact {
+            backend: "native",
+            detail: format!("failed to read object exports table: {err}"),
+        })?;
+    for export in exports {
+        let name = export.name();
+        if matches_symbol_bytes(name, stabby_sym) {
+            has_stabby = true;
+        } else if matches_symbol_bytes(name, c_abi_sym) {
+            has_c_abi = true;
         }
     }
     if !has_stabby && !has_c_abi {
@@ -155,24 +186,37 @@ fn scan_object_symbols(file: &object::File<'_>) -> (bool, bool) {
             if !sym.is_definition() || !sym.is_global() {
                 continue;
             }
-            if let Ok(name) = sym.name() {
-                if matches_symbol(name, stabby_sym) {
-                    has_stabby = true;
-                } else if matches_symbol(name, c_abi_sym) {
-                    has_c_abi = true;
-                }
+            let name = sym
+                .name_bytes()
+                .map_err(|err| BackendLoadError::InvalidArtifact {
+                    backend: "native",
+                    detail: format!("failed to read object symbol name: {err}"),
+                })?;
+            if matches_symbol_bytes(name, stabby_sym) {
+                has_stabby = true;
+            } else if matches_symbol_bytes(name, c_abi_sym) {
+                has_c_abi = true;
             }
         }
     }
 
-    (has_stabby, has_c_abi)
+    Ok((has_stabby, has_c_abi))
 }
 
-fn probe_fat_macho_arches<A: object::read::macho::FatArch>(
+fn probe_fat_macho_arches<'data, A: object::read::macho::FatArch, R: object::ReadRef<'data>>(
     path: &Path,
-    bytes: &[u8],
+    data: R,
     arches: &[A],
 ) -> Result<(bool, bool), BackendLoadError> {
+    if arches.is_empty() {
+        return Err(BackendLoadError::InvalidArtifact {
+            backend: "native",
+            detail: format!(
+                "Fat Mach-O `{}` contains zero architecture slices",
+                path.display()
+            ),
+        });
+    }
     #[cfg(target_os = "macos")]
     {
         let host_arch = if cfg!(target_arch = "aarch64") {
@@ -198,15 +242,20 @@ fn probe_fat_macho_arches<A: object::read::macho::FatArch>(
                 ),
             });
         };
-        let slice = arch.data(bytes).map_err(|err| BackendLoadError::InvalidArtifact {
-            backend: "native",
-            detail: format!("failed to extract Fat Mach-O slice `{}`: {err}", path.display()),
-        })?;
+        let slice = arch
+            .data(data)
+            .map_err(|err| BackendLoadError::InvalidArtifact {
+                backend: "native",
+                detail: format!(
+                    "failed to extract Fat Mach-O slice `{}`: {err}",
+                    path.display()
+                ),
+            })?;
         let file = object::File::parse(slice).map_err(|err| BackendLoadError::InvalidArtifact {
             backend: "native",
             detail: format!("failed to parse Mach-O slice `{}`: {err}", path.display()),
         })?;
-        Ok(scan_object_symbols(&file))
+        scan_object_symbols(&file)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -215,7 +264,7 @@ fn probe_fat_macho_arches<A: object::read::macho::FatArch>(
         let mut parsed_slices = 0usize;
         let mut last_err: Option<String> = None;
         for arch in arches {
-            let slice = match arch.data(bytes) {
+            let slice = match arch.data(data) {
                 Ok(slice) => slice,
                 Err(err) => {
                     last_err = Some(format!("failed to extract Fat Mach-O slice: {err}"));
@@ -230,7 +279,7 @@ fn probe_fat_macho_arches<A: object::read::macho::FatArch>(
                 }
             };
             parsed_slices += 1;
-            let (s_hit, c_hit) = scan_object_symbols(&file);
+            let (s_hit, c_hit) = scan_object_symbols(&file)?;
             has_stabby |= s_hit;
             has_c_abi |= c_hit;
         }
@@ -246,11 +295,19 @@ fn probe_fat_macho_arches<A: object::read::macho::FatArch>(
     }
 }
 
-fn detect_native_abi_from_path(path: &Path) -> Result<&'static str, BackendLoadError> {
-    use std::io::Read as _;
-    let file = std::fs::File::open(path).map_err(|err| BackendLoadError::Backend {
+/// Probe a native shared library's Cordis ABI using `object::ReadCache`
+/// without reading the entire binary into a contiguous heap `Vec<u8>`.
+pub fn detect_native_abi_from_path(path: &Path) -> Result<&'static str, BackendLoadError> {
+    let file = cordis_bundle::safe_fs::open_regular_file(
+        path,
+        cordis_bundle::safe_fs::SymlinkPolicy::NoFollow,
+    )
+    .map_err(|err| BackendLoadError::InvalidArtifact {
         backend: "native",
-        source: Box::new(err),
+        detail: format!(
+            "refusing to probe native artifact `{}`: {err}",
+            path.display()
+        ),
     })?;
     let meta = file.metadata().map_err(|err| BackendLoadError::Backend {
         backend: "native",
@@ -265,44 +322,30 @@ fn detect_native_abi_from_path(path: &Path) -> Result<&'static str, BackendLoadE
             ),
         });
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_NATIVE_PROBE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|err| BackendLoadError::Backend {
-            backend: "native",
-            source: Box::new(err),
-        })?;
-    if bytes.len() as u64 > MAX_NATIVE_PROBE_BYTES {
-        return Err(BackendLoadError::InvalidArtifact {
-            backend: "native",
-            detail: format!(
-                "native artifact `{}` exceeds {MAX_NATIVE_PROBE_BYTES} bytes",
-                path.display()
-            ),
-        });
-    }
-    let kind = FileKind::parse(bytes.as_slice()).map_err(|err| BackendLoadError::InvalidArtifact {
+    let cache = object::ReadCache::new(FileReadOps(&file));
+    let kind = FileKind::parse(&cache).map_err(|err| BackendLoadError::InvalidArtifact {
         backend: "native",
-        detail: format!("failed to parse native binary headers `{}`: {err}", path.display()),
+        detail: format!(
+            "failed to parse native binary headers `{}`: {err}",
+            path.display()
+        ),
     })?;
     let (has_stabby, has_c_abi) = match kind {
         FileKind::MachOFat32 => {
-            let fat = MachOFatFile32::parse(bytes.as_slice()).map_err(|err| {
-                BackendLoadError::InvalidArtifact {
+            let fat =
+                MachOFatFile32::parse(&cache).map_err(|err| BackendLoadError::InvalidArtifact {
                     backend: "native",
                     detail: format!("failed to parse Fat Mach-O 32 `{}`: {err}", path.display()),
-                }
-            })?;
-            probe_fat_macho_arches(path, &bytes, fat.arches())?
+                })?;
+            probe_fat_macho_arches(path, &cache, fat.arches())?
         }
         FileKind::MachOFat64 => {
-            let fat = MachOFatFile64::parse(bytes.as_slice()).map_err(|err| {
-                BackendLoadError::InvalidArtifact {
+            let fat =
+                MachOFatFile64::parse(&cache).map_err(|err| BackendLoadError::InvalidArtifact {
                     backend: "native",
                     detail: format!("failed to parse Fat Mach-O 64 `{}`: {err}", path.display()),
-                }
-            })?;
-            probe_fat_macho_arches(path, &bytes, fat.arches())?
+                })?;
+            probe_fat_macho_arches(path, &cache, fat.arches())?
         }
         FileKind::Elf32
         | FileKind::Elf64
@@ -310,13 +353,12 @@ fn detect_native_abi_from_path(path: &Path) -> Result<&'static str, BackendLoadE
         | FileKind::MachO64
         | FileKind::Pe32
         | FileKind::Pe64 => {
-            let obj = object::File::parse(bytes.as_slice()).map_err(|err| {
-                BackendLoadError::InvalidArtifact {
+            let obj =
+                object::File::parse(&cache).map_err(|err| BackendLoadError::InvalidArtifact {
                     backend: "native",
                     detail: format!("failed to parse native binary `{}`: {err}", path.display()),
-                }
-            })?;
-            scan_object_symbols(&obj)
+                })?;
+            scan_object_symbols(&obj)?
         }
         other => {
             return Err(BackendLoadError::InvalidArtifact {
@@ -511,25 +553,26 @@ impl RuntimeBackend for NativeBackend {
 
             let key_for_blocking = logical_key.clone();
             let path_for_blocking = display_path.clone();
-            let (lease, abi) = tokio::task::spawn_blocking(move || -> Result<_, BackendLoadError> {
-                let lease = resolve_lease(
-                    staged_lease,
-                    path_for_blocking.as_deref(),
-                    verified_bytes.as_deref(),
-                    &key_for_blocking,
-                    stage_policy,
-                )?;
-                let abi = match explicit_abi {
-                    Some(abi) => abi,
-                    None => detect_native_abi_from_path(lease.path())?.to_owned(),
-                };
-                Ok((lease, abi))
-            })
-            .await
-            .map_err(|err| BackendLoadError::Backend {
-                backend: "native",
-                source: Box::new(err),
-            })??;
+            let (lease, abi) =
+                tokio::task::spawn_blocking(move || -> Result<_, BackendLoadError> {
+                    let lease = resolve_lease(
+                        staged_lease,
+                        path_for_blocking.as_deref(),
+                        verified_bytes.as_deref(),
+                        &key_for_blocking,
+                        stage_policy,
+                    )?;
+                    let abi = match explicit_abi {
+                        Some(abi) => abi,
+                        None => detect_native_abi_from_path(lease.path())?.to_owned(),
+                    };
+                    Ok((lease, abi))
+                })
+                .await
+                .map_err(|err| BackendLoadError::Backend {
+                    backend: "native",
+                    source: Box::new(err),
+                })??;
 
             if abi == "c-abi-v1" {
                 let config_bytes = serde_json::to_vec(&config).map_err(|err| {
@@ -557,10 +600,12 @@ impl RuntimeBackend for NativeBackend {
                     def = def.with_inject(build_inject_spec(&inject)?);
                 }
                 let plugin = c_abi_executor.plugin(def.name.clone(), def.inject.clone());
-                let input = plugin.prepare(def).map_err(|err| BackendLoadError::Backend {
-                    backend: "native",
-                    source: Box::new(err),
-                })?;
+                let input = plugin
+                    .prepare(def)
+                    .map_err(|err| BackendLoadError::Backend {
+                        backend: "native",
+                        source: Box::new(err),
+                    })?;
                 Ok(PreparedPlugin::from_input(plugin, input))
             } else {
                 let opts = StabbyLoadOptions::new()
@@ -590,10 +635,12 @@ impl RuntimeBackend for NativeBackend {
                     plugin = plugin.with_inject(spec);
                 }
                 drop(exec);
-                let input = plugin.prepare(config).map_err(|err| BackendLoadError::Backend {
-                    backend: "native",
-                    source: Box::new(err),
-                })?;
+                let input = plugin
+                    .prepare(config)
+                    .map_err(|err| BackendLoadError::Backend {
+                        backend: "native",
+                        source: Box::new(err),
+                    })?;
                 Ok(PreparedPlugin::from_input(plugin, input))
             }
         })
@@ -608,7 +655,10 @@ mod tests {
     fn native_backend_contract_metadata_and_matching() {
         let backend = NativeBackend::new();
         assert_eq!(backend.backend_id(), "native");
-        assert_eq!(backend.capabilities().sandboxing, SandboxLevel::UnsandboxedNative);
+        assert_eq!(
+            backend.capabilities().sandboxing,
+            SandboxLevel::UnsandboxedNative
+        );
         assert!(backend.capabilities().requires_staged_lease);
         assert!(backend.supports_bundle_target("native", "stabby-v1"));
         assert!(backend.supports_bundle_target("native", "c-abi-v1"));
@@ -631,5 +681,76 @@ mod tests {
             target_abi: None,
             header_bytes: b"\x00asm\x01\x00\x00\x00",
         }));
+    }
+
+    #[test]
+    fn binary_classifier_boundary_table_rejects_corrupt_empty_truncated_and_symlinks() {
+        struct BinaryClassifierBoundaryCase {
+            name: &'static str,
+            filename: &'static str,
+            bytes: &'static [u8],
+            symlink: bool,
+        }
+
+        let cases = [
+            BinaryClassifierBoundaryCase {
+                name: "corrupt_elf",
+                filename: "corrupt.so",
+                bytes: b"\x7fELF\x02\x01\x01\x00garbage",
+                symlink: false,
+            },
+            BinaryClassifierBoundaryCase {
+                name: "empty_fat_macho32",
+                filename: "empty_fat.dylib",
+                bytes: &[0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x00],
+                symlink: false,
+            },
+            BinaryClassifierBoundaryCase {
+                name: "truncated_pe",
+                filename: "truncated.dll",
+                bytes: b"MZ\x90\x00\x03\x00",
+                symlink: false,
+            },
+            BinaryClassifierBoundaryCase {
+                name: "empty_file",
+                filename: "empty.so",
+                bytes: b"",
+                symlink: false,
+            },
+            #[cfg(unix)]
+            BinaryClassifierBoundaryCase {
+                name: "symlink_refused",
+                filename: "link.so",
+                bytes: b"\x7fELF\x02\x01\x01\x00",
+                symlink: true,
+            },
+        ];
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        for case in cases {
+            let target = dir.path().join(format!("target_{}", case.filename));
+            std::fs::write(&target, case.bytes).expect("write fixture");
+            let probe_path = if case.symlink {
+                #[cfg(unix)]
+                {
+                    let link = dir.path().join(case.filename);
+                    std::os::unix::fs::symlink(&target, &link).expect("symlink");
+                    link
+                }
+                #[cfg(not(unix))]
+                {
+                    target.clone()
+                }
+            } else {
+                target.clone()
+            };
+            let err = detect_native_abi_from_path(&probe_path)
+                .expect_err(&format!("case `{}` must fail closed", case.name));
+            assert!(
+                matches!(err, BackendLoadError::InvalidArtifact { .. }),
+                "case `{}` returned unexpected error: {err:?}",
+                case.name
+            );
+        }
     }
 }

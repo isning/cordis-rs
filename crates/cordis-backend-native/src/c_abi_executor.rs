@@ -31,6 +31,13 @@ use parking_lot::Mutex as SyncMutex;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::library_staging::{
+    LoadedNativeLibraryHandle, NativeUnloadPolicy, StagePolicy, StagedFileLease,
+};
+use crate::runtime_store::PreloadedRuntime;
+use cordis_foreign::authority::{
+    check_scoped_authority_capability, default_restricted_authority, with_host_caller_authority,
+};
 use cordis_foreign::dual_lane::{
     CodecId, CodecRequest, CodecResponse, CodecSet, MAX_EVENT_PAYLOAD_BYTES,
     MAX_HOST_HANDLES_PER_PLUGIN, MAX_PORTABLE_PAYLOAD_BYTES, bind_codec_service,
@@ -41,13 +48,6 @@ use cordis_foreign::error_map::{
 };
 use cordis_foreign::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
-};
-use crate::library_staging::{
-    LoadedNativeLibraryHandle, NativeUnloadPolicy, StagePolicy, StagedFileLease,
-};
-use crate::runtime_store::PreloadedRuntime;
-use cordis_foreign::authority::{
-    check_scoped_authority_capability, default_restricted_authority, with_host_caller_authority,
 };
 
 /// Function signature for guest allocator `cordis_alloc`.
