@@ -10,6 +10,7 @@
 mod config;
 mod data;
 mod plugin;
+mod portable_value;
 mod require_perm;
 mod service;
 
@@ -59,9 +60,15 @@ pub fn cordis_data(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Derives `cordis_plugin_sdk::PluginConfig` with Draft 2020-12 JSON Schema
 /// generation using `cordis_plugin_sdk::JsonSchemaType` and standard `syn`
 /// `#[serde(...)]` attribute parsing.
-#[proc_macro_derive(PluginConfig)]
+#[proc_macro_derive(PluginConfig, attributes(plugin_config))]
 pub fn derive_plugin_config(input: TokenStream) -> TokenStream {
     config::expand(input)
+}
+
+/// Derives `cordis_plugin_sdk::portable_value::PortableValueCodec` for named-field structs.
+#[proc_macro_derive(PortableValue)]
+pub fn derive_portable_value(input: TokenStream) -> TokenStream {
+    portable_value::expand(input)
 }
 
 /// Guards a sync or async function returning `PluginResult<T>` so it fails
@@ -93,4 +100,47 @@ pub(crate) fn sdk_crate_path() -> (proc_macro2::TokenStream, String) {
             "::cordis_plugin_sdk".to_owned(),
         ),
     }
+}
+
+pub(crate) fn skip_meta_rhs(input: syn::parse::ParseStream<'_>) -> syn::Result<()> {
+    if input.peek(syn::Token![=]) {
+        let _ = input.parse::<syn::Token![=]>()?;
+        let mut angle_depth: usize = 0;
+        let mut prev_dash = false;
+        while !input.is_empty() && (angle_depth > 0 || !input.peek(syn::Token![,])) {
+            let tt = input.parse::<proc_macro2::TokenTree>()?;
+            if let proc_macro2::TokenTree::Punct(p) = &tt {
+                match p.as_char() {
+                    '<' => {
+                        angle_depth = angle_depth.saturating_add(1);
+                        prev_dash = false;
+                    }
+                    '>' if !prev_dash => {
+                        angle_depth = angle_depth.saturating_sub(1);
+                        prev_dash = false;
+                    }
+                    '-' => prev_dash = p.spacing() == proc_macro2::Spacing::Joint,
+                    _ => prev_dash = false,
+                }
+            } else {
+                prev_dash = false;
+            }
+        }
+        if angle_depth > 0 {
+            return Err(input.error("unclosed `<` generic delimiter in attribute value"));
+        }
+    } else if input.peek(syn::token::Paren) {
+        let content;
+        syn::parenthesized!(content in input);
+        let _ = content.parse::<proc_macro2::TokenStream>()?;
+    } else if input.peek(syn::token::Bracket) {
+        let content;
+        syn::bracketed!(content in input);
+        let _ = content.parse::<proc_macro2::TokenStream>()?;
+    } else if input.peek(syn::token::Brace) {
+        let content;
+        syn::braced!(content in input);
+        let _ = content.parse::<proc_macro2::TokenStream>()?;
+    }
+    Ok(())
 }

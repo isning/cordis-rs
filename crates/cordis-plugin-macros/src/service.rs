@@ -699,7 +699,7 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             /// Generated Cordis service facade for [`#trait_ident`].
             #[derive(::core::clone::Clone)]
             pub struct #service_ident {
-                pub(super) backend: __Backend,
+                backend: __Backend,
             }
 
             impl #service_ident {

@@ -11,141 +11,149 @@ struct SerdeFieldInfo {
     flatten: bool,
 }
 
-fn skip_meta_rhs(input: syn::parse::ParseStream<'_>) -> syn::Result<()> {
-    if input.peek(syn::Token![=]) {
-        let _ = input.parse::<syn::Token![=]>()?;
-        let mut angle_depth: usize = 0;
-        let mut prev_dash = false;
-        while !input.is_empty() && (angle_depth > 0 || !input.peek(syn::Token![,])) {
-            let tt = input.parse::<proc_macro2::TokenTree>()?;
-            if let proc_macro2::TokenTree::Punct(p) = &tt {
-                match p.as_char() {
-                    '<' => {
-                        angle_depth = angle_depth.saturating_add(1);
-                        prev_dash = false;
-                    }
-                    '>' if !prev_dash => {
-                        angle_depth = angle_depth.saturating_sub(1);
-                        prev_dash = false;
-                    }
-                    '-' => prev_dash = p.spacing() == proc_macro2::Spacing::Joint,
-                    _ => prev_dash = false,
-                }
-            } else {
-                prev_dash = false;
-            }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenameAll {
+    Lowercase,
+    Uppercase,
+    PascalCase,
+    CamelCase,
+    SnakeCase,
+    ScreamingSnakeCase,
+    KebabCase,
+    ScreamingKebabCase,
+}
+
+impl RenameAll {
+    fn parse(rule: &str) -> Result<Self, String> {
+        match rule {
+            "lowercase" => Ok(Self::Lowercase),
+            "UPPERCASE" => Ok(Self::Uppercase),
+            "PascalCase" => Ok(Self::PascalCase),
+            "camelCase" => Ok(Self::CamelCase),
+            "snake_case" => Ok(Self::SnakeCase),
+            "SCREAMING_SNAKE_CASE" => Ok(Self::ScreamingSnakeCase),
+            "kebab-case" => Ok(Self::KebabCase),
+            "SCREAMING-KEBAB-CASE" => Ok(Self::ScreamingKebabCase),
+            other => Err(format!(
+                "unknown serde rename_all rule `{other}`; expected one of: \
+                 lowercase, UPPERCASE, PascalCase, camelCase, snake_case, \
+                 SCREAMING_SNAKE_CASE, kebab-case, SCREAMING-KEBAB-CASE"
+            )),
         }
-    } else if input.peek(syn::token::Paren) {
-        let _content;
-        syn::parenthesized!(_content in input);
-    } else if input.peek(syn::token::Bracket) {
-        let _content;
-        syn::bracketed!(_content in input);
-    } else if input.peek(syn::token::Brace) {
-        let _content;
-        syn::braced!(_content in input);
     }
-    Ok(())
+
+    fn apply_to_field(self, field: &str) -> String {
+        match self {
+            Self::Lowercase | Self::SnakeCase => field.to_owned(),
+            Self::Uppercase | Self::ScreamingSnakeCase => field.to_ascii_uppercase(),
+            Self::PascalCase => {
+                let mut pascal = String::new();
+                let mut capitalize = true;
+                for ch in field.chars() {
+                    if ch == '_' {
+                        capitalize = true;
+                    } else if capitalize {
+                        pascal.push(ch.to_ascii_uppercase());
+                        capitalize = false;
+                    } else {
+                        pascal.push(ch);
+                    }
+                }
+                pascal
+            }
+            Self::CamelCase => {
+                let pascal = Self::PascalCase.apply_to_field(field);
+                let mut chars = pascal.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_lowercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            }
+            Self::KebabCase => field.replace('_', "-"),
+            Self::ScreamingKebabCase => field.replace('_', "-").to_ascii_uppercase(),
+        }
+    }
 }
 
 #[derive(Default)]
 struct SerdeContainerInfo {
-    rename_all: Option<String>,
+    rename_all: Option<RenameAll>,
     has_default: bool,
 }
 
-fn parse_container_serde_attrs(attrs: &[Attribute]) -> SerdeContainerInfo {
+fn parse_container_serde_attrs(attrs: &[Attribute]) -> syn::Result<SerdeContainerInfo> {
     let mut out = SerdeContainerInfo::default();
     for attr in attrs {
+        if attr.path().is_ident("plugin_config") {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "#[plugin_config(...)] is only supported on fields, not on containers",
+            ));
+        }
         if !attr.path().is_ident("serde") {
             continue;
         }
-        let _ = attr.parse_nested_meta(|meta| {
+        attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("rename_all") {
                 if meta.input.peek(syn::Token![=]) {
                     let val = meta.value()?;
                     let lit: LitStr = val.parse()?;
-                    out.rename_all = Some(lit.value());
+                    let rule = RenameAll::parse(&lit.value())
+                        .map_err(|msg| syn::Error::new_spanned(&lit, msg))?;
+                    out.rename_all = Some(rule);
                 } else {
-                    // e.g. `rename_all(serialize = "...", deserialize = "...")`
                     meta.parse_nested_meta(|nested| {
                         if nested.path.is_ident("deserialize") {
                             let val = nested.value()?;
                             let lit: LitStr = val.parse()?;
-                            out.rename_all = Some(lit.value());
+                            let rule = RenameAll::parse(&lit.value())
+                                .map_err(|msg| syn::Error::new_spanned(&lit, msg))?;
+                            out.rename_all = Some(rule);
                         } else {
-                            skip_meta_rhs(nested.input)?;
+                            crate::skip_meta_rhs(nested.input)?;
                         }
                         Ok(())
                     })?;
                 }
             } else if meta.path.is_ident("default") {
                 out.has_default = true;
-                skip_meta_rhs(meta.input)?;
+                crate::skip_meta_rhs(meta.input)?;
             } else {
-                skip_meta_rhs(meta.input)?;
+                crate::skip_meta_rhs(meta.input)?;
             }
             Ok(())
-        });
+        })?;
     }
-    out
+    Ok(out)
 }
 
-fn apply_rename_all(name: &str, rule: &str) -> String {
-    match rule {
-        "camelCase" => {
-            let mut out = String::with_capacity(name.len());
-            let mut upper_next = false;
-            for ch in name.chars() {
-                if ch == '_' {
-                    upper_next = !out.is_empty();
-                } else if upper_next {
-                    out.extend(ch.to_uppercase());
-                    upper_next = false;
-                } else {
-                    out.push(ch);
-                }
-            }
-            out
-        }
-        "PascalCase" => {
-            let mut out = String::with_capacity(name.len());
-            let mut upper_next = true;
-            for ch in name.chars() {
-                if ch == '_' {
-                    upper_next = true;
-                } else if upper_next {
-                    out.extend(ch.to_uppercase());
-                    upper_next = false;
-                } else {
-                    out.push(ch);
-                }
-            }
-            out
-        }
-        "kebab-case" => name.replace('_', "-"),
-        "SCREAMING_SNAKE_CASE" => name.to_uppercase(),
-        "SCREAMING-KEBAB-CASE" => name.replace('_', "-").to_uppercase(),
-        "lowercase" => name.to_lowercase(),
-        "UPPERCASE" => name.to_uppercase(),
-        _ => name.to_owned(),
-    }
-}
-
-fn parse_serde_field_attrs(attrs: &[Attribute]) -> SerdeFieldInfo {
+fn parse_serde_field_attrs(attrs: &[Attribute]) -> syn::Result<SerdeFieldInfo> {
     let mut info = SerdeFieldInfo::default();
     for attr in attrs {
+        if attr.path().is_ident("plugin_config") {
+            attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("skip") {
+                    if !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
+                        return Err(meta.error("`skip` does not accept arguments"));
+                    }
+                    info.skip = true;
+                    Ok(())
+                } else {
+                    Err(meta.error("unknown #[plugin_config] attribute; expected `skip`"))
+                }
+            })?;
+            continue;
+        }
         if !attr.path().is_ident("serde") {
             continue;
         }
-        let _ = attr.parse_nested_meta(|meta| {
+        attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("rename") {
                 if meta.input.peek(syn::Token![=]) {
                     let val = meta.value()?;
                     let lit: LitStr = val.parse()?;
                     info.rename = Some(lit.value());
                 } else {
-                    // e.g. `rename(serialize = "...", deserialize = "...")`
                     meta.parse_nested_meta(|nested| {
                         if nested.path.is_ident("deserialize") {
                             let val = nested.value()?;
@@ -169,12 +177,12 @@ fn parse_serde_field_attrs(attrs: &[Attribute]) -> SerdeFieldInfo {
             } else if meta.path.is_ident("flatten") {
                 info.flatten = true;
             } else {
-                skip_meta_rhs(meta.input)?;
+                crate::skip_meta_rhs(meta.input)?;
             }
             Ok(())
-        });
+        })?;
     }
-    info
+    Ok(info)
 }
 
 fn extract_doc_string(attrs: &[Attribute]) -> Option<String> {
@@ -227,7 +235,10 @@ pub fn expand(input: TokenStream) -> TokenStream {
     }
     let (cfg_impl_generics, ty_generics, cfg_where_clause) = cfg_generics.split_for_impl();
     let (schema_impl_generics, _, schema_where_clause) = schema_generics.split_for_impl();
-    let container_serde = parse_container_serde_attrs(&derive.attrs);
+    let container_serde = match parse_container_serde_attrs(&derive.attrs) {
+        Ok(info) => info,
+        Err(e) => return e.to_compile_error().into(),
+    };
     let rename_all = container_serde.rename_all;
     let container_has_default = container_serde.has_default;
     let mut has_flatten = false;
@@ -237,7 +248,10 @@ pub fn expand(input: TokenStream) -> TokenStream {
             Fields::Named(named) => {
                 let mut stmts = Vec::new();
                 for field in &named.named {
-                    let serde_info = parse_serde_field_attrs(&field.attrs);
+                    let serde_info = match parse_serde_field_attrs(&field.attrs) {
+                        Ok(info) => info,
+                        Err(e) => return e.to_compile_error().into(),
+                    };
                     if serde_info.skip {
                         continue;
                     }
@@ -252,8 +266,8 @@ pub fn expand(input: TokenStream) -> TokenStream {
                         .unwrap_or_default();
                     let field_name = if let Some(explicit) = serde_info.rename {
                         explicit
-                    } else if let Some(ref rule) = rename_all {
-                        apply_rename_all(&raw_name, rule)
+                    } else if let Some(rule) = rename_all {
+                        rule.apply_to_field(&raw_name)
                     } else {
                         raw_name
                     };
@@ -357,11 +371,17 @@ pub fn expand(input: TokenStream) -> TokenStream {
                 #sdk::__private::serde_json::Value::Object(root)
             },
             Fields::Unnamed(unnamed) => {
-                let active_fields: Vec<&syn::Field> = unnamed
-                    .unnamed
-                    .iter()
-                    .filter(|f| !parse_serde_field_attrs(&f.attrs).skip)
-                    .collect();
+                let mut active_fields = Vec::new();
+                for f in &unnamed.unnamed {
+                    match parse_serde_field_attrs(&f.attrs) {
+                        Ok(info) => {
+                            if !info.skip {
+                                active_fields.push(f);
+                            }
+                        }
+                        Err(e) => return e.to_compile_error().into(),
+                    }
+                }
                 if active_fields.len() == 1 {
                     let inner_ty = &active_fields[0].ty;
                     quote! {
@@ -456,4 +476,140 @@ pub fn expand(input: TokenStream) -> TokenStream {
         }
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RenameAll;
+
+    struct RenameAllCase {
+        rule: &'static str,
+        input: &'static str,
+        expected: Option<&'static str>,
+    }
+
+    #[test]
+    fn rename_all_eight_variant_table_and_unknown_rejection() {
+        let cases = [
+            RenameAllCase {
+                rule: "lowercase",
+                input: "my_field",
+                expected: Some("my_field"),
+            },
+            RenameAllCase {
+                rule: "UPPERCASE",
+                input: "my_field",
+                expected: Some("MY_FIELD"),
+            },
+            RenameAllCase {
+                rule: "PascalCase",
+                input: "my_field_name",
+                expected: Some("MyFieldName"),
+            },
+            RenameAllCase {
+                rule: "camelCase",
+                input: "my_field_name",
+                expected: Some("myFieldName"),
+            },
+            RenameAllCase {
+                rule: "snake_case",
+                input: "my_field_name",
+                expected: Some("my_field_name"),
+            },
+            RenameAllCase {
+                rule: "SCREAMING_SNAKE_CASE",
+                input: "my_field_name",
+                expected: Some("MY_FIELD_NAME"),
+            },
+            RenameAllCase {
+                rule: "kebab-case",
+                input: "my_field_name",
+                expected: Some("my-field-name"),
+            },
+            RenameAllCase {
+                rule: "SCREAMING-KEBAB-CASE",
+                input: "my_field_name",
+                expected: Some("MY-FIELD-NAME"),
+            },
+            RenameAllCase {
+                rule: "unknown_rule",
+                input: "my_field",
+                expected: None,
+            },
+        ];
+
+        for case in cases {
+            match case.expected {
+                Some(exp) => {
+                    let parsed = RenameAll::parse(case.rule).expect("valid rename_all rule");
+                    assert_eq!(
+                        parsed.apply_to_field(case.input),
+                        exp,
+                        "rule `{}`",
+                        case.rule
+                    );
+                }
+                None => {
+                    assert!(
+                        RenameAll::parse(case.rule).is_err(),
+                        "unknown rule `{}` must fail",
+                        case.rule
+                    );
+                }
+            }
+        }
+    }
+
+    struct SkipMetaRhsCase {
+        name: &'static str,
+        tokens: &'static str,
+        expect_ok: bool,
+    }
+
+    #[test]
+    fn skip_meta_rhs_table() {
+        let cases = [
+            SkipMetaRhsCase {
+                name: "nested-generics",
+                tokens: r#"= foo::<Vec<u8>>, next"#,
+                expect_ok: true,
+            },
+            SkipMetaRhsCase {
+                name: "quoted-literal",
+                tokens: r#"= "a, b<c", next"#,
+                expect_ok: true,
+            },
+            SkipMetaRhsCase {
+                name: "closure-arrow",
+                tokens: r#"= |x: i32| -> i32 { x + 1 }, next"#,
+                expect_ok: true,
+            },
+            SkipMetaRhsCase {
+                name: "unclosed-angle-bracket",
+                tokens: r#"= foo::<Vec<u8>"#,
+                expect_ok: false,
+            },
+        ];
+
+        for case in cases {
+            let res: syn::Result<()> = syn::parse::Parser::parse_str(
+                |input: syn::parse::ParseStream<'_>| {
+                    crate::skip_meta_rhs(input)?;
+                    if input.peek(syn::Token![,]) {
+                        let _ = input.parse::<syn::Token![,]>()?;
+                        let _: syn::Ident = input.parse()?;
+                    }
+                    Ok(())
+                },
+                case.tokens,
+            );
+            assert_eq!(
+                res.is_ok(),
+                case.expect_ok,
+                "skip_meta_rhs case `{}` got {:?}",
+                case.name,
+                res
+            );
+        }
+    }
 }

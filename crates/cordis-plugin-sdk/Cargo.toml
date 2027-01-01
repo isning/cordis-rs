@@ -25,8 +25,8 @@ cordis-permissions-contract = { workspace = true, features = ["serde"] }
 cordis-plugin-abi.workspace = true
 cordis-plugin-macros.workspace = true
 postcard = { version = "1", default-features = false, features = ["alloc"] }
-rkyv = { version = "0.8", default-features = false, features = ["alloc", "bytecheck"] }
-serde.workspace = true
+rkyv = { version = "0.8", default-features = false, features = ["std", "bytecheck"] }
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 thiserror.workspace = true
 

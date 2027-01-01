@@ -1,0 +1,11 @@
+error: unknown serde rename_all rule `weird_case`; expected one of: lowercase, UPPERCASE, PascalCase, camelCase, snake_case, SCREAMING_SNAKE_CASE, kebab-case, SCREAMING-KEBAB-CASE
+ --> tests/ui/14_config_unknown_rename_all.rs:5:22
+  |
+5 | #[serde(rename_all = "weird_case")]
+  |                      ^^^^^^^^^^^^
+
+error: unknown rename rule `rename_all = "weird_case"`, expected one of "lowercase", "UPPERCASE", "PascalCase", "camelCase", "snake_case", "SCREAMING_SNAKE_CASE", "kebab-case", "SCREAMING-KEBAB-CASE"
+ --> tests/ui/14_config_unknown_rename_all.rs:5:22
+  |
+5 | #[serde(rename_all = "weird_case")]
+  |                      ^^^^^^^^^^^^

@@ -2,103 +2,96 @@ use proc_macro::TokenStream;
 use quote::quote;
 use syn::{Item, ItemEnum, ItemStruct};
 
-fn has_crate_attr(attrs: &[syn::Attribute], attr_name: &str) -> bool {
-    attrs.iter().any(|a| {
+fn has_crate_attr(attrs: &[syn::Attribute], attr_name: &str) -> syn::Result<bool> {
+    let mut found = false;
+    for a in attrs {
         if !a.path().is_ident(attr_name) {
-            return false;
+            continue;
         }
-        let Ok(list) = a.meta.require_list() else {
-            return false;
-        };
-        let mut iter = list.tokens.clone().into_iter().peekable();
-        let mut at_segment_start = true;
-        let mut angle_depth: usize = 0;
-        let mut prev_dash = false;
-        while let Some(tt) = iter.next() {
-            if at_segment_start {
-                if let proc_macro2::TokenTree::Ident(id) = &tt
-                    && id == "crate"
-                    && matches!(
-                        iter.peek(),
-                        Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '='
-                    )
-                {
-                    return true;
-                }
-                at_segment_start = false;
+        a.parse_nested_meta(|meta| {
+            if meta.path.is_ident("crate") && meta.input.peek(syn::Token![=]) {
+                found = true;
             }
-            if let proc_macro2::TokenTree::Punct(p) = &tt {
-                match p.as_char() {
-                    ',' if angle_depth == 0 => {
-                        at_segment_start = true;
-                        prev_dash = false;
-                    }
-                    '<' => {
-                        angle_depth = angle_depth.saturating_add(1);
-                        prev_dash = false;
-                    }
-                    '>' if !prev_dash => {
-                        angle_depth = angle_depth.saturating_sub(1);
-                        prev_dash = false;
-                    }
-                    '-' => prev_dash = p.spacing() == proc_macro2::Spacing::Joint,
-                    _ => prev_dash = false,
-                }
-            } else {
-                prev_dash = false;
-            }
-        }
-        false
-    })
+            crate::skip_meta_rhs(meta.input)
+        })?;
+    }
+    Ok(found)
 }
 
 fn has_repr_attr(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|a| a.path().is_ident("repr"))
 }
 
-fn field_has_serde_with(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|a| {
+fn field_has_custom_or_skip_serde(attrs: &[syn::Attribute]) -> syn::Result<bool> {
+    let mut skip_inject = false;
+    for a in attrs {
         if !a.path().is_ident("serde") {
-            return false;
+            continue;
         }
-        let mut found = false;
-        let _ = a.parse_nested_meta(|meta| {
+        a.parse_nested_meta(|meta| {
             if meta.path.is_ident("with")
                 || meta.path.is_ident("serialize_with")
                 || meta.path.is_ident("deserialize_with")
+                || meta.path.is_ident("skip")
+                || meta.path.is_ident("skip_serializing")
+                || meta.path.is_ident("skip_deserializing")
             {
-                found = true;
+                skip_inject = true;
             }
-            if meta.input.peek(syn::Token![=]) {
-                let _ = meta.input.parse::<syn::Token![=]>();
-                while !meta.input.is_empty() && !meta.input.peek(syn::Token![,]) {
-                    let _ = meta.input.parse::<proc_macro2::TokenTree>();
-                }
-            } else if meta.input.peek(syn::token::Paren)
-                || meta.input.peek(syn::token::Bracket)
-                || meta.input.peek(syn::token::Brace)
-            {
-                let _ = meta.input.parse::<proc_macro2::TokenTree>();
-            }
-            Ok(())
-        });
-        found
-    })
+            crate::skip_meta_rhs(meta.input)
+        })?;
+    }
+    Ok(skip_inject)
 }
 
-fn inject_array_serde_with(fields: &mut syn::Fields, serde_array_path: &str) {
+fn is_option_of_array(ty: &syn::Type) -> bool {
+    let syn::Type::Path(tp) = ty else {
+        return false;
+    };
+    if tp.qself.is_some() {
+        return false;
+    }
+    let Some(last) = tp.path.segments.last() else {
+        return false;
+    };
+    if last.ident != "Option" {
+        return false;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
+        return false;
+    };
+    args.args.len() == 1
+        && matches!(
+            args.args.first(),
+            Some(syn::GenericArgument::Type(syn::Type::Array(_)))
+        )
+}
+
+fn inject_array_serde_with(
+    fields: &mut syn::Fields,
+    serde_array_path: &str,
+    serde_option_array_path: &str,
+) -> syn::Result<()> {
     for field in fields.iter_mut() {
-        if matches!(field.ty, syn::Type::Array(_)) && !field_has_serde_with(&field.attrs) {
+        if field_has_custom_or_skip_serde(&field.attrs)? {
+            continue;
+        }
+        if matches!(field.ty, syn::Type::Array(_)) {
             let attr: syn::Attribute = syn::parse_quote!(#[serde(with = #serde_array_path)]);
+            field.attrs.push(attr);
+        } else if is_option_of_array(&field.ty) {
+            let attr: syn::Attribute = syn::parse_quote!(#[serde(with = #serde_option_array_path)]);
             field.attrs.push(attr);
         }
     }
+    Ok(())
 }
 
 pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     let (sdk, sdk_str) = crate::sdk_crate_path();
     let serde_crate_attr = format!("{sdk_str}::__private::serde");
     let serde_array_path = format!("{sdk_str}::__private::serde_array");
+    let serde_option_array_path = format!("{sdk_str}::__private::serde_option_array");
     if !attr.is_empty() {
         return syn::Error::new(
             proc_macro2::Span::call_site(),
@@ -115,11 +108,23 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     match &mut parsed {
         Item::Struct(item_struct) => {
-            inject_array_serde_with(&mut item_struct.fields, &serde_array_path);
+            if let Err(e) = inject_array_serde_with(
+                &mut item_struct.fields,
+                &serde_array_path,
+                &serde_option_array_path,
+            ) {
+                return e.to_compile_error().into();
+            }
         }
         Item::Enum(item_enum) => {
             for variant in &mut item_enum.variants {
-                inject_array_serde_with(&mut variant.fields, &serde_array_path);
+                if let Err(e) = inject_array_serde_with(
+                    &mut variant.fields,
+                    &serde_array_path,
+                    &serde_option_array_path,
+                ) {
+                    return e.to_compile_error().into();
+                }
             }
         }
         _ => {}
@@ -145,12 +150,20 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             } else {
                 quote! { #[repr(C)] }
             };
-            let serde_crate_attr = if has_crate_attr(attrs, "serde") {
+            let has_serde_crate = match has_crate_attr(attrs, "serde") {
+                Ok(v) => v,
+                Err(e) => return e.to_compile_error().into(),
+            };
+            let serde_crate_attr = if has_serde_crate {
                 quote! {}
             } else {
                 quote! { #[serde(crate = #serde_crate_attr)] }
             };
-            let rkyv_crate_attr = if has_crate_attr(attrs, "rkyv") {
+            let has_rkyv_crate = match has_crate_attr(attrs, "rkyv") {
+                Ok(v) => v,
+                Err(e) => return e.to_compile_error().into(),
+            };
+            let rkyv_crate_attr = if has_rkyv_crate {
                 quote! {}
             } else {
                 quote! { #[rkyv(crate = #sdk::__private::rkyv)] }
@@ -223,12 +236,20 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             } else {
                 quote! { #[repr(C, u8)] }
             };
-            let serde_crate_attr = if has_crate_attr(attrs, "serde") {
+            let has_serde_crate = match has_crate_attr(attrs, "serde") {
+                Ok(v) => v,
+                Err(e) => return e.to_compile_error().into(),
+            };
+            let serde_crate_attr = if has_serde_crate {
                 quote! {}
             } else {
                 quote! { #[serde(crate = #serde_crate_attr)] }
             };
-            let rkyv_crate_attr = if has_crate_attr(attrs, "rkyv") {
+            let has_rkyv_crate = match has_crate_attr(attrs, "rkyv") {
+                Ok(v) => v,
+                Err(e) => return e.to_compile_error().into(),
+            };
+            let rkyv_crate_attr = if has_rkyv_crate {
                 quote! {}
             } else {
                 quote! { #[rkyv(crate = #sdk::__private::rkyv)] }

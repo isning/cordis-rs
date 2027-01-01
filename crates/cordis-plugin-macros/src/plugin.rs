@@ -1,8 +1,7 @@
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
-use syn::punctuated::Punctuated;
-use syn::{Expr, ExprArray, FnArg, Ident, ItemFn, Lit, LitBool, LitStr, Pat, Token};
+use syn::{Expr, ExprArray, FnArg, Ident, ItemFn, Lit, LitBool, LitStr, Token};
 
 struct PluginArgs {
     name: Option<LitStr>,
@@ -46,7 +45,15 @@ impl Parse for PluginArgs {
                 }
                 "version" => {
                     input.parse::<Token![=]>()?;
-                    args.version = Some(input.parse()?);
+                    let lit: LitStr = input.parse()?;
+                    let val = lit.value();
+                    if let Err(err) = cordis_permissions_contract::validate_semver_version(&val) {
+                        return Err(syn::Error::new_spanned(
+                            lit,
+                            format!("invalid #[cordis_plugin] version `{val}`: {err}"),
+                        ));
+                    }
+                    args.version = Some(lit);
                 }
                 "struct_name" => {
                     input.parse::<Token![=]>()?;
@@ -54,11 +61,36 @@ impl Parse for PluginArgs {
                 }
                 "inject" => {
                     input.parse::<Token![=]>()?;
-                    args.inject = parse_string_array(input)?;
+                    let items = parse_string_array(input)?;
+                    for lit in &items {
+                        let val = lit.value();
+                        if let Err(err) = cordis_permissions_contract::validate_identifier_256(&val)
+                        {
+                            return Err(syn::Error::new_spanned(
+                                lit,
+                                format!(
+                                    "invalid #[cordis_plugin] inject identifier `{val}`: {err}"
+                                ),
+                            ));
+                        }
+                    }
+                    args.inject = items;
                 }
                 "permissions" => {
                     input.parse::<Token![=]>()?;
-                    args.permissions = parse_string_array(input)?;
+                    let items = parse_string_array(input)?;
+                    for lit in &items {
+                        let val = lit.value();
+                        if let Err(err) =
+                            cordis_permissions_contract::validate_declared_permission_id(&val)
+                        {
+                            return Err(syn::Error::new_spanned(
+                                lit,
+                                format!("invalid #[cordis_plugin] permission `{val}`: {err}"),
+                            ));
+                        }
+                    }
+                    args.permissions = items;
                 }
                 "locales" => {
                     input.parse::<Token![=]>()?;
@@ -212,9 +244,6 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut inner_fn = func.clone();
     inner_fn.vis = syn::Visibility::Inherited;
     inner_fn.sig.ident = impl_fn_ident;
-    // Strip any `#[allow(...)]` duplicates cleanly; keep user attributes on inner_fn.
-    // Ensure parameter patterns don't trigger unused warnings if renamed.
-    let _ = Punctuated::<Pat, Token![,]>::new();
 
     let (sdk, _) = crate::sdk_crate_path();
     let export_tokens = if args.export {

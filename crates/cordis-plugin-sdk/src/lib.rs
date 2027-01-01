@@ -19,6 +19,7 @@ pub mod event;
 pub mod ffi_transfer;
 pub mod permissions;
 pub mod portable_codec;
+pub mod portable_value;
 pub mod stream;
 #[cfg(any(target_arch = "wasm32", feature = "wasm-guest-sim"))]
 pub mod wasm_host;
@@ -80,7 +81,12 @@ pub use cordis_plugin_abi::v1::{
 };
 
 pub use cordis_plugin_macros::{
-    PluginConfig, cordis_data, cordis_plugin, cordis_require_permission, cordis_service,
+    PluginConfig, PortableValue as PortableValueDerive, cordis_data, cordis_plugin,
+    cordis_require_permission, cordis_service,
+};
+pub use portable_value::{
+    ArchivedAlignedBytes, CordisSchemaHash, PortableArrayWire, PortableValue, PortableValueCodec,
+    access_archived_aligned_bytes,
 };
 
 // ---------------------------------------------------------------------------
@@ -124,6 +130,79 @@ pub mod __private {
     pub use rkyv;
     pub use serde;
     pub use serde_json;
+
+    /// Const-generic serde adapter for `Option<[T; N]>` of any array length `N`.
+    pub mod serde_option_array {
+        use core::fmt;
+        use core::marker::PhantomData;
+
+        use serde::de::{Deserializer, Visitor};
+        use serde::ser::Serializer;
+        use serde::{Deserialize, Serialize};
+
+        struct ArrayWrapper<T, const N: usize>([T; N]);
+
+        impl<T: Serialize, const N: usize> Serialize for ArrayWrapper<T, N> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                super::serde_array::serialize(&self.0, serializer)
+            }
+        }
+
+        impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for ArrayWrapper<T, N> {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                super::serde_array::deserialize(deserializer).map(Self)
+            }
+        }
+
+        pub fn serialize<S, T, const N: usize>(
+            opt: &Option<[T; N]>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+            T: Serialize,
+        {
+            struct RefWrapper<'a, T, const N: usize>(&'a [T; N]);
+            impl<T: Serialize, const N: usize> Serialize for RefWrapper<'_, T, N> {
+                fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                    super::serde_array::serialize(self.0, serializer)
+                }
+            }
+            match opt {
+                Some(arr) => serializer.serialize_some(&RefWrapper(arr)),
+                None => serializer.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D, T, const N: usize>(
+            deserializer: D,
+        ) -> Result<Option<[T; N]>, D::Error>
+        where
+            D: Deserializer<'de>,
+            T: Deserialize<'de>,
+        {
+            struct OptVisitor<T, const N: usize>(PhantomData<T>);
+            impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for OptVisitor<T, N> {
+                type Value = Option<[T; N]>;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    write!(f, "an optional array of length {N}")
+                }
+                fn visit_none<E>(self) -> Result<Self::Value, E> {
+                    Ok(None)
+                }
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(None)
+                }
+                fn visit_some<D2: Deserializer<'de>>(
+                    self,
+                    deserializer: D2,
+                ) -> Result<Self::Value, D2::Error> {
+                    ArrayWrapper::<T, N>::deserialize(deserializer).map(|w| Some(w.0))
+                }
+            }
+            deserializer.deserialize_option(OptVisitor(PhantomData))
+        }
+    }
 
     /// Const-generic serde adapter for fixed-size arrays `[T; N]` of any length
     /// (including `N > 32` such as `[u8; 64]`).

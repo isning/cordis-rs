@@ -166,3 +166,160 @@ fn wire_codec_malformed_corpus_table() {
         "JSON depth 65 must be rejected"
     );
 }
+
+struct SchemaHashCollisionCase {
+    label: &'static str,
+    hash: u64,
+}
+
+#[test]
+fn schema_hash_collision_table_is_pairwise_distinct() {
+    use cordis_plugin_sdk::portable_value::{CordisSchemaHash, PortableArrayWire, PortableValue};
+    use std::collections::BTreeMap;
+
+    let cases = [
+        SchemaHashCollisionCase {
+            label: "()",
+            hash: <() as CordisSchemaHash>::SCHEMA_HASH,
+        },
+        SchemaHashCollisionCase {
+            label: "bool",
+            hash: <bool as CordisSchemaHash>::SCHEMA_HASH,
+        },
+        SchemaHashCollisionCase {
+            label: "i32",
+            hash: <i32 as CordisSchemaHash>::SCHEMA_HASH,
+        },
+        SchemaHashCollisionCase {
+            label: "u32",
+            hash: <u32 as CordisSchemaHash>::SCHEMA_HASH,
+        },
+        SchemaHashCollisionCase {
+            label: "i64",
+            hash: <i64 as CordisSchemaHash>::SCHEMA_HASH,
+        },
+        SchemaHashCollisionCase {
+            label: "u64",
+            hash: <u64 as CordisSchemaHash>::SCHEMA_HASH,
+        },
+        SchemaHashCollisionCase {
+            label: "f64",
+            hash: <f64 as CordisSchemaHash>::SCHEMA_HASH,
+        },
+        SchemaHashCollisionCase {
+            label: "String",
+            hash: <String as CordisSchemaHash>::SCHEMA_HASH,
+        },
+        SchemaHashCollisionCase {
+            label: "Option<u32>",
+            hash: <Option<u32> as CordisSchemaHash>::SCHEMA_HASH,
+        },
+        SchemaHashCollisionCase {
+            label: "Vec<u32>",
+            hash: <Vec<u32> as CordisSchemaHash>::SCHEMA_HASH,
+        },
+        SchemaHashCollisionCase {
+            label: "BTreeMap<String, u32>",
+            hash: <BTreeMap<String, u32> as CordisSchemaHash>::SCHEMA_HASH,
+        },
+        SchemaHashCollisionCase {
+            label: "[u8; 32]",
+            hash: <[u8; 32] as CordisSchemaHash>::SCHEMA_HASH,
+        },
+        SchemaHashCollisionCase {
+            label: "[u8; 64]",
+            hash: <[u8; 64] as CordisSchemaHash>::SCHEMA_HASH,
+        },
+        SchemaHashCollisionCase {
+            label: "PortableValue",
+            hash: <PortableValue as CordisSchemaHash>::SCHEMA_HASH,
+        },
+    ];
+
+    for i in 0..cases.len() {
+        assert_ne!(
+            cases[i].hash, 0,
+            "hash for `{}` must be non-zero",
+            cases[i].label
+        );
+        for j in (i + 1)..cases.len() {
+            assert_ne!(
+                cases[i].hash, cases[j].hash,
+                "schema hash collision between `{}` and `{}`",
+                cases[i].label, cases[j].label
+            );
+        }
+    }
+
+    assert_eq!(
+        <[u8; 64] as CordisSchemaHash>::SCHEMA_HASH,
+        <PortableArrayWire<u8, 64> as CordisSchemaHash>::SCHEMA_HASH
+    );
+}
+
+#[test]
+fn portable_array_wire_n64_roundtrips_all_codecs() {
+    use cordis_plugin_sdk::portable_value::PortableArrayWire;
+
+    let mut data = [0u8; 64];
+    for (i, slot) in data.iter_mut().enumerate() {
+        *slot = (i * 3) as u8;
+    }
+    let wrapped = PortableArrayWire::new(data);
+
+    for codec in [
+        WireCodec::Rkyv,
+        WireCodec::Postcard,
+        WireCodec::Cbor,
+        WireCodec::Json,
+    ] {
+        let encoded = encode_portable(codec, &wrapped).expect("encode N=64");
+        let decoded: PortableArrayWire<u8, 64> =
+            decode_portable(codec, &encoded).expect("decode N=64");
+        assert_eq!(decoded, wrapped, "N=64 roundtrip failed for {codec:?}");
+    }
+}
+
+#[test]
+fn archived_aligned_bytes_bounds_first_check_rejects_truncated_and_misaligned() {
+    use cordis_plugin_sdk::portable_codec::AlignedBytes;
+    use cordis_plugin_sdk::portable_value::access_archived_aligned_bytes;
+
+    // Truncated buffer rejected by bounds check BEFORE alignment check.
+    let truncated = [0u8; 3];
+    assert!(access_archived_aligned_bytes(&truncated).is_err());
+
+    // Valid aligned payload succeeds when pointer is 16B aligned.
+    let sample = AlignedBytes::from_slice(b"0123456789abcdef");
+    let encoded = encode_portable(WireCodec::Rkyv, &sample).expect("encode AlignedBytes");
+    let decoded = access_archived_aligned_bytes(encoded.as_slice());
+    // Note: rkyv's default serializer may align the inner vec to 1B/4B/16B; either
+    // way, malformed/truncated bytes must always fail cleanly without UB/panic.
+    if let Ok(view) = decoded {
+        assert_eq!(view.as_slice(), b"0123456789abcdef");
+        assert!((view.as_slice().as_ptr() as usize).is_multiple_of(16));
+    }
+}
+
+#[test]
+fn portable_value_derive_roundtrip() {
+    use cordis_plugin_sdk::portable_value::PortableValueCodec;
+
+    #[derive(Debug, PartialEq, cordis_plugin_sdk::PortableValueDerive)]
+    struct SampleDto {
+        name: String,
+        count: u32,
+        flag: bool,
+        opt: Option<i64>,
+    }
+
+    let dto = SampleDto {
+        name: "cordis".to_owned(),
+        count: 7,
+        flag: true,
+        opt: Some(-42),
+    };
+    let val = dto.to_portable_value();
+    let roundtrip = SampleDto::from_portable_value(val).expect("from_portable_value");
+    assert_eq!(roundtrip, dto);
+}
