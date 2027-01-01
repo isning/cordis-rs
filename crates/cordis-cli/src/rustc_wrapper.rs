@@ -4,7 +4,6 @@
 //! `RuntimeStore`, `RuntimeArchive`, or `RuntimeDeps`.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
@@ -291,13 +290,27 @@ pub fn run_rustc_wrapper(rustc_and_args: &[String]) -> Result<ExitCode, String> 
         .split_first()
         .ok_or_else(|| "rustc-wrapper requires <rustc> [args...]".to_owned())?;
 
-    let final_args = if let Ok(cfg_path) = std::env::var(ENV_RUSTC_WRAPPER_CONFIG)
+    let final_args = if let Some(cfg_path) = std::env::var_os(ENV_RUSTC_WRAPPER_CONFIG)
         && !cfg_path.is_empty()
     {
-        let raw = fs::read_to_string(&cfg_path)
-            .map_err(|e| format!("failed to read {ENV_RUSTC_WRAPPER_CONFIG} '{cfg_path}': {e}"))?;
-        let config: RustcWrapperConfig = serde_json::from_str(&raw)
-            .map_err(|e| format!("invalid {ENV_RUSTC_WRAPPER_CONFIG} JSON '{cfg_path}': {e}"))?;
+        let cfg_path_ref = std::path::Path::new(&cfg_path);
+        let raw = cordis_bundle::safe_fs::read_regular_file_utf8_bounded(
+            cfg_path_ref,
+            cordis_bundle::MAX_BUNDLE_MANIFEST_BYTES,
+            cordis_bundle::safe_fs::SymlinkPolicy::NoFollow,
+        )
+        .map_err(|e| {
+            format!(
+                "failed to read {ENV_RUSTC_WRAPPER_CONFIG} '{}': {e}",
+                cfg_path_ref.display()
+            )
+        })?;
+        let config: RustcWrapperConfig = serde_json::from_str(&raw).map_err(|e| {
+            format!(
+                "invalid {ENV_RUSTC_WRAPPER_CONFIG} JSON '{}': {e}",
+                cfg_path_ref.display()
+            )
+        })?;
         rewrite_rustc_args(raw_args, &config)
     } else {
         raw_args.to_vec()

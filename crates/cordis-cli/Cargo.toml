@@ -8,10 +8,6 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
-[[bin]]
-name = "cordis"
-path = "src/main.rs"
-
 [features]
 default = []
 http-fetch = ["cordis-bundle/http-fetch"]
@@ -29,3 +25,8 @@ tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "cordis"
+path = "src/main.rs"
+doc = false

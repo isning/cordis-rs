@@ -870,7 +870,10 @@ fn cli_enforces_symlink_confinement_before_creating_dirs_and_rejects_symlink_loc
         .arg(sym_plugin_dir.join("cordis.plugin.json"))
         .output()
         .unwrap();
-    assert!(res_loc_inspect.status.success());
+    assert!(
+        !res_loc_inspect.status.success(),
+        "plugin inspect must fail closed on symlinked `locales -> .` directory"
+    );
     let inspect_stdout = String::from_utf8_lossy(&res_loc_inspect.stdout);
     assert!(
         !inspect_stdout.contains("SHOULD_NOT_LOAD"),

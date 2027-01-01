@@ -1,6 +1,5 @@
-//! `cordis plugin inspect` (and `cordis inspect`) — inspect a `cordis.plugin.json` or `cordis.bundle.json`.
+//! `cordis plugin inspect` — inspect a `cordis.plugin.json` or `cordis.bundle.json`.
 
-use cordis_bundle::WasmBundleExtension;
 use cordis_permissions_contract::PermissionRequirement;
 
 use crate::cmd::{
@@ -16,7 +15,6 @@ cordis plugin inspect — inspect a plugin or bundle manifest
 
 USAGE:
     cordis plugin inspect <manifest-or-bundle.json> [OPTIONS]
-    cordis inspect <manifest-or-bundle.json> [OPTIONS]
 
 OPTIONS:
     -l, --locale <tag>    Locale for localized permission text (default: en)
@@ -42,20 +40,20 @@ pub fn run_plugin_group(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// Executes `cordis inspect` / `cordis plugin inspect`.
+/// Executes `cordis plugin inspect`.
 pub fn run(args: &[String]) -> Result<(), String> {
-    let Some((path, locale)) = parse_single_path_and_locale(args, "inspect")? else {
+    let Some((path, locale)) = parse_single_path_and_locale(args, "plugin inspect")? else {
         print_help();
         return Ok(());
     };
 
     let loaded = load_manifest_or_bundle(&path)?;
-    let catalog = load_locale_catalog(&path, loaded.manifest.locales.as_ref(), &locale);
+    let catalog = load_locale_catalog(&path, loaded.locales(), &locale)?;
 
-    println!("Plugin:  {}", loaded.manifest.plugin_id);
-    println!("Version: {}", loaded.manifest.version);
+    println!("Plugin:  {}", loaded.plugin_id());
+    println!("Version: {}", loaded.version());
 
-    if let Some(ref bundle) = loaded.bundle {
+    if let Some(bundle) = loaded.as_bundle() {
         println!("Bundle:  schema v{}", bundle.bundle_schema);
         println!("Host:    {}", bundle.host_compat);
         println!("Bundle Artifacts ({}):", bundle.artifacts.len());
@@ -79,8 +77,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 );
             }
         }
-        if let Some(wasm_val) = bundle.extensions.get("wasm")
-            && let Ok(wasm) = serde_json::from_value::<WasmBundleExtension>(wasm_val.clone())
+        if let Some(wasm) = bundle
+            .wasm_extension()
+            .map_err(|e| format!("invalid wasm extension in '{}': {e}", path.display()))?
         {
             println!(
                 "Wasm Extension: stack={}B opt={} max_mem={}B hibernatable={} cache_cwasm={}",
@@ -93,26 +92,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
 
-    println!("Defines ({}):", loaded.manifest.permissions.defines.len());
-    for def in &loaded.manifest.permissions.defines {
+    let perms = loaded.permissions();
+    println!("Defines ({}):", perms.defines.len());
+    for def in &perms.defines {
         let desc = resolve_with_catalog(&def.description, &locale, &catalog);
         println!("  - {}: {}", def.name, desc);
     }
 
-    println!(
-        "Required Permissions ({}):",
-        loaded.manifest.permissions.required.len()
-    );
-    for req in &loaded.manifest.permissions.required {
+    println!("Required Permissions ({}):", perms.required.len());
+    for req in &perms.required {
         print_requirement(req, &locale, &catalog);
     }
 
-    if !loaded.manifest.permissions.optional.is_empty() {
-        println!(
-            "Optional Permissions ({}):",
-            loaded.manifest.permissions.optional.len()
-        );
-        for req in &loaded.manifest.permissions.optional {
+    if !perms.optional.is_empty() {
+        println!("Optional Permissions ({}):", perms.optional.len());
+        for req in &perms.optional {
             print_requirement(req, &locale, &catalog);
         }
     }

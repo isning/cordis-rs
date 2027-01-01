@@ -90,6 +90,84 @@ impl WasmBuildConfig {
         out.join(" ")
     }
 
+    /// Merges the enforced guest stack-size flag into an optional existing
+    /// `\x1f`-separated `CARGO_ENCODED_RUSTFLAGS` value, replacing any prior
+    /// `-zstack-size=` entry so explicit CLI flags always take precedence.
+    pub fn merged_encoded_rustflags(&self, existing: Option<&str>) -> String {
+        let sep = '\x1f';
+        let Some(prev) = existing.filter(|s| !s.is_empty()) else {
+            return format!("-C\x1flink-arg=-zstack-size={}", self.stack_size_bytes);
+        };
+        let tokens: Vec<&str> = prev.split(sep).filter(|t| !t.is_empty()).collect();
+        let mut out: Vec<String> = Vec::with_capacity(tokens.len() + 2);
+        let mut replaced = false;
+        let mut i = 0;
+        while i < tokens.len() {
+            if tokens[i] == "-C"
+                && let Some(next) = tokens.get(i + 1)
+                && next.starts_with("link-arg=-zstack-size=")
+            {
+                if !replaced {
+                    out.push("-C".to_owned());
+                    out.push(format!("link-arg=-zstack-size={}", self.stack_size_bytes));
+                    replaced = true;
+                }
+                i += 2;
+                continue;
+            }
+            if tokens[i].starts_with("-Clink-arg=-zstack-size=") {
+                if !replaced {
+                    out.push(format!("-Clink-arg=-zstack-size={}", self.stack_size_bytes));
+                    replaced = true;
+                }
+                i += 1;
+                continue;
+            }
+            out.push(tokens[i].to_owned());
+            i += 1;
+        }
+        if !replaced {
+            out.push("-C".to_owned());
+            out.push(format!("link-arg=-zstack-size={}", self.stack_size_bytes));
+        }
+        out.join("\x1f")
+    }
+
+    /// Resolves which Cargo rustflags environment variable to override using the
+    /// 3-tier precedence order: `CARGO_ENCODED_RUSTFLAGS` (`\x1f`) > `RUSTFLAGS`
+    /// > `CARGO_TARGET_WASM32_WASIP2_RUSTFLAGS`. Fails closed on non-UTF-8 values.
+    pub fn resolve_rustflags_env<F>(&self, mut lookup: F) -> Result<(&'static str, String), String>
+    where
+        F: FnMut(&str) -> Result<String, std::env::VarError>,
+    {
+        for (name, encoded) in [
+            ("CARGO_ENCODED_RUSTFLAGS", true),
+            ("RUSTFLAGS", false),
+            ("CARGO_TARGET_WASM32_WASIP2_RUSTFLAGS", false),
+        ] {
+            match lookup(name) {
+                Ok(val) => {
+                    let merged = if encoded {
+                        self.merged_encoded_rustflags(Some(&val))
+                    } else {
+                        self.merged_rustflags(Some(&val))
+                    };
+                    return Ok((name, merged));
+                }
+                Err(std::env::VarError::NotPresent) => continue,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(format!(
+                        "environment variable '{name}' contains invalid UTF-8"
+                    ));
+                }
+            }
+        }
+        Ok((
+            "CARGO_TARGET_WASM32_WASIP2_RUSTFLAGS",
+            self.merged_rustflags(None),
+        ))
+    }
+
     /// Formats the Cargo `--config` override for `profile.<profile>.opt-level`,
     /// emitting unquoted TOML integers for `"0"`..=`"3"` and quoted strings for `"s"`/`"z"`.
     pub fn cargo_opt_level_config(&self, release: bool) -> String {
@@ -103,13 +181,13 @@ impl WasmBuildConfig {
 
     /// Applies low-RSS guest build flags (`-C link-arg=-zstack-size=...` and
     /// `opt-level`) to a `cargo build --target wasm32-wasip2` command.
-    pub fn apply_to_cargo_command(&self, cmd: &mut Command, release: bool) {
-        let existing = std::env::var("CARGO_TARGET_WASM32_WASIP2_RUSTFLAGS").ok();
-        let merged = self.merged_rustflags(existing.as_deref());
-        cmd.env("CARGO_TARGET_WASM32_WASIP2_RUSTFLAGS", merged);
+    pub fn apply_to_cargo_command(&self, cmd: &mut Command, release: bool) -> Result<(), String> {
+        let (env_name, merged) = self.resolve_rustflags_env(|name| std::env::var(name))?;
+        cmd.env(env_name, merged);
 
         let opt_cfg = self.cargo_opt_level_config(release);
         cmd.args(["--config", &opt_cfg]);
+        Ok(())
     }
 
     /// Converts this build config into the canonical [`WasmBundleExtension`].
@@ -256,5 +334,117 @@ mod tests {
         );
         assert_eq!(cfg.max_memory_bytes, 1_048_576);
         assert!(cfg.validate().is_ok());
+    }
+
+    struct RustflagsMergeCase {
+        name: &'static str,
+        stack_size_bytes: u32,
+        encoded: Option<&'static str>,
+        rustflags: Option<&'static str>,
+        target_rustflags: Option<&'static str>,
+        not_unicode_var: Option<&'static str>,
+        expect_env: Option<(&'static str, &'static str)>,
+    }
+
+    #[test]
+    fn rustflags_three_tier_precedence_and_not_unicode_fail_closed() {
+        let cases = [
+            RustflagsMergeCase {
+                name: "unset_uses_target_var",
+                stack_size_bytes: 32_768,
+                encoded: None,
+                rustflags: None,
+                target_rustflags: None,
+                not_unicode_var: None,
+                expect_env: Some((
+                    "CARGO_TARGET_WASM32_WASIP2_RUSTFLAGS",
+                    "-C link-arg=-zstack-size=32768",
+                )),
+            },
+            RustflagsMergeCase {
+                name: "target_var_merged",
+                stack_size_bytes: 65_536,
+                encoded: None,
+                rustflags: None,
+                target_rustflags: Some("-C target-feature=+simd128"),
+                not_unicode_var: None,
+                expect_env: Some((
+                    "CARGO_TARGET_WASM32_WASIP2_RUSTFLAGS",
+                    "-C target-feature=+simd128 -C link-arg=-zstack-size=65536",
+                )),
+            },
+            RustflagsMergeCase {
+                name: "rustflags_beats_target_var",
+                stack_size_bytes: 49_152,
+                encoded: None,
+                rustflags: Some("-C link-arg=-zstack-size=32768 -C opt-level=s"),
+                target_rustflags: Some("-C target-feature=+simd128"),
+                not_unicode_var: None,
+                expect_env: Some(("RUSTFLAGS", "-C link-arg=-zstack-size=49152 -C opt-level=s")),
+            },
+            RustflagsMergeCase {
+                name: "encoded_beats_rustflags_and_target",
+                stack_size_bytes: 32_768,
+                encoded: Some("-C\x1flink-arg=-zstack-size=65536\x1f-Dwarnings"),
+                rustflags: Some("-C opt-level=2"),
+                target_rustflags: Some("-C target-feature=+simd128"),
+                not_unicode_var: None,
+                expect_env: Some((
+                    "CARGO_ENCODED_RUSTFLAGS",
+                    "-C\x1flink-arg=-zstack-size=32768\x1f-Dwarnings",
+                )),
+            },
+            RustflagsMergeCase {
+                name: "encoded_appends_when_missing",
+                stack_size_bytes: 32_768,
+                encoded: Some("-Dwarnings"),
+                rustflags: None,
+                target_rustflags: None,
+                not_unicode_var: None,
+                expect_env: Some((
+                    "CARGO_ENCODED_RUSTFLAGS",
+                    "-Dwarnings\x1f-C\x1flink-arg=-zstack-size=32768",
+                )),
+            },
+            RustflagsMergeCase {
+                name: "not_unicode_fails_closed",
+                stack_size_bytes: 32_768,
+                encoded: None,
+                rustflags: None,
+                target_rustflags: None,
+                not_unicode_var: Some("RUSTFLAGS"),
+                expect_env: None,
+            },
+        ];
+
+        for case in cases {
+            let cfg = WasmBuildConfig {
+                stack_size_bytes: case.stack_size_bytes,
+                ..WasmBuildConfig::default()
+            };
+            let got = cfg.resolve_rustflags_env(|name| {
+                if case.not_unicode_var == Some(name) {
+                    return Err(std::env::VarError::NotUnicode(std::ffi::OsString::from(
+                        "bad",
+                    )));
+                }
+                let val = match name {
+                    "CARGO_ENCODED_RUSTFLAGS" => case.encoded,
+                    "RUSTFLAGS" => case.rustflags,
+                    "CARGO_TARGET_WASM32_WASIP2_RUSTFLAGS" => case.target_rustflags,
+                    _ => None,
+                };
+                val.map(str::to_owned).ok_or(std::env::VarError::NotPresent)
+            });
+            match case.expect_env {
+                Some((exp_name, exp_val)) => {
+                    let (name, val) = got.expect(case.name);
+                    assert_eq!((name, val.as_str()), (exp_name, exp_val), "{}", case.name);
+                }
+                None => {
+                    assert!(got.is_err(), "expected error for {}", case.name);
+                }
+            }
+        }
     }
 }

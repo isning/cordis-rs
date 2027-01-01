@@ -199,8 +199,19 @@ fn cli_runtime_fetch_from_local_mirror_and_gc_reclaims_unreferenced() {
     assert_eq!(keep_report["preserved"].as_array().unwrap().len(), 1);
     assert_eq!(keep_report["removed"].as_array().unwrap().len(), 0);
 
-    let gc_sweep = Command::new(cordis_bin())
+    // Bare `runtime gc` without --bundle / --manifests-dir / --prune-all must fail closed.
+    let gc_bare = Command::new(cordis_bin())
         .args(["runtime", "gc", "--json", "--store"])
+        .arg(&store_root)
+        .output()
+        .unwrap();
+    assert!(
+        !gc_bare.status.success(),
+        "bare runtime gc must fail closed"
+    );
+
+    let gc_sweep = Command::new(cordis_bin())
+        .args(["runtime", "gc", "--json", "--prune-all", "--store"])
         .arg(&store_root)
         .output()
         .unwrap();

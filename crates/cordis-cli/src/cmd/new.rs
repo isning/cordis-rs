@@ -30,7 +30,7 @@ USAGE:
 OPTIONS:
     -o, --out <parent-dir>     Parent directory in which to create <plugin-id> (default: .)
     -d, --dir <path>           Exact output directory (overrides --out)
-    -t, --template <rust|c>    Project template language (default: rust; alias: --lang)
+    -t, --template <rust|c>    Project template language (default: rust)
         --force                Allow scaffolding into an existing non-empty directory
     -h, --help                 Print this help message"
     );
@@ -76,7 +76,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     args, &mut i, inline, "--dir",
                 )?));
             }
-            "-t" | "--template" | "--lang" => {
+            "-t" | "--template" => {
                 let raw = take_opt_value(args, &mut i, inline, "--template")?;
                 template = match raw.to_ascii_lowercase().as_str() {
                     "rust" | "rs" => TemplateKind::Rust,
@@ -118,14 +118,38 @@ pub fn run(args: &[String]) -> Result<(), String> {
         PathBuf::from(&plugin_id)
     };
 
-    if target_dir.exists() && !force {
-        let non_empty = fs::read_dir(&target_dir)
-            .map_err(|e| format!("failed to inspect '{}': {e}", target_dir.display()))?
-            .next()
-            .is_some();
-        if non_empty {
+    match fs::symlink_metadata(&target_dir) {
+        Ok(meta) => {
+            if cordis_permissions_contract::is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "refusing to scaffold into symlink or reparse point '{}'",
+                    target_dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "target path '{}' exists and is not a directory",
+                    target_dir.display()
+                ));
+            }
+            if !force {
+                let confined = cordis_bundle::safe_fs::ConfinedDir::open_root(&target_dir)
+                    .map_err(|e| format!("failed to inspect '{}': {e}", target_dir.display()))?;
+                let entries = confined
+                    .read_entry_names()
+                    .map_err(|e| format!("failed to read '{}': {e}", target_dir.display()))?;
+                if !entries.is_empty() {
+                    return Err(format!(
+                        "target directory '{}' already exists and is not empty (pass --force to overwrite)",
+                        target_dir.display()
+                    ));
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
             return Err(format!(
-                "target directory '{}' already exists and is not empty (pass --force to overwrite)",
+                "failed to stat target directory '{}': {err}",
                 target_dir.display()
             ));
         }

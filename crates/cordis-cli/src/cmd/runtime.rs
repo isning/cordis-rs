@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cordis_bundle::{RuntimeDeps, RuntimeFetcher, RuntimeStore};
+use cordis_permissions_contract::is_symlink_or_reparse;
 
-use crate::cmd::{load_manifest_or_bundle, split_long_flag, take_opt_value};
+use crate::cmd::{default_runtime_store_root, load_bundle, split_long_flag, take_opt_value};
 
 /// Prints usage help for `cordis runtime`.
 pub fn print_help() {
@@ -24,15 +25,16 @@ SUBCOMMANDS:
 
 OPTIONS (gc):
         --store <dir>            Runtime store root (default: $CORDIS_RUNTIME_STORE or ~/.cordis/runtime-store)
-        --manifests-dir <dir>    Directory containing installed cordis.bundle.json files
+        --manifests-dir <dir>    Directory containing installed cordis.bundle.json files (repeatable)
         --bundle <path>          Explicit referenced cordis.bundle.json path (repeatable)
+        --prune-all              Explicitly sweep all cached runtimes (mutually exclusive with --bundle/--manifests-dir)
         --json                   Emit machine-readable JSON GcReport
 
 OPTIONS (fetch):
     <bundle.json>                Path to cordis.bundle.json declaring runtime_deps
         --store <dir>            Runtime store root
         --mirror-root <dir>      Confined local directory root for file:// mirror URLs
-        --allow-host <pattern>   Explicitly allowlisted host pattern (repeatable)
+        --allow-host <pattern>   Explicitly allowlisted host pattern (repeatable; required for remote http(s)://)
         --allow-private-ips      Allow connecting to private/loopback IPs (default: denied)
         --allow-insecure-http    Permit plaintext http:// URLs (default: HTTPS-only)"
     );
@@ -57,28 +59,27 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn default_store_root() -> PathBuf {
-    if let Ok(env_dir) = std::env::var("CORDIS_RUNTIME_STORE")
-        && !env_dir.trim().is_empty()
-    {
-        return PathBuf::from(env_dir);
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".cordis").join("runtime-store");
-    }
-    PathBuf::from(".cordis-runtime-store")
-}
-
 fn run_gc(args: &[String]) -> Result<(), String> {
     let mut store_root: Option<PathBuf> = None;
     let mut manifests_dirs: Vec<PathBuf> = Vec::new();
     let mut bundle_paths: Vec<PathBuf> = Vec::new();
+    let mut prune_all = false;
     let mut json_output = false;
+    let mut end_of_opts = false;
 
     let mut i = 0;
     while i < args.len() {
+        if !end_of_opts && args[i] == "--" {
+            end_of_opts = true;
+            i += 1;
+            continue;
+        }
+        if end_of_opts {
+            return Err(format!(
+                "unexpected positional argument '{}' for cordis runtime gc",
+                args[i]
+            ));
+        }
         let (flag, inline) = split_long_flag(&args[i]);
         match flag {
             "-h" | "--help" if inline.is_none() => {
@@ -103,6 +104,9 @@ fn run_gc(args: &[String]) -> Result<(), String> {
                     args, &mut i, inline, "--bundle",
                 )?));
             }
+            "--prune-all" if inline.is_none() => {
+                prune_all = true;
+            }
             "--json" if inline.is_none() => {
                 json_output = true;
             }
@@ -111,23 +115,31 @@ fn run_gc(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    if prune_all && (!manifests_dirs.is_empty() || !bundle_paths.is_empty()) {
+        return Err("--prune-all cannot be combined with --bundle or --manifests-dir".to_owned());
+    }
+    if !prune_all && manifests_dirs.is_empty() && bundle_paths.is_empty() {
+        return Err(
+            "cordis runtime gc requires at least one of --bundle, --manifests-dir, or --prune-all"
+                .to_owned(),
+        );
+    }
+
     for dir in &manifests_dirs {
         collect_bundle_files(dir, &mut bundle_paths)?;
     }
 
     let mut referenced = HashSet::new();
     for path in &bundle_paths {
-        let loaded = load_manifest_or_bundle(path)?;
-        if let Some(bundle) = loaded.bundle {
-            for art in &bundle.artifacts {
-                if let Some(ref deps) = art.runtime_deps {
-                    referenced.insert(format!("{}/{}", deps.abi_hash, deps.bundle_sha256.as_hex()));
-                }
+        let bundle = load_bundle(path)?;
+        for art in &bundle.artifacts {
+            if let Some(ref deps) = art.runtime_deps {
+                referenced.insert(format!("{}/{}", deps.abi_hash, deps.bundle_sha256.as_hex()));
             }
         }
     }
 
-    let store = RuntimeStore::new(store_root.unwrap_or_else(default_store_root));
+    let store = RuntimeStore::new(store_root.unwrap_or_else(default_runtime_store_root));
     let report = store
         .gc(&referenced)
         .map_err(|e| format!("runtime gc failed: {e}"))?;
@@ -148,9 +160,25 @@ fn run_gc(args: &[String]) -> Result<(), String> {
 }
 
 fn collect_bundle_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    if !dir.exists() {
+    let dir_meta = fs::symlink_metadata(dir).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "manifests directory '{}' does not exist (refusing to GC with incomplete reference set)",
+                dir.display()
+            )
+        } else {
+            format!("failed to stat manifests directory '{}': {e}", dir.display())
+        }
+    })?;
+    if is_symlink_or_reparse(&dir_meta) {
         return Err(format!(
-            "manifests directory '{}' does not exist (refusing to GC with incomplete reference set)",
+            "refusing symlinked manifests directory '{}'",
+            dir.display()
+        ));
+    }
+    if !dir_meta.is_dir() {
+        return Err(format!(
+            "manifests directory '{}' is not a directory",
             dir.display()
         ));
     }
@@ -164,12 +192,48 @@ fn collect_bundle_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String
             )
         })?;
         let path = entry.path();
-        if path.is_dir() {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("failed to stat entry '{}': {e}", path.display()))?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(format!(
+                "refusing symlinked entry '{}' inside manifests directory '{}'",
+                path.display(),
+                dir.display()
+            ));
+        }
+        if meta.is_dir() {
             let candidate = path.join("cordis.bundle.json");
-            if candidate.is_file() {
-                out.push(candidate);
+            match fs::symlink_metadata(&candidate) {
+                Ok(cand_meta) => {
+                    if is_symlink_or_reparse(&cand_meta) {
+                        return Err(format!(
+                            "refusing symlinked bundle manifest '{}'",
+                            candidate.display()
+                        ));
+                    }
+                    if !cand_meta.is_file() {
+                        return Err(format!(
+                            "bundle manifest path '{}' is not a regular file",
+                            candidate.display()
+                        ));
+                    }
+                    out.push(candidate);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "failed to stat bundle manifest '{}': {e}",
+                        candidate.display()
+                    ));
+                }
             }
         } else if path.file_name().and_then(|n| n.to_str()) == Some("cordis.bundle.json") {
+            if !meta.is_file() {
+                return Err(format!(
+                    "bundle manifest path '{}' is not a regular file",
+                    path.display()
+                ));
+            }
             out.push(path);
         }
     }
@@ -243,13 +307,7 @@ fn run_fetch(args: &[String]) -> Result<(), String> {
 
     let bundle_path = bundle_path
         .ok_or_else(|| "missing <bundle.json> path for cordis runtime fetch".to_owned())?;
-    let loaded = load_manifest_or_bundle(&bundle_path)?;
-    let bundle = loaded.bundle.ok_or_else(|| {
-        format!(
-            "'{}' is a cordis.plugin.json, not a cordis.bundle.json",
-            bundle_path.display()
-        )
-    })?;
+    let bundle = load_bundle(&bundle_path)?;
 
     let deps_list: Vec<&RuntimeDeps> = bundle
         .artifacts
@@ -264,7 +322,9 @@ fn run_fetch(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
+    let store_path = store_root.unwrap_or_else(default_runtime_store_root);
     let fetcher = build_runtime_fetcher(
+        &store_path,
         &deps_list,
         mirror_root,
         allowed_hosts,
@@ -272,8 +332,7 @@ fn run_fetch(args: &[String]) -> Result<(), String> {
         allow_insecure_http,
     )?;
 
-    let store =
-        RuntimeStore::new(store_root.unwrap_or_else(default_store_root)).with_fetcher(fetcher);
+    let store = RuntimeStore::new(store_path).with_fetcher(fetcher);
 
     for deps in deps_list {
         let dir = store
@@ -291,6 +350,7 @@ fn run_fetch(args: &[String]) -> Result<(), String> {
 
 #[cfg(feature = "http-fetch")]
 fn build_runtime_fetcher(
+    store_path: &Path,
     deps_list: &[&RuntimeDeps],
     mirror_root: Option<PathBuf>,
     allowed_hosts: Vec<String>,
@@ -298,6 +358,7 @@ fn build_runtime_fetcher(
     allow_insecure_http: bool,
 ) -> Result<Arc<dyn RuntimeFetcher>, String> {
     http_fetch::build_http_fetcher(
+        store_path,
         deps_list,
         mirror_root,
         allowed_hosts,
@@ -308,6 +369,7 @@ fn build_runtime_fetcher(
 
 #[cfg(not(feature = "http-fetch"))]
 fn build_runtime_fetcher(
+    _store_path: &Path,
     deps_list: &[&RuntimeDeps],
     mirror_root: Option<PathBuf>,
     allowed_hosts: Vec<String>,
@@ -345,12 +407,12 @@ fn build_runtime_fetcher(
 mod http_fetch {
     use std::collections::BTreeSet;
     use std::net::SocketAddr;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use cordis_bundle::{
         FetchError, HttpRuntimeFetcher, LocalMirrorFetcher, RuntimeDeps, RuntimeFetcher,
-        UrlAccessPolicy,
+        RuntimeStore, UrlAccessPolicy,
     };
     use cordis_permissions::{
         NetConnectTarget, PermissionChecker, PermissionGrant, PermissionPolicyConfig,
@@ -359,25 +421,40 @@ mod http_fetch {
     use cordis_permissions_contract::PermissionEntitlements;
 
     pub(super) fn build_http_fetcher(
+        store_path: &Path,
         deps_list: &[&RuntimeDeps],
         mirror_root: Option<PathBuf>,
-        mut allowed_hosts: Vec<String>,
+        allowed_hosts: Vec<String>,
         allow_private_ips: bool,
         allow_insecure_http: bool,
     ) -> Result<Arc<dyn RuntimeFetcher>, String> {
-        if allowed_hosts.is_empty() {
-            for deps in deps_list {
-                if let Some(ref url) = deps.url
-                    && let Some(host_port) = extract_url_host_port(url)?
-                {
-                    allowed_hosts.push(host_port);
-                }
+        for raw in &allowed_hosts {
+            if cordis_permissions::parse_host_rule(raw).is_none() {
+                return Err(format!(
+                    "invalid --allow-host rule '{raw}': expected host, host:port, [ipv6], or [ipv6]:port (no schemes, wildcards, userinfo, or port 0)"
+                ));
             }
-        } else {
-            for raw in &allowed_hosts {
-                if cordis_permissions::parse_host_rule(raw).is_none() {
+        }
+
+        if allowed_hosts.is_empty() {
+            let store = RuntimeStore::new(store_path);
+            for deps in deps_list {
+                let is_remote = deps.url.as_deref().is_some_and(|u| {
+                    let trimmed = u.trim();
+                    trimmed
+                        .get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                        || trimmed
+                            .get(..8)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                });
+                let cached = store
+                    .runtime_dir(&deps.abi_hash, &deps.bundle_sha256)
+                    .is_dir();
+                if is_remote && !cached {
                     return Err(format!(
-                        "invalid --allow-host rule '{raw}': expected host, host:port, [ipv6], or [ipv6]:port (no schemes, wildcards, userinfo, or port 0)"
+                        "remote runtime URL '{}' requires explicit --allow-host <pattern> (automatic trust of bundle runtime_deps.url is disabled)",
+                        deps.url.as_deref().unwrap_or_default().trim()
                     ));
                 }
             }
@@ -456,50 +533,5 @@ mod http_fetch {
             }
             Ok(())
         }
-    }
-
-    /// Extracts a canonical `host:port` or `[ipv6]:port` allowlist rule from an
-    /// `http://` or `https://` runtime URL, pinning the effective port (defaulting
-    /// to 80/443). Returns `Ok(None)` for `file://` mirror URLs so outbound network
-    /// stays deny-all. Fails closed on malformed URLs or `userinfo@host`.
-    fn extract_url_host_port(url: &str) -> Result<Option<String>, String> {
-        let trimmed = url.trim();
-        if trimmed
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
-        {
-            return Ok(None);
-        }
-        let (rest, default_port) = if trimmed
-            .get(..8)
-            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-        {
-            (&trimmed[8..], 443u16)
-        } else if trimmed
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-        {
-            (&trimmed[7..], 80u16)
-        } else {
-            return Err(format!("unsupported runtime URL scheme in '{trimmed}'"));
-        };
-
-        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let authority = &rest[..authority_end];
-        if authority.is_empty() || authority.contains('@') {
-            return Err(format!(
-                "invalid runtime URL authority in '{trimmed}' (empty or contains userinfo)"
-            ));
-        }
-
-        let (host, parsed_port) = cordis_permissions::parse_host_rule(authority)
-            .ok_or_else(|| format!("invalid runtime URL host/port in '{trimmed}'"))?;
-        let effective_port = parsed_port.unwrap_or(default_port);
-        let canonical = if host.contains(':') {
-            format!("[{host}]:{effective_port}")
-        } else {
-            format!("{host}:{effective_port}")
-        };
-        Ok(Some(canonical))
     }
 }

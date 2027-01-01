@@ -14,7 +14,8 @@ use cordis_bundle::{
 };
 
 use crate::cmd::{
-    PluginManifestFile, load_manifest, split_long_flag, take_opt_value, validate_plugin_manifest,
+    PluginManifestFile, default_runtime_store_root, load_manifest, probe_regular_file_nofollow,
+    split_long_flag, take_opt_value, validate_plugin_manifest,
 };
 use crate::rustc_wrapper::{
     ENV_RUSTC_WRAPPER_ACTIVE, ENV_RUSTC_WRAPPER_CONFIG, RustcWrapperConfig, SharedRuntimeMode,
@@ -226,7 +227,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     let project_dir = project_dir.unwrap_or_else(|| PathBuf::from("."));
-    let manifest_path = if project_dir.is_file() {
+    let manifest_path = if probe_regular_file_nofollow(&project_dir)? {
         project_dir.clone()
     } else {
         project_dir.join("cordis.plugin.json")
@@ -245,8 +246,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         wasm_cfg.validate()?;
     }
 
-    let is_rust_project = manifest_root.join("Cargo.toml").is_file();
-    let is_c_project = !is_rust_project && manifest_root.join("Makefile").is_file();
+    let is_rust_project = probe_regular_file_nofollow(&manifest_root.join("Cargo.toml"))?;
+    let is_c_project =
+        !is_rust_project && probe_regular_file_nofollow(&manifest_root.join("Makefile"))?;
 
     let host_triple = detect_host_triple(prebuilt_artifact.is_none() && is_rust_project);
     let target_triple = match target_triple_override {
@@ -289,16 +291,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
     let artifact_src = match prebuilt_artifact {
         Some(path) => path,
-        None if is_rust_project => compile_rust_artifact(
-            manifest_root,
-            &manifest,
+        None if is_rust_project => compile_rust_artifact(&RustCompileRequest {
+            project_dir: manifest_root,
+            manifest: &manifest,
             target,
-            &host_triple,
-            &target_triple,
+            host_triple: &host_triple,
+            target_triple: &target_triple,
             release,
-            &wasm_cfg,
-            wrapper_cfg.as_ref(),
-        )?,
+            wasm_cfg: &wasm_cfg,
+            wrapper_cfg: wrapper_cfg.as_ref(),
+        })?,
         None if is_c_project => compile_c_artifact(manifest_root, target, &target_triple)?,
         None => {
             return Err(format!(
@@ -394,7 +396,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     new_entry.validate().map_err(|e| e.to_string())?;
 
-    let mut bundle = if bundle_path.is_file() {
+    let mut bundle = if probe_regular_file_nofollow(&bundle_path)? {
         let existing_bytes = safe_fs::read_regular_file_bounded(
             &bundle_path,
             MAX_BUNDLE_MANIFEST_BYTES,
@@ -449,9 +451,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     bundle.upsert_artifact(new_entry);
 
     if target == ArtifactKind::Wasm {
-        let wasm_val = serde_json::to_value(wasm_cfg.to_bundle_extension())
-            .map_err(|e| format!("failed to serialize wasm extension: {e}"))?;
-        bundle.extensions.insert("wasm".to_owned(), wasm_val);
+        bundle
+            .set_wasm_extension(&wasm_cfg.to_bundle_extension())
+            .map_err(|e| format!("failed to set wasm extension: {e}"))?;
     }
 
     bundle.validate().map_err(|e| e.to_string())?;
@@ -514,9 +516,12 @@ fn copy_locales_into_bundle(
         if !name.ends_with(".json") {
             continue;
         }
-        let Ok(rel_file) = SafeRelPath::parse_single_filename(&name) else {
-            continue;
-        };
+        let rel_file = SafeRelPath::parse_single_filename(&name).map_err(|e| {
+            format!(
+                "invalid locale filename '{name}' in '{}': {e}",
+                locales_rel.as_str()
+            )
+        })?;
         let bytes = src_dir
             .read_file_bounded(&rel_file, MAX_BUNDLE_MANIFEST_BYTES)
             .map_err(|e| {
@@ -545,20 +550,6 @@ fn detect_host_triple(query_rustc: bool) -> TargetTriple {
         }
     }
     TargetTriple::host()
-}
-
-fn default_runtime_store_root() -> PathBuf {
-    if let Ok(env_dir) = std::env::var("CORDIS_RUNTIME_STORE")
-        && !env_dir.trim().is_empty()
-    {
-        return PathBuf::from(env_dir);
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join(".cordis").join("runtime-store");
-    }
-    PathBuf::from(".cordis-runtime-store")
 }
 
 fn resolve_shared_runtime(
@@ -619,7 +610,7 @@ fn resolve_shared_runtime(
 
     let loaded_meta: Option<SdkMetaManifest> = if discovered_meta.is_some() {
         discovered_meta
-    } else if sdk_meta_manifest_path.is_file() {
+    } else if probe_regular_file_nofollow(&sdk_meta_manifest_path)? {
         let bytes = safe_fs::read_regular_file_bounded(
             &sdk_meta_manifest_path,
             MAX_BUNDLE_MANIFEST_BYTES,
@@ -752,12 +743,12 @@ fn compile_c_artifact(
     }
     let (_, ext) = native_lib_affixes(target_triple.as_str());
     let build_candidate = project_dir.join("build").join(format!("libplugin.{ext}"));
-    let candidate = if build_candidate.is_file() {
+    let candidate = if probe_regular_file_nofollow(&build_candidate)? {
         build_candidate
     } else {
         project_dir.join(format!("libplugin.{ext}"))
     };
-    if !candidate.is_file() {
+    if !probe_regular_file_nofollow(&candidate)? {
         return Err(format!(
             "compiled C artifact not found at '{}' (pass --artifact <path> if your Makefile outputs another name)",
             candidate.display()
@@ -766,38 +757,39 @@ fn compile_c_artifact(
     Ok(candidate)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_rust_artifact(
-    project_dir: &Path,
-    manifest: &PluginManifestFile,
+struct RustCompileRequest<'a> {
+    project_dir: &'a Path,
+    manifest: &'a PluginManifestFile,
     target: ArtifactKind,
-    host_triple: &TargetTriple,
-    target_triple: &TargetTriple,
+    host_triple: &'a TargetTriple,
+    target_triple: &'a TargetTriple,
     release: bool,
-    wasm_cfg: &WasmBuildConfig,
-    wrapper_cfg: Option<&RustcWrapperConfig>,
-) -> Result<PathBuf, String> {
+    wasm_cfg: &'a WasmBuildConfig,
+    wrapper_cfg: Option<&'a RustcWrapperConfig>,
+}
+
+fn compile_rust_artifact(req: &RustCompileRequest<'_>) -> Result<PathBuf, String> {
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(project_dir).arg("build");
-    if release {
+    cmd.current_dir(req.project_dir).arg("build");
+    if req.release {
         cmd.arg("--release");
     }
 
-    match target {
+    match req.target {
         ArtifactKind::Wasm => {
-            cmd.args(["--target", target_triple.as_str()]);
-            wasm_cfg.apply_to_cargo_command(&mut cmd, release);
+            cmd.args(["--target", req.target_triple.as_str()]);
+            req.wasm_cfg.apply_to_cargo_command(&mut cmd, req.release)?;
         }
         ArtifactKind::Native => {
             // Pass `--target` for cross-compilation AND whenever RUSTC_WRAPPER
             // is active so Cargo tags target crates with `--target` while omitting it
             // for host build scripts, proc-macros, and their rlib dependencies.
             let used_target_flag =
-                target_triple.as_str() != host_triple.as_str() || wrapper_cfg.is_some();
+                req.target_triple.as_str() != req.host_triple.as_str() || req.wrapper_cfg.is_some();
             if used_target_flag {
-                cmd.args(["--target", target_triple.as_str()]);
+                cmd.args(["--target", req.target_triple.as_str()]);
             }
-            if let Some(wcfg) = wrapper_cfg {
+            if let Some(wcfg) = req.wrapper_cfg {
                 let sdk_feature = match wcfg.mode {
                     SharedRuntimeMode::SharedRuntime => "cordis-plugin-sdk/shared-runtime",
                     SharedRuntimeMode::SharedStd => "cordis-plugin-sdk/shared-std",
@@ -823,11 +815,11 @@ fn compile_rust_artifact(
                     return Err(format!("cargo build failed with status {status}"));
                 }
                 return locate_built_artifact(
-                    project_dir,
-                    manifest,
-                    target,
-                    target_triple,
-                    release,
+                    req.project_dir,
+                    req.manifest,
+                    req.target,
+                    req.target_triple,
+                    req.release,
                     true,
                 );
             }
@@ -840,18 +832,18 @@ fn compile_rust_artifact(
     if !status.success() {
         return Err(format!("cargo build failed with status {status}"));
     }
-    let used_target_flag = match target {
+    let used_target_flag = match req.target {
         ArtifactKind::Wasm => true,
         ArtifactKind::Native => {
-            target_triple.as_str() != host_triple.as_str() || wrapper_cfg.is_some()
+            req.target_triple.as_str() != req.host_triple.as_str() || req.wrapper_cfg.is_some()
         }
     };
     locate_built_artifact(
-        project_dir,
-        manifest,
-        target,
-        target_triple,
-        release,
+        req.project_dir,
+        req.manifest,
+        req.target,
+        req.target_triple,
+        req.release,
         used_target_flag,
     )
 }
@@ -884,7 +876,7 @@ fn locate_built_artifact(
                 target_path
             } else {
                 let host_path = project_dir.join("target").join(profile_dir).join(&filename);
-                if host_path.is_file() {
+                if probe_regular_file_nofollow(&host_path)? {
                     host_path
                 } else {
                     target_path
@@ -892,7 +884,7 @@ fn locate_built_artifact(
             }
         }
     };
-    if !candidate.is_file() {
+    if !probe_regular_file_nofollow(&candidate)? {
         return Err(format!(
             "compiled artifact not found at '{}' (use --artifact <path> if your [lib] name differs)",
             candidate.display()

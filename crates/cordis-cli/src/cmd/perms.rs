@@ -1,17 +1,19 @@
 //! `cordis perms` — diff, check, and approve plugin permissions in `cordis.permissions.lock.json`.
 
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use cordis_bundle::{MAX_BUNDLE_MANIFEST_BYTES, safe_fs};
-use cordis_permissions::{PermissionLockfile, diff_lock_entries, lock_entry_from_entitlements};
+use cordis_permissions::{
+    PermissionLockfile, PermissionUpgradeDiff, diff_lock_entries, lock_entry_from_entitlements,
+};
 use cordis_permissions_contract::{
     FsAccessMode, FsScopeRule, PermissionEntitlements, PermissionRequirement,
 };
 
 use crate::cmd::{
-    LoadedInput, load_locale_catalog, load_manifest_or_bundle, resolve_with_catalog,
+    LoadedManifestInput, load_locale_catalog, load_manifest_or_bundle, resolve_with_catalog,
     split_long_flag, take_opt_value,
 };
 
@@ -103,9 +105,12 @@ fn parse_diff_args(args: &[String]) -> Result<Option<PermsArgs>, String> {
             "cordis perms diff requires <lockfile.json> <manifest-or-bundle.json>".to_owned(),
         );
     }
+    let mut iter = positionals.into_iter();
+    let lockfile_path = iter.next().expect("checked len == 2");
+    let manifest_path = iter.next().expect("checked len == 2");
     Ok(Some(PermsArgs {
-        lockfile_path: positionals.remove(0),
-        manifest_path: positionals.remove(0),
+        lockfile_path,
+        manifest_path,
         locale,
         yes: false,
     }))
@@ -169,17 +174,21 @@ fn parse_single_perms_args(args: &[String], sub: &str) -> Result<Option<PermsArg
 }
 
 fn load_lockfile_if_exists(path: &Path) -> Result<PermissionLockfile, String> {
-    if let Err(err) = std::fs::symlink_metadata(path)
-        && err.kind() == std::io::ErrorKind::NotFound
-    {
-        return Ok(PermissionLockfile::default());
-    }
-    let bytes = safe_fs::read_regular_file_bounded(
+    let bytes = match safe_fs::read_regular_file_bounded(
         path,
         MAX_BUNDLE_MANIFEST_BYTES,
         safe_fs::SymlinkPolicy::NoFollow,
-    )
-    .map_err(|e| format!("failed to read lockfile '{}': {e}", path.display()))?;
+    ) {
+        Ok(b) => b,
+        Err(safe_fs::SafeFsError::Io { ref source, .. })
+            if source.kind() == ErrorKind::NotFound =>
+        {
+            return Ok(PermissionLockfile::default());
+        }
+        Err(e) => {
+            return Err(format!("failed to read lockfile '{}': {e}", path.display()));
+        }
+    };
     let lockfile: PermissionLockfile = serde_json::from_slice(&bytes)
         .map_err(|e| format!("failed to parse lockfile '{}': {e}", path.display()))?;
     lockfile
@@ -207,82 +216,110 @@ fn save_lockfile_atomic(path: &Path, lockfile: &PermissionLockfile) -> Result<()
         .map_err(|e| format!("failed to persist lockfile '{}': {e}", path.display()))
 }
 
-fn artifact_digest_for_lock(loaded: &LoadedInput) -> Option<cordis_bundle::Sha256Digest> {
+fn artifact_digest_for_lock(loaded: &LoadedManifestInput) -> Option<cordis_bundle::Sha256Digest> {
     loaded
-        .bundle
-        .as_ref()
+        .as_bundle()
         .and_then(cordis_bundle::BundleManifest::primary_digest)
+}
+
+struct FsPathTarget {
+    canonical: PathBuf,
+}
+
+impl FsPathTarget {
+    fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        let mut out = PathBuf::new();
+        for comp in Path::new(trimmed).components() {
+            match comp {
+                std::path::Component::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
+                std::path::Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+                std::path::Component::Normal(seg) => out.push(seg),
+                std::path::Component::CurDir | std::path::Component::ParentDir => {}
+            }
+        }
+        Self { canonical: out }
+    }
+
+    fn canonical_display(&self) -> String {
+        self.canonical.to_string_lossy().into_owned()
+    }
+}
+
+fn print_lock_diff_items(
+    diff: &PermissionUpgradeDiff,
+    entitlements: &PermissionEntitlements,
+    locale: &str,
+    catalog: &std::collections::BTreeMap<String, String>,
+    include_reasons: bool,
+) {
+    for perm in &diff.added_permissions {
+        let safe_perm = cordis_permissions_contract::sanitize_localized_display(perm);
+        println!("  + permission: {safe_perm}");
+    }
+    for host in &diff.added_hosts {
+        let safe_host = cordis_permissions_contract::sanitize_localized_display(host);
+        if include_reasons
+            && let Some(reason) = find_host_reason(entitlements, host, locale, catalog)
+        {
+            println!("  + host: {safe_host}: {reason}");
+        } else {
+            println!("  + host: {safe_host}");
+        }
+    }
+    for env in &diff.added_env {
+        let safe_env = cordis_permissions_contract::sanitize_localized_display(env);
+        if include_reasons && let Some(reason) = find_env_reason(entitlements, env, locale, catalog)
+        {
+            println!("  + env: {safe_env}: {reason}");
+        } else {
+            println!("  + env: {safe_env}");
+        }
+    }
+    for rule in &diff.added_paths {
+        let target = FsPathTarget::parse(&rule.path.to_string_lossy());
+        let scope_id = cordis_permissions_contract::sanitize_localized_display(&format!(
+            "{}:{}",
+            rule.mode.permission_id(),
+            target.canonical_display()
+        ));
+        if include_reasons
+            && let Some(reason) = find_path_reason(entitlements, rule, locale, catalog)
+        {
+            println!("  + path: {scope_id}: {reason}");
+        } else {
+            println!("  + path: {scope_id}");
+        }
+    }
+    if diff.escalated_private_ips {
+        println!("  + allow_private_ips: true");
+    }
+    if diff.escalated_private_listen {
+        println!("  + allow_private_listen: true");
+    }
 }
 
 fn run_diff_core(opts: &PermsArgs) -> Result<ExitCode, String> {
     let loaded = load_manifest_or_bundle(&opts.manifest_path)?;
-    let catalog = load_locale_catalog(
-        &opts.manifest_path,
-        loaded.manifest.locales.as_ref(),
-        &opts.locale,
-    );
+    let catalog = load_locale_catalog(&opts.manifest_path, loaded.locales(), &opts.locale)?;
     let lockfile = load_lockfile_if_exists(&opts.lockfile_path)?;
     let desired = lock_entry_from_entitlements(
-        &loaded.manifest.plugin_id,
+        loaded.plugin_id(),
         artifact_digest_for_lock(&loaded),
-        &loaded.manifest.permissions,
+        loaded.permissions(),
     )
     .map_err(|e| e.to_string())?;
-    let existing = lockfile.plugins.get(&loaded.manifest.plugin_id);
+    let existing = lockfile.plugins.get(loaded.plugin_id());
     let diff = diff_lock_entries(existing, &desired);
 
     if diff.requires_reapproval() {
         println!(
             "REAPPROVAL_REQUIRED: plugin '{}' escalated permissions relative to '{}'",
-            loaded.manifest.plugin_id,
+            loaded.plugin_id(),
             opts.lockfile_path.display()
         );
-        for perm in &diff.added_permissions {
-            let safe_perm = cordis_permissions_contract::sanitize_localized_display(perm);
-            println!("  + permission: {safe_perm}");
-        }
-        for host in &diff.added_hosts {
-            let safe_host = cordis_permissions_contract::sanitize_localized_display(host);
-            if let Some(reason) =
-                find_host_reason(&loaded.manifest.permissions, host, &opts.locale, &catalog)
-            {
-                println!("  + host: {safe_host}: {reason}");
-            } else {
-                println!("  + host: {safe_host}");
-            }
-        }
-        for env in &diff.added_env {
-            let safe_env = cordis_permissions_contract::sanitize_localized_display(env);
-            if let Some(reason) =
-                find_env_reason(&loaded.manifest.permissions, env, &opts.locale, &catalog)
-            {
-                println!("  + env: {safe_env}: {reason}");
-            } else {
-                println!("  + env: {safe_env}");
-            }
-        }
-        for rule in &diff.added_paths {
-            let norm_path = normalize_fs_target_rel(&rule.path.to_string_lossy());
-            let scope_id = cordis_permissions_contract::sanitize_localized_display(&format!(
-                "{}:{}",
-                rule.mode.permission_id(),
-                norm_path.display()
-            ));
-            if let Some(reason) =
-                find_path_reason(&loaded.manifest.permissions, rule, &opts.locale, &catalog)
-            {
-                println!("  + path: {scope_id}: {reason}");
-            } else {
-                println!("  + path: {scope_id}");
-            }
-        }
-        if diff.escalated_private_ips {
-            println!("  + allow_private_ips escalated to true");
-        }
-        if diff.escalated_private_listen {
-            println!("  + private_listen: true (escalated)");
-        }
-        for req in &loaded.manifest.permissions.required {
+        print_lock_diff_items(&diff, loaded.permissions(), &opts.locale, &catalog, true);
+        for req in &loaded.permissions().required {
             let reason = resolve_with_catalog(req.reason(), &opts.locale, &catalog);
             if !reason.is_empty() {
                 println!("  reason ({}): {}", req.domain(), reason);
@@ -292,7 +329,7 @@ fn run_diff_core(opts: &PermsArgs) -> Result<ExitCode, String> {
     } else {
         println!(
             "OK: plugin '{}' permissions are approved in '{}'.",
-            loaded.manifest.plugin_id,
+            loaded.plugin_id(),
             opts.lockfile_path.display()
         );
         Ok(ExitCode::SUCCESS)
@@ -321,56 +358,22 @@ fn run_approve(args: &[String]) -> Result<(), String> {
         return Ok(());
     };
     let loaded = load_manifest_or_bundle(&opts.manifest_path)?;
+    let catalog = load_locale_catalog(&opts.manifest_path, loaded.locales(), &opts.locale)?;
     let mut lockfile = load_lockfile_if_exists(&opts.lockfile_path)?;
     let entry = lock_entry_from_entitlements(
-        &loaded.manifest.plugin_id,
+        loaded.plugin_id(),
         artifact_digest_for_lock(&loaded),
-        &loaded.manifest.permissions,
+        loaded.permissions(),
     )
     .map_err(|e| e.to_string())?;
     if !opts.yes {
-        let existing = lockfile.plugins.get(&loaded.manifest.plugin_id);
+        let existing = lockfile.plugins.get(loaded.plugin_id());
         let diff = diff_lock_entries(existing, &entry);
-        println!(
-            "Permissions requested by plugin '{}':",
-            loaded.manifest.plugin_id
-        );
-        for perm in &diff.added_permissions {
-            println!(
-                "  + permission: {}",
-                cordis_permissions_contract::sanitize_localized_display(perm)
-            );
-        }
-        for host in &diff.added_hosts {
-            println!(
-                "  + host: {}",
-                cordis_permissions_contract::sanitize_localized_display(host)
-            );
-        }
-        for env in &diff.added_env {
-            println!(
-                "  + env: {}",
-                cordis_permissions_contract::sanitize_localized_display(env)
-            );
-        }
-        for rule in &diff.added_paths {
-            println!(
-                "  + path: {}:{}",
-                rule.mode.permission_id(),
-                cordis_permissions_contract::sanitize_localized_display(
-                    &rule.path.to_string_lossy()
-                )
-            );
-        }
-        if diff.escalated_private_ips {
-            println!("  + allow_private_ips: true");
-        }
-        if diff.escalated_private_listen {
-            println!("  + allow_private_listen: true");
-        }
+        println!("Permissions requested by plugin '{}':", loaded.plugin_id());
+        print_lock_diff_items(&diff, loaded.permissions(), &opts.locale, &catalog, false);
         print!(
             "Approve permissions for '{}' and write '{}'? [y/N]: ",
-            loaded.manifest.plugin_id,
+            loaded.plugin_id(),
             opts.lockfile_path.display()
         );
         std::io::stdout()
@@ -391,28 +394,14 @@ fn run_approve(args: &[String]) -> Result<(), String> {
     }
     lockfile
         .plugins
-        .insert(loaded.manifest.plugin_id.clone(), entry);
+        .insert(loaded.plugin_id().to_owned(), entry);
     save_lockfile_atomic(&opts.lockfile_path, &lockfile)?;
     println!(
         "Approved permissions for '{}' in '{}'.",
-        loaded.manifest.plugin_id,
+        loaded.plugin_id(),
         opts.lockfile_path.display()
     );
     Ok(())
-}
-
-fn normalize_fs_target_rel(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    let mut out = PathBuf::new();
-    for comp in Path::new(trimmed).components() {
-        match comp {
-            std::path::Component::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
-            std::path::Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-            std::path::Component::Normal(seg) => out.push(seg),
-            std::path::Component::CurDir | std::path::Component::ParentDir => {}
-        }
-    }
-    out
 }
 
 fn find_host_reason(
@@ -488,7 +477,8 @@ fn find_path_reason(
         };
         if let Some((targets, reason)) = matched
             && targets.iter().any(|t| {
-                normalize_fs_target_rel(t) == normalize_fs_target_rel(&rule.path.to_string_lossy())
+                FsPathTarget::parse(t).canonical
+                    == FsPathTarget::parse(&rule.path.to_string_lossy()).canonical
             })
         {
             let resolved = resolve_with_catalog(reason, locale, catalog);

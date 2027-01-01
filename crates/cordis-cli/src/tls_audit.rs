@@ -18,7 +18,6 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::Path;
 
 use object::{BinaryFormat, Object, ObjectSymbol};
 
@@ -33,6 +32,7 @@ pub const FORBIDDEN_RAW_TLS_SYMBOLS: &[&str] = &[
     "__cxa_thread_atexit_impl",
     "_tlv_atexit",
     "pthread_key_create",
+    "tss_create",
     "FlsAlloc",
 ];
 
@@ -137,10 +137,16 @@ pub fn check_symbol_name(raw_name: &str) -> Option<TlsAuditViolation> {
         }
     }
 
-    // Attempt Rust symbol demangling (both legacy and v0 schemes). On Mach-O /
-    // COFF, Rust symbols carry an extra leading `_` (e.g. `__ZN...` or `__R...`).
-    let demangle_candidates = [base, without_imp, without_leading_underscore];
-    for candidate in demangle_candidates {
+    // Attempt Rust symbol demangling (both legacy and v0 schemes), deduplicating
+    // candidate slices before invoking `rustc_demangle::try_demangle`.
+    let mut seen: [&str; 3] = [""; 3];
+    let mut seen_len = 0usize;
+    for candidate in [base, without_imp, without_leading_underscore] {
+        if candidate.is_empty() || seen[..seen_len].contains(&candidate) {
+            continue;
+        }
+        seen[seen_len] = candidate;
+        seen_len += 1;
         if let Ok(demangled) = rustc_demangle::try_demangle(candidate) {
             let formatted = format!("{demangled:#}");
             if formatted.contains(FORBIDDEN_RUST_TLS_PREFIX) {
@@ -172,7 +178,7 @@ fn format_label(format: BinaryFormat) -> &'static str {
 
 /// Audits an in-memory ELF, Mach-O, or PE binary for forbidden TLS destructor
 /// registration symbols across dynamic symbols, static symbol tables, and
-/// platform import tables.
+/// platform import tables. Fails closed on corrupt symbol/import entries.
 fn audit_single_object_slice(
     bytes: &[u8],
     inspected_symbols: &mut usize,
@@ -191,31 +197,38 @@ fn audit_single_object_slice(
     }
 
     for sym in file.dynamic_symbols() {
-        if let Ok(name) = sym.name() {
-            *inspected_symbols += 1;
-            if let Some(v) = check_symbol_name(name) {
-                violations.insert(v);
-            }
+        let name_bytes = sym
+            .name_bytes()
+            .map_err(|e| TlsAuditError::Parse(format!("corrupt dynamic symbol name: {e}")))?;
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|e| TlsAuditError::Parse(format!("non-UTF-8 dynamic symbol name: {e}")))?;
+        *inspected_symbols += 1;
+        if let Some(v) = check_symbol_name(name) {
+            violations.insert(v);
         }
     }
 
     for sym in file.symbols() {
-        if let Ok(name) = sym.name() {
-            *inspected_symbols += 1;
-            if let Some(v) = check_symbol_name(name) {
-                violations.insert(v);
-            }
+        let name_bytes = sym
+            .name_bytes()
+            .map_err(|e| TlsAuditError::Parse(format!("corrupt symbol name: {e}")))?;
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|e| TlsAuditError::Parse(format!("non-UTF-8 symbol name: {e}")))?;
+        *inspected_symbols += 1;
+        if let Some(v) = check_symbol_name(name) {
+            violations.insert(v);
         }
     }
 
-    if let Ok(imports) = file.imports() {
-        for import in imports {
-            if let Ok(name) = std::str::from_utf8(import.name()) {
-                *inspected_symbols += 1;
-                if let Some(v) = check_symbol_name(name) {
-                    violations.insert(v);
-                }
-            }
+    let imports = file
+        .imports()
+        .map_err(|e| TlsAuditError::Parse(format!("corrupt import table: {e}")))?;
+    for import in imports {
+        let name = std::str::from_utf8(import.name())
+            .map_err(|e| TlsAuditError::Parse(format!("non-UTF-8 import name: {e}")))?;
+        *inspected_symbols += 1;
+        if let Some(v) = check_symbol_name(name) {
+            violations.insert(v);
         }
     }
 
@@ -273,18 +286,20 @@ pub fn audit_binary_bytes(bytes: &[u8]) -> Result<TlsAuditReport, TlsAuditError>
     })
 }
 
-/// Reads and audits a native plugin binary at `path` for forbidden TLS
-/// destructor registration symbols.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn audit_binary_file(path: &Path) -> Result<TlsAuditReport, TlsAuditError> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| TlsAuditError::Parse(format!("failed to read '{}': {e}", path.display())))?;
-    audit_binary_bytes(&bytes)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
+
+    /// Reads and audits a native plugin binary at `path` for forbidden TLS
+    /// destructor registration symbols.
+    fn audit_binary_file(path: &Path) -> Result<TlsAuditReport, TlsAuditError> {
+        let bytes = std::fs::read(path).map_err(|e| {
+            TlsAuditError::Parse(format!("failed to read '{}': {e}", path.display()))
+        })?;
+        audit_binary_bytes(&bytes)
+    }
 
     #[test]
     fn rejects_all_forbidden_raw_tls_registrars_across_platforms() {
@@ -298,6 +313,8 @@ mod tests {
             "pthread_key_create",
             "pthread_key_create@GLIBC_2.2.5",
             "_pthread_key_create",
+            "tss_create",
+            "_tss_create",
             "FlsAlloc",
             "_FlsAlloc",
             "__imp_FlsAlloc",
@@ -342,13 +359,14 @@ mod tests {
     }
 
     #[test]
-    fn accepts_clean_symbols() {
+    fn accepts_clean_symbols_including_destructor_free_tls_get_addr() {
         let clean_cases = [
             "cordis_plugin_entry",
             "malloc",
             "free",
             "memcpy",
             "pthread_mutex_lock",
+            "__tls_get_addr",
             "_ZN4core3ptr13drop_in_place17h0123456789abcdefE",
             "_ZN3std2io5stdio6_print17h0123456789abcdefE",
         ];
@@ -362,9 +380,53 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_or_non_native_bytes() {
-        let err = audit_binary_bytes(b"not-an-elf-binary").expect_err("must reject garbage");
-        assert!(matches!(err, TlsAuditError::Parse(_)));
+    fn binary_object_corpus_rejects_malformed_headers_and_truncated_slices() {
+        struct BinaryObjectCorpusCase {
+            name: &'static str,
+            bytes: Vec<u8>,
+        }
+        let cases = [
+            BinaryObjectCorpusCase {
+                name: "garbage",
+                bytes: b"not-an-elf-binary".to_vec(),
+            },
+            BinaryObjectCorpusCase {
+                name: "truncated_elf64_header",
+                bytes: vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0],
+            },
+            BinaryObjectCorpusCase {
+                name: "empty_macho_fat32",
+                bytes: {
+                    // 0xcafebabe big-endian, nfat_arch = 0
+                    vec![0xca, 0xfe, 0xba, 0xbe, 0x00, 0x00, 0x00, 0x00]
+                },
+            },
+            BinaryObjectCorpusCase {
+                name: "truncated_macho_fat64",
+                bytes: {
+                    // 0xcafebabf big-endian, nfat_arch = 1, truncated arch entry
+                    vec![0xca, 0xfe, 0xba, 0xbf, 0x00, 0x00, 0x00, 0x01, 0, 0]
+                },
+            },
+            BinaryObjectCorpusCase {
+                name: "truncated_pe_mz",
+                bytes: b"MZ\x90\x00\x03\x00\x00\x00".to_vec(),
+            },
+            BinaryObjectCorpusCase {
+                name: "wasm_magic_rejected",
+                bytes: b"\0asm\x01\x00\x00\x00".to_vec(),
+            },
+        ];
+
+        for case in cases {
+            let err = audit_binary_bytes(&case.bytes)
+                .expect_err(&format!("corpus case '{}' must fail closed", case.name));
+            assert!(
+                matches!(err, TlsAuditError::Parse(_)),
+                "corpus case '{}': expected Parse error, got {err:?}",
+                case.name
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

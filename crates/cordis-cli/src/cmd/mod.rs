@@ -8,13 +8,15 @@ pub mod runtime;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use cordis_bundle::{
     BundleManifest, MAX_BUNDLE_MANIFEST_BYTES, SafeRelPath, safe_fs, validate_semver_version,
 };
 use cordis_permissions_contract::{
-    LocalizedText, PermissionEntitlements, validate_plugin_id, validate_relative_locales_path,
+    LocalizedText, PermissionEntitlements, is_symlink_or_reparse, validate_plugin_id,
+    validate_relative_locales_path,
 };
 use serde::{Deserialize, Serialize};
 
@@ -34,12 +36,54 @@ pub struct PluginManifestFile {
     pub permissions: PermissionEntitlements,
 }
 
-/// Unified loaded manifest input (either `cordis.plugin.json` or `cordis.bundle.json`).
-pub struct LoadedInput {
-    /// Core plugin metadata and permissions.
-    pub manifest: PluginManifestFile,
-    /// Full bundle descriptor when the input was a `cordis.bundle.json`.
-    pub bundle: Option<BundleManifest>,
+/// Strongly-typed loaded manifest input (`cordis.plugin.json` or `cordis.bundle.json`).
+pub enum LoadedManifestInput {
+    /// Standalone source manifest (`cordis.plugin.json`).
+    Source(PluginManifestFile),
+    /// Packaged bundle manifest (`cordis.bundle.json`).
+    Bundle(BundleManifest),
+}
+
+impl LoadedManifestInput {
+    /// Returns the canonical plugin ID.
+    pub fn plugin_id(&self) -> &str {
+        match self {
+            Self::Source(m) => &m.plugin_id,
+            Self::Bundle(b) => &b.plugin_id,
+        }
+    }
+
+    /// Returns the plugin SemVer version string.
+    pub fn version(&self) -> &str {
+        match self {
+            Self::Source(m) => &m.version,
+            Self::Bundle(b) => &b.version,
+        }
+    }
+
+    /// Returns the optional confined relative locales path.
+    pub fn locales(&self) -> Option<&SafeRelPath> {
+        match self {
+            Self::Source(m) => m.locales.as_ref(),
+            Self::Bundle(b) => b.locales.as_ref(),
+        }
+    }
+
+    /// Returns the declarative permission entitlements.
+    pub fn permissions(&self) -> &PermissionEntitlements {
+        match self {
+            Self::Source(m) => &m.permissions,
+            Self::Bundle(b) => &b.permissions,
+        }
+    }
+
+    /// Returns the underlying bundle manifest when the input was a `cordis.bundle.json`.
+    pub fn as_bundle(&self) -> Option<&BundleManifest> {
+        match self {
+            Self::Source(_) => None,
+            Self::Bundle(b) => Some(b),
+        }
+    }
 }
 
 /// Splits `--flag=value` into `("--flag", Some("value"))`; leaves other arguments intact.
@@ -143,31 +187,71 @@ pub fn validate_plugin_manifest(manifest: &PluginManifestFile) -> Result<(), Str
     Ok(())
 }
 
-/// Loads a `cordis.plugin.json` using `safe_fs` (`O_NOFOLLOW` + bounded read).
+/// Probes whether `path` exists as a regular file without following symlinks.
+/// Returns `Ok(false)` on `NotFound`, `Err` on symlink/reparse point or I/O error.
+pub fn probe_regular_file_nofollow(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "refusing symlink or reparse point '{}'",
+                    path.display()
+                ));
+            }
+            Ok(meta.is_file())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("failed to stat '{}': {err}", path.display())),
+    }
+}
+
+/// Loads a `cordis.plugin.json` using `safe_fs` (`O_NOFOLLOW` + bounded UTF-8 read)
+/// and validates it fail-closed.
 pub fn load_manifest(path: &Path) -> Result<PluginManifestFile, String> {
-    let bytes = safe_fs::read_regular_file_bounded(
+    let raw = safe_fs::read_regular_file_utf8_bounded(
         path,
         MAX_BUNDLE_MANIFEST_BYTES,
         safe_fs::SymlinkPolicy::NoFollow,
     )
     .map_err(|e| format!("failed to read manifest '{}': {e}", path.display()))?;
-    let raw = String::from_utf8(bytes)
-        .map_err(|e| format!("manifest '{}' is not valid UTF-8: {e}", path.display()))?;
-    serde_json::from_str(&raw)
-        .map_err(|e| format!("failed to parse manifest '{}': {e}", path.display()))
+    let manifest: PluginManifestFile = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse manifest '{}': {e}", path.display()))?;
+    validate_plugin_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+/// Loads and validates a `cordis.bundle.json` using `safe_fs` (`O_NOFOLLOW` + bounded UTF-8 read).
+/// Rejects standalone `cordis.plugin.json` source manifests fail-closed.
+pub fn load_bundle(path: &Path) -> Result<BundleManifest, String> {
+    let raw = safe_fs::read_regular_file_utf8_bounded(
+        path,
+        MAX_BUNDLE_MANIFEST_BYTES,
+        safe_fs::SymlinkPolicy::NoFollow,
+    )
+    .map_err(|e| format!("failed to read bundle '{}': {e}", path.display()))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse JSON '{}': {e}", path.display()))?;
+    if val.get("bundle_schema").is_none() {
+        return Err(format!(
+            "'{}' is a cordis.plugin.json, not a cordis.bundle.json",
+            path.display()
+        ));
+    }
+    let bundle: BundleManifest = serde_json::from_value(val)
+        .map_err(|e| format!("failed to parse bundle '{}': {e}", path.display()))?;
+    bundle.validate().map_err(|e| e.to_string())?;
+    Ok(bundle)
 }
 
 /// Loads and validates either a `cordis.bundle.json` or a `cordis.plugin.json`
-/// via `safe_fs` (`O_NOFOLLOW` + bounded read).
-pub fn load_manifest_or_bundle(path: &Path) -> Result<LoadedInput, String> {
-    let bytes = safe_fs::read_regular_file_bounded(
+/// via `safe_fs` (`O_NOFOLLOW` + bounded UTF-8 read) in a single JSON parse pass.
+pub fn load_manifest_or_bundle(path: &Path) -> Result<LoadedManifestInput, String> {
+    let raw = safe_fs::read_regular_file_utf8_bounded(
         path,
         MAX_BUNDLE_MANIFEST_BYTES,
         safe_fs::SymlinkPolicy::NoFollow,
     )
     .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
-    let raw = String::from_utf8(bytes)
-        .map_err(|e| format!("'{}' is not valid UTF-8: {e}", path.display()))?;
     let val: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| format!("failed to parse JSON '{}': {e}", path.display()))?;
 
@@ -175,24 +259,12 @@ pub fn load_manifest_or_bundle(path: &Path) -> Result<LoadedInput, String> {
         let bundle: BundleManifest = serde_json::from_value(val)
             .map_err(|e| format!("failed to parse bundle '{}': {e}", path.display()))?;
         bundle.validate().map_err(|e| e.to_string())?;
-        let manifest = PluginManifestFile {
-            plugin_id: bundle.plugin_id.clone(),
-            version: bundle.version.clone(),
-            locales: bundle.locales.clone(),
-            permissions: bundle.permissions.clone(),
-        };
-        Ok(LoadedInput {
-            manifest,
-            bundle: Some(bundle),
-        })
+        Ok(LoadedManifestInput::Bundle(bundle))
     } else {
         let manifest: PluginManifestFile = serde_json::from_value(val)
             .map_err(|e| format!("failed to parse manifest '{}': {e}", path.display()))?;
         validate_plugin_manifest(&manifest)?;
-        Ok(LoadedInput {
-            manifest,
-            bundle: None,
-        })
+        Ok(LoadedManifestInput::Source(manifest))
     }
 }
 
@@ -233,36 +305,54 @@ pub fn bcp47_fallback_candidates(locale: &str) -> Vec<String> {
 }
 
 /// Loads and merges confined locale catalog JSON files via `cordis_bundle::safe_fs`.
+/// Fails closed on symlinks (e.g. `locales -> .`), invalid filenames, I/O errors, or
+/// malformed JSON. Only a missing locales directory (`NotFound`) yields an empty catalog.
 pub fn load_locale_catalog(
     manifest_path: &Path,
     locales_dir: Option<&SafeRelPath>,
     locale: &str,
-) -> BTreeMap<String, String> {
+) -> Result<BTreeMap<String, String>, String> {
     let Some(rel_locales) = locales_dir else {
-        return BTreeMap::new();
+        return Ok(BTreeMap::new());
     };
     let parent = match manifest_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let Ok(root_dir) = safe_fs::ConfinedDir::open_root(parent) else {
-        return BTreeMap::new();
+    let root_dir = safe_fs::ConfinedDir::open_root(parent)
+        .map_err(|e| format!("unsafe manifest directory '{}': {e}", parent.display()))?;
+    let locales_confined = match root_dir.open_subdir(rel_locales) {
+        Ok(dir) => dir,
+        Err(safe_fs::SafeFsError::Io { ref source, .. })
+            if source.kind() == ErrorKind::NotFound =>
+        {
+            return Ok(BTreeMap::new());
+        }
+        Err(e) => {
+            return Err(format!(
+                "unsafe locales directory '{}': {e}",
+                rel_locales.as_str()
+            ));
+        }
     };
-    let Ok(locales_confined) = root_dir.open_subdir(rel_locales) else {
-        return BTreeMap::new();
-    };
-    let Ok(file_names) = locales_confined.read_entry_names() else {
-        return BTreeMap::new();
-    };
+    let file_names = locales_confined.read_entry_names().map_err(|e| {
+        format!(
+            "failed to read locales directory '{}': {e}",
+            locales_confined.root().display()
+        )
+    })?;
 
     let mut available: BTreeMap<String, SafeRelPath> = BTreeMap::new();
     for name in file_names {
         let Some(stem) = name.strip_suffix(".json") else {
             continue;
         };
-        let Ok(rel_file) = SafeRelPath::parse_single_filename(&name) else {
-            continue;
-        };
+        let rel_file = SafeRelPath::parse_single_filename(&name).map_err(|e| {
+            format!(
+                "invalid locale filename '{name}' in '{}': {e}",
+                rel_locales.as_str()
+            )
+        })?;
         let norm_stem = stem.trim().replace('_', "-").to_ascii_lowercase();
         available.entry(norm_stem).or_insert(rel_file);
     }
@@ -272,20 +362,30 @@ pub fn load_locale_catalog(
         let Some(rel_file) = available.get(&tag) else {
             continue;
         };
-        let Ok(bytes) = locales_confined.read_file_bounded(rel_file, MAX_BUNDLE_MANIFEST_BYTES)
-        else {
-            continue;
-        };
-        if let Ok(map) = serde_json::from_slice::<BTreeMap<String, String>>(&bytes) {
-            merged.extend(map.into_iter().map(|(k, v)| {
-                (
-                    k,
-                    cordis_permissions_contract::sanitize_localized_display(&v),
+        let bytes = locales_confined
+            .read_file_bounded(rel_file, MAX_BUNDLE_MANIFEST_BYTES)
+            .map_err(|e| {
+                format!(
+                    "failed to read locale catalog '{}/{}': {e}",
+                    rel_locales.as_str(),
+                    rel_file.as_str()
                 )
-            }));
-        }
+            })?;
+        let map: BTreeMap<String, String> = serde_json::from_slice(&bytes).map_err(|e| {
+            format!(
+                "failed to parse locale catalog '{}/{}': {e}",
+                rel_locales.as_str(),
+                rel_file.as_str()
+            )
+        })?;
+        merged.extend(map.into_iter().map(|(k, v)| {
+            (
+                k,
+                cordis_permissions_contract::sanitize_localized_display(&v),
+            )
+        }));
     }
-    merged
+    Ok(merged)
 }
 
 /// Resolves a [`LocalizedText`] value against an external `$key` locale catalog,
@@ -302,6 +402,28 @@ pub fn resolve_with_catalog(
         return cordis_permissions_contract::sanitize_localized_display(val);
     }
     resolved
+}
+
+/// Resolves the default shared native runtime store root using `var_os`
+/// (`$CORDIS_RUNTIME_STORE`, `$HOME/.cordis/runtime-store`, or Windows `%USERPROFILE%`).
+pub fn default_runtime_store_root() -> PathBuf {
+    if let Some(env_dir) = std::env::var_os("CORDIS_RUNTIME_STORE")
+        && !env_dir.is_empty()
+    {
+        return PathBuf::from(env_dir);
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".cordis").join("runtime-store");
+    }
+    #[cfg(windows)]
+    if let Some(profile) = std::env::var_os("USERPROFILE")
+        && !profile.is_empty()
+    {
+        return PathBuf::from(profile).join(".cordis").join("runtime-store");
+    }
+    PathBuf::from(".cordis-runtime-store")
 }
 
 fn is_rust_keyword_2024(name: &str) -> bool {
@@ -407,7 +529,11 @@ pub fn derive_rust_pkg_and_crate_name(plugin_id: &str) -> (String, String) {
     }
 }
 
-/// Writes UTF-8 content to `path` with a contextual error message.
+/// Atomically writes UTF-8 content to `path` via `safe_fs::write_file_atomic` (`0o644`).
 pub fn write_file(path: &Path, content: &str) -> Result<(), String> {
-    fs::write(path, content).map_err(|e| format!("failed to write '{}': {e}", path.display()))
+    safe_fs::write_file_atomic(path, content.as_bytes(), 0o644)
+        .map_err(|e| format!("failed to write '{}': {e}", path.display()))
 }
+
+#[cfg(test)]
+mod tests;

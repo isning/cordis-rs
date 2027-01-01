@@ -59,10 +59,6 @@ fn run(args: &[String]) -> Result<ExitCode, String> {
             cmd::inspect::run_plugin_group(rest)?;
             Ok(ExitCode::SUCCESS)
         }
-        "inspect" => {
-            cmd::inspect::run(rest)?;
-            Ok(ExitCode::SUCCESS)
-        }
         "perms" => cmd::perms::run(rest),
         "runtime" => {
             cmd::runtime::run(rest)?;
@@ -87,7 +83,6 @@ SUBCOMMANDS:
     new        Scaffold a new Rust or C Cordis plugin project
     build      Compile and package a Cordis plugin into cordis.bundle.json
     plugin     Inspect a cordis.plugin.json or cordis.bundle.json manifest (`plugin inspect`)
-    inspect    Shorthand alias for `cordis plugin inspect`
     perms      Diff, check, or approve declarative plugin permissions (`perms diff|check|approve`)
     runtime    Manage the local shared native runtime store (`runtime gc|fetch`)
 
