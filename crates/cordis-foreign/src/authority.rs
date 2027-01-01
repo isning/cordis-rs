@@ -170,9 +170,7 @@ impl Drop for HostCallerGuard {
 }
 
 #[inline]
-pub fn enter_host_caller_authority(
-    authority: Option<&Arc<PluginAuthority>>,
-) -> HostCallerGuard {
+pub fn enter_host_caller_authority(authority: Option<&Arc<PluginAuthority>>) -> HostCallerGuard {
     let prev = ACTIVE_HOST_CALLER.with(|cell| cell.replace(authority.map(NonNull::from)));
     HostCallerGuard { prev }
 }

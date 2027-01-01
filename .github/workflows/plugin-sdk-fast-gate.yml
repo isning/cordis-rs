@@ -115,8 +115,10 @@ jobs:
             --features "${{ env.CORDIS_SDK_FAST_FEATURES }}" \
             --all-targets -- -D warnings
           cargo clippy --locked --target wasm32-unknown-unknown \
+            -p cordis-core \
+            -p cordis-timer \
             -p cordis-permissions-contract \
             -p cordis-plugin-abi \
             -p cordis-plugin-sdk \
             -- -D warnings
-          cargo clippy --locked --no-deps -p cordis-backend-v8 --lib --test v8_core_suite -- -D warnings -A deprecated
+          cargo clippy --locked --no-deps -p cordis-backend-v8 --lib --test v8_core_suite -- -D warnings

@@ -12,12 +12,12 @@ use cordis_core::{Context, FiberId, FiberState};
 #[cfg(feature = "v8")]
 use cordis_core::{FiberHandle, Plugin, PreparedPlugin};
 #[cfg(feature = "v8")]
-use cordis_foreign::ForeignPlugin;
-#[cfg(feature = "v8")]
 use cordis_dsh_host::{
     DshWebComposition, V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
     V8LoaderBuiltinEntry, V8LoaderCatalogEntry, V8ManagedLoaderBridge, V8PackageModulePlugin,
 };
+#[cfg(feature = "v8")]
+use cordis_foreign::ForeignPlugin;
 use cordis_loader::ManagedLoad;
 use cordis_loader::{EntryId, ManagedStartupState, plan::PluginEntry};
 #[cfg(feature = "v8")]

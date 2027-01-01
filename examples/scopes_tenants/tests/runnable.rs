@@ -55,6 +55,7 @@ fn scopes_tenants_runbook_is_scripted_self_terminating_and_discriminating() {
     let stdout = String::from_utf8(output.stdout).expect("scopes_tenants output is UTF-8");
     for evidence in [
         "placement: private realms stay isolated",
+        "isolation: platform denied tenant-private ledger",
         "placement: explicit shared realm joins only trail",
         "routing: ancestor reached",
         "routing: sibling excluded",

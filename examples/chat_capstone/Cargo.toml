@@ -3,6 +3,8 @@ name = "chat_capstone"
 description = "cordis example — the scripted dual-frontend chat capstone"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]

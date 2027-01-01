@@ -5,8 +5,8 @@
 //! - Duplicate or stale releases never underflow the joint quota counter.
 
 use crate::harness::{self, cordis_test};
-use cordis_core::Context;
 use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
+use cordis_core::Context;
 use cordis_foreign::WasmResourceLimits;
 
 fn build_quota_component(

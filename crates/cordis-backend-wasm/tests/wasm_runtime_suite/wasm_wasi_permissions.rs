@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
-use cordis_backend_wasm::{PermissionedWasmStoreState, build_confined_wasi_ctx, check_wasi_socket_addr, check_wasm_outbound_connect, link_permissioned_host_imports};
+use cordis_backend_wasm::{
+    PermissionedWasmStoreState, build_confined_wasi_ctx, check_wasi_socket_addr,
+    check_wasm_outbound_connect, link_permissioned_host_imports,
+};
 
 fn run_permissioned_wasm_probe(
     wasm_bytes: &[u8],

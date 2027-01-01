@@ -10,11 +10,11 @@
 mod harness;
 use harness::cordis_test;
 
-use cordis_core::{Context, Plugin, PreparedPlugin};
 use cordis_backend_bun::embedded_bun::{
     BunServiceLookupTag, BunServicePublishStatus, BunServiceSetStatus, Domain, Error, WorkerConfig,
     WorkerError, WorkerExecutor, WorkerProjections,
 };
+use cordis_core::{Context, Plugin, PreparedPlugin};
 use cordis_foreign::{ForeignInstance, ForeignPlugin, PluginExecutor, RuntimeDomain};
 use serde_json::json;
 use std::ffi::CString;
@@ -284,9 +284,9 @@ cordis_test!(
 #[cfg(all(cordis_bun_linked, target_os = "linux"))]
 mod linked_runtime {
     use super::*;
+    use cordis_backend_bun::embedded_bun::ProjectionError;
     use cordis_core::{FiberState, Service};
     use cordis_foreign::ForeignHandleError;
-    use cordis_backend_bun::embedded_bun::ProjectionError;
     use std::io;
     use std::sync::OnceLock;
 

@@ -5,13 +5,19 @@ use crate::harness;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use cordis_backend_wasm::{
+    CORDIS_WIT_PACKAGE, WasmArtifactKind, WasmComponentDefinition, WasmtimeExecutor,
+    detect_wasm_artifact_kind,
+};
 use cordis_core::event::{
     ListenerOptions, OpaqueWirePayload, QueryOutcome, Routing, WireBytes, observer,
 };
 use cordis_core::service::{PortableContract, ServiceName};
 use cordis_core::{Context, Plugin, PreparedPlugin};
-use cordis_backend_wasm::{CORDIS_WIT_PACKAGE, WasmArtifactKind, WasmComponentDefinition, WasmtimeExecutor, detect_wasm_artifact_kind};
-use cordis_foreign::{CodecId, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor, bind_codec_service};
+use cordis_foreign::{
+    CodecId, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
+    bind_codec_service,
+};
 
 fn standard_test_authority(
     plugin_id: &str,

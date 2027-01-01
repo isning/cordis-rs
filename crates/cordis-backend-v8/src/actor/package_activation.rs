@@ -332,8 +332,9 @@ return verifyGraph(resolvedConfig);"#,
 pub(super) async fn evaluate_package_component_metadata(
     isolate: &mut JsRuntime,
     package: &V8PackageModulePlugin,
-    #[cfg(feature = "node-compat")]
-    node_package_resolver: Option<&crate::v8_host::node_host::PackageResolver>,
+    #[cfg(feature = "node-compat")] node_package_resolver: Option<
+        &crate::v8_host::node_host::PackageResolver,
+    >,
 ) -> anyhow::Result<PackageMetadata> {
     #[cfg(feature = "node-compat")]
     let resolved_by_node = if let Some(resolver) = node_package_resolver {
@@ -451,17 +452,16 @@ pub(super) async fn evaluate_package_module_plugin(
     isolate: &mut JsRuntime,
     instance: u64,
     package: &V8PackageModulePlugin,
-    #[cfg(feature = "node-compat")]
-    resolver: Option<&crate::v8_host::node_host::PackageResolver>,
+    #[cfg(feature = "node-compat")] resolver: Option<&crate::v8_host::node_host::PackageResolver>,
 ) -> anyhow::Result<crate::v8_host::FixtureEvaluation> {
-    let (evaluation, cancel) =
-        start_package_activation(
+    let (evaluation, cancel) = start_package_activation(
         isolate,
         instance,
         package,
         #[cfg(feature = "node-compat")]
         resolver,
-    ).await?;
+    )
+    .await?;
     let result = isolate
         .with_event_loop_promise(evaluation, Default::default())
         .await
@@ -477,8 +477,9 @@ pub(super) async fn start_package_activation(
     isolate: &mut JsRuntime,
     instance: u64,
     package_plugin: &V8PackageModulePlugin,
-    #[cfg(feature = "node-compat")]
-    node_package_resolver: Option<&crate::v8_host::node_host::PackageResolver>,
+    #[cfg(feature = "node-compat")] node_package_resolver: Option<
+        &crate::v8_host::node_host::PackageResolver,
+    >,
 ) -> anyhow::Result<(PackageActivationFuture, v8::Global<v8::Function>)> {
     let is_confined = isolate
         .op_state()
@@ -525,7 +526,8 @@ pub(super) async fn start_package_activation(
     };
     #[cfg(not(feature = "node-compat"))]
     let node_entry: Option<(ModuleSpecifier, String, String, deno_core::ModuleId)> = None;
-    let (entry_specifier, package_name, entry_name, entry_module) = if let Some(tuple) = node_entry {
+    let (entry_specifier, package_name, entry_name, entry_module) = if let Some(tuple) = node_entry
+    {
         tuple
     } else if let Some((package_root, package_subpath)) = package_plugin.filesystem_source() {
         let entry = resolve_confined_filesystem_package(isolate, package_root, package_subpath)?;

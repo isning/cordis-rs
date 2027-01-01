@@ -1,17 +1,17 @@
 //! Executable evidence for the mixed native and pinned T062 Loader plan.
 
-use crate::test_harness as harness;
 use super::*;
+use crate::test_harness as harness;
 use cordis_core::{Context, FiberState, Plugin};
 use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;
-use deno_core::ModuleSpecifier;
-use serde_json::Value;
-use std::sync::Arc;
 use cordis_loader::resolver::PluginRequest;
 use cordis_loader::{LoadPlanBuilder, ManagedStartupState, PluginEntry};
 use cordis_package::{CatalogResolveError, PreparedTargetIdentity};
+use deno_core::ModuleSpecifier;
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const JS_RESTART: &str = "ui-brand-official";

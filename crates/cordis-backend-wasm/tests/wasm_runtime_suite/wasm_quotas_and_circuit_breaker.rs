@@ -8,9 +8,11 @@ mod limits_perturbation;
 
 use std::time::Duration;
 
-use cordis_core::Context as CoreContext;
-use cordis_foreign::{CircuitBreaker, CircuitBreakerConfig, CircuitBreakerState, WasmResourceLimits};
 use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
+use cordis_core::Context as CoreContext;
+use cordis_foreign::{
+    CircuitBreaker, CircuitBreakerConfig, CircuitBreakerState, WasmResourceLimits,
+};
 
 harness::cordis_test! {
 async fn infinite_loop_wasm_guest_traps_on_fuel_exhaustion_with_zero_store_leak() {

@@ -12,10 +12,13 @@ use crate::harness::cordis_test;
 use std::sync::Arc;
 use std::time::Duration;
 
+use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
 use cordis_core::service::{PortableContract, ServiceName};
 use cordis_core::{Context as CoreContext, Plugin, PreparedPlugin};
-use cordis_foreign::{CodecId, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor, WasmResourceLimits, bind_codec_service};
-use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
+use cordis_foreign::{
+    CodecId, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
+    WasmResourceLimits, bind_codec_service,
+};
 
 fn standard_test_authority(
     plugin_id: &str,

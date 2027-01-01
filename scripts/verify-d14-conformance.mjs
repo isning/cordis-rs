@@ -8,7 +8,20 @@ import { canonicalCompiler, sha256 } from './p4-conformance-evidence.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const phases = ['coordinates', 'native-msrv', 'prototype-msrv', 'build-cache', 'crate-package']
-const releaseCrates = ['cordis-core', 'cordis-timer', 'cordis-loader', 'cordis-rs']
+const releaseCrates = [
+  'cordis-core',
+  'cordis-timer',
+  'cordis-permissions-contract',
+  'cordis-permissions',
+  'cordis-bundle',
+  'cordis-package',
+  'cordis-plugin-abi',
+  'cordis-plugin-macros',
+  'cordis-plugin-sdk',
+  'cordis-foreign',
+  'cordis-loader',
+  'cordis-rs',
+]
 const compilerCommits = {
   '1.97.0': '2d8144b78',
 }
@@ -52,7 +65,7 @@ export async function verifyD14(selected = phases, record = () => {}) {
       return toolEnv
     }
     const workspace = ['check', '--locked', '--workspace', '--all-targets',
-      '--features', 'cordis-js-exact-prototype/dsh-host']
+      '--features', 'cordis-permissions-contract/fs,cordis-bundle/http-fetch,cordis-cli/http-fetch,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim,cordis-loader/polyglot-routing,cordis-backend-v8/node-compat,cordis-backend-v8/test-support,cordis-dsh-host/v8,cordis-dsh-host/bun-catalog']
     const workspaceMetadata = async () =>
       JSON.parse(await run('metadata', 'cargo', ['metadata', '--locked', '--no-deps', '--format-version=1']))
     for (phase of selected) {
@@ -66,7 +79,8 @@ export async function verifyD14(selected = phases, record = () => {}) {
         case 'native-msrv':
           await run(phase, 'cargo', ['check', '--locked', '--all-targets',
             ...releaseCrates.flatMap(name => ['-p', name]),
-            '-p', 'cordis-package', '-p', 'cordis-executor', '--features', 'cordis-executor/experimental-foreign'],
+            '-p', 'cordis-backend-native', '-p', 'cordis-backend-wasm',
+            '--features', 'cordis-permissions-contract/fs,cordis-plugin-sdk/host-static,cordis-loader/polyglot-routing'],
           await compiler('1.97.0'))
           break
         case 'prototype-msrv':

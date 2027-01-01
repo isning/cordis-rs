@@ -104,9 +104,7 @@ impl PortableEventContractProjection {
 
 impl PortableContractProjection {
     /// Wire projection fn `into_core`.
-    pub fn into_core(
-        self,
-    ) -> Result<(ServiceName, PortableContract), WireProjectionError> {
+    pub fn into_core(self) -> Result<(ServiceName, PortableContract), WireProjectionError> {
         let schema_sha256: [u8; 32] = self.schema_sha256.try_into().map_err(|_| {
             WireProjectionError::type_error(
                 "portable contract schemaSha256 must contain exactly 32 bytes",

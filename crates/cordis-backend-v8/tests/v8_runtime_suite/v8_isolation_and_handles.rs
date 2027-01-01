@@ -2,13 +2,13 @@
 //! refusal-path zero handle burn, and O(k) reverse-index retirement scaling.
 
 use crate::harness::{self, cordis_test};
-use cordis_core::{Context, Plugin, PreparedPlugin};
-use cordis_foreign::ForeignPlugin;
 use cordis_backend_v8::permissions::JsPackageSandboxConfig;
 use cordis_backend_v8::{
     V8ActorError, V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId,
     V8CompatibilityDomainOptions, V8EnvironmentProfile, V8GuestConfig, V8PackageModulePlugin,
 };
+use cordis_core::{Context, Plugin, PreparedPlugin};
+use cordis_foreign::ForeignPlugin;
 use cordis_permissions::{ContainerDirs, PermissionPolicyConfig, PermissionPreset};
 use deno_core::ModuleSpecifier;
 use serde_json::{Value, json};

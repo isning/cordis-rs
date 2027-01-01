@@ -87,7 +87,7 @@ impl ForeignContext {
     }
 
     /// Issue one raw generated portable capability through Core.
-        #[doc(hidden)]
+    #[doc(hidden)]
     pub fn issue_portable_capability(
         &self,
         contract: PortableContract,
@@ -98,7 +98,7 @@ impl ForeignContext {
     }
 
     /// Issue one raw generated portable capability with exact adapter cleanup.
-        #[doc(hidden)]
+    #[doc(hidden)]
     pub fn issue_portable_capability_with_cleanup(
         &self,
         contract: PortableContract,
@@ -110,7 +110,7 @@ impl ForeignContext {
     }
 
     /// Borrow one exact portable capability for this generation.
-        #[doc(hidden)]
+    #[doc(hidden)]
     pub fn borrow_portable_capability(
         &self,
         owned: &PortableCapabilityOwned,
@@ -119,7 +119,7 @@ impl ForeignContext {
     }
 
     /// Commit one staged move into this exact executor generation.
-        #[doc(hidden)]
+    #[doc(hidden)]
     pub fn accept_portable_capability_transfer(
         &self,
         transfer: PortableCapabilityTransfer,
@@ -132,7 +132,7 @@ impl ForeignContext {
     }
 
     /// Observe coherent Runtime capability accounting for acceptance evidence.
-        #[doc(hidden)]
+    #[doc(hidden)]
     pub fn portable_capability_snapshot(
         &self,
     ) -> Result<PortableCapabilitySnapshot, PortableCapabilityError> {
@@ -140,7 +140,7 @@ impl ForeignContext {
     }
 
     /// Await one retained Core stream-waiter checkpoint for this Runtime.
-        #[doc(hidden)]
+    #[doc(hidden)]
     pub async fn wait_portable_capability_checkpoint(
         &self,
         waiting_senders: usize,
@@ -152,7 +152,7 @@ impl ForeignContext {
     }
 
     /// Publish one generated portable Service endpoint through Core.
-        pub fn provide_portable(
+    pub fn provide_portable(
         &self,
         name: ServiceName,
         contract: PortableContract,
@@ -162,7 +162,7 @@ impl ForeignContext {
     }
 
     /// Resolve one exact portable Service occurrence through Core.
-        pub fn try_portable(
+    pub fn try_portable(
         &self,
         name: &ServiceName,
         contract: &PortableContract,
@@ -171,7 +171,7 @@ impl ForeignContext {
     }
 
     /// Bind this fresh Context to its executor's semantic execution domain.
-        #[doc(hidden)]
+    #[doc(hidden)]
     pub fn bind_portable_execution_domain(
         &self,
         domain: cordis_core::__internal::PortableExecutionDomain,
@@ -180,7 +180,7 @@ impl ForeignContext {
     }
 
     /// Register one generated portable query listener through Core.
-        pub fn on_portable_query(
+    pub fn on_portable_query(
         &self,
         contract: cordis_core::event::PortableEventContract,
         endpoint: Arc<dyn cordis_core::event::PortableQueryEndpoint>,
@@ -191,7 +191,7 @@ impl ForeignContext {
     }
 
     /// Register one generated portable observer listener through Core.
-        pub fn on_portable_observer(
+    pub fn on_portable_observer(
         &self,
         contract: cordis_core::event::PortableEventContract,
         endpoint: Arc<dyn cordis_core::event::PortableQueryEndpoint>,
@@ -202,7 +202,7 @@ impl ForeignContext {
     }
 
     /// Register one generated portable mapper listener through Core.
-        pub fn on_portable_mapper(
+    pub fn on_portable_mapper(
         &self,
         contract: cordis_core::event::PortableEventContract,
         endpoint: Arc<dyn cordis_core::event::PortableQueryEndpoint>,
@@ -213,7 +213,7 @@ impl ForeignContext {
     }
 
     /// Capture the exact generation for a later portable listener registration attempt.
-        #[doc(hidden)]
+    #[doc(hidden)]
     pub fn portable_event_registration_attempt(
         &self,
     ) -> Result<ForeignPortableEventRegistrationAttempt, ForeignEventRegistrationError> {
@@ -227,7 +227,7 @@ impl ForeignContext {
     }
 
     /// Register one generated portable Around listener through Core.
-        pub fn on_portable_around(
+    pub fn on_portable_around(
         &self,
         contract: cordis_core::event::PortableEventContract,
         endpoint: Arc<dyn cordis_core::event::PortableAroundEndpoint>,
@@ -238,7 +238,7 @@ impl ForeignContext {
     }
 
     /// Query one generated portable Event through Core.
-        pub async fn query_portable(
+    pub async fn query_portable(
         &self,
         contract: cordis_core::event::PortableEventContract,
         routing: Routing,
@@ -254,7 +254,7 @@ impl ForeignContext {
     }
 
     /// Run one generated portable waterfall through Core.
-        pub async fn waterfall_portable<F, Fut>(
+    pub async fn waterfall_portable<F, Fut>(
         &self,
         contract: cordis_core::event::PortableEventContract,
         routing: Routing,
@@ -282,7 +282,7 @@ impl ForeignContext {
 
     /// Begin one portable waterfall whose guest tail is resumed by a later
     /// executor turn on the same generation-owned instance.
-        #[doc(hidden)]
+    #[doc(hidden)]
     pub fn suspend_portable_waterfall(
         &self,
         contract: cordis_core::event::PortableEventContract,
@@ -353,7 +353,7 @@ impl ForeignContext {
         })
     }
 
-        pub fn try_new(context: Context) -> Result<Self, ForeignHandleError> {
+    pub fn try_new(context: Context) -> Result<Self, ForeignHandleError> {
         let fiber_handle = foreign_context_fiber_handle(&context);
         let capability =
             capture_foreign_context(&context).map_err(|_| ForeignHandleError::StaleGeneration)?;
@@ -481,7 +481,7 @@ impl ForeignContext {
     }
 
     /// Register one runtime-named operation-polymorphic Event listener.
-        #[doc(hidden)]
+    #[doc(hidden)]
     pub fn on_dynamic_named<E, P, PFut, PErr, A, AFut, AErr>(
         &self,
         event: String,
@@ -506,7 +506,7 @@ impl ForeignContext {
     }
 
     /// Read one live listener position and its list identity for foreign receiver routing.
-        #[doc(hidden)]
+    #[doc(hidden)]
     pub fn named_emit_candidate<E: Event>(
         &self,
         event: String,
@@ -528,7 +528,7 @@ impl ForeignContext {
     }
 
     /// Test whether one exact listener is still registered for a named Event.
-        #[doc(hidden)]
+    #[doc(hidden)]
     pub fn named_listener_is_registered<E: Event>(
         &self,
         event: String,
@@ -542,7 +542,7 @@ impl ForeignContext {
     }
 
     /// Deliver a notification in the order selected by foreign receiver routing.
-        #[doc(hidden)]
+    #[doc(hidden)]
     pub async fn emit_named<E>(
         &self,
         event: String,
@@ -575,7 +575,7 @@ impl ForeignContext {
     }
 
     /// Register one asynchronous cleanup on this captured exact generation.
-        #[doc(hidden)]
+    #[doc(hidden)]
     pub fn effect<F, Fut, R>(&self, cleanup: F) -> Result<EffectRegistration, ForeignHandleError>
     where
         F: FnOnce() -> Fut + Send + 'static,
@@ -1644,7 +1644,7 @@ pub trait PluginExecutor: Send + Sync + 'static {
     ) -> ExecutorFuture<'a, Result<Self::Instance, Self::Error>>;
 
     /// Shared retirement authority cloned by every definition for this domain.
-        fn runtime_domain(&self) -> Option<cordis_core::RuntimeDomainShutdown> {
+    fn runtime_domain(&self) -> Option<cordis_core::RuntimeDomainShutdown> {
         None
     }
 }
@@ -1735,7 +1735,7 @@ impl<E: PluginExecutor> Plugin for ForeignPlugin<E> {
         self.inject.clone()
     }
 
-        fn runtime_domain_shutdown(&self) -> Option<cordis_core::RuntimeDomainShutdown> {
+    fn runtime_domain_shutdown(&self) -> Option<cordis_core::RuntimeDomainShutdown> {
         self.executor.runtime_domain()
     }
 

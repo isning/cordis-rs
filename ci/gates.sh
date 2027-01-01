@@ -75,8 +75,33 @@ mkdir -p "$run_dir" || { printf 'gates: cannot create %s\n' "$run_dir" >&2; exit
 # Reused run-ids must not age out mid-session: dir mtime marks the run.
 touch "$run_dir"
 ln -sfn "$run_id" "$logdir/latest"
-ls -1dt "$logdir"/*/ 2>/dev/null | grep -v '/latest/$' | tail -n +11 | xargs -r rm -rf
+ls -1dt "$logdir"/*/ 2>/dev/null | grep -v '/latest/$' | tail -n +11 | while IFS= read -r old_run; do
+  [ -n "$old_run" ] && rm -rf "$old_run"
+done
 printf 'run %s — logs in %s\n' "$run_id" "$run_dir"
+
+run_with_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout --kill-after=5s "$secs" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout --kill-after=5s "$secs" "$@"
+  else
+    python3 - "$secs" "$@" <<'PY'
+import subprocess
+import sys
+
+secs = float(sys.argv[1])
+cmd = sys.argv[2:]
+try:
+    res = subprocess.run(cmd, timeout=secs)
+    sys.exit(res.returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+PY
+  fi
+}
 
 gate_toolchain() { ci/toolchain-contract.sh; }
 
@@ -103,7 +128,7 @@ gate_vocab()  {
 gate_test()   {
   ensure_test_fixtures \
     && ci/internal-api-contract.sh \
-    && timeout --kill-after=5s "${GATES_TEST_TIMEOUT:-300}" cargo test --locked "${ws_flag[@]}"
+    && run_with_timeout "${GATES_TEST_TIMEOUT:-300}" cargo test --locked "${ws_flag[@]}"
 }
 
 gate_doc()    { ci/readme-version-contract.sh && RUSTDOCFLAGS='-D warnings' cargo doc --locked "${ws_flag[@]}" --no-deps; }
@@ -126,7 +151,7 @@ gate_examples() {
   fi
   local ex
   for ex in $examples; do
-    timeout --kill-after=5s 120 cargo run --locked -p "$ex" < /dev/null || return
+    run_with_timeout 120 cargo run --locked -p "$ex" < /dev/null || return
   done
 }
 

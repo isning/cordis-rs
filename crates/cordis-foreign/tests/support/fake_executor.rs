@@ -136,7 +136,7 @@ impl FakeGate {
         std::future::pending::<()>().await;
     }
 
-// Used only by the cancellation contract crates.
+    // Used only by the cancellation contract crates.
     pub(crate) async fn wait_entered(&self) {
         self.entered
             .subscribe()
@@ -161,12 +161,12 @@ impl FakeExecutor {
         }
     }
 
-// Only the generation handle integration test drains escaped probes.
+    // Only the generation handle integration test drains escaped probes.
     pub(crate) fn take_generation_handles(&self) -> Vec<FakeGenerationHandles> {
         std::mem::take(&mut *self.state.generation_handles.lock())
     }
 
-// Used only by the cancellation contract crate.
+    // Used only by the cancellation contract crate.
     pub(crate) fn block_next_instantiate(&self, barrier: FakeInstantiateBarrier) -> Arc<FakeGate> {
         let gate = Arc::new(FakeGate::default());
         let previous = self
@@ -181,7 +181,7 @@ impl FakeExecutor {
         gate
     }
 
-// Used only by the post-delivery cancellation contract.
+    // Used only by the post-delivery cancellation contract.
     pub(crate) fn block_next_activate(&self) -> Arc<FakeGate> {
         let gate = Arc::new(FakeGate::default());
         let previous = self

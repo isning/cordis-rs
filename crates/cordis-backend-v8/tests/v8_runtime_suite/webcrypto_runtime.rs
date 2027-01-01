@@ -4,12 +4,12 @@ use crate::harness::{self, cordis_test};
 use crate::runtime_packages;
 use runtime_packages::{PackageFixture, wait_for_marker};
 
-use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
-use cordis_foreign::ForeignPlugin;
 use cordis_backend_v8::{
     PackageInput, PreparedPackageGraph, V8ActorExecutor, V8CompatibilityDomainId,
     V8EnvironmentProfile, V8GuestConfig,
 };
+use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
+use cordis_foreign::ForeignPlugin;
 use deno_core::ModuleSpecifier;
 use std::{path::PathBuf, sync::Arc};
 

@@ -7,10 +7,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use cordis_backend_wasm::{
+    WasmArtifactKind, WasmComponentDefinition, WasmLoadError, WasmtimeExecutor,
+};
 use cordis_core::service::{PortableContract, PortableServiceFailure, ServiceName};
 use cordis_core::{Context as CoreContext, FiberState};
-use cordis_foreign::{CodecId, CodecRequest, CodecResponse, CodecSet, ForeignInstance, PluginExecutor, bind_codec_service, provide_codec_service};
-use cordis_backend_wasm::{WasmArtifactKind, WasmComponentDefinition, WasmLoadError, WasmtimeExecutor};
+use cordis_foreign::{
+    CodecId, CodecRequest, CodecResponse, CodecSet, ForeignInstance, PluginExecutor,
+    bind_codec_service, provide_codec_service,
+};
 
 use super::{build_stateful_wit_component, capture_foreign_context, standard_test_authority};
 use crate::harness::{self, cordis_test};

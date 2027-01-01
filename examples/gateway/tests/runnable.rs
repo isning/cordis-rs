@@ -54,6 +54,7 @@ fn gateway_runbook_is_scripted_self_terminating_and_discriminating() {
         "roster handoff:",
         "scoped waterfall/query: 200",
         "typed update veto: auth unchanged",
+        "quota rejected: 429 limited",
         "postcommit apply failure: not recoverable by control",
         "exact publication: ratelimit replaced",
         "timeout completed",

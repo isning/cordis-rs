@@ -1,9 +1,11 @@
 [package]
 name = "cordis-foreign"
-version = "0.6.1"
-edition = "2024"
-license = "MIT"
-publish = false
+description = "Foreign execution boundaries, portable dual-lane codecs, and capability bridges for Cordis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 ciborium = { workspace = true }

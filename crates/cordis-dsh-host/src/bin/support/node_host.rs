@@ -3,12 +3,12 @@ use anyhow::{Context as _, Result, ensure};
 #[cfg(unix)]
 use cordis_core::{Context, Plugin, PreparedPlugin};
 #[cfg(unix)]
-use cordis_foreign::ForeignPlugin;
-#[cfg(unix)]
 use cordis_dsh_host::{
     V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8CompatibilityDomainOptions,
     V8EnvironmentProfile, V8GuestConfig, V8PackageModulePlugin,
 };
+#[cfg(unix)]
+use cordis_foreign::ForeignPlugin;
 #[cfg(unix)]
 use deno_core::ModuleSpecifier;
 #[cfg(unix)]

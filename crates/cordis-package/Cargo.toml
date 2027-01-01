@@ -1,5 +1,4 @@
 [package]
-publish = false
 name = "cordis-package"
 description = "Existing JavaScript package and ESM graph preparation for Cordis executors"
 keywords = ["cordis", "javascript", "package-json", "plugin"]

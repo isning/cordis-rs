@@ -12,8 +12,11 @@ fn main() {
     {
         let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
         let version_script = out_dir.join("bun-host.map");
-        std::fs::write(&version_script, "{\n  local:\n    napi_*;\n    node_api_*;\n};\n")
-            .expect("write bun-host.map");
+        std::fs::write(
+            &version_script,
+            "{\n  local:\n    napi_*;\n    node_api_*;\n};\n",
+        )
+        .expect("write bun-host.map");
         println!(
             "cargo::rustc-link-arg-bin=cordis-rs-dsh-host=-Wl,--version-script={}",
             version_script.display()

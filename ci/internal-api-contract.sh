@@ -24,6 +24,7 @@ fi
 make_case() {
   local name="$1"
   mkdir -p "$workdir/$name/src"
+  cp "$repo_root/Cargo.lock" "$workdir/$name/Cargo.lock"
 }
 
 make_case default-core

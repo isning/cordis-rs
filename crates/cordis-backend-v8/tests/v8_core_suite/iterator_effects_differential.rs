@@ -1,11 +1,9 @@
 //! Sync and async iterator Effects preserve the official public trace.
 
 use crate::harness::{self, cordis_test};
+use cordis_backend_v8::{V8ActorExecutor, V8ActorTerminal, V8GuestConfig, V8IteratorEffectMode};
 use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
 use cordis_foreign::ForeignPlugin;
-use cordis_backend_v8::{
-    V8ActorExecutor, V8ActorTerminal, V8GuestConfig, V8IteratorEffectMode,
-};
 use serde_json::Value;
 use std::sync::Arc;
 

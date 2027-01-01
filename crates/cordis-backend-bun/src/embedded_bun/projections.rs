@@ -1,7 +1,4 @@
 use super::child::{self, ActivationStatus, BunChild, ChildAdmissionWaiter, ChildExecutor};
-use cordis_foreign::{
-    ForeignContext, ForeignHandleError, ForeignMixinError, ForeignMixinRegistration, ForeignPlugin,
-};
 use cordis_core::__internal::{
     ForeignRegistryIdentity, WeakServiceRealm, downgrade_service_realm,
     fresh_foreign_registry_identity,
@@ -14,6 +11,9 @@ use cordis_core::service::{
 };
 use cordis_core::sync_dispatch::SyncDispatchSession;
 use cordis_core::{Event, FiberId, FiberState, Service};
+use cordis_foreign::{
+    ForeignContext, ForeignHandleError, ForeignMixinError, ForeignMixinRegistration, ForeignPlugin,
+};
 use cordis_plugin_abi::c_abi_v1::{
     LISTENER_FLAG_GLOBAL, LISTENER_FLAG_ONCE, LISTENER_FLAG_PREPEND,
 };
@@ -2047,7 +2047,8 @@ impl WorkerProjections {
                     wake(token);
                     let outcome = result.await;
                     pending_guard.completed = true;
-                    if outcome == Ok(true) || table.effect_dispatch.lock().cancelled.remove(&token) {
+                    if outcome == Ok(true) || table.effect_dispatch.lock().cancelled.remove(&token)
+                    {
                         Ok(())
                     } else {
                         Err(std::io::Error::other(format!("Bun effect {token} failed")))
@@ -2538,7 +2539,8 @@ mod effect_index_tests {
         let exec = Arc::new(CaptureExec(Arc::clone(&captured)));
         let mut handles = Vec::with_capacity(count);
         for idx in 0..count {
-            let plugin = cordis_foreign::ForeignPlugin::new(format!("bun/proj-{idx}"), Arc::clone(&exec));
+            let plugin =
+                cordis_foreign::ForeignPlugin::new(format!("bun/proj-{idx}"), Arc::clone(&exec));
             let def = cordis_core::Plugin::prepare(&plugin, ()).unwrap();
             handles.push(
                 root.spawn(cordis_core::PreparedPlugin::from_input(plugin, def))

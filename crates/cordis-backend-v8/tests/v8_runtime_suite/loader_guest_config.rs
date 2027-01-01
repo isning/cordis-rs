@@ -3,13 +3,13 @@
 //! guards, and 512-entry `O(1)` catalog operations.
 
 use crate::harness::{self, cordis_test};
-use cordis_core::{Context, FiberHandle, Plugin, PreparedPlugin};
-use cordis_foreign::ForeignPlugin;
 use cordis_backend_v8::{
     V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8CompatibilityDomainOptions,
     V8EnvironmentProfile, V8GuestConfig, V8LoaderCatalogEntry, V8PackageConfigSourceAdapter,
     V8PackageModulePlugin,
 };
+use cordis_core::{Context, FiberHandle, Plugin, PreparedPlugin};
+use cordis_foreign::ForeignPlugin;
 use deno_core::ModuleSpecifier;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;

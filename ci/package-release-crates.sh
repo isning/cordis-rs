@@ -6,37 +6,67 @@ cd "$(dirname "$0")/.."
 release_crates=(
     cordis-core
     cordis-timer
+    cordis-permissions-contract
+    cordis-permissions
+    cordis-bundle
+    cordis-package
+    cordis-plugin-abi
+    cordis-plugin-macros
+    cordis-plugin-sdk
+    cordis-foreign
     cordis-loader
     cordis-rs
 )
 
-# Guard against silently masking crates.io publish blockers with local
-# `patch.crates-io.*` overrides: surface any direct or transitive workspace
-# dependency (including versioned root dev-dependencies) with `publish = false`
-# on a publishable release crate.
-unpub_report="$(
-    python3 - "${release_crates[@]}" <<'PY'
+offline_args=()
+if [ "${CORDIS_CI_OFFLINE:-0}" = "1" ]; then
+    offline_args+=(--offline)
+fi
+
+# Enforce bidirectional set equality between `release_crates` and workspace
+# members where `publish != false`, and fail closed on any direct or transitive
+# dependency (including versioned root dev-dependencies) marked `publish = false`.
+python3 - "${release_crates[@]}" <<'PY'
 from collections import deque
 import json
 import subprocess
 import sys
 
 release_crates = sys.argv[1:]
+release_set = set(release_crates)
+if len(release_set) != len(release_crates):
+    print("error: duplicate crate entry in release_crates", file=sys.stderr)
+    sys.exit(2)
+
 meta = json.loads(
     subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"])
 )
-pkgs = {p["name"]: p for p in meta["packages"]}
+ws_member_ids = set(meta["workspace_members"])
+pkgs = {p["name"]: p for p in meta["packages"] if p["id"] in ws_member_ids}
+
+actual_publishable = {
+    name for name, pkg in pkgs.items() if pkg.get("publish") != []
+}
+
+missing_from_list = sorted(actual_publishable - release_set)
+marked_unpub_in_list = sorted(release_set - actual_publishable)
+if missing_from_list or marked_unpub_in_list:
+    if missing_from_list:
+        print(
+            "error: publishable workspace crate(s) missing from ci/package-release-crates.sh: "
+            + ", ".join(missing_from_list),
+            file=sys.stderr,
+        )
+    if marked_unpub_in_list:
+        print(
+            "error: release_crates entry marked `publish = false` or absent from workspace: "
+            + ", ".join(marked_unpub_in_list),
+            file=sys.stderr,
+        )
+    sys.exit(1)
 
 blockers = []
 for name in release_crates:
-    pkg = pkgs.get(name)
-    if pkg is None:
-        print(f"error: release crate '{name}' not found in workspace metadata", file=sys.stderr)
-        sys.exit(2)
-    # Cargo encodes `publish = false` as an empty list `[]`.
-    if pkg.get("publish") == []:
-        continue
-
     visited = {name}
     reported = set()
     queue = deque([(name, [name])])
@@ -46,9 +76,6 @@ for name in release_crates:
         for dep in cur_pkg["dependencies"]:
             kind = dep.get("kind")
             if kind == "dev":
-                # Only skip path-only dev-dependencies (no version requirement,
-                # represented in cargo metadata as req="*" with a path) and
-                # transitive dev-dependencies.
                 is_path_only = dep.get("path") is not None and dep.get("req") in (None, "", "*")
                 if cur_name != name or is_path_only:
                     continue
@@ -67,43 +94,45 @@ for name in release_crates:
                 visited.add(dep_name)
                 queue.append((dep_name, path + [dep_name]))
 
-for line in blockers:
-    print(line)
+if blockers:
+    print(
+        "package-release-crates: publishable workspace crate(s) depend on `publish = false` crate(s):",
+        file=sys.stderr,
+    )
+    for line in blockers:
+        print(f"  - {line}", file=sys.stderr)
+    sys.exit(1)
 PY
-)"
 
-# release-plz bumps workspace package versions together before the new core
-# crate exists in crates.io. Verify packages against the exact workspace crate
-# that will be published alongside them.
-core_patch=(
-    --config 'patch.crates-io.cordis-core.path="crates/cordis-core"'
+# release-plz bumps workspace package versions together before the new version
+# exists on crates.io. Patch all 12 sibling workspace crates locally so each
+# `cargo package` verification build compiles against the exact workspace tree.
+profile_configs=(
+    --config 'profile.dev.debug="line-tables-only"'
+    --config 'profile.dev.package."*".debug=false'
 )
 
-loader_patches=("${core_patch[@]}")
+workspace_patches=(
+    "${profile_configs[@]}"
+    --config 'patch.crates-io.cordis-core.path="crates/cordis-core"'
+    --config 'patch.crates-io.cordis-timer.path="crates/cordis-timer"'
+    --config 'patch.crates-io.cordis-permissions-contract.path="crates/cordis-permissions-contract"'
+    --config 'patch.crates-io.cordis-permissions.path="crates/cordis-permissions"'
+    --config 'patch.crates-io.cordis-bundle.path="crates/cordis-bundle"'
+    --config 'patch.crates-io.cordis-package.path="crates/cordis-package"'
+    --config 'patch.crates-io.cordis-plugin-abi.path="crates/cordis-plugin-abi"'
+    --config 'patch.crates-io.cordis-plugin-macros.path="crates/cordis-plugin-macros"'
+    --config 'patch.crates-io.cordis-plugin-sdk.path="crates/cordis-plugin-sdk"'
+    --config 'patch.crates-io.cordis-foreign.path="crates/cordis-foreign"'
+    --config 'patch.crates-io.cordis-loader.path="crates/cordis-loader"'
+    --config 'patch.crates-io.cordis-rs.path="crates/cordis"'
+)
 
-if [ -n "$unpub_report" ]; then
-    echo "package-release-crates: publishable workspace crate(s) depend on publish = false crate(s):" >&2
-    while IFS= read -r line; do printf '  - %s\n' "$line" >&2; done <<< "$unpub_report"
-    if [ "${ALLOW_UNPUBLISHED_WORKSPACE_DEPS:-0}" != "1" ]; then
-        echo "error: refusing to mask crates.io publish blockers with local patch.crates-io.* overrides." >&2
-        echo "       Make these workspace dependencies publishable, detach them from the published manifest," >&2
-        echo "       or set ALLOW_UNPUBLISHED_WORKSPACE_DEPS=1 for a non-release local dry-run." >&2
-        exit 1
+for crate in "${release_crates[@]}"; do
+    echo "=== Packaging $crate ==="
+    if [ "$crate" = "cordis-core" ]; then
+        cargo package --locked "${offline_args[@]}" -p "$crate" "${profile_configs[@]}"
+    else
+        cargo package --locked "${offline_args[@]}" -p "$crate" "${workspace_patches[@]}"
     fi
-    echo "warning: ALLOW_UNPUBLISHED_WORKSPACE_DEPS=1 set; applying local Plugin SDK patches to cordis-loader only." >&2
-    loader_patches+=(
-        --config 'patch.crates-io.cordis-bundle.path="crates/cordis-bundle"'
-        --config 'patch.crates-io.cordis-foreign.path="crates/cordis-foreign"'
-        --config 'patch.crates-io.cordis-package.path="crates/cordis-package"'
-        --config 'patch.crates-io.cordis-permissions-contract.path="crates/cordis-permissions-contract"' 
-        --config 'patch.crates-io.cordis-permissions.path="crates/cordis-permissions"'
-        --config 'patch.crates-io.cordis-plugin-abi.path="crates/cordis-plugin-abi"'
-        --config 'patch.crates-io.cordis-plugin-macros.path="crates/cordis-plugin-macros"'
-        --config 'patch.crates-io.cordis-plugin-sdk.path="crates/cordis-plugin-sdk"'
-    )
-fi
-
-cargo package --locked -p cordis-core
-cargo package --locked -p cordis-timer "${core_patch[@]}"
-cargo package --locked -p cordis-loader "${loader_patches[@]}"
-cargo package --locked -p cordis-rs "${core_patch[@]}"
+done

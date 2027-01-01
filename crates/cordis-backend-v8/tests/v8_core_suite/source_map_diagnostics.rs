@@ -1,11 +1,11 @@
 //! Host source-map diagnostics never replace or mutate caller-visible V8 errors.
 
 use crate::harness::{self, cordis_test};
-use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
-use cordis_foreign::ForeignPlugin;
 use cordis_backend_v8::{
     V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig, V8SourceMapStatus,
 };
+use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
+use cordis_foreign::ForeignPlugin;
 use serde_json::Value;
 use std::sync::Arc;
 

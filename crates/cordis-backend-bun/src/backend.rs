@@ -11,8 +11,8 @@ use cordis_core::InjectSpec;
 use cordis_core::{Plugin as _, PreparedPlugin};
 #[cfg(target_os = "linux")]
 use cordis_foreign::{
-    DomainLease, ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin,
-    LazyRuntimeDomain, PluginExecutor,
+    DomainLease, ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, LazyRuntimeDomain,
+    PluginExecutor,
 };
 use cordis_loader::backend::{
     ArtifactProbe, BackendCapabilities, BackendLoadError, BackendLoadRequest, BoxFuture,
@@ -22,7 +22,9 @@ use cordis_loader::backend::{
 use cordis_loader::plan::InjectEntry;
 
 #[cfg(target_os = "linux")]
-use crate::embedded_bun::{Domain, WorkerConfig, WorkerError, WorkerExecutor, WorkerInstance, WorkerProjections};
+use crate::embedded_bun::{
+    Domain, WorkerConfig, WorkerError, WorkerExecutor, WorkerInstance, WorkerProjections,
+};
 
 /// Lazy [`PluginExecutor`] adapter wrapping a [`LazyRuntimeDomain<Domain>`] so the
 /// embedded Bun runtime is started only when a JS/TS plugin actually activates.
@@ -276,10 +278,13 @@ impl RuntimeBackend for BunBackend {
                     config_source: None,
                     loader_occurrence: None,
                 };
-                let input = plugin.prepare(worker_cfg).map_err(|err| BackendLoadError::Backend {
-                    backend: "bun",
-                    source: Box::new(err),
-                })?;
+                let input =
+                    plugin
+                        .prepare(worker_cfg)
+                        .map_err(|err| BackendLoadError::Backend {
+                            backend: "bun",
+                            source: Box::new(err),
+                        })?;
                 let mut prepared = PreparedPlugin::from_input(plugin, input);
                 if let Some(spec) = inject_spec {
                     prepared = prepared.with_inject_overlay(spec);

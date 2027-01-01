@@ -151,6 +151,7 @@ async fn main() -> Result<(), BoxError> {
         .clone();
     let _ = record.sequence();
     assert!(record.timestamp().is_some());
+    assert_ne!(record.timestamp(), Some(std::time::SystemTime::UNIX_EPOCH));
     assert!(!record.channel().is_empty());
     let _ = record.level().as_str();
     assert!(!record.text().is_empty());

@@ -1,6 +1,7 @@
 //! Generated V8 consumer over one Core-owned portable Service occurrence.
 
 use crate::harness::{self, cordis_test};
+use cordis_backend_v8::{V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig};
 use cordis_core::service::{
     PortableContract, PortableServiceError, PortableServiceFailure, PortableValueNode, ServiceName,
     ValuePacket,
@@ -8,9 +9,6 @@ use cordis_core::service::{
 use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
 use cordis_foreign::{
     ForeignPlugin, NativePortableCodecError, NativePortableContextExt, NativePortableService,
-};
-use cordis_backend_v8::{
-    V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
 };
 use serde_json::json;
 use std::convert::Infallible;

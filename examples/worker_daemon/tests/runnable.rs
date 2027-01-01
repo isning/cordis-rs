@@ -133,9 +133,15 @@ async fn interval_keeps_construction_phase_and_generation_teardown_cancels_it() 
         context: Mutex::new(Some(context_tx)),
         events: events_tx,
     };
-    plugin.prepare(()).unwrap();
+    fn prepare_plugin<P: Plugin>(
+        plugin: P,
+        config: P::Config,
+    ) -> Result<PreparedPlugin, P::PrepareError> {
+        let input = plugin.prepare(config)?;
+        Ok(PreparedPlugin::from_input(plugin, input))
+    }
     let fiber_handle = root
-        .spawn(PreparedPlugin::from_input(plugin, ()))
+        .spawn(prepare_plugin(plugin, ()).unwrap())
         .await
         .unwrap();
     let generation_ctx = context_rx.await.unwrap();

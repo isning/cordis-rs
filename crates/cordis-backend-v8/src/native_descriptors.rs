@@ -758,7 +758,9 @@ fn op_dsh_pty_validate(state: &OpState) -> Result<(), std::io::Error> {
     let path = addon
         .path()
         .ok_or_else(|| std::io::Error::other("DSH PTY ownership is unavailable"))?;
-    addon.validate(std::path::Path::new(path)).map_err(std::io::Error::other)
+    addon
+        .validate(std::path::Path::new(path))
+        .map_err(std::io::Error::other)
 }
 
 fn adopt_pty_master_in_state(state: &mut OpState, fd: i32) -> Result<u32, std::io::Error> {

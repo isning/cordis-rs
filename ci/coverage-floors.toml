@@ -1,11 +1,8 @@
-# Monotonic per-module line-coverage ratchet floors across all 172 workspace
+# Monotonic per-module line-coverage ratchet floors across all 205 workspace
 # `crates/*/src/**/*.rs` modules (merged Lane 1 + Lane 3 `cargo llvm-cov` lcov).
 #
 # Enforced by `ci/coverage-gate.sh` and protected against downward edits by
-# `ci/guard-protected-paths.sh`. Initial Wave 0 (`T00`) floors start at `0.0`
-# while `diff_line_floor_percent = 90.0` enforces >= 90% diff line coverage on
-# every non-Verus ticket diff; `T17` ratchets final per-module floors across
-# all 172 modules.
+# `ci/guard-protected-paths.sh`.
 
 schema_version = 1
 diff_line_floor_percent = 90.0
@@ -16,7 +13,9 @@ diff_line_floor_percent = 90.0
 "crates/cordis-backend-bun/src/bun_runtime/claims.rs" = 0.0
 "crates/cordis-backend-bun/src/embedded_bun.rs" = 0.0
 "crates/cordis-backend-bun/src/embedded_bun/child.rs" = 0.0
+"crates/cordis-backend-bun/src/embedded_bun/child_tests.rs" = 0.0
 "crates/cordis-backend-bun/src/embedded_bun/linked.rs" = 0.0
+"crates/cordis-backend-bun/src/embedded_bun/linked_tests.rs" = 0.0
 "crates/cordis-backend-bun/src/embedded_bun/projections.rs" = 0.0
 "crates/cordis-backend-bun/src/embedded_bun/worker.rs" = 0.0
 "crates/cordis-backend-bun/src/lib.rs" = 0.0
@@ -26,6 +25,8 @@ diff_line_floor_percent = 90.0
 "crates/cordis-backend-native/src/library_staging.rs" = 0.0
 "crates/cordis-backend-native/src/runtime_store.rs" = 0.0
 "crates/cordis-backend-native/src/stabby_executor.rs" = 0.0
+"crates/cordis-backend-native/src/stabby_executor/event_and_perm_tests.rs" = 0.0
+"crates/cordis-backend-native/src/stabby_executor/tests.rs" = 0.0
 "crates/cordis-backend-v8/src/actor.rs" = 0.0
 "crates/cordis-backend-v8/src/actor/cleanup_progress_tests.rs" = 0.0
 "crates/cordis-backend-v8/src/actor/fixture_eval.rs" = 0.0
@@ -73,6 +74,7 @@ diff_line_floor_percent = 90.0
 "crates/cordis-cli/src/cmd/new.rs" = 0.0
 "crates/cordis-cli/src/cmd/perms.rs" = 0.0
 "crates/cordis-cli/src/cmd/runtime.rs" = 0.0
+"crates/cordis-cli/src/cmd/tests.rs" = 0.0
 "crates/cordis-cli/src/main.rs" = 0.0
 "crates/cordis-cli/src/rustc_wrapper.rs" = 0.0
 "crates/cordis-cli/src/tls_audit.rs" = 0.0
@@ -80,6 +82,7 @@ diff_line_floor_percent = 90.0
 "crates/cordis-conformance/src/lib.rs" = 0.0
 "crates/cordis-core/src/capability.rs" = 0.0
 "crates/cordis-core/src/capability/call.rs" = 0.0
+"crates/cordis-core/src/capability/invariant_tests.rs" = 0.0
 "crates/cordis-core/src/capability/stream.rs" = 0.0
 "crates/cordis-core/src/capability/terminal.rs" = 0.0
 "crates/cordis-core/src/capability/tests.rs" = 0.0
@@ -96,6 +99,7 @@ diff_line_floor_percent = 90.0
 "crates/cordis-core/src/events/store.rs" = 0.0
 "crates/cordis-core/src/events/types.rs" = 0.0
 "crates/cordis-core/src/fiber/era.rs" = 0.0
+"crates/cordis-core/src/fiber/era_unwind_tests.rs" = 0.0
 "crates/cordis-core/src/fiber/inertia.rs" = 0.0
 "crates/cordis-core/src/fiber/mod.rs" = 0.0
 "crates/cordis-core/src/fiber/settle_ctx.rs" = 0.0
@@ -133,15 +137,18 @@ diff_line_floor_percent = 90.0
 "crates/cordis-dsh-host/src/dsh_web.rs" = 0.0
 "crates/cordis-dsh-host/src/lib.rs" = 0.0
 "crates/cordis-foreign/src/async_boundary.rs" = 0.0
+"crates/cordis-foreign/src/async_boundary/tests.rs" = 0.0
 "crates/cordis-foreign/src/authority.rs" = 0.0
 "crates/cordis-foreign/src/dual_lane.rs" = 0.0
 "crates/cordis-foreign/src/error_map.rs" = 0.0
 "crates/cordis-foreign/src/foreign.rs" = 0.0
+"crates/cordis-foreign/src/foreign/tests.rs" = 0.0
 "crates/cordis-foreign/src/lib.rs" = 0.0
 "crates/cordis-foreign/src/portable_native.rs" = 0.0
 "crates/cordis-foreign/src/sandbox.rs" = 0.0
 "crates/cordis-foreign/src/staged_lease.rs" = 0.0
 "crates/cordis-foreign/src/stream.rs" = 0.0
+"crates/cordis-foreign/src/stream/tests.rs" = 0.0
 "crates/cordis-js-wire/src/lib.rs" = 0.0
 "crates/cordis-js-wire/src/wire_projections.rs" = 0.0
 "crates/cordis-loader/src/backend.rs" = 0.0
@@ -162,19 +169,26 @@ diff_line_floor_percent = 90.0
 "crates/cordis-package/src/lib.rs" = 0.0
 "crates/cordis-permissions-contract/src/lib.rs" = 0.0
 "crates/cordis-permissions/src/lib.rs" = 0.0
+"crates/cordis-permissions/src/tests.rs" = 0.0
 "crates/cordis-plugin-abi/src/bytes.rs" = 0.0
+"crates/cordis-plugin-abi/src/bytes/tests.rs" = 0.0
 "crates/cordis-plugin-abi/src/core_bridge.rs" = 0.0
+"crates/cordis-plugin-abi/src/ffi_util.rs" = 0.0
 "crates/cordis-plugin-abi/src/future.rs" = 0.0
+"crates/cordis-plugin-abi/src/future/tests.rs" = 0.0
 "crates/cordis-plugin-abi/src/lib.rs" = 0.0
 "crates/cordis-plugin-abi/src/stabby_v1.rs" = 0.0
+"crates/cordis-plugin-abi/src/stabby_v1/tests.rs" = 0.0
 "crates/cordis-plugin-abi/src/v1.rs" = 0.0
 "crates/cordis-plugin-macros/src/config.rs" = 0.0
 "crates/cordis-plugin-macros/src/data.rs" = 0.0
 "crates/cordis-plugin-macros/src/lib.rs" = 0.0
 "crates/cordis-plugin-macros/src/plugin.rs" = 0.0
+"crates/cordis-plugin-macros/src/portable_value.rs" = 0.0
 "crates/cordis-plugin-macros/src/require_perm.rs" = 0.0
 "crates/cordis-plugin-macros/src/service.rs" = 0.0
 "crates/cordis-plugin-sdk/src/config.rs" = 0.0
+"crates/cordis-plugin-sdk/src/context/caller_tls.rs" = 0.0
 "crates/cordis-plugin-sdk/src/context/handles.rs" = 0.0
 "crates/cordis-plugin-sdk/src/context/mod.rs" = 0.0
 "crates/cordis-plugin-sdk/src/context/native_abi.rs" = 0.0
@@ -188,8 +202,12 @@ diff_line_floor_percent = 90.0
 "crates/cordis-plugin-sdk/src/lib.rs" = 0.0
 "crates/cordis-plugin-sdk/src/permissions.rs" = 0.0
 "crates/cordis-plugin-sdk/src/portable_codec.rs" = 0.0
+"crates/cordis-plugin-sdk/src/portable_value.rs" = 0.0
 "crates/cordis-plugin-sdk/src/stream.rs" = 0.0
+"crates/cordis-plugin-sdk/src/stream/tests.rs" = 0.0
+"crates/cordis-plugin-sdk/src/tests.rs" = 0.0
 "crates/cordis-plugin-sdk/src/wasm_host.rs" = 0.0
+"crates/cordis-plugin-sdk/src/wasm_host/tests.rs" = 0.0
 "crates/cordis-plugin-sdk/src/wit_guest.rs" = 0.0
 "crates/cordis-timer/src/lib.rs" = 0.0
 "crates/cordis-timer/src/shapes.rs" = 0.0

@@ -17,8 +17,6 @@ use std::time::{Duration, Instant};
 
 use sha2::Digest as _;
 
-use cordis_foreign::async_boundary::InlineStack;
-use cordis_foreign::{AsyncSlotMutex, AsyncSlotMutexGuard};
 use cordis_bundle::WasmBundleExtension;
 use cordis_bundle::safe_fs::{self, OwnershipPolicy};
 use cordis_core::event::{
@@ -30,6 +28,8 @@ use cordis_core::service::{
     MultiLaneServicePublication, PortableContract, PortableServiceFailure, ServiceName,
 };
 use cordis_core::{InjectSpec, Plugin, PreparedChange, PreparedPlugin};
+use cordis_foreign::async_boundary::InlineStack;
+use cordis_foreign::{AsyncSlotMutex, AsyncSlotMutexGuard};
 use cordis_permissions::{ContainerDirs, PluginAuthority, validate_identifier_256};
 use cordis_plugin_abi::c_abi_v1::{
     LISTENER_FLAG_GLOBAL, LISTENER_FLAG_ONCE, LISTENER_FLAG_PREPEND, STATUS_INTERNAL,
@@ -53,6 +53,11 @@ use wasmtime::{
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use crate::core_host_op::dispatch_c_abi_host_op_async;
+use crate::wasi_permissions::{
+    DescriptorPermissionError, check_domain_authority_capability,
+    check_scoped_authority_capability, current_host_caller_authority, default_restricted_authority,
+    validate_descriptor_permissions_json, with_host_caller_authority,
+};
 use cordis_foreign::dual_lane::{
     CodecCacheTarget, CodecId, CodecRequest, CodecResponse, CodecSet, ExecutorCleanupError,
     MAX_HOST_HANDLES_PER_PLUGIN, MAX_PORTABLE_PAYLOAD_BYTES, PortableCodecCache,
@@ -67,13 +72,10 @@ use cordis_foreign::error_map::{
 use cordis_foreign::foreign::{
     ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
 };
-use cordis_foreign::sandbox::{CallLatencyGuard, ExecutorMetrics, WasmAllocationMode, WasmResourceLimits};
-use cordis_foreign::stream::{CordisStreamLimits, HostStreamRegistry};
-use crate::wasi_permissions::{
-    DescriptorPermissionError, check_domain_authority_capability,
-    check_scoped_authority_capability, current_host_caller_authority, default_restricted_authority,
-    validate_descriptor_permissions_json, with_host_caller_authority,
+use cordis_foreign::sandbox::{
+    CallLatencyGuard, ExecutorMetrics, WasmAllocationMode, WasmResourceLimits,
 };
+use cordis_foreign::stream::{CordisStreamLimits, HostStreamRegistry};
 
 use cordis_wit_bindings as wit_bindings;
 
@@ -6795,7 +6797,10 @@ mod cwasm_cache_dir_tests {
         fn prepare(&self, (): ()) -> Result<(), Self::Error> {
             Ok(())
         }
-        fn instantiate(&self, (): ()) -> cordis_foreign::ExecutorFuture<'_, Result<CapInst, Self::Error>> {
+        fn instantiate(
+            &self,
+            (): (),
+        ) -> cordis_foreign::ExecutorFuture<'_, Result<CapInst, Self::Error>> {
             let s = Arc::clone(&self.0);
             Box::pin(async move { Ok(CapInst(s)) })
         }

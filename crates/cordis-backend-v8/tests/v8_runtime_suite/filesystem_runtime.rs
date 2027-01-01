@@ -3,11 +3,11 @@ use crate::harness::{self, cordis_test};
 use crate::runtime_packages;
 use runtime_packages::PackageFixture;
 
-use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
-use cordis_foreign::ForeignPlugin;
 use cordis_backend_v8::{
     V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8EnvironmentProfile, V8GuestConfig,
 };
+use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
+use cordis_foreign::ForeignPlugin;
 use std::{
     fs,
     ops::Deref,
@@ -89,8 +89,7 @@ async fn activate(
     let executor = Arc::new(
         V8ActorExecutor::start_compatibility_domain(
             domain.clone(),
-            cordis_backend_v8::V8CompatibilityDomainOptions::default()
-                .with_environment(profile),
+            cordis_backend_v8::V8CompatibilityDomainOptions::default().with_environment(profile),
         )
         .unwrap(),
     );

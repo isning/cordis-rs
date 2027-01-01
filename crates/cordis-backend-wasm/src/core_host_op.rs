@@ -8,19 +8,18 @@ use cordis_foreign::dual_lane::{
     CodecId, CodecSet, MAX_EVENT_PAYLOAD_BYTES, bind_codec_service, decode_cbor_bounded,
     default_portable_contract,
 };
-use cordis_foreign::error_map::{
-    map_codec_service_error, map_foreign_wire_dispatch_error,
-};
+use cordis_foreign::error_map::{map_codec_service_error, map_foreign_wire_dispatch_error};
 use cordis_foreign::foreign::ForeignContext;
 use cordis_permissions::validate_identifier_256;
 use cordis_plugin_abi::c_abi_v1::{
     OP_CALL_SERVICE, OP_EMIT_EVENT, OP_LOG, OP_PROVIDE_SERVICE, STATUS_CODEC_UNSUPPORTED,
-    STATUS_INTERNAL, STATUS_INVALID_ARG,
-    STATUS_QUOTA_EXCEEDED, STATUS_UNAVAILABLE,
+    STATUS_INTERNAL, STATUS_INVALID_ARG, STATUS_QUOTA_EXCEEDED, STATUS_UNAVAILABLE,
 };
 use serde::Deserialize;
 
-fn decode_json_bounded<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
+fn decode_json_bounded<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+) -> Result<T, serde_json::Error> {
     serde_json::from_slice(bytes)
 }
 
@@ -52,13 +51,9 @@ struct ProvideServiceReq {
     codecs: Option<Vec<String>>,
 }
 
-
-
 fn default_c_abi_method() -> String {
     "call".to_owned()
 }
-
-
 
 /// Parse codec names from a `c_abi_v1` JSON descriptor, failing closed on any
 /// unknown codec name or non-polyglot (`rkyv` / `postcard`) codec.

@@ -23,10 +23,10 @@ use wasmtime_wasi::sockets::SocketAddrUse;
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder};
 
 pub use cordis_foreign::authority::{
-    DescriptorPermissionError, HostCallerGuard, ScopedHostCallerFuture,
-    check_domain_authority_capability, check_scoped_authority_capability,
+    DescriptorPermissionError, HostCallerGuard, MAX_DESCRIPTOR_PERMISSIONS_JSON_BYTES,
+    ScopedHostCallerFuture, check_domain_authority_capability, check_scoped_authority_capability,
     current_host_caller_authority, default_restricted_authority, enter_host_caller_authority,
-    MAX_DESCRIPTOR_PERMISSIONS_JSON_BYTES, validate_descriptor_permissions_json, with_host_caller_authority,
+    validate_descriptor_permissions_json, with_host_caller_authority,
 };
 
 /// Builds a permission-confined WASI context for a plugin.

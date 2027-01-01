@@ -92,6 +92,7 @@ impl Service for Traffic {
 
 struct Limiter {
     limit: u32,
+    calls: std::sync::atomic::AtomicU32,
 }
 impl Service for Limiter {
     const NAME: &'static str = "gateway/limiter";
@@ -295,9 +296,15 @@ impl Plugin for RateLimitPlugin {
             return Err(DemoError("rpm must be nonzero".into()));
         }
         let publication = ctx
-            .provide(Arc::new(Limiter { limit: 1 }))
+            .provide(Arc::new(Limiter {
+                limit: 1,
+                calls: std::sync::atomic::AtomicU32::new(0),
+            }))
             .map_err(DemoError::from_display)?;
-        let limiter = Arc::new(Limiter { limit: input.rpm });
+        let limiter = Arc::new(Limiter {
+            limit: input.rpm,
+            calls: std::sync::atomic::AtomicU32::new(0),
+        });
         publication
             .set(limiter.clone())
             .map_err(DemoError::from_display)?;
@@ -307,7 +314,10 @@ impl Plugin for RateLimitPlugin {
                 around::<Gate, _>(move |_ctx: Context, req: Request, next: Next<Gate>| {
                     let limiter = limiter.clone();
                     async move {
-                        if limiter.limit == 0 {
+                        let used = limiter
+                            .calls
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if used >= limiter.limit {
                             return Ok(Response::new(429, "limited"));
                         }
                         next.call(req).await
@@ -379,12 +389,12 @@ fn build_plan() -> Result<(cordis_loader::LoadPlan, PlanIds), BoxError> {
     let mut rate = None;
     let mut deadline = None;
     for entry in entries {
-        let name = entry.name.clone().unwrap_or_default();
+        let name = entry.name.clone();
         let id = builder.add_plugin(None, entry)?;
-        match name.as_str() {
-            "auth" => auth = Some(id.clone()),
-            "ratelimit" => rate = Some(id.clone()),
-            "deadline" => deadline = Some(id.clone()),
+        match name.as_deref() {
+            Some("auth") => auth = Some(id.clone()),
+            Some("ratelimit") => rate = Some(id.clone()),
+            Some("deadline") => deadline = Some(id.clone()),
             _ => {}
         }
     }
@@ -524,6 +534,34 @@ async fn main() -> Result<(), BoxError> {
     .await?;
     assert_eq!(denied.status, 401);
     println!("  typed update veto: auth unchanged");
+
+    section("ratelimit: explicit quota rejection");
+    rate.update(PreparedChange::from_input::<RateLimitPlugin>(RateInput {
+        rpm: 1,
+    }))
+    .await?;
+    let within_quota = request(
+        &gateway,
+        routing.clone(),
+        Request {
+            path: traffic.requests[0].path.clone(),
+            token: traffic.requests[0].token.clone(),
+        },
+    )
+    .await?;
+    assert_eq!(within_quota.status, 200);
+    let over_quota = request(
+        &gateway,
+        routing.clone(),
+        Request {
+            path: traffic.requests[0].path.clone(),
+            token: traffic.requests[0].token.clone(),
+        },
+    )
+    .await?;
+    assert_eq!(over_quota.status, 429);
+    assert_eq!(over_quota.body, "limited");
+    println!("  quota rejected: 429 limited");
 
     section("typed update: postcommit failure boundary");
     match rate

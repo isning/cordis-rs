@@ -1,11 +1,11 @@
 //! Callable, class and Symbol Services preserve their exact V8 identities.
 
 use crate::harness::{self, cordis_test};
-use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
-use cordis_foreign::ForeignPlugin;
 use cordis_backend_v8::{
     V8ActorExecutor, V8ActorPhase, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
 };
+use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
+use cordis_foreign::ForeignPlugin;
 use serde_json::Value;
 use std::sync::Arc;
 

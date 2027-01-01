@@ -14,6 +14,7 @@ enum BunCapabilityHandleProjection {
     Ok { handle: u32 },
     Error { error: PortableErrorProjection },
 }
+use crate::embedded_bun::{Domain, WorkerExecutor, WorkerProjections};
 use cordis_core::__internal::{
     PortableCapabilityCleanup, PortableCapabilityEndpoint, PortableCapabilityError,
     PortableCapabilityFuture, PortableCapabilityOwned, PortableCapabilityRef,
@@ -27,7 +28,6 @@ use cordis_core::event::{
     QueryOutcome, Routing,
 };
 use cordis_core::service::PortableFailureStatus;
-use crate::embedded_bun::{Domain, WorkerExecutor, WorkerProjections};
 use cordis_foreign::{
     ForeignEventRegistrationError, ForeignPortableWaterfallProgress, ForeignPortableWaterfallTail,
     PortableEventDispatchError, PortableWaterfallSuspensionError,
@@ -2399,7 +2399,9 @@ pub unsafe extern "C" fn issue_capability(
                         return std::ptr::null_mut();
                     };
                     portable.insert_capability_owner(handle.get(), instance_id.get(), owned);
-                    portable_json(BunCapabilityHandleProjection::Ok { handle: handle.get() })
+                    portable_json(BunCapabilityHandleProjection::Ok {
+                        handle: handle.get(),
+                    })
                 }
                 Err(error) => portable_json(BunCapabilityHandleProjection::Error {
                     error: error.into(),
@@ -2553,7 +2555,9 @@ pub extern "C" fn borrow_capability(instance: i32, owned: u32) -> *mut c_char {
                         instance_id.get(),
                         Arc::new(reference),
                     );
-                    BunCapabilityHandleProjection::Ok { handle: handle.get() }
+                    BunCapabilityHandleProjection::Ok {
+                        handle: handle.get(),
+                    }
                 }
                 Err(error) => BunCapabilityHandleProjection::Error {
                     error: error.into(),
@@ -3540,7 +3544,7 @@ pub mod bun_ffi_boundary {
         start_portable_waterfall, take_portable_provider_call, take_portable_reply, update_managed,
     };
 
-    /// Snapshot of all portable consumer tables inside [`ManagedBridge`].
+    /// Snapshot of all portable consumer tables inside `ManagedBridge`.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct BunPortableTableCounts {
         pub references: usize,
@@ -3578,7 +3582,7 @@ pub mod bun_ffi_boundary {
         }
     }
 
-    /// Arms a one-shot double-panicking payload inside the next [`bun_ffi_guard`]
+    /// Arms a one-shot double-panicking payload inside the next `bun_ffi_guard`
     /// invocation on the current thread, incrementing `counter` on both the
     /// primary panic and the secondary `Drop` panic.
     pub fn arm_double_panic_once(counter: &'static AtomicUsize) {
@@ -3597,7 +3601,7 @@ pub mod bun_ffi_boundary {
     }
 
     /// Pure-Rust harness registering a real `RuntimeSlot` in `RUNTIMES` backed
-    /// by live [`WorkerProjections`] and [`ManagedBridge`] instances.
+    /// by live [`WorkerProjections`] and `ManagedBridge` instances.
     pub struct BunFfiTestHarness {
         registration: RuntimeRegistration,
         projections: Arc<WorkerProjections>,

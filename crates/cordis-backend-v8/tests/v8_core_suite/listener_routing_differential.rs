@@ -1,9 +1,9 @@
 //! Official listener registration and routing behavior through core EventStore.
 
 use crate::harness::{self, cordis_test};
+use cordis_backend_v8::{V8ActorExecutor, V8ActorPhase, V8ActorTerminal, V8GuestConfig};
 use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
 use cordis_foreign::ForeignPlugin;
-use cordis_backend_v8::{V8ActorExecutor, V8ActorPhase, V8ActorTerminal, V8GuestConfig};
 use serde_json::Value;
 use std::sync::Arc;
 

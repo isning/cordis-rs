@@ -385,6 +385,26 @@ int main(void) {{
     )
 }
 
+#[cfg(all(windows, target_env = "msvc"))]
+fn find_msvc_cl_tool() -> Option<(String, Vec<(std::ffi::OsString, std::ffi::OsString)>)> {
+    let target = if cfg!(target_arch = "aarch64") {
+        "aarch64-pc-windows-msvc"
+    } else if cfg!(target_arch = "x86") {
+        "i686-pc-windows-msvc"
+    } else {
+        "x86_64-pc-windows-msvc"
+    };
+    if let Some(tool) = cc::windows_registry::find_tool(target, "cl.exe") {
+        let path = tool.path().to_string_lossy().into_owned();
+        let envs = tool.env().to_vec();
+        return Some((path, envs));
+    }
+    if Command::new("cl.exe").output().is_ok() {
+        return Some(("cl.exe".to_owned(), Vec::new()));
+    }
+    None
+}
+
 fn find_c_compiler() -> Option<String> {
     if let Ok(cc) = std::env::var("CC") {
         let cc = cc.trim();
@@ -392,18 +412,19 @@ fn find_c_compiler() -> Option<String> {
             return Some(cc.to_owned());
         }
     }
-    if cfg!(target_env = "msvc") {
-        if Command::new("cl.exe").output().is_ok() {
-            return Some("cl.exe".to_owned());
-        }
-        return None;
+    #[cfg(all(windows, target_env = "msvc"))]
+    {
+        return find_msvc_cl_tool().map(|(path, _)| path);
     }
-    for candidate in ["clang", "cc", "gcc"] {
-        if Command::new(candidate).arg("--version").output().is_ok() {
-            return Some(candidate.to_owned());
+    #[cfg(not(all(windows, target_env = "msvc")))]
+    {
+        for candidate in ["clang", "cc", "gcc"] {
+            if Command::new(candidate).arg("--version").output().is_ok() {
+                return Some(candidate.to_owned());
+            }
         }
+        None
     }
-    None
 }
 
 fn find_cpp_compiler() -> Option<String> {
@@ -413,18 +434,19 @@ fn find_cpp_compiler() -> Option<String> {
             return Some(cxx.to_owned());
         }
     }
-    if cfg!(target_env = "msvc") {
-        if Command::new("cl.exe").output().is_ok() {
-            return Some("cl.exe".to_owned());
-        }
-        return None;
+    #[cfg(all(windows, target_env = "msvc"))]
+    {
+        return find_msvc_cl_tool().map(|(path, _)| path);
     }
-    for candidate in ["clang++", "g++", "c++"] {
-        if Command::new(candidate).arg("--version").output().is_ok() {
-            return Some(candidate.to_owned());
+    #[cfg(not(all(windows, target_env = "msvc")))]
+    {
+        for candidate in ["clang++", "g++", "c++"] {
+            if Command::new(candidate).arg("--version").output().is_ok() {
+                return Some(candidate.to_owned());
+            }
         }
+        None
     }
-    None
 }
 
 fn is_msvc_cl_compiler(compiler: &str) -> bool {
@@ -443,6 +465,14 @@ fn compile_source(
     bin_path: &Path,
 ) {
     let mut cmd = Command::new(compiler);
+    #[cfg(all(windows, target_env = "msvc"))]
+    if is_msvc_cl_compiler(compiler)
+        && let Some((_, envs)) = find_msvc_cl_tool()
+    {
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+    }
     if is_msvc_cl_compiler(compiler) {
         let obj_path = bin_path.with_extension("obj");
         if let Some(work_dir) = bin_path.parent() {

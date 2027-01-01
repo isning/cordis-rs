@@ -267,7 +267,7 @@ impl Drop for CoreStreamAnchor {
 }
 
 impl CoreStreamAnchor {
-        pub fn open_on_core_context(
+    pub fn open_on_core_context(
         ctx: &cordis_core::Context,
         initial_credit: usize,
         on_close: Box<dyn FnOnce() + Send + Sync>,
@@ -280,7 +280,7 @@ impl CoreStreamAnchor {
         Self::open_on_foreign_context(&fctx, initial_credit, on_close)
     }
 
-        pub fn open_generation_effect(
+    pub fn open_generation_effect(
         ctx: &ForeignContext,
         on_close: Box<dyn FnOnce() + Send + Sync>,
     ) -> Result<Self, CordisStreamError> {
@@ -1222,10 +1222,7 @@ mod host_stream_registry {
             Ok(())
         }
 
-        pub fn tx_max_frame_bytes(
-            &self,
-            tx_handle: u64,
-        ) -> Result<usize, CordisStreamError> {
+        pub fn tx_max_frame_bytes(&self, tx_handle: u64) -> Result<usize, CordisStreamError> {
             self.tx_table
                 .lock()
                 .get(&tx_handle)

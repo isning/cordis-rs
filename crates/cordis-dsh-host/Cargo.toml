@@ -47,6 +47,9 @@ tokio = { workspace = true, features = ["time"] }
 deno_napi = { version = "=0.191.0", optional = true }
 deno_v8 = { version = "=0.5.0", features = ["v8"], optional = true }
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "cordis-rs-node-host"
 path = "src/bin/cordis-rs-node-host.rs"
@@ -61,5 +64,3 @@ name = "dsh_host_suite"
 path = "tests/dsh_host_suite/main.rs"
 required-features = ["v8"]
 
-[lints]
-workspace = true

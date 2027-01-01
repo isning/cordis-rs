@@ -14,10 +14,10 @@ use super::{
 };
 #[cfg(not(miri))]
 use crate::test_harness::{self as harness, cordis_test};
+use crate::{ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor};
 use cordis_plugin_abi::bytes::AbiBytes;
 use cordis_plugin_abi::v1::{MAX_STREAM_CREDIT, WireCodec};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use crate::{ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor};
 
 // =========================================================================
 // 1. Runner & Rig

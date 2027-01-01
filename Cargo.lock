@@ -1366,7 +1366,6 @@ dependencies = [
  "cordis-permissions-contract",
  "futures",
  "parking_lot",
- "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -1417,6 +1416,7 @@ dependencies = [
 name = "cordis-plugin-abi"
 version = "0.6.1"
 dependencies = [
+ "cc",
  "cordis-core",
  "cordis-permissions-contract",
  "cordis-plugin-abi",

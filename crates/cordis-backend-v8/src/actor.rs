@@ -112,7 +112,10 @@ impl std::fmt::Debug for V8CompatibilityDomainOptions {
         f.debug_struct("V8CompatibilityDomainOptions")
             .field("environment", &self.environment)
             .field("host_modules", &self.host_modules)
-            .field("drive_event_loop_while_idle", &self.drive_event_loop_while_idle)
+            .field(
+                "drive_event_loop_while_idle",
+                &self.drive_event_loop_while_idle,
+            )
             .field(
                 "has_module_load_observer",
                 &self.module_load_observer.is_some(),
@@ -3083,8 +3086,9 @@ fn activate_instance(
     instance: u64,
     definition: &V8PreparedDefinition,
     reply: &mut oneshot::Sender<Result<(), V8ActorError>>,
-    #[cfg(feature = "node-compat")]
-    package_resolver: Option<&crate::v8_host::node_host::PackageResolver>,
+    #[cfg(feature = "node-compat")] package_resolver: Option<
+        &crate::v8_host::node_host::PackageResolver,
+    >,
 ) -> Option<Result<crate::v8_host::FixtureEvaluation, V8ActorError>> {
     let activate_err = |error: anyhow::Error| V8ActorError::Guest {
         phase: "activate",

@@ -50,10 +50,7 @@ pub(super) fn actor_main(bootstrap: ActorBootstrap) {
         dsh_pty_addon,
         sandbox,
     } = bootstrap;
-    let runtime = match tokio_rt::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match tokio_rt::Builder::new_current_thread().enable_all().build() {
         Ok(runtime) => ActorRuntime::new(runtime),
         Err(error) => {
             let _ = ready.send(Err(V8ActorError::Startup(error.to_string())));
@@ -708,13 +705,8 @@ pub(super) fn actor_main(bootstrap: ActorBootstrap) {
                     )
                 };
                 #[cfg(not(feature = "node-compat"))]
-                let result = activate_instance(
-                        &runtime,
-                        &mut isolate,
-                        instance,
-                        definition,
-                        &mut reply,
-                    );
+                let result =
+                    activate_instance(&runtime, &mut isolate, instance, definition, &mut reply);
                 remove_host_diagnostic_correlation(&mut isolate);
                 let diagnostics = take_host_diagnostics(&mut isolate);
                 snapshot.lock().host_diagnostics.extend(diagnostics);

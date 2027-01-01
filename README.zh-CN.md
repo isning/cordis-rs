@@ -90,7 +90,15 @@ compatible evolution 规则、enum openness 以及 auto trait 与 operation futu
 | `cordis-rs` | 应用 facade，继续提供 `use cordis::...` |
 | `cordis-core` | canonical runtime contract |
 | `cordis-timer` | generation-owned sleep / interval / timeout |
-| `cordis-loader` | immutable load plans 与 typed target resolution |
+| `cordis-permissions-contract` | 零 VM 权限契约、调用方上下文与 SHA-256 摘要原语 |
+| `cordis-permissions` | 权限策略编译与 lockfile 校验 |
+| `cordis-bundle` | 多目标 `.cordis` 制品包与受限文件系统暂存 |
+| `cordis-package` | JavaScript 包清单与 ESM 依赖图准备 |
+| `cordis-plugin-abi` | 稳定 FFI、C-ABI v1 与跨边界传输契约 |
+| `cordis-plugin-macros` | 插件配置、服务与封闭 `PortableValue` 过程宏 |
+| `cordis-plugin-sdk` | 零 VM Rust 插件 SDK（支持 Static、Stabby 与 `wasm32` WIT） |
+| `cordis-foreign` | 跨语言执行边界、双通道编解码与能力桥接 |
+| `cordis-loader` | 声明式加载计划、零 VM `RuntimeBackend` 抽象与热重载编排 |
 
 ## License
 

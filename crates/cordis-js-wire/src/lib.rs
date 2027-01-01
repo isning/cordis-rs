@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use cordis_core::__internal::{PortableCapabilityError, PortableCapabilitySnapshot};
 use cordis_core::event::{DispatchError, InvocationFailureKind, PortableEventContract};
 use cordis_core::service::{
-    PortableContract, PortableFailureReceipt, PortableServiceError,
-    PortableValueNode, ServiceName, ValuePacket,
+    PortableContract, PortableFailureReceipt, PortableServiceError, PortableValueNode, ServiceName,
+    ValuePacket,
 };
 use cordis_foreign::{PortableEventDispatchError, PortableWaterfallSuspensionError};
 use serde::{Deserialize, Serialize};

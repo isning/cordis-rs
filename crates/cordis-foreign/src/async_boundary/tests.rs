@@ -2,9 +2,9 @@ use super::*;
 use crate::foreign::{ExecutorFuture, ForeignInstance, ForeignPlugin, PluginExecutor};
 #[cfg(not(miri))]
 use crate::test_harness::{self as harness, cordis_test};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use cordis_core::{Context, FiberHandle, Plugin, PreparedPlugin};
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // =========================================================================
 // 1. Runner & Rig

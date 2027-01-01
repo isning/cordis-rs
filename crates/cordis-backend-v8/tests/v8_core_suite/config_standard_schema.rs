@@ -1,12 +1,12 @@
 //! Official Config and Standard Schema behavior crosses the real Prepared target seam.
 
 use crate::harness::{self, cordis_test};
-use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
-use cordis_foreign::ForeignPlugin;
 use cordis_backend_v8::{
     V8ActorError, V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8ComponentShape,
     V8ConfigScenario, V8GuestConfig,
 };
+use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
+use cordis_foreign::ForeignPlugin;
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -36,10 +36,7 @@ fn prepare_result(
     plugin: &ForeignPlugin<V8ActorExecutor>,
     shape: V8ComponentShape,
     scenario: V8ConfigScenario,
-) -> Result<
-    <ForeignPlugin<V8ActorExecutor> as Plugin>::Input,
-    cordis_backend_v8::V8ActorError,
-> {
+) -> Result<<ForeignPlugin<V8ActorExecutor> as Plugin>::Input, cordis_backend_v8::V8ActorError> {
     Plugin::prepare(
         plugin,
         V8GuestConfig::config_standard_schema(domain(), shape, scenario),

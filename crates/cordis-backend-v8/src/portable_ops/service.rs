@@ -111,7 +111,8 @@ pub(crate) async fn op_context_portable_invoke(
     };
     match result {
         Ok(response) => Ok(PortableInvokeProjection::Ok {
-            packet: PortablePacketProjection::try_from(response).map_err(crate::v8_host::wire_err)?,
+            packet: PortablePacketProjection::try_from(response)
+                .map_err(crate::v8_host::wire_err)?,
         }),
         Err(error) => {
             let receipt = match &error {
@@ -337,7 +338,8 @@ pub(crate) async fn op_context_portable_invoke_call(
 
     match reference.invoke_call(envelope).await {
         Ok(response) => Ok(PortableCallProjection::Ok {
-            packet: PortablePacketProjection::try_from(response).map_err(crate::v8_host::wire_err)?,
+            packet: PortablePacketProjection::try_from(response)
+                .map_err(crate::v8_host::wire_err)?,
         }),
         Err(failure) => {
             let (error, recovery) = failure.into_recovery();
@@ -538,7 +540,9 @@ pub(crate) fn op_context_portable_provider_finish(
         return Ok(());
     }
     let outcome = match outcome {
-        PortableProviderOutcomeProjection::Ok { packet } => Ok(ValuePacket::try_from(packet).map_err(crate::v8_host::wire_err)?),
+        PortableProviderOutcomeProjection::Ok { packet } => {
+            Ok(ValuePacket::try_from(packet).map_err(crate::v8_host::wire_err)?)
+        }
         PortableProviderOutcomeProjection::Error {
             code,
             message,
@@ -546,7 +550,9 @@ pub(crate) fn op_context_portable_provider_finish(
         } => Err(PortableServiceFailure {
             code,
             message,
-            receipt: receipt.map(|v| TryInto::try_into(v).map_err(crate::v8_host::wire_err)).transpose()?,
+            receipt: receipt
+                .map(|v| TryInto::try_into(v).map_err(crate::v8_host::wire_err))
+                .transpose()?,
             status: None,
         }),
     };

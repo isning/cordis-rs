@@ -146,18 +146,17 @@ pub use async_boundary::{
 pub use authority::{
     DescriptorPermissionError, HostCallerGuard, ScopedHostCallerFuture,
     check_domain_authority_capability, check_scoped_authority_capability,
-    current_host_caller_authority, default_restricted_authority,
-    enter_host_caller_authority, validate_descriptor_permissions_json,
-    with_host_caller_authority,
+    current_host_caller_authority, default_restricted_authority, enter_host_caller_authority,
+    validate_descriptor_permissions_json, with_host_caller_authority,
 };
 
 pub use dual_lane::{
     BoundCodecService, CodecCacheTarget, CodecId, CodecNegotiationError, CodecRequest,
-    CodecResponse, CodecServiceError, CodecSet, ExecutorCleanupError,
-    MAX_EVENT_PAYLOAD_BYTES, MAX_HOST_HANDLES_PER_PLUGIN, MAX_PORTABLE_PAYLOAD_BYTES,
-    MultiLanePublicationGuard, NativeAbiContract, NativeAbiError, NativeAbiPublication,
-    NativeAbiRef, NativeAbiTable, PortableCodecCache, bind_codec_service,
-    default_portable_contract, listener_options_from_flags, provide_codec_service,
+    CodecResponse, CodecServiceError, CodecSet, ExecutorCleanupError, MAX_EVENT_PAYLOAD_BYTES,
+    MAX_HOST_HANDLES_PER_PLUGIN, MAX_PORTABLE_PAYLOAD_BYTES, MultiLanePublicationGuard,
+    NativeAbiContract, NativeAbiError, NativeAbiPublication, NativeAbiRef, NativeAbiTable,
+    PortableCodecCache, bind_codec_service, default_portable_contract, listener_options_from_flags,
+    provide_codec_service,
 };
 
 pub use foreign::{

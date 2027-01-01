@@ -1,14 +1,14 @@
 //! Multiple ordinary Cordis Fibers lease one real V8 Compatibility Domain.
 
 use crate::harness::{self, cordis_test};
-use cordis_core::event::observer_sync;
-use cordis_core::observation::{ResidencyChange, RuntimeObservation};
-use cordis_core::{Context, Plugin, PreparedPlugin};
-use cordis_foreign::{ForeignPlugin, PluginExecutor};
 use cordis_backend_v8::{
     V8ActorError, V8ActorExecutor, V8ActorPhase, V8ActorTerminal, V8CompatibilityDomainId,
     V8GuestConfig,
 };
+use cordis_core::event::observer_sync;
+use cordis_core::observation::{ResidencyChange, RuntimeObservation};
+use cordis_core::{Context, Plugin, PreparedPlugin};
+use cordis_foreign::{ForeignPlugin, PluginExecutor};
 use serde_json::Value;
 use std::convert::Infallible;
 use std::sync::Arc;

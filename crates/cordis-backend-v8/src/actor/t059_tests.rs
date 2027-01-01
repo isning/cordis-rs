@@ -1,5 +1,5 @@
-use crate::test_harness as harness;
 use super::*;
+use crate::test_harness as harness;
 use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
 use cordis_foreign::ForeignPlugin;
 use serde_json::json;

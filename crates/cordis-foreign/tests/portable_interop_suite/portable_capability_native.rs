@@ -80,9 +80,7 @@ impl NativePortableService for CapabilityCarrier {
         )
         .unwrap()
     }
-    fn encode_request(
-        value: u64,
-    ) -> Result<ValuePacket, cordis_foreign::NativePortableCodecError> {
+    fn encode_request(value: u64) -> Result<ValuePacket, cordis_foreign::NativePortableCodecError> {
         Ok(packet(value))
     }
     fn decode_request(
@@ -134,9 +132,7 @@ impl NativePortableService for GeneratedStreamCarrier {
         )
         .unwrap()
     }
-    fn encode_request(
-        value: u64,
-    ) -> Result<ValuePacket, cordis_foreign::NativePortableCodecError> {
+    fn encode_request(value: u64) -> Result<ValuePacket, cordis_foreign::NativePortableCodecError> {
         CapabilityCarrier::encode_request(value)
     }
     fn decode_request(

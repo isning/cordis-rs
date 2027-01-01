@@ -100,7 +100,9 @@ impl<T: Copy, const N: usize> InlineStack<T, N> {
     /// Counts occurrences matching `predicate`.
     /// Return `true` when the stack contains zero elements.
     #[must_use]
-    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 
     /// Count elements matching `predicate`.
     pub fn count_matching(&self, mut predicate: impl FnMut(&T) -> bool) -> usize {

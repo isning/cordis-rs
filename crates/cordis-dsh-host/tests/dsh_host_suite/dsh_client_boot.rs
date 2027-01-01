@@ -4,11 +4,11 @@ use crate::harness::{self, cordis_test};
 use std::{collections::BTreeSet, path::PathBuf, process::Command, sync::Arc};
 
 use cordis_core::{Context, FiberHandle, Plugin, PreparedPlugin};
-use cordis_foreign::ForeignPlugin;
 use cordis_dsh_host::{
     DshWebComposition, V8ActorError, V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId,
     V8CompatibilityDomainOptions, V8EnvironmentProfile, V8GuestConfig, V8LoaderCatalogEntry,
 };
+use cordis_foreign::ForeignPlugin;
 use futures::future::join_all;
 
 const INVENTORY: &[u8] =

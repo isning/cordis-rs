@@ -7,9 +7,8 @@
 use cordis_core::__internal::PortableCapabilityError;
 use cordis_core::event::DispatchError;
 use cordis_core::service::{
-    PortableFailureReceipt, PortableServiceEndpoint, PortableServiceError,
-    PortableServiceFailure, PortableServiceFuture, PortableServiceRef,
-    ServiceName, ValuePacket,
+    PortableFailureReceipt, PortableServiceEndpoint, PortableServiceError, PortableServiceFailure,
+    PortableServiceFuture, PortableServiceRef, ServiceName, ValuePacket,
 };
 use cordis_foreign::{PortableEventDispatchError, PortableWaterfallSuspensionError};
 use cordis_js_wire::*;
@@ -70,10 +69,7 @@ impl RuntimeBackend for V8Backend {
             let Some(path) = req.display_path else {
                 return Err(BackendLoadError::InvalidArtifact {
                     backend: self.backend_id(),
-                    detail: format!(
-                        "missing display path for JS plugin `{}`",
-                        req.logical_key
-                    ),
+                    detail: format!("missing display path for JS plugin `{}`", req.logical_key),
                 });
             };
             if let Some((target, abi)) = req.target_abi
@@ -159,10 +155,10 @@ pub(crate) mod test_harness {
         GLOBALS_WARMED.get_or_init(|| {
             let rt = super::raw_test_harness::aux_current_thread_runtime!();
             rt.block_on(async {
-        {
-            let exec = crate::V8ActorExecutor::start().expect("start warmup V8 actor");
-            exec.shutdown().await.expect("shutdown warmup V8 actor");
-        }
+                {
+                    let exec = crate::V8ActorExecutor::start().expect("start warmup V8 actor");
+                    exec.shutdown().await.expect("shutdown warmup V8 actor");
+                }
             });
         });
     }

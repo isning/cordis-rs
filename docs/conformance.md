@@ -119,10 +119,10 @@ available through rustup, or set `CORDIS_D14_RUST_1_97_0_BIN` to the directory c
 | Phase | Exact command | Success evidence |
 | --- | --- | --- |
 | Coordinates | `node scripts/verify-d14-conformance.mjs coordinates` | `D14_COORDINATES` records the tree, compiler, pinned Cordis semantic profile, JS environment, Wasmtime engine and WIT ABI. |
-| Native MSRV | `node scripts/verify-d14-conformance.mjs native-msrv` | Rust and Cargo 1.97.0 plus exit zero from locked all-target Cargo check for the four release crates, package parser and executor with `experimental-foreign`. |
-| Prototype compiler floor | `node scripts/verify-d14-conformance.mjs prototype-msrv` | Rust and Cargo 1.97.0 plus exit zero from `cargo check --locked --workspace --all-targets --features cordis-js-exact-prototype/dsh-host`. |
+| Native MSRV | `node scripts/verify-d14-conformance.mjs native-msrv` | Rust and Cargo 1.97.0 plus exit zero from locked all-target Cargo check for the twelve release crates plus `cordis-backend-native` and `cordis-backend-wasm`. |
+| Prototype compiler floor | `node scripts/verify-d14-conformance.mjs prototype-msrv` | Rust and Cargo 1.97.0 plus exit zero from `cargo check --locked --workspace --all-targets` with unified Lane 1 host features. |
 | Build and cache | `node scripts/verify-d14-conformance.mjs build-cache` | Canonical Rust runs that same check twice with empty output directories at fixed paths, then once warm. Workspace Cargo artifacts report fresh on the warm check and their paths and SHA-256 digests match the second cold check. The first-to-second digest comparison is recorded separately. |
-| Native Cargo package | `node scripts/verify-d14-conformance.mjs crate-package` | The CI `ci/package-release-crates.sh` lane packages and verifies the four release crates from a tracked-tree export. The output includes all four archive hashes. |
+| Native Cargo package | `node scripts/verify-d14-conformance.mjs crate-package` | The CI `ci/package-release-crates.sh` lane packages and verifies all twelve release crates from a tracked-tree export. The output includes all twelve archive hashes. |
 
 The MSRV probes share Rust 1.97.0 with the CI workspace check.
 Historical T115's `msrv-nix.log` records rejection

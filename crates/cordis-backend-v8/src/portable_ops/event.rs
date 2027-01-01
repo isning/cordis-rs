@@ -127,7 +127,8 @@ pub(crate) async fn op_context_portable_event_waterfall_start(
         }
         Ok(ForeignPortableWaterfallProgress::Complete(packet)) => {
             Ok(PortableEventWaterfallProjection::Complete {
-                packet: PortablePacketProjection::try_from(packet).map_err(crate::v8_host::wire_err)?,
+                packet: PortablePacketProjection::try_from(packet)
+                    .map_err(crate::v8_host::wire_err)?,
             })
         }
         Err(error) => Ok(PortableEventWaterfallProjection::Error {
@@ -167,7 +168,9 @@ pub(crate) async fn op_context_portable_event_waterfall_resume(
         }
         let validated_outcome = match outcome {
             PortableWaterfallTailOutcomeProjection::Ok { packet } => {
-                ValidatedWaterfallOutcome::Result(Ok(ValuePacket::try_from(packet).map_err(crate::v8_host::wire_err)?))
+                ValidatedWaterfallOutcome::Result(Ok(
+                    ValuePacket::try_from(packet).map_err(crate::v8_host::wire_err)?
+                ))
             }
             PortableWaterfallTailOutcomeProjection::Error { code, message } => {
                 ValidatedWaterfallOutcome::Result(Err(PortableEventFailure { code, message }))
@@ -208,7 +211,8 @@ pub(crate) async fn op_context_portable_event_waterfall_resume(
                 PortableAroundFailure::Invocation(failure) => {
                     match tail.1.resume_invocation(failure).await {
                         Ok(packet) => Ok(PortableEventWaterfallProjection::Complete {
-                            packet: PortablePacketProjection::try_from(packet).map_err(crate::v8_host::wire_err)?,
+                            packet: PortablePacketProjection::try_from(packet)
+                                .map_err(crate::v8_host::wire_err)?,
                         }),
                         Err(error) => Ok(PortableEventWaterfallProjection::Error {
                             error: project_waterfall_error(&state, tail.0, error)?,
@@ -217,7 +221,8 @@ pub(crate) async fn op_context_portable_event_waterfall_resume(
                 }
                 PortableAroundFailure::Domain(domain) => match tail.1.resume(Err(domain)).await {
                     Ok(packet) => Ok(PortableEventWaterfallProjection::Complete {
-                        packet: PortablePacketProjection::try_from(packet).map_err(crate::v8_host::wire_err)?,
+                        packet: PortablePacketProjection::try_from(packet)
+                            .map_err(crate::v8_host::wire_err)?,
                     }),
                     Err(error) => Ok(PortableEventWaterfallProjection::Error {
                         error: project_waterfall_error(&state, tail.0, error)?,
@@ -227,7 +232,8 @@ pub(crate) async fn op_context_portable_event_waterfall_resume(
                 | PortableAroundFailure::ExecutorLifecycle(diagnostic) => {
                     match tail.1.resume_panic(diagnostic).await {
                         Ok(packet) => Ok(PortableEventWaterfallProjection::Complete {
-                            packet: PortablePacketProjection::try_from(packet).map_err(crate::v8_host::wire_err)?,
+                            packet: PortablePacketProjection::try_from(packet)
+                                .map_err(crate::v8_host::wire_err)?,
                         }),
                         Err(error) => Ok(PortableEventWaterfallProjection::Error {
                             error: project_waterfall_error(&state, tail.0, error)?,
@@ -239,7 +245,8 @@ pub(crate) async fn op_context_portable_event_waterfall_resume(
         ValidatedWaterfallOutcome::Panic(diagnostic) => {
             return match tail.1.resume_panic(diagnostic).await {
                 Ok(packet) => Ok(PortableEventWaterfallProjection::Complete {
-                    packet: PortablePacketProjection::try_from(packet).map_err(crate::v8_host::wire_err)?,
+                    packet: PortablePacketProjection::try_from(packet)
+                        .map_err(crate::v8_host::wire_err)?,
                 }),
                 Err(error) => Ok(PortableEventWaterfallProjection::Error {
                     error: project_waterfall_error(&state, tail.0, error)?,
@@ -696,9 +703,9 @@ pub(crate) fn op_context_portable_event_finish(
     }
     let outcome = match outcome {
         PortableEventCallbackOutcomeProjection::Miss => PortableEventCallbackOutcome::Miss,
-        PortableEventCallbackOutcomeProjection::Ok { packet } => {
-            PortableEventCallbackOutcome::Ok(ValuePacket::try_from(packet).map_err(crate::v8_host::wire_err)?)
-        }
+        PortableEventCallbackOutcomeProjection::Ok { packet } => PortableEventCallbackOutcome::Ok(
+            ValuePacket::try_from(packet).map_err(crate::v8_host::wire_err)?,
+        ),
         PortableEventCallbackOutcomeProjection::Error { code, message } => {
             PortableEventCallbackOutcome::Domain(PortableEventFailure { code, message })
         }

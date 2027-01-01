@@ -11,6 +11,7 @@ cleanup() {
   if [[ -n "$second_pid" ]]; then kill "$second_pid" 2>/dev/null || true; fi
   if [[ -n "$first_pid" ]]; then wait "$first_pid" 2>/dev/null || true; fi
   if [[ -n "$second_pid" ]]; then wait "$second_pid" 2>/dev/null || true; fi
+  rm -rf "$run_dir" 2>/dev/null || true
 }
 trap cleanup EXIT
 trap 'exit 129' HUP

@@ -27,14 +27,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use cordis_backend_native::{
+    AbiHashInputs, CAbiDefinition, CAbiExecutor, NativeUnloadPolicy, RuntimeArchive, RuntimeDeps,
+    RuntimeStore, StabbyExecutor, StabbyLoadOptions, StagePolicy, install_native_bridge,
+};
+use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
 use cordis_core::event::{
     Event, OpaqueWirePayload, QueryOutcome, Routing, WireBytes, observer_sync,
 };
 use cordis_core::service::{PortableContract, Service, ServiceName};
 use cordis_core::{Context as CoreContext, FiberState, Plugin, PreparedPlugin};
-use cordis_backend_native::{AbiHashInputs, CAbiDefinition, CAbiExecutor, NativeUnloadPolicy, RuntimeArchive, RuntimeDeps, RuntimeStore, StabbyExecutor, StabbyLoadOptions, StagePolicy, install_native_bridge};
-use cordis_foreign::{CodecId, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin, NativeAbiTable, PluginExecutor, WasmResourceLimits, bind_codec_service};
-use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
+use cordis_foreign::{
+    CodecId, CodecSet, ForeignContext, ForeignInstance, ForeignPlugin, NativeAbiTable,
+    PluginExecutor, WasmResourceLimits, bind_codec_service,
+};
 use cordis_loader::routing::HostRuntimeEnv;
 use parking_lot::Mutex;
 use serde_json::json;
@@ -189,6 +195,8 @@ impl PluginExecutor for HostBridgeExecutor {
     }
 }
 
+#[path = "thousand_plugin_rss_gate_parts/churn_flat_rss.rs"]
+mod churn_flat_rss;
 #[path = "thousand_plugin_rss_gate_parts/wat_fixture.rs"]
 mod wat_fixture;
 use wat_fixture::build_dedup_wit_component;

@@ -16,11 +16,11 @@ mod capability_and_claims;
 #[path = "../bun_ffi_boundary_parts/double_panic_and_reentrancy.rs"]
 mod double_panic_and_reentrancy;
 
-use cordis_core::{Context, Plugin, PreparedPlugin};
+use cordis_backend_bun::bun_ffi_boundary::{self as ffi, BunEventRemoveStatus, BunFfiTestHarness};
 use cordis_backend_bun::embedded_bun::{Projection, ProjectionError, WorkerProjections};
-use cordis_foreign::{ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor};
-use cordis_backend_bun::bun_ffi_boundary::{
-    self as ffi, BunEventRemoveStatus, BunFfiTestHarness,
+use cordis_core::{Context, Plugin, PreparedPlugin};
+use cordis_foreign::{
+    ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
 };
 use parking_lot::Mutex;
 use std::ffi::{CStr, CString, c_char};

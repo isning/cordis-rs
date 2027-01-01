@@ -590,7 +590,10 @@ impl DshWebComposition {
                         cordis_bundle::SafeRelPath::parse_single_filename("package.json")
                             .expect("static manifest filename");
                     let manifest_bytes = pkg_dir
-                        .read_file_bounded(&manifest_rel, cordis_js_wire::MAX_JS_MANIFEST_BYTES as u64)
+                        .read_file_bounded(
+                            &manifest_rel,
+                            cordis_js_wire::MAX_JS_MANIFEST_BYTES as u64,
+                        )
                         .with_context(|| {
                             format!("read confined package.json for profile row `{}`", entry.id)
                         })?;

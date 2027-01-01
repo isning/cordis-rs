@@ -13,11 +13,12 @@ pub(crate) mod harness {
         GLOBALS_WARMED.get_or_init(|| {
             let rt = super::raw_test_harness::aux_current_thread_runtime!();
             rt.block_on(async {
-        #[cfg(feature = "v8")]
-        {
-            let exec = cordis_backend_v8::V8ActorExecutor::start().expect("start warmup V8 actor");
-            exec.shutdown().await.expect("shutdown warmup V8 actor");
-        }
+                #[cfg(feature = "v8")]
+                {
+                    let exec =
+                        cordis_backend_v8::V8ActorExecutor::start().expect("start warmup V8 actor");
+                    exec.shutdown().await.expect("shutdown warmup V8 actor");
+                }
             });
         });
     }
@@ -40,5 +41,5 @@ pub(crate) mod harness {
 mod dsh_client_boot;
 mod dsh_complete_graph;
 mod dsh_first_plugin;
-mod dsh_static_client;
 mod dsh_host_edges;
+mod dsh_static_client;

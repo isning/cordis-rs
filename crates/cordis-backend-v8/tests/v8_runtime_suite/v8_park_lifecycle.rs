@@ -1,15 +1,15 @@
 //! Lifecycle transactions join a real parked V8 capability callback.
 
 use crate::harness::{self, cordis_test};
+use cordis_backend_v8::{
+    V8ActorBarrier, V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
+};
 use cordis_core::__internal::{PortableExecutionDomain, capture_foreign_context};
 use cordis_core::service::{
     PortableContract, PortableServiceError, PortableValueNode, ServiceName, ValuePacket,
 };
 use cordis_core::{Context, FiberHandle, FiberState, Plugin, PreparedPlugin};
 use cordis_foreign::{ForeignPlugin, NativePortableCodecError, NativePortableService};
-use cordis_backend_v8::{
-    V8ActorBarrier, V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
-};
 use cordis_loader::plan::{LoadPlanBuilder, PluginEntry};
 use cordis_loader::resolver::PluginRequest;
 use std::convert::Infallible;

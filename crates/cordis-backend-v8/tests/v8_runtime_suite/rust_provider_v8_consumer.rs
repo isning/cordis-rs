@@ -2,6 +2,7 @@
 //! through ordinary Loader occurrences and Core's authoritative ServiceStore.
 
 use crate::harness::{self, cordis_test};
+use cordis_backend_v8::{V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig};
 use cordis_core::event::{
     ListenerOptions, ListenerRegistration, PortableEventFailure, QueryOutcome, observer_sync,
 };
@@ -15,9 +16,6 @@ use cordis_foreign::{
     ExecutorFuture, ForeignPlugin, NativePortableCodecError, NativePortableContextExt,
     NativePortableEvent, NativePortableEventContextExt, NativePortableEventError,
     NativePortableNext, NativePortableService,
-};
-use cordis_backend_v8::{
-    V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
 };
 use cordis_loader::outcome::EntryOutcome;
 use cordis_loader::package_catalog::PreparedTargetCatalogBuilder;

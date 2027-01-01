@@ -179,6 +179,12 @@ jobs:
           tool: cargo-llvm-cov@0.9.1
           fallback: none
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build canonical test fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture_dir="$(./scripts/build-test-fixtures.sh | tail -n1)"
+          echo "CORDIS_FIXTURE_DIR=${fixture_dir}" >> "$GITHUB_ENV"
       - name: Collect merged Lane 1 + Lane 3 branch LCOV and verify ratchet
         run: |
           mkdir -p target/llvm-cov

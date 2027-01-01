@@ -274,11 +274,13 @@ impl ModuleLoader for CompatibilityModuleLoader {
                     }
                     ModuleLoadResponse::Sync(result)
                 }
-                ModuleLoadResponse::Async(future) => ModuleLoadResponse::Async(Box::pin(async move {
-                    let source = future.await?;
-                    observer.on_load(&url);
-                    Ok(source)
-                })),
+                ModuleLoadResponse::Async(future) => {
+                    ModuleLoadResponse::Async(Box::pin(async move {
+                        let source = future.await?;
+                        observer.on_load(&url);
+                        Ok(source)
+                    }))
+                }
             };
         }
         response

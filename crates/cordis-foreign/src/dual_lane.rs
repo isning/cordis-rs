@@ -222,7 +222,7 @@ impl NativeAbiTable {
 
     /// Stage an `ExecutorLocal` entry in this table for an atomic
     /// `provide_multi_lane` or `MultiLanePublicationGuard::set` operation.
-        pub fn stage_entry<T: Send + Sync + 'static>(
+    pub fn stage_entry<T: Send + Sync + 'static>(
         self: &Arc<Self>,
         context: &ForeignContext,
         contract: &NativeAbiContract,
@@ -837,9 +837,7 @@ fn validate_cbor_depth_iterative(bytes: &[u8], max_depth: usize) -> Result<(), S
 }
 
 /// Decode CBOR bytes after verifying container nesting depth does not exceed `MAX_CBOR_DEPTH` (`64`).
-pub fn decode_cbor_bounded<T: serde::de::DeserializeOwned>(
-    bytes: &[u8],
-) -> Result<T, String> {
+pub fn decode_cbor_bounded<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
     validate_cbor_depth_iterative(bytes, MAX_CBOR_DEPTH)?;
     let mut cursor = std::io::Cursor::new(bytes);
     ciborium::from_reader(&mut cursor).map_err(|err| err.to_string())
@@ -847,9 +845,7 @@ pub fn decode_cbor_bounded<T: serde::de::DeserializeOwned>(
 
 /// Decode JSON bytes after verifying container nesting depth does not exceed
 /// [`BoundaryLimits::DEFAULT`]'s `64`-level limit (`O(n)` single-pass pre-scan).
-pub fn decode_json_bounded<T: serde::de::DeserializeOwned>(
-    bytes: &[u8],
-) -> Result<T, String> {
+pub fn decode_json_bounded<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
     BoundaryLimits::validate_json_nesting_depth(bytes, MAX_CBOR_DEPTH)
         .map_err(|err| err.message.as_str().to_owned())?;
     serde_json::from_slice(bytes).map_err(|err| err.to_string())
@@ -1723,7 +1719,7 @@ mod tests {
     #[cfg(not(miri))]
     use crate::test_harness::{self as harness, cordis_test};
     use cordis_core::{Context, Plugin, PreparedPlugin};
-        use parking_lot::Mutex;
+    use parking_lot::Mutex;
     use std::convert::Infallible;
     use std::sync::Arc;
 

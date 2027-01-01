@@ -564,7 +564,10 @@ pub(crate) async fn op_context_portable_capability_send(
         )?;
         Arc::clone(&record.sender)
     };
-    match sender.send(ValuePacket::try_from(packet).map_err(crate::v8_host::wire_err)?).await {
+    match sender
+        .send(ValuePacket::try_from(packet).map_err(crate::v8_host::wire_err)?)
+        .await
+    {
         Ok(()) => Ok(PortableCapabilityUnitProjection::Ok),
         Err(error) => Ok(PortableCapabilityUnitProjection::Error {
             error: error.into(),

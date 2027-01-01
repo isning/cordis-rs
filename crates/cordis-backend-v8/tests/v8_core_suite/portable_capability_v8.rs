@@ -1,6 +1,7 @@
 //! Generated V8 adapter over Core-owned move-only portable capabilities.
 
 use crate::harness::{self, cordis_test};
+use cordis_backend_v8::{V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig};
 use cordis_core::__internal::capture_foreign_context;
 #[cfg(feature = "test-support")]
 use cordis_core::service::{PortableContract, PortableValueNode, ServiceName, ValuePacket};
@@ -8,9 +9,6 @@ use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
 use cordis_foreign::ForeignPlugin;
 #[cfg(feature = "test-support")]
 use cordis_foreign::{NativePortableCodecError, NativePortableContextExt, NativePortableService};
-use cordis_backend_v8::{
-    V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
-};
 use serde_json::json;
 use std::sync::Arc;
 

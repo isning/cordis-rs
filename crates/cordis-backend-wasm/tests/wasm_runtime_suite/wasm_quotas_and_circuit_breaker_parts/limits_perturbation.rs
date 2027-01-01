@@ -7,9 +7,9 @@
 
 use std::time::Duration;
 
+use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
 use cordis_core::Context as CoreContext;
 use cordis_foreign::{WasmAllocationMode, WasmResourceLimits};
-use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
 
 use crate::harness::{self, cordis_test};
 

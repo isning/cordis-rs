@@ -77,7 +77,6 @@ fn node_host_open_files_table_accepts_regular_and_rejects_symlink_and_fifo_nonbl
     );
 }
 
-
 cordis_test! {
     timeout_ms = 180_000,
     async fn verified_dsh_occurrence_and_manifest_mismatch_and_binary_rejection_edges_hold() {

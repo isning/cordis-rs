@@ -10,15 +10,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use cordis_backend_v8::{
+    V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8EnvironmentProfile, V8GuestConfig,
+    V8PackageModulePlugin,
+};
 use cordis_core::{
     Context, FiberState, Plugin, PreparedChange, PreparedPlugin,
     lifecycle::{PluginFailureKind, UpdateError},
 };
 use cordis_foreign::ForeignPlugin;
-use cordis_backend_v8::{
-    V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8EnvironmentProfile, V8GuestConfig,
-    V8PackageModulePlugin,
-};
 
 #[cfg(not(target_os = "linux"))]
 fn owned_loopback_listeners() -> BTreeMap<u64, u16> {

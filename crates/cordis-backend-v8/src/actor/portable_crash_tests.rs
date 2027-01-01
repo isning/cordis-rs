@@ -1,5 +1,5 @@
-use crate::test_harness as harness;
 use super::*;
+use crate::test_harness as harness;
 use cordis_core::service::{
     PortableContract, PortableServiceError, PortableValueNode, ServiceName, ValuePacket,
 };

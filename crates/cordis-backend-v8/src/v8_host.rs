@@ -5664,33 +5664,33 @@ where
 /// Run byte-identical R5 `context` and `modules` fixtures in one V8 domain.
 pub async fn run_fixture_probe() -> Result<ProbeReport> {
     run_on_local_v8_thread(|| async move {
-    let isolate_started = Instant::now();
-    let mut runtime = compatibility_runtime();
-    let actor_isolate_start_us = elapsed_us(isolate_started);
-    let evaluation = evaluate_selected_fixture(&mut runtime, 0).await?;
-    anyhow::ensure!(
-        evaluation.terminal_ledger.is_zero(),
-        "selected fixtures left Compatibility Domain resources live: {}",
-        serde_json::to_string(&evaluation.terminal_ledger)?
-    );
-    let measurements = Measurements {
-        actor_isolate_start_us,
-        compatibility_domain_creation_us: actor_isolate_start_us,
-        explicit_runtime_create_us: evaluation.runtime_create_us,
-        first_apply_us: None,
-        module_evaluation_us: evaluation.module_evaluation_us,
-        steady_rss_kib: current_rss_kib(),
-        sync_bridge_us: evaluation.bridge_ns.iter().map(|ns| ns / 1_000).collect(),
-        async_bridge_us: None,
-        interrupt_latency_us: None,
-        cleanup_us: evaluation.cleanup_us,
-    };
-    Ok(ProbeReport {
-        trace: evaluation.trace,
-        counters: evaluation.counters,
-        measurements,
-        sync_bridge_ns: evaluation.bridge_ns,
-    })
+        let isolate_started = Instant::now();
+        let mut runtime = compatibility_runtime();
+        let actor_isolate_start_us = elapsed_us(isolate_started);
+        let evaluation = evaluate_selected_fixture(&mut runtime, 0).await?;
+        anyhow::ensure!(
+            evaluation.terminal_ledger.is_zero(),
+            "selected fixtures left Compatibility Domain resources live: {}",
+            serde_json::to_string(&evaluation.terminal_ledger)?
+        );
+        let measurements = Measurements {
+            actor_isolate_start_us,
+            compatibility_domain_creation_us: actor_isolate_start_us,
+            explicit_runtime_create_us: evaluation.runtime_create_us,
+            first_apply_us: None,
+            module_evaluation_us: evaluation.module_evaluation_us,
+            steady_rss_kib: current_rss_kib(),
+            sync_bridge_us: evaluation.bridge_ns.iter().map(|ns| ns / 1_000).collect(),
+            async_bridge_us: None,
+            interrupt_latency_us: None,
+            cleanup_us: evaluation.cleanup_us,
+        };
+        Ok(ProbeReport {
+            trace: evaluation.trace,
+            counters: evaluation.counters,
+            measurements,
+            sync_bridge_ns: evaluation.bridge_ns,
+        })
     })
     .await
 }
@@ -5820,7 +5820,6 @@ pub(crate) fn compatibility_node_worker_with_observer(
     Ok((worker, package_resolver))
 }
 
-
 #[cfg(feature = "node-compat")]
 pub(crate) async fn install_node_environment(runtime: &mut JsRuntime) -> Result<()> {
     let specifier = ModuleSpecifier::parse("node:cordis-host-bootstrap")?;
@@ -5891,22 +5890,22 @@ pub(crate) async fn evaluate_selected_fixture(
 #[doc(hidden)]
 pub async fn probe_live_root_resource_ledger() -> Result<Value> {
     run_on_local_v8_thread(|| async move {
-    let mut runtime = compatibility_runtime();
-    let specifier = ModuleSpecifier::parse("file:///cordis-js-live-root-ledger.mjs")?;
-    let module = runtime
-        .load_side_es_module_from_code(
-            &specifier,
-            "import { Context } from 'cordis'; globalThis.__liveRoot = new Context();",
-        )
-        .await?;
-    let evaluated = runtime.mod_evaluate(module);
-    runtime.run_event_loop(Default::default()).await?;
-    evaluated.await?;
-    let state = runtime.op_state();
-    let state = state.borrow();
-    Ok(serde_json::to_value(
-        DomainState::terminal_ledger_from_op_state(&state),
-    )?)
+        let mut runtime = compatibility_runtime();
+        let specifier = ModuleSpecifier::parse("file:///cordis-js-live-root-ledger.mjs")?;
+        let module = runtime
+            .load_side_es_module_from_code(
+                &specifier,
+                "import { Context } from 'cordis'; globalThis.__liveRoot = new Context();",
+            )
+            .await?;
+        let evaluated = runtime.mod_evaluate(module);
+        runtime.run_event_loop(Default::default()).await?;
+        evaluated.await?;
+        let state = runtime.op_state();
+        let state = state.borrow();
+        Ok(serde_json::to_value(
+            DomainState::terminal_ledger_from_op_state(&state),
+        )?)
     })
     .await
 }
@@ -6225,7 +6224,9 @@ fn op_node_package_resolve(
     #[cfg(not(feature = "node-compat"))]
     {
         let _ = (specifier, referrer);
-        Err(deno_error::JsErrorBox::generic("Node package resolver is absent"))
+        Err(deno_error::JsErrorBox::generic(
+            "Node package resolver is absent",
+        ))
     }
 }
 
@@ -7454,7 +7455,6 @@ mod reverse_index_and_diagnostic_tests {
         }
     }
 }
-
 
 /// Callback used to validate an injected DSH PTY addon path.
 pub type DshPtyAddonValidator = Arc<dyn Fn(&std::path::Path) -> Result<()> + Send + Sync>;

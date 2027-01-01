@@ -1,12 +1,12 @@
 //! Official function, constructor and object components share one core lifecycle.
 
 use crate::harness::{self, cordis_test};
-use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
-use cordis_foreign::ForeignPlugin;
 use cordis_backend_v8::{
     V8ActorExecutor, V8ActorPhase, V8ActorTerminal, V8CompatibilityDomainId, V8ComponentShape,
     V8GuestConfig,
 };
+use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
+use cordis_foreign::ForeignPlugin;
 use serde_json::Value;
 use std::sync::Arc;
 

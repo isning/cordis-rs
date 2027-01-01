@@ -340,7 +340,15 @@ sharing one Event seat.
 | `cordis-rs` | application facade preserving the historical `cordis` import |
 | `cordis-core` | canonical Context, Plugin/FiberHandle lifecycle, Services, Events, effects, logging, runtime observation |
 | `cordis-timer` | generation-owned sleep, interval, and timeout operations |
-| `cordis-loader` | immutable declarative load plans and synchronous typed target resolution |
+| `cordis-permissions-contract` | zero-VM capability tokens, caller authority context, and SHA-256 digest primitives |
+| `cordis-permissions` | capability grant compilation, policy presets, and lockfile enforcement |
+| `cordis-bundle` | multi-target `.cordis` bundle archives, runtime archives, and confined filesystem staging |
+| `cordis-package` | JavaScript package manifest and ESM graph preparation |
+| `cordis-plugin-abi` | stable FFI, thin-waist C-ABI v1, and portable wire contracts |
+| `cordis-plugin-macros` | procedural macros for plugin configs, services, and closed `PortableValue` projections |
+| `cordis-plugin-sdk` | idiomatic zero-VM Rust Plugin SDK (`Static`, `Stabby`, and `wasm32` WIT guests) |
+| `cordis-foreign` | foreign execution boundaries, dual-lane codecs, and capability bridges |
+| `cordis-loader` | immutable declarative load plans, zero-VM `RuntimeBackend` trait, and hot-reload orchestration |
 
 `cordis-core` deliberately does not depend on serde/serde_json or Tokio's time
 driver. Declarative loading and time operations stay in optional leaf crates.

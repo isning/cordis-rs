@@ -4,8 +4,8 @@
 
 Cordis is still pre-1.0. Security fixes target the currently published v3 lines:
 
-* `cordis-rs` `0.8.x`;
-* `cordis-core`, `cordis-loader`, and `cordis-timer` `0.3.x`.
+* `cordis-rs` `0.11.x`;
+* `cordis-core`, `cordis-timer`, `cordis-permissions-contract`, `cordis-permissions`, `cordis-bundle`, `cordis-package`, `cordis-plugin-abi`, `cordis-plugin-macros`, `cordis-plugin-sdk`, `cordis-foreign`, and `cordis-loader` `0.6.x`.
 
 The legacy `0.6.x` implementation lives on the `legacy/0.6` branch and receives only critical bug and security fixes. Older lines are not actively supported.
 

@@ -6,8 +6,10 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
+use cordis_backend_wasm::{
+    WasmComponentDefinition, WasmtimeExecutor, build_confined_wasi_ctx, check_wasi_socket_addr,
+};
 use cordis_core::Context as CoreContext;
-use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor, build_confined_wasi_ctx, check_wasi_socket_addr};
 use cordis_permissions::{
     ContainerDirs, NetConnectTarget, PermissionChecker, PermissionEntitlements, PermissionGrant,
     PermissionPolicyConfig, PermissionPreset, PluginAuthority,

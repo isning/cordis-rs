@@ -1,9 +1,11 @@
 use super::projections::WorkerProjections;
 use super::{Projection, service_contract};
-use cordis_foreign::{ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor};
 use cordis_core::effect_group::EffectGroupStrategy;
 use cordis_core::service::ServiceName;
 use cordis_core::{FiberHandle, InjectSpec, Plugin, PreparedPlugin};
+use cordis_foreign::{
+    ExecutorFuture, ForeignContext, ForeignInstance, ForeignPlugin, PluginExecutor,
+};
 use parking_lot::Mutex;
 use std::io;
 use std::num::NonZeroU32;

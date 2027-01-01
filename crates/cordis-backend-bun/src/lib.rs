@@ -1,11 +1,11 @@
 //! Embedded Bun JavaScript/TypeScript runtime backend for Cordis.
 
 pub mod backend;
-#[cfg(target_os = "linux")]
-pub mod embedded_bun;
 /// Embedded Bun runtime host and package activation facade.
 #[cfg(target_os = "linux")]
 pub mod bun_runtime;
+#[cfg(target_os = "linux")]
+pub mod embedded_bun;
 
 pub use backend::BunBackend;
 #[cfg(target_os = "linux")]

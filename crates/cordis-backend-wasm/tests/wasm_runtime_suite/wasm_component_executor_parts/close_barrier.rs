@@ -5,10 +5,12 @@
 
 use std::sync::Arc;
 
+use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
 use cordis_core::Context;
 use cordis_core::service::{PortableContract, ServiceName};
-use cordis_foreign::{CodecId, CodecRequest, CodecResponse, CodecSet, bind_codec_service, provide_codec_service};
-use cordis_backend_wasm::{WasmComponentDefinition, WasmtimeExecutor};
+use cordis_foreign::{
+    CodecId, CodecRequest, CodecResponse, CodecSet, bind_codec_service, provide_codec_service,
+};
 
 use super::harness::{self, RaceBarrier, cordis_test};
 use super::{prepare_host_bridge, standard_test_authority};

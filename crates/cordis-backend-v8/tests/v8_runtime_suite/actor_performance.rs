@@ -1,11 +1,11 @@
 //! Local performance samples. Run through scripts/benchmark-t116.sh.
 
 use anyhow::{Context as _, Result, ensure};
-use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
-use cordis_foreign::ForeignPlugin;
 use cordis_backend_v8::{
     V8ActorExecutor, V8ActorSnapshot, V8ActorTerminal, V8GuestConfig, run_fixture_probe,
 };
+use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
+use cordis_foreign::ForeignPlugin;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Instant;

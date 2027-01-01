@@ -2,6 +2,9 @@
 
 pub mod reentry {
     use crate::harness::{self, cordis_test};
+    use cordis_backend_v8::{
+        V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
+    };
     use cordis_core::service::{
         PortableContract, PortableServiceError, PortableServiceFailure, PortableValueNode,
         ServiceName, ValuePacket,
@@ -10,9 +13,6 @@ pub mod reentry {
     use cordis_foreign::{
         ForeignPlugin, NativePortableCallError, NativePortableCodecError, NativePortableContextExt,
         NativePortableService, NativePortableServiceRef,
-    };
-    use cordis_backend_v8::{
-        V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8GuestConfig,
     };
     use serde_json::Value;
     use std::sync::Arc;

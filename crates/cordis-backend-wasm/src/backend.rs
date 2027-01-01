@@ -113,16 +113,16 @@ impl RuntimeBackend for WasmBackend {
                 });
             }
 
-            let config_bytes = serde_json::to_vec(&config).map_err(|err| {
-                BackendLoadError::InvalidArtifact {
+            let config_bytes =
+                serde_json::to_vec(&config).map_err(|err| BackendLoadError::InvalidArtifact {
                     backend: "wasm",
                     detail: format!("failed to serialize plugin config: {err}"),
-                }
-            })?;
+                })?;
 
             let mut def = match verified_bytes {
                 Some(bytes) => {
-                    WasmComponentDefinition::from_bytes(&logical_key, &logical_key, bytes).map(|d| d.with_file_stamp(file_stamp))
+                    WasmComponentDefinition::from_bytes(&logical_key, &logical_key, bytes)
+                        .map(|d| d.with_file_stamp(file_stamp))
                 }
                 None => match display_path {
                     Some(path) => {
@@ -151,10 +151,12 @@ impl RuntimeBackend for WasmBackend {
                 def = def.with_inject(vec![build_inject_spec(&inject)?]);
             }
 
-            executor.prepare_plugin(def).map_err(|err| BackendLoadError::Backend {
-                backend: "wasm",
-                source: Box::new(err),
-            })
+            executor
+                .prepare_plugin(def)
+                .map_err(|err| BackendLoadError::Backend {
+                    backend: "wasm",
+                    source: Box::new(err),
+                })
         })
     }
 }
@@ -167,7 +169,10 @@ mod tests {
     fn wasm_backend_contract_metadata_and_matching() {
         let backend = WasmBackend::new().expect("default WasmBackend constructs cleanly");
         assert_eq!(backend.backend_id(), "wasm");
-        assert_eq!(backend.capabilities().sandboxing, SandboxLevel::WasmSandboxed);
+        assert_eq!(
+            backend.capabilities().sandboxing,
+            SandboxLevel::WasmSandboxed
+        );
         assert!(!backend.capabilities().requires_staged_lease);
         assert!(backend.supports_bundle_target("wasm", "wasm-component-v1"));
         assert!(backend.supports_bundle_target("wasm", "core-wasm-v1"));

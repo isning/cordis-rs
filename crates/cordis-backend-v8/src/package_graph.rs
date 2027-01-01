@@ -641,10 +641,7 @@ mod tests {
                 .starts_with("cordis-package://app/lib/index.js?cordis-graph=")
         );
         assert_eq!(
-            graph
-                .entry_sha256("@fixture/dependency")
-                .unwrap()
-                .to_hex(),
+            graph.entry_sha256("@fixture/dependency").unwrap().to_hex(),
             "57face33e60fb88709785931cefa38525ba057260fc78e6de21d447ac387d6ed"
         );
         let referrer = graph.entry_specifier();
