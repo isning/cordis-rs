@@ -16,16 +16,20 @@ The five canonical triage roles, with label strings equal to their names. See `d
 
 Single-context: one `CONTEXT.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
 
+### Testing policy
+
+Positive behavioral contract verification across pure-core formal specifications (`ci/verus-gate.sh` biconditional `<==>` postconditions + production spec-anchor tables), table-driven unit and subsystem suites (`< 800` lines per test file), shared `cordis_test!` watchdog/starvation/FD-leak supervision (`tests/support/harness.rs`), unified 6-backend conformance (`crates/cordis-conformance`), and automated repository invariant checks (`ci/guard-protected-paths.sh`, `ci/policy-scan.sh`, `ci/coverage-gate.sh`, `ci/mutants-gate.sh`, `ci/miri-gate.sh`, `ci/asan-ffi-gate.sh`). Read `docs/agents/testing-policy.md` before writing or modifying code or tests.
+
 ## CI gates
 
 Before committing, run `ci/gates.sh` — the repository's eight local
-pre-commit gates (toolchain contract, fmt, clippy, vocabulary, tests, docs,
+pre-commit gates (toolchain contract, fmt, clippy, vocabulary + policy scan, tests, docs,
 examples, and floating-latest compatibility), once each, with a PASS/FAIL
 summary. CI additionally owns the explicit MSRV compile, dependency audit/policy,
-dedicated Loom model, and release-package lanes; those lanes are not duplicated
-by the default local runner, and the audit lane relies on CI-provisioned tools. Pass a run-id unique
-to your session — ticket
-number or feature slug, e.g. `ci/gates.sh t19 fmt` — so all your
+cross-platform host feature matrix, dedicated Loom model, Miri + ASan-FFI UB checks,
+formal specification / diff-coverage / mutation checks, repository invariant guard,
+and release-package checks. Pass a run-id unique
+to your session — a feature slug, e.g. `ci/gates.sh loader-cleanup fmt` — so all your
 invocations share one log directory (`target/gates/<run-id>/`) and never
 collide with a parallel session's. Grep a gate's log instead of
 re-running it.

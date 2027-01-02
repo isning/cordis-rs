@@ -1,0 +1,60 @@
+[package]
+name = "cordis-conformance"
+description = "Cross-backend ABI conformance, polyglot loader integration, and 1,000-plugin VmRSS gates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+autotests = false
+
+[dependencies]
+ciborium.workspace = true
+cordis-backend-bun.workspace = true
+cordis-backend-native.workspace = true
+cordis-backend-v8 = { workspace = true, features = ["node-compat", "test-support"] }
+cordis-backend-wasm.workspace = true
+cordis-bundle.workspace = true
+cordis-core = { workspace = true, features = ["experimental-foreign", "internal-api"] }
+cordis-foreign.workspace = true
+cordis-loader = { workspace = true, features = ["internal-api", "package-catalog", "polyglot-routing"] }
+cordis-package.workspace = true
+cordis-permissions.workspace = true
+cordis-permissions-contract = { workspace = true, features = ["serde", "fs"] }
+cordis-plugin-abi = { workspace = true, features = ["core-bridge"] }
+cordis-plugin-sdk = { workspace = true, features = ["host-static", "wasm-guest-sim"] }
+libloading.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+stabby-interop-contract = { path = "../cordis-backend-native/fixtures/stabby-interop-contract", features = ["host-static"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["net", "process", "signal", "time"] }
+url.workspace = true
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+wat.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[lints]
+workspace = true
+
+[[test]]
+name = "conformance"
+path = "tests/conformance/main.rs"
+
+[[test]]
+name = "cross_backend_suite"
+path = "tests/cross_backend_suite/main.rs"
+
+[[test]]
+name = "loader_backends_suite"
+path = "tests/loader_backends_suite/main.rs"
+
+[[test]]
+name = "thousand_plugin_rss_gate"
+path = "tests/thousand_plugin_rss_gate.rs"

@@ -12,18 +12,18 @@ by test waits. All three futures must complete after release, cleanup runs once,
 and the runtime snapshot contains zero ordinary fibers. Repeated typed removal
 checks the detached allocation is absent.
 
-Run `node scripts/verify-t107.mjs` for focused and adjacent effects, Registry,
+Run `node scripts/verify-fault-conformance.mjs` for focused and adjacent effects, Registry,
 EffectGroup and held-caller suites. The prior broader prototype matrix runner
-is retained as `scripts/verify-t107-legacy.mjs`.
-`node scripts/test-t107-failure-receipt.mjs` checks that injected failure replaces
+is retained as `scripts/verify-fault-legacy.mjs`.
+`node scripts/test-fault-failure-receipt.mjs` checks that injected failure replaces
 stale success and records the exact log digest. Receipts live under target and
 are generated on every run, including failures.
 
 Production evidence is written to `target/production/T107/receipt.json` with
 fixed assertion IDs, source revision, input and log SHA-256 digests, observed
-owner tests and terminal facts. `scripts/t107-owner-tests.json` pins the required
+owner tests and terminal facts. `scripts/fault-owner-tests.json` pins the required
 inventory independently of discovered test counts. Missing source owners or
-successful test results fail closed. Run `node scripts/verify-t107-receipt.mjs`
+successful test results fail closed. Run `node scripts/verify-fault-receipt.mjs`
 to revalidate the receipt, including deletion-sensitive input digests.
 
 The runner uses the process-group supervisor with a 180-second outer guard,

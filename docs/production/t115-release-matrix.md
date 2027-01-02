@@ -13,7 +13,7 @@ bytes. Its reviewed cache result is recorded separately from the fresh Host
 release and package byte comparisons.
 
 The platform manifest declares Linux x86_64 GNU for `js-minimal-exact`,
-`js-dsh-web-t059` and `native-rust`. T114 owns their exact conformance evidence.
+`js-dsh-web` and `native-rust`. T114 owns their exact conformance evidence.
 The T115 verifier records the following build evidence for this platform.
 
 | Lane | Evidence |

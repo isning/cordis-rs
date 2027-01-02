@@ -1232,6 +1232,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "cordis-cli"
+version = "0.6.1"
+dependencies = [
+ "cordis-bundle",
+ "cordis-permissions",
+ "cordis-permissions-contract",
+ "object 0.36.7",
+ "rustc-demangle",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "cordis-conformance"
+version = "0.6.1"
+dependencies = [
+ "ciborium",
+ "cordis-backend-bun",
+ "cordis-backend-native",
+ "cordis-backend-v8",
+ "cordis-backend-wasm",
+ "cordis-bundle",
+ "cordis-core",
+ "cordis-foreign",
+ "cordis-loader",
+ "cordis-package",
+ "cordis-permissions",
+ "cordis-permissions-contract",
+ "cordis-plugin-abi",
+ "cordis-plugin-sdk",
+ "libc",
+ "libloading 0.8.9",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "sha2",
+ "stabby-interop-contract",
+ "tempfile",
+ "tokio",
+ "url",
+ "wasmtime",
+ "wasmtime-wasi",
+ "wat",
+]
+
+[[package]]
 name = "cordis-core"
 version = "0.6.1"
 dependencies = [

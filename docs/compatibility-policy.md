@@ -17,7 +17,12 @@ For `cordis-core`, `cordis-loader`, and `cordis-timer`, the supported downstream
 surface is the public API and behavior recorded in the normative v3 public
 interface, using the documented supported Cargo features. The application
 package `cordis-rs` additionally supports its explicit `cordis` re-exports of
-that semantic surface.
+that semantic surface. The companion `0.6.x` Plugin SDK and packaging crates
+(`cordis-permissions-contract`, `cordis-permissions`, `cordis-bundle`,
+`cordis-package`, `cordis-plugin-abi`, `cordis-plugin-macros`,
+`cordis-plugin-sdk`, and `cordis-foreign`) publish in lockstep on the `0.6.x`
+line while heavy VM execution backends (`cordis-backend-*`, `cordis-cli`, and
+`cordis-dsh-host`) remain unpublished internal workspace crates.
 
 A supported contract includes more than names that happen to compile. It
 includes documented signatures and trait bounds, operation results and error

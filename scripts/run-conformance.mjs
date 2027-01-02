@@ -1,10 +1,11 @@
+import { fileURLToPath } from 'node:url'
 import { mkdir, mkdtemp, open, readFile, writeFile } from 'node:fs/promises'
-import { basename, resolve } from 'node:path'
-import { installSupervisorSignalHandlers, runSupervised } from './t107-process-supervisor.mjs'
+import { dirname, basename, resolve } from 'node:path'
+import { installSupervisorSignalHandlers, runSupervised } from './fault-process-supervisor.mjs'
 
-import { sha256 } from './p4-conformance-evidence.mjs'
+import { sha256 } from './interop-conformance-evidence.mjs'
 
-const root = resolve(import.meta.dirname, '..')
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 installSupervisorSignalHandlers()
 const owners = JSON.parse(await readFile(resolve(root, 'conformance/owner-tests.json'), 'utf8')).owners
 const separator = process.argv.indexOf('--')

@@ -1,12 +1,13 @@
+import { fileURLToPath } from 'node:url'
 import { assertAuditedCases, assertEvidenceTree } from './conformance-authority.mjs'
 import assert from 'node:assert/strict'
 import { assertExactResult } from './exact-conformance-evidence.mjs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
-import { p4Catalog, p4Command, p4Owner, p4Platform, p4Scopes, canonicalToolchain, sha256 } from './p4-conformance-evidence.mjs'
+import { p4Catalog, p4Command, p4Owner, p4Platform, p4Scopes, canonicalToolchain, sha256 } from './interop-conformance-evidence.mjs'
 
-const root = resolve(import.meta.dirname, '..')
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const original = JSON.parse(await readFile(join(root, 'conformance/matrix.json'), 'utf8'))
 const runMutant = async (name, expected, mutate) => {
   const dir = join(root, 'target', 'conformance-validator-mutants', String(process.pid))
@@ -130,7 +131,7 @@ try {
 console.log('D00–D06 exact selection and source drift controls passed')
 
 const { assertNativeElf, assertNativeLibraries, d13Commands, d13Owner, d13Scope, validateD13Receipt } =
-  await import('./d13-conformance-evidence.mjs')
+  await import('./native-distribution-evidence.mjs')
 const d13Path = join(dir, 'd13.json')
 const d13Log = `${compiler}D13_VERIFIER_EXIT=0\n`
 const d13Artifact = Buffer.from('decoy executable')

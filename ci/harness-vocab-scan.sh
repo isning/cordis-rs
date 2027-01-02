@@ -12,8 +12,7 @@
 # declaration (through the terminating `;` or opening `{`) and every
 # fn/const/type item inside a `pub trait` body — trait items are
 # public API even without a `pub` prefix (core is listener-heavy, so
-# the trait surface is where vocabulary would leak first; found by the
-# ticket 14 review pass). Default method bodies inside traits are
+# the trait surface is where vocabulary would leak first; including trait default methods). Default method bodies inside traits are
 # skipped. `pub(crate)` and other restricted visibilities are not
 # public API and are skipped. Known seams: `#[macro_export]
 # macro_rules!` has no `pub` line — core ships no macros (the v3 examples contract) —
@@ -36,8 +35,8 @@ violations="$(
   # Extraction failure (awk) must fail the scan, not read as "clean";
   # only the final "no match" exit of grep is expected and swallowed.
   sigs="$(
-    find "$crate_dir/src" -name '*.rs' -type f -print0 \
-      | xargs -0 -r awk '
+    if [ -n "$(find "$crate_dir/src" -name '*.rs' -type f -print -quit 2>/dev/null)" ]; then
+      find "$crate_dir/src" -name '*.rs' -type f -print0 | xargs -0 awk '
           function depth_delta() { return gsub(/{/, "{") - gsub(/}/, "}") }
 
           # Enter a signature on a `pub ` item line (not pub(crate)/pub(in …)).
@@ -67,6 +66,7 @@ violations="$(
             if (depth <= 0) { in_trait = 0; in_item = 0 }
           }
         '
+    fi
   )"
   printf '%s\n' "$sigs" | grep -iE "$banned" || true
 )"
