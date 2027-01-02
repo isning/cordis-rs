@@ -2,7 +2,7 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-crate="$repo_root/crates/cordis-wasm-prototype"
+crate="$repo_root/crates/cordis-executor"
 out="${CORDIS_COMPONENT_OUT:-$repo_root/.scratch/wasm-components}"
 cargo_home="${CORDIS_CARGO_HOME:-$repo_root/.scratch/cargo}"
 stage="${1:-all}"
@@ -30,7 +30,7 @@ artifacts=()
 
 if [[ "$stage" == all || "$stage" == rust ]]; then
   node "$crate/scripts/generate-portable-echo-wasm.mjs" --check
-  node "$repo_root/crates/cordis-executor/scripts/generate-portable-event.mjs" --check
+  node "$repo_root/crates/cordis-foreign/scripts/generate-portable-event.mjs" --check
   nix shell "$nixpkgs_ref#rustc" "$nixpkgs_ref#cargo" "$nixpkgs_ref#lld" -c env \
     -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS CARGO_HOME="$cargo_home" cargo build \
       --manifest-path "$crate/fixtures/rust-guest/Cargo.toml" \
@@ -66,6 +66,7 @@ fi
 
 if [[ "$stage" == all || "$stage" == c ]]; then
   c_build="$(mktemp -d "$out/c-build.XXXXXX")"
+  trap 'rm -rf "$c_build"' EXIT
   nix shell "$nixpkgs_ref#wit-bindgen" -c wit-bindgen c --world plugin --autodrop-borrows yes \
     --out-dir "$c_build" "$crate/wit"
   cp "$crate/fixtures/c-guest/guest.c" "$c_build/guest.c"
@@ -89,4 +90,3 @@ for artifact in "${artifacts[@]}"; do
   fi
 done
 
-sha256sum "${artifacts[@]/#/$out/}" > "$out/SHA256SUMS"
