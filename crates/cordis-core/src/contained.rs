@@ -64,18 +64,28 @@ where
     }
 }
 
+/// Hard UTF-8 byte cap applied before allocating owned panic diagnostic strings.
+pub(crate) const MAX_PANIC_DIAGNOSTIC_BYTES: usize = 4096;
+
+fn truncate_diagnostic(text: &str) -> &str {
+    &text[..text.floor_char_boundary(MAX_PANIC_DIAGNOSTIC_BYTES)]
+}
+
 /// The one copy of the payload rendering: `&str`/`String` payloads render
-/// verbatim, anything else degrades to a fixed marker.
+/// truncated to at most [`MAX_PANIC_DIAGNOSTIC_BYTES`] UTF-8 bytes; anything
+/// else degrades to a fixed marker.
 pub(crate) fn payload_text(payload: &Box<dyn std::any::Any + Send>) -> String {
     payload_text_or(payload, "non-string panic payload")
 }
 
 fn payload_text_or(payload: &Box<dyn std::any::Any + Send>, fallback: &'static str) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| s.to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| fallback.to_owned())
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        return truncate_diagnostic(s).to_owned();
+    }
+    if let Some(s) = payload.downcast_ref::<String>() {
+        return truncate_diagnostic(s.as_str()).to_owned();
+    }
+    truncate_diagnostic(fallback).to_owned()
 }
 
 /// Normalize and consume one caught user panic payload.
@@ -97,6 +107,7 @@ pub(crate) fn consume_panic_payload(
         let secondary_text = payload_text(&secondary);
         diagnostic.push_str("; panic payload destructor panicked: ");
         diagnostic.push_str(&secondary_text);
+        diagnostic.truncate(diagnostic.floor_char_boundary(MAX_PANIC_DIAGNOSTIC_BYTES));
 
         if secondary.is::<&'static str>() || secondary.is::<String>() {
             drop(secondary);
@@ -186,11 +197,6 @@ fn report_stderr(text: &str) {
         }
     };
     let result = write();
-    #[cfg(test)]
-    if MUTATE_STDERR_ESCAPE.with(std::cell::Cell::get) {
-        result.expect("T112 diagnostic escape mutant");
-        return;
-    }
     // Diagnostics are observational. A host stderr failure must never replace
     // the source lifecycle outcome or escape its containment boundary.
     let _ = result;
@@ -199,29 +205,11 @@ fn report_stderr(text: &str) {
 #[cfg(test)]
 std::thread_local! {
     static FAIL_STDERR_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static MUTATE_STDERR_ESCAPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
 #[test]
-#[should_panic(expected = "T112 diagnostic escape mutant")]
-fn t112_mutation_diagnostic_escape_is_killed() {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            FAIL_STDERR_WRITE.with(|flag| flag.set(false));
-            MUTATE_STDERR_ESCAPE.with(|flag| flag.set(false));
-        }
-    }
-    FAIL_STDERR_WRITE.with(|flag| flag.set(true));
-    MUTATE_STDERR_ESCAPE.with(|flag| flag.set(true));
-    let _reset = Reset;
-    report_text(None, "source failure".into());
-}
-
-#[cfg(test)]
-#[test]
-fn t112_host_diagnostic_write_failure_must_not_escape() {
+fn host_diagnostic_write_failure_is_contained_without_replacing_source_outcome() {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -350,20 +338,215 @@ mod tests {
         quiet_hook(|| contain("no logger", None, || panic!("quiet boom")));
     }
 
-    #[tokio::test]
-    async fn panicked_task_is_reported_through_the_join_handle() {
-        // the recovery arm contain_join exists for: tokio catches the
-        // task's panic at its boundary and the handle resolves
-        // Ok(Err(JoinError)) — the payload inside the error is reported,
-        // not dropped (the drain-join contract's "reported" half)
-        let (logger, buffer) = logger_with_buffer();
-        let default = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
-        let join = tokio::spawn(async {
-            panic!("join boom");
+    use crate::test_harness as harness;
+    use harness::cordis_test;
+
+    cordis_test! {
+        async fn panicked_task_is_reported_through_the_join_handle() {
+            let (logger, buffer) = logger_with_buffer();
+            let join = tokio::spawn(async {
+                panic!("join boom");
+            });
+            contain_join("join site", Some(&logger), join).await;
+            assert_eq!(texts(&buffer), ["cordis: join site panicked: join boom"]);
+        }
+    }
+
+    struct PanicTruncateCase {
+        name: &'static str,
+        ascii_prefix: usize,
+        tail: &'static str,
+        expected_len: usize,
+    }
+
+    const PANIC_TRUNCATE_CASES: &[PanicTruncateCase] = &[
+        PanicTruncateCase {
+            name: "empty_zero_bytes",
+            ascii_prefix: 0,
+            tail: "",
+            expected_len: 0,
+        },
+        PanicTruncateCase {
+            name: "boundary_4095_bytes",
+            ascii_prefix: 4095,
+            tail: "",
+            expected_len: 4095,
+        },
+        PanicTruncateCase {
+            name: "exact_4096_bytes",
+            ascii_prefix: 4096,
+            tail: "",
+            expected_len: 4096,
+        },
+        PanicTruncateCase {
+            name: "boundary_4097_ascii_truncates_to_4096",
+            ascii_prefix: 4097,
+            tail: "",
+            expected_len: 4096,
+        },
+        PanicTruncateCase {
+            name: "huge_100kib_ascii_truncates_to_4096",
+            ascii_prefix: 100 * 1024,
+            tail: "",
+            expected_len: 4096,
+        },
+        PanicTruncateCase {
+            name: "two_byte_utf8_e_acute_fits_at_4094",
+            ascii_prefix: 4094,
+            tail: "é_after",
+            expected_len: 4096,
+        },
+        PanicTruncateCase {
+            name: "two_byte_utf8_e_acute_straddles_4095",
+            ascii_prefix: 4095,
+            tail: "é_after",
+            expected_len: 4095,
+        },
+        PanicTruncateCase {
+            name: "three_byte_cjk_fits_at_4093",
+            ascii_prefix: 4093,
+            tail: "中_after",
+            expected_len: 4096,
+        },
+        PanicTruncateCase {
+            name: "three_byte_cjk_straddles_4094",
+            ascii_prefix: 4094,
+            tail: "中_after",
+            expected_len: 4094,
+        },
+        PanicTruncateCase {
+            name: "three_byte_cjk_straddles_4095",
+            ascii_prefix: 4095,
+            tail: "中_after",
+            expected_len: 4095,
+        },
+        PanicTruncateCase {
+            name: "four_byte_crab_fits_at_4092",
+            ascii_prefix: 4092,
+            tail: "🦀_after",
+            expected_len: 4096,
+        },
+        PanicTruncateCase {
+            name: "four_byte_crab_straddles_4093",
+            ascii_prefix: 4093,
+            tail: "🦀_after",
+            expected_len: 4093,
+        },
+        PanicTruncateCase {
+            name: "four_byte_crab_straddles_4094",
+            ascii_prefix: 4094,
+            tail: "🦀_after",
+            expected_len: 4094,
+        },
+        PanicTruncateCase {
+            name: "four_byte_crab_straddles_4095",
+            ascii_prefix: 4095,
+            tail: "🦀_after",
+            expected_len: 4095,
+        },
+    ];
+
+    #[test]
+    fn panic_truncate_table_enforces_4kib_utf8_boundary_across_str_and_string() {
+        let mut failures = Vec::new();
+        for case in PANIC_TRUNCATE_CASES {
+            let mut full = "a".repeat(case.ascii_prefix);
+            full.push_str(case.tail);
+            let leaked: &'static str = Box::leak(full.clone().into_boxed_str());
+
+            let str_payload: Box<dyn std::any::Any + Send> = Box::new(leaked);
+            let string_payload: Box<dyn std::any::Any + Send> = Box::new(full.clone());
+
+            for (carrier, rendered) in [
+                ("&str", super::payload_text(&str_payload)),
+                ("String", super::payload_text(&string_payload)),
+            ] {
+                if rendered.len() != case.expected_len {
+                    failures.push(format!(
+                        "[{} / {carrier}] expected len {}, got {}",
+                        case.name,
+                        case.expected_len,
+                        rendered.len()
+                    ));
+                }
+                if rendered != full[..case.expected_len] {
+                    failures.push(format!(
+                        "[{} / {carrier}] rendered prefix mismatch",
+                        case.name
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "PanicTruncateCase failures ({}):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn consume_panic_payload_isolates_recursive_opaque_and_oversized_destructor_panics() {
+        struct RecursiveDropBomb;
+        impl Drop for RecursiveDropBomb {
+            fn drop(&mut self) {
+                // Opaque non-string secondary payload whose Drop would panic again if dropped!
+                std::panic::panic_any(RecursiveDropBomb);
+            }
+        }
+
+        struct OversizedDropPanic;
+        impl Drop for OversizedDropPanic {
+            fn drop(&mut self) {
+                let mut huge = "d".repeat(4094);
+                huge.push_str("🦀_secondary_overflow");
+                std::panic::panic_any(huge);
+            }
+        }
+
+        let rec_diag =
+            super::consume_panic_payload(Box::new(RecursiveDropBomb), "non-string panic payload");
+        assert_eq!(
+            rec_diag,
+            "non-string panic payload; panic payload destructor panicked: non-string panic payload"
+        );
+
+        let oversized_diag =
+            super::consume_panic_payload(Box::new(OversizedDropPanic), "non-string panic payload");
+        assert_eq!(oversized_diag.len(), super::MAX_PANIC_DIAGNOSTIC_BYTES);
+        assert!(
+            oversized_diag.starts_with(
+                "non-string panic payload; panic payload destructor panicked: dddddddd"
+            )
+        );
+    }
+
+    #[cfg(feature = "internal-api")]
+    #[test]
+    fn internal_api_consume_panic_payload_matches_4kib_containment_contract() {
+        let mut s = "z".repeat(4095);
+        s.push('é');
+        let out = crate::__internal::consume_panic_payload(Box::new(s));
+        assert_eq!(out.len(), 4095);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn payload_text_pre_slices_100kib_string_with_single_4096b_allocation() {
+        let payload: Box<dyn std::any::Any + Send> = Box::new("x".repeat(100 * 1024));
+        let mut rendered = String::new();
+        let stats = crate::test_harness::CountingAlloc::measure(|| {
+            rendered = super::payload_text(&payload);
         });
-        contain_join("join site", Some(&logger), join).await;
-        std::panic::set_hook(default);
-        assert_eq!(texts(&buffer), ["cordis: join site panicked: join boom"]);
+        assert_eq!(rendered.len(), super::MAX_PANIC_DIAGNOSTIC_BYTES);
+        assert_eq!(
+            stats.count, 1,
+            "must allocate once after slicing: {stats:?}"
+        );
+        assert_eq!(
+            stats.bytes,
+            super::MAX_PANIC_DIAGNOSTIC_BYTES,
+            "must not clone 100 KiB before truncating: {stats:?}"
+        );
     }
 }

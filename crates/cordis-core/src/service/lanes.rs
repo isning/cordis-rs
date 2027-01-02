@@ -17,7 +17,8 @@ pub(super) struct PortableAdmissionTarget {
     pub(super) provider_generation: crate::fiber::GenerationId,
     pub(super) domain: PortableExecutionDomain,
     pub(super) endpoint: Arc<dyn PortableServiceEndpoint>,
-    pub(super) codec_mask: crate::codec::WireCodecMask,
+    pub(super) codec_mask: crate::event::WireCodecMask,
+    pub(super) contract_fingerprint: Option<core::num::NonZeroU64>,
 }
 
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
@@ -25,6 +26,36 @@ enum PortableInvocationSlot {
     Pending,
     Running(tokio::task::JoinHandle<()>),
     Done,
+}
+
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+struct PendingInvocationSlotGuard {
+    slot: Option<Arc<Mutex<PortableInvocationSlot>>>,
+    parked: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+impl PendingInvocationSlotGuard {
+    fn install_running(mut self, task: tokio::task::JoinHandle<()>) {
+        if let Some(slot) = self.slot.take() {
+            *slot.lock() = PortableInvocationSlot::Running(task);
+            self.parked.notify_waiters();
+        }
+    }
+}
+
+#[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+impl Drop for PendingInvocationSlotGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            let mut guard = slot.lock();
+            if matches!(*guard, PortableInvocationSlot::Pending) {
+                *guard = PortableInvocationSlot::Done;
+            }
+            drop(guard);
+            self.parked.notify_waiters();
+        }
+    }
 }
 
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
@@ -125,7 +156,7 @@ impl crate::gated::PublishStep for PortableInvocationAdmission<'_> {
             .get_slot(self.key, self.name.as_str())
             .filter(|slot| {
                 (ServiceStore::visible(slot)
-                    || Weak::ptr_eq(&slot.owner, &Arc::downgrade(self.consumer)))
+                    || std::ptr::eq(slot.owner.as_ptr(), Arc::as_ptr(self.consumer)))
                     && slot.occurrence_id == *self.occurrence
                     && slot.generation == *self.provider_generation
             })
@@ -236,21 +267,20 @@ impl Future for InlineCallFuture {
             match this {
                 Self::Ready(res) => {
                     return std::task::Poll::Ready(
-                        res.take().expect("InlineCallFuture polled after completion"),
+                        res.take()
+                            .expect("InlineCallFuture polled after completion"),
                     );
                 }
-                Self::WaitingCompletion { wait_fut, result } => {
-                    match wait_fut.as_mut().poll(cx) {
-                        std::task::Poll::Pending => return std::task::Poll::Pending,
-                        std::task::Poll::Ready(()) => {
-                            let res = result
-                                .take()
-                                .expect("InlineCallFuture polled after completion");
-                            *this = Self::Ready(None);
-                            return std::task::Poll::Ready(res);
-                        }
+                Self::WaitingCompletion { wait_fut, result } => match wait_fut.as_mut().poll(cx) {
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(()) => {
+                        let res = result
+                            .take()
+                            .expect("InlineCallFuture polled after completion");
+                        *this = Self::Ready(None);
+                        return std::task::Poll::Ready(res);
                     }
-                }
+                },
                 Self::Spawned(fut) => return fut.as_mut().poll(cx),
                 Self::Active {
                     state,
@@ -288,14 +318,16 @@ impl Future for InlineCallFuture {
                     };
 
                     // Poll inline on the caller's task stack without holding `slot` lock.
-                    let poll_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        fut.fut.as_mut().poll(cx)
-                    }));
+                    let poll_result =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            fut.fut.as_mut().poll(cx)
+                        }));
 
                     if let Ok(std::task::Poll::Pending) = poll_result {
-                        let cloned_waker = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            cx.waker().clone()
-                        }));
+                        let cloned_waker =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                cx.waker().clone()
+                            }));
                         let waker = match cloned_waker {
                             Ok(waker) => waker,
                             Err(payload) => {
@@ -436,7 +468,8 @@ pub struct PortableServiceRef {
     pub(super) contract: PortableContract,
     pub(super) occurrence: ServiceOccurrenceId,
     pub(super) consumer_domain: PortableExecutionDomain,
-    pub(super) codec_mask: crate::codec::WireCodecMask,
+    pub(super) codec_mask: crate::event::WireCodecMask,
+    pub(super) contract_fingerprint: Option<core::num::NonZeroU64>,
 }
 
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
@@ -469,8 +502,14 @@ impl PortableServiceRef {
     /// `cordis-core` does not interpret individual bits and never exposes codec
     /// metadata on public `RuntimeObservation::ServiceVisibility`.
     #[doc(hidden)]
-    pub fn codec_mask(&self) -> crate::codec::WireCodecMask {
+    pub fn codec_mask(&self) -> crate::event::WireCodecMask {
         self.codec_mask
+    }
+
+    /// Optional non-zero schema fingerprint advertised by the provider's portable lane.
+    #[doc(hidden)]
+    pub fn contract_fingerprint(&self) -> Option<core::num::NonZeroU64> {
+        self.contract_fingerprint
     }
 
     /// Validate the request, invoke the exact current provider callback, and validate the response.
@@ -480,18 +519,23 @@ impl PortableServiceRef {
             .map_err(|failure| failure.error)
     }
 
-    /// Invoke the exact retained provider occurrence with a flat wire frame.
-    ///
-    #[allow(clippy::too_many_arguments)]
+    fn clone_internal(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            consumer: self.consumer.clone(),
+            generation: self.generation.clone(),
+            key: self.key,
+            name: self.name.clone(),
+            contract: self.contract.clone(),
+            occurrence: self.occurrence.clone(),
+            consumer_domain: self.consumer_domain.clone(),
+            codec_mask: self.codec_mask,
+            contract_fingerprint: self.contract_fingerprint,
+        }
+    }
+
     fn resolve_portable_target(
-        root: &Root,
-        key: RealmKey,
-        name: &ServiceName,
-        contract: &PortableContract,
-        occurrence: &ServiceOccurrenceId,
-        consumer_weak: &Weak<Fiber>,
-        generation: &crate::fiber::GenerationId,
-        consumer_domain: &PortableExecutionDomain,
+        &self,
     ) -> Result<
         (
             PortableAdmissionTarget,
@@ -501,41 +545,38 @@ impl PortableServiceRef {
         ),
         PortableServiceError,
     > {
-        let (_, target) = root.services.visible_portable(
-            key,
-            name,
-            contract,
-            Some(occurrence),
-            consumer_weak,
-            generation,
+        let (_, target) = self.root.services.visible_portable(
+            self.key,
+            &self.name,
+            &self.contract,
+            Some(&self.occurrence),
+            &self.consumer,
+            &self.generation,
         )?;
         let Some(provider) = target.provider.upgrade() else {
             return Err(PortableServiceError::StaleOccurrence {
-                service: name.clone(),
+                service: self.name.clone(),
             });
         };
-        let Some(consumer) = consumer_weak.upgrade() else {
+        let Some(consumer) = self.consumer.upgrade() else {
             return Err(PortableServiceError::StaleGeneration);
         };
-        let wait = root
+        let wait = self
+            .root
             .capabilities
             .wait_graph
-            .reserve(consumer_domain, [target.domain.clone()])
-            .map_err(|()| PortableServiceError::ExecutionDomainReentryUnsupported {
-                service: name.clone(),
-            })?;
+            .reserve(&self.consumer_domain, [target.domain.clone()])
+            .map_err(
+                |()| PortableServiceError::ExecutionDomainReentryUnsupported {
+                    service: self.name.clone(),
+                },
+            )?;
         Ok((target, provider, consumer, wait))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn admit_portable_invocation(
-        root: &Root,
-        key: RealmKey,
-        name: &ServiceName,
-        contract: &PortableContract,
-        occurrence: &ServiceOccurrenceId,
+        &self,
         consumer: &Arc<Fiber>,
-        consumer_generation: &crate::fiber::GenerationId,
         provider: &Arc<Fiber>,
         provider_generation: &crate::fiber::GenerationId,
         claims: Option<&crate::capability::PreparedPortableCall>,
@@ -543,18 +584,18 @@ impl PortableServiceRef {
         #[cfg(test)] run_probe: bool,
     ) -> PortableAdmissionResult {
         let mut admission = PortableInvocationAdmission {
-            store: &root.services,
-            key,
-            name,
-            contract,
-            occurrence,
+            store: &self.root.services,
+            key: self.key,
+            name: &self.name,
+            contract: &self.contract,
+            occurrence: &self.occurrence,
             provider_generation,
             consumer,
             claims,
         };
         #[cfg(test)]
         if run_probe {
-            probe_portable_admission(&root.services);
+            probe_portable_admission(&self.root.services);
         }
         let admitted = if let Some(prepared) = claims {
             let sources = prepared.transfer_sources();
@@ -562,7 +603,7 @@ impl PortableServiceRef {
             crate::gated::push_gated_portable_call(
                 crate::gated::ExactGeneration {
                     fiber: consumer,
-                    generation: consumer_generation,
+                    generation: &self.generation,
                 },
                 crate::gated::ExactGeneration {
                     fiber: provider,
@@ -577,7 +618,7 @@ impl PortableServiceRef {
             crate::gated::push_gated_portable_call(
                 crate::gated::ExactGeneration {
                     fiber: consumer,
-                    generation: consumer_generation,
+                    generation: &self.generation,
                 },
                 crate::gated::ExactGeneration {
                     fiber: provider,
@@ -614,7 +655,7 @@ impl PortableServiceRef {
                     | ProviderInactive
                     | SourceInactive
                     | SourceObligationLost => PortableServiceError::StaleOccurrence {
-                        service: name.clone(),
+                        service: self.name.clone(),
                     },
                 };
                 Err(mapped)
@@ -624,11 +665,7 @@ impl PortableServiceRef {
 
     fn make_spawned_invocation_cleanup(
         #[cfg(test)] probe_root: Option<Arc<Root>>,
-    ) -> (
-        Arc<Mutex<PortableInvocationSlot>>,
-        Arc<tokio::sync::Notify>,
-        crate::effect::Cleanup,
-    ) {
+    ) -> (PendingInvocationSlotGuard, crate::effect::Cleanup) {
         let slot = Arc::new(Mutex::new(PortableInvocationSlot::Pending));
         let parked = Arc::new(tokio::sync::Notify::new());
         let cleanup_slot = slot.clone();
@@ -661,7 +698,11 @@ impl PortableServiceRef {
                 notified.await;
             }
         });
-        (slot, parked, cleanup)
+        let guard = PendingInvocationSlotGuard {
+            slot: Some(slot),
+            parked,
+        };
+        (guard, cleanup)
     }
 
     /// Pure-value calls (`frame.transfer_count == 0`) run inline on the
@@ -675,16 +716,7 @@ impl PortableServiceRef {
         if frame.transfer_count > 0 {
             return self.invoke_frame_spawned(frame);
         }
-        let (target, provider, consumer, wait) = match Self::resolve_portable_target(
-            &self.root,
-            self.key,
-            &self.name,
-            &self.contract,
-            &self.occurrence,
-            &self.consumer,
-            &self.generation,
-            &self.consumer_domain,
-        ) {
+        let (target, provider, consumer, wait) = match self.resolve_portable_target() {
             Ok(resolved) => resolved,
             Err(error) => return InlineCallFuture::Ready(Some(Err(error))),
         };
@@ -735,14 +767,8 @@ impl PortableServiceRef {
             notified.await;
         });
         let completion = cleanup.completion_receipt();
-        let (token, _, endpoint) = match Self::admit_portable_invocation(
-            &self.root,
-            self.key,
-            &self.name,
-            &self.contract,
-            &self.occurrence,
+        let (token, _, endpoint) = match self.admit_portable_invocation(
             &consumer,
-            &self.generation,
             &provider,
             &target.provider_generation,
             None,
@@ -828,38 +854,16 @@ impl PortableServiceRef {
     }
 
     fn invoke_frame_spawned(&self, frame: PortableWireFrame) -> InlineCallFuture {
-        let root = self.root.clone();
-        let consumer_weak = self.consumer.clone();
-        let generation = self.generation.clone();
-        let key = self.key;
-        let name = self.name.clone();
-        let contract = self.contract.clone();
-        let occurrence = self.occurrence.clone();
-        let consumer_domain = self.consumer_domain.clone();
+        let this = self.clone_internal();
         InlineCallFuture::Spawned(Box::pin(async move {
-            let (target, provider, consumer, wait) = Self::resolve_portable_target(
-                &root,
-                key,
-                &name,
-                &contract,
-                &occurrence,
-                &consumer_weak,
-                &generation,
-                &consumer_domain,
-            )?;
-            let (slot, parked, cleanup) = Self::make_spawned_invocation_cleanup(
+            let (target, provider, consumer, wait) = this.resolve_portable_target()?;
+            let (slot_guard, cleanup) = Self::make_spawned_invocation_cleanup(
                 #[cfg(test)]
                 None,
             );
             let completion = cleanup.completion_receipt();
-            let (token, _, endpoint) = Self::admit_portable_invocation(
-                &root,
-                key,
-                &name,
-                &contract,
-                &occurrence,
+            let (token, _, endpoint) = this.admit_portable_invocation(
                 &consumer,
-                &generation,
                 &provider,
                 &target.provider_generation,
                 None,
@@ -883,8 +887,7 @@ impl PortableServiceRef {
                 let _ = result_tx.send(result);
                 let _ = settled_tx.send(());
             });
-            *slot.lock() = PortableInvocationSlot::Running(task);
-            parked.notify_waiters();
+            slot_guard.install_running(task);
 
             let retirement = PortableInvocationRetirement {
                 owner: provider,
@@ -896,7 +899,7 @@ impl PortableServiceRef {
             let result = result_rx
                 .await
                 .map_err(|_| PortableServiceError::StaleOccurrence {
-                    service: name.clone(),
+                    service: this.name.clone(),
                 });
             retirement.finish().await;
             match result {
@@ -922,16 +925,7 @@ impl PortableServiceRef {
                 recover: Some(envelope),
             });
         }
-        let (target, provider, consumer, wait) = match Self::resolve_portable_target(
-            &self.root,
-            self.key,
-            &self.name,
-            &self.contract,
-            &self.occurrence,
-            &self.consumer,
-            &self.generation,
-            &self.consumer_domain,
-        ) {
+        let (target, provider, consumer, wait) = match self.resolve_portable_target() {
             Ok(resolved) => resolved,
             Err(error) => {
                 return Err(PortableCallFailure {
@@ -992,19 +986,13 @@ impl PortableServiceRef {
                 });
                 }
             };
-        let (slot, parked, cleanup) = Self::make_spawned_invocation_cleanup(
+        let (slot_guard, cleanup) = Self::make_spawned_invocation_cleanup(
             #[cfg(test)]
             Some(self.root.clone()),
         );
         let completion = cleanup.completion_receipt();
-        let (token, moved_tokens, endpoint) = match Self::admit_portable_invocation(
-            &self.root,
-            self.key,
-            &self.name,
-            &self.contract,
-            &self.occurrence,
+        let (token, moved_tokens, endpoint) = match self.admit_portable_invocation(
             &consumer,
-            &self.generation,
             &provider,
             &target.provider_generation,
             Some(&prepared),
@@ -1031,17 +1019,13 @@ impl PortableServiceRef {
                 if let Some(reservation) = reservation {
                     reservation.invoke(call).await
                 } else {
-                    let (value, owned, borrowed) = match call.into_parts() {
-                        Ok(parts) => parts,
-                        Err(_) => {
-                            return Err(PortableServiceFailure {
-                                code: "portable-claims-unsupported".into(),
-                                message: "value-only endpoint cannot admit stream halves".into(),
-                                receipt: None,
-                            });
-                        }
-                    };
-                    debug_assert!(owned.is_empty() && borrowed.is_empty());
+                    let (value, owned, borrowed, senders, receivers) = call.into_parts();
+                    debug_assert!(
+                        owned.is_empty()
+                            && borrowed.is_empty()
+                            && senders.is_empty()
+                            && receivers.is_empty()
+                    );
                     endpoint.invoke(value).await
                 }
             })
@@ -1059,8 +1043,7 @@ impl PortableServiceRef {
             probe_portable_completion(&callback_root.services).await;
             let _ = settled_tx.send(());
         });
-        *slot.lock() = PortableInvocationSlot::Running(task);
-        parked.notify_waiters();
+        slot_guard.install_running(task);
 
         let retirement = PortableInvocationRetirement {
             owner: provider,
@@ -1087,14 +1070,15 @@ impl PortableServiceRef {
     }
 }
 
-
 /// Portable lane payload for a multi-lane Service publication or atomic update.
 #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
 pub struct PortableLane {
     /// Exact portable contract identity.
     pub contract: PortableContract,
     /// Opaque wire-codec bitmask (`cordis-core` does not interpret bits).
-    pub codec_mask: crate::codec::WireCodecMask,
+    pub codec_mask: crate::event::WireCodecMask,
+    /// Optional non-zero schema fingerprint advertised by a typed portable provider.
+    pub contract_fingerprint: Option<core::num::NonZeroU64>,
     /// Portable service callback endpoint.
     pub endpoint: Arc<dyn PortableServiceEndpoint>,
 }
@@ -1146,17 +1130,19 @@ impl MultiLanePayload {
         self
     }
 
-    /// Attach a portable ABI lane with an opaque `codec_mask`.
+    /// Attach a portable ABI lane with an opaque `codec_mask` and optional schema fingerprint.
     #[cfg(feature = "experimental-foreign")]
     pub fn with_portable(
         mut self,
         contract: PortableContract,
-        codec_mask: crate::codec::WireCodecMask,
+        codec_mask: crate::event::WireCodecMask,
+        contract_fingerprint: Option<core::num::NonZeroU64>,
         endpoint: Arc<dyn PortableServiceEndpoint>,
     ) -> Self {
         self.portable = Some(PortableLane {
             contract,
             codec_mask,
+            contract_fingerprint,
             endpoint,
         });
         self
@@ -1400,12 +1386,12 @@ impl Context {
             if value.validate().is_err() {
                 return Err(MultiLanePublishError::StaleExecutorLocalValue { service: name });
             }
-            if !Weak::ptr_eq(&value.owner, &Arc::downgrade(&fiber))
+            if !std::ptr::eq(value.owner.as_ptr(), Arc::as_ptr(&fiber))
                 || value.owner_generation != slot_generation
             {
-                return Err(MultiLanePublishError::ExecutorLocalValueGenerationMismatch {
-                    service: name,
-                });
+                return Err(
+                    MultiLanePublishError::ExecutorLocalValueGenerationMismatch { service: name },
+                );
             }
         }
         #[cfg(feature = "experimental-foreign")]
@@ -1418,6 +1404,7 @@ impl Context {
                 Some(Box::new(PortableLaneSlot {
                     contract: lane.contract,
                     codec_mask: lane.codec_mask,
+                    contract_fingerprint: lane.contract_fingerprint,
                     domain,
                     endpoint: lane.endpoint,
                 }))
@@ -1427,7 +1414,8 @@ impl Context {
         let has_executor_local = payload.executor_local.is_some();
         let key = self.isolate_key(name.as_str());
         let occurrence = ServiceOccurrenceId::fresh();
-        let cleanup_root = self.root.clone();
+        let cleanup_root = Arc::downgrade(&self.root);
+        let cleanup_services = self.root.services.clone();
         let cleanup_owner = Arc::downgrade(&fiber);
         let cleanup_name = name.clone();
         let cleanup_occurrence = occurrence.clone();
@@ -1444,6 +1432,7 @@ impl Context {
             mode: BindingMode::MultiLane,
             slot: Some(ServiceSlot {
                 owner: Arc::downgrade(&fiber),
+                #[cfg(feature = "experimental-foreign")]
                 generation: slot_generation.clone(),
                 occurrence_id: occurrence.clone(),
                 native: payload.native,
@@ -1461,15 +1450,11 @@ impl Context {
                     let edge = [(cleanup_name.as_str().to_owned(), key)];
                     crate::service::await_dependents_acyclic(&cleanup_root, &owner, &edge).await;
                 }
-                cleanup_root
-                    .services
-                    .withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
+                cleanup_services.withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
             })
         } else {
             crate::effect::sync_cleanup(move || {
-                cleanup_root
-                    .services
-                    .withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
+                cleanup_services.withdraw_exact_name(key, &cleanup_name, &cleanup_occurrence);
             })
         };
         let committed = crate::gated::push_gated_for(
@@ -1572,3 +1557,142 @@ impl crate::context::ForeignContextCapability {
     }
 }
 
+#[cfg(all(
+    test,
+    not(target_family = "wasm"),
+    feature = "internal-api",
+    feature = "experimental-foreign"
+))]
+mod lanes_invariant_tests {
+    use super::*;
+    use crate::capability::{PortableCallEnvelope, PortableCapabilityEndpoint};
+    use crate::context::ForeignContextCapability;
+    use crate::service::{
+        PortableContract, PortableExecutionDomain, PortableServiceError, PortableServiceFailure,
+        PortableValueNode, ValuePacket, portable_endpoint,
+    };
+    use crate::test_harness::{self as harness, cordis_test};
+    use crate::{Context, Plugin, PreparedPlugin};
+    use std::convert::Infallible;
+
+    struct BoundHost(Arc<Mutex<Option<ForeignContextCapability>>>);
+    impl Plugin for BoundHost {
+        type Config = ();
+        type Input = ();
+        type PrepareError = Infallible;
+        type ApplyError = Infallible;
+
+        fn prepare(&self, (): ()) -> Result<(), Infallible> {
+            Ok(())
+        }
+
+        async fn apply(&self, ctx: Context, (): &()) -> Result<(), Infallible> {
+            let cap = ForeignContextCapability::capture(&ctx).unwrap();
+            cap.bind_portable_execution_domain(PortableExecutionDomain::reentrant())
+                .unwrap();
+            *self.0.lock() = Some(cap);
+            Ok(())
+        }
+    }
+
+    cordis_test! {
+        async fn pending_slot_guard_drop_wakes_parked_invocation_cleanup() {
+            let (slot_guard, cleanup) = PortableServiceRef::make_spawned_invocation_cleanup(None);
+            let mut exec = Box::pin(crate::effect::execute_cleanup(cleanup));
+            assert!(
+                futures::poll!(exec.as_mut()).is_pending(),
+                "cleanup must park while PortableInvocationSlot is Pending"
+            );
+            drop(slot_guard);
+            let outcome = exec.await.finish().await;
+            assert!(outcome.is_none(), "dropping unstarted guard marks slot Done and wakes cleanup");
+        }
+
+        async fn value_only_endpoint_rejects_each_single_stream_half_and_tracks_waiting_receivers() {
+            let root = Context::new();
+            let slot = Arc::new(Mutex::new(None));
+            let fiber = root
+                .spawn(PreparedPlugin::from_input(BoundHost(Arc::clone(&slot)), ()))
+                .await
+                .unwrap();
+            let foreign = slot.lock().clone().expect("bound capability");
+
+            let cap_contract =
+                PortableContract::new("cordis.test", "cap", "stream-probe", "1.0.0", [7u8; 32])
+                    .unwrap();
+            let endpoint: Arc<dyn PortableCapabilityEndpoint> =
+                Arc::new(|req: ValuePacket| async move { Ok(req) });
+            let owned = foreign
+                .issue_portable_capability(cap_contract, endpoint)
+                .unwrap();
+            let borrowed = owned.borrow(&foreign).unwrap();
+
+            let (tx1, mut rx1) = borrowed.open_stream(1).unwrap();
+            {
+                let mut pending_recv = Box::pin(rx1.recv());
+                assert!(
+                    futures::poll!(pending_recv.as_mut()).is_pending(),
+                    "recv on empty stream must park and register WaitingReceiver"
+                );
+                assert_eq!(
+                    foreign.portable_capability_snapshot().unwrap().waiting_receivers,
+                    1
+                );
+            }
+            assert_eq!(
+                foreign.portable_capability_snapshot().unwrap().waiting_receivers,
+                0,
+                "dropping WaitingReceiver must decrement waiting_receivers"
+            );
+
+            let svc_name = ServiceName::new("cordis.test.value-only");
+            let svc_contract =
+                PortableContract::new("cordis.test", "svc", "value-only", "1.0.0", [8u8; 32])
+                    .unwrap();
+            let _pub = foreign
+                .provide_portable(
+                    svc_name.clone(),
+                    svc_contract.clone(),
+                    portable_endpoint(|req| Box::pin(async move { Ok(req) })),
+                )
+                .unwrap();
+            let svc = foreign.try_portable(&svc_name, &svc_contract).unwrap();
+            let unit_pkt = ValuePacket {
+                root: 0,
+                nodes: vec![PortableValueNode::Unit],
+            };
+
+            let sender_only = PortableCallEnvelope::new(unit_pkt.clone())
+                .attach_stream_sender(tx1.stage_transfer());
+            let err1 = svc
+                .invoke_call(sender_only)
+                .await
+                .expect_err("sender-only envelope must be rejected by value-only endpoint");
+            assert!(matches!(
+                err1.error(),
+                PortableServiceError::Provider(PortableServiceFailure { code, .. })
+                    if code == "portable-claims-unsupported"
+            ));
+            drop(err1);
+            rx1.close().await.unwrap();
+
+            let (tx2, rx2) = borrowed.open_stream(1).unwrap();
+            let receiver_only =
+                PortableCallEnvelope::new(unit_pkt).attach_stream_receiver(rx2.stage_transfer());
+            let err2 = svc
+                .invoke_call(receiver_only)
+                .await
+                .expect_err("receiver-only envelope must be rejected by value-only endpoint");
+            assert!(matches!(
+                err2.error(),
+                PortableServiceError::Provider(PortableServiceFailure { code, .. })
+                    if code == "portable-claims-unsupported"
+            ));
+            drop(err2);
+            drop(tx2);
+
+            owned.release().await.unwrap();
+            fiber.dispose().await.unwrap();
+        }
+    }
+}

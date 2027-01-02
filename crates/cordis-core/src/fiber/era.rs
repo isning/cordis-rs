@@ -17,6 +17,17 @@ use crate::plugin::{PreparedChange, PreparedPlugin};
 use super::spawn::{SpawnError, spawn_prepared_era_successor};
 use super::{EraSwapError, EraSwapFailure, Fiber, FiberHandle, LifecycleOperation};
 
+#[cfg(test)]
+pub(super) struct EraSnapshotDropProbe {
+    pub(super) target: super::FiberId,
+    pub(super) reached: Arc<std::sync::Barrier>,
+    pub(super) resume: Arc<std::sync::Barrier>,
+}
+
+#[cfg(test)]
+pub(super) static ERA_SNAPSHOT_DROP_PROBE: parking_lot::Mutex<Option<Arc<EraSnapshotDropProbe>>> =
+    parking_lot::Mutex::new(None);
+
 enum EraOwnerFailure {
     Transaction(EraSwapError),
     InputDropPanic(InputDropPanic),
@@ -54,6 +65,52 @@ impl Drop for InputDropPanic {
     fn drop(&mut self) {
         if self.payload.is_some() {
             self.report();
+        }
+    }
+}
+
+/// Unwind-safe RAII guard holding `source.slot` (`INERTIA_ACTIVE`) between
+/// `slot.claim().await` and completion-task handoff in [`FiberHandle::era_swap`].
+///
+/// - Before `claim_terminal_while_gated()` commits terminal ownership (`owns_terminal_claim == false`),
+///   dropping this guard (on early error return or user destructor panic while dropping
+///   `retained_snapshot` / `entry_dependents`) immediately releases `slot.abandon()`.
+/// - Once `claim_terminal_while_gated()` commits terminal ownership (`owns_terminal_claim == true`),
+///   an unwind before `spawn_completion` transfers full terminal teardown
+///   (`complete_claimed_dispose`, which drains disposables, calls `slot.abandon()`,
+///   releases residency, and notifies `dispose_done`) onto `runtime_binding().spawn_completion(...)`
+///   so neither `InertiaSlot` nor `wait_dispose_complete` can ever wedge.
+struct AbandonSlotOnDrop {
+    fiber: Option<Arc<Fiber>>,
+    owns_terminal_claim: bool,
+}
+
+impl AbandonSlotOnDrop {
+    fn new(fiber: Arc<Fiber>) -> Self {
+        Self {
+            fiber: Some(fiber),
+            owns_terminal_claim: false,
+        }
+    }
+
+    fn into_claimed_source(mut self) -> Arc<Fiber> {
+        self.fiber
+            .take()
+            .expect("claimed source fiber is owned until completion handoff")
+    }
+}
+
+impl Drop for AbandonSlotOnDrop {
+    fn drop(&mut self) {
+        let Some(fiber) = self.fiber.take() else {
+            return;
+        };
+        if self.owns_terminal_claim {
+            let _join = fiber.runtime_binding().spawn_completion(async move {
+                fiber.complete_claimed_dispose().await;
+            });
+        } else {
+            fiber.slot.abandon();
         }
     }
 }
@@ -160,15 +217,21 @@ impl FiberHandle {
         // lifecycle pass holds the slot; capture its edges only after winning
         // that slot, before the irreversible terminal claim.
         self.fiber.slot.claim().await;
+        let mut slot_guard = AbandonSlotOnDrop::new(Arc::clone(&self.fiber));
         if !self.fiber.is_alive() {
-            self.fiber.slot.abandon();
             return Err(EraSwapError::Closed);
         }
         // Lifecycle and admission operations that need both locks take the
         // generation gate before the cleanup journal. Taking it first closes
         // new publication admission without inverting that shared order.
         let roster_root = self.fiber.spawn_state.root();
-        let (old_publication_edges, mut entry_dependents, retained_snapshot, recursion_err, already_disposing) = {
+        let (
+            old_publication_edges,
+            mut entry_dependents,
+            retained_snapshot,
+            recursion_err,
+            already_disposing,
+        ) = {
             let _roster_gate = roster_root
                 .as_ref()
                 .map(|root| root.harness_terminal_gate.lock());
@@ -186,14 +249,14 @@ impl FiberHandle {
                     .filter(|probe| &probe.target == self.fiber.id())
                     .cloned();
                 if let Some(probe) = probe {
-                    probe.reached.wait();
-                    probe.resume.wait();
+                    crate::test_barrier_wait(&probe.reached);
+                    crate::test_barrier_wait(&probe.resume);
                 }
             }
             let old_publication_edges = recipe.root.services.slots_owned_by(&self.fiber);
             // Retain the fallback Registry snapshot and dependent Arcs until
             // after all three locks are released so no user-defined Drop runs
-            // under lock (AP-51).
+            // under lock.
             let (entry_dependents, retained_snapshot) = recipe
                 .root
                 .dependents_for_edges_with_retention(&old_publication_edges);
@@ -210,7 +273,11 @@ impl FiberHandle {
                 }
             }
             let already_disposing = if recursion_err.is_none() {
-                self.fiber.claim_terminal_while_gated()
+                let already = self.fiber.claim_terminal_while_gated();
+                if !already {
+                    slot_guard.owns_terminal_claim = true;
+                }
+                already
             } else {
                 false
             };
@@ -222,10 +289,21 @@ impl FiberHandle {
                 already_disposing,
             )
         };
+        #[cfg(test)]
+        {
+            let probe = ERA_SNAPSHOT_DROP_PROBE
+                .lock()
+                .as_ref()
+                .filter(|probe| probe.target == *self.fiber.id())
+                .cloned();
+            if let Some(probe) = probe {
+                crate::test_barrier_wait(&probe.reached);
+                crate::test_barrier_wait(&probe.resume);
+            }
+        }
         drop(retained_snapshot);
         if let Some(error) = recursion_err {
             drop(entry_dependents);
-            self.fiber.slot.abandon();
             return Err(EraSwapError::Recursion(error));
         }
         // Fresh-query dependents are not knowable yet. Preserve the current
@@ -234,16 +312,15 @@ impl FiberHandle {
         let caller_attribution = super::settle_ctx::capture_attribution();
         entry_dependents.retain(|dependent| !std::ptr::eq(self.fiber.as_ref(), dependent.as_ref()));
         if already_disposing {
-            self.fiber.slot.abandon();
             return Err(EraSwapError::Closed);
         }
 
-        let source = self.fiber.clone();
         let completion_root = recipe.root.clone();
         let completion_edges = old_publication_edges.clone();
-        let completion_source = source.clone();
+        let completion_source = Arc::clone(&self.fiber);
         let (send, receive) = tokio::sync::oneshot::channel();
         let binding = recipe.root.runtime.clone();
+        let source = slot_guard.into_claimed_source();
         let _join = binding.spawn_completion(super::settle_ctx::with_attribution(
             caller_attribution,
             async move {
@@ -327,11 +404,13 @@ async fn run_committed_replacement(
     old_publication_edges: Vec<(String, RealmKey)>,
     entry_dependents: Vec<Arc<Fiber>>,
 ) -> std::result::Result<FiberHandle, EraOwnerFailure> {
+    #[cfg(any(test, feature = "internal-api"))]
     let runtime_domain_shutdown = source.runtime_domain_shutdown();
     // Keep shared executor-domain membership continuous across the terminal
     // handoff. Without this bridge, the source can release the final lease
     // before its successor acquires one, allowing an unrelated Harness to
     // retire the still-in-use domain in that gap.
+    #[cfg(any(test, feature = "internal-api"))]
     let mut runtime_domain_handoff = runtime_domain_shutdown
         .as_ref()
         .and_then(crate::plugin::RuntimeDomainShutdown::acquire_member);
@@ -351,13 +430,18 @@ async fn run_committed_replacement(
         spawning_ctx,
         root,
     } = recipe;
+    #[cfg(any(test, feature = "internal-api"))]
     let contract = match plugin_key {
         crate::registry::PluginKey::Typed(contract) => contract,
+        #[cfg(feature = "internal-api")]
         crate::registry::PluginKey::Foreign(contract, _) => contract,
+        #[cfg(test)]
         crate::registry::PluginKey::Anonymous(_) => {
             unreachable!("era recipes are installed only for prepared Plugin Fibers")
         }
     };
+    #[cfg(not(any(test, feature = "internal-api")))]
+    let crate::registry::PluginKey::Typed(contract) = plugin_key;
 
     // The old user Input is destroyed by into_successor. A panic there must
     // not drop the detached owner before the final affected-dependent barrier.
@@ -369,6 +453,7 @@ async fn run_committed_replacement(
         }),
         Err(payload) => {
             converge_final(&root, &old_publication_edges, &source, None).await;
+            #[cfg(any(test, feature = "internal-api"))]
             release_runtime_domain_handoff(&mut runtime_domain_handoff).await;
             return Err(EraOwnerFailure::InputDropPanic(InputDropPanic {
                 payload: Some(payload),
@@ -386,6 +471,7 @@ async fn run_committed_replacement(
             inject,
             contract,
             registry_key: plugin_key,
+            #[cfg(any(test, feature = "internal-api"))]
             runtime_domain_shutdown,
         },
     )
@@ -400,6 +486,7 @@ async fn run_committed_replacement(
             // query so an Incomplete result cannot outrun target changes that
             // landed while successor creation was in flight.
             converge_final(&root, &old_publication_edges, &source, None).await;
+            #[cfg(any(test, feature = "internal-api"))]
             release_runtime_domain_handoff(&mut runtime_domain_handoff).await;
             return Err(EraOwnerFailure::Transaction(EraSwapError::Incomplete(
                 map_spawn_failure(error),
@@ -417,10 +504,12 @@ async fn run_committed_replacement(
         Some(&successor.fiber),
     )
     .await;
+    #[cfg(any(test, feature = "internal-api"))]
     release_runtime_domain_handoff(&mut runtime_domain_handoff).await;
     Ok(successor)
 }
 
+#[cfg(any(test, feature = "internal-api"))]
 async fn release_runtime_domain_handoff(
     handoff: &mut Option<crate::plugin::RuntimeDomainMemberLease>,
 ) {
@@ -561,6 +650,8 @@ mod tests {
     };
     use crate::fiber::{EraSwapError, EraSwapFailure, FiberState, SpawnError};
     use crate::logger::{BufferExporter, Level};
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_harness as harness;
     use crate::{Context, InjectSpec, Plugin, PreparedChange, PreparedPlugin, Service};
     #[cfg(feature = "internal-api")]
     use crate::{RuntimeDomainRetirement, RuntimeDomainShutdown};
@@ -615,8 +706,8 @@ mod tests {
         }
     }
 
+    crate::test_harness::cordis_test! {
     #[cfg(feature = "internal-api")]
-    #[tokio::test]
     async fn failed_successor_joins_pending_domain_retirement_before_returning() {
         let entered = Arc::new(Notify::new());
         let resume = Arc::new(Notify::new());
@@ -662,8 +753,9 @@ mod tests {
         ));
         assert_eq!(domain.shutdown().await, RuntimeDomainRetirement::Shutdown);
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn racing_swaps_admit_exactly_one_successor_fiber() {
         let root = Context::new();
         let source = root
@@ -686,8 +778,9 @@ mod tests {
         let winner = left.ok().or_else(|| right.ok()).unwrap();
         winner.dispose().await.unwrap();
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn unconsumed_success_offer_cleans_the_offered_successor() {
         let root = Context::new();
         let source = root
@@ -716,6 +809,7 @@ mod tests {
             .await
             .unwrap();
         source.dispose().await.unwrap();
+    }
     }
 
     #[test]
@@ -841,7 +935,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    crate::test_harness::cordis_test! {
     async fn entry_convergence_contains_a_disposed_dependent_last_arc() {
         let root = Context::new();
         let buffer = Arc::new(BufferExporter::new(16, Level::Debug).unwrap());
@@ -942,6 +1036,7 @@ mod tests {
         successor.dispose().await.unwrap();
         survivor.dispose().await.unwrap();
     }
+    }
 
     // The undelivered-successor regression's panic source: the change's
     // input, whose destructor panics once armed, parked inside the
@@ -981,7 +1076,7 @@ mod tests {
     // one public route to an undelivered successor: the owner's send fails,
     // the handoff guard detaches the cleanup, and the cleanup's trailing
     // successor drop destroys the change's user Input.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    crate::test_harness::cordis_test! {
     async fn cancelled_swap_cleanup_contains_the_successor_input_destruction() {
         let root = Context::new();
         let buffer = Arc::new(BufferExporter::new(16, Level::Debug).unwrap());
@@ -1127,6 +1222,7 @@ mod tests {
 
         survivor.dispose().await.unwrap();
     }
+    }
 
     // The undelivered cleanup's own convergence pass can meet a disposed
     // dependent's armed Input destructor mid-loop. The pass must contain the
@@ -1136,7 +1232,7 @@ mod tests {
     // survivor sits after the panic in the loop; the successor's trailing
     // drop runs only once the loop completed, so its destruction is the
     // loop-continuation proof.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    crate::test_harness::cordis_test! {
     async fn undelivered_cleanup_converges_past_a_dependent_destructor_panic() {
         let root = Context::new();
         let buffer = Arc::new(BufferExporter::new(16, Level::Debug).unwrap());
@@ -1344,13 +1440,14 @@ mod tests {
 
         survivor.dispose().await.unwrap();
     }
+    }
 
     // The final convergence pass re-queries dependents after successor
     // visibility; a dependent live at that capture can be disposed and
     // dropped before the pass drops its handle. The probe parks the pass
     // between the dependent's ready() and its drop; the skip counter lets
     // the earlier entry pass (same dependent, still live) run through.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    crate::test_harness::cordis_test! {
     async fn final_convergence_contains_a_disposed_dependent_last_arc() {
         let root = Context::new();
         let buffer = Arc::new(BufferExporter::new(16, Level::Debug).unwrap());
@@ -1460,4 +1557,10 @@ mod tests {
 
         successor.dispose().await.unwrap();
     }
+    }
 }
+
+#[cfg(test)]
+#[cfg(not(target_family = "wasm"))]
+#[path = "era_unwind_tests.rs"]
+mod era_unwind_tests;

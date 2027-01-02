@@ -39,8 +39,13 @@ error[E0423]: cannot initialize a tuple struct which contains private fields
 note: constructor is not visible here due to private fields
   --> src/fiber/mod.rs
    |
-   | pub struct FiberId(Arc<u8>);
-   |                    ^^^^^^^ private field
+   | pub struct FiberId(Arc<u64>);
+   |                    ^^^^^^^^ private field
+help: you might have meant to use the `fresh` associated function
+   |
+10 -     let _forged = FiberId(std::sync::Arc::new(0));
+10 +     let _forged = FiberId::fresh();
+   |
 
 error[E0599]: no method named `registry` found for struct `cordis_core::Context` in the current scope
   --> tests/ui-spawn/fail/identity_and_registry_are_opaque.rs:12:25

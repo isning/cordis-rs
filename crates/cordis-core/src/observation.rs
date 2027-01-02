@@ -10,7 +10,6 @@ use crate::event::{
 };
 use crate::fiber::{FiberId, FiberRole, FiberState};
 use crate::service::{ServiceOccurrenceId, ServiceRealm};
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -165,7 +164,10 @@ pub enum RuntimeObservation {
         /// the currently visible occurrence exposes a Portable lane.
         #[cfg(feature = "experimental-foreign")]
         #[doc(hidden)]
-        portable: Option<(crate::service::PortableContract, crate::codec::WireCodecMask)>,
+        portable: Option<(
+            crate::service::PortableContract,
+            crate::codec::WireCodecMask,
+        )>,
     },
     /// One exact Event listener occurrence registered or unregistered.
     #[non_exhaustive]
@@ -174,11 +176,8 @@ pub enum RuntimeObservation {
         change: ListenerChange,
         /// Opaque exact listener occurrence identity.
         listener: ListenerRegistrationId,
-        /// Native Event contract name retained for the stable Rust API.
-        event: &'static str,
-        /// Authoritative owned semantic Event name.
-        #[cfg(feature = "experimental-foreign")]
-        runtime_event: String,
+        /// Semantic Event contract name.
+        event: String,
         /// Semantic listener role.
         role: ListenerRole,
         /// Opaque registration Scope correlation identity.
@@ -191,11 +190,8 @@ pub enum RuntimeObservation {
     DispatchCompleted {
         /// Primitive dispatch operation.
         operation: EventOperation,
-        /// Native Event contract name retained for the stable Rust API.
-        event: &'static str,
-        /// Authoritative owned semantic Event name.
-        #[cfg(feature = "experimental-foreign")]
-        runtime_event: String,
+        /// Semantic Event contract name.
+        event: String,
         /// Correlation-only routing projection.
         routing: ObservationRouting,
         /// Semantic completion outcome.
@@ -208,7 +204,12 @@ impl RuntimeObservation {
     /// when this is a [`RuntimeObservation::ServiceVisibility`] transition whose
     /// currently visible occurrence exposes a Portable lane.
     #[cfg(feature = "experimental-foreign")]
-    pub fn portable_descriptor(&self) -> Option<(&crate::service::PortableContract, crate::codec::WireCodecMask)> {
+    pub fn portable_descriptor(
+        &self,
+    ) -> Option<(
+        &crate::service::PortableContract,
+        crate::codec::WireCodecMask,
+    )> {
         match self {
             Self::ServiceVisibility { portable, .. } => {
                 portable.as_ref().map(|(contract, mask)| (contract, *mask))
@@ -226,11 +227,21 @@ pub(crate) type ObservationCallback = Arc<
         + Send
         + Sync,
 >;
-type RegisteredObserver = Arc<
-    dyn Fn(RuntimeObservation) -> crate::effect::BoxFuture<std::result::Result<(), String>>
-        + Send
-        + Sync,
->;
+#[derive(Clone)]
+struct RegisteredObserver {
+    id: u64,
+    root: std::sync::Weak<crate::context::Root>,
+    axes: crate::context::ContextAxes,
+    callback: ObservationCallback,
+}
+
+fn release_observer_snapshot(mut snapshot: Arc<Vec<RegisteredObserver>>) {
+    if let Some(entries) = Arc::get_mut(&mut snapshot) {
+        for entry in entries.drain(..) {
+            crate::contained::contain("runtime observer drop", None, || drop(entry.callback));
+        }
+    }
+}
 
 pub(crate) mod runtime_observer_sealed {
     use super::ObservationCallback;
@@ -252,7 +263,7 @@ pub(crate) struct ObservationHub {
     /// Private cleanup-key space only; never a delivery-order authority.
     next_id: AtomicU64,
     observer_count: AtomicUsize,
-    observers: parking_lot::Mutex<HashMap<u64, RegisteredObserver>>,
+    observers: parking_lot::Mutex<Arc<Vec<RegisteredObserver>>>,
     runtime: Arc<crate::runtime::RuntimeBinding>,
     #[cfg(test)]
     records: parking_lot::Mutex<Vec<RuntimeObservation>>,
@@ -263,7 +274,7 @@ impl ObservationHub {
         Self {
             next_id: AtomicU64::new(0),
             observer_count: AtomicUsize::new(0),
-            observers: parking_lot::Mutex::new(HashMap::new()),
+            observers: parking_lot::Mutex::new(Arc::new(Vec::new())),
             runtime,
             #[cfg(test)]
             records: parking_lot::Mutex::new(Vec::new()),
@@ -274,23 +285,31 @@ impl ObservationHub {
 struct ObserverPublish<'a> {
     hub: &'a ObservationHub,
     id: u64,
-    callback: Option<RegisteredObserver>,
+    root: std::sync::Weak<crate::context::Root>,
+    axes: crate::context::ContextAxes,
+    callback: Option<ObservationCallback>,
+    previous: Option<Arc<Vec<RegisteredObserver>>>,
 }
 impl crate::gated::PublishStep for ObserverPublish<'_> {
     type Output = ();
     type Error = crate::gated::PublishRefused;
 
     fn publish(&mut self) -> std::result::Result<(), crate::gated::PublishRefused> {
-        let mut observers = self.hub.observers.lock();
-        match observers.entry(self.id) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(self.callback.take().expect("observer publish runs once"));
-                self.hub.observer_count.fetch_add(1, Ordering::Release);
-            }
-            std::collections::hash_map::Entry::Occupied(_) => {
-                unreachable!("observer identities are fresh and never reused")
-            }
-        }
+        let mut guard = self.hub.observers.lock();
+        debug_assert!(
+            guard.iter().all(|entry| entry.id != self.id),
+            "observer identities are fresh and never reused"
+        );
+        let mut next = Vec::with_capacity(guard.len() + 1);
+        next.extend(guard.iter().cloned());
+        next.push(RegisteredObserver {
+            id: self.id,
+            root: self.root.clone(),
+            axes: self.axes.clone(),
+            callback: self.callback.take().expect("observer publish runs once"),
+        });
+        self.previous = Some(std::mem::replace(&mut *guard, Arc::new(next)));
+        self.hub.observer_count.fetch_add(1, Ordering::Release);
         Ok(())
     }
 }
@@ -304,17 +323,38 @@ impl ObservationHub {
     where
         O: RuntimeObserver,
     {
-        let id = self
-            .next_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                current.checked_add(1)
-            })
-            .expect("Runtime observer identity space exhausted")
-            + 1;
+        self.register_for(ctx, crate::gated::RegistrationGeneration::Current, observer)
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub(crate) fn register_in_generation<O>(
+        self: &Arc<Self>,
+        ctx: &crate::Context,
+        generation: &crate::fiber::GenerationId,
+        observer: O,
+    ) -> std::result::Result<(), crate::effect::EffectRegistrationError>
+    where
+        O: RuntimeObserver,
+    {
+        self.register_for(
+            ctx,
+            crate::gated::RegistrationGeneration::Exact(generation.clone()),
+            observer,
+        )
+    }
+
+    fn register_for<O>(
+        self: &Arc<Self>,
+        ctx: &crate::Context,
+        generation: crate::gated::RegistrationGeneration,
+        observer: O,
+    ) -> std::result::Result<(), crate::effect::EffectRegistrationError>
+    where
+        O: RuntimeObserver,
+    {
+        let id = crate::runtime::fetch_checked_add_one_u64(&self.next_id, Ordering::Relaxed)
+            .expect("Runtime observer identity space exhausted");
         let callback = runtime_observer_sealed::Sealed::into_callback(observer);
-        let registration = ctx.clone();
-        let callback: RegisteredObserver =
-            Arc::new(move |record| callback(registration.clone(), record));
         let hub = self.clone();
         let cleanup = crate::effect::sync_cleanup(move || {
             hub.remove(id);
@@ -322,10 +362,19 @@ impl ObservationHub {
         let mut publish = ObserverPublish {
             hub: self,
             id,
+            root: Arc::downgrade(&ctx.root),
+            axes: ctx.axes(),
             callback: Some(callback),
+            previous: None,
         };
-        crate::gated::push_gated(ctx.fiber(), cleanup, &mut publish)
+        crate::gated::push_gated_for(ctx.fiber(), generation, cleanup, &mut publish)
             .map_err(|_| crate::effect::EffectRegistrationError::InactiveContext)?;
+        release_observer_snapshot(
+            publish
+                .previous
+                .take()
+                .expect("successful gated publish populates previous snapshot"),
+        );
         Ok(())
     }
 
@@ -348,17 +397,25 @@ impl ObservationHub {
     }
 
     fn remove(&self, id: u64) {
-        let removed = {
-            let mut observers = self.observers.lock();
-            let removed = observers.remove(&id);
-            if removed.is_some() {
-                self.observer_count.fetch_sub(1, Ordering::Release);
+        let previous = {
+            let mut guard = self.observers.lock();
+            let index = guard
+                .iter()
+                .position(|entry| entry.id == id)
+                .expect("armed cleanup owns one live observer entry");
+            let mut next = Vec::with_capacity(guard.len() - 1);
+            for (i, entry) in guard.iter().enumerate() {
+                if i != index {
+                    next.push(entry.clone());
+                }
             }
-            removed
+            let previous = std::mem::replace(&mut *guard, Arc::new(next));
+            self.observer_count.fetch_sub(1, Ordering::Release);
+            previous
         };
         // The callback may be the last Arc retaining arbitrary observer captures.
-        // Destroy it only after observer bookkeeping synchronization is released.
-        drop(removed);
+        // Destroy it outside observer bookkeeping synchronization under panic containment.
+        release_observer_snapshot(previous);
     }
 
     pub(crate) fn publish(&self, record: RuntimeObservation) {
@@ -368,17 +425,23 @@ impl ObservationHub {
         if self.observer_count.load(Ordering::Acquire) == 0 {
             return;
         }
-        let observers = self.observers.lock().values().cloned().collect::<Vec<_>>();
-        if observers.is_empty() {
-            return;
-        }
-        for callback in observers {
+        let snapshot = Arc::clone(&*self.observers.lock());
+        for entry in snapshot.iter() {
+            let Some(root) = entry.root.upgrade() else {
+                continue;
+            };
+            let ctx = entry.axes.bind(&root);
+            let callback = Arc::clone(&entry.callback);
             let record = record.clone();
-            // The callback context was captured by the registration wrapper;
+            // The callback context was reconstructed from weak Root + axes;
             // publication owns no source-operation completion dependency.
             self.runtime.spawn_observation(async move {
-                let outcome =
-                    crate::contained::catch_contained(async move { callback(record).await }).await;
+                let outcome = crate::contained::catch_contained(async move {
+                    let result = callback(ctx, record).await;
+                    drop(callback);
+                    result
+                })
+                .await;
                 match outcome {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => crate::contained::report_text(
@@ -392,6 +455,7 @@ impl ObservationHub {
                 }
             });
         }
+        release_observer_snapshot(snapshot);
     }
 
     #[cfg(test)]
@@ -451,47 +515,73 @@ impl FiberSnapshot {
     }
 }
 
-/// One current occupied Service publication occurrence.
-#[derive(Debug, Clone)]
-pub struct ServiceSnapshot {
+/// Internal representation of [`ServiceSnapshot`].
+#[derive(Clone)]
+pub(crate) struct ServiceSnapshotInner {
     pub(crate) id: ServicePublicationId,
     pub(crate) service: String,
     pub(crate) realm: ServiceRealm,
     pub(crate) provider: FiberId,
     pub(crate) visible: bool,
     #[cfg(feature = "experimental-foreign")]
-    pub(crate) portable: Option<(crate::service::PortableContract, crate::codec::WireCodecMask)>,
-    #[cfg(not(feature = "experimental-foreign"))]
-    #[allow(dead_code)]
-    pub(crate) portable: (),
+    pub(crate) portable: Option<(
+        crate::service::PortableContract,
+        crate::codec::WireCodecMask,
+    )>,
+}
+
+/// One current occupied Service publication occurrence.
+#[derive(Clone)]
+pub struct ServiceSnapshot {
+    pub(crate) inner: ServiceSnapshotInner,
+}
+
+impl std::fmt::Debug for ServiceSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("ServiceSnapshot");
+        s.field("id", &self.inner.id)
+            .field("service", &self.inner.service)
+            .field("realm", &self.inner.realm)
+            .field("provider", &self.inner.provider)
+            .field("visible", &self.inner.visible);
+        #[cfg(feature = "experimental-foreign")]
+        s.field("portable", &self.inner.portable);
+        s.finish()
+    }
 }
 
 impl ServiceSnapshot {
     /// Opaque correlation identity only; it grants no mutation authority.
     pub fn id(&self) -> &ServicePublicationId {
-        &self.id
+        &self.inner.id
     }
     /// Service contract name.
     pub fn service(&self) -> &str {
-        &self.service
+        &self.inner.service
     }
     /// Exact Runtime-local Service realm.
     pub fn realm(&self) -> &ServiceRealm {
-        &self.realm
+        &self.inner.realm
     }
     /// Opaque provider Fiber correlation identity.
     pub fn provider(&self) -> &FiberId {
-        &self.provider
+        &self.inner.provider
     }
     /// Whether the occupied occurrence is currently lookup-visible.
     pub fn visible(&self) -> bool {
-        self.visible
+        self.inner.visible
     }
     /// Returns the published Portable contract and supported wire codec bitmask
     /// if this service occurrence exposes a Portable lane.
     #[cfg(feature = "experimental-foreign")]
-    pub fn portable_descriptor(&self) -> Option<(&crate::service::PortableContract, crate::codec::WireCodecMask)> {
-        self.portable
+    pub fn portable_descriptor(
+        &self,
+    ) -> Option<(
+        &crate::service::PortableContract,
+        crate::codec::WireCodecMask,
+    )> {
+        self.inner
+            .portable
             .as_ref()
             .map(|(contract, mask)| (contract, *mask))
     }
@@ -527,6 +617,8 @@ mod tests {
     use crate::Context;
     use crate::fiber::Fiber;
     use crate::registry::PluginKey;
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_harness as harness;
 
     #[test]
     fn disposed_record_remains_visible_until_exact_residency_unlink() {
@@ -587,7 +679,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn loading_install_is_not_visibility_but_active_and_unlink_are_committed_records() {
         let ctx = Context::new();
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -673,6 +765,7 @@ mod tests {
             1
         );
     }
+    }
 
     struct Ping;
     impl crate::Event for Ping {
@@ -693,7 +786,7 @@ mod tests {
         type Output = u32;
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn exact_listener_and_primitive_completion_use_semantic_vocabulary() {
         use crate::event::{ListenerOptions, observer_sync, responder_sync};
         let ctx = Context::new();
@@ -765,6 +858,7 @@ mod tests {
             vec![EventOperation::Query, EventOperation::Waterfall]
         );
     }
+    }
 
     struct Plain;
     impl crate::Plugin for Plain {
@@ -787,7 +881,7 @@ mod tests {
         Panic,
     }
 
-    async fn t112_lifecycle_publication_ledger(mode: ObserverFailure) -> Vec<String> {
+    async fn lifecycle_publication_ledger(mode: ObserverFailure) -> Vec<String> {
         use crate::event::observer;
 
         let ctx = Context::new();
@@ -803,9 +897,9 @@ mod tests {
                     }
                     match mode {
                         ObserverFailure::Error => {
-                            Err::<(), _>(std::io::Error::other("T112 observer error"))
+                            Err::<(), _>(std::io::Error::other("observer error"))
                         }
-                        ObserverFailure::Panic => panic!("T112 observer panic"),
+                        ObserverFailure::Panic => panic!("observer panic"),
                         ObserverFailure::None => unreachable!(),
                     }
                 }
@@ -831,7 +925,7 @@ mod tests {
                 .fibers()
                 .iter()
                 .all(|record| record.role() != FiberRole::Ordinary),
-            "T112 source Fiber must leave residency"
+            "source Fiber must leave residency"
         );
         ctx.root
             .observations
@@ -849,77 +943,80 @@ mod tests {
             .collect()
     }
 
-    #[tokio::test]
-    async fn t112_observer_failures_preserve_exact_lifecycle_publication_ledger() {
-        let baseline = t112_lifecycle_publication_ledger(ObserverFailure::None).await;
+    crate::test_harness::cordis_test! {
+    async fn observer_failures_preserve_exact_lifecycle_publication_ledger() {
+        let baseline = lifecycle_publication_ledger(ObserverFailure::None).await;
         assert!(
             !baseline.is_empty(),
             "publication ledger must be discriminating"
         );
         assert_eq!(
-            t112_lifecycle_publication_ledger(ObserverFailure::Error).await,
+            lifecycle_publication_ledger(ObserverFailure::Error).await,
             baseline,
             "observer errors cannot alter source lifecycle publications"
         );
         assert_eq!(
-            t112_lifecycle_publication_ledger(ObserverFailure::Panic).await,
+            lifecycle_publication_ledger(ObserverFailure::Panic).await,
             baseline,
             "observer panics cannot alter source lifecycle publications"
         );
     }
-
-    #[tokio::test]
-    async fn restart_preserves_residency_while_era_swap_replaces_it_and_manual_withdraw_is_exact() {
-        let ctx = Context::new();
-        let fiber_handle = ctx
-            .spawn(crate::PreparedPlugin::from_input(Plain, ()))
-            .await
-            .unwrap();
-        ctx.root.observations.take();
-
-        fiber_handle.restart().await.unwrap();
-        let restarted = ctx.root.observations.take();
-        assert!(
-            !restarted
-                .iter()
-                .any(|r| matches!(r, RuntimeObservation::FiberResidency { .. })),
-            "same-Fiber restart is not a residency transition"
-        );
-
-        let old = fiber_handle.id();
-        let successor = fiber_handle
-            .era_swap(crate::PreparedChange::from_input::<Plain>(()))
-            .await
-            .unwrap();
-        let replaced = ctx.root.observations.take();
-        assert!(replaced.iter().any(|r| matches!(r,
-            RuntimeObservation::FiberResidency { change: ResidencyChange::Removed, fiber } if fiber.id() == &old)));
-        assert!(replaced.iter().any(|r| matches!(r,
-            RuntimeObservation::FiberResidency { change: ResidencyChange::Admitted, fiber } if fiber.id() == &successor.id())));
-
-        let publication = ctx.provide(Arc::new(ProbeService)).unwrap();
-        let published = ctx.root.observations.take();
-        assert!(published.iter().any(|r| matches!(
-            r,
-            RuntimeObservation::ServiceVisibility {
-                previous: None,
-                current: Some(_),
-                ..
-            }
-        )));
-        publication.remove().unwrap();
-        let withdrawn = ctx.root.observations.take();
-        assert!(withdrawn.iter().any(|r| matches!(
-            r,
-            RuntimeObservation::ServiceVisibility {
-                previous: Some(_),
-                current: None,
-                ..
-            }
-        )));
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
+        async fn restart_preserves_residency_while_era_swap_replaces_it_and_manual_withdraw_is_exact() {
+            let ctx = Context::new();
+            let fiber_handle = ctx
+                .spawn(crate::PreparedPlugin::from_input(Plain, ()))
+                .await
+                .unwrap();
+            ctx.root.observations.take();
+
+            fiber_handle.restart().await.unwrap();
+            let restarted = ctx.root.observations.take();
+            assert!(
+                !restarted
+                    .iter()
+                    .any(|r| matches!(r, RuntimeObservation::FiberResidency { .. })),
+                "same-Fiber restart is not a residency transition"
+            );
+
+            let old = fiber_handle.id();
+            let successor = fiber_handle
+                .era_swap(crate::PreparedChange::from_input::<Plain>(()))
+                .await
+                .unwrap();
+            let replaced = ctx.root.observations.take();
+            assert!(replaced.iter().any(|r| matches!(r,
+                RuntimeObservation::FiberResidency { change: ResidencyChange::Removed, fiber } if fiber.id() == &old)));
+            assert!(replaced.iter().any(|r| matches!(r,
+                RuntimeObservation::FiberResidency { change: ResidencyChange::Admitted, fiber } if fiber.id() == &successor.id())));
+
+            let publication = ctx.provide(Arc::new(ProbeService)).unwrap();
+            let published = ctx.root.observations.take();
+            assert!(published.iter().any(|r| matches!(
+                r,
+                RuntimeObservation::ServiceVisibility {
+                    previous: None,
+                    current: Some(_),
+                    ..
+                }
+            )));
+            publication.remove().unwrap();
+            let withdrawn = ctx.root.observations.take();
+            assert!(withdrawn.iter().any(|r| matches!(
+                r,
+                RuntimeObservation::ServiceVisibility {
+                    previous: Some(_),
+                    current: None,
+                    ..
+                }
+            )));
+            let _ = ctx.dispose_fiber_graph_with_outcomes().await;
+    }
+        }
+
+    crate::test_harness::cordis_test! {
     async fn all_primitive_operations_report_semantic_outcomes() {
         use crate::event::observer_sync;
         let ctx = Context::new();
@@ -984,6 +1081,7 @@ mod tests {
             }
         )));
     }
+    }
 
     struct ObserverPlugin;
     impl crate::Plugin for ObserverPlugin {
@@ -1003,7 +1101,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn observer_count_tracks_lifecycle_and_short_circuits_lock_when_zero() {
         let ctx = Context::new();
         assert_eq!(ctx.root.observations.active_observer_count(), 0);
@@ -1016,9 +1114,7 @@ mod tests {
                 .observations
                 .publish(RuntimeObservation::DispatchCompleted {
                     operation: EventOperation::Emit,
-                    event: "zero-observer-fast-path",
-                    #[cfg(feature = "experimental-foreign")]
-                    runtime_event: "zero-observer-fast-path".to_owned(),
+                    event: "zero-observer-fast-path".to_owned(),
                     routing: ObservationRouting::Unscoped,
                     outcome: DispatchOutcomeKind::Completed,
                 });
@@ -1049,12 +1145,60 @@ mod tests {
                 .observations
                 .publish(RuntimeObservation::DispatchCompleted {
                     operation: EventOperation::Emit,
-                    event: "zero-observer-restored",
-                    #[cfg(feature = "experimental-foreign")]
-                    runtime_event: "zero-observer-restored".to_owned(),
+                    event: "zero-observer-restored".to_owned(),
                     routing: ObservationRouting::Unscoped,
                     outcome: DispatchOutcomeKind::Completed,
                 });
         }
+    }
+    }
+
+    #[test]
+    fn release_observer_snapshot_contains_panicking_capture_drop() {
+        struct DropBomb(bool);
+        impl Drop for DropBomb {
+            fn drop(&mut self) {
+                if self.0 {
+                    panic!("unshared-observer-capture-drop-panic");
+                }
+            }
+        }
+
+        let ctx = Context::new();
+        let bomb = DropBomb(true);
+        ctx.observe_runtime(crate::event::observer_sync(move |_, _| {
+            let _hold = &bomb;
+            Ok::<_, std::convert::Infallible>(())
+        }))
+        .unwrap();
+        assert_eq!(ctx.root.observations.active_observer_count(), 1);
+
+        // Removing the sole registered observer without any in-flight `publish`
+        // task makes `previous` the exclusive `Arc` owner (`strong_count == 1`),
+        // verifying `release_observer_snapshot` contains `Drop` panics out-of-lock.
+        crate::contained::quiet_hook(|| {
+            ctx.root.observations.remove(0);
+        });
+        assert_eq!(ctx.root.observations.active_observer_count(), 0);
+
+        let (orphaned_hub, weak_root) = {
+            let ephemeral = Context::new();
+            ephemeral
+                .observe_runtime(crate::event::observer_sync(|_, _| {
+                    Ok::<_, std::convert::Infallible>(())
+                }))
+                .unwrap();
+            (
+                ephemeral.root.observations.clone(),
+                Arc::downgrade(&ephemeral.root),
+            )
+        };
+        assert_eq!(weak_root.strong_count(), 0);
+        orphaned_hub.publish(RuntimeObservation::DispatchCompleted {
+            operation: EventOperation::Emit,
+            event: "dropped-root-skip".to_owned(),
+            routing: ObservationRouting::Unscoped,
+            outcome: DispatchOutcomeKind::Completed,
+        });
     }
 }

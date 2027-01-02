@@ -4,25 +4,33 @@
 //! so a deadline is a oneshot that a std scheduler thread fires, raced against
 //! the wait via `select`.
 //!
-//! One lazily started process-wide scheduler thread serves every armed
-//! deadline, so pending waits cost one ordered-map entry each rather than one
-//! OS thread each. Arming is fallible: the scheduler thread may be refused by
-//! the OS the first time it is needed, and that refusal is reported to the
-//! caller instead of panicking. A later arm retries the spawn.
+//! Zero and `Duration::MAX` deadlines settle synchronously without touching a
+//! system clock or spawning an OS thread (`Duration::ZERO -> Slot::Fired`,
+//! `Duration::MAX -> Slot::Never`). On host targets with a monotonic clock and
+//! threads, one lazily started process-wide scheduler thread serves every
+//! finite non-zero deadline; on clockless `wasm32-unknown-unknown`, finite
+//! non-zero deadlines fail honestly with [`DeadlineUnavailable`].
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::time::Instant;
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::oneshot;
 
 /// Exact identity of one armed deadline: earliest first, arming order breaks ties.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 type DeadlineKey = (Instant, u64);
 
-/// The process refused to start the deadline scheduler thread.
-#[derive(Debug)]
+/// The target platform has no monotonic deadline scheduler or refused to start
+/// the scheduler thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DeadlineUnavailable;
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 struct Schedule {
     armed: BTreeMap<DeadlineKey, oneshot::Sender<()>>,
     next_id: u64,
@@ -38,6 +46,7 @@ struct Schedule {
 /// caller's panicking `Waker` loses only that caller's wake. The worker also
 /// survives any other unexpected panic, and a lost worker is replaced at once
 /// whenever deadlines are still armed.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) struct DeadlineScheduler {
     schedule: Mutex<Schedule>,
     changed: Condvar,
@@ -51,8 +60,10 @@ pub(crate) struct DeadlineScheduler {
     exit_worker_once: std::sync::atomic::AtomicBool,
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 static SCHEDULER: DeadlineScheduler = DeadlineScheduler::new();
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl DeadlineScheduler {
     const fn new() -> Self {
         Self {
@@ -71,12 +82,26 @@ impl DeadlineScheduler {
         }
     }
 
-    /// Arm `timeout` from now. A deadline beyond the representable monotonic
-    /// clock never elapses and needs no scheduler; one already due fires
-    /// immediately. Otherwise the entry is inserted only once a worker exists,
-    /// so a refused spawn never drops a sender (which would read as elapsed).
+    /// Arm `timeout` from now. `Duration::ZERO` fires immediately and
+    /// `Duration::MAX` (or any deadline beyond the representable monotonic
+    /// clock) never elapses and needs no scheduler thread. Otherwise the entry
+    /// is inserted only once a worker exists, so a refused spawn never drops a
+    /// sender (which would read as elapsed).
     fn arm(&'static self, timeout: Duration) -> std::result::Result<Watchdog, DeadlineUnavailable> {
         let (sender, receiver) = oneshot::channel();
+        if timeout.is_zero() {
+            let _ = sender.send(());
+            return Ok(Watchdog {
+                receiver,
+                slot: Slot::Fired,
+            });
+        }
+        if timeout == Duration::MAX {
+            return Ok(Watchdog {
+                receiver,
+                slot: Slot::Never(sender),
+            });
+        }
         let now = Instant::now();
         let Some(deadline) = now.checked_add(timeout) else {
             return Ok(Watchdog {
@@ -84,13 +109,6 @@ impl DeadlineScheduler {
                 slot: Slot::Never(sender),
             });
         };
-        if deadline <= now {
-            let _ = sender.send(());
-            return Ok(Watchdog {
-                receiver,
-                slot: Slot::Fired,
-            });
-        }
 
         let key = self.insert(deadline, sender)?;
         Ok(Watchdog {
@@ -245,12 +263,13 @@ impl DeadlineScheduler {
 
 enum Slot {
     /// Registered with the scheduler; removed exactly on drop.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     Armed {
         scheduler: &'static DeadlineScheduler,
         key: DeadlineKey,
     },
-    /// Unrepresentable deadline: holding the sender keeps the arm pending.
-    Never(#[allow(dead_code)] oneshot::Sender<()>),
+    /// Unrepresentable or unbounded deadline: holding the sender keeps the arm pending.
+    Never(oneshot::Sender<()>),
     /// Already due when armed.
     Fired,
 }
@@ -279,15 +298,43 @@ impl Drop for Watchdog {
         // Close first: dropping the removed sender then cannot invoke this
         // waiter's own Waker, so cancellation runs no caller wake at all.
         self.receiver.close();
-        if let Slot::Armed { scheduler, key } = &self.slot {
-            scheduler.disarm(key);
+        match &self.slot {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            Slot::Armed { scheduler, key } => scheduler.disarm(key),
+            Slot::Never(sender) => {
+                debug_assert!(sender.is_closed());
+            }
+            Slot::Fired => {}
         }
     }
 }
 
 /// Arm a deadline `timeout` from now on the process-wide scheduler.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) fn watchdog(timeout: Duration) -> std::result::Result<Watchdog, DeadlineUnavailable> {
     SCHEDULER.arm(timeout)
+}
+
+/// Arm a clockless `wasm32-unknown-unknown` deadline: `Duration::ZERO` fires
+/// immediately, `Duration::MAX` stays pending forever, and any finite non-zero
+/// duration fails honestly with [`DeadlineUnavailable`].
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn watchdog(timeout: Duration) -> std::result::Result<Watchdog, DeadlineUnavailable> {
+    let (sender, receiver) = oneshot::channel();
+    if timeout.is_zero() {
+        let _ = sender.send(());
+        return Ok(Watchdog {
+            receiver,
+            slot: Slot::Fired,
+        });
+    }
+    if timeout == Duration::MAX {
+        return Ok(Watchdog {
+            receiver,
+            slot: Slot::Never(sender),
+        });
+    }
+    Err(DeadlineUnavailable)
 }
 
 /// Bounded wait for assertions that must NOT resolve in time: the
@@ -296,6 +343,7 @@ pub(crate) fn watchdog(timeout: Duration) -> std::result::Result<Watchdog, Deadl
 /// not leak" rows). Unit-tier arm: the contract tiers carry their own
 /// copy in `tests/common` (they are separate crates).
 #[cfg(test)]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) async fn bounded<T>(
     millis: u64,
     fut: impl std::future::Future<Output = T>,
@@ -310,6 +358,158 @@ pub(crate) async fn bounded<T>(
 }
 
 #[cfg(test)]
+mod arm_matrix_tests {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ExpectedSlotOutcome {
+        FiredImmediately,
+        NeverPending,
+        ArmedThenFires,
+        Unavailable,
+    }
+
+    struct DeadlineArmCase {
+        name: &'static str,
+        timeout: Duration,
+        refuse_worker: bool,
+        expected: ExpectedSlotOutcome,
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    const DEADLINE_ARM_CASES: &[DeadlineArmCase] = &[
+        DeadlineArmCase {
+            name: "zero_fires_immediately_without_worker_even_when_spawn_refused",
+            timeout: Duration::ZERO,
+            refuse_worker: true,
+            expected: ExpectedSlotOutcome::FiredImmediately,
+        },
+        DeadlineArmCase {
+            name: "zero_fires_immediately_under_normal_scheduler",
+            timeout: Duration::ZERO,
+            refuse_worker: false,
+            expected: ExpectedSlotOutcome::FiredImmediately,
+        },
+        DeadlineArmCase {
+            name: "duration_max_stays_never_pending_without_worker",
+            timeout: Duration::MAX,
+            refuse_worker: true,
+            expected: ExpectedSlotOutcome::NeverPending,
+        },
+        DeadlineArmCase {
+            name: "unrepresentable_huge_duration_overflows_instant_to_never",
+            timeout: Duration::from_secs(u64::MAX - 1),
+            refuse_worker: true,
+            expected: ExpectedSlotOutcome::NeverPending,
+        },
+        DeadlineArmCase {
+            name: "finite_nonzero_arms_and_fires_when_worker_allowed",
+            timeout: Duration::from_millis(5),
+            refuse_worker: false,
+            expected: ExpectedSlotOutcome::ArmedThenFires,
+        },
+        DeadlineArmCase {
+            name: "finite_nonzero_fails_closed_when_worker_refused",
+            timeout: Duration::from_millis(5),
+            refuse_worker: true,
+            expected: ExpectedSlotOutcome::Unavailable,
+        },
+    ];
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    const DEADLINE_ARM_CASES: &[DeadlineArmCase] = &[
+        DeadlineArmCase {
+            name: "wasm32_zero_fires_immediately",
+            timeout: Duration::ZERO,
+            refuse_worker: false,
+            expected: ExpectedSlotOutcome::FiredImmediately,
+        },
+        DeadlineArmCase {
+            name: "wasm32_duration_max_stays_never_pending",
+            timeout: Duration::MAX,
+            refuse_worker: false,
+            expected: ExpectedSlotOutcome::NeverPending,
+        },
+        DeadlineArmCase {
+            name: "wasm32_finite_nonzero_returns_deadline_unavailable",
+            timeout: Duration::from_millis(5),
+            refuse_worker: false,
+            expected: ExpectedSlotOutcome::Unavailable,
+        },
+    ];
+
+    #[test]
+    fn deadline_arm_matrix_and_exhaustive_drop_release() {
+        let mut failures = Vec::new();
+        for c in DEADLINE_ARM_CASES {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            let (res, sched) = {
+                let sched: &'static DeadlineScheduler =
+                    Box::leak(Box::new(DeadlineScheduler::new()));
+                sched
+                    .refuse_spawn
+                    .store(c.refuse_worker, std::sync::atomic::Ordering::SeqCst);
+                (sched.arm(c.timeout), Some(sched))
+            };
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            let (res, _sched): (Result<Watchdog, DeadlineUnavailable>, Option<()>) = {
+                let _ = c.refuse_worker;
+                (watchdog(c.timeout), None)
+            };
+
+            let actual = match res {
+                Err(DeadlineUnavailable) => ExpectedSlotOutcome::Unavailable,
+                Ok(mut wd) => match &wd.slot {
+                    Slot::Fired => {
+                        assert!(matches!(wd.receiver.try_recv(), Ok(())));
+                        drop(wd);
+                        ExpectedSlotOutcome::FiredImmediately
+                    }
+                    Slot::Never(_) => {
+                        assert!(matches!(
+                            wd.receiver.try_recv(),
+                            Err(oneshot::error::TryRecvError::Empty)
+                        ));
+                        drop(wd);
+                        ExpectedSlotOutcome::NeverPending
+                    }
+                    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                    Slot::Armed { .. } => {
+                        // Verify armed slot both fires AND disarms cleanly on early drop.
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while !matches!(wd.receiver.try_recv(), Ok(())) {
+                            assert!(Instant::now() < deadline, "armed deadline did not fire");
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        drop(wd);
+                        if let Some(s) = sched {
+                            let cancelled = s.arm(Duration::from_secs(300)).unwrap();
+                            assert_eq!(s.armed_len(), 1);
+                            drop(cancelled);
+                            assert_eq!(s.armed_len(), 0);
+                        }
+                        ExpectedSlotOutcome::ArmedThenFires
+                    }
+                },
+            };
+
+            if actual != c.expected {
+                failures.push(format!(
+                    "case [{}]: expected {:?}, got {:?}",
+                    c.name, c.expected, actual
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "DeadlineArmCase failures:\n{}",
+            failures.join("\n")
+        );
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;

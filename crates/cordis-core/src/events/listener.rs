@@ -4,7 +4,7 @@ use super::store::HookKind;
 use super::types::{
     DispatchError, ErasedPayload, Event, InvocationFailure, ListenerRegistrationId, ListenerRole,
 };
-use crate::context::Context;
+use crate::context::{Context, ContextAxes, Root};
 use crate::fiber::Fiber;
 use std::error::Error;
 use std::future::Future;
@@ -23,7 +23,7 @@ pub enum CallbackValue {
 pub type CallbackFuture =
     Pin<Box<dyn Future<Output = Result<CallbackValue, InvocationFailure>> + Send>>;
 #[doc(hidden)]
-pub type ErasedListener = Arc<dyn Fn(ErasedPayload) -> CallbackFuture + Send + Sync>;
+pub type ErasedListener = Arc<dyn Fn(&Arc<Root>, ErasedPayload) -> CallbackFuture + Send + Sync>;
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ChainError {
@@ -56,11 +56,10 @@ impl From<ChainError> for DispatchError {
 }
 
 #[doc(hidden)]
-pub type AroundFuture =
-    Pin<Box<dyn Future<Output = Result<ErasedPayload, ChainError>> + Send>>;
+pub type AroundFuture = Pin<Box<dyn Future<Output = Result<ErasedPayload, ChainError>> + Send>>;
 #[doc(hidden)]
 pub type ErasedAroundListener =
-    Arc<dyn Fn(ErasedPayload, NextFn) -> AroundFuture + Send + Sync>;
+    Arc<dyn Fn(&Arc<Root>, ErasedPayload, NextFn) -> AroundFuture + Send + Sync>;
 #[doc(hidden)]
 pub type NextCallback = Box<dyn FnOnce(ErasedPayload) -> AroundFuture + Send>;
 
@@ -68,10 +67,7 @@ pub type NextCallback = Box<dyn FnOnce(ErasedPayload) -> AroundFuture + Send>;
 pub struct NextFn(pub(crate) NextCallback);
 
 impl NextFn {
-    pub(crate) async fn call(
-        self,
-        payload: ErasedPayload,
-    ) -> Result<ErasedPayload, ChainError> {
+    pub(crate) async fn call(self, payload: ErasedPayload) -> Result<ErasedPayload, ChainError> {
         (self.0)(payload).await
     }
 }
@@ -179,10 +175,10 @@ impl ListenerRegistration {
 }
 
 mod sealed {
-    use super::{Context, Event, HookKind};
+    use super::{ContextAxes, Event, HookKind};
 
     pub trait ListenerImpl<E: Event>: Send + Sync + 'static {
-        fn into_hook(self, registration: Context) -> HookKind;
+        fn into_hook(self, registration: ContextAxes) -> HookKind;
     }
 }
 
@@ -210,30 +206,29 @@ where
 }
 
 // `Next` may carry an already-normalized downstream failure through an Around
-// callback. Preserve that identity; normalize only newly returned typed errors.
-fn normalize_returned<Err>(error: Err) -> InvocationFailure
+// callback. Preserve that identity without pre-allocating a formatted String;
+// normalize only newly returned typed errors.
+pub(crate) fn normalize_returned<Err>(error: Err) -> InvocationFailure
 where
     Err: Error + 'static,
 {
-    let diagnostic = error.to_string();
     let erased: Box<dyn Error> = Box::new(error);
     match erased.downcast::<InvocationFailure>() {
         Ok(failure) => *failure,
-        Err(_) => InvocationFailure::returned(diagnostic),
+        Err(erased) => InvocationFailure::returned(erased.to_string()),
     }
 }
 
-fn normalize_around_returned<Err>(error: Err) -> ChainError
+pub(crate) fn normalize_around_returned<Err>(error: Err) -> ChainError
 where
     Err: Error + 'static,
 {
-    let diagnostic = error.to_string();
     let erased: Box<dyn Error> = Box::new(error);
     match erased.downcast::<DispatchError>() {
         Ok(dispatch) => ChainError::from(*dispatch),
         Err(erased) => match erased.downcast::<InvocationFailure>() {
             Ok(failure) => ChainError::Invocation(*failure),
-            Err(_) => ChainError::Invocation(InvocationFailure::returned(diagnostic)),
+            Err(erased) => ChainError::Invocation(InvocationFailure::returned(erased.to_string())),
         },
     }
 }
@@ -250,25 +245,25 @@ pub struct MapperAdapter<C, const ASYNC: bool, T>(pub(crate) C, PhantomData<fn(T
 pub struct AroundAdapter<C, T>(pub(crate) C, PhantomData<fn(T) -> T>);
 
 pub trait ObserverAsync<E: Event>: Send + Sync + 'static {
-    fn erase(self, registration: Context) -> ErasedListener;
+    fn erase(self, registration: ContextAxes) -> ErasedListener;
 }
 pub trait ObserverSync<E: Event>: Send + Sync + 'static {
-    fn erase(self, registration: Context) -> ErasedListener;
+    fn erase(self, registration: ContextAxes) -> ErasedListener;
 }
 pub trait ResponderAsync<E: Event>: Send + Sync + 'static {
-    fn erase(self, registration: Context) -> ErasedListener;
+    fn erase(self, registration: ContextAxes) -> ErasedListener;
 }
 pub trait ResponderSync<E: Event>: Send + Sync + 'static {
-    fn erase(self, registration: Context) -> ErasedListener;
+    fn erase(self, registration: ContextAxes) -> ErasedListener;
 }
 pub trait MapperAsync<E: Event>: Send + Sync + 'static {
-    fn erase(self, registration: Context) -> ErasedListener;
+    fn erase(self, registration: ContextAxes) -> ErasedListener;
 }
 pub trait MapperSync<E: Event>: Send + Sync + 'static {
-    fn erase(self, registration: Context) -> ErasedListener;
+    fn erase(self, registration: ContextAxes) -> ErasedListener;
 }
 pub trait AroundCallback<E: Event>: Send + Sync + 'static {
-    fn erase(self, registration: Context) -> ErasedAroundListener;
+    fn erase(self, registration: ContextAxes) -> ErasedAroundListener;
 }
 
 impl<E, F, Fut, Err> ObserverAsync<E> for F
@@ -278,9 +273,9 @@ where
     Fut: Future<Output = Result<(), Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
-        Arc::new(move |payload| {
-            let fut = self(registration.clone(), downcast_args::<E>(payload));
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
+        Arc::new(move |root, payload| {
+            let fut = self(registration.bind(root), downcast_args::<E>(payload));
             Box::pin(async move {
                 fut.await
                     .map(|()| CallbackValue::Observer)
@@ -299,13 +294,13 @@ where
     Fut: Future<Output = Result<(), Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
         let StatefulCallback {
             factory, callback, ..
         } = self;
-        Arc::new(move |payload| {
+        Arc::new(move |root, payload| {
             let state = factory();
-            let fut = callback(registration.clone(), state, downcast_args::<E>(payload));
+            let fut = callback(registration.bind(root), state, downcast_args::<E>(payload));
             Box::pin(async move {
                 fut.await
                     .map(|()| CallbackValue::Observer)
@@ -321,9 +316,9 @@ where
     F: Fn(Context, E::Args) -> Result<(), Err> + Send + Sync + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
-        Arc::new(move |payload| {
-            let result = self(registration.clone(), downcast_args::<E>(payload))
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
+        Arc::new(move |root, payload| {
+            let result = self(registration.bind(root), downcast_args::<E>(payload))
                 .map(|()| CallbackValue::Observer)
                 .map_err(normalize_returned);
             Box::pin(std::future::ready(result))
@@ -339,13 +334,13 @@ where
     C: Fn(Context, S, E::Args) -> Result<(), Err> + Send + Sync + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
         let StatefulCallback {
             factory, callback, ..
         } = self;
-        Arc::new(move |payload| {
+        Arc::new(move |root, payload| {
             let state = factory();
-            let result = callback(registration.clone(), state, downcast_args::<E>(payload))
+            let result = callback(registration.bind(root), state, downcast_args::<E>(payload))
                 .map(|()| CallbackValue::Observer)
                 .map_err(normalize_returned);
             Box::pin(std::future::ready(result))
@@ -360,9 +355,9 @@ where
     Fut: Future<Output = Result<Option<E::Output>, Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
-        Arc::new(move |payload| {
-            let fut = self(registration.clone(), downcast_args::<E>(payload));
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
+        Arc::new(move |root, payload| {
+            let fut = self(registration.bind(root), downcast_args::<E>(payload));
             Box::pin(async move {
                 fut.await
                     .map(|value| {
@@ -383,13 +378,13 @@ where
     Fut: Future<Output = Result<Option<E::Output>, Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
         let StatefulCallback {
             factory, callback, ..
         } = self;
-        Arc::new(move |payload| {
+        Arc::new(move |root, payload| {
             let state = factory();
-            let fut = callback(registration.clone(), state, downcast_args::<E>(payload));
+            let fut = callback(registration.bind(root), state, downcast_args::<E>(payload));
             Box::pin(async move {
                 fut.await
                     .map(|value| {
@@ -407,9 +402,9 @@ where
     F: Fn(Context, E::Args) -> Result<Option<E::Output>, Err> + Send + Sync + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
-        Arc::new(move |payload| {
-            let result = self(registration.clone(), downcast_args::<E>(payload))
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
+        Arc::new(move |root, payload| {
+            let result = self(registration.bind(root), downcast_args::<E>(payload))
                 .map(|value| CallbackValue::Responder(value.map(|v| Box::new(v) as ErasedPayload)))
                 .map_err(normalize_returned);
             Box::pin(std::future::ready(result))
@@ -425,13 +420,13 @@ where
     C: Fn(Context, S, E::Args) -> Result<Option<E::Output>, Err> + Send + Sync + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
         let StatefulCallback {
             factory, callback, ..
         } = self;
-        Arc::new(move |payload| {
+        Arc::new(move |root, payload| {
             let state = factory();
-            let result = callback(registration.clone(), state, downcast_args::<E>(payload))
+            let result = callback(registration.bind(root), state, downcast_args::<E>(payload))
                 .map(|value| CallbackValue::Responder(value.map(|v| Box::new(v) as ErasedPayload)))
                 .map_err(normalize_returned);
             Box::pin(std::future::ready(result))
@@ -446,9 +441,9 @@ where
     Fut: Future<Output = Result<E::Args, Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
-        Arc::new(move |payload| {
-            let fut = self(registration.clone(), downcast_args::<E>(payload));
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
+        Arc::new(move |root, payload| {
+            let fut = self(registration.bind(root), downcast_args::<E>(payload));
             Box::pin(async move {
                 fut.await
                     .map(|value| CallbackValue::Mapper(Box::new(value)))
@@ -467,13 +462,13 @@ where
     Fut: Future<Output = Result<E::Args, Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
         let StatefulCallback {
             factory, callback, ..
         } = self;
-        Arc::new(move |payload| {
+        Arc::new(move |root, payload| {
             let state = factory();
-            let fut = callback(registration.clone(), state, downcast_args::<E>(payload));
+            let fut = callback(registration.bind(root), state, downcast_args::<E>(payload));
             Box::pin(async move {
                 fut.await
                     .map(|value| CallbackValue::Mapper(Box::new(value)))
@@ -489,9 +484,9 @@ where
     F: Fn(Context, E::Args) -> Result<E::Args, Err> + Send + Sync + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
-        Arc::new(move |payload| {
-            let result = self(registration.clone(), downcast_args::<E>(payload))
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
+        Arc::new(move |root, payload| {
+            let result = self(registration.bind(root), downcast_args::<E>(payload))
                 .map(|value| CallbackValue::Mapper(Box::new(value)))
                 .map_err(normalize_returned);
             Box::pin(std::future::ready(result))
@@ -507,13 +502,13 @@ where
     C: Fn(Context, S, E::Args) -> Result<E::Args, Err> + Send + Sync + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedListener {
+    fn erase(self, registration: ContextAxes) -> ErasedListener {
         let StatefulCallback {
             factory, callback, ..
         } = self;
-        Arc::new(move |payload| {
+        Arc::new(move |root, payload| {
             let state = factory();
-            let result = callback(registration.clone(), state, downcast_args::<E>(payload))
+            let result = callback(registration.bind(root), state, downcast_args::<E>(payload))
                 .map(|value| CallbackValue::Mapper(Box::new(value)))
                 .map_err(normalize_returned);
             Box::pin(std::future::ready(result))
@@ -528,10 +523,10 @@ where
     Fut: Future<Output = Result<E::Output, Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedAroundListener {
-        Arc::new(move |payload, next| {
+    fn erase(self, registration: ContextAxes) -> ErasedAroundListener {
+        Arc::new(move |root, payload, next| {
             let fut = self(
-                registration.clone(),
+                registration.bind(root),
                 downcast_args::<E>(payload),
                 Next::new(next),
             );
@@ -553,14 +548,14 @@ where
     Fut: Future<Output = Result<E::Output, Err>> + Send + 'static,
     Err: Error + 'static,
 {
-    fn erase(self, registration: Context) -> ErasedAroundListener {
+    fn erase(self, registration: ContextAxes) -> ErasedAroundListener {
         let StatefulCallback {
             factory, callback, ..
         } = self;
-        Arc::new(move |payload, next| {
+        Arc::new(move |root, payload, next| {
             let state = factory();
             let fut = callback(
-                registration.clone(),
+                registration.bind(root),
                 state,
                 downcast_args::<E>(payload),
                 Next::new(next),
@@ -579,7 +574,7 @@ where
     E: Event,
     C: ObserverAsync<E>,
 {
-    fn into_hook(self, registration: Context) -> HookKind {
+    fn into_hook(self, registration: ContextAxes) -> HookKind {
         HookKind::Plain {
             role: ListenerRole::Observer,
             callback: self.0.erase(registration),
@@ -591,7 +586,7 @@ where
     E: Event,
     C: ObserverSync<E>,
 {
-    fn into_hook(self, registration: Context) -> HookKind {
+    fn into_hook(self, registration: ContextAxes) -> HookKind {
         HookKind::Plain {
             role: ListenerRole::Observer,
             callback: self.0.erase(registration),
@@ -603,7 +598,7 @@ where
     E: Event,
     C: ResponderAsync<E>,
 {
-    fn into_hook(self, registration: Context) -> HookKind {
+    fn into_hook(self, registration: ContextAxes) -> HookKind {
         HookKind::Plain {
             role: ListenerRole::Responder,
             callback: self.0.erase(registration),
@@ -615,7 +610,7 @@ where
     E: Event,
     C: ResponderSync<E>,
 {
-    fn into_hook(self, registration: Context) -> HookKind {
+    fn into_hook(self, registration: ContextAxes) -> HookKind {
         HookKind::Plain {
             role: ListenerRole::Responder,
             callback: self.0.erase(registration),
@@ -627,7 +622,7 @@ where
     E: Event + 'static,
     C: MapperAsync<E>,
 {
-    fn into_hook(self, registration: Context) -> HookKind {
+    fn into_hook(self, registration: ContextAxes) -> HookKind {
         HookKind::Plain {
             role: ListenerRole::Mapper,
             callback: self.0.erase(registration),
@@ -639,7 +634,7 @@ where
     E: Event + 'static,
     C: MapperSync<E>,
 {
-    fn into_hook(self, registration: Context) -> HookKind {
+    fn into_hook(self, registration: ContextAxes) -> HookKind {
         HookKind::Plain {
             role: ListenerRole::Mapper,
             callback: self.0.erase(registration),
@@ -651,7 +646,7 @@ where
     E: Event + 'static,
     C: AroundCallback<E>,
 {
-    fn into_hook(self, registration: Context) -> HookKind {
+    fn into_hook(self, registration: ContextAxes) -> HookKind {
         HookKind::Around(self.0.erase(registration))
     }
 }
@@ -727,5 +722,297 @@ pub fn around<T, C>(callback: C) -> AroundAdapter<C, T> {
 }
 
 pub(crate) fn into_hook<E: Event, L: Listener<E>>(listener: L, registration: Context) -> HookKind {
-    sealed::ListenerImpl::into_hook(listener, registration)
+    sealed::ListenerImpl::into_hook(listener, registration.axes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::types::InvocationFailureKind;
+    use std::fmt;
+
+    // -----------------------------------------------------------------------
+    // 1. Runner & Rig
+    // -----------------------------------------------------------------------
+
+    #[derive(Debug)]
+    struct CustomLeafError(&'static str);
+
+    impl fmt::Display for CustomLeafError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "{}", self.0)
+        }
+    }
+
+    impl Error for CustomLeafError {}
+
+    #[derive(Clone, Copy)]
+    struct OptionsPerturbationCase {
+        label: &'static str,
+        prepend: bool,
+        global: bool,
+        once: bool,
+    }
+
+    enum NormalizationInput {
+        AlreadyNormalizedPanic(&'static str),
+        DispatchWrappedPanic(&'static str),
+        DispatchStructuralForeignScope,
+        DispatchStructuralContractMismatch(&'static str),
+        CustomTyped(&'static str),
+    }
+
+    struct ErrorNormalizationCase {
+        label: &'static str,
+        input: NormalizationInput,
+        expected_diag: Option<&'static str>,
+        expected_kind: Option<InvocationFailureKind>,
+        expected_around_dispatch_structural: bool,
+    }
+
+    fn assert_all_ok(label: &str, failures: Vec<String>) {
+        assert!(
+            failures.is_empty(),
+            "{label} failed ({} case(s)):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Positive & Single-Field Perturbation Table
+    // -----------------------------------------------------------------------
+
+    const OPTIONS_CASES: &[OptionsPerturbationCase] = &[
+        OptionsPerturbationCase {
+            label: "000_default",
+            prepend: false,
+            global: false,
+            once: false,
+        },
+        OptionsPerturbationCase {
+            label: "001_once",
+            prepend: false,
+            global: false,
+            once: true,
+        },
+        OptionsPerturbationCase {
+            label: "010_global",
+            prepend: false,
+            global: true,
+            once: false,
+        },
+        OptionsPerturbationCase {
+            label: "011_global_once",
+            prepend: false,
+            global: true,
+            once: true,
+        },
+        OptionsPerturbationCase {
+            label: "100_prepend",
+            prepend: true,
+            global: false,
+            once: false,
+        },
+        OptionsPerturbationCase {
+            label: "101_prepend_once",
+            prepend: true,
+            global: false,
+            once: true,
+        },
+        OptionsPerturbationCase {
+            label: "110_prepend_global",
+            prepend: true,
+            global: true,
+            once: false,
+        },
+        OptionsPerturbationCase {
+            label: "111_all_three",
+            prepend: true,
+            global: true,
+            once: true,
+        },
+    ];
+
+    #[test]
+    fn listener_options_three_boolean_axes_compose_orthogonally() {
+        let mut failures = Vec::new();
+        for case in OPTIONS_CASES {
+            let mut opts = ListenerOptions::default();
+            if case.prepend {
+                opts = opts.prepend();
+            }
+            if case.global {
+                opts = opts.global();
+            }
+            if case.once {
+                opts = opts.once();
+            }
+            let actual = (opts.is_prepend(), opts.is_global(), opts.is_once());
+            let expected = (case.prepend, case.global, case.once);
+            if actual != expected {
+                failures.push(format!(
+                    "{}: got {actual:?}, expected {expected:?}",
+                    case.label
+                ));
+            }
+        }
+        assert_all_ok("OPTIONS_CASES", failures);
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Boundary & Fail-Closed Error Normalization Table
+    // -----------------------------------------------------------------------
+
+    const NORMALIZATION_CASES: &[ErrorNormalizationCase] = &[
+        ErrorNormalizationCase {
+            label: "invocation_panic_preserved_without_converting_to_returned_error",
+            input: NormalizationInput::AlreadyNormalizedPanic("leaf-panic-diag"),
+            expected_diag: Some("leaf-panic-diag"),
+            expected_kind: Some(InvocationFailureKind::Panic),
+            expected_around_dispatch_structural: false,
+        },
+        ErrorNormalizationCase {
+            label: "dispatch_error_invocation_unwrapped_without_double_prefix",
+            input: NormalizationInput::DispatchWrappedPanic("nested-chain-diag"),
+            expected_diag: Some("nested-chain-diag"),
+            expected_kind: Some(InvocationFailureKind::Panic),
+            expected_around_dispatch_structural: false,
+        },
+        ErrorNormalizationCase {
+            label: "dispatch_foreign_scope_preserved_as_structural_chain_error",
+            input: NormalizationInput::DispatchStructuralForeignScope,
+            expected_diag: None,
+            expected_kind: None,
+            expected_around_dispatch_structural: true,
+        },
+        ErrorNormalizationCase {
+            label: "dispatch_contract_mismatch_preserved_as_structural_chain_error",
+            input: NormalizationInput::DispatchStructuralContractMismatch("conflict.ev"),
+            expected_diag: None,
+            expected_kind: None,
+            expected_around_dispatch_structural: true,
+        },
+        ErrorNormalizationCase {
+            label: "custom_typed_error_formatted_once_as_returned_error",
+            input: NormalizationInput::CustomTyped("typed-domain-failure"),
+            expected_diag: Some("typed-domain-failure"),
+            expected_kind: Some(InvocationFailureKind::ReturnedError),
+            expected_around_dispatch_structural: false,
+        },
+    ];
+
+    #[test]
+    fn downcast_first_normalization_preserves_structured_errors_without_rewrapping() {
+        let mut failures = Vec::new();
+        for case in NORMALIZATION_CASES {
+            match case.input {
+                NormalizationInput::AlreadyNormalizedPanic(diag) => {
+                    let norm_ret = normalize_returned(InvocationFailure::panic(diag.to_owned()));
+                    if Some(norm_ret.kind()) != case.expected_kind
+                        || Some(norm_ret.diagnostic()) != case.expected_diag
+                    {
+                        failures.push(format!(
+                            "{}: normalize_returned got ({:?}, {:?})",
+                            case.label,
+                            norm_ret.kind(),
+                            norm_ret.diagnostic()
+                        ));
+                    }
+                    match normalize_around_returned(InvocationFailure::panic(diag.to_owned())) {
+                        ChainError::Invocation(inv)
+                            if Some(inv.kind()) == case.expected_kind
+                                && Some(inv.diagnostic()) == case.expected_diag => {}
+                        other => failures.push(format!(
+                            "{}: normalize_around_returned got {other:?}",
+                            case.label
+                        )),
+                    }
+                }
+                NormalizationInput::DispatchWrappedPanic(diag) => {
+                    let err = DispatchError::Invocation(InvocationFailure::panic(diag.to_owned()));
+                    match normalize_around_returned(err) {
+                        ChainError::Invocation(inv)
+                            if Some(inv.kind()) == case.expected_kind
+                                && Some(inv.diagnostic()) == case.expected_diag => {}
+                        other => failures.push(format!(
+                            "{}: normalize_around_returned(DispatchError::Invocation) got {other:?}",
+                            case.label
+                        )),
+                    }
+                }
+                NormalizationInput::DispatchStructuralForeignScope => {
+                    debug_assert!(case.expected_around_dispatch_structural);
+                    debug_assert!(case.expected_diag.is_none());
+                    match normalize_around_returned(DispatchError::ForeignScope) {
+                        ChainError::Dispatch(DispatchError::ForeignScope) => {}
+                        other => failures.push(format!(
+                            "{}: ForeignScope lost structural identity: {other:?}",
+                            case.label
+                        )),
+                    }
+                }
+                NormalizationInput::DispatchStructuralContractMismatch(ev) => {
+                    debug_assert!(case.expected_around_dispatch_structural);
+                    debug_assert!(case.expected_diag.is_none());
+                    let err = DispatchError::EventContractMismatch {
+                        event: ev.to_owned(),
+                    };
+                    match normalize_around_returned(err) {
+                        ChainError::Dispatch(DispatchError::EventContractMismatch {
+                            ref event,
+                        }) if event == ev => {}
+                        other => failures.push(format!(
+                            "{}: EventContractMismatch lost structural identity: {other:?}",
+                            case.label
+                        )),
+                    }
+                }
+                NormalizationInput::CustomTyped(diag) => {
+                    let norm_ret = normalize_returned(CustomLeafError(diag));
+                    if Some(norm_ret.kind()) != case.expected_kind
+                        || Some(norm_ret.diagnostic()) != case.expected_diag
+                    {
+                        failures.push(format!(
+                            "{}: custom normalize_returned got ({:?}, {:?})",
+                            case.label,
+                            norm_ret.kind(),
+                            norm_ret.diagnostic()
+                        ));
+                    }
+                    match normalize_around_returned(CustomLeafError(diag)) {
+                        ChainError::Invocation(inv)
+                            if Some(inv.kind()) == case.expected_kind
+                                && Some(inv.diagnostic()) == case.expected_diag => {}
+                        other => failures.push(format!(
+                            "{}: custom normalize_around_returned got {other:?}",
+                            case.label
+                        )),
+                    }
+                }
+            }
+        }
+        assert_all_ok("NORMALIZATION_CASES", failures);
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. ChainError <-> DispatchError Roundtrip Invariants
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn chain_error_and_dispatch_error_conversions_are_lossless() {
+        let inv = InvocationFailure::returned("roundtrip".to_owned());
+        let chain = ChainError::from(DispatchError::Invocation(inv));
+        match DispatchError::from(chain) {
+            DispatchError::Invocation(unwrapped) => {
+                assert_eq!(unwrapped.diagnostic(), "roundtrip");
+            }
+            other => panic!("expected DispatchError::Invocation, got {other:?}"),
+        }
+        let structural = ChainError::from(DispatchError::ForeignScope);
+        assert!(matches!(
+            DispatchError::from(structural),
+            DispatchError::ForeignScope
+        ));
+    }
 }

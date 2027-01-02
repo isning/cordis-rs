@@ -1,8 +1,7 @@
 //! Shared helper for the cordis examples suite (ADR 0011 decisions 2–3).
 //!
 //! **Mechanics in, policy out.** Every application-shaped probe rewrote
-//! the same boot/teardown choreography by hand (probe wall W1, three
-//! instances); this crate is the one helper the suite owns instead:
+//! the same boot/teardown choreography by hand; this crate is the one helper the suite owns instead:
 //!
 //! - the ops-console helpers — [`section`] and [`boot_report`];
 //! - the boot/teardown mechanics — [`Roster`] (the spawn-ordered
@@ -90,7 +89,7 @@ impl FromIterator<FiberHandle> for Roster {
 /// continue/abort policy reads. Aggregation itself stays app-side — the
 /// helper renders rows, the app decides what they mean (a deployment
 /// with a pended row may be exactly the "broken but running" shape
-/// worth keeping up, probe wall W12).
+/// worth keeping up, ).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BootSummary {
     /// Rows that settled [`Active`](FiberState::Active).
@@ -139,7 +138,7 @@ pub async fn boot_report(fiber_handles: &[FiberHandle]) -> BootSummary {
 }
 
 /// Dispose `fiber_handles` in reverse spawn order — children die before the
-/// furniture they were spawned under (probe wall W1's teardown half).
+/// furniture they were spawned under.
 /// Renders one ✓ row per FiberHandle; every effect a plugin registered
 /// (listeners, services, fiber-bound tasks) vanishes with its fiber.
 ///

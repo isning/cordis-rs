@@ -1,0 +1,64 @@
+# Workspace advisory exceptions for transitive dependencies hard-pinned inside
+# the optional `deno_runtime 0.268` / `v8 150.4` V8 runtime graph (`cordis-backend-v8`
+# and `cordis-dsh-host`). None of these crates enter the default zero-VM workspace
+# or `cordis-core` / `cordis-loader` TCB, and all direct/unpinned workspace dependencies
+# (including `wasmtime =50.0.5`, `serde`, `serde_json`, `url`, and `curve25519-dalek`)
+# remain strictly enforced without exceptions.
+
+[advisories]
+ignore = [
+    # `deno_crypto 0.274.0` / `deno_node_crypto 0.30.0` transitive `rsa ^0.9` -> `crypto-bigint ^0.5`
+    "RUSTSEC-2023-0071",
+    "RUSTSEC-2026-0387",
+
+    # `deno_crypto 0.274.0` hard-pins `rand = "=0.8.5"`
+    "RUSTSEC-2026-0097",
+
+    # `deno_tls 0.247.0` hard-pins `rustls = "=0.23.40"`
+    "RUSTSEC-2026-0285",
+    "RUSTSEC-2026-0346",
+    "RUSTSEC-2026-0348",
+    "RUSTSEC-2026-0349",
+
+    # `deno_node 0.198.0` hard-pins `zstd = "=0.13.2"`
+    "RUSTSEC-2026-0391",
+
+    # `deno_cache` / `deno_kv` / `deno_node_sqlite` lock `rusqlite 0.40` -> `libsqlite3-sys ^0.38`
+    "RUSTSEC-2026-0459",
+
+    # `deno_net 0.252.0` / `deno_fetch 0.284.0` lock `hickory-proto ^0.25` / `hickory-resolver ^0.25`
+    "RUSTSEC-2026-0118",
+    "RUSTSEC-2026-0119",
+    "RUSTSEC-2026-0487",
+    "RUSTSEC-2026-0489",
+    "RUSTSEC-2026-0490",
+    "RUSTSEC-2026-0491",
+    "RUSTSEC-2026-0504",
+    "RUSTSEC-2026-0505",
+    "RUSTSEC-2026-0511",
+    "RUSTSEC-2026-0512",
+    "RUSTSEC-2026-0514",
+    "RUSTSEC-2026-0530",
+    "RUSTSEC-2026-0531",
+    "RUSTSEC-2026-0532",
+    "RUSTSEC-2026-0549",
+    "RUSTSEC-2026-0550",
+    "RUSTSEC-2026-0551",
+
+    # `deno_runtime 0.268.0` -> `faster-hex 0.10.1` locks `heapless ^0.8`
+    "RUSTSEC-2026-0574",
+    "RUSTSEC-2026-0575",
+    "RUSTSEC-2026-0576",
+    "RUSTSEC-2026-0577",
+    "RUSTSEC-2026-0578",
+    "RUSTSEC-2026-0579",
+    "RUSTSEC-2026-0580",
+    "RUSTSEC-2026-0581",
+    "RUSTSEC-2026-0582",
+
+    # Unmaintained upstream notices pulled transitively by `v8 150.4.0` (`paste`)
+    # and `deno_*` (`chrono`, `rustls-pemfile`)
+    "RUSTSEC-2024-0436",
+    "RUSTSEC-2025-0134",
+    "RUSTSEC-2026-0543",
+]

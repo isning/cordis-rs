@@ -68,7 +68,7 @@ pub(crate) enum GatedPublishError<E = PublishRefused> {
 pub(crate) enum BilateralGatedError<E = PublishRefused> {
     ConsumerInactive,
     ProviderInactive,
-    #[allow(dead_code)]
+    #[cfg(feature = "experimental-foreign")]
     OwnerObligationLost,
     PublishRefused(E),
 }
@@ -201,15 +201,9 @@ pub(crate) fn push_gated_generation_pair<S: PublishStep>(
     ),
     GatedPublishError<S::Error>,
 > {
-    #[cfg(test)]
-    let mutate_admission = fiber
-        .t111_mutate_admit_stale_generation
-        .load(std::sync::atomic::Ordering::SeqCst);
-    #[cfg(not(test))]
-    let mutate_admission = false;
     let _gate = fiber.service_mutation_gate.lock();
     let mut list = fiber.disposables.lock();
-    if !mutate_admission && !fiber.admits_generation_while_gated(generation) {
+    if !fiber.admits_generation_while_gated(generation) {
         return Err(GatedPublishError::InactiveContext);
     }
     let output = step.publish().map_err(GatedPublishError::PublishRefused)?;
@@ -226,7 +220,8 @@ pub(crate) fn push_gated_bilateral_generation_classified<S: PublishStep>(
     provider_generation: &GenerationId,
     cleanup: Cleanup,
     step: &mut S,
-) -> std::result::Result<(crate::effect::DisposableToken, S::Output), BilateralGatedError<S::Error>> {
+) -> std::result::Result<(crate::effect::DisposableToken, S::Output), BilateralGatedError<S::Error>>
+{
     let mut owned = [];
     publish_bilateral_cleanup(
         consumer,
@@ -276,7 +271,9 @@ pub(crate) fn publish_bilateral_cleanup<const N: usize, S: PublishStep>(
 
     if N == 0 {
         let mut list = provider.disposables.lock();
-        let output = step.publish().map_err(BilateralGatedError::PublishRefused)?;
+        let output = step
+            .publish()
+            .map_err(BilateralGatedError::PublishRefused)?;
         return Ok((
             list.push(cleanup),
             std::array::from_fn(|_| unreachable!()),
@@ -285,7 +282,9 @@ pub(crate) fn publish_bilateral_cleanup<const N: usize, S: PublishStep>(
     }
     let mut first_list = first.disposables.lock();
     let mut second_list = (!same_fiber).then(|| second.disposables.lock());
-    let output = step.publish().map_err(BilateralGatedError::PublishRefused)?;
+    let output = step
+        .publish()
+        .map_err(BilateralGatedError::PublishRefused)?;
     let (provider_token, owner_tokens) = if let Some(second_list) = second_list.as_mut() {
         let (owner, provider) = if consumer_first {
             (&mut first_list, second_list)
@@ -331,8 +330,7 @@ pub(crate) fn publish_gated_bilateral_generation<S: PublishStep>(
     if !provider.admits_generation_while_gated(provider_generation) {
         return Err(BilateralGatedError::ProviderInactive);
     }
-    step.publish()
-        .map_err(BilateralGatedError::PublishRefused)
+    step.publish().map_err(BilateralGatedError::PublishRefused)
 }
 
 /// Claim one existing owner-journal obligation only after both exact
@@ -366,7 +364,9 @@ pub(crate) fn claim_gated_bilateral_generation<S: PublishStep>(
     if !owner_journal.contains(token) {
         return Err(BilateralGatedError::OwnerObligationLost);
     }
-    let output = step.publish().map_err(BilateralGatedError::PublishRefused)?;
+    let output = step
+        .publish()
+        .map_err(BilateralGatedError::PublishRefused)?;
     let cleanup = owner_journal
         .remove(token)
         .ok_or(BilateralGatedError::OwnerObligationLost)?;
@@ -384,17 +384,22 @@ pub(crate) fn transfer_gated_trilateral_generation<S: PublishStep>(
     destination: ExactGeneration<'_>,
     provider: ExactGeneration<'_>,
     step: &mut S,
-) -> std::result::Result<(crate::effect::DisposableToken, S::Output), TransferGatedError<S::Error>> {
+) -> std::result::Result<(crate::effect::DisposableToken, S::Output), TransferGatedError<S::Error>>
+{
     let source_fiber = source.fiber;
     let destination_fiber = destination.fiber;
     let provider_fiber = provider.fiber;
-    let mut fibers = vec![source_fiber, destination_fiber, provider_fiber];
-    fibers.sort_by_key(|fiber| Arc::as_ptr(fiber));
-    fibers.dedup_by(|left, right| Arc::ptr_eq(left, right));
-    let _gates: Vec<_> = fibers
-        .iter()
-        .map(|fiber| fiber.service_mutation_gate.lock())
-        .collect();
+    let mut fibers = [source_fiber, destination_fiber, provider_fiber];
+    fibers.sort_unstable_by_key(|fiber| Arc::as_ptr(fiber));
+    let mut _gates: [Option<parking_lot::MutexGuard<'_, ()>>; 3] = [None, None, None];
+    let mut prev_ptr: Option<*const Fiber> = None;
+    for (slot, fiber) in _gates.iter_mut().zip(fibers.iter()) {
+        let ptr = Arc::as_ptr(fiber);
+        if prev_ptr != Some(ptr) {
+            *slot = Some(fiber.service_mutation_gate.lock());
+            prev_ptr = Some(ptr);
+        }
+    }
 
     if !source_fiber.admits_generation_while_gated(source.generation) {
         return Err(TransferGatedError::SourceInactive);
@@ -542,37 +547,447 @@ pub(crate) fn push_gated_portable_call<S: PublishStep>(
         .iter()
         .map(|fiber| fiber.disposables.lock())
         .collect();
-    for source in sources {
-        let index = journal_fibers
-            .iter()
-            .position(|fiber| Arc::ptr_eq(fiber, source.owner.fiber))
+    let mut source_indices = Vec::with_capacity(sources.len());
+    for (idx, source) in sources.iter().enumerate() {
+        let source_index = journal_fibers
+            .binary_search_by_key(&Arc::as_ptr(source.owner.fiber), |fiber| Arc::as_ptr(fiber))
             .expect("source journal was included");
-        if !journals[index].contains(source.token) {
+        if source_indices
+            .iter()
+            .zip(&sources[..idx])
+            .any(|(&prev_idx, prev_source)| {
+                prev_idx == source_index && prev_source.token == source.token
+            })
+        {
             return Err(TransferGatedError::SourceObligationLost);
         }
+        if !journals[source_index].contains(source.token) {
+            return Err(TransferGatedError::SourceObligationLost);
+        }
+        source_indices.push(source_index);
     }
     let output = step.publish().map_err(TransferGatedError::PublishRefused)?;
 
     let destination_index = journal_fibers
-        .iter()
-        .position(|fiber| Arc::ptr_eq(fiber, destination.fiber))
+        .binary_search_by_key(&Arc::as_ptr(destination.fiber), |fiber| Arc::as_ptr(fiber))
         .expect("destination journal was included");
     let mut moved_tokens = Vec::with_capacity(sources.len());
-    for source in sources {
-        let source_index = journal_fibers
-            .iter()
-            .position(|fiber| Arc::ptr_eq(fiber, source.owner.fiber))
-            .expect("source journal was included");
+    for (&source_index, source) in source_indices.iter().zip(sources) {
         if source_index == destination_index {
             moved_tokens.push(source.token);
         } else {
             let obligation = journals[source_index]
                 .remove(source.token)
-                .expect("source obligation was checked under the same journal lock");
+                .expect("source obligation was checked unique under the same journal lock");
             moved_tokens.push(journals[destination_index].push(obligation));
         }
     }
     let callback = journals[destination_index].push(cleanup);
     step.commit_owner_tokens(&moved_tokens);
     Ok((callback, moved_tokens, output))
+}
+
+#[cfg(all(test, feature = "internal-api", feature = "experimental-foreign"))]
+mod tests {
+    use super::{
+        ExactGeneration, NoPublish, PublishRefused, PublishStep, push_gated_generation,
+        transfer_gated_trilateral_generation,
+    };
+
+    struct AssertAllThreeGatesLocked<'a> {
+        source: &'a crate::fiber::Fiber,
+        destination: &'a crate::fiber::Fiber,
+        provider: &'a crate::fiber::Fiber,
+    }
+
+    impl PublishStep for AssertAllThreeGatesLocked<'_> {
+        type Output = ();
+        type Error = PublishRefused;
+
+        fn publish(&mut self) -> Result<(), PublishRefused> {
+            assert!(
+                self.source.service_mutation_gate.is_locked()
+                    && self.destination.service_mutation_gate.is_locked()
+                    && self.provider.service_mutation_gate.is_locked(),
+                "trilateral transfer must hold service_mutation_gate on all three participants"
+            );
+            Ok(())
+        }
+    }
+    use crate::Context;
+    use crate::effect::sync_cleanup;
+    use std::sync::{Arc, Barrier};
+
+    struct TrilateralAliasCase {
+        name: &'static str,
+        src_idx: usize,
+        dst_idx: usize,
+        prv_idx: usize,
+        expect_same_token: bool,
+    }
+
+    #[test]
+    fn trilateral_transfer_stack_gate_dedup_and_zero_alloc_table() {
+        const CASES: &[TrilateralAliasCase] = &[
+            TrilateralAliasCase {
+                name: "three_distinct_ascending_ptrs",
+                src_idx: 0,
+                dst_idx: 1,
+                prv_idx: 2,
+                expect_same_token: false,
+            },
+            TrilateralAliasCase {
+                name: "three_distinct_descending_ptrs",
+                src_idx: 2,
+                dst_idx: 1,
+                prv_idx: 0,
+                expect_same_token: false,
+            },
+            TrilateralAliasCase {
+                name: "source_aliases_destination_distinct_provider",
+                src_idx: 0,
+                dst_idx: 0,
+                prv_idx: 2,
+                expect_same_token: true,
+            },
+            TrilateralAliasCase {
+                name: "source_aliases_provider_distinct_destination",
+                src_idx: 0,
+                dst_idx: 2,
+                prv_idx: 0,
+                expect_same_token: false,
+            },
+            TrilateralAliasCase {
+                name: "destination_aliases_provider_distinct_source",
+                src_idx: 2,
+                dst_idx: 0,
+                prv_idx: 0,
+                expect_same_token: false,
+            },
+            TrilateralAliasCase {
+                name: "all_three_roles_alias_single_fiber",
+                src_idx: 1,
+                dst_idx: 1,
+                prv_idx: 1,
+                expect_same_token: true,
+            },
+        ];
+
+        let mut failures = Vec::new();
+        for case in CASES {
+            let mut roots = [Context::new(), Context::new(), Context::new()];
+            roots.sort_by_key(|ctx| Arc::as_ptr(ctx.fiber()));
+            let fibers = [
+                Arc::clone(roots[0].fiber()),
+                Arc::clone(roots[1].fiber()),
+                Arc::clone(roots[2].fiber()),
+            ];
+            let gens = [
+                fibers[0].capture_generation().unwrap(),
+                fibers[1].capture_generation().unwrap(),
+                fibers[2].capture_generation().unwrap(),
+            ];
+
+            if !case.expect_same_token {
+                let (bump, ()) = push_gated_generation(
+                    &fibers[case.dst_idx],
+                    &gens[case.dst_idx],
+                    sync_cleanup(|| {}),
+                    &mut NoPublish,
+                )
+                .unwrap();
+                assert!(fibers[case.dst_idx].remove_disposable(bump).is_some());
+            }
+            let (initial_token, ()) = push_gated_generation(
+                &fibers[case.src_idx],
+                &gens[case.src_idx],
+                sync_cleanup(|| {}),
+                &mut NoPublish,
+            )
+            .unwrap();
+
+            let run_transfer = || {
+                transfer_gated_trilateral_generation(
+                    ExactGeneration {
+                        fiber: &fibers[case.src_idx],
+                        generation: &gens[case.src_idx],
+                    },
+                    initial_token,
+                    ExactGeneration {
+                        fiber: &fibers[case.dst_idx],
+                        generation: &gens[case.dst_idx],
+                    },
+                    ExactGeneration {
+                        fiber: &fibers[case.prv_idx],
+                        generation: &gens[case.prv_idx],
+                    },
+                    &mut AssertAllThreeGatesLocked {
+                        source: &fibers[case.src_idx],
+                        destination: &fibers[case.dst_idx],
+                        provider: &fibers[case.prv_idx],
+                    },
+                )
+            };
+
+            let result = if case.expect_same_token {
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    crate::test_harness::CountingAlloc::assert_zero_allocs(case.name, run_transfer)
+                }
+                #[cfg(target_family = "wasm")]
+                {
+                    run_transfer()
+                }
+            } else {
+                run_transfer()
+            };
+
+            match result {
+                Ok((new_token, ())) => {
+                    if (new_token == initial_token) != case.expect_same_token {
+                        failures.push(format!(
+                            "[{}] token identity mismatch (same={}, expected={})",
+                            case.name,
+                            new_token == initial_token,
+                            case.expect_same_token
+                        ));
+                    }
+                    if !fibers[case.dst_idx].disposables.lock().contains(new_token) {
+                        failures.push(format!(
+                            "[{}] destination journal missing transferred obligation",
+                            case.name
+                        ));
+                    }
+                    if !case.expect_same_token
+                        && fibers[case.src_idx]
+                            .disposables
+                            .lock()
+                            .contains(initial_token)
+                    {
+                        failures.push(format!(
+                            "[{}] source journal retained moved obligation",
+                            case.name
+                        ));
+                    }
+                }
+                Err(err) => {
+                    failures.push(format!("[{}] unexpected error: {err:?}", case.name));
+                }
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "TrilateralAliasCase failures ({}):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn opposing_concurrent_trilateral_transfers_acquire_sorted_gates_without_deadlock() {
+        let roots = [Context::new(), Context::new(), Context::new()];
+        let f0 = Arc::clone(roots[0].fiber());
+        let f1 = Arc::clone(roots[1].fiber());
+        let f2 = Arc::clone(roots[2].fiber());
+        let g0 = f0.capture_generation().unwrap();
+        let g1 = f1.capture_generation().unwrap();
+        let g2 = f2.capture_generation().unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let t_a = {
+            let (f0, f1, f2) = (Arc::clone(&f0), Arc::clone(&f1), Arc::clone(&f2));
+            let (g0, g1, g2) = (g0.clone(), g1.clone(), g2.clone());
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..64 {
+                    let (tok, ()) =
+                        push_gated_generation(&f0, &g0, sync_cleanup(|| {}), &mut NoPublish)
+                            .unwrap();
+                    let (moved, ()) = transfer_gated_trilateral_generation(
+                        ExactGeneration {
+                            fiber: &f0,
+                            generation: &g0,
+                        },
+                        tok,
+                        ExactGeneration {
+                            fiber: &f1,
+                            generation: &g1,
+                        },
+                        ExactGeneration {
+                            fiber: &f2,
+                            generation: &g2,
+                        },
+                        &mut NoPublish,
+                    )
+                    .unwrap();
+                    assert!(f1.remove_disposable(moved).is_some());
+                }
+            })
+        };
+        let t_b = {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..64 {
+                    let (tok, ()) =
+                        push_gated_generation(&f2, &g2, sync_cleanup(|| {}), &mut NoPublish)
+                            .unwrap();
+                    let (moved, ()) = transfer_gated_trilateral_generation(
+                        ExactGeneration {
+                            fiber: &f2,
+                            generation: &g2,
+                        },
+                        tok,
+                        ExactGeneration {
+                            fiber: &f0,
+                            generation: &g0,
+                        },
+                        ExactGeneration {
+                            fiber: &f1,
+                            generation: &g1,
+                        },
+                        &mut NoPublish,
+                    )
+                    .unwrap();
+                    assert!(f0.remove_disposable(moved).is_some());
+                }
+            })
+        };
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+    }
+
+    #[test]
+    fn push_gated_portable_call_rejects_duplicate_source_tokens_before_publish() {
+        use super::{TransferGatedError, TransferSource, push_gated_portable_call};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountedPublish<'a>(&'a AtomicUsize, Vec<crate::effect::DisposableToken>);
+        impl PublishStep for CountedPublish<'_> {
+            type Output = &'static str;
+            type Error = PublishRefused;
+            fn publish(&mut self) -> Result<Self::Output, Self::Error> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok("committed")
+            }
+            fn commit_owner_tokens(&mut self, tokens: &[crate::effect::DisposableToken]) {
+                self.1.extend_from_slice(tokens);
+            }
+        }
+
+        let roots = [Context::new(), Context::new(), Context::new()];
+        let src_a = Arc::clone(roots[0].fiber());
+        let src_b = Arc::clone(roots[1].fiber());
+        let dst = Arc::clone(roots[2].fiber());
+        let gen_a = src_a.capture_generation().unwrap();
+        let gen_b = src_b.capture_generation().unwrap();
+        let gen_dst = dst.capture_generation().unwrap();
+
+        let (tok_a, ()) =
+            push_gated_generation(&src_a, &gen_a, sync_cleanup(|| {}), &mut NoPublish).unwrap();
+        let (tok_b, ()) =
+            push_gated_generation(&src_b, &gen_b, sync_cleanup(|| {}), &mut NoPublish).unwrap();
+
+        // 1. Duplicate (source_index, token) must fail closed with publish_invocations == 0.
+        let publish_invocations = AtomicUsize::new(0);
+        let dup_sources = [
+            TransferSource {
+                owner: ExactGeneration {
+                    fiber: &src_a,
+                    generation: &gen_a,
+                },
+                provider: ExactGeneration {
+                    fiber: &dst,
+                    generation: &gen_dst,
+                },
+                token: tok_a,
+            },
+            TransferSource {
+                owner: ExactGeneration {
+                    fiber: &src_a,
+                    generation: &gen_a,
+                },
+                provider: ExactGeneration {
+                    fiber: &dst,
+                    generation: &gen_dst,
+                },
+                token: tok_a,
+            },
+        ];
+        let mut step = CountedPublish(&publish_invocations, Vec::new());
+        let dup_res = push_gated_portable_call(
+            ExactGeneration {
+                fiber: &src_a,
+                generation: &gen_a,
+            },
+            ExactGeneration {
+                fiber: &dst,
+                generation: &gen_dst,
+            },
+            &dup_sources,
+            &[],
+            sync_cleanup(|| {}),
+            &mut step,
+        );
+        assert!(matches!(
+            dup_res,
+            Err(TransferGatedError::SourceObligationLost)
+        ));
+        assert_eq!(publish_invocations.load(Ordering::SeqCst), 0);
+        assert!(
+            src_a.disposables.lock().contains(tok_a),
+            "source token stays intact on refusal"
+        );
+
+        // 2. Distinct multi-source transfer moves both tokens into destination atomically.
+        let ok_sources = [
+            TransferSource {
+                owner: ExactGeneration {
+                    fiber: &src_a,
+                    generation: &gen_a,
+                },
+                provider: ExactGeneration {
+                    fiber: &dst,
+                    generation: &gen_dst,
+                },
+                token: tok_a,
+            },
+            TransferSource {
+                owner: ExactGeneration {
+                    fiber: &src_b,
+                    generation: &gen_b,
+                },
+                provider: ExactGeneration {
+                    fiber: &dst,
+                    generation: &gen_dst,
+                },
+                token: tok_b,
+            },
+        ];
+        let mut ok_step = CountedPublish(&publish_invocations, Vec::new());
+        let (cb_tok, moved, out) = push_gated_portable_call(
+            ExactGeneration {
+                fiber: &src_a,
+                generation: &gen_a,
+            },
+            ExactGeneration {
+                fiber: &dst,
+                generation: &gen_dst,
+            },
+            &ok_sources,
+            &[],
+            sync_cleanup(|| {}),
+            &mut ok_step,
+        )
+        .expect("distinct sources transfer cleanly");
+        assert_eq!(out, "committed");
+        assert_eq!(publish_invocations.load(Ordering::SeqCst), 1);
+        assert_eq!(moved.len(), 2);
+        assert_eq!(ok_step.1, moved);
+        assert!(!src_a.disposables.lock().contains(tok_a));
+        assert!(!src_b.disposables.lock().contains(tok_b));
+        assert!(dst.disposables.lock().contains(cb_tok));
+    }
 }

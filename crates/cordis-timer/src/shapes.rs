@@ -34,9 +34,10 @@ pub trait TimerExt: private::Sealed {
     /// Construct one complete, deadline-pinned Sleep.
     ///
     /// Registration is synchronous and fallible. The delay may be zero. The
-    /// constructor validates generation admission before the Timer environment,
-    /// pins the monotonic deadline before committing generation cleanup, and
-    /// returns no operation on any failure.
+    /// constructor validates generation admission before checking the Timer
+    /// environment and deadline bounds; if timer availability or deadline-range
+    /// validation fails, the provisional generation cleanup registration is
+    /// immediately abandoned (`cleanup.abandon()`) and no operation is returned.
     fn sleep(&self, delay: Duration) -> Result<Sleep, TimerRegistrationError>;
 
     /// Construct a fixed-phase Interval anchored at successful construction.
@@ -47,6 +48,7 @@ pub trait TimerExt: private::Sealed {
     fn interval(&self, period: Duration) -> Result<Interval, TimerRegistrationError>;
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn prepare_deadline(
     delay: Duration,
 ) -> Result<Pin<Box<tokio::time::Sleep>>, TimerRegistrationError> {
@@ -54,18 +56,30 @@ fn prepare_deadline(
         return Err(TimerRegistrationError::TimerUnavailable);
     }
     let now = tokio::time::Instant::now();
+    let mut sleep = std::panic::catch_unwind(|| Box::pin(tokio::time::sleep_until(now)))
+        .map_err(|_| TimerRegistrationError::TimerUnavailable)?;
     let deadline = now
         .checked_add(delay)
         .ok_or(TimerRegistrationError::DeadlineOutOfRange)?;
-    std::panic::catch_unwind(|| Box::pin(tokio::time::sleep_until(deadline)))
-        .map_err(|_| TimerRegistrationError::TimerUnavailable)
+    sleep.as_mut().reset(deadline);
+    Ok(sleep)
 }
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn prepare_deadline(
+    _delay: Duration,
+) -> Result<Pin<Box<tokio::time::Sleep>>, TimerRegistrationError> {
+    Err(TimerRegistrationError::TimerUnavailable)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn prepare_interval(period: Duration) -> Result<tokio::time::Interval, TimerRegistrationError> {
     if tokio::runtime::Handle::try_current().is_err() {
         return Err(TimerRegistrationError::TimerUnavailable);
     }
     let now = tokio::time::Instant::now();
+    std::panic::catch_unwind(|| drop(tokio::time::sleep_until(now)))
+        .map_err(|_| TimerRegistrationError::TimerUnavailable)?;
     let first = now
         .checked_add(period)
         .ok_or(TimerRegistrationError::DeadlineOutOfRange)?;
@@ -75,6 +89,11 @@ fn prepare_interval(period: Duration) -> Result<tokio::time::Interval, TimerRegi
         interval
     })
     .map_err(|_| TimerRegistrationError::TimerUnavailable)
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn prepare_interval(_period: Duration) -> Result<tokio::time::Interval, TimerRegistrationError> {
+    Err(TimerRegistrationError::TimerUnavailable)
 }
 
 fn commit_cancellation(
@@ -317,13 +336,7 @@ impl<F: Future> Future for Timeout<F> {
                 deadline,
                 cancellation,
                 cleanup,
-            } => poll_timeout(
-                work.as_mut(),
-                deadline.as_mut(),
-                cancellation,
-                cleanup,
-                cx,
-            ),
+            } => poll_timeout(work.as_mut(), deadline.as_mut(), cancellation, cleanup, cx),
         };
         if result.is_ready() {
             // Terminal work/deadline destruction happens in the caller's poll

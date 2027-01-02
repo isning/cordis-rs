@@ -198,7 +198,7 @@ pub enum SpawnError {
 /// armed guard firing means the caller abandoned the creation mid-flight:
 /// the fiber must not be stranded (a resident allocation whose settle
 /// pass will never resume), so the teardown is detached through
-/// [`crate::effect::detach`]. On a multi-thread runtime it stays on that
+/// [`crate::runtime::RuntimeBinding::detach`]. On a multi-thread runtime it stays on that
 /// executor and transfers to Cordis's shared completion runtime only if
 /// executor shutdown drops the still-pending framework task; from a
 /// `current_thread` runtime or off-runtime it starts on the completion runtime.
@@ -242,13 +242,7 @@ pub(crate) async fn spawn_prepared(
 /// Internal exact-profile result that can keep an initial Failed Fiber
 /// Registry-resident until the guest-visible disposer runs.
 #[doc(hidden)]
-#[cfg_attr(
-    not(feature = "internal-api"),
-    allow(
-        dead_code,
-        reason = "native creation rolls back failures before returning"
-    )
-)]
+#[cfg(feature = "internal-api")]
 pub enum RetainedSpawnOutcome {
     /// The child reached live quiescence.
     Ready(FiberHandle),
@@ -269,7 +263,7 @@ pub async fn spawn_prepared_retaining_initial_failure(
     prepared: PreparedPlugin,
 ) -> std::result::Result<RetainedSpawnOutcome, SpawnError> {
     let committed = commit_prepared(prepared, SpawnOrigin::Current(ctx))?;
-    settle_committed(committed, true).await
+    settle_committed_retaining(committed).await
 }
 
 /// Admit one exact-profile Fiber and let Core drive its initial settlement.
@@ -303,7 +297,7 @@ async fn admit_committed(
     };
     let (admitted, admission) = tokio::sync::oneshot::channel();
     ctx.root.runtime.spawn_completion(async move {
-        let mut settlement = Box::pin(settle_committed(committed, true));
+        let mut settlement = Box::pin(settle_committed_retaining(committed));
         let first_poll = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
             futures::future::poll_fn(|cx| std::task::Poll::Ready(settlement.as_mut().poll(cx))),
         ))
@@ -383,7 +377,7 @@ impl crate::context::ForeignContextCapability {
                 group: None,
             },
         )?;
-        settle_committed(committed, true).await
+        settle_committed_retaining(committed).await
     }
 }
 
@@ -398,15 +392,74 @@ pub(super) async fn spawn_prepared_era_successor(
     spawn_rolling_back_initial_failure(prepared, SpawnOrigin::EraReplay(ctx)).await
 }
 
+async fn finish_live_handoff(
+    fiber: &Arc<Fiber>,
+    fiber_handle: FiberHandle,
+    mut guard: CreationGuard,
+    #[cfg(test)] contract: std::any::TypeId,
+) -> Result<FiberHandle, SpawnError> {
+    // handoff recheck: the fiber was live quiescent when the pass
+    // released the slot, but a framework invalidation's dispose
+    // may have been waiting it out. Wait the slot back — the
+    // remover's teardown completes under its claim — then judge:
+    // alive hands the FiberHandle off; dead reports Interrupted with the
+    // teardown already complete (the variant's contract), and the
+    // winner's lagging unlink is forced. An invalidation landing
+    // after this recheck is indistinguishable from a post-handoff
+    // dispose — the commit boundary is here.
+    #[cfg(test)]
+    probe_handoff(HandoffPhase::BeforeRecheck, contract).await;
+    fiber.slot.claim().await;
+    let alive = fiber.is_alive();
+    fiber.slot.abandon();
+    if alive {
+        fiber
+            .runtime_flags
+            .clear(super::FiberRuntimeFlags::CREATION_PENDING);
+        #[cfg(test)]
+        probe_handoff(HandoffPhase::AfterRecheck, contract).await;
+        guard.disarm();
+        Ok(fiber_handle)
+    } else {
+        fiber.force_unlink();
+        guard.disarm();
+        Err(SpawnError::Interrupted)
+    }
+}
+
 async fn spawn_rolling_back_initial_failure(
     prepared: PreparedPlugin,
     origin: SpawnOrigin<'_>,
 ) -> Result<FiberHandle, SpawnError> {
-    let committed = commit_prepared(prepared, origin)?;
-    match settle_committed(committed, false).await? {
-        RetainedSpawnOutcome::Ready(handle) => Ok(handle),
-        RetainedSpawnOutcome::Failed { .. } => {
-            unreachable!("rollback policy never retains an initial failure")
+    let CommittedSpawn {
+        fiber,
+        handle: fiber_handle,
+        root,
+        mut guard,
+        #[cfg(test)]
+        contract,
+    } = commit_prepared(prepared, origin)?;
+    match fiber.initial_settle(&root, false).await {
+        InitialOutcome::Active | InitialOutcome::Pending => {
+            finish_live_handoff(
+                &fiber,
+                fiber_handle,
+                guard,
+                #[cfg(test)]
+                contract,
+            )
+            .await
+        }
+        InitialOutcome::Failed(failure) => {
+            // The native pass already ran complete teardown and unlink.
+            guard.disarm();
+            Err(SpawnError::InitialApply(failure))
+        }
+        InitialOutcome::Interrupted => {
+            // framework invalidation fully disposed the fiber; the pass
+            // made the unlink deterministic before reporting
+            guard.disarm();
+            Err(SpawnError::Interrupted)
         }
     }
 }
@@ -451,6 +504,7 @@ fn commit_prepared(
         inject,
         contract,
         registry_key,
+        #[cfg(any(test, feature = "internal-api"))]
         runtime_domain_shutdown,
     } = prepared;
     let plugin_key = registry_key;
@@ -459,19 +513,21 @@ fn commit_prepared(
     let root = &ctx.root;
     let dependency_edges = inject
         .entries()
-        .map(|entry| match &entry.executor_local_contract {
-            Some(contract) => crate::fiber::DependencyEdge::executor_local(
-                entry.name.clone(),
-                ctx.isolate_key(&entry.name),
-                contract.clone(),
-            ),
-            None => {
-                crate::fiber::DependencyEdge::new(entry.name.clone(), ctx.isolate_key(&entry.name))
+        .map(|entry| {
+            #[cfg(feature = "internal-api")]
+            if let Some(contract) = &entry.executor_local_contract {
+                return crate::fiber::DependencyEdge::executor_local(
+                    entry.name.clone(),
+                    ctx.isolate_key(&entry.name),
+                    contract.clone(),
+                );
             }
+            crate::fiber::DependencyEdge::new(entry.name.clone(), ctx.isolate_key(&entry.name))
         })
         .collect::<Vec<_>>();
 
-    let fiber = Fiber::new_with_edges(name.clone(), dependency_edges);
+    let fiber = Fiber::new_with_runtime(name.clone(), dependency_edges, root.runtime.clone());
+    #[cfg(any(test, feature = "internal-api"))]
     if let Some(domain) = runtime_domain_shutdown {
         let member = domain
             .acquire_member()
@@ -480,7 +536,9 @@ fn commit_prepared(
     }
     // the spawn transaction's window: from allocation until handoff (or a
     // teardown), only the initial pass may run the first apply
-    fiber.runtime_flags.set(super::FiberRuntimeFlags::CREATION_PENDING);
+    fiber
+        .runtime_flags
+        .set(super::FiberRuntimeFlags::CREATION_PENDING);
     // attach under one registry critical section: linearizes against
     // typed group detach (see attach_fiber) — removal racing the spawn
     // either disposes this fiber or leaves it visible, never detached.
@@ -508,13 +566,13 @@ fn commit_prepared(
                     .register_child_while_gated(ctx.fiber(), generation, &fiber_handle)
                     .map_err(|_| SpawnError::InactiveContext)?;
             } else {
-                let parent_token = ctx
-                    .fiber()
-                    .disposables
-                    .lock()
-                    .push(crate::effect::normalized_async_cleanup(
-                        crate::__internal::foreign_child_cleanup(&fiber_handle),
-                    ));
+                let parent_token =
+                    ctx.fiber()
+                        .disposables
+                        .lock()
+                        .push(crate::effect::normalized_async_cleanup(
+                            crate::__internal::foreign_child_cleanup(&fiber_handle),
+                        ));
                 *fiber.parent_disposable.lock() = Some((Arc::downgrade(ctx.fiber()), parent_token));
             }
             Some(gate)
@@ -549,7 +607,14 @@ fn commit_prepared(
     // (fail-fast, ADR 0003 §2.4).
     fiber
         .spawn_state
-        .install(plugin, name, inject, scope, plugin_key, ctx.clone())
+        .install(super::spawn_state::InstalledSpawn {
+            plugin,
+            name,
+            inject,
+            scope,
+            plugin_key,
+            spawning_ctx: ctx.clone(),
+        })
         .expect("a fresh fiber has no spawn state installed");
     // publish the declared edges to the dependency index — both
     // directions, atomically, at the single site where the resolved
@@ -574,9 +639,9 @@ fn commit_prepared(
     })
 }
 
-async fn settle_committed(
+#[cfg(feature = "internal-api")]
+async fn settle_committed_retaining(
     committed: CommittedSpawn,
-    retain_initial_failure: bool,
 ) -> Result<RetainedSpawnOutcome, SpawnError> {
     let CommittedSpawn {
         fiber,
@@ -590,46 +655,25 @@ async fn settle_committed(
     // protocol (see InertiaSlot::initial_spawn_pass for why the claim is
     // a CAS and what a lost claim waits out); the pass returns only once
     // the fiber is live quiescent, cleaned, or invalidated.
-    match fiber.initial_settle(&root, retain_initial_failure).await {
-        InitialOutcome::Active | InitialOutcome::Pending => {
-            // handoff recheck: the fiber was live quiescent when the pass
-            // released the slot, but a framework invalidation's dispose
-            // may have been waiting it out. Wait the slot back — the
-            // remover's teardown completes under its claim — then judge:
-            // alive hands the FiberHandle off; dead reports Interrupted with the
-            // teardown already complete (the variant's contract), and the
-            // winner's lagging unlink is forced. An invalidation landing
-            // after this recheck is indistinguishable from a post-handoff
-            // dispose — the commit boundary is here.
+    match fiber.initial_settle(&root, true).await {
+        InitialOutcome::Active | InitialOutcome::Pending => finish_live_handoff(
+            &fiber,
+            fiber_handle,
+            guard,
             #[cfg(test)]
-            probe_handoff(HandoffPhase::BeforeRecheck, contract).await;
-            fiber.slot.claim().await;
-            let alive = fiber.is_alive();
-            fiber.slot.abandon();
-            if alive {
-                fiber.runtime_flags.clear(super::FiberRuntimeFlags::CREATION_PENDING);
-                #[cfg(test)]
-                probe_handoff(HandoffPhase::AfterRecheck, contract).await;
-                guard.disarm();
-                Ok(RetainedSpawnOutcome::Ready(fiber_handle))
-            } else {
-                fiber.force_unlink();
-                guard.disarm();
-                Err(SpawnError::Interrupted)
-            }
-        }
+            contract,
+        )
+        .await
+        .map(RetainedSpawnOutcome::Ready),
         InitialOutcome::Failed(failure) => {
-            if retain_initial_failure {
-                fiber.runtime_flags.clear(super::FiberRuntimeFlags::CREATION_PENDING);
-                guard.disarm();
-                return Ok(RetainedSpawnOutcome::Failed {
-                    handle: fiber_handle,
-                    failure,
-                });
-            }
-            // The native pass already ran complete teardown and unlink.
+            fiber
+                .runtime_flags
+                .clear(super::FiberRuntimeFlags::CREATION_PENDING);
             guard.disarm();
-            Err(SpawnError::InitialApply(failure))
+            Ok(RetainedSpawnOutcome::Failed {
+                handle: fiber_handle,
+                failure,
+            })
         }
         InitialOutcome::Interrupted => {
             // framework invalidation fully disposed the fiber; the pass
@@ -695,6 +739,8 @@ mod tests {
     use super::{FiberHandle, HANDOFF_PROBE, HandoffPhase, HandoffProbe, spawn_prepared};
     use crate::context::Context;
     use crate::plugin::{Plugin, PreparedPlugin};
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_harness as harness;
     use std::convert::Infallible;
     use std::sync::Arc;
 
@@ -820,11 +866,11 @@ mod tests {
         .expect("caller cancellation completed disposal and unlink");
     }
 
+    crate::test_harness::cordis_test! {
     /// The handoff barrier discriminates framework invalidation from caller
     /// cancellation without scheduler timing: only invalidation can surface
     /// `Interrupted`, while cancellation completes cleanup under framework
     /// ownership and reports nothing through the abandoned spawn future.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn handoff_barrier_discriminates_invalidation_from_caller_cancellation() {
         assert!(matches!(
             handoff_race(HandoffPhase::BeforeRecheck).await,
@@ -839,6 +885,7 @@ mod tests {
         assert_eq!(handed_off.state(), crate::FiberState::Disposed);
 
         era_framework_invalidation_is_successor_lost_after_complete_unlink().await;
+    }
     }
 
     struct EraHandoffProbe {

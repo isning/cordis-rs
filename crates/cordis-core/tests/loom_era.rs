@@ -1,8 +1,8 @@
 //! Reduced Loom models for fresh-era replacement arbitration.
 //!
-//! These are Phase 3 reference models from #99. They do not execute Tokio or
+//! These are Era swap concurrency reference models. They do not execute Tokio or
 //! production `FiberHandle::era_swap`. The production lifecycle slot is reduced
-//! to a mutex because Phase 1/2 already cover unique slot ownership and waiter
+//! to a mutex because Companion inertia models cover unique slot ownership and waiter
 //! signaling; this layer models the Era-specific terminal claim and successor
 //! responsibility that run while/after that slot is owned.
 
@@ -713,3 +713,5 @@ fn cancellation_reclaiming_an_already_handed_off_successor_is_detected() {
 fn offered_but_unaccepted_handoff_without_guard_cleanup_is_detected() {
     handoff_model(offer_treating_send_as_delivery, accept_or_cancel);
 }
+
+mod loom_era_parts;

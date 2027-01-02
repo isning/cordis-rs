@@ -103,19 +103,22 @@ async fn main() -> Result<(), BoxError> {
     let acme = map_tenant(&acme_scope, &acme_ledger_realm, &shared_trail);
     let globex = map_tenant(&globex_scope, &globex_ledger_realm, &shared_trail);
 
+    fn prepare_plugin<P: Plugin>(
+        plugin: P,
+        config: P::Config,
+    ) -> Result<PreparedPlugin, P::PrepareError> {
+        let input = plugin.prepare(config)?;
+        Ok(PreparedPlugin::from_input(plugin, input))
+    }
+
     let mut roster = Roster::new();
-    let trail = TrailPlugin;
-    trail.prepare(())?;
-    roster.push(
-        platform
-            .spawn(PreparedPlugin::from_input(trail, ()))
-            .await?,
-    );
+    roster.push(platform.spawn(prepare_plugin(TrailPlugin, ())?).await?);
 
     for (view, tenant) in [(&acme, "acme"), (&globex, "globex")] {
-        let plugin = TenantPlugin { tenant };
-        plugin.prepare(())?;
-        roster.push(view.spawn(PreparedPlugin::from_input(plugin, ())).await?);
+        roster.push(
+            view.spawn(prepare_plugin(TenantPlugin { tenant }, ())?)
+                .await?,
+        );
     }
     roster.report().await;
 
@@ -125,8 +128,13 @@ async fn main() -> Result<(), BoxError> {
     assert_eq!(acme_ledger.owner, "acme");
     assert_eq!(globex_ledger.owner, "globex");
     assert!(!Arc::ptr_eq(&acme_ledger, &globex_ledger));
+    assert!(
+        platform.try_service::<Ledger>().is_err(),
+        "platform context must not see tenant-private Ledger"
+    );
     println!("  realm identity: private opaque handles compare unequal");
     println!("  placement: private realms stay isolated");
+    println!("  isolation: platform denied tenant-private ledger");
     let acme_trail = acme.try_service::<Trail>()?;
     let globex_trail = globex.try_service::<Trail>()?;
     assert!(Arc::ptr_eq(&acme_trail, &globex_trail));

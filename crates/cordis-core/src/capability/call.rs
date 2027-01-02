@@ -1,6 +1,9 @@
 //! Prepare and commit move-only claims as part of a portable Service call.
 
 use super::*;
+use std::collections::HashSet;
+
+const INLINE_CLAIM_DEDUP_CAP: usize = 8;
 
 /// One move-only staged borrow for a portable call.
 pub struct PortableCapabilityBorrowClaim {
@@ -18,6 +21,7 @@ pub struct PortableCallEnvelope {
     borrows: Vec<PortableCapabilityBorrowClaim>,
     stream_senders: Vec<PortableStreamSenderTransfer>,
     stream_receivers: Vec<PortableStreamReceiverTransfer>,
+    seen_occurrences: Option<HashSet<PortableCapabilityOccurrenceId>>,
 }
 
 /// Move-only pre-commit recovery returned by a refused portable call.
@@ -40,36 +44,8 @@ impl PortableCallRecovery {
         self.envelope.value()
     }
 
-    /// Consume the recovery into the packet and claims in attachment order.
-    #[allow(
-        clippy::result_large_err,
-        reason = "The recovery retains its stream claims when this projection refuses it."
-    )]
-    pub fn into_parts(
-        self,
-    ) -> Result<
-        (
-            ValuePacket,
-            Vec<PortableCapabilityTransfer>,
-            Vec<PortableCapabilityBorrowClaim>,
-        ),
-        Self,
-    > {
-        if !self.envelope.stream_senders.is_empty() || !self.envelope.stream_receivers.is_empty() {
-            return Err(self);
-        }
-        let PortableCallEnvelope {
-            value,
-            transfers,
-            borrows,
-            stream_senders: _,
-            stream_receivers: _,
-        } = self.envelope;
-        Ok((value, transfers, borrows))
-    }
-
     /// Consume recovery including stream-half claims in attachment order.
-    pub fn into_all_parts(
+    pub fn into_parts(
         self,
     ) -> (
         ValuePacket,
@@ -84,6 +60,7 @@ impl PortableCallRecovery {
             borrows,
             stream_senders,
             stream_receivers,
+            seen_occurrences: _,
         } = self.envelope;
         (value, transfers, borrows, stream_senders, stream_receivers)
     }
@@ -98,6 +75,7 @@ impl PortableCallEnvelope {
             borrows: Vec::new(),
             stream_senders: Vec::new(),
             stream_receivers: Vec::new(),
+            seen_occurrences: None,
         }
     }
 
@@ -119,6 +97,7 @@ impl PortableCallEnvelope {
         if self.contains(occurrence) {
             return Err((self, transfer));
         }
+        self.record_occurrence(occurrence);
         self.transfers.push(transfer);
         Ok(self)
     }
@@ -132,9 +111,11 @@ impl PortableCallEnvelope {
         mut self,
         borrow: PortableCapabilityBorrowClaim,
     ) -> Result<Self, (Self, PortableCapabilityBorrowClaim)> {
-        if self.contains(borrow.occurrence.id) {
+        let occurrence = borrow.occurrence.id;
+        if self.contains(occurrence) {
             return Err((self, borrow));
         }
+        self.record_occurrence(occurrence);
         self.borrows.push(borrow);
         Ok(self)
     }
@@ -173,30 +154,32 @@ impl PortableCallEnvelope {
     }
 
     /// Exact generated contracts for owned transfers, in call order.
-    pub fn transfer_contracts(&self) -> Vec<&PortableContract> {
-        self.transfers
-            .iter()
-            .map(|transfer| transfer.owner.as_ref().unwrap().contract())
-            .collect()
-    }
-
-    /// Correlation-only identities for staged transfers, in call order.
-    pub fn transfer_occurrences(&self) -> Vec<PortableCapabilityOccurrenceId> {
-        self.transfers
-            .iter()
-            .map(|transfer| transfer.owner.as_ref().unwrap().occurrence.id)
-            .collect()
+    pub fn transfer_contracts(&self) -> impl ExactSizeIterator<Item = &PortableContract> {
+        self.transfers.iter().map(|transfer| {
+            transfer
+                .owner
+                .as_ref()
+                .expect("staged transfer retains owner")
+                .contract()
+        })
     }
 
     /// Exact generated contracts for borrows, in call order.
-    pub fn borrow_contracts(&self) -> Vec<&PortableContract> {
+    pub fn borrow_contracts(&self) -> impl ExactSizeIterator<Item = &PortableContract> {
         self.borrows
             .iter()
             .map(|borrow| &borrow.occurrence.contract)
-            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_spilled_dedup_set(&self) -> bool {
+        self.seen_occurrences.is_some()
     }
 
     fn contains(&self, occurrence: PortableCapabilityOccurrenceId) -> bool {
+        if let Some(seen) = &self.seen_occurrences {
+            return seen.contains(&occurrence);
+        }
         self.transfers.iter().any(|transfer| {
             transfer
                 .owner
@@ -206,6 +189,27 @@ impl PortableCallEnvelope {
             .borrows
             .iter()
             .any(|borrow| borrow.occurrence.id == occurrence)
+    }
+
+    fn record_occurrence(&mut self, occurrence: PortableCapabilityOccurrenceId) {
+        if let Some(seen) = &mut self.seen_occurrences {
+            seen.insert(occurrence);
+            return;
+        }
+        let next_total = self.transfers.len() + self.borrows.len() + 1;
+        if next_total > INLINE_CLAIM_DEDUP_CAP {
+            let mut seen = HashSet::with_capacity(next_total.next_power_of_two());
+            for transfer in &self.transfers {
+                if let Some(owner) = &transfer.owner {
+                    seen.insert(owner.occurrence.id);
+                }
+            }
+            for borrow in &self.borrows {
+                seen.insert(borrow.occurrence.id);
+            }
+            seen.insert(occurrence);
+            self.seen_occurrences = Some(seen);
+        }
     }
 }
 
@@ -224,29 +228,9 @@ impl PortableAdmittedCall {
     pub fn value(&self) -> &ValuePacket {
         &self.value
     }
-    /// Consume the call into its packet and destination-owned claims.
-    #[allow(
-        clippy::result_large_err,
-        reason = "The admitted call retains its stream halves when this projection refuses it."
-    )]
-    pub fn into_parts(
-        self,
-    ) -> Result<
-        (
-            ValuePacket,
-            Vec<PortableCapabilityOwned>,
-            Vec<PortableCapabilityRef>,
-        ),
-        Self,
-    > {
-        if !self.stream_senders.is_empty() || !self.stream_receivers.is_empty() {
-            return Err(self);
-        }
-        Ok((self.value, self.owned, self.borrowed))
-    }
 
     /// Consume a call including admitted stream halves.
-    pub fn into_all_parts(
+    pub fn into_parts(
         self,
     ) -> (
         ValuePacket,
@@ -502,20 +486,25 @@ impl PreparedPortableCall {
                         .and_then(|receiver| receiver.transfer().occurrence())
                 }),
         );
-        occurrences.sort_by_key(Arc::as_ptr);
+        occurrences.sort_by_key(|occurrence| Arc::as_ptr(occurrence) as usize);
         occurrences.dedup_by(|left, right| Arc::ptr_eq(left, right));
+        let find_occurrence = |target: &Arc<PortableCapabilityOccurrence>| -> usize {
+            occurrences
+                .binary_search_by_key(&(Arc::as_ptr(target) as usize), |item| {
+                    Arc::as_ptr(item) as usize
+                })
+                .expect("collected occurrence present in sorted table")
+        };
         let mut states: Vec<_> = occurrences
             .iter()
             .map(|occurrence| occurrence.state.lock())
             .collect();
         let mut rotated = self.rotated.lock();
         rotated.clear();
+        let mut transfer_occurrence_indices = Vec::with_capacity(self.envelope.transfers.len());
         for transfer in &self.envelope.transfers {
             let owner = transfer.owner.as_ref().unwrap();
-            let index = occurrences
-                .iter()
-                .position(|item| Arc::ptr_eq(item, &owner.occurrence))
-                .unwrap();
+            let index = find_occurrence(&owner.occurrence);
             let state = &states[index];
             if !state.open || state.owner_claim != owner.claim {
                 return Err(crate::gated::PublishRefused);
@@ -526,12 +515,10 @@ impl PreparedPortableCall {
                     .checked_add(1)
                     .ok_or(crate::gated::PublishRefused)?,
             );
+            transfer_occurrence_indices.push(index);
         }
         for borrow in &self.envelope.borrows {
-            let index = occurrences
-                .iter()
-                .position(|item| Arc::ptr_eq(item, &borrow.occurrence))
-                .unwrap();
+            let index = find_occurrence(&borrow.occurrence);
             let state = &states[index];
             // The gated commit already holds and checks both generations
             // returned by observers(). Validate only the occurrence here.
@@ -546,10 +533,7 @@ impl PreparedPortableCall {
             let Some(occurrence) = sender.transfer().occurrence() else {
                 return Err(crate::gated::PublishRefused);
             };
-            let occurrence_index = occurrences
-                .iter()
-                .position(|item| Arc::ptr_eq(item, &occurrence))
-                .unwrap();
+            let occurrence_index = find_occurrence(&occurrence);
             if !states[occurrence_index].open {
                 return Err(crate::gated::PublishRefused);
             }
@@ -563,22 +547,14 @@ impl PreparedPortableCall {
             let Some(occurrence) = receiver.transfer().occurrence() else {
                 return Err(crate::gated::PublishRefused);
             };
-            let occurrence_index = occurrences
-                .iter()
-                .position(|item| Arc::ptr_eq(item, &occurrence))
-                .unwrap();
+            let occurrence_index = find_occurrence(&occurrence);
             if !states[occurrence_index].open {
                 return Err(crate::gated::PublishRefused);
             }
             let next = receiver.transfer().next_claim()?;
             receiver_rotated.push(next);
         }
-        for (index, transfer) in self.envelope.transfers.iter().enumerate() {
-            let owner = transfer.owner.as_ref().unwrap();
-            let occurrence_index = occurrences
-                .iter()
-                .position(|item| Arc::ptr_eq(item, &owner.occurrence))
-                .unwrap();
+        for (index, &occurrence_index) in transfer_occurrence_indices.iter().enumerate() {
             states[occurrence_index].owner_claim = rotated[index];
         }
         for (index, transfer) in self.envelope.stream_senders.iter().enumerate() {

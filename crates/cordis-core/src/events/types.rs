@@ -23,7 +23,6 @@ pub(crate) enum EventNameRepr {
 }
 
 impl EventNameRepr {
-    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn as_str(&self) -> &str {
         match self {
@@ -70,7 +69,6 @@ impl fmt::Display for EventNameRepr {
 #[derive(Clone)]
 pub(crate) struct EventName {
     name: EventNameRepr,
-    native: Option<&'static str>,
     transient: bool,
 }
 
@@ -78,7 +76,6 @@ impl EventName {
     pub(crate) fn dynamic(name: String) -> Self {
         Self {
             name: EventNameRepr::Dynamic(Arc::from(name)),
-            native: None,
             transient: false,
         }
     }
@@ -91,7 +88,6 @@ impl EventName {
         }
     }
 
-    #[allow(dead_code)]
     #[inline]
     pub(crate) fn as_str(&self) -> &str {
         self.name.as_str()
@@ -106,53 +102,23 @@ impl EventName {
     pub(crate) fn from_static(name: &'static str) -> Self {
         Self {
             name: EventNameRepr::Static(name),
-            native: Some(name),
             transient: false,
         }
     }
 
-    #[cfg(feature = "experimental-foreign")]
     pub(crate) fn semantic_name(&self) -> String {
         self.name.as_str().to_owned()
     }
 
     pub(crate) fn dispatch_mismatch(&self) -> DispatchError {
-        match self.native {
-            Some(event) => DispatchError::EventContractMismatch { event },
-            None => {
-                #[cfg(feature = "experimental-foreign")]
-                {
-                    DispatchError::RuntimeEventContractMismatch {
-                        event: self.name.as_str().to_owned(),
-                    }
-                }
-                #[cfg(not(feature = "experimental-foreign"))]
-                {
-                    DispatchError::EventContractMismatch {
-                        event: WireEvent::NAME,
-                    }
-                }
-            }
+        DispatchError::EventContractMismatch {
+            event: self.semantic_name(),
         }
     }
 
     pub(crate) fn registration_mismatch(&self) -> ListenerRegistrationError {
-        match self.native {
-            Some(event) => ListenerRegistrationError::EventContractMismatch { event },
-            None => {
-                #[cfg(feature = "experimental-foreign")]
-                {
-                    ListenerRegistrationError::RuntimeEventContractMismatch {
-                        event: self.name.as_str().to_owned(),
-                    }
-                }
-                #[cfg(not(feature = "experimental-foreign"))]
-                {
-                    ListenerRegistrationError::EventContractMismatch {
-                        event: WireEvent::NAME,
-                    }
-                }
-            }
+        ListenerRegistrationError::EventContractMismatch {
+            event: self.semantic_name(),
         }
     }
 }
@@ -249,6 +215,7 @@ impl EventNameKey for EventNameLookup<'_> {
 /// Minimal, consumer-agnostic, zero-`serde` shared byte buffer for zero-copy
 /// wire event transport across native and foreign execution boundaries.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum WireBytes {
     /// Reference-counted immutable byte slice.
     Shared(Arc<[u8]>),
@@ -323,24 +290,24 @@ impl Event for WireEvent {
 }
 
 /// Closure type for encoding a native value into an [`OpaqueWirePayload`].
-pub type WireEncodeFn<T> =
+pub(crate) type WireEncodeFn<T> =
     Arc<dyn Fn(&T) -> Result<OpaqueWirePayload, InvocationFailure> + Send + Sync>;
 
 /// Closure type for decoding an [`OpaqueWirePayload`] into a native value.
-pub type WireDecodeFn<T> =
+pub(crate) type WireDecodeFn<T> =
     Arc<dyn Fn(OpaqueWirePayload) -> Result<T, InvocationFailure> + Send + Sync>;
 
 /// Reusable transcoding closures for mixed-lane (`Native` <-> `Wire`) waterfall
 /// chains. Closures are invoked lazily only at actual lane transitions.
 pub struct WireTranscoder<A, O> {
     /// Encode native arguments into an opaque wire payload (`Native -> Wire`).
-    pub encode_args: WireEncodeFn<A>,
+    pub(crate) encode_args: WireEncodeFn<A>,
     /// Decode an opaque wire payload into native arguments (`Wire -> Native`).
-    pub decode_args: WireDecodeFn<A>,
+    pub(crate) decode_args: WireDecodeFn<A>,
     /// Encode native output into an opaque wire payload (`Native -> Wire`).
-    pub encode_output: WireEncodeFn<O>,
+    pub(crate) encode_output: WireEncodeFn<O>,
     /// Decode an opaque wire payload into native output (`Wire -> Native`).
-    pub decode_output: WireDecodeFn<O>,
+    pub(crate) decode_output: WireDecodeFn<O>,
 }
 
 impl<A, O> Clone for WireTranscoder<A, O> {
@@ -424,11 +391,11 @@ pub struct PortableEventContract {
 impl PortableEventContract {
     /// Construct one exact portable Event contract.
     pub fn new(
-        name: impl Into<String>,
+        name: impl AsRef<str>,
         args: PortableContract,
         output: PortableContract,
     ) -> Result<Self, PortableEventContractError> {
-        let name = name.into();
+        let name = name.as_ref();
         if name.is_empty() {
             return Err(PortableEventContractError::EmptyName);
         }
@@ -580,13 +547,10 @@ impl PortableNext {
             .lock()
             .take()
             .ok_or(PortableNextError::AlreadyUsed)?;
-        let output = next
-            .call(args)
-            .await
-            .map_err(|err| match err {
-                DispatchError::Invocation(failure) => PortableNextError::Invocation(failure),
-                other => PortableNextError::Dispatch(other),
-            })?;
+        let output = next.call(args).await.map_err(|err| match err {
+            DispatchError::Invocation(failure) => PortableNextError::Invocation(failure),
+            other => PortableNextError::Dispatch(other),
+        })?;
         output
             .validate()
             .map_err(PortableNextError::InvalidPacket)?;
@@ -828,6 +792,28 @@ impl fmt::Display for InvocationFailure {
 }
 impl std::error::Error for InvocationFailure {}
 
+/// Coarse, feature-clean semantic classification of [`DispatchError`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DispatchErrorKind {
+    /// The Event name is already bound to an incompatible contract.
+    ContractMismatch,
+    /// A portable packet graph failed validation before callback execution.
+    InvalidPortablePacket,
+    /// Dispatch would re-enter a serialized portable execution domain.
+    ReentryUnavailable,
+    /// The supplied routing [`crate::context::Scope`] belongs to another Runtime.
+    ForeignScope,
+    /// A selected listener has a [`ListenerRole`] incompatible with the operation.
+    IncompatibleRole,
+    /// The incoming wire codec is unsupported by the target bucket's live listeners.
+    WireCodecUnsupported,
+    /// A claimed sequential or waterfall listener invocation failed.
+    InvocationFailure,
+    /// One or more claimed parallel listener invocations failed.
+    ParallelFailure,
+}
+
 /// Dispatch preflight or invocation failure.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -836,13 +822,6 @@ pub enum DispatchError {
     /// The name is already bound to another `Args`/`Output` contract.
     EventContractMismatch {
         /// Conflicting Runtime-local Event name.
-        event: &'static str,
-    },
-    /// A foreign runtime name is already bound to another contract.
-    #[cfg(feature = "experimental-foreign")]
-    #[error("event `{event}` is already bound to an incompatible contract")]
-    RuntimeEventContractMismatch {
-        /// Owned conflicting Runtime-local Event name.
         event: String,
     },
     /// A portable packet graph was malformed before listener callback work.
@@ -885,6 +864,37 @@ pub enum DispatchError {
     },
 }
 
+impl DispatchError {
+    /// Return the feature-independent semantic category of this failure.
+    #[must_use]
+    pub fn kind(&self) -> DispatchErrorKind {
+        match self {
+            Self::EventContractMismatch { .. } => DispatchErrorKind::ContractMismatch,
+            #[cfg(feature = "experimental-foreign")]
+            Self::InvalidPortablePacket { .. } => DispatchErrorKind::InvalidPortablePacket,
+            #[cfg(feature = "experimental-foreign")]
+            Self::PortableExecutionDomainReentry => DispatchErrorKind::ReentryUnavailable,
+            Self::ForeignScope => DispatchErrorKind::ForeignScope,
+            Self::IncompatibleRole { .. } => DispatchErrorKind::IncompatibleRole,
+            Self::WireCodecUnsupported { .. } => DispatchErrorKind::WireCodecUnsupported,
+            Self::Invocation(_) => DispatchErrorKind::InvocationFailure,
+            Self::Parallel(_) => DispatchErrorKind::ParallelFailure,
+        }
+    }
+}
+
+/// Coarse, feature-clean semantic classification of [`ListenerRegistrationError`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ListenerRegistrationErrorKind {
+    /// The registering [`crate::Context`]'s current Fiber generation is closed.
+    InactiveContext,
+    /// The Event name is already bound to an incompatible contract.
+    ContractMismatch,
+    /// A dual-lane registration supplied mismatched native and wire roles.
+    RoleMismatch,
+}
+
 /// Listener registration failure.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -896,13 +906,6 @@ pub enum ListenerRegistrationError {
     /// The name is already bound to another `Args`/`Output` contract.
     EventContractMismatch {
         /// Conflicting Runtime-local Event name.
-        event: &'static str,
-    },
-    /// A foreign runtime name is already bound to another contract.
-    #[cfg(feature = "experimental-foreign")]
-    #[error("event `{event}` is already bound to an incompatible contract")]
-    RuntimeEventContractMismatch {
-        /// Owned conflicting Runtime-local Event name.
         event: String,
     },
     /// A dual-lane registration supplied native and wire handlers with
@@ -914,6 +917,18 @@ pub enum ListenerRegistrationError {
         /// Role of the wire handler.
         wire: ListenerRole,
     },
+}
+
+impl ListenerRegistrationError {
+    /// Return the feature-independent semantic category of this failure.
+    #[must_use]
+    pub fn kind(&self) -> ListenerRegistrationErrorKind {
+        match self {
+            Self::InactiveContext => ListenerRegistrationErrorKind::InactiveContext,
+            Self::EventContractMismatch { .. } => ListenerRegistrationErrorKind::ContractMismatch,
+            Self::DualRoleMismatch { .. } => ListenerRegistrationErrorKind::RoleMismatch,
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -969,9 +984,7 @@ mod c2_type_invariant_tests {
             }
         }
 
-        let aligned = Arc::new(Aligned16([
-            1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ]));
+        let aligned = Arc::new(Aligned16([1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
         let aligned_ptr = aligned.0.as_ptr();
         let wire_owned = WireBytes::Owned(aligned);
         let wire_owned_clone = wire_owned.clone();

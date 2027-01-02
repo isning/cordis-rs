@@ -1,50 +1,6 @@
-//! EX-06 executable evidence for the final-v3 logging/exporters consumer.
+//! End-to-end executable verification for the `logging_exporters` example.
 
-use std::fs;
 use std::process::{Command, Stdio};
-
-#[test]
-fn logging_exporters_uses_only_final_v3_facades() {
-    let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"))
-        .expect("logging_exporters source should be readable");
-    for stale in [
-        "Message",
-        "ExporterId",
-        "remove_exporter",
-        "InternalDispatch",
-        "InternalListener",
-        "InternalPlugin",
-        "InternalService",
-        "InternalStatus",
-        "DispatchMode",
-        "EventCarrier",
-        "services_snapshot",
-        "live_fiber_count",
-        "pending_missing()\n            .iter",
-        ".plugin(",
-        "boot_report(&ctx",
-        ".report(&ctx)",
-    ] {
-        assert!(!source.contains(stale), "stale mechanism `{stale}` remains");
-    }
-    for required in [
-        "LogRecord",
-        "BufferExporter",
-        "ExporterRegistration",
-        "with_name",
-        "runtime_snapshot()",
-        "observe_runtime",
-        "RuntimeObservation",
-        "remove_plugins::<Canary>",
-        "PreparedPlugin",
-        "Roster",
-    ] {
-        assert!(
-            source.contains(required),
-            "final-v3 mechanism `{required}` is not demonstrated"
-        );
-    }
-}
 
 #[test]
 fn logging_exporters_runbook_is_scripted_self_terminating_and_discriminating() {

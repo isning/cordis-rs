@@ -39,7 +39,7 @@ impl std::fmt::Debug for ServiceOccurrenceId {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum BindingMode {
     SingleLane,
-    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    #[cfg(feature = "internal-api")]
     MultiLane,
 }
 
@@ -59,6 +59,8 @@ pub(super) struct ServiceContractBinding {
     executor_local: Option<ExecutorLocalContract>,
     #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
     portable: Option<PortableContract>,
+    #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+    portable_fingerprint: Option<core::num::NonZeroU64>,
 }
 
 impl ServiceContractBinding {
@@ -91,6 +93,12 @@ impl ServiceContractBinding {
         {
             return false;
         }
+        #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+        if let (Some(a), Some(b)) = (self.portable_fingerprint, incoming.portable_fingerprint)
+            && a != b
+        {
+            return false;
+        }
         if incoming.mode == BindingMode::SingleLane {
             if incoming.native.is_some() && self.native.is_none() {
                 return false;
@@ -108,17 +116,23 @@ impl ServiceContractBinding {
     }
 
     fn merge_from(&mut self, incoming: &Self) {
+        #[cfg(not(feature = "internal-api"))]
+        let _ = incoming;
+        #[cfg(feature = "internal-api")]
         if self.mode == BindingMode::MultiLane && incoming.mode == BindingMode::MultiLane {
             if self.native.is_none() {
                 self.native = incoming.native;
             }
-            #[cfg(feature = "internal-api")]
             if self.executor_local.is_none() {
                 self.executor_local = incoming.executor_local.clone();
             }
-            #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+            #[cfg(feature = "experimental-foreign")]
             if self.portable.is_none() {
                 self.portable = incoming.portable.clone();
+            }
+            #[cfg(feature = "experimental-foreign")]
+            if self.portable_fingerprint.is_none() {
+                self.portable_fingerprint = incoming.portable_fingerprint;
             }
         }
     }
@@ -128,15 +142,15 @@ impl ServiceContractBinding {
 pub(crate) struct PortableLaneSlot {
     pub(crate) contract: PortableContract,
     /// Opaque wire-codec bitmask; `cordis-core` does not interpret bits.
-    pub(crate) codec_mask: crate::codec::WireCodecMask,
+    pub(crate) codec_mask: crate::event::WireCodecMask,
+    pub(crate) contract_fingerprint: Option<core::num::NonZeroU64>,
     pub(crate) domain: PortableExecutionDomain,
     pub(crate) endpoint: Arc<dyn PortableServiceEndpoint>,
 }
 
 pub(crate) struct ServiceSlot {
     pub(crate) owner: Weak<Fiber>,
-    #[cfg(feature = "internal-api")]
-    #[allow(dead_code)]
+    #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
     pub(crate) generation: crate::fiber::GenerationId,
     pub(crate) occurrence_id: ServiceOccurrenceId,
     pub(crate) native: Option<(std::any::TypeId, Arc<dyn Any + Send + Sync>)>,
@@ -154,10 +168,12 @@ impl ServiceSlot {
             #[cfg(feature = "internal-api")]
             executor_local: self.executor_local.as_ref().map(|entry| entry.0.clone()),
             #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
-            portable: self
+            portable: self.portable.as_ref().map(|entry| entry.contract.clone()),
+            #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
+            portable_fingerprint: self
                 .portable
                 .as_ref()
-                .map(|entry| entry.contract.clone()),
+                .and_then(|entry| entry.contract_fingerprint),
         }
     }
 }
@@ -170,8 +186,8 @@ pub(super) struct ServiceState {
     /// `ServiceName: Borrow<str>` enables zero-allocation lookups by `(realm, name: &str)`.
     slots: HashMap<RealmKey, HashMap<ServiceName, ServiceSlot>>,
     /// Inverted index from Fiber allocation address (`Arc::as_ptr(&fiber) as usize`)
-    /// to `(RealmKey, ServiceName)` pairs owned by that Fiber for O(k) teardown.
-    slots_by_fiber: HashMap<usize, Vec<(RealmKey, ServiceName)>>,
+    /// to `RealmKey -> HashSet<ServiceName>` owned by that Fiber for O(1) `&str` removal and O(k) teardown.
+    slots_by_fiber: HashMap<usize, HashMap<RealmKey, std::collections::HashSet<ServiceName>>>,
 }
 
 impl ServiceState {
@@ -184,18 +200,19 @@ impl ServiceState {
     }
 
     fn index_remove(&mut self, owner_ptr: usize, key: RealmKey, name: &str) {
-        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+        if let std::collections::hash_map::Entry::Occupied(mut fiber_entry) =
             self.slots_by_fiber.entry(owner_ptr)
         {
-            let list = entry.get_mut();
-            if let Some(pos) = list
-                .iter()
-                .position(|(k, n)| *k == key && n.as_str() == name)
+            let realms = fiber_entry.get_mut();
+            if let std::collections::hash_map::Entry::Occupied(mut realm_entry) = realms.entry(key)
             {
-                list.swap_remove(pos);
+                realm_entry.get_mut().remove(name);
+                if realm_entry.get().is_empty() {
+                    realm_entry.remove();
+                }
             }
-            if list.is_empty() {
-                entry.remove();
+            if realms.is_empty() {
+                fiber_entry.remove();
             }
         }
     }
@@ -204,7 +221,9 @@ impl ServiceState {
         self.slots_by_fiber
             .entry(owner_ptr)
             .or_default()
-            .push((key, name));
+            .entry(key)
+            .or_default()
+            .insert(name);
     }
 
     fn remove_slot(&mut self, key: RealmKey, name: &str) -> Option<ServiceSlot> {
@@ -269,12 +288,15 @@ impl CommittedServiceDrift {
             retained_snapshot,
         } = self;
         #[cfg(test)]
-        if let Some(probe) = DRIFT_KICK_PROBE.lock().clone()
-            && probe.root.ptr_eq(&Arc::downgrade(root))
-            && probe.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            probe.reached.wait();
-            probe.resume.wait();
+            let probe = DRIFT_KICK_PROBE.lock().clone();
+            if let Some(probe) = probe
+                && probe.root.ptr_eq(&Arc::downgrade(root))
+                && probe.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                crate::test_barrier_wait(&probe.reached);
+                crate::test_barrier_wait(&probe.resume);
+            }
         }
         for fiber in affected {
             fiber.kick_committed_recheck(root);
@@ -360,7 +382,7 @@ pub(crate) struct ServiceStore {
 pub(crate) enum ServiceDependencyResolution {
     Assigned(ServiceOccurrenceId),
     Missing,
-    #[cfg_attr(not(feature = "internal-api"), allow(dead_code))]
+    #[cfg(feature = "internal-api")]
     ContractMismatch,
 }
 
@@ -368,7 +390,9 @@ impl ServiceDependencyResolution {
     pub(crate) fn occurrence(self) -> Option<ServiceOccurrenceId> {
         match self {
             Self::Assigned(occurrence) => Some(occurrence),
-            Self::Missing | Self::ContractMismatch => None,
+            Self::Missing => None,
+            #[cfg(feature = "internal-api")]
+            Self::ContractMismatch => None,
         }
     }
 }
@@ -419,15 +443,11 @@ impl ServiceStore {
             state.contracts.insert(name.clone(), incoming_binding);
         }
 
-        let evicted = state
-            .slots
-            .entry(key)
-            .or_default()
-            .insert(
-                name.clone(),
-                slot.take()
-                    .expect("validated slot remains owned by the publish step"),
-            );
+        let evicted = state.slots.entry(key).or_default().insert(
+            name.clone(),
+            slot.take()
+                .expect("validated slot remains owned by the publish step"),
+        );
 
         // ABA cleanup: on every eviction (whether the old Fiber Arc was dropped
         // or is dead), remove its `(key, name)` entry from `slots_by_fiber`
@@ -453,7 +473,7 @@ impl ServiceStore {
         &self,
         key: &RealmKey,
         name: &str,
-        executor_local_contract: Option<&ExecutorLocalContract>,
+        #[cfg(feature = "internal-api")] executor_local_contract: Option<&ExecutorLocalContract>,
     ) -> ServiceDependencyResolution {
         let state = self.state.read();
         let Some(bound_contract) = state.contracts.get(name) else {
@@ -474,7 +494,7 @@ impl ServiceStore {
             }
         }
         #[cfg(not(feature = "internal-api"))]
-        let _ = (bound_contract, executor_local_contract);
+        let _ = bound_contract;
 
         let Some(slot) = state.get_slot(*key, name) else {
             return ServiceDependencyResolution::Missing;
@@ -638,7 +658,7 @@ impl ServiceStore {
             }
         }
         let Some(slot) = state.get_slot(key, name.as_str()).filter(|slot| {
-            Self::visible(slot) || Weak::ptr_eq(&slot.owner, &Arc::downgrade(&consumer))
+            Self::visible(slot) || std::ptr::eq(slot.owner.as_ptr(), Arc::as_ptr(&consumer))
         }) else {
             return Err(match expected {
                 Some(_) => PortableServiceError::StaleOccurrence {
@@ -677,6 +697,7 @@ impl ServiceStore {
                 domain: portable.domain.clone(),
                 endpoint: portable.endpoint.clone(),
                 codec_mask: portable.codec_mask,
+                contract_fingerprint: portable.contract_fingerprint,
             },
         ))
     }
@@ -718,7 +739,7 @@ impl ServiceStore {
                 service: name.clone(),
             });
         };
-        if !Weak::ptr_eq(&slot.owner, &Arc::downgrade(owner)) {
+        if !std::ptr::eq(slot.owner.as_ptr(), Arc::as_ptr(owner)) {
             return Err(ExecutorLocalSetError::ForeignProvider {
                 service: name.clone(),
             });
@@ -924,18 +945,19 @@ impl ServiceStore {
             });
         };
         let mut resolved_gen: Option<crate::fiber::GenerationId> = owner_generation.cloned();
-        let mut resolve_gen = || -> std::result::Result<crate::fiber::GenerationId, MultiLaneSetError> {
-            if let Some(gen_id) = &resolved_gen {
-                return Ok(gen_id.clone());
-            }
-            let gen_id = owner_fiber
-                .capture_generation()
-                .map_err(|_| MultiLaneSetError::MutationClosed {
-                    service: name.clone(),
+        let mut resolve_gen =
+            || -> std::result::Result<crate::fiber::GenerationId, MultiLaneSetError> {
+                if let Some(gen_id) = &resolved_gen {
+                    return Ok(gen_id.clone());
+                }
+                let gen_id = owner_fiber.capture_generation().map_err(|_| {
+                    MultiLaneSetError::MutationClosed {
+                        service: name.clone(),
+                    }
                 })?;
-            resolved_gen = Some(gen_id.clone());
-            Ok(gen_id)
-        };
+                resolved_gen = Some(gen_id.clone());
+                Ok(gen_id)
+            };
         if let Some((ref contract, ref value)) = payload.executor_local {
             if value.contract() != contract {
                 return Err(MultiLaneSetError::ContractMismatch {
@@ -967,23 +989,20 @@ impl ServiceStore {
                 Some(PortableLaneSlot {
                     contract: lane.contract,
                     codec_mask: lane.codec_mask,
+                    contract_fingerprint: lane.contract_fingerprint,
                     domain,
                     endpoint: lane.endpoint,
                 })
             }
             None => None,
         };
-        match self.set_multi_lane(
-            key,
-            name,
-            occurrence,
-            owner,
-            owner_generation,
-            payload.native,
-            payload.executor_local,
+        let incoming = ReplacedLanes {
+            native: payload.native,
+            executor_local: payload.executor_local.map(Box::new),
             #[cfg(feature = "experimental-foreign")]
-            portable_slot,
-        ) {
+            portable: portable_slot.map(Box::new),
+        };
+        match self.set_multi_lane(key, name, occurrence, owner, owner_generation, incoming) {
             Ok(replaced) => {
                 drop(replaced);
                 Ok(())
@@ -996,7 +1015,6 @@ impl ServiceStore {
     }
 
     #[cfg(feature = "internal-api")]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn set_multi_lane(
         &self,
         key: RealmKey,
@@ -1004,16 +1022,8 @@ impl ServiceStore {
         occurrence: &ServiceOccurrenceId,
         owner: &Weak<Fiber>,
         generation: Option<&crate::fiber::GenerationId>,
-        native: Option<(std::any::TypeId, Arc<dyn Any + Send + Sync>)>,
-        executor_local: Option<(ExecutorLocalContract, ExecutorLocalValue)>,
-        #[cfg(feature = "experimental-foreign")] portable: Option<PortableLaneSlot>,
+        mut incoming: ReplacedLanes,
     ) -> std::result::Result<ReplacedLanes, (MultiLaneSetError, ReplacedLanes)> {
-        let mut incoming = ReplacedLanes {
-            native,
-            executor_local: executor_local.map(Box::new),
-            #[cfg(feature = "experimental-foreign")]
-            portable: portable.map(Box::new),
-        };
         if !self
             .state
             .read()
@@ -1052,12 +1062,20 @@ impl ServiceStore {
         let incoming_binding = ServiceContractBinding {
             mode: BindingMode::MultiLane,
             native: incoming.native.as_ref().map(|(ty, _)| *ty),
-            executor_local: incoming.executor_local.as_ref().map(|entry| entry.0.clone()),
+            executor_local: incoming
+                .executor_local
+                .as_ref()
+                .map(|entry| entry.0.clone()),
             #[cfg(feature = "experimental-foreign")]
             portable: incoming
                 .portable
                 .as_ref()
                 .map(|entry| entry.contract.clone()),
+            #[cfg(feature = "experimental-foreign")]
+            portable_fingerprint: incoming
+                .portable
+                .as_ref()
+                .and_then(|entry| entry.contract_fingerprint),
         };
         if let Some(bound) = state.contracts.get(name.as_str())
             && bound.ensure_compatible(&incoming_binding).is_err()
@@ -1088,8 +1106,7 @@ impl ServiceStore {
         let lanes_match = slot.native.is_some() == incoming.native.is_some()
             && slot.executor_local.is_some() == incoming.executor_local.is_some();
         #[cfg(feature = "experimental-foreign")]
-        let lanes_match =
-            lanes_match && (slot.portable.is_some() == incoming.portable.is_some());
+        let lanes_match = lanes_match && (slot.portable.is_some() == incoming.portable.is_some());
         if !lanes_match {
             return Err((
                 MultiLaneSetError::ContractMismatch {
@@ -1175,16 +1192,17 @@ impl ServiceStore {
     /// inverted index.
     pub(crate) fn slots_owned_by(&self, fiber: &Arc<Fiber>) -> Vec<(String, RealmKey)> {
         let state = self.state.read();
-        let owner_ptr = Arc::as_ptr(fiber) as usize;
-        let owner_weak = Arc::downgrade(fiber);
-        let Some(entries) = state.slots_by_fiber.get(&owner_ptr) else {
+        let owner_ptr = Arc::as_ptr(fiber);
+        let Some(realms) = state.slots_by_fiber.get(&(owner_ptr as usize)) else {
             return Vec::new();
         };
-        entries
+        realms
             .iter()
+            .flat_map(|(key, names)| names.iter().map(move |name| (*key, name)))
             .filter_map(|(key, name)| {
-                let slot = state.get_slot(*key, name.as_str())?;
-                Weak::ptr_eq(&slot.owner, &owner_weak).then(|| (name.as_str().to_owned(), *key))
+                let slot = state.get_slot(key, name.as_str())?;
+                std::ptr::eq(slot.owner.as_ptr(), owner_ptr)
+                    .then(|| (name.as_str().to_owned(), key))
             })
             .collect()
     }
@@ -1213,20 +1231,20 @@ impl ServiceStore {
         );
 
         let state = self.state.write();
-        let owner_ptr = Arc::as_ptr(fiber) as usize;
-        let owner_weak = Arc::downgrade(fiber);
+        let owner_ptr = Arc::as_ptr(fiber);
         let visibility = state
             .slots_by_fiber
-            .get(&owner_ptr)
-            .map(|entries| {
-                entries
+            .get(&(owner_ptr as usize))
+            .map(|realms| {
+                realms
                     .iter()
+                    .flat_map(|(key, names)| names.iter().map(move |name| (*key, name)))
                     .filter_map(|(key, name)| {
-                        let slot = state.get_slot(*key, name.as_str())?;
-                        Weak::ptr_eq(&slot.owner, &owner_weak).then(|| {
+                        let slot = state.get_slot(key, name.as_str())?;
+                        std::ptr::eq(slot.owner.as_ptr(), owner_ptr).then(|| {
                             ServiceVisibilityOccurrence {
                                 service: name.as_str().to_owned(),
-                                realm: *key,
+                                realm: key,
                                 occurrence: slot.occurrence_id.clone(),
                                 #[cfg(feature = "experimental-foreign")]
                                 portable: slot
@@ -1315,7 +1333,6 @@ pub(crate) struct ServiceOccurrenceSnapshot {
     pub(crate) portable: Option<(PortableContract, crate::codec::WireCodecMask)>,
 }
 
-
 #[cfg(test)]
 mod c1_index_invariants {
     use super::*;
@@ -1331,6 +1348,13 @@ mod c1_index_invariants {
         const NAME: &'static str = "c1/svc-b";
     }
 
+    fn indexed_slot_count(state: &ServiceState, owner_ptr: usize) -> Option<usize> {
+        state
+            .slots_by_fiber
+            .get(&owner_ptr)
+            .map(|realms| realms.values().map(std::collections::HashSet::len).sum())
+    }
+
     #[test]
     fn two_level_slots_and_fiber_index_stay_in_sync_and_prune_on_removal() {
         let root = Context::new();
@@ -1344,7 +1368,7 @@ mod c1_index_invariants {
             let state = root.root.services.state.read();
             assert_eq!(state.slots.len(), 2, "two distinct realms occupied");
             assert_eq!(
-                state.slots_by_fiber.get(&root_ptr).map(Vec::len),
+                indexed_slot_count(&state, root_ptr),
                 Some(3),
                 "root fiber inverted index tracks all 3 slots"
             );
@@ -1359,7 +1383,7 @@ mod c1_index_invariants {
                 1,
                 "empty realm inner map is pruned on removal"
             );
-            assert_eq!(state.slots_by_fiber.get(&root_ptr).map(Vec::len), Some(2));
+            assert_eq!(indexed_slot_count(&state, root_ptr), Some(2));
         }
 
         pub_a_default.remove().unwrap();
@@ -1374,7 +1398,7 @@ mod c1_index_invariants {
         }
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn aba_safe_eviction_cleans_dead_fiber_index_entries() {
         struct NoopPlugin;
         impl crate::Plugin for NoopPlugin {
@@ -1405,7 +1429,7 @@ mod c1_index_invariants {
         let dead_ptr = Arc::as_ptr(&dead_fiber) as usize;
         let mut dead_slot = Some(ServiceSlot {
             owner: Arc::downgrade(&dead_fiber),
-            #[cfg(feature = "internal-api")]
+            #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
             generation: root.fiber().capture_generation().unwrap(),
             occurrence_id: ServiceOccurrenceId::fresh(),
             native: Some((std::any::TypeId::of::<SvcA>(), Arc::new(SvcA))),
@@ -1416,10 +1440,17 @@ mod c1_index_invariants {
         });
         root.root
             .services
-            .install(&root.root, &dead_fiber, &mut dead_slot, key, &name, BindingMode::SingleLane)
+            .install(
+                &root.root,
+                &dead_fiber,
+                &mut dead_slot,
+                key,
+                &name,
+                BindingMode::SingleLane,
+            )
             .unwrap();
         assert_eq!(
-            root.root.services.state.read().slots_by_fiber.get(&dead_ptr).map(Vec::len),
+            indexed_slot_count(&root.root.services.state.read(), dead_ptr),
             Some(1)
         );
 
@@ -1432,10 +1463,7 @@ mod c1_index_invariants {
                 "evicting a dead fiber slot must remove its slots_by_fiber entry"
             );
             assert_eq!(
-                state
-                    .slots_by_fiber
-                    .get(&(Arc::as_ptr(root.fiber()) as usize))
-                    .map(Vec::len),
+                indexed_slot_count(&state, Arc::as_ptr(root.fiber()) as usize),
                 Some(1)
             );
         }
@@ -1447,7 +1475,7 @@ mod c1_index_invariants {
             let ptr = Arc::as_ptr(&ephemeral) as usize;
             let mut slot = Some(ServiceSlot {
                 owner: Arc::downgrade(&ephemeral),
-                #[cfg(feature = "internal-api")]
+                #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]
                 generation: root.fiber().capture_generation().unwrap(),
                 occurrence_id: ServiceOccurrenceId::fresh(),
                 native: Some((std::any::TypeId::of::<SvcA>(), Arc::new(SvcA))),
@@ -1458,7 +1486,14 @@ mod c1_index_invariants {
             });
             root.root
                 .services
-                .install(&root.root, &ephemeral, &mut slot, key, &name, BindingMode::SingleLane)
+                .install(
+                    &root.root,
+                    &ephemeral,
+                    &mut slot,
+                    key,
+                    &name,
+                    BindingMode::SingleLane,
+                )
                 .unwrap();
             ptr
         };
@@ -1484,8 +1519,133 @@ mod c1_index_invariants {
                     "evicting a dropped fiber slot must prune its slots_by_fiber entry"
                 );
             }
-            assert_eq!(state.slots_by_fiber.get(&root_ptr).map(Vec::len), Some(1));
+            assert_eq!(indexed_slot_count(&state, root_ptr), Some(1));
         }
         replacement2.remove().unwrap();
+    }
+    }
+
+    use crate::test_harness::{self as harness, SplitMix64, cordis_test};
+
+    cordis_test! {
+        async fn splitmix64_multi_fiber_slot_index_parity_holds() {
+            use std::collections::{BTreeMap, HashMap, HashSet};
+
+            struct SlotWorker(Arc<parking_lot::Mutex<Option<Context>>>);
+            impl crate::Plugin for SlotWorker {
+                type Config = ();
+                type Input = ();
+                type PrepareError = std::convert::Infallible;
+                type ApplyError = std::convert::Infallible;
+                fn prepare(&self, (): ()) -> Result<(), std::convert::Infallible> {
+                    Ok(())
+                }
+                async fn apply(&self, ctx: Context, (): &()) -> Result<(), std::convert::Infallible> {
+                    *self.0.lock() = Some(ctx);
+                    Ok(())
+                }
+            }
+
+            struct SvcC;
+            impl crate::service::Service for SvcC {
+                const NAME: &'static str = "slot-index-c";
+            }
+
+            let root = Context::new();
+            let alt_realm = root.new_service_realm();
+            let mut workers = Vec::new();
+            for _ in 0..4 {
+                let slot = Arc::new(parking_lot::Mutex::new(None));
+                let h = root
+                    .spawn(crate::PreparedPlugin::from_input(SlotWorker(slot.clone()), ()))
+                    .await
+                    .unwrap();
+                let ctx = slot.lock().take().unwrap();
+                workers.push((h, ctx));
+            }
+
+            let mut active_pubs: BTreeMap<(usize, usize), Box<dyn FnOnce() + Send>> =
+                BTreeMap::new();
+            let mut rng = SplitMix64::new(0x5107_14DE_2026_0020);
+
+            for step in 0..150 {
+                let r_idx = rng.next_range(2);
+                let s_idx = rng.next_range(3);
+                let key = (r_idx, s_idx);
+                if let Some(remove_fn) = active_pubs.remove(&key) {
+                    remove_fn();
+                } else {
+                    let w_idx = rng.next_range(workers.len());
+                    let svc_name = match s_idx {
+                        0 => SvcA::NAME,
+                        1 => SvcB::NAME,
+                        _ => SvcC::NAME,
+                    };
+                    let base_ctx = if r_idx == 0 {
+                        workers[w_idx].1.clone()
+                    } else {
+                        workers[w_idx]
+                            .1
+                            .with_service_realms([(svc_name, alt_realm.clone())])
+                            .unwrap()
+                    };
+                    let remove_box: Box<dyn FnOnce() + Send> = match s_idx {
+                        0 => {
+                            let p = base_ctx.provide(Arc::new(SvcA)).unwrap();
+                            Box::new(move || p.remove().unwrap())
+                        }
+                        1 => {
+                            let p = base_ctx.provide(Arc::new(SvcB)).unwrap();
+                            Box::new(move || p.remove().unwrap())
+                        }
+                        _ => {
+                            let p = base_ctx.provide(Arc::new(SvcC)).unwrap();
+                            Box::new(move || p.remove().unwrap())
+                        }
+                    };
+                    active_pubs.insert(key, remove_box);
+                }
+
+                let state = root.root.services.state.read();
+                let mut expected_by_fiber: HashMap<usize, HashSet<(RealmKey, String)>> =
+                    HashMap::new();
+                for (&rk, inner) in &state.slots {
+                    assert!(!inner.is_empty(), "step {step}: empty realm map retained");
+                    for (sname, slot) in inner {
+                        if let Some(owner) = slot.owner.upgrade() {
+                            expected_by_fiber
+                                .entry(Arc::as_ptr(&owner) as usize)
+                                .or_default()
+                                .insert((rk, sname.as_str().to_owned()));
+                        }
+                    }
+                }
+                let mut actual_by_fiber: HashMap<usize, HashSet<(RealmKey, String)>> =
+                    HashMap::new();
+                for (&fptr, by_realm) in &state.slots_by_fiber {
+                    assert!(!by_realm.is_empty(), "step {step}: empty fiber bucket");
+                    for (&rk, names) in by_realm {
+                        assert!(!names.is_empty(), "step {step}: empty realm set in fiber bucket");
+                        for n in names {
+                            actual_by_fiber
+                                .entry(fptr)
+                                .or_default()
+                                .insert((rk, n.as_str().to_owned()));
+                        }
+                    }
+                }
+                assert_eq!(actual_by_fiber, expected_by_fiber, "step {step}: slots_by_fiber mismatch");
+            }
+
+            for (_, remove_fn) in active_pubs {
+                remove_fn();
+            }
+            for (h, _) in workers {
+                h.dispose().await.unwrap();
+            }
+            let state = root.root.services.state.read();
+            assert!(state.slots.is_empty());
+            assert!(state.slots_by_fiber.is_empty());
+        }
     }
 }

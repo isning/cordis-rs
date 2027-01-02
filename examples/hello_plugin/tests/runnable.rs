@@ -1,4 +1,4 @@
-//! EX-02 executable evidence for the smallest typed Cordis on-ramp.
+//! End-to-end executable verification for the `hello_plugin` example.
 
 use std::process::{Command, Stdio};
 
