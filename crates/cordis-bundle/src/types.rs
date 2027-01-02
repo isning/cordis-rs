@@ -1,0 +1,439 @@
+//! Strongly-typed manifest primitives for `cordis.bundle.json` and runtime descriptors.
+
+use std::fmt;
+use std::path::Path;
+use std::str::FromStr;
+
+use cordis_permissions_contract::is_bidi_control;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+/// Exact Rust target triple for which this `cordis-bundle` binary was compiled,
+/// injected at build time from Cargo's `TARGET` environment variable.
+pub const HOST_TARGET_TRIPLE: &str = env!("CORDIS_HOST_TARGET_TRIPLE");
+
+/// Default comma-separated SemVer host compatibility range written into freshly built bundles.
+pub const DEFAULT_HOST_COMPAT: &str = ">=0.6.0, <1.0.0";
+
+/// Encodes `bytes` as lowercase ASCII hexadecimal pairwise into `out` (`2` hex bytes per input byte).
+///
+/// # Panics
+///
+/// Panics if `out.len() != bytes.len() * 2`.
+pub fn encode_lower_hex(bytes: &[u8], out: &mut [u8]) {
+    assert_eq!(
+        Some(out.len()),
+        bytes.len().checked_mul(2),
+        "encode_lower_hex output slice length ({}) must equal 2 * input byte length ({})",
+        out.len(),
+        bytes.len()
+    );
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (slot, &b) in out.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+        slot[0] = HEX[(b >> 4) as usize];
+        slot[1] = HEX[(b & 0x0f) as usize];
+    }
+}
+
+pub(crate) fn lower_hex_string<const N: usize>(bytes: &[u8]) -> String {
+    let mut hex = [0u8; N];
+    encode_lower_hex(bytes, &mut hex);
+    let mut out = String::with_capacity(N);
+    for &b in &hex {
+        out.push(b as char);
+    }
+    out
+}
+
+/// Errors returned when constructing or validating strongly-typed bundle primitives.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum TypeValidationError {
+    /// Relative path was empty, absolute, contained traversal, backslashes, colons, or NUL.
+    #[error("invalid relative path `{value}`: {reason}")]
+    InvalidPath {
+        /// Rejected input string.
+        value: String,
+        /// Reason for rejection.
+        reason: String,
+    },
+    /// SHA-256 digest was not 64 lowercase hex characters (with or without `sha256:` prefix).
+    #[error("invalid SHA-256 digest `{value}`: {reason}")]
+    InvalidDigest {
+        /// Rejected input string.
+        value: String,
+        /// Reason for rejection.
+        reason: String,
+    },
+    /// SemVer host compatibility range was empty or malformed.
+    #[error("invalid host_compat expression `{value}`: {reason}")]
+    InvalidHostCompat {
+        /// Rejected input string.
+        value: String,
+        /// Reason for rejection.
+        reason: String,
+    },
+    /// Target triple was malformed.
+    #[error("invalid target triple `{value}`: {reason}")]
+    InvalidTargetTriple {
+        /// Rejected input string.
+        value: String,
+        /// Reason for rejection.
+        reason: String,
+    },
+}
+
+/// Validated, normalized, traversal-free relative path inside a bundle or store directory.
+///
+/// Guarantees:
+/// - Non-empty
+/// - No NUL bytes, backslashes, colons (Windows drive prefixes), control chars, or Bidi overrides
+/// - Not absolute (no leading, trailing, or duplicate `'/'`)
+/// - Every `'/'`-separated path segment is normal (no `.` or `..` or empty segments; intra-segment
+///   dots such as `foo..bar` are permitted)
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SafeRelPath(String);
+
+impl SafeRelPath {
+    /// Parses and validates a relative path.
+    pub fn parse(raw: &str) -> Result<Self, TypeValidationError> {
+        if raw.is_empty() || raw.contains('\\') || raw.contains(':') {
+            return Err(TypeValidationError::InvalidPath {
+                value: raw.to_owned(),
+                reason: "must be non-empty without backslashes or colons".to_owned(),
+            });
+        }
+        if raw.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+            return Err(TypeValidationError::InvalidPath {
+                value: raw.to_owned(),
+                reason: "control characters and Unicode bidirectional overrides are forbidden"
+                    .to_owned(),
+            });
+        }
+        if raw.starts_with('/') || raw.ends_with('/') || raw.contains("//") {
+            return Err(TypeValidationError::InvalidPath {
+                value: raw.to_owned(),
+                reason:
+                    "must be a clean relative path without leading, trailing, or duplicate slashes"
+                        .to_owned(),
+            });
+        }
+        if raw.split('/').any(|seg| matches!(seg, "." | "..")) {
+            return Err(TypeValidationError::InvalidPath {
+                value: raw.to_owned(),
+                reason: "`.` and `..` path segments are forbidden".to_owned(),
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Parses and validates a single-segment filename (no directory separators).
+    pub fn parse_single_filename(raw: &str) -> Result<Self, TypeValidationError> {
+        let parsed = Self::parse(raw)?;
+        if !parsed.is_single_filename() {
+            return Err(TypeValidationError::InvalidPath {
+                value: raw.to_owned(),
+                reason: "must be a single filename without directory separators".to_owned(),
+            });
+        }
+        Ok(parsed)
+    }
+
+    /// Returns `true` if this path consists of exactly one path segment.
+    #[must_use]
+    pub fn is_single_filename(&self) -> bool {
+        !self.0.contains('/')
+    }
+
+    /// Returns the validated relative path as a string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the validated relative path as a [`Path`].
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        Path::new(&self.0)
+    }
+
+    /// Iterates over the normal path segments.
+    pub fn segments(&self) -> impl DoubleEndedIterator<Item = &str> {
+        self.0.split('/')
+    }
+}
+
+impl fmt::Display for SafeRelPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for SafeRelPath {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for SafeRelPath {
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
+}
+
+impl FromStr for SafeRelPath {
+    type Err = TypeValidationError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl TryFrom<String> for SafeRelPath {
+    type Error = TypeValidationError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl Serialize for SafeRelPath {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for SafeRelPath {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+pub use cordis_permissions_contract::{
+    HexStr64, Sha256Digest, Sha256DigestParseError, serde_bare_hex,
+};
+
+/// Computes the SHA-256 [`Sha256Digest`] of `bytes`.
+#[must_use]
+pub fn sha256_of(bytes: &[u8]) -> Sha256Digest {
+    Sha256Digest::from_raw(Sha256::digest(bytes).into())
+}
+
+/// Validated SemVer host compatibility requirement (`host_compat`).
+///
+/// Strictly delegates to [`semver::VersionReq::parse`], accepting standard
+/// comma-separated SemVer comparator ranges (`">=0.6.0, <1.0.0"`) while
+/// rejecting empty, whitespace-padded, or whitespace-separated expressions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCompatReq {
+    raw: String,
+    req: semver::VersionReq,
+}
+
+impl HostCompatReq {
+    /// Parses and validates a `host_compat` SemVer range expression via [`semver::VersionReq::parse`].
+    pub fn parse(expr: &str) -> Result<Self, TypeValidationError> {
+        if expr.trim() != expr {
+            return Err(TypeValidationError::InvalidHostCompat {
+                value: expr.to_owned(),
+                reason: "host_compat must not have leading or trailing whitespace".to_owned(),
+            });
+        }
+        let req = semver::VersionReq::parse(expr).map_err(|err| {
+            TypeValidationError::InvalidHostCompat {
+                value: expr.to_owned(),
+                reason: err.to_string(),
+            }
+        })?;
+        Ok(Self {
+            raw: expr.to_owned(),
+            req,
+        })
+    }
+
+    /// Returns the validated expression string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    /// Returns the parsed [`semver::VersionReq`].
+    #[must_use]
+    pub fn version_req(&self) -> &semver::VersionReq {
+        &self.req
+    }
+
+    /// Returns `true` if `version` satisfies this compatibility requirement.
+    #[must_use]
+    pub fn matches(&self, version: &semver::Version) -> bool {
+        self.req.matches(version)
+    }
+
+    /// Parses `host_version` as SemVer and checks whether it satisfies this requirement.
+    pub fn matches_str(&self, host_version: &str) -> Result<bool, TypeValidationError> {
+        let parsed = semver::Version::parse(host_version).map_err(|e| {
+            TypeValidationError::InvalidHostCompat {
+                value: host_version.to_owned(),
+                reason: format!("invalid host version: {e}"),
+            }
+        })?;
+        Ok(self.req.matches(&parsed))
+    }
+}
+
+impl Default for HostCompatReq {
+    fn default() -> Self {
+        Self::parse(DEFAULT_HOST_COMPAT).expect("DEFAULT_HOST_COMPAT is a valid VersionReq")
+    }
+}
+
+impl fmt::Display for HostCompatReq {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.raw)
+    }
+}
+
+impl FromStr for HostCompatReq {
+    type Err = TypeValidationError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl Serialize for HostCompatReq {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.raw)
+    }
+}
+
+impl<'de> Deserialize<'de> for HostCompatReq {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validated Rust target triple (e.g. `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`,
+/// `wasm32-wasip2`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TargetTriple(String);
+
+impl TargetTriple {
+    /// Returns the exact Rust target triple of the current host binary (from `build.rs` `TARGET`).
+    #[must_use]
+    pub fn host() -> Self {
+        Self(HOST_TARGET_TRIPLE.to_owned())
+    }
+
+    /// Parses and validates a Rust target triple.
+    ///
+    /// Accepts 2-part Wasm triples (`wasm32-wasip2`, `wasm32-wasip1`) and 3/4-part
+    /// full triples (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`,
+    /// `wasm32-unknown-unknown`, etc.). Rejects empty segments, whitespace, path
+    /// separators, and truncated 2-part native `"arch-os"` triples.
+    pub fn parse(raw: &str) -> Result<Self, TypeValidationError> {
+        if raw.is_empty() || raw.trim() != raw {
+            return Err(TypeValidationError::InvalidTargetTriple {
+                value: raw.to_owned(),
+                reason: "must be non-empty without leading/trailing whitespace".to_owned(),
+            });
+        }
+        if !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(TypeValidationError::InvalidTargetTriple {
+                value: raw.to_owned(),
+                reason: "contains invalid characters (expected ASCII alphanumeric, `-`, `_`, `.`)"
+                    .to_owned(),
+            });
+        }
+        let segments: Vec<&str> = raw.split('-').collect();
+        if segments.iter().any(|s| s.is_empty()) {
+            return Err(TypeValidationError::InvalidTargetTriple {
+                value: raw.to_owned(),
+                reason: "contains empty hyphen-separated segment".to_owned(),
+            });
+        }
+        let is_wasm = matches!(segments[0], "wasm32" | "wasm64");
+        let valid_len = if is_wasm {
+            (2..=4).contains(&segments.len())
+        } else {
+            (3..=4).contains(&segments.len())
+        };
+        if !valid_len {
+            return Err(TypeValidationError::InvalidTargetTriple {
+                value: raw.to_owned(),
+                reason: if is_wasm {
+                    "wasm target triple must have 2 to 4 hyphen-separated segments".to_owned()
+                } else {
+                    "native target triple must have 3 or 4 hyphen-separated segments (not truncated `arch-os`)"
+                        .to_owned()
+                },
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Returns the triple string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns `true` if this triple targets WebAssembly (`wasm32-*` or `wasm64-*`).
+    #[must_use]
+    pub fn is_wasm(&self) -> bool {
+        self.0.starts_with("wasm32-") || self.0.starts_with("wasm64-")
+    }
+}
+
+impl fmt::Display for TargetTriple {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for TargetTriple {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for TargetTriple {
+    type Err = TypeValidationError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl Serialize for TargetTriple {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for TargetTriple {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Validates a 16-lowercase-hex `abi_hash` string.
+pub fn validate_abi_hash(value: &str) -> Result<(), TypeValidationError> {
+    if value.len() != 16
+        || !value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(TypeValidationError::InvalidDigest {
+            value: value.to_owned(),
+            reason: "abi_hash must be 16 lowercase hex characters".to_owned(),
+        });
+    }
+    Ok(())
+}

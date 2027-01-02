@@ -18,6 +18,7 @@ allow = [
 # File-level copyleft and public certificate data allowances are scoped to
 # the packages that currently use them in the locked dependency graph.
 exceptions = [
+    { name = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
 ]
 
 # Upstream omits the SPDX field. The combined wrapper and libuv
