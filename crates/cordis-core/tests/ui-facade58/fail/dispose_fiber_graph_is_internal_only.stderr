@@ -1,0 +1,5 @@
+error[E0599]: no method named `dispose_fiber_graph` found for reference `&cordis_core::Context` in the current scope
+ --> tests/ui-facade58/fail/dispose_fiber_graph_is_internal_only.rs:4:17
+  |
+4 |     let _ = ctx.dispose_fiber_graph().await;
+  |                 ^^^^^^^^^^^^^^^^^^^ method not found in `&cordis_core::Context`

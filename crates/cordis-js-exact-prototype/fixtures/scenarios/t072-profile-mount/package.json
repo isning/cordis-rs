@@ -1,5 +1,0 @@
-{
-  "name": "@cordis-rs/t072-profile-mount",
-  "type": "module",
-  "exports": "./index.js"
-}

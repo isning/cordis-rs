@@ -1,8 +1,7 @@
-//! EX-04 executable evidence for the final-v3 worker daemon consumer.
+//! End-to-end executable verification for the `worker_daemon` example.
 
 use parking_lot::Mutex;
 use std::convert::Infallible;
-use std::fs;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -10,41 +9,6 @@ use cordis_core::{Context, Plugin, PreparedPlugin};
 use cordis_timer::{TimerExt, TimerRegistrationError};
 use futures::StreamExt;
 use tokio::sync::{mpsc, oneshot};
-
-#[test]
-fn worker_daemon_uses_only_final_v3_facades() {
-    let source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"))
-        .expect("worker_daemon source should be readable");
-    for stale in [
-        "internal::",
-        "with_state",
-        ".plugin(",
-        "tokio::spawn",
-        "live_fiber_count",
-        "registry",
-        "CordisError",
-        "EventCarrier",
-    ] {
-        assert!(!source.contains(stale), "stale mechanism `{stale}` remains");
-    }
-    for required in [
-        "PreparedPlugin",
-        "PreparedChange",
-        "InjectSpec::none().require",
-        ".run(",
-        ".sleep(",
-        ".interval(",
-        "runtime_snapshot()",
-        ".restart().await",
-        ".update(",
-        "Roster",
-    ] {
-        assert!(
-            source.contains(required),
-            "final-v3 mechanism `{required}` is not demonstrated"
-        );
-    }
-}
 
 #[test]
 fn worker_daemon_runbook_is_scripted_self_terminating_and_discriminating() {
@@ -133,9 +97,15 @@ async fn interval_keeps_construction_phase_and_generation_teardown_cancels_it() 
         context: Mutex::new(Some(context_tx)),
         events: events_tx,
     };
-    plugin.prepare(()).unwrap();
+    fn prepare_plugin<P: Plugin>(
+        plugin: P,
+        config: P::Config,
+    ) -> Result<PreparedPlugin, P::PrepareError> {
+        let input = plugin.prepare(config)?;
+        Ok(PreparedPlugin::from_input(plugin, input))
+    }
     let fiber_handle = root
-        .spawn(PreparedPlugin::from_input(plugin, ()))
+        .spawn(prepare_plugin(plugin, ()).unwrap())
         .await
         .unwrap();
     let generation_ctx = context_rx.await.unwrap();

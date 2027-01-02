@@ -24,18 +24,38 @@ loom-tests = []
 
 [dependencies]
 # Core stays dependency-clean at the semantic crate seam (ADR 0036): no serde,
-# no serde_json, and no Tokio `time` feature.
-tokio = { workspace = true }
+# no serde_json, and no Tokio `time` feature. Keep `rt-multi-thread` off wasm
+# targets where Tokio rejects thread-pool features at compile time.
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "macros"] }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
 futures = { workspace = true }
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }
+
 [dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "macros", "time", "test-util"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 tokio = { workspace = true, features = ["time", "test-util"] }
 trybuild = { workspace = true }
 serde = { workspace = true }
 loom = { workspace = true }
 criterion = { workspace = true }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "compile_fail_ui"
+path = "tests/compile_fail_ui.rs"
+required-features = ["internal-api"]
+
+[[test]]
+name = "core_internal_api"
+path = "tests/core_internal_api/main.rs"
+required-features = ["internal-api"]
 
 [[test]]
 name = "loom_era"
@@ -48,18 +68,10 @@ path = "tests/loom_inertia.rs"
 required-features = ["loom-tests"]
 
 [[test]]
-name = "effect_group"
-path = "tests/effect_group.rs"
-required-features = ["experimental-foreign"]
-
-[[test]]
-name = "sync_dispatch"
-path = "tests/sync_dispatch.rs"
+name = "core_experimental_foreign"
+path = "tests/core_experimental_foreign/main.rs"
 required-features = ["experimental-foreign"]
 
 [[bench]]
 name = "runtime_paths"
 harness = false
-
-[lints]
-workspace = true

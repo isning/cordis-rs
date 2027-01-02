@@ -24,7 +24,7 @@
 //!
 //! [`Context::run`]: crate::Context::run
 
-pub mod codec;
+mod codec;
 mod context;
 pub mod effect;
 #[cfg(feature = "experimental-foreign")]
@@ -53,6 +53,63 @@ mod gated;
 mod harness;
 mod update;
 
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "../../../tests/support/harness.rs"]
+mod raw_test_harness;
+
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) fn ensure_core_test_singletons_warmed() {
+    static WARMED: std::sync::Once = std::sync::Once::new();
+    if WARMED.is_completed() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = raw_test_harness::FdLeakGuard::capture("core_singleton_warmup");
+        WARMED.call_once(|| {
+            let _ = crate::runtime::RuntimeBinding::shared_unattached().completion_handle();
+        });
+        std::panic::panic_any(());
+    }));
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) fn run_serialized_core_test(test_name: &'static str, run: impl FnOnce()) {
+    test_harness::with_serialized_fd_guard(test_name, || {}, run);
+}
+
+#[cfg(test)]
+pub(crate) fn test_barrier_wait(barrier: &std::sync::Barrier) {
+    #[cfg(not(target_family = "wasm"))]
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(|| {
+            barrier.wait();
+        });
+        return;
+    }
+    barrier.wait();
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) mod test_harness {
+    pub(crate) use crate::raw_test_harness::{
+        CountingAlloc, DEFAULT_WATCHDOG_TIMEOUT_MS, SplitMix64, cordis_test,
+        resolve_watchdog_timeout, run_watched_pass,
+    };
+
+    pub(crate) fn with_serialized_fd_guard<F>(
+        test_name: &'static str,
+        warmup: impl FnOnce(),
+        run: F,
+    ) where
+        F: FnOnce(),
+    {
+        crate::ensure_core_test_singletons_warmed();
+        crate::raw_test_harness::with_serialized_fd_guard(test_name, warmup, run);
+    }
+}
+
 #[cfg(test)]
 mod vocabulary_inventory;
 
@@ -69,6 +126,16 @@ mod vocabulary_inventory;
 pub mod __internal {
 
     pub use crate::fiber::{DependencyDiagnosis, TerminalCleanupFailure};
+
+    /// Dispose the complete current non-root Fiber graph of `context`'s Runtime.
+    pub async fn dispose_fiber_graph(
+        context: &crate::Context,
+    ) -> Result<(), crate::lifecycle::LifecycleRecursion> {
+        context
+            .dispose_fiber_graph_with_outcomes()
+            .await
+            .map(|_| ())
+    }
 
     /// Dispose the current graph and collect failures across a preparatory drain.
     pub async fn dispose_fiber_graph_with_outcomes_after(
@@ -149,14 +216,35 @@ pub mod __internal {
     #[cfg(feature = "experimental-foreign")]
     pub use crate::context::PortableEventRegistrationAttempt;
     pub use crate::context::{
-        ForeignContextCapability, ForeignFiberProjection, GenerationContext, StaleForeignGeneration,
+        ForeignContextCapability, ForeignFiberProjection, GenerationContext, RootServiceInitError,
+        StaleForeignGeneration,
     };
     pub use crate::effect::CoalescedCallerDriven;
+    pub use crate::runtime::{
+        fetch_checked_add_one_i32, fetch_checked_add_one_u32, fetch_checked_add_one_u64,
+        fetch_checked_add_one_usize, fetch_increment_below_usize, fetch_saturating_add_u64,
+    };
+
+    /// Resolve the non-ephemeral Tokio execution handle bound to `ctx`.
+    pub fn execution_handle(ctx: &crate::Context) -> tokio::runtime::Handle {
+        ctx.root.runtime.execution_handle()
+    }
+
+    /// Resolve the shared unattached non-ephemeral Tokio execution handle.
+    pub fn shared_execution_handle() -> tokio::runtime::Handle {
+        crate::runtime::RuntimeBinding::shared_unattached().execution_handle()
+    }
 
     /// Start executor-owned cleanup on the framework completion runtime.
     #[cfg(feature = "experimental-foreign")]
     pub fn detach_executor_cleanup(work: impl std::future::Future<Output = ()> + Send + 'static) {
         crate::runtime::RuntimeBinding::shared_unattached().detach_cleanup(work);
+    }
+
+    /// Extract a UTF-8-bounded (`<= 4096` byte) diagnostic from a caught panic
+    /// payload and destroy the payload under an isolated unwind boundary.
+    pub fn consume_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
+        crate::contained::consume_panic_payload(payload, "non-string panic payload")
     }
     pub use crate::fiber::{RetainedSpawnOutcome, spawn_prepared_retaining_initial_failure};
     use crate::logger::Logger;
@@ -354,18 +442,18 @@ pub mod lifecycle {
     pub use crate::update::{UpdateListener, UpdateNext};
 }
 
-pub use codec::{InvalidWireCodecId, WireCodecId, WireCodecMask};
 pub use context::{Context, RootConfig};
 /// Optional application-selected erasure convenience; framework failures use operation-specific families.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// Typed Event contracts, routing, listener roles, and dispatch errors.
 pub mod event {
     pub use crate::events::{
-        DispatchError, DispatchOutcomeKind, Event, EventOperation, InvocationFailure,
-        InvocationFailureKind, Listener, ListenerOptions, ListenerRegistration,
-        ListenerRegistrationError, ListenerRegistrationId, ListenerRole, Next, OpaqueWirePayload,
-        ParallelFailures, QueryOutcome, Routing, Scope, StatefulCallback, WireBytes, WireEvent,
-        WireTranscoder, around, mapper, mapper_sync, observer, observer_sync, responder,
+        DispatchError, DispatchErrorKind, DispatchOutcomeKind, Event, EventOperation,
+        InvalidWireCodecId, InvocationFailure, InvocationFailureKind, Listener, ListenerOptions,
+        ListenerRegistration, ListenerRegistrationError, ListenerRegistrationErrorKind,
+        ListenerRegistrationId, ListenerRole, Next, OpaqueWirePayload, ParallelFailures,
+        QueryOutcome, Routing, Scope, StatefulCallback, WireBytes, WireCodecId, WireCodecMask,
+        WireEvent, WireTranscoder, around, mapper, mapper_sync, observer, observer_sync, responder,
         responder_sync, with_state,
     };
     #[cfg(all(feature = "internal-api", feature = "experimental-foreign"))]

@@ -7,7 +7,7 @@ impl Exporter for Sink { fn export(&self, _: &LogRecord) {} }
 
 fn inspect(record: &LogRecord, logger: &Logger) {
     let _: u64 = record.sequence();
-    let _: std::time::SystemTime = record.timestamp();
+    let _: Option<std::time::SystemTime> = record.timestamp();
     let _: &str = record.channel();
     let _: Level = record.level();
     let _: &str = record.text();

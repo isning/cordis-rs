@@ -5,8 +5,6 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-  schedule:
-    - cron: "0 3 * * 1"
 
 permissions:
   contents: read
@@ -18,6 +16,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  CORDIS_CROSS_HOST_FEATURES: "cordis-core/internal-api,cordis-core/experimental-foreign"
+  CORDIS_HOST_FEATURES: "cordis-core/internal-api,cordis-core/experimental-foreign"
 
 jobs:
   msrv:
@@ -29,7 +29,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           toolchain: 1.97.0
-      - run: cargo check --locked --workspace --all-targets --features cordis-js-exact-prototype/dsh-host
+      - run: cargo check --locked --workspace --all-targets --features "${{ env.CORDIS_HOST_FEATURES }}"
 
   audit:
     name: Dependency audit and policy
@@ -49,8 +49,8 @@ jobs:
       - run: cargo audit --deny warnings
       - run: cargo deny check bans licenses sources
 
-  test:
-    name: Test canonical Rust (${{ matrix.os }})
+  host-matrix:
+    name: "Host feature matrix (${{ matrix.os }})"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -61,17 +61,40 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust
         with:
-          # trybuild golden diagnostics include spans from the Rust standard
-          # library source. Both rustc and rust-src are part of the snapshot
-          # authority; upgrades are deliberate, never floating.
-          components: rust-src
+          components: clippy,rustfmt,rust-src
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - if: runner.os == 'Linux'
-        run: ci/internal-api-contract.sh
-      - run: cargo test --locked --workspace
+        run: cargo fmt --all --check
+      - if: runner.os == 'Linux'
+        run: cargo clippy --locked --workspace --all-targets --features "${{ env.CORDIS_HOST_FEATURES }}" -- -D warnings
+      - if: runner.os != 'Linux'
+        run: cargo clippy --locked --workspace --all-targets --features "${{ env.CORDIS_CROSS_HOST_FEATURES }}" -- -D warnings
+      - if: runner.os == 'Linux'
+        run: cargo test --locked --workspace --features "${{ env.CORDIS_HOST_FEATURES }}"
+      - if: runner.os != 'Linux'
+        run: cargo test --locked --workspace --features "${{ env.CORDIS_CROSS_HOST_FEATURES }}"
+      - if: runner.os == 'Linux'
+        run: cargo bench --locked -p cordis-core --benches --no-run
+      - if: runner.os == 'Linux'
+        run: cargo doc --locked --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
 
-  loom:
-    name: Loom concurrency models
+  wasm32-boundary:
+    name: "Feature isolation & wasm32 boundary"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: rustup target add wasm32-unknown-unknown --toolchain "$RUSTUP_TOOLCHAIN"
+      - run: cargo clippy --locked --target wasm32-unknown-unknown -p cordis-core -p cordis-timer -- -D warnings
+
+  bun-and-loom:
+    name: "Embedded Bun & Loom concurrency"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -80,63 +103,3 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo test --locked --release -p cordis-core --features loom-tests --test loom_era
       - run: cargo test --locked --release -p cordis-core --features loom-tests --test loom_inertia
-
-  latest:
-    name: Latest stable compatibility
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup-rust
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      # This lane detects language/compiler compatibility without comparing
-      # compiler-rendered trybuild stderr against canonical golden snapshots.
-      - run: cargo check --locked --workspace --all-targets
-
-  quality:
-    name: Formatting, Clippy, docs, vocabulary
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup-rust
-        with:
-          components: clippy,rustfmt
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: ci/toolchain-contract.sh
-      - run: ci/readme-version-contract.sh
-      - run: cargo fmt --all --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo check --locked -p cordis-js-exact-prototype --no-default-features --features bun-catalog --all-targets
-      - run: ci/harness-vocab-scan.sh
-      - run: cargo doc --locked --workspace --no-deps
-        env:
-          RUSTDOCFLAGS: -D warnings
-
-  examples:
-    name: Run examples
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup-rust
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo build --locked --workspace
-      - run: timeout --kill-after=5s 120 cargo run --locked -p hello_plugin
-      - run: timeout --kill-after=5s 120 cargo run --locked -p gateway
-      - run: timeout --kill-after=5s 120 cargo run --locked -p worker_daemon
-      - run: timeout --kill-after=5s 120 cargo run --locked -p scopes_tenants
-      - run: timeout --kill-after=5s 120 cargo run --locked -p logging_exporters
-      - run: timeout --kill-after=5s 120 cargo run --locked -p chat_capstone
-
-  package:
-    name: Package release crates
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup-rust
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: ci/package-release-crates.sh

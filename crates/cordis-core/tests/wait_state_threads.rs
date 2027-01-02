@@ -8,13 +8,22 @@
 //! This binary holds exactly one test so no concurrently running test can
 //! perturb the process thread count it measures (Linux `/proc` accounting).
 
+#[cfg(target_os = "linux")]
+#[path = "../../../tests/support/harness.rs"]
+mod harness;
+
+#[cfg(target_os = "linux")]
 use std::convert::Infallible;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use cordis_core::{Context, FiberState, Plugin, PreparedPlugin};
 
+#[cfg(target_os = "linux")]
 struct Idle;
 
+#[cfg(target_os = "linux")]
 impl Plugin for Idle {
     type Config = ();
     type Input = ();
@@ -55,9 +64,7 @@ fn deadline_threads() -> usize {
 #[test]
 fn many_pending_waits_share_one_deadline_thread() {
     const WAITS: usize = 500;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
+    let runtime = crate::harness::aux_current_thread_runtime!();
     runtime.block_on(async {
         let ctx = Context::new();
         let fiber = ctx

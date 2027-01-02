@@ -1,9 +1,246 @@
 //! Own stream credit, queues, waiters, and generation-bound half authority.
 
+#[cfg(verus)]
+use vstd::prelude::*;
+
+/// Stream credit accounting operation: grant `delta` receiver credits.
+pub(crate) const STREAM_CREDIT_OP_GRANT: u8 = 0;
+/// Stream credit accounting operation: consume 1 credit and enqueue 1 item on send.
+pub(crate) const STREAM_CREDIT_OP_COMMIT_SEND: u8 = 1;
+/// Stream credit accounting operation: dequeue 1 item on receive.
+pub(crate) const STREAM_CREDIT_OP_CONSUME_ITEM: u8 = 2;
+/// Stream credit accounting operation: drain `local_credits` and `delta` queued items on close.
+pub(crate) const STREAM_CREDIT_OP_CLOSE_DRAIN: u8 = 3;
+
+#[cfg(verus)]
+verus! {
+
+/// Mathematical admissibility predicate for stream credit & item conservation transitions.
+pub open spec fn spec_stream_credit_step_admissible(
+    local_credits: usize,
+    ledger_credits: usize,
+    ledger_items: usize,
+    op: u8,
+    delta: usize,
+) -> bool {
+    if op == 0u8 {
+        (local_credits as int) + (delta as int) <= (usize::MAX as int)
+            && (ledger_credits as int) + (delta as int) <= (usize::MAX as int)
+    } else if op == 1u8 {
+        local_credits >= 1
+            && ledger_credits >= 1
+            && (ledger_items as int) + 1 <= (usize::MAX as int)
+    } else if op == 2u8 {
+        ledger_items >= 1
+    } else if op == 3u8 {
+        ledger_credits >= local_credits && ledger_items >= delta
+    } else {
+        false
+    }
+}
+
+/// Mathematical post-state relation for stream credit & item conservation transitions.
+pub open spec fn spec_stream_credit_step_post(
+    local_credits: usize,
+    ledger_credits: usize,
+    ledger_items: usize,
+    op: u8,
+    delta: usize,
+    next_local: usize,
+    next_ledger_credits: usize,
+    next_ledger_items: usize,
+) -> bool {
+    if op == 0u8 {
+        (next_local as int) == (local_credits as int) + (delta as int)
+            && (next_ledger_credits as int) == (ledger_credits as int) + (delta as int)
+            && next_ledger_items == ledger_items
+    } else if op == 1u8 {
+        (next_local as int) == (local_credits as int) - 1
+            && (next_ledger_credits as int) == (ledger_credits as int) - 1
+            && (next_ledger_items as int) == (ledger_items as int) + 1
+            && (next_ledger_credits as int) + (next_ledger_items as int)
+                == (ledger_credits as int) + (ledger_items as int)
+    } else if op == 2u8 {
+        next_local == local_credits
+            && next_ledger_credits == ledger_credits
+            && (next_ledger_items as int) == (ledger_items as int) - 1
+    } else if op == 3u8 {
+        next_local == 0usize
+            && (next_ledger_credits as int) == (ledger_credits as int) - (local_credits as int)
+            && (next_ledger_items as int) == (ledger_items as int) - (delta as int)
+    } else {
+        false
+    }
+}
+
+/// Verified stream credit and queued-item conservation transition kernel.
+pub fn step_stream_credit_conservation(
+    local_credits: usize,
+    ledger_credits: usize,
+    ledger_items: usize,
+    op: u8,
+    delta: usize,
+) -> (res: Option<(usize, usize, usize)>)
+    ensures
+        (res.is_some()
+            <==> spec_stream_credit_step_admissible(
+                local_credits,
+                ledger_credits,
+                ledger_items,
+                op,
+                delta,
+            ))
+            && (match res {
+                Some((nl, nlc, nli)) =>
+                    spec_stream_credit_step_post(
+                        local_credits,
+                        ledger_credits,
+                        ledger_items,
+                        op,
+                        delta,
+                        nl,
+                        nlc,
+                        nli,
+                    ),
+                None => true,
+            }),
+{
+    if op == 0u8 {
+        if delta > usize::MAX - local_credits || delta > usize::MAX - ledger_credits {
+            None
+        } else {
+            Some((local_credits + delta, ledger_credits + delta, ledger_items))
+        }
+    } else if op == 1u8 {
+        if local_credits == 0 || ledger_credits == 0 || ledger_items == usize::MAX {
+            None
+        } else {
+            Some((local_credits - 1, ledger_credits - 1, ledger_items + 1))
+        }
+    } else if op == 2u8 {
+        if ledger_items == 0 {
+            None
+        } else {
+            Some((local_credits, ledger_credits, ledger_items - 1))
+        }
+    } else if op == 3u8 {
+        if ledger_credits < local_credits || ledger_items < delta {
+            None
+        } else {
+            Some((0, ledger_credits - local_credits, ledger_items - delta))
+        }
+    } else {
+        None
+    }
+}
+
+} // verus!
+
+#[cfg(not(verus))]
+pub(crate) const fn step_stream_credit_conservation(
+    local_credits: usize,
+    ledger_credits: usize,
+    ledger_items: usize,
+    op: u8,
+    delta: usize,
+) -> Option<(usize, usize, usize)> {
+    match op {
+        STREAM_CREDIT_OP_GRANT => {
+            let Some(next_local) = local_credits.checked_add(delta) else {
+                return None;
+            };
+            let Some(next_ledger) = ledger_credits.checked_add(delta) else {
+                return None;
+            };
+            Some((next_local, next_ledger, ledger_items))
+        }
+        STREAM_CREDIT_OP_COMMIT_SEND => {
+            let Some(next_local) = local_credits.checked_sub(1) else {
+                return None;
+            };
+            let Some(next_ledger) = ledger_credits.checked_sub(1) else {
+                return None;
+            };
+            let Some(next_items) = ledger_items.checked_add(1) else {
+                return None;
+            };
+            Some((next_local, next_ledger, next_items))
+        }
+        STREAM_CREDIT_OP_CONSUME_ITEM => {
+            let Some(next_items) = ledger_items.checked_sub(1) else {
+                return None;
+            };
+            Some((local_credits, ledger_credits, next_items))
+        }
+        STREAM_CREDIT_OP_CLOSE_DRAIN => {
+            let Some(next_ledger) = ledger_credits.checked_sub(local_credits) else {
+                return None;
+            };
+            let Some(next_items) = ledger_items.checked_sub(delta) else {
+                return None;
+            };
+            Some((0, next_ledger, next_items))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(verus))]
 use super::*;
-use std::collections::VecDeque;
+#[cfg(not(verus))]
+use std::collections::{BTreeMap, VecDeque};
+#[cfg(not(verus))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(not(verus))]
+/// Monotonic sequence-indexed backpressure waiter queue (`O(log W)` arbitrary-position
+/// cancellation on [`StreamSendWaiter::drop`]).
+#[derive(Default)]
+#[cfg(not(verus))]
+pub(super) struct SendWaiterQueue {
+    by_seq: BTreeMap<u64, u64>,
+    seq_by_waiter: HashMap<u64, u64>,
+    next_seq: u64,
+}
+
+#[cfg(not(verus))]
+impl SendWaiterQueue {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn front(&self) -> Option<u64> {
+        self.by_seq.first_key_value().map(|(_, &waiter)| waiter)
+    }
+
+    pub(super) fn push_back(&mut self, waiter: u64) -> Result<(), ()> {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.checked_add(1).ok_or(())?;
+        let prev_waiter = self.by_seq.insert(seq, waiter);
+        debug_assert!(prev_waiter.is_none());
+        let prev_seq = self.seq_by_waiter.insert(waiter, seq);
+        debug_assert!(prev_seq.is_none());
+        Ok(())
+    }
+
+    pub(super) fn pop_front(&mut self) -> Option<u64> {
+        let (_, waiter) = self.by_seq.pop_first()?;
+        let removed = self.seq_by_waiter.remove(&waiter);
+        debug_assert!(removed.is_some());
+        Some(waiter)
+    }
+
+    pub(super) fn remove(&mut self, waiter: u64) -> bool {
+        let Some(seq) = self.seq_by_waiter.remove(&waiter) else {
+            return false;
+        };
+        let removed = self.by_seq.remove(&seq);
+        debug_assert_eq!(removed, Some(waiter));
+        true
+    }
+}
+
+#[cfg(not(verus))]
 impl PortableCapabilityRef {
     /// Open one provider-owned stream with explicit initial producer credit.
     pub fn open_stream(
@@ -67,7 +304,7 @@ impl PortableCapabilityRef {
                 queue: VecDeque::new(),
                 next_waiter: Some(0),
                 vacant_waiters: Vec::new(),
-                send_waiters: VecDeque::new(),
+                send_waiters: SendWaiterQueue::new(),
             }),
             credit_changed: tokio::sync::Notify::new(),
             item_changed: tokio::sync::Notify::new(),
@@ -107,8 +344,8 @@ impl PortableCapabilityRef {
         #[cfg(test)]
         if let Some(hook) = &self.before_stream_admission {
             hook.terminal.lock().replace(state.terminal.clone());
-            hook.reached.wait();
-            hook.proceed.wait();
+            crate::test_barrier_wait(&hook.reached);
+            crate::test_barrier_wait(&hook.proceed);
         }
         let mut step = StreamAdmission {
             occurrence: &self.occurrence,
@@ -168,17 +405,20 @@ impl PortableCapabilityRef {
     }
 }
 
+#[cfg(not(verus))]
 enum StreamAdmissionError {
     Overflow,
     Stale,
 }
 
+#[cfg(not(verus))]
 struct StreamAdmission<'a> {
     occurrence: &'a Arc<PortableCapabilityOccurrence>,
     stream: &'a Arc<StreamState>,
     initial_credit: usize,
 }
 
+#[cfg(not(verus))]
 impl crate::gated::PublishStep for StreamAdmission<'_> {
     type Output = ();
     type Error = StreamAdmissionError;
@@ -192,17 +432,14 @@ impl crate::gated::PublishStep for StreamAdmission<'_> {
             return Err(StreamAdmissionError::Stale);
         };
         let mut counts = ledger.state.lock();
-        let Some(credits) = counts.stream_credits.checked_add(self.initial_credit) else {
-            return Err(StreamAdmissionError::Overflow);
-        };
-        let Some(streams) = counts.streams.checked_add(1) else {
-            return Err(StreamAdmissionError::Overflow);
-        };
-        occurrence.next_child = occurrence
+        let child = occurrence
             .next_child
             .checked_add(1)
             .ok_or(StreamAdmissionError::Stale)?;
-        let child = occurrence.next_child;
+        if !counts.try_open_stream(self.initial_credit) {
+            return Err(StreamAdmissionError::Overflow);
+        }
+        occurrence.next_child = child;
         self.stream.child.lock().replace(child);
         // Keep the child joinable by parent release until its journal settles.
         let parent = Arc::downgrade(self.occurrence);
@@ -212,8 +449,6 @@ impl crate::gated::PublishStep for StreamAdmission<'_> {
             }
         });
         occurrence.streams.insert(child, self.stream.clone());
-        counts.streams = streams;
-        counts.stream_credits = credits;
         Ok(())
     }
 
@@ -224,6 +459,7 @@ impl crate::gated::PublishStep for StreamAdmission<'_> {
     }
 }
 
+#[cfg(not(verus))]
 struct StreamFlow {
     closed: bool,
     sender_finished: bool,
@@ -231,9 +467,10 @@ struct StreamFlow {
     queue: VecDeque<ValuePacket>,
     next_waiter: Option<u64>,
     vacant_waiters: Vec<u64>,
-    send_waiters: VecDeque<u64>,
+    send_waiters: SendWaiterQueue,
 }
 
+#[cfg(not(verus))]
 pub(super) struct StreamState {
     runs_guest_cleanup: bool,
     occurrence: Weak<PortableCapabilityOccurrence>,
@@ -249,6 +486,7 @@ pub(super) struct StreamState {
     halves: Mutex<StreamHalfAuthority>,
 }
 
+#[cfg(not(verus))]
 struct StreamHalfOwner {
     claim: u64,
     token: Option<crate::effect::DisposableToken>,
@@ -256,6 +494,7 @@ struct StreamHalfOwner {
     generation: GenerationId,
 }
 
+#[cfg(not(verus))]
 impl StreamHalfOwner {
     fn next_claim(&self, expected: u64) -> Result<u64, crate::gated::PublishRefused> {
         if self.claim != expected {
@@ -273,9 +512,11 @@ impl StreamHalfOwner {
     }
 }
 
+#[cfg(not(verus))]
 /// Borrowed stream authority used by the call transaction. The transaction
 /// orders the generation and occurrence gates before validating and publishing
 /// any of its claims.
+#[cfg(not(verus))]
 pub(super) struct StreamTransfer<'a> {
     state: &'a StreamState,
     claim: u64,
@@ -285,6 +526,7 @@ pub(super) struct StreamTransfer<'a> {
     authority: fn(&mut StreamHalfAuthority) -> &mut StreamHalfOwner,
 }
 
+#[cfg(not(verus))]
 impl<'a> StreamTransfer<'a> {
     pub(super) fn parties(
         &self,
@@ -338,31 +580,36 @@ impl<'a> StreamTransfer<'a> {
     }
 }
 
+#[cfg(not(verus))]
 struct StreamHalfAuthority {
     sender: StreamHalfOwner,
     receiver: StreamHalfOwner,
 }
 
+#[cfg(not(verus))]
 struct WaitingReceiver(Option<Arc<PortableCapabilityLedger>>);
 
+#[cfg(not(verus))]
 impl WaitingReceiver {
     fn new(ledger: &Weak<PortableCapabilityLedger>) -> Self {
         let ledger = ledger.upgrade();
         if let Some(ledger) = &ledger {
-            ledger.update(|state| state.waiting_receivers += 1);
+            ledger.update(PortableCapabilityLedgerState::inc_waiting_receivers);
         }
         Self(ledger)
     }
 }
 
+#[cfg(not(verus))]
 impl Drop for WaitingReceiver {
     fn drop(&mut self) {
         if let Some(ledger) = &self.0 {
-            ledger.update(|state| state.waiting_receivers -= 1);
+            ledger.update(PortableCapabilityLedgerState::dec_waiting_receivers);
         }
     }
 }
 
+#[cfg(not(verus))]
 impl StreamState {
     fn is_live_in(&self, occurrence: &OccurrenceState) -> bool {
         let Some(child) = *self.child.lock() else {
@@ -438,11 +685,7 @@ impl StreamState {
         self.terminal.before_mark_cleaned().await;
         let terminal_failure = self.terminal.cleanup_phase().await;
         if let Some(ledger) = self.ledger.upgrade() {
-            ledger.update(|state| {
-                state.stream_credits -= credits;
-                state.stream_items -= items;
-                state.streams -= 1;
-            });
+            ledger.update(|state| state.close_stream(credits, items));
         }
         if let Some(failure) = terminal_failure {
             self.terminal.mark_failed(failure);
@@ -463,17 +706,20 @@ impl StreamState {
     }
 }
 
+#[cfg(not(verus))]
 enum StreamSendOutcome {
     Committed,
-    Waiting,
+    Waiting { zero_credit: bool },
 }
 
+#[cfg(not(verus))]
 enum StreamSendError {
     Closed,
     Exhausted,
     Stale,
 }
 
+#[cfg(not(verus))]
 struct StreamSend<'a> {
     state: &'a StreamState,
     claim: u64,
@@ -481,6 +727,7 @@ struct StreamSend<'a> {
     waiter: &'a mut Option<u64>,
 }
 
+#[cfg(not(verus))]
 impl crate::gated::PublishStep for StreamSend<'_> {
     type Output = StreamSendOutcome;
     type Error = StreamSendError;
@@ -503,7 +750,7 @@ impl crate::gated::PublishStep for StreamSend<'_> {
         if flow.closed {
             return Err(StreamSendError::Closed);
         }
-        let is_front = flow.send_waiters.front().copied() == *self.waiter;
+        let is_front = flow.send_waiters.front() == *self.waiter;
         if flow.credits == 0 || !is_front {
             if self.waiter.is_none() {
                 let waiter = if let Some(waiter) = flow.vacant_waiters.pop() {
@@ -514,65 +761,77 @@ impl crate::gated::PublishStep for StreamSend<'_> {
                 } else {
                     return Err(StreamSendError::Exhausted);
                 };
-                flow.send_waiters.push_back(waiter);
+                if flow.send_waiters.push_back(waiter).is_err() {
+                    flow.vacant_waiters.push(waiter);
+                    return Err(StreamSendError::Exhausted);
+                }
                 *self.waiter = Some(waiter);
             }
-            return Ok(StreamSendOutcome::Waiting);
+            return Ok(StreamSendOutcome::Waiting {
+                zero_credit: flow.credits == 0,
+            });
         }
         if let Some(waiter) = self.waiter.take() {
             let head = flow.send_waiters.pop_front();
             debug_assert_eq!(head, Some(waiter));
             flow.vacant_waiters.push(waiter);
         }
-        flow.credits -= 1;
+        flow.credits = flow
+            .credits
+            .checked_sub(1)
+            .expect("committed stream send requires positive credit");
         flow.queue
             .push_back(self.item.take().expect("uncommitted stream item"));
         if let Some(ledger) = self.state.ledger.upgrade() {
-            ledger.update(|state| {
-                state.stream_credits -= 1;
-                state.stream_items += 1;
-            });
+            ledger.update(PortableCapabilityLedgerState::consume_credit_for_item);
         }
         Ok(StreamSendOutcome::Committed)
     }
 }
 
+#[cfg(not(verus))]
 struct StreamSendWaiter {
     state: Arc<StreamState>,
     waiter: Option<u64>,
 }
 
+#[cfg(not(verus))]
 impl StreamSendWaiter {
     fn finish(&mut self) {
         self.waiter = None;
     }
 }
 
+#[cfg(not(verus))]
 impl Drop for StreamSendWaiter {
     fn drop(&mut self) {
         let Some(waiter) = self.waiter.take() else {
             return;
         };
         let mut flow = self.state.flow.lock();
-        flow.send_waiters.retain(|id| *id != waiter);
-        flow.vacant_waiters.push(waiter);
+        if flow.send_waiters.remove(waiter) {
+            flow.vacant_waiters.push(waiter);
+        }
         drop(flow);
         self.state.credit_changed.notify_waiters();
     }
 }
 
+#[cfg(not(verus))]
 enum StreamGrantError {
     Closed,
     Overflow,
     Stale,
 }
 
+#[cfg(not(verus))]
 struct StreamGrant<'a> {
     state: &'a StreamState,
     claim: u64,
     amount: usize,
 }
 
+#[cfg(not(verus))]
 impl crate::gated::PublishStep for StreamGrant<'_> {
     type Output = ();
     type Error = StreamGrantError;
@@ -595,39 +854,46 @@ impl crate::gated::PublishStep for StreamGrant<'_> {
         if flow.closed {
             return Err(StreamGrantError::Closed);
         }
-        let Some(next) = flow.credits.checked_add(self.amount) else {
-            return Err(StreamGrantError::Overflow);
-        };
         let Some(ledger) = self.state.ledger.upgrade() else {
             return Err(StreamGrantError::Stale);
         };
         let mut counts = ledger.state.lock();
-        let Some(total) = counts.stream_credits.checked_add(self.amount) else {
+        let Some((next_local, next_ledger, _)) = step_stream_credit_conservation(
+            flow.credits,
+            counts.stream_credits,
+            counts.stream_items,
+            STREAM_CREDIT_OP_GRANT,
+            self.amount,
+        ) else {
             return Err(StreamGrantError::Overflow);
         };
-        flow.credits = next;
-        counts.stream_credits = total;
+        flow.credits = next_local;
+        counts.stream_credits = next_ledger;
         Ok(())
     }
 }
 
+#[cfg(not(verus))]
 enum StreamReceiveOutcome {
     Item(ValuePacket),
     Closed,
     Pending,
 }
 
+#[cfg(not(verus))]
 struct StreamReceive<'a> {
     state: &'a StreamState,
     claim: u64,
 }
 
+#[cfg(not(verus))]
 struct StreamClose<'a> {
     occurrence: &'a Arc<PortableCapabilityOccurrence>,
     state: &'a Arc<StreamState>,
     claim: u64,
 }
 
+#[cfg(not(verus))]
 impl crate::gated::PublishStep for StreamClose<'_> {
     type Output = ();
     type Error = crate::gated::PublishRefused;
@@ -648,6 +914,7 @@ impl crate::gated::PublishStep for StreamClose<'_> {
     }
 }
 
+#[cfg(not(verus))]
 impl crate::gated::PublishStep for StreamReceive<'_> {
     type Output = StreamReceiveOutcome;
     type Error = crate::gated::PublishRefused;
@@ -669,7 +936,7 @@ impl crate::gated::PublishStep for StreamReceive<'_> {
         let mut flow = self.state.flow.lock();
         if let Some(item) = flow.queue.pop_front() {
             if let Some(ledger) = self.state.ledger.upgrade() {
-                ledger.update(|state| state.stream_items -= 1);
+                ledger.update(PortableCapabilityLedgerState::dec_stream_items);
             }
             return Ok(StreamReceiveOutcome::Item(item));
         }
@@ -681,7 +948,9 @@ impl crate::gated::PublishStep for StreamReceive<'_> {
     }
 }
 
+#[cfg(not(verus))]
 /// Provider-side stream capability; each send consumes one Core-owned credit.
+#[cfg(not(verus))]
 pub struct PortableStreamSender {
     state: Arc<StreamState>,
     claim: u64,
@@ -690,11 +959,14 @@ pub struct PortableStreamSender {
     owner_generation: GenerationId,
 }
 
+#[cfg(not(verus))]
 /// Move-only staged transfer of a stream sender half.
+#[cfg(not(verus))]
 pub struct PortableStreamSenderTransfer {
     pub(super) sender: Option<PortableStreamSender>,
 }
 
+#[cfg(not(verus))]
 impl PortableStreamSenderTransfer {
     /// Recover the exact source sender after a refused call.
     pub fn rollback(mut self) -> PortableStreamSender {
@@ -704,6 +976,7 @@ impl PortableStreamSenderTransfer {
     }
 }
 
+#[cfg(not(verus))]
 impl PortableStreamSender {
     #[cfg(test)]
     pub(super) fn exhaust_waiter_ids(&self, vacant: u64) {
@@ -801,34 +1074,45 @@ impl PortableStreamSender {
                     waiter: Some(waiter),
                 });
             }
-            if matches!(outcome, StreamSendOutcome::Committed) {
-                if let Some(guard) = waiter_guard.as_mut() {
-                    guard.finish();
+            let waiting_on_zero_credit = match outcome {
+                StreamSendOutcome::Committed => {
+                    if let Some(guard) = waiter_guard.as_mut() {
+                        guard.finish();
+                    }
+                    self.state.credit_changed.notify_waiters();
+                    self.state.item_changed.notify_one();
+                    return Ok(());
                 }
-                self.state.credit_changed.notify_waiters();
-                self.state.item_changed.notify_one();
-                return Ok(());
+                StreamSendOutcome::Waiting { zero_credit } => zero_credit,
+            };
+            struct CreditWaiter(Option<Arc<PortableCapabilityLedger>>);
+            impl CreditWaiter {
+                fn new(ledger: &Weak<PortableCapabilityLedger>) -> Self {
+                    let ledger = ledger.upgrade();
+                    if let Some(ledger) = &ledger {
+                        ledger.update(PortableCapabilityLedgerState::inc_waiting_senders);
+                    }
+                    Self(ledger)
+                }
             }
-            let waiting_on_zero_credit = self.state.flow.lock().credits == 0;
-            if waiting_on_zero_credit && let Some(ledger) = self.state.ledger.upgrade() {
-                ledger.update(|state| state.waiting_senders += 1);
-            }
-            struct CreditWaiter<'a>(&'a StreamState);
-            impl Drop for CreditWaiter<'_> {
+            impl Drop for CreditWaiter {
                 fn drop(&mut self) {
-                    if let Some(ledger) = self.0.ledger.upgrade() {
-                        ledger.update(|state| state.waiting_senders -= 1);
+                    if let Some(ledger) = &self.0 {
+                        ledger.update(PortableCapabilityLedgerState::dec_waiting_senders);
                     }
                 }
             }
-            let waiter = waiting_on_zero_credit.then(|| CreditWaiter(&self.state));
+            let credit_waiter =
+                waiting_on_zero_credit.then(|| CreditWaiter::new(&self.state.ledger));
             notified.await;
-            drop(waiter);
+            drop(credit_waiter);
         }
     }
 }
 
+#[cfg(not(verus))]
 /// Consumer-side stream capability owning credit and receive operations.
+#[cfg(not(verus))]
 pub struct PortableStreamReceiver {
     state: Arc<StreamState>,
     claim: u64,
@@ -837,11 +1121,14 @@ pub struct PortableStreamReceiver {
     owner_generation: GenerationId,
 }
 
+#[cfg(not(verus))]
 /// Move-only staged transfer of a stream receiver half.
+#[cfg(not(verus))]
 pub struct PortableStreamReceiverTransfer {
     pub(super) receiver: Option<PortableStreamReceiver>,
 }
 
+#[cfg(not(verus))]
 impl PortableStreamReceiverTransfer {
     /// Recover the exact source receiver after a refused call.
     pub fn rollback(mut self) -> PortableStreamReceiver {
@@ -851,6 +1138,7 @@ impl PortableStreamReceiverTransfer {
     }
 }
 
+#[cfg(not(verus))]
 impl Drop for PortableStreamSender {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.upgrade() {
@@ -864,6 +1152,7 @@ impl Drop for PortableStreamSender {
     }
 }
 
+#[cfg(not(verus))]
 impl Drop for PortableStreamReceiver {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.upgrade() {
@@ -872,14 +1161,22 @@ impl Drop for PortableStreamReceiver {
         if self.state.halves.lock().receiver.claim == self.claim
             && !self.state.closing.swap(true, Ordering::AcqRel)
         {
-            self.state
-                .terminal
-                .request_finalizer(PortableTerminalClaim::CallerCancellation);
+            let provider_closing = self
+                .state
+                .provider
+                .upgrade()
+                .is_some_and(|p| !p.admits_generation(&self.state.provider_generation));
+            if !provider_closing {
+                self.state
+                    .terminal
+                    .request_finalizer(PortableTerminalClaim::CallerCancellation);
+            }
             self.state.detach_cancel();
         }
     }
 }
 
+#[cfg(not(verus))]
 impl PortableStreamReceiver {
     #[cfg(test)]
     pub(super) fn terminal_for_test(&self) -> &TerminalOccurrence {
@@ -1061,5 +1358,111 @@ impl PortableStreamReceiver {
             .cancel_occurrence()
             .await
             .map_err(|failure| PortableCapabilityError::Cleanup { failure })
+    }
+}
+
+#[cfg(all(test, not(verus)))]
+mod receiver_drop_tests {
+    use crate::capability::{
+        ForeignContextCapability, PortableCapabilityEndpoint, PortableTerminalClaim,
+    };
+    use crate::service::{PortableContract, PortableExecutionDomain};
+    use crate::test_harness::{self as harness, cordis_test};
+    use crate::{Context, Plugin, PreparedPlugin};
+    use parking_lot::Mutex;
+    use std::convert::Infallible;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct CaptureCtx(Arc<Mutex<Option<Context>>>);
+    impl Plugin for CaptureCtx {
+        type Config = ();
+        type Input = ();
+        type PrepareError = Infallible;
+        type ApplyError = Infallible;
+        fn prepare(&self, (): ()) -> Result<(), Infallible> {
+            Ok(())
+        }
+        async fn apply(&self, ctx: Context, (): &()) -> Result<(), Infallible> {
+            *self.0.lock() = Some(ctx);
+            Ok(())
+        }
+    }
+
+    cordis_test! {
+        async fn receiver_drop_distinguishes_active_caller_cancellation_from_closing_provider_disposal() {
+            let root = Context::new();
+            let spawn_fiber = |root: &Context| {
+                let root = root.clone();
+                async move {
+                    let slot = Arc::new(Mutex::new(None));
+                    let h = root
+                        .spawn(PreparedPlugin::from_input(CaptureCtx(Arc::clone(&slot)), ()))
+                        .await
+                        .expect("spawn fiber");
+                    let ctx = slot.lock().take().expect("captured context");
+                    let fcap = ForeignContextCapability::capture(&ctx).expect("capture capability");
+                    fcap.bind_portable_execution_domain(PortableExecutionDomain::reentrant())
+                        .expect("bind domain");
+                    (h, ctx, fcap)
+                }
+            };
+
+            let (prov_h1, _prov_ctx1, prov_f1) = spawn_fiber(&root).await;
+            let (cons_h, _cons_ctx, cons_f) = spawn_fiber(&root).await;
+            let endpoint: Arc<dyn PortableCapabilityEndpoint> =
+                Arc::new(|req| async move { Ok(req) });
+            let contract1 =
+                PortableContract::new("cordis.core", "stream", "rx.drop.active", "1.0.0", [1; 32])
+                    .unwrap();
+            let cap1 = prov_f1
+                .issue_portable_capability(contract1, Arc::clone(&endpoint))
+                .unwrap();
+            let borrowed1 = cap1.borrow(&cons_f).unwrap();
+            let (tx1, rx1) = borrowed1.open_stream(1).unwrap();
+            let receipt1 = rx1.completion_receipt();
+            drop(tx1);
+            drop(rx1);
+
+            let settled1 = tokio::time::timeout(Duration::from_millis(500), receipt1.wait_outcome())
+                .await
+                .expect("active receiver drop must detach stream cancellation promptly")
+                .expect("active receiver drop terminal outcome");
+            assert_eq!(settled1.winner, PortableTerminalClaim::CallerCancellation);
+
+            // Case 2: Receiver dropped while provider generation is already closing must yield to ProviderDisposal.
+            let (prov_h2, prov_ctx2, prov_f2) = spawn_fiber(&root).await;
+            let contract2 =
+                PortableContract::new("cordis.core", "stream", "rx.drop.closing", "1.0.0", [2; 32])
+                    .unwrap();
+            let cap2 = prov_f2.issue_portable_capability(contract2, endpoint).unwrap();
+            let borrowed2 = cap2.borrow(&cons_f).unwrap();
+            let (tx2, rx2) = borrowed2.open_stream(1).unwrap();
+            let receipt2 = rx2.completion_receipt();
+            drop(tx2);
+            let rx2_holder = Arc::new(Mutex::new(Some(rx2)));
+            let rx2_for_eff = Arc::clone(&rx2_holder);
+            let _eff = prov_ctx2
+                .effect(move || {
+                    let rx2_for_eff = Arc::clone(&rx2_for_eff);
+                    async move {
+                        drop(rx2_for_eff.lock().take());
+                        Ok::<(), Infallible>(())
+                    }
+                })
+                .expect("register LIFO closing drop effect");
+
+            prov_h2.dispose().await.expect("dispose closing provider");
+            let settled2 = receipt2
+                .wait_outcome()
+                .await
+                .expect("closing provider stream terminal outcome");
+            assert_eq!(settled2.winner, PortableTerminalClaim::ProviderDisposal);
+
+            cap1.release().await.unwrap();
+            let _ = cap2.release().await;
+            prov_h1.dispose().await.unwrap();
+            cons_h.dispose().await.unwrap();
+        }
     }
 }

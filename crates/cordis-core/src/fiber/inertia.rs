@@ -308,12 +308,12 @@ impl InertiaSlot {
         mut revision: u64,
     ) -> bool {
         loop {
-            self.inertia.store(INERTIA_RELEASING, Ordering::SeqCst);
+            self.inertia.swap(INERTIA_RELEASING, Ordering::SeqCst);
             let live = fiber.compute_target(root);
             let observed_revision = self.recheck_revision();
             if live != *settled {
                 self.record_target(live);
-                self.inertia.store(INERTIA_ACTIVE, Ordering::SeqCst);
+                self.inertia.swap(INERTIA_ACTIVE, Ordering::SeqCst);
                 return true;
             }
             if observed_revision != revision {
@@ -358,6 +358,70 @@ impl InertiaSlot {
     /// off-runtime kick racing RELEASING still claims the slot back for the
     /// existing holder, requiring no spawned task.
     pub(crate) fn kick(&self, fiber: &Arc<Fiber>, root: &Arc<Root>) {
+        self.kick_inner(fiber, root, true);
+    }
+
+    /// Actively drive an outstanding committed recheck onto the Runtime's
+    /// managed completion executor even when the caller polls outside any
+    /// ambient Tokio runtime (for example, [`FiberHandle::ready`](crate::FiberHandle::ready)).
+    ///
+    /// Because convergence transfers to [`RuntimeBinding::spawn_completion`](crate::runtime::RuntimeBinding::spawn_completion),
+    /// dropping or cancelling the caller's `ready()` future never aborts an
+    /// in-flight settle pass or mutates `target`.
+    pub(crate) fn drive_committed_recheck(&self, fiber: &Arc<Fiber>, root: &Arc<Root>) {
+        self.kick_inner(fiber, root, false);
+    }
+
+    /// On single-threaded `wasm` targets without an active Tokio driver (such as
+    /// `wasm-bindgen-futures` polling `ready()` directly), drive the pending
+    /// committed recheck on the caller's executor rather than parking on an
+    /// un-polled `current_thread` fallback runtime.
+    #[cfg(target_family = "wasm")]
+    pub(crate) async fn drive_committed_recheck_wasm_unattached(
+        &self,
+        fiber: &Arc<Fiber>,
+        root: &Arc<Root>,
+    ) {
+        if !fiber.is_alive() || !self.has_committed_recheck() || !self.try_claim() {
+            return;
+        }
+        struct WasmSlotGuard<'a> {
+            slot: &'a InertiaSlot,
+            fiber: &'a Fiber,
+            armed: bool,
+        }
+        impl Drop for WasmSlotGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    if self.fiber.is_alive() {
+                        *self.slot.target.lock() = None;
+                        self.slot.commit_recheck();
+                    }
+                    if !self.slot.is_idle() {
+                        self.slot.abandon();
+                    }
+                }
+            }
+        }
+        let mut guard = WasmSlotGuard {
+            slot: self,
+            fiber,
+            armed: true,
+        };
+        let revision = self.recheck_revision();
+        let settled = self.target.lock().clone();
+        if let Some(settled) = settled {
+            if self.exit_recheck(fiber, root, &settled, revision) {
+                self.convergence_pass(fiber, root).await;
+            }
+        } else {
+            self.record_target(fiber.compute_target(root));
+            self.convergence_pass(fiber, root).await;
+        }
+        guard.armed = false;
+    }
+
+    fn kick_inner(&self, fiber: &Arc<Fiber>, root: &Arc<Root>, require_ambient_runtime: bool) {
         if !fiber.is_alive() || !self.has_committed_recheck() {
             return;
         }
@@ -383,12 +447,12 @@ impl InertiaSlot {
                     }
                 }
                 INERTIA_IDLE => {
-                    let Ok(_handle) = tokio::runtime::Handle::try_current() else {
+                    if require_ambient_runtime && tokio::runtime::Handle::try_current().is_err() {
                         // The durable revision remains outstanding. A later
                         // ready/lifecycle driver can claim it without another
                         // mutation.
                         return;
-                    };
+                    }
                     if self
                         .inertia
                         .compare_exchange(
@@ -421,16 +485,6 @@ impl InertiaSlot {
         }
     }
 
-    /// Release the slot after an inline settle (spawn/restart) — or keep
-    /// it, when the semantic target drifted meanwhile: control passes to a
-    /// fresh convergence task instead of losing the update.
-    ///
-    /// `settled` is the semantic target the in-flight settle applied toward
-    /// (a Missing assignment, e.g. a spawn that stayed Pending, is a legal settled
-    /// value); see
-    /// [`Self::drifted_since`] for why the comparison is not against the
-    /// stored target.
-    ///
     /// Hand the (already-ACTIVE) slot to a framework-owned convergence task
     /// after a best-effort kick wins an idle slot. It starts on the completion
     /// runtime so a user apply, cleanup, or Tokio resource created inside that
@@ -615,55 +669,6 @@ impl InertiaSlot {
         }
     }
 
-    /// Drive any pending committed recheck inline when called from a non-Tokio
-    /// executor (where `kick()` cannot spawn a Tokio task).
-    pub(crate) async fn drive_pending_recheck_inline(
-        &self,
-        fiber: &Arc<Fiber>,
-        root: &Arc<Root>,
-    ) {
-        if !fiber.is_alive() || !self.has_committed_recheck() {
-            return;
-        }
-        if !self.try_claim() {
-            return;
-        }
-        struct InlineSlotGuard<'a> {
-            slot: &'a InertiaSlot,
-            fiber: &'a Fiber,
-            armed: bool,
-        }
-        impl Drop for InlineSlotGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    if self.fiber.is_alive() {
-                        *self.slot.target.lock() = None;
-                        self.slot.commit_recheck();
-                    }
-                    if !self.slot.is_idle() {
-                        self.slot.abandon();
-                    }
-                }
-            }
-        }
-        let mut guard = InlineSlotGuard {
-            slot: self,
-            fiber,
-            armed: true,
-        };
-        let revision = self.recheck_revision();
-        let settled = self.target.lock().clone();
-        if let Some(settled) = settled {
-            if self.exit_recheck(fiber, root, &settled, revision) {
-                self.convergence_pass(fiber, root).await;
-            }
-        } else {
-            self.record_target(fiber.compute_target(root));
-            self.convergence_pass(fiber, root).await;
-        }
-        guard.armed = false;
-    }
-
     /// Admit one explicit restart, commit generation replacement, then
     /// transfer the complete current-target transaction to framework-owned
     /// work. Cancellation while waiting for the slot is precommit and inert;
@@ -757,7 +762,13 @@ impl InertiaSlot {
         fiber: &Arc<Fiber>,
         change: crate::PreparedChange,
     ) -> std::result::Result<crate::fiber::FiberState, crate::fiber::UpdateError> {
-        self.update_pass_inner(fiber, change, None, None).await
+        self.update_pass_inner(
+            fiber,
+            change,
+            #[cfg(feature = "internal-api")]
+            None,
+        )
+        .await
     }
 
     #[cfg(feature = "internal-api")]
@@ -768,7 +779,7 @@ impl InertiaSlot {
         identity: crate::plugin::ForeignRegistryIdentity,
         inject: Option<crate::InjectSpec>,
     ) -> std::result::Result<crate::fiber::FiberState, crate::fiber::UpdateError> {
-        self.update_pass_inner(fiber, change, Some(identity), inject)
+        self.update_pass_inner(fiber, change, Some((identity, inject)))
             .await
     }
 
@@ -776,8 +787,10 @@ impl InertiaSlot {
         &self,
         fiber: &Arc<Fiber>,
         change: crate::PreparedChange,
-        registry_identity: Option<crate::plugin::ForeignRegistryIdentity>,
-        inject: Option<crate::InjectSpec>,
+        #[cfg(feature = "internal-api")] foreign: Option<(
+            crate::plugin::ForeignRegistryIdentity,
+            Option<crate::InjectSpec>,
+        )>,
     ) -> std::result::Result<crate::fiber::FiberState, crate::fiber::UpdateError> {
         self.claim().await;
         if !fiber.is_alive() {
@@ -800,18 +813,19 @@ impl InertiaSlot {
             .spawn_state
             .commit_change(change)
             .expect("precommit contract check and slot ownership make commit infallible");
-        if let Some(identity) = registry_identity {
+        #[cfg(feature = "internal-api")]
+        if let Some((identity, inject)) = foreign {
             let key = fiber
                 .spawn_state
                 .replace_foreign_registry_identity(identity)
                 .expect("the foreign replacement keeps its Plugin contract");
             root.registry.move_fiber(key, fiber);
-        }
-        if let Some(inject) = inject {
-            let edges = fiber
-                .spawn_state
-                .replace_executor_local_requirements(inject);
-            root.deps.replace(fiber, edges);
+            if let Some(inject) = inject {
+                let edges = fiber
+                    .spawn_state
+                    .replace_executor_local_requirements(inject);
+                root.deps.replace(fiber, edges);
+            }
         }
         let revision = self.recheck_revision();
         let target = fiber.compute_target(&root);
@@ -874,6 +888,8 @@ mod tests {
     use crate::fiber::{Fiber, FiberHandle, FiberState};
     use crate::logger::{BufferExporter, Level};
     use crate::service::Service;
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_harness as harness;
     use std::future::Future;
     use std::sync::Arc;
     use std::task::{Context as TaskContext, Poll, Waker};
@@ -908,7 +924,14 @@ mod tests {
         } = prepared;
         fiber
             .spawn_state
-            .install(plugin, name, inject, ctx.clone(), registry_key, ctx.clone())
+            .install(crate::fiber::spawn_state::InstalledSpawn {
+                plugin,
+                name,
+                inject,
+                scope: ctx.clone(),
+                plugin_key: registry_key,
+                spawning_ctx: ctx.clone(),
+            })
             .unwrap();
         ctx.root.deps.register(&fiber);
         fiber
@@ -925,7 +948,7 @@ mod tests {
     struct RetryWakeService;
 
     impl crate::Service for RetryWakeService {
-        const NAME: &'static str = "phase2-retry-wake-service";
+        const NAME: &'static str = "retry-wake-service";
     }
 
     struct CountApplies {
@@ -963,7 +986,9 @@ mod tests {
         fail: bool,
     ) -> Arc<Fiber> {
         let fiber = Fiber::new("test");
-        fiber.runtime_flags.set(crate::fiber::FiberRuntimeFlags::CREATION_PENDING);
+        fiber
+            .runtime_flags
+            .set(crate::fiber::FiberRuntimeFlags::CREATION_PENDING);
         let crate::PreparedPlugin {
             plugin,
             name,
@@ -974,12 +999,19 @@ mod tests {
         } = crate::PreparedPlugin::from_input(CountApplies { applies, fail }, ());
         fiber
             .spawn_state
-            .install(plugin, name, inject, ctx.clone(), registry_key, ctx.clone())
+            .install(crate::fiber::spawn_state::InstalledSpawn {
+                plugin,
+                name,
+                inject,
+                scope: ctx.clone(),
+                plugin_key: registry_key,
+                spawning_ctx: ctx.clone(),
+            })
             .unwrap();
         fiber
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn a_convergence_winner_leaves_the_first_apply_to_the_initial_pass() {
         let ctx = Context::new();
         let root = ctx.root.clone();
@@ -1013,8 +1045,9 @@ mod tests {
             "the creation applied exactly once (LF-01's single transition)"
         );
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn a_first_apply_failure_is_the_creations_initial_apply_ending() {
         let ctx = Context::new();
         let root = ctx.root.clone();
@@ -1041,8 +1074,9 @@ mod tests {
         );
         assert!(!fiber.is_alive(), "the attempted fiber was torn down");
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn detached_convergence_invariant_panic_is_reported_and_remains_panicked() {
         let ctx = Context::new();
         let buffer = Arc::new(BufferExporter::new(8, Level::Debug).unwrap());
@@ -1111,15 +1145,18 @@ mod tests {
         // recover the corrupt protocol state.
         fiber.slot.abandon();
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn a_convergence_applies_a_never_applied_fiber_after_handoff() {
         let ctx = Context::new();
         let root = ctx.root.clone();
         let applies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fiber = fiber_in_creation(&ctx, applies.clone(), false);
         // the handoff closed the creation window (stable-Pending delivery)
-        fiber.runtime_flags.clear(crate::fiber::FiberRuntimeFlags::CREATION_PENDING);
+        fiber
+            .runtime_flags
+            .clear(crate::fiber::FiberRuntimeFlags::CREATION_PENDING);
 
         assert!(fiber.slot.try_claim());
         let target = fiber.compute_target(&root);
@@ -1131,6 +1168,7 @@ mod tests {
             "post-handoff convergence runs the first apply normally"
         );
         assert_eq!(fiber.state(), FiberState::Active);
+    }
     }
 
     #[test]
@@ -1177,7 +1215,7 @@ mod tests {
         assert!(!fiber.slot.has_committed_recheck());
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn target_neutral_idle_recheck_does_not_reapply_the_settled_target() {
         let ctx = Context::new();
         let root = ctx.root.clone();
@@ -1185,7 +1223,9 @@ mod tests {
         let fiber = fiber_in_creation(&ctx, applies.clone(), false);
         let outcome = fiber.slot.initial_spawn_pass(&fiber, &root, false).await;
         assert!(matches!(outcome, super::InitialOutcome::Active));
-        fiber.runtime_flags.clear(crate::fiber::FiberRuntimeFlags::CREATION_PENDING);
+        fiber
+            .runtime_flags
+            .clear(crate::fiber::FiberRuntimeFlags::CREATION_PENDING);
         assert_eq!(applies.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         fiber.slot.commit_recheck();
@@ -1198,6 +1238,7 @@ mod tests {
             "same SemanticTarget rechecks must not trigger another apply"
         );
         assert!(!fiber.slot.has_committed_recheck());
+    }
     }
 
     #[test]
@@ -1231,7 +1272,7 @@ mod tests {
         fiber.slot.abandon();
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn ready_rechecks_after_an_old_wake_before_returning() {
         let ctx = Context::new();
         let fiber = fiber_requiring(&ctx, &[RetryWakeService::NAME]);
@@ -1284,8 +1325,9 @@ mod tests {
         assert!(!fiber.slot.has_committed_recheck());
         drop(publication);
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn cancelling_one_ready_waiter_does_not_block_another() {
         let ctx = Context::new();
         let fiber = fiber_requiring(&ctx, &[]);
@@ -1313,8 +1355,9 @@ mod tests {
             Poll::Ready(Ok(FiberState::Active))
         ));
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn cancelling_one_claim_waiter_does_not_consume_release_for_another() {
         let ctx = Context::new();
         let fiber = fiber_requiring(&ctx, &[]);
@@ -1339,6 +1382,7 @@ mod tests {
             "surviving claimant owns the released slot"
         );
         fiber.slot.abandon();
+    }
     }
 
     #[test]
@@ -1435,7 +1479,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn abandon_wakes_waiters() {
         let ctx = Context::new();
         let fiber = fiber_requiring(&ctx, &[]);
@@ -1450,8 +1494,9 @@ mod tests {
             .expect("every IDLE store owes a notify_waiters")
             .unwrap();
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn initial_spawn_pass_stays_pending_and_releases_when_services_missing() {
         let ctx = Context::new();
         let root = ctx.root.clone();
@@ -1470,8 +1515,9 @@ mod tests {
         // idle, or a spawn racing a provide would hang on the claim
         assert!(fiber.slot.is_idle());
     }
+    }
 
-    #[tokio::test]
+    crate::test_harness::cordis_test! {
     async fn initial_spawn_pass_on_an_invalidated_fiber_reports_interrupted() {
         let ctx = Context::new();
         let root = ctx.root.clone();
@@ -1495,6 +1541,7 @@ mod tests {
             0,
             "no resident attempted Fiber remains observable"
         );
+    }
     }
 
     #[test]

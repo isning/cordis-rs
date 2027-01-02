@@ -1,0 +1,12 @@
+# Workspace Cargo defaults.
+#
+# Opt in to mold or lld locally (e.g. via ~/.cargo/config.toml or RUSTFLAGS)
+# when installed on the host:
+#   [target.x86_64-unknown-linux-gnu]
+#   rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+# We intentionally do not force -fuse-ld=mold/lld here because stock gcc/ld
+# environments fail to link when neither binary is present.
+
+[alias]
+check-default = "check --offline --locked"
+test-default = "test --offline --locked"

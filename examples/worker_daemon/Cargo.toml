@@ -3,6 +3,8 @@ name = "worker_daemon"
 description = "cordis example — the worker-daemon seat (crash-loop / heal / drain)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]
