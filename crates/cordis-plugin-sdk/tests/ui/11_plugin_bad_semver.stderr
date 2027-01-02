@@ -1,0 +1,13 @@
+error: invalid #[cordis_plugin] version `not-a-semver`: semver core version must have exact MAJOR.MINOR.PATCH form
+ --> tests/ui/11_plugin_bad_semver.rs:3:49
+  |
+3 | #[cordis_plugin(name = "demo.badver", version = "not-a-semver")]
+  |                                                 ^^^^^^^^^^^^^^
+
+warning: unused imports: `Context` and `PluginResult`
+ --> tests/ui/11_plugin_bad_semver.rs:1:25
+  |
+1 | use cordis_plugin_sdk::{Context, PluginResult, cordis_plugin};
+  |                         ^^^^^^^  ^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

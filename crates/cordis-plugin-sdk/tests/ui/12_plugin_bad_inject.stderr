@@ -1,0 +1,13 @@
+error: invalid #[cordis_plugin] inject identifier ``: identifier must be 1..=256 UTF-8 bytes
+ --> tests/ui/12_plugin_bad_inject.rs:3:49
+  |
+3 | #[cordis_plugin(name = "demo.badinj", inject = [""])]
+  |                                                 ^^
+
+warning: unused imports: `Context` and `PluginResult`
+ --> tests/ui/12_plugin_bad_inject.rs:1:25
+  |
+1 | use cordis_plugin_sdk::{Context, PluginResult, cordis_plugin};
+  |                         ^^^^^^^  ^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

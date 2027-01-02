@@ -1,0 +1,5 @@
+error[E0616]: field `backend` of struct `DemoPrivService` is private
+ --> tests/ui/15_service_private_backend.rs:9:18
+  |
+9 |     let _ = &svc.backend;
+  |                  ^^^^^^^ private field

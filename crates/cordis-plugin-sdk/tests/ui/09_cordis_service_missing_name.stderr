@@ -1,0 +1,5 @@
+error: #[cordis_service] requires `name = "..."`
+ --> tests/ui/09_cordis_service_missing_name.rs:4:11
+  |
+4 | pub trait MissingName {
+  |           ^^^^^^^^^^^

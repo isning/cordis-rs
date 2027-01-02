@@ -8,6 +8,9 @@ members = [
     "crates/cordis-permissions",
     "crates/cordis-bundle",
     "crates/cordis-package",
+    "crates/cordis-plugin-abi",
+    "crates/cordis-plugin-macros",
+    "crates/cordis-plugin-sdk",
     "examples/common",
     "examples/hello_plugin",
     "examples/worker_daemon",
@@ -23,6 +26,9 @@ default-members = [
     "crates/cordis-permissions",
     "crates/cordis-bundle",
     "crates/cordis-package",
+    "crates/cordis-plugin-abi",
+    "crates/cordis-plugin-macros",
+    "crates/cordis-plugin-sdk",
     "examples/common",
     "examples/hello_plugin",
     "examples/worker_daemon",
@@ -40,6 +46,9 @@ repository = "https://github.com/dshbox/cordis-rs"
 
 [workspace.dependencies]
 cordis-core = { path = "crates/cordis-core", version = "0.6.1" }
+cordis-plugin-sdk = { path = "crates/cordis-plugin-sdk", version = "0.6.1" }
+cordis-plugin-abi = { path = "crates/cordis-plugin-abi", version = "0.6.1" }
+cordis-plugin-macros = { path = "crates/cordis-plugin-macros", version = "0.6.1" }
 cordis-permissions-contract = { path = "crates/cordis-permissions-contract", version = "0.6.1" }
 cordis-permissions = { path = "crates/cordis-permissions", version = "0.6.1" }
 cordis-bundle = { path = "crates/cordis-bundle", version = "0.6.1" }
