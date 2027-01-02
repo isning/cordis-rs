@@ -1,0 +1,1319 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "bef77f51f4fcc4c64e74fc92353c927a6559ce7fd7135eb3b217c0ba89137d91",
+  "pluginNames": {
+    "function": "functionPlugin",
+    "constructor": "ConstructorPlugin",
+    "object": "objectPlugin"
+  },
+  "cases": {
+    "function": [
+      {
+        "label": "initial",
+        "outcome": "fulfilled",
+        "state": "active",
+        "trace": {
+          "shape": "function",
+          "entries": [
+            {
+              "kind": "validation-accepted",
+              "shape": "function",
+              "generation": 1,
+              "inputIdentity": "success",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              },
+              "output": {
+                "isDefault": false,
+                "transformedCount": 7,
+                "transformedLabel": "function-transformed-label",
+                "tokenIdentity": true,
+                "freshFromPreviousApply": true
+              }
+            },
+            {
+              "kind": "apply",
+              "shape": "function",
+              "generation": 1,
+              "observations": {
+                "argumentCount": 2,
+                "contextIdentity": true,
+                "rootIdentity": true,
+                "fiberContextIdentity": true,
+                "fiberName": "functionPlugin",
+                "fiberState": 1,
+                "configIsValidatedValue": true,
+                "configChangedSincePreviousApply": true,
+                "configMode": "success",
+                "transformedCount": 7,
+                "transformedLabel": "function-transformed-label",
+                "tokenIdentity": true,
+                "receiverUndefined": true,
+                "newTargetUndefined": true
+              }
+            }
+          ],
+          "order": [
+            "function:validate:1:start",
+            "function:validate:1:accepted",
+            "function:apply:1:start",
+            "function:apply:1:accepted"
+          ]
+        }
+      },
+      {
+        "label": "restart",
+        "outcome": "fulfilled",
+        "state": "active",
+        "trace": {
+          "shape": "function",
+          "entries": [
+            {
+              "kind": "dispose",
+              "shape": "function",
+              "generation": 1,
+              "call": {
+                "argumentCount": 0,
+                "receiverUndefined": true,
+                "newTargetUndefined": true
+              }
+            },
+            {
+              "kind": "validation-accepted",
+              "shape": "function",
+              "generation": 2,
+              "inputIdentity": "success",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              },
+              "output": {
+                "isDefault": false,
+                "transformedCount": 7,
+                "transformedLabel": "function-transformed-label",
+                "tokenIdentity": true,
+                "freshFromPreviousApply": true
+              }
+            },
+            {
+              "kind": "apply",
+              "shape": "function",
+              "generation": 2,
+              "observations": {
+                "argumentCount": 2,
+                "contextIdentity": true,
+                "rootIdentity": true,
+                "fiberContextIdentity": true,
+                "fiberName": "functionPlugin",
+                "fiberState": 1,
+                "configIsValidatedValue": true,
+                "configChangedSincePreviousApply": true,
+                "configMode": "success",
+                "transformedCount": 7,
+                "transformedLabel": "function-transformed-label",
+                "tokenIdentity": true,
+                "receiverUndefined": true,
+                "newTargetUndefined": true
+              }
+            }
+          ],
+          "order": [
+            "function:cleanup:1:start",
+            "function:cleanup:1:settled",
+            "function:validate:2:start",
+            "function:validate:2:accepted",
+            "function:apply:2:start",
+            "function:apply:2:accepted"
+          ]
+        }
+      },
+      {
+        "label": "dispose",
+        "outcome": "fulfilled",
+        "state": "disposed",
+        "trace": {
+          "shape": "function",
+          "entries": [
+            {
+              "kind": "dispose",
+              "shape": "function",
+              "generation": 2,
+              "call": {
+                "argumentCount": 0,
+                "receiverUndefined": true,
+                "newTargetUndefined": true
+              }
+            }
+          ],
+          "order": [
+            "function:cleanup:2:start",
+            "function:cleanup:2:settled"
+          ]
+        }
+      },
+      {
+        "label": "default",
+        "outcome": "fulfilled",
+        "state": "active",
+        "trace": {
+          "shape": "function",
+          "entries": [
+            {
+              "kind": "validation-accepted",
+              "shape": "function",
+              "generation": 3,
+              "inputIdentity": "undefined",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              },
+              "output": {
+                "isDefault": true,
+                "transformedCount": 5,
+                "transformedLabel": "function-default-label",
+                "tokenIdentity": true,
+                "freshFromPreviousApply": true
+              }
+            },
+            {
+              "kind": "apply",
+              "shape": "function",
+              "generation": 3,
+              "observations": {
+                "argumentCount": 2,
+                "contextIdentity": true,
+                "rootIdentity": true,
+                "fiberContextIdentity": true,
+                "fiberName": "functionPlugin",
+                "fiberState": 1,
+                "configIsValidatedValue": true,
+                "configChangedSincePreviousApply": true,
+                "configMode": "default",
+                "transformedCount": 5,
+                "transformedLabel": "function-default-label",
+                "tokenIdentity": true,
+                "receiverUndefined": true,
+                "newTargetUndefined": true
+              }
+            }
+          ],
+          "order": [
+            "function:validate:3:start",
+            "function:validate:3:accepted",
+            "function:apply:3:start",
+            "function:apply:3:accepted"
+          ]
+        }
+      },
+      {
+        "label": "default-dispose",
+        "outcome": "fulfilled",
+        "state": "disposed",
+        "trace": {
+          "shape": "function",
+          "entries": [
+            {
+              "kind": "dispose",
+              "shape": "function",
+              "generation": 3,
+              "call": {
+                "argumentCount": 0,
+                "receiverUndefined": true,
+                "newTargetUndefined": true
+              }
+            }
+          ],
+          "order": [
+            "function:cleanup:3:start",
+            "function:cleanup:3:settled"
+          ]
+        }
+      },
+      {
+        "label": "invalid",
+        "outcome": "rejected",
+        "state": "failed",
+        "trace": {
+          "shape": "function",
+          "entries": [
+            {
+              "kind": "validation-refused",
+              "shape": "function",
+              "generation": 4,
+              "inputIdentity": "invalid",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              },
+              "issues": [
+                {
+                  "message": "Expected a finite count",
+                  "path": [
+                    "options",
+                    {
+                      "key": "count"
+                    }
+                  ]
+                },
+                {
+                  "message": "Invalid fixture config"
+                }
+              ]
+            }
+          ],
+          "order": [
+            "function:validate:4:start",
+            "function:validate:4:refused"
+          ]
+        },
+        "error": {
+          "name": "ValidationError",
+          "message": "invalid config:\n  - Expected a finite count (at options.count)\n  - Invalid fixture config",
+          "prototypeIdentity": true,
+          "constructorIdentity": true,
+          "validationErrorIdentity": true,
+          "typeErrorIdentity": true,
+          "recognized": true,
+          "issues": [
+            {
+              "message": "Expected a finite count",
+              "path": [
+                "options",
+                {
+                  "key": "count"
+                }
+              ]
+            },
+            {
+              "message": "Invalid fixture config"
+            }
+          ],
+          "descriptors": {
+            "nameEnumerable": true,
+            "messageEnumerable": false,
+            "issuesEnumerable": true
+          }
+        }
+      },
+      {
+        "label": "invalid-dispose",
+        "outcome": "fulfilled",
+        "state": "disposed",
+        "trace": {
+          "shape": "function",
+          "entries": [],
+          "order": []
+        }
+      },
+      {
+        "label": "recovery",
+        "outcome": "fulfilled",
+        "state": "active",
+        "trace": {
+          "shape": "function",
+          "entries": [
+            {
+              "kind": "validation-accepted",
+              "shape": "function",
+              "generation": 5,
+              "inputIdentity": "success",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              },
+              "output": {
+                "isDefault": false,
+                "transformedCount": 7,
+                "transformedLabel": "function-transformed-label",
+                "tokenIdentity": true,
+                "freshFromPreviousApply": true
+              }
+            },
+            {
+              "kind": "apply",
+              "shape": "function",
+              "generation": 4,
+              "observations": {
+                "argumentCount": 2,
+                "contextIdentity": true,
+                "rootIdentity": true,
+                "fiberContextIdentity": true,
+                "fiberName": "functionPlugin",
+                "fiberState": 1,
+                "configIsValidatedValue": true,
+                "configChangedSincePreviousApply": true,
+                "configMode": "success",
+                "transformedCount": 7,
+                "transformedLabel": "function-transformed-label",
+                "tokenIdentity": true,
+                "receiverUndefined": true,
+                "newTargetUndefined": true
+              }
+            }
+          ],
+          "order": [
+            "function:validate:5:start",
+            "function:validate:5:accepted",
+            "function:apply:4:start",
+            "function:apply:4:accepted"
+          ]
+        }
+      },
+      {
+        "label": "recovery-dispose",
+        "outcome": "fulfilled",
+        "state": "disposed",
+        "trace": {
+          "shape": "function",
+          "entries": [
+            {
+              "kind": "dispose",
+              "shape": "function",
+              "generation": 4,
+              "call": {
+                "argumentCount": 0,
+                "receiverUndefined": true,
+                "newTargetUndefined": true
+              }
+            }
+          ],
+          "order": [
+            "function:cleanup:4:start",
+            "function:cleanup:4:settled"
+          ]
+        }
+      },
+      {
+        "label": "async-validation",
+        "outcome": "rejected",
+        "state": "failed",
+        "trace": {
+          "shape": "function",
+          "entries": [
+            {
+              "kind": "validation-async",
+              "shape": "function",
+              "generation": 6,
+              "inputIdentity": "async",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              }
+            }
+          ],
+          "order": [
+            "function:validate:6:start",
+            "function:validate:6:async"
+          ]
+        },
+        "error": {
+          "name": "TypeError",
+          "message": "Async config validation is not supported",
+          "prototypeIdentity": false,
+          "constructorIdentity": false,
+          "validationErrorIdentity": false,
+          "typeErrorIdentity": true,
+          "recognized": false,
+          "descriptors": {
+            "messageEnumerable": false
+          }
+        }
+      },
+      {
+        "label": "async-dispose",
+        "outcome": "fulfilled",
+        "state": "disposed",
+        "trace": {
+          "shape": "function",
+          "entries": [],
+          "order": []
+        }
+      }
+    ],
+    "constructor": [
+      {
+        "label": "initial",
+        "outcome": "fulfilled",
+        "state": "active",
+        "trace": {
+          "shape": "constructor",
+          "entries": [
+            {
+              "kind": "validation-accepted",
+              "shape": "constructor",
+              "generation": 1,
+              "inputIdentity": "success",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              },
+              "output": {
+                "isDefault": false,
+                "transformedCount": 7,
+                "transformedLabel": "constructor-transformed-label",
+                "tokenIdentity": true,
+                "freshFromPreviousApply": true
+              }
+            },
+            {
+              "kind": "apply",
+              "shape": "constructor",
+              "generation": 1,
+              "observations": {
+                "argumentCount": 2,
+                "contextIdentity": true,
+                "rootIdentity": true,
+                "fiberContextIdentity": true,
+                "fiberName": "ConstructorPlugin",
+                "fiberState": 1,
+                "configIsValidatedValue": true,
+                "configChangedSincePreviousApply": true,
+                "configMode": "success",
+                "transformedCount": 7,
+                "transformedLabel": "constructor-transformed-label",
+                "tokenIdentity": true,
+                "receiverIsAllocatedInstance": true,
+                "newTargetIdentity": true,
+                "constructorResult": {
+                  "replacedAllocatedInstance": true,
+                  "receiverIdentity": true,
+                  "argumentCount": 0,
+                  "newTargetUndefined": true
+                }
+              }
+            }
+          ],
+          "order": [
+            "constructor:validate:1:start",
+            "constructor:validate:1:accepted",
+            "constructor:construct:1:start",
+            "constructor:init:1:start",
+            "constructor:apply:1:accepted"
+          ]
+        }
+      },
+      {
+        "label": "restart",
+        "outcome": "fulfilled",
+        "state": "active",
+        "trace": {
+          "shape": "constructor",
+          "entries": [
+            {
+              "kind": "dispose",
+              "shape": "constructor",
+              "generation": 1,
+              "call": {
+                "argumentCount": 0,
+                "receiverUndefined": true,
+                "newTargetUndefined": true
+              }
+            },
+            {
+              "kind": "validation-accepted",
+              "shape": "constructor",
+              "generation": 2,
+              "inputIdentity": "success",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              },
+              "output": {
+                "isDefault": false,
+                "transformedCount": 7,
+                "transformedLabel": "constructor-transformed-label",
+                "tokenIdentity": true,
+                "freshFromPreviousApply": true
+              }
+            },
+            {
+              "kind": "apply",
+              "shape": "constructor",
+              "generation": 2,
+              "observations": {
+                "argumentCount": 2,
+                "contextIdentity": true,
+                "rootIdentity": true,
+                "fiberContextIdentity": true,
+                "fiberName": "ConstructorPlugin",
+                "fiberState": 1,
+                "configIsValidatedValue": true,
+                "configChangedSincePreviousApply": true,
+                "configMode": "success",
+                "transformedCount": 7,
+                "transformedLabel": "constructor-transformed-label",
+                "tokenIdentity": true,
+                "receiverIsAllocatedInstance": true,
+                "newTargetIdentity": true,
+                "constructorResult": {
+                  "replacedAllocatedInstance": true,
+                  "receiverIdentity": true,
+                  "argumentCount": 0,
+                  "newTargetUndefined": true
+                }
+              }
+            }
+          ],
+          "order": [
+            "constructor:cleanup:1:start",
+            "constructor:cleanup:1:settled",
+            "constructor:validate:2:start",
+            "constructor:validate:2:accepted",
+            "constructor:construct:2:start",
+            "constructor:init:2:start",
+            "constructor:apply:2:accepted"
+          ]
+        }
+      },
+      {
+        "label": "dispose",
+        "outcome": "fulfilled",
+        "state": "disposed",
+        "trace": {
+          "shape": "constructor",
+          "entries": [
+            {
+              "kind": "dispose",
+              "shape": "constructor",
+              "generation": 2,
+              "call": {
+                "argumentCount": 0,
+                "receiverUndefined": true,
+                "newTargetUndefined": true
+              }
+            }
+          ],
+          "order": [
+            "constructor:cleanup:2:start",
+            "constructor:cleanup:2:settled"
+          ]
+        }
+      },
+      {
+        "label": "default",
+        "outcome": "fulfilled",
+        "state": "active",
+        "trace": {
+          "shape": "constructor",
+          "entries": [
+            {
+              "kind": "validation-accepted",
+              "shape": "constructor",
+              "generation": 3,
+              "inputIdentity": "undefined",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              },
+              "output": {
+                "isDefault": true,
+                "transformedCount": 5,
+                "transformedLabel": "constructor-default-label",
+                "tokenIdentity": true,
+                "freshFromPreviousApply": true
+              }
+            },
+            {
+              "kind": "apply",
+              "shape": "constructor",
+              "generation": 3,
+              "observations": {
+                "argumentCount": 2,
+                "contextIdentity": true,
+                "rootIdentity": true,
+                "fiberContextIdentity": true,
+                "fiberName": "ConstructorPlugin",
+                "fiberState": 1,
+                "configIsValidatedValue": true,
+                "configChangedSincePreviousApply": true,
+                "configMode": "default",
+                "transformedCount": 5,
+                "transformedLabel": "constructor-default-label",
+                "tokenIdentity": true,
+                "receiverIsAllocatedInstance": true,
+                "newTargetIdentity": true,
+                "constructorResult": {
+                  "replacedAllocatedInstance": true,
+                  "receiverIdentity": true,
+                  "argumentCount": 0,
+                  "newTargetUndefined": true
+                }
+              }
+            }
+          ],
+          "order": [
+            "constructor:validate:3:start",
+            "constructor:validate:3:accepted",
+            "constructor:construct:3:start",
+            "constructor:init:3:start",
+            "constructor:apply:3:accepted"
+          ]
+        }
+      },
+      {
+        "label": "default-dispose",
+        "outcome": "fulfilled",
+        "state": "disposed",
+        "trace": {
+          "shape": "constructor",
+          "entries": [
+            {
+              "kind": "dispose",
+              "shape": "constructor",
+              "generation": 3,
+              "call": {
+                "argumentCount": 0,
+                "receiverUndefined": true,
+                "newTargetUndefined": true
+              }
+            }
+          ],
+          "order": [
+            "constructor:cleanup:3:start",
+            "constructor:cleanup:3:settled"
+          ]
+        }
+      },
+      {
+        "label": "invalid",
+        "outcome": "rejected",
+        "state": "failed",
+        "trace": {
+          "shape": "constructor",
+          "entries": [
+            {
+              "kind": "validation-refused",
+              "shape": "constructor",
+              "generation": 4,
+              "inputIdentity": "invalid",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              },
+              "issues": [
+                {
+                  "message": "Expected a finite count",
+                  "path": [
+                    "options",
+                    {
+                      "key": "count"
+                    }
+                  ]
+                },
+                {
+                  "message": "Invalid fixture config"
+                }
+              ]
+            }
+          ],
+          "order": [
+            "constructor:validate:4:start",
+            "constructor:validate:4:refused"
+          ]
+        },
+        "error": {
+          "name": "ValidationError",
+          "message": "invalid config:\n  - Expected a finite count (at options.count)\n  - Invalid fixture config",
+          "prototypeIdentity": true,
+          "constructorIdentity": true,
+          "validationErrorIdentity": true,
+          "typeErrorIdentity": true,
+          "recognized": true,
+          "issues": [
+            {
+              "message": "Expected a finite count",
+              "path": [
+                "options",
+                {
+                  "key": "count"
+                }
+              ]
+            },
+            {
+              "message": "Invalid fixture config"
+            }
+          ],
+          "descriptors": {
+            "nameEnumerable": true,
+            "messageEnumerable": false,
+            "issuesEnumerable": true
+          }
+        }
+      },
+      {
+        "label": "invalid-dispose",
+        "outcome": "fulfilled",
+        "state": "disposed",
+        "trace": {
+          "shape": "constructor",
+          "entries": [],
+          "order": []
+        }
+      },
+      {
+        "label": "recovery",
+        "outcome": "fulfilled",
+        "state": "active",
+        "trace": {
+          "shape": "constructor",
+          "entries": [
+            {
+              "kind": "validation-accepted",
+              "shape": "constructor",
+              "generation": 5,
+              "inputIdentity": "success",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              },
+              "output": {
+                "isDefault": false,
+                "transformedCount": 7,
+                "transformedLabel": "constructor-transformed-label",
+                "tokenIdentity": true,
+                "freshFromPreviousApply": true
+              }
+            },
+            {
+              "kind": "apply",
+              "shape": "constructor",
+              "generation": 4,
+              "observations": {
+                "argumentCount": 2,
+                "contextIdentity": true,
+                "rootIdentity": true,
+                "fiberContextIdentity": true,
+                "fiberName": "ConstructorPlugin",
+                "fiberState": 1,
+                "configIsValidatedValue": true,
+                "configChangedSincePreviousApply": true,
+                "configMode": "success",
+                "transformedCount": 7,
+                "transformedLabel": "constructor-transformed-label",
+                "tokenIdentity": true,
+                "receiverIsAllocatedInstance": true,
+                "newTargetIdentity": true,
+                "constructorResult": {
+                  "replacedAllocatedInstance": true,
+                  "receiverIdentity": true,
+                  "argumentCount": 0,
+                  "newTargetUndefined": true
+                }
+              }
+            }
+          ],
+          "order": [
+            "constructor:validate:5:start",
+            "constructor:validate:5:accepted",
+            "constructor:construct:4:start",
+            "constructor:init:4:start",
+            "constructor:apply:4:accepted"
+          ]
+        }
+      },
+      {
+        "label": "recovery-dispose",
+        "outcome": "fulfilled",
+        "state": "disposed",
+        "trace": {
+          "shape": "constructor",
+          "entries": [
+            {
+              "kind": "dispose",
+              "shape": "constructor",
+              "generation": 4,
+              "call": {
+                "argumentCount": 0,
+                "receiverUndefined": true,
+                "newTargetUndefined": true
+              }
+            }
+          ],
+          "order": [
+            "constructor:cleanup:4:start",
+            "constructor:cleanup:4:settled"
+          ]
+        }
+      },
+      {
+        "label": "async-validation",
+        "outcome": "rejected",
+        "state": "failed",
+        "trace": {
+          "shape": "constructor",
+          "entries": [
+            {
+              "kind": "validation-async",
+              "shape": "constructor",
+              "generation": 6,
+              "inputIdentity": "async",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              }
+            }
+          ],
+          "order": [
+            "constructor:validate:6:start",
+            "constructor:validate:6:async"
+          ]
+        },
+        "error": {
+          "name": "TypeError",
+          "message": "Async config validation is not supported",
+          "prototypeIdentity": false,
+          "constructorIdentity": false,
+          "validationErrorIdentity": false,
+          "typeErrorIdentity": true,
+          "recognized": false,
+          "descriptors": {
+            "messageEnumerable": false
+          }
+        }
+      },
+      {
+        "label": "async-dispose",
+        "outcome": "fulfilled",
+        "state": "disposed",
+        "trace": {
+          "shape": "constructor",
+          "entries": [],
+          "order": []
+        }
+      }
+    ],
+    "object": [
+      {
+        "label": "initial",
+        "outcome": "fulfilled",
+        "state": "active",
+        "trace": {
+          "shape": "object",
+          "entries": [
+            {
+              "kind": "validation-accepted",
+              "shape": "object",
+              "generation": 1,
+              "inputIdentity": "success",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              },
+              "output": {
+                "isDefault": false,
+                "transformedCount": 7,
+                "transformedLabel": "object-transformed-label",
+                "tokenIdentity": true,
+                "freshFromPreviousApply": true
+              }
+            },
+            {
+              "kind": "apply",
+              "shape": "object",
+              "generation": 1,
+              "observations": {
+                "argumentCount": 2,
+                "contextIdentity": true,
+                "rootIdentity": true,
+                "fiberContextIdentity": true,
+                "fiberName": "objectPlugin",
+                "fiberState": 1,
+                "configIsValidatedValue": true,
+                "configChangedSincePreviousApply": true,
+                "configMode": "success",
+                "transformedCount": 7,
+                "transformedLabel": "object-transformed-label",
+                "tokenIdentity": true,
+                "receiverUndefined": true,
+                "receiverIsComponent": false,
+                "newTargetUndefined": true
+              }
+            }
+          ],
+          "order": [
+            "object:validate:1:start",
+            "object:validate:1:accepted",
+            "object:apply:1:start",
+            "object:apply:1:accepted"
+          ]
+        }
+      },
+      {
+        "label": "restart",
+        "outcome": "fulfilled",
+        "state": "active",
+        "trace": {
+          "shape": "object",
+          "entries": [
+            {
+              "kind": "dispose",
+              "shape": "object",
+              "generation": 1,
+              "call": {
+                "argumentCount": 0,
+                "receiverUndefined": true,
+                "newTargetUndefined": true
+              }
+            },
+            {
+              "kind": "validation-accepted",
+              "shape": "object",
+              "generation": 2,
+              "inputIdentity": "success",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              },
+              "output": {
+                "isDefault": false,
+                "transformedCount": 7,
+                "transformedLabel": "object-transformed-label",
+                "tokenIdentity": true,
+                "freshFromPreviousApply": true
+              }
+            },
+            {
+              "kind": "apply",
+              "shape": "object",
+              "generation": 2,
+              "observations": {
+                "argumentCount": 2,
+                "contextIdentity": true,
+                "rootIdentity": true,
+                "fiberContextIdentity": true,
+                "fiberName": "objectPlugin",
+                "fiberState": 1,
+                "configIsValidatedValue": true,
+                "configChangedSincePreviousApply": true,
+                "configMode": "success",
+                "transformedCount": 7,
+                "transformedLabel": "object-transformed-label",
+                "tokenIdentity": true,
+                "receiverUndefined": true,
+                "receiverIsComponent": false,
+                "newTargetUndefined": true
+              }
+            }
+          ],
+          "order": [
+            "object:cleanup:1:start",
+            "object:cleanup:1:settled",
+            "object:validate:2:start",
+            "object:validate:2:accepted",
+            "object:apply:2:start",
+            "object:apply:2:accepted"
+          ]
+        }
+      },
+      {
+        "label": "dispose",
+        "outcome": "fulfilled",
+        "state": "disposed",
+        "trace": {
+          "shape": "object",
+          "entries": [
+            {
+              "kind": "dispose",
+              "shape": "object",
+              "generation": 2,
+              "call": {
+                "argumentCount": 0,
+                "receiverUndefined": true,
+                "newTargetUndefined": true
+              }
+            }
+          ],
+          "order": [
+            "object:cleanup:2:start",
+            "object:cleanup:2:settled"
+          ]
+        }
+      },
+      {
+        "label": "default",
+        "outcome": "fulfilled",
+        "state": "active",
+        "trace": {
+          "shape": "object",
+          "entries": [
+            {
+              "kind": "validation-accepted",
+              "shape": "object",
+              "generation": 3,
+              "inputIdentity": "undefined",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              },
+              "output": {
+                "isDefault": true,
+                "transformedCount": 5,
+                "transformedLabel": "object-default-label",
+                "tokenIdentity": true,
+                "freshFromPreviousApply": true
+              }
+            },
+            {
+              "kind": "apply",
+              "shape": "object",
+              "generation": 3,
+              "observations": {
+                "argumentCount": 2,
+                "contextIdentity": true,
+                "rootIdentity": true,
+                "fiberContextIdentity": true,
+                "fiberName": "objectPlugin",
+                "fiberState": 1,
+                "configIsValidatedValue": true,
+                "configChangedSincePreviousApply": true,
+                "configMode": "default",
+                "transformedCount": 5,
+                "transformedLabel": "object-default-label",
+                "tokenIdentity": true,
+                "receiverUndefined": true,
+                "receiverIsComponent": false,
+                "newTargetUndefined": true
+              }
+            }
+          ],
+          "order": [
+            "object:validate:3:start",
+            "object:validate:3:accepted",
+            "object:apply:3:start",
+            "object:apply:3:accepted"
+          ]
+        }
+      },
+      {
+        "label": "default-dispose",
+        "outcome": "fulfilled",
+        "state": "disposed",
+        "trace": {
+          "shape": "object",
+          "entries": [
+            {
+              "kind": "dispose",
+              "shape": "object",
+              "generation": 3,
+              "call": {
+                "argumentCount": 0,
+                "receiverUndefined": true,
+                "newTargetUndefined": true
+              }
+            }
+          ],
+          "order": [
+            "object:cleanup:3:start",
+            "object:cleanup:3:settled"
+          ]
+        }
+      },
+      {
+        "label": "invalid",
+        "outcome": "rejected",
+        "state": "failed",
+        "trace": {
+          "shape": "object",
+          "entries": [
+            {
+              "kind": "validation-refused",
+              "shape": "object",
+              "generation": 4,
+              "inputIdentity": "invalid",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              },
+              "issues": [
+                {
+                  "message": "Expected a finite count",
+                  "path": [
+                    "options",
+                    {
+                      "key": "count"
+                    }
+                  ]
+                },
+                {
+                  "message": "Invalid fixture config"
+                }
+              ]
+            }
+          ],
+          "order": [
+            "object:validate:4:start",
+            "object:validate:4:refused"
+          ]
+        },
+        "error": {
+          "name": "ValidationError",
+          "message": "invalid config:\n  - Expected a finite count (at options.count)\n  - Invalid fixture config",
+          "prototypeIdentity": true,
+          "constructorIdentity": true,
+          "validationErrorIdentity": true,
+          "typeErrorIdentity": true,
+          "recognized": true,
+          "issues": [
+            {
+              "message": "Expected a finite count",
+              "path": [
+                "options",
+                {
+                  "key": "count"
+                }
+              ]
+            },
+            {
+              "message": "Invalid fixture config"
+            }
+          ],
+          "descriptors": {
+            "nameEnumerable": true,
+            "messageEnumerable": false,
+            "issuesEnumerable": true
+          }
+        }
+      },
+      {
+        "label": "invalid-dispose",
+        "outcome": "fulfilled",
+        "state": "disposed",
+        "trace": {
+          "shape": "object",
+          "entries": [],
+          "order": []
+        }
+      },
+      {
+        "label": "recovery",
+        "outcome": "fulfilled",
+        "state": "active",
+        "trace": {
+          "shape": "object",
+          "entries": [
+            {
+              "kind": "validation-accepted",
+              "shape": "object",
+              "generation": 5,
+              "inputIdentity": "success",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              },
+              "output": {
+                "isDefault": false,
+                "transformedCount": 7,
+                "transformedLabel": "object-transformed-label",
+                "tokenIdentity": true,
+                "freshFromPreviousApply": true
+              }
+            },
+            {
+              "kind": "apply",
+              "shape": "object",
+              "generation": 4,
+              "observations": {
+                "argumentCount": 2,
+                "contextIdentity": true,
+                "rootIdentity": true,
+                "fiberContextIdentity": true,
+                "fiberName": "objectPlugin",
+                "fiberState": 1,
+                "configIsValidatedValue": true,
+                "configChangedSincePreviousApply": true,
+                "configMode": "success",
+                "transformedCount": 7,
+                "transformedLabel": "object-transformed-label",
+                "tokenIdentity": true,
+                "receiverUndefined": true,
+                "receiverIsComponent": false,
+                "newTargetUndefined": true
+              }
+            }
+          ],
+          "order": [
+            "object:validate:5:start",
+            "object:validate:5:accepted",
+            "object:apply:4:start",
+            "object:apply:4:accepted"
+          ]
+        }
+      },
+      {
+        "label": "recovery-dispose",
+        "outcome": "fulfilled",
+        "state": "disposed",
+        "trace": {
+          "shape": "object",
+          "entries": [
+            {
+              "kind": "dispose",
+              "shape": "object",
+              "generation": 4,
+              "call": {
+                "argumentCount": 0,
+                "receiverUndefined": true,
+                "newTargetUndefined": true
+              }
+            }
+          ],
+          "order": [
+            "object:cleanup:4:start",
+            "object:cleanup:4:settled"
+          ]
+        }
+      },
+      {
+        "label": "async-validation",
+        "outcome": "rejected",
+        "state": "failed",
+        "trace": {
+          "shape": "object",
+          "entries": [
+            {
+              "kind": "validation-async",
+              "shape": "object",
+              "generation": 6,
+              "inputIdentity": "async",
+              "call": {
+                "argumentCount": 1,
+                "receiverIdentity": true
+              }
+            }
+          ],
+          "order": [
+            "object:validate:6:start",
+            "object:validate:6:async"
+          ]
+        },
+        "error": {
+          "name": "TypeError",
+          "message": "Async config validation is not supported",
+          "prototypeIdentity": false,
+          "constructorIdentity": false,
+          "validationErrorIdentity": false,
+          "typeErrorIdentity": true,
+          "recognized": false,
+          "descriptors": {
+            "messageEnumerable": false
+          }
+        }
+      },
+      {
+        "label": "async-dispose",
+        "outcome": "fulfilled",
+        "state": "disposed",
+        "trace": {
+          "shape": "object",
+          "entries": [],
+          "order": []
+        }
+      }
+    ]
+  }
+}

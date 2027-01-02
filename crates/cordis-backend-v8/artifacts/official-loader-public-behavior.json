@@ -1,0 +1,149 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "3cb99eb0ea38eca5f5ffb73d677ba0065c309b770a86bd97033184f590f391de",
+  "trace": {
+    "evaluated": 18,
+    "tracedError": {
+      "name": "ReferenceError",
+      "hasLabel": true,
+      "hasOuter": true,
+      "leakedWrapper": false,
+      "locateCalls": [
+        [
+          "missing.value",
+          0
+        ],
+        [
+          "missing.value",
+          0
+        ]
+      ]
+    },
+    "interpolated": {
+      "expression": 7,
+      "array": [
+        7,
+        null,
+        "plain"
+      ]
+    },
+    "jsExpr": [
+      true,
+      false,
+      false
+    ],
+    "swapped": {
+      "keys": [
+        "fixed",
+        "visible",
+        "Symbol(r5.loader.swap)"
+      ],
+      "visible": 2,
+      "symbol": 3,
+      "fixed": true,
+      "descriptor": {
+        "value": 2,
+        "writable": true,
+        "enumerable": true,
+        "configurable": true
+      }
+    },
+    "realms": {
+      "globalLabel": "shared",
+      "globalSuffix": "@shared",
+      "transientIdentity": false,
+      "storedIdentity": true,
+      "descriptions": [
+        "service@shared",
+        "service@shared",
+        "x#entry",
+        "xundefined"
+      ],
+      "beforeDelete": 1,
+      "afterDelete": 0,
+      "localSuffix": "#entry",
+      "baseSuffix": null
+    },
+    "formatting": {
+      "location": "entry.yml:2:4",
+      "plainIssue": "  - bad",
+      "locatedIssue": "  - bad (at config.0, entry.yml:2:4)",
+      "issues": "invalid:\n  - bad value (at config.0, entry.yml:3:5)\n  - missing name"
+    },
+    "validation": {
+      "name": "EntryValidationError",
+      "message": "invalid entry options:\n  - bad value (at config.0)\n  - missing name",
+      "instance": true,
+      "error": true,
+      "typeError": true,
+      "stackHead": "EntryValidationError: invalid entry options:",
+      "issuesIdentity": true
+    },
+    "missing": {
+      "name": "ModuleNotFoundError",
+      "message": "cannot find pkg",
+      "instance": true,
+      "error": true,
+      "typeError": false,
+      "stackHead": "ModuleNotFoundError: cannot find pkg",
+      "specifier": "pkg",
+      "code": "ERR_MODULE_NOT_FOUND"
+    },
+    "relocated": {
+      "name": "RangeError",
+      "message": "new message",
+      "stack": "RangeError: new message\n    at fixture:1:2"
+    },
+    "optionIssues": {
+      "primitive": [
+        {
+          "message": "entry must be an object",
+          "path": []
+        }
+      ],
+      "shallow": [
+        {
+          "message": "id must not contain \"/\"",
+          "path": [
+            "id"
+          ]
+        },
+        {
+          "message": "name must be a string",
+          "path": [
+            "name"
+          ]
+        },
+        {
+          "message": "inject.1 must be a string",
+          "path": [
+            "inject",
+            1
+          ]
+        },
+        {
+          "message": "isolate.a must be true or a string",
+          "path": [
+            "isolate",
+            "a"
+          ]
+        }
+      ],
+      "deep": [
+        {
+          "message": "name is required",
+          "path": [
+            "config",
+            0,
+            "name"
+          ]
+        }
+      ],
+      "valid": []
+    }
+  }
+}

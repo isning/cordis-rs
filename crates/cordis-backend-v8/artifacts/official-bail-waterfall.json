@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "2218a497db555dd757b0ca80eaea2f447e0dc3b8c23e7fddc98ebb03334b63e0",
+  "bail": {
+    "zero": 0,
+    "trace": [
+      "false",
+      "null",
+      "undefined",
+      "zero"
+    ],
+    "objectIdentity": true,
+    "promiseIdentity": true,
+    "promiseValue": "promised",
+    "failure": {
+      "name": "TypeError",
+      "message": "bail stopped",
+      "errorPrototype": true
+    },
+    "emptyUndefined": true
+  },
+  "waterfall": {
+    "emptyIdentity": true,
+    "order": [
+      "outer:start",
+      "inner:start",
+      "tail",
+      "inner:end",
+      "outer:end"
+    ],
+    "inputIdentities": [
+      true,
+      true
+    ],
+    "tailIdentity": true,
+    "values": [
+      false,
+      null,
+      "undefined",
+      0
+    ],
+    "vetoIdentity": true,
+    "vetoTailHits": 0,
+    "promiseIdentity": true,
+    "promiseValue": {
+      "tag": "promised"
+    },
+    "rejectionIdentity": true,
+    "rejected": {
+      "name": "RangeError",
+      "message": "waterfall rejected",
+      "errorPrototype": true
+    },
+    "failure": {
+      "name": "TypeError",
+      "message": "waterfall stopped",
+      "errorPrototype": true
+    },
+    "reentrantOrder": [
+      "outer:before",
+      "nested:tail",
+      "nested-value",
+      "outer:tail"
+    ],
+    "reentrantResult": "outer-value"
+  },
+  "terminalFailure": {
+    "name": "TypeError",
+    "message": "waterfall activation failed",
+    "errorPrototype": true
+  }
+}

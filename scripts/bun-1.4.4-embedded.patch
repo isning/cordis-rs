@@ -110,7 +110,7 @@ diff --git a/src/runtime/bin_entry/mod.rs b/src/runtime/bin_entry/mod.rs
 index 2169092d76da0dc372e5956335a51fbc0393e98f..286e4493eb4c1f73ce77e448f30c0430afbf5d83 100644
 --- a/src/runtime/bin_entry/mod.rs
 +++ b/src/runtime/bin_entry/mod.rs
-@@ -263,0 +264,251 @@ fn use_mimalloc_in_dependencies() {
+@@ -263,0 +264,235 @@ fn use_mimalloc_in_dependencies() {
 +
 +/// Initialize one Bun VM on its dedicated host thread.
 +#[unsafe(no_mangle)]
@@ -198,22 +198,6 @@ index 2169092d76da0dc372e5956335a51fbc0393e98f..286e4493eb4c1f73ce77e448f30c0430
 +
 +    let Some(pointer) = VirtualMachine::get_or_null() else { return 2 };
 +    c_int::from(unsafe { VirtualMachine::exit_and_free(pointer) })
-+}
-+
-+/// Backward-compatible one-shot control for the same-process probe.
-+#[unsafe(no_mangle)]
-+pub(crate) unsafe extern "C" fn cordis_bun_probe_module(
-+    argc: c_int,
-+    argv: *const *const c_char,
-+    path: *const c_char,
-+) -> c_int {
-+    let opened = unsafe { cordis_bun_domain_open(argc, argv) };
-+    if opened != 0 {
-+        return opened;
-+    }
-+    let status = unsafe { cordis_bun_domain_import(path) };
-+    let exit = cordis_bun_domain_close();
-+    if status == 0 { exit } else { status }
 +}
 +
 +/// Clone the current VM's Bun-owned cross-thread lifetime handle.

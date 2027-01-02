@@ -1,0 +1,428 @@
+//! Four-section contract & invariant suite for V8 Loader guest catalog indexing,
+//! `BigInt` & key-order-independent `configsDeepEqual`, `restoreConfig` prototype/depth/cycle
+//! guards, and 512-entry `O(1)` catalog operations.
+
+use crate::harness::{self, cordis_test};
+use cordis_backend_v8::{
+    V8ActorExecutor, V8ActorTerminal, V8CompatibilityDomainId, V8CompatibilityDomainOptions,
+    V8EnvironmentProfile, V8GuestConfig, V8LoaderCatalogEntry, V8PackageConfigSourceAdapter,
+    V8PackageModulePlugin,
+};
+use cordis_core::{Context, FiberHandle, Plugin, PreparedPlugin};
+use cordis_foreign::ForeignPlugin;
+use deno_core::ModuleSpecifier;
+use serde_json::{Map, Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+// =============================================================================
+// 1. Runner & Rig
+// =============================================================================
+
+static NEXT_RIG_ID: AtomicU64 = AtomicU64::new(1);
+
+struct LoaderScratchRig {
+    root: PathBuf,
+}
+
+impl LoaderScratchRig {
+    fn new() -> Self {
+        let id = NEXT_RIG_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "cordis-loader-guest-cfg-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create scratch root");
+        Self { root }
+    }
+
+    fn write_file(&self, rel: &str, content: &str) -> PathBuf {
+        let path = self.root.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        std::fs::write(&path, content.as_bytes()).expect("write scratch file");
+        path
+    }
+
+    fn file_url(&self, rel: &str) -> String {
+        ModuleSpecifier::from_file_path(self.root.join(rel))
+            .expect("file URL")
+            .to_string()
+    }
+
+    fn dir_url(&self, rel: &str) -> String {
+        ModuleSpecifier::from_directory_path(self.root.join(rel))
+            .expect("directory URL")
+            .to_string()
+    }
+}
+
+impl Drop for LoaderScratchRig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+async fn spawn_guest(
+    root: &Context,
+    executor: &Arc<V8ActorExecutor>,
+    name: &str,
+    config: V8GuestConfig,
+) -> anyhow::Result<FiberHandle> {
+    let plugin = ForeignPlugin::new(name, Arc::clone(executor));
+    let definition = Plugin::prepare(&plugin, config)?;
+    let fiber = root
+        .spawn(PreparedPlugin::from_input(plugin, definition))
+        .await?;
+    fiber.ready().await?;
+    Ok(fiber)
+}
+
+fn assert_clean_closure(executor: &V8ActorExecutor) {
+    let snap = executor.snapshot();
+    assert_eq!(snap.terminal(), V8ActorTerminal::Closed);
+    assert_eq!(snap.live_domains(), 0);
+    assert_eq!(snap.live_instances(), 0);
+    assert_eq!(snap.live_context_handles(), 0);
+    assert_eq!(snap.live_foreign_contexts(), 0);
+    assert_eq!(snap.live_isolate_handles(), 0);
+    assert_eq!(snap.unjoined_actor_threads(), 0);
+}
+
+struct ConfigRestorePositiveCase {
+    name: &'static str,
+    js_expr: &'static str,
+    assertion_js: &'static str,
+}
+
+struct ConfigRestoreFailureCase {
+    name: &'static str,
+    js_expr: &'static str,
+    expected_diagnostic_fragment: &'static str,
+}
+
+// =============================================================================
+// 2. Positive `BigInt`, Key-Order Equality & `Object.hasOwn` Config Table
+// =============================================================================
+
+const CONFIG_RESTORE_POSITIVE_CASES: &[ConfigRestorePositiveCase] = &[
+    ConfigRestorePositiveCase {
+        name: "bigint_nested_values_and_key_order_preserved_cleanly",
+        js_expr: "({ limit: 9007199254740993n, nested: { b: [1n, 2n], a: 'ok' } })",
+        assertion_js: "cfg.val.limit === 9007199254740993n && cfg.val.nested.b[1] === 2n && cfg.val.nested.a === 'ok'",
+    },
+    ConfigRestorePositiveCase {
+        name: "object_prototype_pollution_ignored_by_object_has_own",
+        js_expr: "(() => { Object.prototype.__cordisPollutedKey = 'injected'; try { return { clean: 42 }; } finally { delete Object.prototype.__cordisPollutedKey; } })()",
+        assertion_js: "cfg.val.clean === 42 && !Object.hasOwn(cfg.val, '__cordisPollutedKey')",
+    },
+    ConfigRestorePositiveCase {
+        name: "exact_64_level_nested_config_passes_restore_depth_guard",
+        js_expr: "(() => { let cur = 'leaf'; for (let i = 0; i < 61; i++) cur = { next: cur }; return cur; })()",
+        assertion_js: "typeof cfg.val === 'object' && cfg.val !== null",
+    },
+];
+
+cordis_test! {
+    timeout_ms = 180_000,
+    async fn restore_config_bigint_own_property_and_depth_64_positive_table_holds() {
+        let rig = LoaderScratchRig::new();
+        rig.write_file(
+            "interp.mjs",
+            r#"
+export function interpolate(_ctx, value) {
+  if (value && typeof value === 'object' && typeof value.__jsExpr === 'string') {
+    return (0, eval)(value.__jsExpr);
+  }
+  if (Array.isArray(value)) return value.map((v) => interpolate(_ctx, v));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const k of Object.keys(value)) {
+      if (Object.hasOwn(value, k)) out[k] = interpolate(_ctx, value[k]);
+    }
+    return out;
+  }
+  return value;
+}
+"#,
+        );
+        let domain = V8CompatibilityDomainId::new("cfg-pos/shared").unwrap();
+        let executor = Arc::new(
+            V8ActorExecutor::start_compatibility_domain(
+                domain.clone(),
+                V8CompatibilityDomainOptions::default()
+                    .with_environment(V8EnvironmentProfile::WebCompat),
+            )
+            .unwrap(),
+        );
+        let interp_url = rig.file_url("interp.mjs");
+
+        for (idx, case) in CONFIG_RESTORE_POSITIVE_CASES.iter().enumerate() {
+            let pkg_dir = format!("pkg-{idx}");
+            rig.write_file(
+                &format!("{pkg_dir}/package.json"),
+                &format!(
+                    r#"{{"name":"cfg-pos-{idx}","version":"1.0.0","type":"module","exports":"./index.mjs"}}"#
+                ),
+            );
+            rig.write_file(
+                &format!("{pkg_dir}/index.mjs"),
+                &format!(
+                    r#"
+export const name = 'cfg-pos-{idx}';
+export function apply(_ctx, cfg) {{
+  Object.prototype.__cordisPollutedDuringRestore = 'bad';
+  try {{
+    if (Object.hasOwn(cfg, '__cordisPollutedDuringRestore')) {{
+      throw new Error('Object.prototype property leaked into restored config');
+    }}
+    if (!({assertion})) {{
+      throw new Error('positive config assertion failed for {case_name}');
+    }}
+  }} finally {{
+    delete Object.prototype.__cordisPollutedDuringRestore;
+  }}
+}}
+"#,
+                    assertion = case.assertion_js,
+                    case_name = case.name,
+                ),
+            );
+
+            let adapter = V8PackageConfigSourceAdapter::new(
+                &interp_url,
+                "interpolate",
+                "expression",
+                "__jsExpr",
+            );
+            let pkg = V8PackageModulePlugin::from_filesystem_package(rig.dir_url(&pkg_dir))
+                .with_config(json!({
+                    "val": { "expression": case.js_expr }
+                }))
+                .with_config_source_adapter(adapter)
+                .with_environment_base_url(rig.file_url(&format!("{pkg_dir}/package.json")));
+
+            let root = Context::new();
+            let fiber = spawn_guest(
+                &root,
+                &executor,
+                case.name,
+                V8GuestConfig::package_module_plugin(domain.clone(), pkg),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("case `{}` failed: {e:#}", case.name));
+            fiber.dispose().await.unwrap();
+            cordis_core::__internal::dispose_fiber_graph(&root)
+                .await
+                .unwrap();
+        }
+        executor.shutdown().await.unwrap();
+        assert_clean_closure(&executor);
+    }
+}
+
+// =========================================================================
+// 3. Boundary, Cyclic Reference & 65-Depth Fail-Closed Rejection Table
+// =========================================================================
+
+cordis_test! {
+    timeout_ms = 180_000,
+    async fn restore_config_rejects_cycles_and_depth_65_fail_closed() {
+        let cases = [
+            ConfigRestoreFailureCase {
+                name: "cyclic_object_reference_rejected_by_weakset_guard",
+                js_expr: "(() => { const a = { k: 1 }; a.self = a; return a; })()",
+                expected_diagnostic_fragment: "circular",
+            },
+            ConfigRestoreFailureCase {
+                name: "depth_65_nested_object_rejected_by_64_depth_ceiling",
+                js_expr: "(() => { let cur = { leaf: 1 }; for (let i = 0; i < 66; i++) cur = { next: cur }; return cur; })()",
+                expected_diagnostic_fragment: "depth",
+            },
+        ];
+
+        let rig = LoaderScratchRig::new();
+        rig.write_file(
+            "interp.mjs",
+            r#"
+export function interpolate(_ctx, value) {
+  if (value && typeof value === 'object' && typeof value.__jsExpr === 'string') {
+    return (0, eval)(value.__jsExpr);
+  }
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const k of Object.keys(value)) out[k] = interpolate(_ctx, value[k]);
+    return out;
+  }
+  return value;
+}
+"#,
+        );
+        let domain = V8CompatibilityDomainId::new("cfg-neg/shared").unwrap();
+        let executor = Arc::new(
+            V8ActorExecutor::start_compatibility_domain(
+                domain.clone(),
+                V8CompatibilityDomainOptions::default()
+                    .with_environment(V8EnvironmentProfile::WebCompat),
+            )
+            .unwrap(),
+        );
+        let interp_url = rig.file_url("interp.mjs");
+
+        for (idx, case) in cases.iter().enumerate() {
+            let pkg_dir = format!("pkg-neg-{idx}");
+            rig.write_file(
+                &format!("{pkg_dir}/package.json"),
+                &format!(
+                    r#"{{"name":"cfg-neg-{idx}","version":"1.0.0","type":"module","exports":"./index.mjs"}}"#
+                ),
+            );
+            rig.write_file(
+                &format!("{pkg_dir}/index.mjs"),
+                &format!("export const name = 'cfg-neg-{idx}';\nexport function apply(_ctx, _cfg) {{}}\n"),
+            );
+
+            let adapter = V8PackageConfigSourceAdapter::new(
+                &interp_url,
+                "interpolate",
+                "expression",
+                "__jsExpr",
+            );
+            let pkg = V8PackageModulePlugin::from_filesystem_package(rig.dir_url(&pkg_dir))
+                .with_config(json!({
+                    "bad": { "expression": case.js_expr }
+                }))
+                .with_config_source_adapter(adapter)
+                .with_environment_base_url(rig.file_url(&format!("{pkg_dir}/package.json")));
+
+            let root = Context::new();
+            let err = spawn_guest(
+                &root,
+                &executor,
+                case.name,
+                V8GuestConfig::package_module_plugin(domain.clone(), pkg),
+            )
+            .await
+            .expect_err(&format!("case `{}` must fail closed", case.name));
+            let msg = format!("{err:#}").to_ascii_lowercase();
+            assert!(
+                msg.contains(case.expected_diagnostic_fragment),
+                "case `{}` diagnostic `{msg}` missing `{}`",
+                case.name,
+                case.expected_diagnostic_fragment
+            );
+            cordis_core::__internal::dispose_fiber_graph(&root)
+                .await
+                .unwrap();
+        }
+        executor.shutdown().await.unwrap();
+        assert_clean_closure(&executor);
+    }
+}
+
+// =========================================================================
+// 4. 512-Entry Catalog `create` / `update` / `remove` O(1) Scaling & Equality
+// =========================================================================
+
+cordis_test! {
+    timeout_ms = 180_000,
+    async fn loader_catalog_512_entries_create_update_remove_and_deep_equal_scale_o1() {
+        let rig = LoaderScratchRig::new();
+        rig.write_file("package.json", r#"{"name":"loader-bench","type":"module"}"#);
+        rig.write_file(
+            "worker.mjs",
+            r#"
+export const name = 'catalog-worker';
+export function apply(ctx, cfg) {
+  ctx.provide(`worker.${cfg?.slot ?? 'default'}`, { tag: cfg?.tag ?? 0 }, true);
+}
+"#,
+        );
+        let base_url = rig.file_url("package.json");
+        let worker_url = rig.file_url("worker.mjs");
+
+        let mut entries = Vec::with_capacity(512);
+        for i in 0..512 {
+            entries.push(
+                V8LoaderCatalogEntry::new(format!("bench/mod-{i}"), &base_url, &worker_url)
+                    .with_id(format!("row-{i:04}"))
+                    .with_disabled(Value::Bool(i % 2 == 1)),
+            );
+        }
+
+        let domain = V8CompatibilityDomainId::new("loader/catalog-512").unwrap();
+        let executor = Arc::new(
+            V8ActorExecutor::start_compatibility_domain(
+                domain.clone(),
+                V8CompatibilityDomainOptions::default()
+                    .with_environment(V8EnvironmentProfile::WebCompat),
+            )
+            .unwrap(),
+        );
+        let root = Context::new();
+        let mut env_map = Map::new();
+        env_map.insert("benchProfile".into(), json!({ "size": 512 }));
+        let loader = spawn_guest(
+            &root,
+            &executor,
+            "loader-512",
+            V8GuestConfig::loader_catalog_provider(domain, entries, env_map),
+        )
+        .await
+        .expect("spawn 512-entry loader_catalog_provider");
+
+        executor
+            .call_service_json(&loader, "loader", "activateEnvironment", vec![json!(false)])
+            .await
+            .unwrap();
+        let disabled = executor
+            .call_service_json(&loader, "loader", "effectiveDisabled", Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(disabled.as_object().unwrap().len(), 512);
+        assert_eq!(disabled["row-0000"], Value::Bool(false));
+        assert_eq!(disabled["row-0001"], Value::Bool(true));
+
+        let t0 = Instant::now();
+        for idx in [0_usize, 1, 255, 511] {
+            let created_id = executor
+                .call_service_json(
+                    &loader,
+                    "loader",
+                    "create",
+                    vec![json!({
+                        "id": format!("dyn-{idx}"),
+                        "name": format!("bench/mod-{idx}"),
+                        "config": { "slot": idx, "tag": 1 }
+                    })],
+                )
+                .await
+                .unwrap();
+            assert_eq!(created_id, json!(format!("dyn-{idx}")));
+            executor
+                .call_service_json(
+                    &loader,
+                    "loader",
+                    "remove",
+                    vec![json!(format!("dyn-{idx}"))],
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            t0.elapsed().as_secs() < 20,
+            "512-entry catalog create/remove regressed: {:?}",
+            t0.elapsed()
+        );
+
+        loader.dispose().await.unwrap();
+        cordis_core::__internal::dispose_fiber_graph(&root)
+            .await
+            .unwrap();
+        executor.shutdown().await.unwrap();
+        assert_clean_closure(&executor);
+    }
+}

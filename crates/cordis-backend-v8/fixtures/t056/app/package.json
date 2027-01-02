@@ -1,0 +1,1 @@
+{"name":"@fixture/app","type":"module","main":"./wrong.js","exports":{".":{"browser":null,"import":["./lib/index.js","./wrong.js"],"default":"./wrong.js"}}}

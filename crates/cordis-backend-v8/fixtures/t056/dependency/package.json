@@ -1,0 +1,1 @@
+{"name":"@fixture/dependency","type":"module","exports":{".":{"import":"./dist/root.js"}}}

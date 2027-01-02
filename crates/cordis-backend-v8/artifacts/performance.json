@@ -1,0 +1,997 @@
+{
+  "schemaVersion": 1,
+  "profile": "release",
+  "iterations": 30,
+  "trace": {
+    "context": {
+      "isContext": true,
+      "rejectsPlainObject": true,
+      "rootIdentity": true,
+      "rootsIndependent": true,
+      "rootFiberUid": 0,
+      "staticSymbols": {
+        "root": true,
+        "effect": true,
+        "filter": true,
+        "isolate": true,
+        "intercept": true
+      },
+      "exportedSymbolsMatch": true,
+      "extendPrototype": true,
+      "extendMetadata": true,
+      "isolateOwnLabel": true,
+      "isolatePrototype": true,
+      "interceptOwnConfig": true,
+      "interceptPrototype": true
+    },
+    "modules": {
+      "singletonIdentity": true,
+      "cycle": "a:b:a",
+      "tla": "tla-ready"
+    }
+  },
+  "traceStable": true,
+  "allImplementedLeakCountersZero": true,
+  "counters": [
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    },
+    {
+      "created_runtimes": 2,
+      "live_runtimes": 0,
+      "peak_live_runtimes": 2,
+      "live_context_handles": 0,
+      "live_js_callbacks": null,
+      "live_resources": null
+    }
+  ],
+  "measurements": [
+    {
+      "actor_isolate_start_us": 21126,
+      "compatibility_domain_creation_us": 21126,
+      "explicit_runtime_create_us": [
+        2,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 738,
+      "steady_rss_kib": 26608,
+      "sync_bridge_us": [
+        0,
+        1,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        3,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4857,
+      "compatibility_domain_creation_us": 4857,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 653,
+      "steady_rss_kib": 27096,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4770,
+      "compatibility_domain_creation_us": 4770,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 636,
+      "steady_rss_kib": 27336,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4841,
+      "compatibility_domain_creation_us": 4841,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 664,
+      "steady_rss_kib": 27340,
+      "sync_bridge_us": [
+        0,
+        1,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4822,
+      "compatibility_domain_creation_us": 4822,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 639,
+      "steady_rss_kib": 27340,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4673,
+      "compatibility_domain_creation_us": 4673,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 633,
+      "steady_rss_kib": 27348,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4692,
+      "compatibility_domain_creation_us": 4692,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 633,
+      "steady_rss_kib": 27352,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4729,
+      "compatibility_domain_creation_us": 4729,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 629,
+      "steady_rss_kib": 27380,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4679,
+      "compatibility_domain_creation_us": 4679,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 627,
+      "steady_rss_kib": 27380,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        1,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4725,
+      "compatibility_domain_creation_us": 4725,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 667,
+      "steady_rss_kib": 27388,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4679,
+      "compatibility_domain_creation_us": 4679,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 632,
+      "steady_rss_kib": 27456,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4751,
+      "compatibility_domain_creation_us": 4751,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 626,
+      "steady_rss_kib": 27468,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        1,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 5065,
+      "compatibility_domain_creation_us": 5065,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 641,
+      "steady_rss_kib": 27488,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4806,
+      "compatibility_domain_creation_us": 4806,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 628,
+      "steady_rss_kib": 27484,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        1,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4722,
+      "compatibility_domain_creation_us": 4722,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 632,
+      "steady_rss_kib": 27496,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        1,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4754,
+      "compatibility_domain_creation_us": 4754,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 638,
+      "steady_rss_kib": 27496,
+      "sync_bridge_us": [
+        0,
+        1,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4752,
+      "compatibility_domain_creation_us": 4752,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 645,
+      "steady_rss_kib": 27504,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 5518,
+      "compatibility_domain_creation_us": 5518,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 673,
+      "steady_rss_kib": 27528,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4901,
+      "compatibility_domain_creation_us": 4901,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 644,
+      "steady_rss_kib": 27528,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4776,
+      "compatibility_domain_creation_us": 4776,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 633,
+      "steady_rss_kib": 27528,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4740,
+      "compatibility_domain_creation_us": 4740,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 639,
+      "steady_rss_kib": 27528,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4776,
+      "compatibility_domain_creation_us": 4776,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 658,
+      "steady_rss_kib": 27528,
+      "sync_bridge_us": [
+        0,
+        1,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4999,
+      "compatibility_domain_creation_us": 4999,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 691,
+      "steady_rss_kib": 27532,
+      "sync_bridge_us": [
+        0,
+        1,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4950,
+      "compatibility_domain_creation_us": 4950,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 656,
+      "steady_rss_kib": 27536,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4870,
+      "compatibility_domain_creation_us": 4870,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 635,
+      "steady_rss_kib": 27536,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4714,
+      "compatibility_domain_creation_us": 4714,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 629,
+      "steady_rss_kib": 27544,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4727,
+      "compatibility_domain_creation_us": 4727,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 634,
+      "steady_rss_kib": 27552,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4749,
+      "compatibility_domain_creation_us": 4749,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 634,
+      "steady_rss_kib": 27560,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4706,
+      "compatibility_domain_creation_us": 4706,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 640,
+      "steady_rss_kib": 27564,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        1,
+        0
+      ]
+    },
+    {
+      "actor_isolate_start_us": 4731,
+      "compatibility_domain_creation_us": 4731,
+      "explicit_runtime_create_us": [
+        1,
+        0
+      ],
+      "first_apply_us": null,
+      "module_evaluation_us": 621,
+      "steady_rss_kib": 27568,
+      "sync_bridge_us": [
+        0,
+        0,
+        0
+      ],
+      "async_bridge_us": null,
+      "interrupt_latency_us": null,
+      "cleanup_us": [
+        2,
+        0
+      ]
+    }
+  ],
+  "summary": {
+    "actorIsolateStartUs": {
+      "count": 30,
+      "min": 4673,
+      "p50": 4754,
+      "p95": 5518,
+      "max": 21126
+    },
+    "moduleEvaluationUs": {
+      "count": 30,
+      "min": 621,
+      "p50": 638,
+      "p95": 691,
+      "max": 738
+    },
+    "explicitRuntimeCreateUs": {
+      "count": 60,
+      "min": 0,
+      "p50": 1,
+      "p95": 1,
+      "max": 2
+    },
+    "syncBridgeUs": {
+      "count": 90,
+      "min": 0,
+      "p50": 0,
+      "p95": 1,
+      "max": 1
+    },
+    "cleanupUs": {
+      "count": 60,
+      "min": 0,
+      "p50": 1,
+      "p95": 2,
+      "max": 3
+    },
+    "steadyRssKib": {
+      "count": 30,
+      "min": 26608,
+      "p50": 27496,
+      "p95": 27564,
+      "max": 27568
+    }
+  },
+  "unmeasured": [
+    "firstApply",
+    "asyncBridge",
+    "interruptLatency"
+  ],
+  "implementedLeakCounters": [
+    "rustRuntime",
+    "rustContextHandle"
+  ],
+  "unavailableLeakCounters": [
+    "arbitraryJsObject",
+    "jsCallback",
+    "resource"
+  ]
+}

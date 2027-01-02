@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "2c11cce9f9a620d32aea89438f8b6c1f3d0b2b0790a9041f47b35ec2baece6b0",
+  "trace": {
+    "events": [
+      "use:return:1:1",
+      "apply:start:1:1",
+      "dispose:first:function:1:null",
+      "dispose:second:undefined:1:null",
+      "apply:end:self",
+      "apply:entered",
+      "dispose:external-concurrent:undefined",
+      "dispose:settled:4:null",
+      "wrapper:settled:4:null",
+      "dispose:external-again:undefined"
+    ],
+    "identities": {
+      "wrapper": true,
+      "context": true,
+      "config": true,
+      "runtime": true
+    },
+    "results": {
+      "firstThenable": true,
+      "firstPromiseTag": "[object Promise]",
+      "firstNativePromise": true,
+      "firstValueUndefined": true,
+      "secondUndefined": true,
+      "concurrentExternalUndefined": true,
+      "externalAgainUndefined": true
+    },
+    "applyCount": 1,
+    "state": 4,
+    "uid": null,
+    "registrySize": 0,
+    "runtimeFibers": 0
+  }
+}

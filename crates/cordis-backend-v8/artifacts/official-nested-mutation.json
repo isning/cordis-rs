@@ -1,0 +1,242 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "0be49db6ed46f6c6dda78170a6b5923fe13e981ccd5f6778f7125ecd055d5fce",
+  "trace": {
+    "emit": {
+      "outerReturnUndefined": true,
+      "laterReturnUndefined": true,
+      "onceDisposerAfterClaimUndefined": true,
+      "afterOuter": [
+        "first:outer",
+        "remove:first:true",
+        "remove:victim:true",
+        "prepended:nested",
+        "self:nested",
+        "remove:self:true",
+        "once:nested",
+        "remove:once-after-claim:true",
+        "last:nested",
+        "added:nested",
+        "first:after-nested",
+        "last:outer"
+      ],
+      "afterLater": [
+        "first:outer",
+        "remove:first:true",
+        "remove:victim:true",
+        "prepended:nested",
+        "self:nested",
+        "remove:self:true",
+        "once:nested",
+        "remove:once-after-claim:true",
+        "last:nested",
+        "added:nested",
+        "first:after-nested",
+        "last:outer",
+        "prepended:later",
+        "last:outer",
+        "added:later"
+      ],
+      "identities": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "receivers": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "failure": {
+        "name": "TypeError",
+        "message": "emit mutation failure",
+        "errorPrototype": true
+      },
+      "failureTrace": [
+        "thrower:start",
+        "added:recovery"
+      ],
+      "recoveryReturnUndefined": true
+    },
+    "parallel": {
+      "outerPromise": true,
+      "laterPromise": true,
+      "immediate": [
+        "first:outer:start",
+        "remove:first:true",
+        "prepended:nested",
+        "later:nested:start",
+        "stable:nested",
+        "added:nested",
+        "first:nested-promise:true",
+        "later:outer:start",
+        "stable:outer"
+      ],
+      "settled": [
+        "first:outer:start",
+        "remove:first:true",
+        "prepended:nested",
+        "later:nested:start",
+        "stable:nested",
+        "added:nested",
+        "first:nested-promise:true",
+        "later:outer:start",
+        "stable:outer",
+        "later:nested:finish",
+        "later:outer:finish",
+        "first:nested:settled",
+        "remove:started-later:true",
+        "first:outer:finish"
+      ],
+      "afterLater": [
+        "first:outer:start",
+        "remove:first:true",
+        "prepended:nested",
+        "later:nested:start",
+        "stable:nested",
+        "added:nested",
+        "first:nested-promise:true",
+        "later:outer:start",
+        "stable:outer",
+        "later:nested:finish",
+        "later:outer:finish",
+        "first:nested:settled",
+        "remove:started-later:true",
+        "first:outer:finish",
+        "prepended:later",
+        "stable:outer",
+        "added:later"
+      ],
+      "identities": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "receivers": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    "query": {
+      "outerPromise": true,
+      "nestedPromise": true,
+      "nestedAnswerIdentity": true,
+      "outerAnswerIdentity": true,
+      "immediate": [
+        "first:outer:start",
+        "remove:first:true",
+        "remove:victim:true",
+        "prepended:nested"
+      ],
+      "settled": [
+        "first:outer:start",
+        "remove:first:true",
+        "remove:victim:true",
+        "prepended:nested",
+        "once:nested",
+        "remove:once-after-claim:true",
+        "answer:nested:miss",
+        "added:nested",
+        "first:nested:settled",
+        "answer:outer"
+      ],
+      "identities": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    "waterfall": {
+      "nestedTailIdentity": true,
+      "outerTailIdentity": true,
+      "laterTailIdentity": true,
+      "afterOuter": [
+        "first:outer:start",
+        "remove:first:true",
+        "remove:victim:true",
+        "prepended:nested",
+        "once:nested",
+        "remove:once-after-claim:true",
+        "survivor:nested",
+        "added:nested",
+        "tail:nested",
+        "first:after-nested",
+        "survivor:outer",
+        "tail:outer"
+      ],
+      "afterLater": [
+        "first:outer:start",
+        "remove:first:true",
+        "remove:victim:true",
+        "prepended:nested",
+        "once:nested",
+        "remove:once-after-claim:true",
+        "survivor:nested",
+        "added:nested",
+        "tail:nested",
+        "first:after-nested",
+        "survivor:outer",
+        "tail:outer",
+        "prepended:later",
+        "survivor:outer",
+        "added:later",
+        "tail:later"
+      ],
+      "identities": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    }
+  },
+  "terminalFailure": {
+    "name": "SyntaxError",
+    "message": "nested mutation stopped",
+    "errorPrototype": true,
+    "trace": [
+      "thrower:start"
+    ]
+  }
+}

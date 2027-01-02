@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "environment": {
+    "observedRustc": "1.98.1 (48a229cea 2026-09-01)",
+    "repositoryToolchain": "1.98.1",
+    "cargo": "1.98.1 (797e8a9bc 2026-08-05)",
+    "profileMeasurements": "release",
+    "canonicalChecks": "Nix rust-overlay rust_1_98_1"
+  },
+  "checks": [
+    {
+      "command": "bash crates/cordis-js-exact-prototype/verify.sh component",
+      "status": "pass",
+      "evidence": "fresh pinned-official component-shapes artifact is byte-identical; function, constructor and object target checkpoints pass"
+    },
+    {
+      "command": "bash crates/cordis-js-exact-prototype/verify.sh all",
+      "status": "pass",
+      "evidence": "format, 18 crate tests, selected/function/component official oracle runs, 30 release probes and 300-row matrix assertions"
+    },
+    {
+      "command": "cargo test -p cordis-executor --features experimental-foreign",
+      "status": "pass",
+      "evidence": "foreign lifecycle, failure rollback, both cancellation windows, pending convergence and generation-handle regressions"
+    },
+    {
+      "command": "cargo test --locked --workspace --exclude cordis-core; cargo test --locked -p cordis-core --all-features for every non-UI target",
+      "status": "pass",
+      "evidence": "all workspace behavior regressions and all cordis-core non-golden integration targets pass"
+    },
+    {
+      "command": "nix shell github:oxalica/rust-overlay#rust_1_98_1 -c bash ci/gates.sh t029-component-shapes",
+      "status": "7-of-8-pass-with-baseline-trybuild-drift",
+      "evidence": "toolchain, fmt, clippy -D warnings, vocabulary, rustdoc -D warnings, examples and latest pass; workspace test reaches the unchanged fiber_state_has_no_numeric_conversion compiler-help-text mismatch. A diagnostic continuation also confirms unchanged standard-library-location text drift in no_construction_or_legacy_topology. No source or .stderr golden was rewritten."
+    },
+    {
+      "command": "git diff --check",
+      "status": "pass"
+    }
+  ]
+}

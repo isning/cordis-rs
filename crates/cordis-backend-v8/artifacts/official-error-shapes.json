@@ -1,0 +1,523 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "0fec67dbc5c8f1c4e228ec60ed160f9e51d49ea5ca5f9fcc0b351c45c183fb1f",
+  "trace": {
+    "ordinary": {
+      "error": {
+        "name": "Error",
+        "message": "ordinary failure",
+        "constructorName": "Error",
+        "prototypeIsConstructorPrototype": true,
+        "instanceof": {
+          "error": true,
+          "typeError": false,
+          "aggregateError": false,
+          "validationError": false
+        },
+        "ownKeys": [
+          "stack",
+          "message",
+          "cause"
+        ],
+        "enumerableKeys": [],
+        "descriptors": {
+          "name": {
+            "owner": "prototype:1",
+            "enumerable": false,
+            "configurable": true,
+            "writable": true,
+            "getter": false,
+            "setter": false
+          },
+          "message": {
+            "owner": "own",
+            "enumerable": false,
+            "configurable": true,
+            "writable": true,
+            "getter": false,
+            "setter": false
+          },
+          "stack": {
+            "owner": "own",
+            "enumerable": false,
+            "configurable": true,
+            "writable": null,
+            "getter": true,
+            "setter": true
+          },
+          "cause": {
+            "owner": "own",
+            "enumerable": false,
+            "configurable": true,
+            "writable": true,
+            "getter": false,
+            "setter": false
+          },
+          "errors": null,
+          "issues": null
+        }
+      },
+      "causeIdentity": true
+    },
+    "event": {
+      "emit": {
+        "synchronousThrow": true,
+        "sameIdentity": true,
+        "causeIdentity": true,
+        "error": {
+          "name": "Error",
+          "message": "event synchronous failure",
+          "constructorName": "Error",
+          "prototypeIsConstructorPrototype": true,
+          "instanceof": {
+            "error": true,
+            "typeError": false,
+            "aggregateError": false,
+            "validationError": false
+          },
+          "ownKeys": [
+            "stack",
+            "message",
+            "cause"
+          ],
+          "enumerableKeys": [],
+          "descriptors": {
+            "name": {
+              "owner": "prototype:1",
+              "enumerable": false,
+              "configurable": true,
+              "writable": true,
+              "getter": false,
+              "setter": false
+            },
+            "message": {
+              "owner": "own",
+              "enumerable": false,
+              "configurable": true,
+              "writable": true,
+              "getter": false,
+              "setter": false
+            },
+            "stack": {
+              "owner": "own",
+              "enumerable": false,
+              "configurable": true,
+              "writable": null,
+              "getter": true,
+              "setter": true
+            },
+            "cause": {
+              "owner": "own",
+              "enumerable": false,
+              "configurable": true,
+              "writable": true,
+              "getter": false,
+              "setter": false
+            },
+            "errors": null,
+            "issues": null
+          }
+        }
+      },
+      "serial": {
+        "synchronousThrow": false,
+        "returnedPromise": true,
+        "sameIdentity": true,
+        "causeIdentity": true,
+        "error": {
+          "name": "RangeError",
+          "message": "event asynchronous failure",
+          "constructorName": "RangeError",
+          "prototypeIsConstructorPrototype": true,
+          "instanceof": {
+            "error": true,
+            "typeError": false,
+            "aggregateError": false,
+            "validationError": false
+          },
+          "ownKeys": [
+            "stack",
+            "message",
+            "cause"
+          ],
+          "enumerableKeys": [],
+          "descriptors": {
+            "name": {
+              "owner": "prototype:1",
+              "enumerable": false,
+              "configurable": true,
+              "writable": true,
+              "getter": false,
+              "setter": false
+            },
+            "message": {
+              "owner": "own",
+              "enumerable": false,
+              "configurable": true,
+              "writable": true,
+              "getter": false,
+              "setter": false
+            },
+            "stack": {
+              "owner": "own",
+              "enumerable": false,
+              "configurable": true,
+              "writable": null,
+              "getter": true,
+              "setter": true
+            },
+            "cause": {
+              "owner": "own",
+              "enumerable": false,
+              "configurable": true,
+              "writable": true,
+              "getter": false,
+              "setter": false
+            },
+            "errors": null,
+            "issues": null
+          }
+        }
+      },
+      "parallel": {
+        "synchronousThrow": false,
+        "returnedPromise": true,
+        "aggregateIdentity": true,
+        "childOrderIdentity": true,
+        "error": {
+          "name": "AggregateError",
+          "message": "one or more listeners of event \"t040/event-modes\" failed",
+          "constructorName": "AggregateError",
+          "prototypeIsConstructorPrototype": true,
+          "instanceof": {
+            "error": true,
+            "typeError": false,
+            "aggregateError": true,
+            "validationError": false
+          },
+          "ownKeys": [
+            "stack",
+            "message",
+            "errors"
+          ],
+          "enumerableKeys": [],
+          "descriptors": {
+            "name": {
+              "owner": "prototype:1",
+              "enumerable": false,
+              "configurable": true,
+              "writable": true,
+              "getter": false,
+              "setter": false
+            },
+            "message": {
+              "owner": "own",
+              "enumerable": false,
+              "configurable": true,
+              "writable": true,
+              "getter": false,
+              "setter": false
+            },
+            "stack": {
+              "owner": "own",
+              "enumerable": false,
+              "configurable": true,
+              "writable": null,
+              "getter": true,
+              "setter": true
+            },
+            "cause": null,
+            "errors": {
+              "owner": "own",
+              "enumerable": false,
+              "configurable": true,
+              "writable": true,
+              "getter": false,
+              "setter": false
+            },
+            "issues": null
+          }
+        },
+        "children": [
+          {
+            "name": "TypeError",
+            "message": "parallel first",
+            "constructorName": "TypeError",
+            "prototypeIsConstructorPrototype": true,
+            "instanceof": {
+              "error": true,
+              "typeError": true,
+              "aggregateError": false,
+              "validationError": false
+            },
+            "ownKeys": [
+              "stack",
+              "message"
+            ],
+            "enumerableKeys": [],
+            "descriptors": {
+              "name": {
+                "owner": "prototype:1",
+                "enumerable": false,
+                "configurable": true,
+                "writable": true,
+                "getter": false,
+                "setter": false
+              },
+              "message": {
+                "owner": "own",
+                "enumerable": false,
+                "configurable": true,
+                "writable": true,
+                "getter": false,
+                "setter": false
+              },
+              "stack": {
+                "owner": "own",
+                "enumerable": false,
+                "configurable": true,
+                "writable": null,
+                "getter": true,
+                "setter": true
+              },
+              "cause": null,
+              "errors": null,
+              "issues": null
+            }
+          },
+          {
+            "name": "URIError",
+            "message": "parallel second",
+            "constructorName": "URIError",
+            "prototypeIsConstructorPrototype": true,
+            "instanceof": {
+              "error": true,
+              "typeError": false,
+              "aggregateError": false,
+              "validationError": false
+            },
+            "ownKeys": [
+              "stack",
+              "message"
+            ],
+            "enumerableKeys": [],
+            "descriptors": {
+              "name": {
+                "owner": "prototype:1",
+                "enumerable": false,
+                "configurable": true,
+                "writable": true,
+                "getter": false,
+                "setter": false
+              },
+              "message": {
+                "owner": "own",
+                "enumerable": false,
+                "configurable": true,
+                "writable": true,
+                "getter": false,
+                "setter": false
+              },
+              "stack": {
+                "owner": "own",
+                "enumerable": false,
+                "configurable": true,
+                "writable": null,
+                "getter": true,
+                "setter": true
+              },
+              "cause": null,
+              "errors": null,
+              "issues": null
+            }
+          }
+        ]
+      }
+    },
+    "config": {
+      "validation": {
+        "synchronousThrow": true,
+        "error": {
+          "name": "ValidationError",
+          "message": "invalid config:\n  - Expected a value (at options.value)\n  - Invalid fixture config",
+          "constructorName": "ValidationError",
+          "prototypeIsConstructorPrototype": true,
+          "instanceof": {
+            "error": true,
+            "typeError": true,
+            "aggregateError": false,
+            "validationError": true
+          },
+          "ownKeys": [
+            "stack",
+            "message",
+            "issues",
+            "name"
+          ],
+          "enumerableKeys": [
+            "issues",
+            "name"
+          ],
+          "descriptors": {
+            "name": {
+              "owner": "own",
+              "enumerable": true,
+              "configurable": true,
+              "writable": true,
+              "getter": false,
+              "setter": false
+            },
+            "message": {
+              "owner": "own",
+              "enumerable": false,
+              "configurable": true,
+              "writable": true,
+              "getter": false,
+              "setter": false
+            },
+            "stack": {
+              "owner": "own",
+              "enumerable": false,
+              "configurable": true,
+              "writable": null,
+              "getter": true,
+              "setter": true
+            },
+            "cause": null,
+            "errors": null,
+            "issues": {
+              "owner": "own",
+              "enumerable": true,
+              "configurable": true,
+              "writable": true,
+              "getter": false,
+              "setter": false
+            }
+          }
+        },
+        "issuesIdentity": true
+      },
+      "async": {
+        "synchronousThrow": true,
+        "error": {
+          "name": "TypeError",
+          "message": "Async config validation is not supported",
+          "constructorName": "TypeError",
+          "prototypeIsConstructorPrototype": true,
+          "instanceof": {
+            "error": true,
+            "typeError": true,
+            "aggregateError": false,
+            "validationError": false
+          },
+          "ownKeys": [
+            "stack",
+            "message"
+          ],
+          "enumerableKeys": [],
+          "descriptors": {
+            "name": {
+              "owner": "prototype:1",
+              "enumerable": false,
+              "configurable": true,
+              "writable": true,
+              "getter": false,
+              "setter": false
+            },
+            "message": {
+              "owner": "own",
+              "enumerable": false,
+              "configurable": true,
+              "writable": true,
+              "getter": false,
+              "setter": false
+            },
+            "stack": {
+              "owner": "own",
+              "enumerable": false,
+              "configurable": true,
+              "writable": null,
+              "getter": true,
+              "setter": true
+            },
+            "cause": null,
+            "errors": null,
+            "issues": null
+          }
+        }
+      }
+    },
+    "cleanup": {
+      "synchronousThrow": false,
+      "returnedPromise": true,
+      "publicRejection": null,
+      "contained": true,
+      "originalIdentity": true,
+      "causeIdentity": true,
+      "error": {
+        "name": "Error",
+        "message": "cleanup rejection",
+        "constructorName": "Error",
+        "prototypeIsConstructorPrototype": true,
+        "instanceof": {
+          "error": true,
+          "typeError": false,
+          "aggregateError": false,
+          "validationError": false
+        },
+        "ownKeys": [
+          "stack",
+          "message",
+          "cause"
+        ],
+        "enumerableKeys": [],
+        "descriptors": {
+          "name": {
+            "owner": "prototype:1",
+            "enumerable": false,
+            "configurable": true,
+            "writable": true,
+            "getter": false,
+            "setter": false
+          },
+          "message": {
+            "owner": "own",
+            "enumerable": false,
+            "configurable": true,
+            "writable": true,
+            "getter": false,
+            "setter": false
+          },
+          "stack": {
+            "owner": "own",
+            "enumerable": false,
+            "configurable": true,
+            "writable": null,
+            "getter": true,
+            "setter": true
+          },
+          "cause": {
+            "owner": "own",
+            "enumerable": false,
+            "configurable": true,
+            "writable": true,
+            "getter": false,
+            "setter": false
+          },
+          "errors": null,
+          "issues": null
+        }
+      },
+      "count": 1,
+      "terminal": {
+        "uid": null,
+        "state": 4,
+        "registrySize": 0
+      }
+    }
+  }
+}

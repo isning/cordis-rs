@@ -1,0 +1,6 @@
+{
+  "name": "@cordis-rs/t074-mock-model",
+  "private": true,
+  "type": "module",
+  "main": "index.js"
+}
