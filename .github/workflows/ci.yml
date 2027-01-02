@@ -16,8 +16,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  CORDIS_CROSS_HOST_FEATURES: "cordis-core/internal-api,cordis-core/experimental-foreign,cordis-permissions-contract/fs,cordis-bundle/http-fetch,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim"
-  CORDIS_HOST_FEATURES: "cordis-core/internal-api,cordis-core/experimental-foreign,cordis-permissions-contract/fs,cordis-bundle/http-fetch,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim"
+  CORDIS_CROSS_HOST_FEATURES: "cordis-core/internal-api,cordis-core/experimental-foreign,cordis-permissions-contract/fs,cordis-bundle/http-fetch,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim,cordis-loader/polyglot-routing"
+  CORDIS_HOST_FEATURES: "cordis-core/internal-api,cordis-core/experimental-foreign,cordis-permissions-contract/fs,cordis-bundle/http-fetch,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim,cordis-loader/polyglot-routing"
 
 jobs:
   msrv:

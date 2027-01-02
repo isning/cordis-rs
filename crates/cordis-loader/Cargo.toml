@@ -1,0 +1,73 @@
+[package]
+name = "cordis-loader"
+description = "Immutable declarative loading plans and typed resolution for Cordis v3"
+keywords = ["cordis", "plugin", "loader", "config"]
+categories = ["config", "rust-patterns"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[features]
+default = []
+internal-api = ["dep:futures", "dep:parking_lot", "dep:tokio"]
+package-catalog = ["internal-api", "dep:cordis-package", "dep:sha2"]
+backend-api = ["polyglot-routing"]
+polyglot-routing = [
+    "package-catalog",
+    "dep:cordis-bundle",
+    "dep:cordis-foreign",
+    "dep:cordis-permissions",
+    "dep:cordis-permissions-contract",
+    "dep:parking_lot",
+    "dep:sha2",
+    "dep:tempfile",
+    "dep:tokio",
+    "dep:toml",
+    "cordis-core/experimental-foreign",
+    "cordis-permissions-contract/fs",
+]
+
+[dependencies]
+cordis-bundle = { workspace = true, optional = true }
+cordis-core = { workspace = true, features = ["internal-api"] }
+cordis-foreign = { workspace = true, optional = true }
+cordis-package = { workspace = true, optional = true }
+cordis-permissions = { workspace = true, optional = true }
+cordis-permissions-contract = { workspace = true, features = ["serde"], optional = true }
+futures = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["sync", "time"], optional = true }
+toml = { version = "1.2.1", optional = true }
+# serde/serde_json stay in the loader and never enter core (ADR 0036).
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+ciborium = { workspace = true }
+parking_lot = { workspace = true }
+tokio = { workspace = true }
+trybuild = { workspace = true }
+
+[[test]]
+name = "loader_polyglot_suite"
+path = "tests/loader_polyglot_suite/main.rs"
+required-features = ["polyglot-routing"]
+
+[[test]]
+name = "loader_catalog_suite"
+path = "tests/loader_catalog_suite/main.rs"
+required-features = ["package-catalog"]
+
+[[test]]
+name = "compile_fail_ui"
+path = "tests/compile_fail_ui.rs"
+required-features = ["polyglot-routing"]

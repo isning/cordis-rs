@@ -1,0 +1,21 @@
+[package]
+name = "cordis-wit-bindings"
+description = "Precompiled Wasmtime WIT bindings for cordis:plugin@0.4.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cordis-plugin-abi.workspace = true
+wasmtime.workspace = true
+
+[lints.rust]
+missing_docs = "allow"
+
+[lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "deny"

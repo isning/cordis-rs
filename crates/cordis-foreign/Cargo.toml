@@ -1,0 +1,29 @@
+[package]
+name = "cordis-foreign"
+description = "Foreign execution boundaries, portable dual-lane codecs, and capability bridges for Cordis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ciborium = { workspace = true }
+cordis-core = { workspace = true, features = ["experimental-foreign"] }
+cordis-permissions = { workspace = true }
+cordis-permissions-contract = { workspace = true, features = ["serde", "fs"] }
+cordis-plugin-abi = { workspace = true, features = ["core-bridge"] }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+stabby = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+
+[lints.clippy]
+result_large_err = "allow"
