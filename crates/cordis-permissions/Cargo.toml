@@ -1,0 +1,22 @@
+[package]
+name = "cordis-permissions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fail-closed runtime permission engine, SSRF/path guards, and host-owned policy interner for Cordis plugins"
+
+[dependencies]
+cordis-permissions-contract = { workspace = true, features = ["serde", "fs"] }
+parking_lot.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
