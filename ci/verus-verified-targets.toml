@@ -1,0 +1,112 @@
+# Normative ledger of formally verified pure-core functions proved panic-free with
+# biconditional (`<==>`, iff) postconditions under `#[cfg(verus)]` and paired
+# with a 10-15 row production `rustc` Table-Driven spec-anchor table.
+#
+# Guarded by `ci/guard-protected-paths.sh` and validated by `ci/verus-gate.sh`:
+# - Zero `vstd` dependencies are permitted in any production `Cargo.toml`.
+# - An entry may be added only in the same diff that passes `ci/verus-gate.sh`
+#   (confirming `<==>` in `ensures`, zero unverified `#[verifier::external_body]`
+#   self-assumptions, a non-empty spec-anchor table, and a clean `verus` run).
+# - Verified symbols listed here are exempt from white-box `llvm-cov --branch`
+#   branch hunting (`ci/coverage-gate.sh`) and `cargo-mutants` (`ci/mutants-gate.sh`).
+
+schema_version = 1
+
+[[targets]]
+crate = "cordis-core"
+source_file = "crates/cordis-core/src/service/portable_contract.rs"
+symbol = "cordis_core::service::validate_value_packet_step"
+spec_anchor_test_file = "crates/cordis-core/src/service/portable_contract.rs"
+spec_anchor_table = "VALUE_PACKET_STEP_SPEC_ANCHOR_CASES"
+min_anchor_rows = 12
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-core/src/service/portable_contract.rs"]
+
+[[targets]]
+crate = "cordis-core"
+source_file = "crates/cordis-core/src/service/portable_contract.rs"
+symbol = "cordis_core::service::wait_graph_policy_admits_edge"
+spec_anchor_test_file = "crates/cordis-core/src/service/portable_contract.rs"
+spec_anchor_table = "WAIT_GRAPH_POLICY_SPEC_ANCHOR_CASES"
+min_anchor_rows = 12
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-core/src/service/portable_contract.rs"]
+
+[[targets]]
+crate = "cordis-core"
+source_file = "crates/cordis-core/src/capability/stream.rs"
+symbol = "cordis_core::capability::stream::step_stream_credit_conservation"
+spec_anchor_test_file = "crates/cordis-core/src/capability/invariant_tests.rs"
+spec_anchor_table = "STREAM_CREDIT_CONSERVATION_SPEC_ANCHOR_CASES"
+min_anchor_rows = 14
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-core/src/capability/stream.rs"]
+
+[[targets]]
+crate = "cordis-permissions-contract"
+source_file = "crates/cordis-permissions-contract/src/lib.rs"
+symbol = "cordis_permissions_contract::validate_plugin_id_bytes"
+spec_anchor_test_file = "crates/cordis-permissions-contract/tests/contract_validators.rs"
+spec_anchor_table = "PLUGIN_ID_SPEC_ANCHOR_CASES"
+min_anchor_rows = 12
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-permissions-contract/src/lib.rs"]
+
+[[targets]]
+crate = "cordis-permissions-contract"
+source_file = "crates/cordis-permissions-contract/src/lib.rs"
+symbol = "cordis_permissions_contract::is_non_public_ipv4_octets"
+spec_anchor_test_file = "crates/cordis-permissions-contract/tests/contract_net_and_path_confinement.rs"
+spec_anchor_table = "NON_PUBLIC_IPV4_SPEC_ANCHOR_CASES"
+min_anchor_rows = 14
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-permissions-contract/src/lib.rs"]
+
+[[targets]]
+crate = "cordis-permissions-contract"
+source_file = "crates/cordis-permissions-contract/src/lib.rs"
+symbol = "cordis_permissions_contract::confined_segments_starts_with"
+spec_anchor_test_file = "crates/cordis-permissions-contract/tests/contract_net_and_path_confinement.rs"
+spec_anchor_table = "CONFINED_SEGMENTS_SPEC_ANCHOR_CASES"
+min_anchor_rows = 10
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-permissions-contract/src/lib.rs"]
+
+[[targets]]
+crate = "cordis-permissions-contract"
+source_file = "crates/cordis-permissions-contract/src/lib.rs"
+symbol = "cordis_permissions_contract::utf16_unit_confined_ascii_eq"
+spec_anchor_test_file = "crates/cordis-permissions-contract/tests/contract_net_and_path_confinement.rs"
+spec_anchor_table = "UTF16_SURROGATE_SPEC_ANCHOR_CASES"
+min_anchor_rows = 10
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-permissions-contract/src/lib.rs"]
+
+[[targets]]
+crate = "cordis-permissions"
+source_file = "crates/cordis-permissions/src/lib.rs"
+symbol = "cordis_permissions::permission_dominates_bytes"
+spec_anchor_test_file = "crates/cordis-permissions/tests/net_and_scoped_policy.rs"
+spec_anchor_table = "PERMISSION_DOMINANCE_SPEC_ANCHOR_CASES"
+min_anchor_rows = 14
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-permissions/src/lib.rs"]
+
+[[targets]]
+crate = "cordis-permissions"
+source_file = "crates/cordis-permissions/src/lib.rs"
+symbol = "cordis_permissions::host_port_subsumes_bytes"
+spec_anchor_test_file = "crates/cordis-permissions/tests/lockfile_and_upgrade_diff.rs"
+spec_anchor_table = "HOST_PORT_SUBSUMPTION_SPEC_ANCHOR_CASES"
+min_anchor_rows = 12
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-permissions/src/lib.rs"]
+
+[[targets]]
+crate = "cordis-permissions"
+source_file = "crates/cordis-permissions/src/lib.rs"
+symbol = "cordis_permissions::upgrade_requires_reapproval_core"
+spec_anchor_test_file = "crates/cordis-permissions/tests/lockfile_and_upgrade_diff.rs"
+spec_anchor_table = "UPGRADE_REAPPROVAL_SPEC_ANCHOR_CASES"
+min_anchor_rows = 12
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-permissions/src/lib.rs"]
+
+[[targets]]
+crate = "cordis-plugin-abi"
+source_file = "crates/cordis-plugin-abi/src/bytes.rs"
+symbol = "cordis_plugin_abi::bytes::plan_bounded_writer_growth"
+spec_anchor_test_file = "crates/cordis-plugin-abi/src/bytes/tests.rs"
+spec_anchor_table = "WRITER_GROWTH_SPEC_ANCHOR_CASES"
+min_anchor_rows = 12
+verus_args = ["--edition=2024", "--crate-type=lib", "--cfg", "verus", "crates/cordis-plugin-abi/src/bytes.rs"]

@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1"
 
 permissions:
   contents: read
@@ -16,10 +18,25 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  CORDIS_CROSS_HOST_FEATURES: "cordis-core/internal-api,cordis-core/experimental-foreign,cordis-permissions-contract/fs,cordis-bundle/http-fetch,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim,cordis-loader/polyglot-routing,cordis-backend-v8/node-compat,cordis-backend-v8/test-support,cordis-dsh-host/v8"
-  CORDIS_HOST_FEATURES: "cordis-core/internal-api,cordis-core/experimental-foreign,cordis-permissions-contract/fs,cordis-bundle/http-fetch,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim,cordis-loader/polyglot-routing,cordis-backend-v8/node-compat,cordis-backend-v8/test-support,cordis-dsh-host/v8,cordis-dsh-host/bun-catalog"
+  CORDIS_CROSS_HOST_FEATURES: "cordis-core/experimental-foreign,cordis-core/internal-api,cordis-permissions-contract/fs,cordis-bundle/http-fetch,cordis-cli/http-fetch,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim,cordis-loader/polyglot-routing,cordis-backend-v8/node-compat,cordis-backend-v8/test-support,cordis-dsh-host/v8"
+  CORDIS_HOST_FEATURES: "cordis-core/experimental-foreign,cordis-core/internal-api,cordis-permissions-contract/fs,cordis-bundle/http-fetch,cordis-cli/http-fetch,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim,cordis-loader/polyglot-routing,cordis-backend-v8/node-compat,cordis-backend-v8/test-support,cordis-dsh-host/v8,cordis-dsh-host/bun-catalog"
 
 jobs:
+  policy-guard:
+    name: Policy & contract guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: ci/toolchain-contract.sh
+      - run: ci/readme-version-contract.sh
+      - run: ci/harness-vocab-scan.sh
+      - run: ci/guard-protected-paths.sh
+      - run: ci/policy-scan.sh --skip-bench
+      - run: ci/verus-gate.sh --static-only
+
   msrv:
     name: MSRV (Rust 1.97)
     runs-on: ubuntu-latest
@@ -61,7 +78,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-rust
         with:
-          components: clippy,rustfmt,rust-src
+          # trybuild golden diagnostics include spans from the Rust standard
+          # library source. Both rustc and rust-src are part of the snapshot
+          # authority; upgrades are deliberate, never floating.
+          components: rust-src
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build canonical test fixtures
         shell: bash
@@ -70,21 +90,11 @@ jobs:
           fixture_dir="$(./scripts/build-test-fixtures.sh | tail -n1)"
           echo "CORDIS_FIXTURE_DIR=${fixture_dir}" >> "$GITHUB_ENV"
       - if: runner.os == 'Linux'
-        run: cargo fmt --all --check
-      - if: runner.os == 'Linux'
-        run: cargo clippy --locked --workspace --all-targets --features "${{ env.CORDIS_HOST_FEATURES }}" -- -D warnings
-      - if: runner.os != 'Linux'
-        run: cargo clippy --locked --workspace --all-targets --features "${{ env.CORDIS_CROSS_HOST_FEATURES }}" -- -D warnings
-      - if: runner.os == 'Linux'
         run: cargo test --locked --workspace --features "${{ env.CORDIS_HOST_FEATURES }}"
       - if: runner.os != 'Linux'
         run: cargo test --locked --workspace --features "${{ env.CORDIS_CROSS_HOST_FEATURES }}"
       - if: runner.os == 'Linux'
         run: cargo bench --locked -p cordis-core --benches --no-run
-      - if: runner.os == 'Linux'
-        run: cargo doc --locked --workspace --no-deps
-        env:
-          RUSTDOCFLAGS: -D warnings
 
   wasm32-boundary:
     name: "Feature isolation & wasm32 boundary"
@@ -97,8 +107,21 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: rustup target add wasm32-unknown-unknown --toolchain "$RUSTUP_TOOLCHAIN"
-      - run: cargo clippy --locked --target wasm32-unknown-unknown -p cordis-core -p cordis-timer -p cordis-permissions-contract -p cordis-plugin-abi -p cordis-plugin-sdk -- -D warnings
-      - run: cargo test --locked --no-default-features -p cordis-permissions-contract -p cordis-plugin-abi -p cordis-plugin-sdk --lib
+      - run: ci/internal-api-contract.sh
+      - run: >-
+          cargo clippy --locked --target wasm32-unknown-unknown
+          -p cordis-core
+          -p cordis-timer
+          -p cordis-permissions-contract
+          -p cordis-plugin-abi
+          -p cordis-plugin-sdk
+          -- -D warnings
+      - run: >-
+          cargo test --locked --no-default-features
+          -p cordis-permissions-contract
+          -p cordis-plugin-abi
+          -p cordis-plugin-sdk
+          --lib
 
   bun-and-loom:
     name: "Embedded Bun & Loom concurrency"
@@ -112,3 +135,136 @@ jobs:
       - run: cargo test --locked -p cordis-backend-bun
       - run: cargo test --locked --release -p cordis-core --features loom-tests --test loom_era
       - run: cargo test --locked --release -p cordis-core --features loom-tests --test loom_inertia
+
+  sanitizers-and-mutants:
+    name: "Miri, ASan-FFI, Verus & mutation testing"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: rust-src
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: nightly
+          components: miri,rust-src
+      - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2
+        with:
+          tool: cargo-mutants
+          fallback: none
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run Miri pure-Rust unsafe gate
+        run: MIRI_TOOLCHAIN=nightly ci/miri-gate.sh
+      - name: Run ASan-FFI native C11/C++17 & cdylib gate
+        run: ASAN_TOOLCHAIN=nightly ci/asan-ffi-gate.sh
+      - name: Verify formal specification contracts & differential cargo-mutants
+        env:
+          RUSTUP_TOOLCHAIN: "1.98.1"
+        run: |
+          if command -v verus >/dev/null 2>&1; then
+            ci/verus-gate.sh
+          else
+            ci/verus-gate.sh --static-only
+          fi
+          ci/mutants-gate.sh
+
+  coverage:
+    name: Workspace branch & diff coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: rust-src,llvm-tools-preview
+      - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2
+        with:
+          tool: cargo-llvm-cov@0.9.1
+          fallback: none
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build canonical test fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture_dir="$(./scripts/build-test-fixtures.sh | tail -n1)"
+          echo "CORDIS_FIXTURE_DIR=${fixture_dir}" >> "$GITHUB_ENV"
+      - name: Collect merged host + Bun branch LCOV and verify floors
+        run: |
+          mkdir -p target/llvm-cov
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --no-report --locked --workspace --features "${{ env.CORDIS_HOST_FEATURES }}"
+          cargo llvm-cov report --branch --lcov --output-path target/llvm-cov/host.lcov
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --no-report --locked -p cordis-dsh-host --no-default-features --features "bun-catalog"
+          cargo llvm-cov --no-report --locked -p cordis-backend-bun
+          cargo llvm-cov report --branch --lcov --output-path target/llvm-cov/bun.lcov
+          ci/coverage-gate.sh --lcov target/llvm-cov/host.lcov --lcov target/llvm-cov/bun.lcov
+
+  latest:
+    name: Latest stable compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # This lane detects language/compiler compatibility without comparing
+      # compiler-rendered trybuild stderr against canonical golden snapshots.
+      - run: cargo check --locked --workspace --all-targets
+
+  quality:
+    name: Formatting, Clippy, docs, policy & vocabulary
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: clippy,rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: ci/toolchain-contract.sh
+      - run: ci/readme-version-contract.sh
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets --features "${{ env.CORDIS_HOST_FEATURES }}" -- -D warnings
+      - run: cargo check --locked -p cordis-dsh-host --no-default-features --features bun-catalog --all-targets
+      - run: ci/harness-vocab-scan.sh
+      - run: ci/guard-protected-paths.sh
+      - run: ci/policy-scan.sh
+      - run: cargo doc --locked --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  examples:
+    name: Run examples
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --locked --workspace
+      - run: timeout --kill-after=5s 120 cargo run --locked -p hello_plugin
+      - run: timeout --kill-after=5s 120 cargo run --locked -p gateway
+      - run: timeout --kill-after=5s 120 cargo run --locked -p worker_daemon
+      - run: timeout --kill-after=5s 120 cargo run --locked -p scopes_tenants
+      - run: timeout --kill-after=5s 120 cargo run --locked -p logging_exporters
+      - run: timeout --kill-after=5s 120 cargo run --locked -p chat_capstone
+
+  package:
+    name: Package release crates
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: ci/package-release-crates.sh

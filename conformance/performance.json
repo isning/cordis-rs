@@ -3,12 +3,10 @@
   "semanticGate": false,
   "measurements": [
     {
-      "ticket": "T116",
-      "issue": 227,
-      "releaseAcceptance": "pending-T114",
-      "scope": "linux-v8-prototype",
-      "command": "scripts/benchmark-t116.sh",
-      "rawEvidence": "target/production/T116/<run>/probe.log",
+      "id": "v8-actor-runtime",
+      "scope": "linux-v8-backend",
+      "command": "scripts/benchmark-runtime.sh",
+      "rawEvidence": "target/benchmarks/v8-runtime/<run>/probe.log",
       "contract": "docs/performance-benchmarking.md"
     }
   ],

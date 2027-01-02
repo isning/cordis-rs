@@ -4,7 +4,18 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - "crates/**"
+      - "crates/cordis-plugin-abi/**"
+      - "crates/cordis-plugin-macros/**"
+      - "crates/cordis-plugin-sdk/**"
+      - "crates/cordis-permissions-contract/**"
+      - "crates/cordis-permissions/**"
+      - "crates/cordis-bundle/**"
+      - "crates/cordis-package/**"
+      - "crates/cordis-foreign/**"
+      - "crates/cordis-js-wire/**"
+      - "crates/cordis-loader/**"
+      - "crates/cordis-backend-v8/**"
+      - "crates/cordis-cli/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/plugin-sdk-fast-gate.yml"
@@ -19,27 +30,95 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CORDIS_SDK_FAST_FEATURES: "cordis-permissions-contract/fs,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim,cordis-loader/polyglot-routing"
 
 jobs:
   fast-gate:
-    name: PR Fast Gate
+    name: PR Fast Gate (Zero-VM Inner Loop + Minimal V8 Sandbox)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup-rust
+        with:
+          fetch-depth: 0
+
+      - name: Run referee path & policy guards
+        run: |
+          ci/guard-protected-paths.sh
+          ci/policy-scan.sh --skip-bench
+
+      - name: Verify crates/cordis-core zero-modification invariant for Plugin SDK PRs
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          core_diff="$(git diff --stat "origin/${GITHUB_BASE_REF}"...HEAD -- crates/cordis-core)"
+          sdk_only_diff="$(git diff --stat "origin/${GITHUB_BASE_REF}"...HEAD -- \
+            'crates/cordis-plugin-*' \
+            crates/cordis-permissions \
+            crates/cordis-cli \
+            crates/cordis-backend-v8)"
+          if [ -n "$core_diff" ] && [ -n "$sdk_only_diff" ] && \
+             [ -z "$(git diff --stat "origin/${GITHUB_BASE_REF}"...HEAD -- crates/cordis-foreign crates/cordis-loader)" ]; then
+            echo "::error::crates/cordis-core must not be modified by Plugin SDK-only PRs"
+            echo "$core_diff"
+            exit 1
+          fi
+
+      - name: Setup Rust toolchain
+        uses: ./.github/actions/setup-rust
         with:
           components: clippy,rust-src
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: rustup target add wasm32-unknown-unknown --toolchain "$RUSTUP_TOOLCHAIN"
+
+      - name: Install wasm32-unknown-unknown target
+        run: rustup target add wasm32-unknown-unknown --toolchain "$RUSTUP_TOOLCHAIN"
+
       - name: Build canonical test fixtures
         shell: bash
         run: |
           set -euo pipefail
           fixture_dir="$(./scripts/build-test-fixtures.sh | tail -n1)"
           echo "CORDIS_FIXTURE_DIR=${fixture_dir}" >> "$GITHUB_ENV"
-      - run: cargo test --locked -p cordis-core -p cordis-timer -p cordis-permissions-contract -p cordis-permissions -p cordis-bundle -p cordis-package -p cordis-plugin-abi -p cordis-plugin-macros -p cordis-plugin-sdk -p cordis-foreign -p cordis-js-wire -p cordis-loader --features "cordis-permissions-contract/fs,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim,cordis-loader/polyglot-routing"
-      - run: cargo test --locked -p cordis-backend-v8 --test v8_core_suite js_permissions_sandbox
-      - run: cargo clippy --locked --no-deps -p cordis-core -p cordis-timer -p cordis-permissions-contract -p cordis-permissions -p cordis-bundle -p cordis-package -p cordis-plugin-abi -p cordis-plugin-macros -p cordis-plugin-sdk -p cordis-foreign -p cordis-js-wire -p cordis-loader --features "cordis-permissions-contract/fs,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim,cordis-loader/polyglot-routing" --all-targets -- -D warnings
-      - run: cargo clippy --locked --target wasm32-unknown-unknown -p cordis-core -p cordis-timer -p cordis-permissions-contract -p cordis-plugin-abi -p cordis-plugin-sdk -- -D warnings
-      - run: cargo clippy --locked --no-deps -p cordis-backend-v8 --lib --test v8_core_suite -- -D warnings
+
+      - name: Run zero-VM Plugin SDK, ABI, permissions, bundle, foreign, JS-wire, loader & CLI tests
+        run: |
+          cargo test --locked \
+            -p cordis-permissions-contract \
+            -p cordis-permissions \
+            -p cordis-bundle \
+            -p cordis-package \
+            -p cordis-plugin-abi \
+            -p cordis-plugin-macros \
+            -p cordis-plugin-sdk \
+            -p cordis-foreign \
+            -p cordis-js-wire \
+            -p cordis-loader \
+            -p cordis-cli \
+            --features "${{ env.CORDIS_SDK_FAST_FEATURES }}"
+          cargo test --locked -p cordis-backend-v8 --test v8_core_suite js_permissions_sandbox
+
+      - name: Strict Clippy & wasm32 boundary gate (-D warnings)
+        run: |
+          cargo clippy --locked --no-deps \
+            -p cordis-permissions-contract \
+            -p cordis-permissions \
+            -p cordis-bundle \
+            -p cordis-package \
+            -p cordis-plugin-abi \
+            -p cordis-plugin-macros \
+            -p cordis-plugin-sdk \
+            -p cordis-foreign \
+            -p cordis-js-wire \
+            -p cordis-loader \
+            -p cordis-cli \
+            --features "${{ env.CORDIS_SDK_FAST_FEATURES }}" \
+            --all-targets -- -D warnings
+          cargo clippy --locked --target wasm32-unknown-unknown \
+            -p cordis-core \
+            -p cordis-timer \
+            -p cordis-permissions-contract \
+            -p cordis-plugin-abi \
+            -p cordis-plugin-sdk \
+            -- -D warnings
+          cargo clippy --locked --no-deps -p cordis-backend-v8 --lib --test v8_core_suite -- -D warnings

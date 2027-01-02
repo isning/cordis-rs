@@ -28,4 +28,4 @@ export async function assertAuditedCases(root, semantic) {
   return auditedCasesSha256
 }
 
-const auditedCasesSha256 = 'bdb1bc4968a1720e25c4acb7fd69f95fc9d01004215f587daeeacee103db4c74'
+const auditedCasesSha256 = '2ea712f17194c96a7dbc527d14896384344c1e8c64f72b925b37a8bb24730026'

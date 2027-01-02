@@ -15,10 +15,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  CORDIS_HOST_FEATURES: "cordis-permissions-contract/fs,cordis-bundle/http-fetch,cordis-cli/http-fetch,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim,cordis-loader/polyglot-routing,cordis-backend-v8/node-compat,cordis-backend-v8/test-support,cordis-dsh-host/v8,cordis-dsh-host/bun-catalog"
 
 jobs:
   deeper-loom:
-    name: Deeper Inertia Loom
+    name: Deeper Inertia Loom (PREEMPTION_BOUND=4)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -51,42 +52,66 @@ jobs:
           retention-days: 14
 
   coverage:
-    name: Coverage-assisted gap discovery
+    name: Full-workspace unified branch coverage & 172-module ratchet
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: ./.github/actions/setup-rust
         with:
           # trybuild golden diagnostics include spans from the Rust standard
           # library source, so coverage must use the same snapshot authority
           # as the canonical test lane.
-          components: rust-src
+          components: rust-src,llvm-tools-preview
       - uses: taiki-e/install-action@1e29709c0ec63babbe8f266397a465f29a825f91 # v2
         with:
           tool: cargo-llvm-cov@0.9.1
           fallback: none
-      - name: Collect core coverage artifacts
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Build canonical test fixtures
         shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
+          fixture_dir="$(./scripts/build-test-fixtures.sh | tail -n1)"
+          echo "CORDIS_FIXTURE_DIR=${fixture_dir}" >> "$GITHUB_ENV"
+      - name: Collect unified host + Bun branch coverage & enforce floors
+        shell: bash
+        run: |
+          set -euo pipefail
           mkdir -p target/correctness-assurance
-          cargo llvm-cov --locked -p cordis-core --lib --tests \
-            --json --output-path target/correctness-assurance/coverage.json \
-            2>&1 | tee target/correctness-assurance/coverage-run.log
-          cargo llvm-cov report --summary-only \
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --no-report --locked --workspace \
+            --features "${{ env.CORDIS_HOST_FEATURES }}" \
+            2>&1 | tee target/correctness-assurance/coverage-host.log
+          cargo llvm-cov report --branch --lcov \
+            --output-path target/correctness-assurance/host.lcov
+          cargo llvm-cov report --branch --show-missing-lines --summary-only \
             | tee target/correctness-assurance/coverage-summary.txt
-          cargo llvm-cov report --html \
+          cargo llvm-cov report --branch --html \
             --output-dir target/correctness-assurance/html
-          echo "Coverage is discovery information only; this workflow has no percentage gate."
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --no-report --locked -p cordis-dsh-host \
+            --no-default-features --features "bun-catalog" \
+            2>&1 | tee target/correctness-assurance/coverage-bun.log
+          cargo llvm-cov --no-report --locked -p cordis-backend-bun \
+            2>&1 | tee -a target/correctness-assurance/coverage-bun.log
+          cargo llvm-cov report --branch --lcov \
+            --output-path target/correctness-assurance/bun.lcov
+          ci/coverage-gate.sh \
+            --lcov target/correctness-assurance/host.lcov \
+            --lcov target/correctness-assurance/bun.lcov
       - name: Preserve coverage artifacts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: core-coverage
+          name: workspace-branch-coverage
           path: |
-            target/correctness-assurance/coverage-run.log
-            target/correctness-assurance/coverage.json
+            target/correctness-assurance/coverage-host.log
+            target/correctness-assurance/coverage-bun.log
+            target/correctness-assurance/host.lcov
+            target/correctness-assurance/bun.lcov
             target/correctness-assurance/coverage-summary.txt
             target/correctness-assurance/html
           if-no-files-found: error

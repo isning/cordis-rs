@@ -1,18 +1,19 @@
-import { assertD07Mapping, verifyD07Cases } from './verify-d07-conformance.mjs'
-import { d13LibraryArtifacts, d13Owner, d13Scope, validateD13Receipt } from './d13-conformance-evidence.mjs'
-import { verifyP5Cases } from './p5-conformance-evidence.mjs'
-import { verifyD14 as runD14 } from './verify-d14-conformance.mjs'
+import { fileURLToPath } from 'node:url'
+import { assertD07Mapping, verifyD07Cases } from './verify-mixed-plan-conformance.mjs'
+import { d13LibraryArtifacts, d13Owner, d13Scope, validateD13Receipt } from './native-distribution-evidence.mjs'
+import { verifyP5Cases } from './fault-conformance-evidence.mjs'
+import { verifyD14 as runD14 } from './verify-build-conformance.mjs'
 import { verifyExactCases } from './exact-conformance-evidence.mjs'
 import { assertEvidenceTree } from './conformance-authority.mjs'
 import { execFileSync } from 'node:child_process'
-import { canonicalCompiler, p4Owner, p4Path, p4Platform, p4Scopes, validateP4Receipt } from './p4-conformance-evidence.mjs'
+import { canonicalCompiler, p4Owner, p4Path, p4Platform, p4Scopes, validateP4Receipt } from './interop-conformance-evidence.mjs'
 import { createHash } from 'node:crypto'
 import { readFile, realpath, writeFile } from 'node:fs/promises'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 
 const mode = process.argv[2] ?? 'structure'
 if (!['structure', 'release'].includes(mode)) throw new Error('usage: node scripts/validate-conformance.mjs [structure|release]')
-const root = resolve(import.meta.dirname, '..')
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const read = async (path) => JSON.parse(await readFile(resolve(root, path), 'utf8'))
 const sha256 = async (path) => createHash('sha256').update(await readFile(resolve(root, path))).digest('hex')
 const options = process.argv.slice(3)
@@ -44,7 +45,7 @@ const expectedAuthorityPaths = [
   'conformance/requirements.json', 'conformance/profiles.json', 'conformance/platforms.json',
   'conformance/exclusions.json', 'conformance/owner-tests.json', 'conformance/negative-cases.json',
   'conformance/performance.json', 'conformance/semantic-cases.json',
-  'crates/cordis-js-exact-prototype/artifacts/exact-conformance-matrix.json',
+  'crates/cordis-backend-v8/artifacts/exact-conformance-matrix.json',
 ]
 const authorityDigests = new Map()
 const [matrix, requirements, profiles, platforms, exclusions, owners, negative, performance, semantic, exact] =
@@ -177,12 +178,12 @@ if (mode === 'release') {
     }
     const { env } = await canonicalCompiler(root)
     for (const stage of ['source', 'exact']) {
-      execFileSync('bash', ['crates/cordis-js-exact-prototype/verify.sh', stage], {
+      execFileSync('bash', ['crates/cordis-backend-v8/verify.sh', stage], {
         cwd: root, stdio: 'inherit', env: { ...env, R5_ROOT: evidenceRoot },
       })
     }
     assertEvidenceTree(root, sourceTree)
-    const fresh = await read('target/cordis-js-exact-prototype/verify/exact-conformance-matrix.json')
+    const fresh = await read('target/cordis-backend-v8/verify/exact-conformance-matrix.json')
     const applicable = matrixRows.filter(({ applicability }) => applicability === 'applicable')
     const freshIds = fresh.rows.filter(({ profile }) => profile.included).map(({ id }) => id).sort()
     if (JSON.stringify(freshIds) !== JSON.stringify(applicable.map(({ sourceRowId }) => sourceRowId).sort())) {
@@ -192,7 +193,7 @@ if (mode === 'release') {
     verified.add('requirement/D08/js')
     record([...applicable.map(row => row.id), 'requirement/D08/js'],
       ['exact-evidence-receipt.json', 'exact-conformance-matrix.json']
-        .map(file => join('target/cordis-js-exact-prototype/verify', file)))
+        .map(file => join('target/cordis-backend-v8/verify', file)))
   }
   if (suites.length) {
     for (const caseId of await verifyExactCases(root, semantic, suites, record)) verified.add(caseId)
@@ -207,7 +208,7 @@ if (mode === 'release') {
     for (const caseId of await verifyD07Cases(root, semantic, record)) verified.add(caseId)
   }
   if (flags.has('--verify-d13')) {
-    const receipt = execFileSync(process.execPath, ['scripts/verify-d13-conformance.mjs'], {
+    const receipt = execFileSync(process.execPath, ['scripts/verify-native-distribution.mjs'], {
       cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'],
     }).trim()
     const id = await validateD13Receipt(root, receipt)

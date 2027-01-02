@@ -124,13 +124,13 @@ proof that Cordis is production ready. Future changes should compare against a f
 saved baseline on the same reference machine; this table records the first scale and
 noise profile so later benchmark redesigns can also explain discontinuities.
 
-## T116 V8 prototype evidence
+## V8 actor runtime benchmark
 
 Release acceptance is pending T114. The benchmark exercises the local V8 actor
 prototype on Linux. Select Rust 1.98.1 and run:
 
 ```sh
-scripts/benchmark-t116.sh target/production/T116/local-run 10
+scripts/benchmark-runtime.sh target/benchmarks/v8-runtime/local-run 10
 ```
 
 Use a clean checkout and a fresh output directory per run. The command builds

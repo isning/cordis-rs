@@ -10,7 +10,7 @@
     {
       "id": "conformance:profiles.json",
       "path": "conformance/profiles.json",
-      "sha256": "613856f48f77de73e9371b68072ba52fe35afd48461df4050bbf2210eb99ed76"
+      "sha256": "14ae16ce0a0780641362e119586eba2bf4edc12470fcf4cfb9a7fe0b995aa0e5"
     },
     {
       "id": "conformance:platforms.json",
@@ -25,26 +25,26 @@
     {
       "id": "conformance:owner-tests.json",
       "path": "conformance/owner-tests.json",
-      "sha256": "e294fa083816622ade2b8d97f7532d2613b3194c87500e7114a6bc7110b7d995"
+      "sha256": "b0e67ff9f986bbee6b44b58cf7a2d606f6742c27794863dd76c509e920bd729a"
     },
     {
       "id": "conformance:negative-cases.json",
       "path": "conformance/negative-cases.json",
-      "sha256": "c8b5e4f6635ed1f242df121d514abfb295ebffb64474260a646261bb47aae87d"
+      "sha256": "6362d65a94a242ed8db9bfffe6a9b25b008021cd2d217a86f0430b58f1330ca4"
     },
     {
       "id": "conformance:performance.json",
       "path": "conformance/performance.json",
-      "sha256": "2634ca5c13b0d143682d01603c1c926fcc45697055ce5c7d169fc4061a9c6f4b"
+      "sha256": "3bacc1ceb8d395c9b35212bfb545c1a24a40e09de38529814e2620d0bd5178fe"
     },
     {
       "id": "conformance:semantic-cases.json",
       "path": "conformance/semantic-cases.json",
-      "sha256": "bdb1bc4968a1720e25c4acb7fd69f95fc9d01004215f587daeeacee103db4c74"
+      "sha256": "2ea712f17194c96a7dbc527d14896384344c1e8c64f72b925b37a8bb24730026"
     },
     {
-      "id": "crates:cordis-js-exact-prototype:artifacts:exact-conformance-matrix.json",
-      "path": "crates/cordis-js-exact-prototype/artifacts/exact-conformance-matrix.json",
+      "id": "crates:cordis-backend-v8:artifacts:exact-conformance-matrix.json",
+      "path": "crates/cordis-backend-v8/artifacts/exact-conformance-matrix.json",
       "sha256": "9de12e0228fd83b3f38156dadce9da66426f9526426a4611cded9cba7eb9f83f"
     }
   ],
@@ -52,7 +52,7 @@
     "js-minimal-exact",
     "js-node",
     "js-web",
-    "js-dsh-web-t059",
+    "js-dsh-web",
     "quickjs-experimental",
     "wasm-trusted",
     "native-rust"
@@ -4795,7 +4795,7 @@
       "ownerId": "wasm-stage",
       "evidenceKind": "portable-contract",
       "targetTestIds": [
-        "rust_component_uses_real_fiber_barrier_fresh_stores_and_lifo_cleanup"
+        "wasm_component_lifecycle_services_and_events_cbor_and_json"
       ],
       "expectedTrace": "Component participates in one Core-owned lifecycle",
       "terminalAssertion": "Store and Fiber resources zero",
@@ -4811,7 +4811,7 @@
       "ownerId": "native-contract",
       "evidenceKind": "rust-contract",
       "targetTestIds": [
-        "t105_provider_drift_rejects_old_settlement"
+        "provider_drift_rejects_old_settlement"
       ],
       "expectedTrace": "semantic endpoint without private topology",
       "terminalAssertion": "callback occurrence joins provider generation",
@@ -4843,7 +4843,7 @@
       "ownerId": "wasm-stage",
       "evidenceKind": "portable-contract",
       "targetTestIds": [
-        "one_catalog_load_plan_owns_all_nine_generated_capability_cells"
+        "unmodified_plugin_exposes_static_stabby_and_wasm_component_backends"
       ],
       "expectedTrace": "generated semantic capabilities only",
       "terminalAssertion": "all generated capability resources retired",
@@ -4891,7 +4891,7 @@
       "ownerId": "wasm-stage",
       "evidenceKind": "portable-contract",
       "targetTestIds": [
-        "cancelled_activation_reclaims_its_store_and_does_not_poison_peer"
+        "core_wasm_concurrent_close_at_mid_call_barrier_takes_slot_with_zero_late_publication"
       ],
       "expectedTrace": "cancellation converges through Fiber lifecycle",
       "terminalAssertion": "target Store zero; peer healthy",
@@ -4939,7 +4939,7 @@
       "ownerId": "wasm-stage",
       "evidenceKind": "portable-contract",
       "targetTestIds": [
-        "all_nine_cells_share_one_catalog_plan_runtime_and_semantic_assertion_set"
+        "unified_plan_routes_all_artifact_lanes_and_drains_cleanly"
       ],
       "expectedTrace": "portable Service permutations use one ServiceStore",
       "terminalAssertion": "all provider occurrences withdrawn",
@@ -4987,7 +4987,7 @@
       "ownerId": "wasm-stage",
       "evidenceKind": "portable-contract",
       "targetTestIds": [
-        "two_stores_share_one_executor_without_blocking_each_other"
+        "wasm_guest_activation_preserves_pending_convergence_events_and_service_realms"
       ],
       "expectedTrace": "Wasm calls retained authority before using the replacement generation",
       "terminalAssertion": "retired generation authority rejected; replacement succeeds",
@@ -5035,7 +5035,7 @@
       "ownerId": "wasm-stage",
       "evidenceKind": "portable-contract",
       "targetTestIds": [
-        "actor_bridges_real_core_services_query_and_waterfall"
+        "wasm_component_lifecycle_services_and_events_cbor_and_json"
       ],
       "expectedTrace": "Component dispatch enters authoritative EventStore",
       "terminalAssertion": "listeners and Store retired",
@@ -5083,7 +5083,7 @@
       "ownerId": "wasm-stage",
       "evidenceKind": "portable-contract",
       "targetTestIds": [
-        "rust_component_uses_real_fiber_barrier_fresh_stores_and_lifo_cleanup"
+        "wasm_component_enforces_capability_grants_and_drops_store"
       ],
       "expectedTrace": "Component cleanup uses generation Effect journal",
       "terminalAssertion": "LIFO cleanup and zero ledger",
@@ -5109,7 +5109,7 @@
     {
       "id": "requirement/D07/js",
       "requirementId": "D07",
-      "profileId": "js-dsh-web-t059",
+      "profileId": "js-dsh-web",
       "platformId": "linux-x86_64-canonical",
       "applicability": "applicable",
       "ownerId": "mixed-package-plan",
@@ -5163,7 +5163,7 @@
       "ownerId": "wasm-stage",
       "evidenceKind": "portable-contract",
       "targetTestIds": [
-        "rust_component_uses_real_fiber_barrier_fresh_stores_and_lifo_cleanup"
+        "wasm_component_enforces_capability_grants_and_drops_store"
       ],
       "expectedTrace": "fresh Store and instance per generation",
       "terminalAssertion": "old Store zero before replacement completes",
@@ -5179,7 +5179,7 @@
       "ownerId": "wasm-stage",
       "evidenceKind": "portable-contract",
       "targetTestIds": [
-        "trusted_wasi_imports_prepare_without_a_cordis_authorization_layer"
+        "confined_wasi_ctx_enforces_env_allowlist_and_socket_deny"
       ],
       "expectedTrace": "trusted host passthrough without Cordis policy",
       "terminalAssertion": "generation ownership still enforced",
@@ -5227,7 +5227,7 @@
       "ownerId": "wasm-stage",
       "evidenceKind": "portable-contract",
       "targetTestIds": [
-        "guest_error_and_trap_do_not_poison_another_component_on_the_engine"
+        "wasm_component_trap_drops_store_cleanly_with_zero_leaks"
       ],
       "expectedTrace": "natural guest error and trap diagnostics",
       "terminalAssertion": "failed Store zero; peer healthy",
@@ -5243,7 +5243,7 @@
       "ownerId": "native-distribution",
       "evidenceKind": "compile-contract",
       "targetTestIds": [
-        "native_plugin_resolves_through_a_statically_typed_factory"
+        "native_plugin_factory_and_wire_transcoder_operate_through_facade_imports"
       ],
       "expectedTrace": "four native release Rust libraries and a passing typed factory in the facade executable",
       "terminalAssertion": "facade ELF has only platform dependencies, no plugin loader references, and no dynamic exports",
@@ -5333,7 +5333,7 @@
     {
       "id": "requirement/D14/build-cache",
       "requirementId": "D14",
-      "profileId": "js-dsh-web-t059",
+      "profileId": "js-dsh-web",
       "platformId": "linux-x86_64-canonical",
       "applicability": "applicable",
       "ownerId": "d14-build",
@@ -5403,7 +5403,7 @@
       "ownerId": "wasm-stage",
       "evidenceKind": "portable-contract",
       "targetTestIds": [
-        "rust_component_uses_real_fiber_barrier_fresh_stores_and_lifo_cleanup"
+        "wasm_component_lifecycle_services_and_events_cbor_and_json"
       ],
       "expectedTrace": "real Component follows Core lifecycle",
       "terminalAssertion": "Store/instance/resources zero",
@@ -5419,7 +5419,7 @@
       "ownerId": "interop-stage",
       "evidenceKind": "portable-contract",
       "targetTestIds": [
-        "d7_load_plan_t106"
+        "unified_plan_routes_all_artifact_lanes_and_drains_cleanly"
       ],
       "expectedTrace": "native provider/consumer cells use portable contract",
       "terminalAssertion": "occurrences withdrawn and resources zero",
@@ -5435,7 +5435,7 @@
       "ownerId": "interop-stage",
       "evidenceKind": "portable-contract",
       "targetTestIds": [
-        "d7_load_plan_t106"
+        "unified_plan_routes_all_artifact_lanes_and_drains_cleanly"
       ],
       "expectedTrace": "JavaScript provider/consumer cells use generated adapter",
       "terminalAssertion": "actor and portable resources zero",
@@ -5451,7 +5451,7 @@
       "ownerId": "interop-stage",
       "evidenceKind": "portable-contract",
       "targetTestIds": [
-        "d7_load_plan_t106"
+        "unified_plan_routes_all_artifact_lanes_and_drains_cleanly"
       ],
       "expectedTrace": "Wasm provider/consumer cells use generated WIT adapter",
       "terminalAssertion": "Store and portable resources zero",

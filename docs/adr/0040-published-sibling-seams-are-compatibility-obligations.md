@@ -4,10 +4,13 @@ Status: accepted
 
 `cordis-core/internal-api` is not supported downstream API, even when Cargo
 feature unification makes its doc-hidden `cordis_core::__internal` module
-reachable. However, `cordis-timer` and `cordis-loader` are published crates that
-consume that seam through ordinary Cargo-compatible `cordis-core` requirements.
-Every core release admitted by an already-published sibling requirement must
-therefore preserve the sibling-facing seam needed by that release.
+reachable. `cordis-timer` does not enable `cordis-core/internal-api` (enforced
+by `ci/internal-api-contract.sh`). However, `cordis-loader`, `cordis-foreign`,
+and `cordis-plugin-abi` (`core-bridge`) are published crates that consume
+`cordis-core` internal or foreign-bridge seams through ordinary Cargo-compatible
+`cordis-core` requirements. Every core release admitted by an already-published
+sibling requirement must therefore preserve the sibling-facing seam needed by
+that release.
 
 We keep the seam explicitly unsupported for downstream consumers while treating
 its sibling-used signatures and semantics as a package compatibility obligation.

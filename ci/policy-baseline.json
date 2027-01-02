@@ -1,0 +1,38 @@
+{
+  "frozen_historical_targets": [
+    "crates/cordis-backend-v8/src/actor/dsh_commands_host_tests.rs",
+    "crates/cordis-backend-v8/tests/support/retirement_assertions.rs",
+    "crates/cordis-core/tests/ui-service/fail/issue26_no_raw_dependency_authority.rs",
+    "crates/cordis-core/tests/ui/fail/issue33_aggregate_error_removed.rs",
+    "crates/cordis-core/tests/ui/fail/issue33_emit_parallel_requires_clone.rs",
+    "crates/cordis-core/tests/ui/fail/issue33_emit_requires_clone.rs",
+    "crates/cordis-core/tests/ui/fail/issue33_event_error_codes_removed.rs",
+    "crates/cordis-core/tests/ui/fail/issue33_parallel_failures_opaque.rs",
+    "crates/cordis-core/tests/ui/fail/issue33_query_requires_clone.rs",
+    "crates/cordis-core/tests/ui/fail/issue33_removed_dispatch_aliases.rs",
+    "crates/cordis-core/tests/ui/fail/issue33_removed_dispatch_mode_names.rs",
+    "crates/cordis-core/tests/ui/fail/issue33_removed_scoped_aliases.rs",
+    "crates/cordis-core/tests/ui/fail/issue34_next_is_single_use.rs",
+    "crates/cordis-core/tests/ui/fail/issue34_old_waterfall_surface.rs",
+    "crates/cordis-core/tests/ui/fail/issue34_waterfall_query_requires_clone.rs",
+    "crates/cordis-core/tests/ui/pass/issue33_dispatch_bounds.rs",
+    "crates/cordis-dsh-host/src/mixed_package_plan.rs"
+  ],
+  "legacy_migration_ticket_paths": [],
+  "legacy_oversized_test_file_ceilings": {
+    "crates/cordis-cli/tests/cli_smoke.rs": 1537,
+    "crates/cordis-core/tests/loom_inertia.rs": 1107
+  },
+  "legacy_raw_tokio_test_ceilings": {
+    "crates/cordis-loader/src/managed.rs": 5,
+    "crates/cordis-plugin-sdk/tests/aligned_zero_copy.rs": 1,
+    "crates/cordis-plugin-sdk/tests/dx_and_permissions.rs": 4,
+    "crates/cordis-plugin-sdk/tests/static_events.rs": 3,
+    "crates/cordis-plugin-sdk/tests/static_lifecycle.rs": 3,
+    "crates/cordis-plugin-sdk/tests/static_services.rs": 4,
+    "crates/cordis-plugin-sdk/tests/wasm_guest_runtime.rs": 2
+  },
+  "legacy_ticket_fn_allowlist": {},
+  "max_test_file_lines": 800,
+  "schema_version": 1
+}

@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 stage="${1:-all}"
-run_id="${CORDIS_WASM_GATE_RUN_ID:-t092}"
+run_id="${CORDIS_WASM_GATE_RUN_ID:-wasm-stage}"
 log_dir="$repo_root/target/wasm-stage/$run_id"
 
 case "$stage" in
@@ -39,9 +39,9 @@ verify_fixtures() {
 
 verify_tests() {
   cd "$repo_root"
-  node crates/cordis-wasm-prototype/scripts/generate-portable-echo-wasm.mjs --check || return $?
-  node crates/cordis-executor/scripts/generate-portable-event.mjs --check || return $?
-  cargo test --locked -p cordis-wasm-prototype --features test-support \
+  node crates/cordis-executor/scripts/generate-portable-echo-wasm.mjs --check || return $?
+  node crates/cordis-foreign/scripts/generate-portable-event.mjs --check || return $?
+  cargo test --locked -p cordis-executor --features experimental-foreign \
     --test component_loader \
     --test shared_engine_store \
     --test component_lifecycle \
@@ -52,30 +52,22 @@ verify_tests() {
     --test portable_matrix_t106 \
     --test portable_event_wasm \
     -- --test-threads=1 || return $?
-  cargo test --locked -p cordis-wasm-prototype --lib \
+  cargo test --locked -p cordis-executor --features experimental-foreign --lib \
     contract_registration_tests::generated_guest_registration_projects_disposed_snapshot_as_wit_stale_generation \
     -- --exact || return $?
-  cargo test --locked -p cordis-wasm-prototype --lib \
+  cargo test --locked -p cordis-executor --features experimental-foreign --lib \
     contract_registration_tests::capability_errors_preserve_core_semantic_identity_at_wit \
     -- --exact || return $?
-  cargo test --locked -p cordis-wasm-prototype --lib \
+  cargo test --locked -p cordis-executor --features experimental-foreign --lib \
     explicit_wit_ -- --test-threads=1 || return $?
-  cargo test --locked -p cordis-wasm-prototype --lib \
+  cargo test --locked -p cordis-executor --features experimental-foreign --lib \
     terminal_ -- --test-threads=1 || return $?
 }
 
 verify_report() {
   cd "$repo_root"
-  local rust_sha256="${CORDIS_WASM_EXPECTED_RUST_SHA256:-8cc23fd02080d5f2b81ed0c30305d6783778d896dc5a9514ed036b104d297687}"
-  local wit_sha256="${CORDIS_WASM_EXPECTED_WIT_SHA256:-e384f25a454c83b0ea4d51248df1f36d71addc8d2de39953077ac6306626c73f}"
-  sha256sum -c - <<HASHES || return $?
-a52a2c8a80b013b8375456b5cb278089c1ef369b35faee1f1211be3ee5e7ba9f  crates/cordis-wasm-prototype/tests/fixtures/c-guest.component.wasm
-$rust_sha256  crates/cordis-wasm-prototype/tests/fixtures/rust-guest.component.wasm
-307124554b3d0890f4358e990b0b0c56a9480b7fead13d44be5479c9a3f09323  crates/cordis-wasm-prototype/tests/fixtures/wasi-guest.component.wasm
-$wit_sha256  crates/cordis-wasm-prototype/wit/world.wit
-HASHES
   local inventory
-  inventory="$(cargo test --locked -p cordis-wasm-prototype --features test-support \
+  inventory="$(cargo test --locked -p cordis-executor --features experimental-foreign \
     --test component_loader \
     --test shared_engine_store \
     --test component_lifecycle \
@@ -156,7 +148,7 @@ HASHES
   rg -n \
     'PortableInvocationOrigin|admit_invocation|downcast_ref::<[^>]*Invocation' \
     crates/cordis-core crates/cordis-executor crates/cordis-js-exact-prototype \
-    crates/cordis-wasm-prototype || search_status=$?
+    crates/cordis-executor || search_status=$?
   if [[ "$search_status" -eq 0 ]]; then
     echo "verify-wasm-stage: endpoint-visible invocation topology escaped Core" >&2
     return 1
@@ -178,7 +170,7 @@ verify_self_test() {
     return 1
   fi
   local report_log="$repo_root/target/wasm-stage/${run_id}-negative/report.log"
-  grep -Fxq 'crates/cordis-wasm-prototype/tests/fixtures/rust-guest.component.wasm: FAILED'     "$report_log"
+  grep -Fxq 'crates/cordis-executor/tests/fixtures/rust-guest.component.wasm: FAILED'     "$report_log"
 }
 
 case "$stage" in

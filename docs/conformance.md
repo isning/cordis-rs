@@ -22,7 +22,7 @@ the mapping and cannot satisfy the release gate. Run the P4 owner verifier on ca
 x86_64, then pass the receipt it prints to the umbrella validator:
 
 ```bash
-node scripts/verify-p4-conformance.mjs
+node scripts/verify-interop-conformance.mjs
 node scripts/validate-conformance.mjs release conformance/matrix.json P4_RECEIPT
 ```
 
@@ -68,18 +68,17 @@ controlled-filesystem, and policy-revocation requirements. Generation ownership,
 rejection, cancellation, and terminal cleanup remain mandatory. Mandatory exact cases cannot be
 waived green.
 
-Issue #108 (D15) is distinct from ticket T108 / issue #219. The latter is a later deterministic
-cleanup-failure race ticket and is not implemented by this matrix.
+Issue #108 (D15) covers conformance reporting and is distinct from deterministic cleanup-failure race handling (#219).
 
 ### Mixed native and exact JS package plan (D07)
 
-The JS case uses the Node-backed `WebT059` environment on Linux x86-64.
-The `js-dsh-web-t059` profile covers this D07 workload only.
+The JS case uses the Node-backed `WebCompat` environment on Linux x86-64.
+The `js-dsh-web` profile covers this D07 workload only.
 
 On canonical Linux x86-64 with Rust 1.98.1 and libclang 21, set
 `CORDIS_D07_DSH_ROOT` to the built, clean DSH checkout at
 `fcc0ad462172522aaf5c93a7b2e01f6b9f0b0159`. Run
-`node scripts/verify-d07-conformance.mjs` for the owner alone or append
+`node scripts/verify-mixed-plan-conformance.mjs` for the owner alone or append
 `--verify-d07` to the release validation command after the matrix path.
 
 The common Loader plan binds one statically linked native Plugin and all 200
@@ -94,7 +93,7 @@ that graph. The run emits a trace, log, and receipt under `target/conformance/`.
 
 ### Native distribution (D13)
 
-On canonical Linux x86-64, run `node scripts/verify-d13-conformance.mjs`
+On canonical Linux x86-64, run `node scripts/verify-native-distribution.mjs`
 with Rust 1.98.1 and GNU `ar`, `readelf`, and `objdump` on PATH. A per-run Cargo target records newly compiled release library
 outputs for `cordis-core`, `cordis-loader`, `cordis-rs`, and `cordis-timer`.
 The verifier inspects metadata and object members in each Rust archive, records its digest, and runs the exact typed
@@ -118,14 +117,14 @@ available through rustup, or set `CORDIS_D14_RUST_1_97_0_BIN` to the directory c
 
 | Phase | Exact command | Success evidence |
 | --- | --- | --- |
-| Coordinates | `node scripts/verify-d14-conformance.mjs coordinates` | `D14_COORDINATES` records the tree, compiler, pinned Cordis semantic profile, JS environment, Wasmtime engine and WIT ABI. |
-| Native MSRV | `node scripts/verify-d14-conformance.mjs native-msrv` | Rust and Cargo 1.97.0 plus exit zero from locked all-target Cargo check for the four release crates, package parser and executor with `experimental-foreign`. |
-| Prototype compiler floor | `node scripts/verify-d14-conformance.mjs prototype-msrv` | Rust and Cargo 1.97.0 plus exit zero from `cargo check --locked --workspace --all-targets --features cordis-js-exact-prototype/dsh-host`. |
-| Build and cache | `node scripts/verify-d14-conformance.mjs build-cache` | Canonical Rust runs that same check twice with empty output directories at fixed paths, then once warm. Workspace Cargo artifacts report fresh on the warm check and their paths and SHA-256 digests match the second cold check. The first-to-second digest comparison is recorded separately. |
-| Native Cargo package | `node scripts/verify-d14-conformance.mjs crate-package` | The CI `ci/package-release-crates.sh` lane packages and verifies the four release crates from a tracked-tree export. The output includes all four archive hashes. |
+| Coordinates | `node scripts/verify-build-conformance.mjs coordinates` | `D14_COORDINATES` records the tree, compiler, pinned Cordis semantic profile, JS environment, Wasmtime engine and WIT ABI. |
+| Native MSRV | `node scripts/verify-build-conformance.mjs native-msrv` | Rust and Cargo 1.97.0 plus exit zero from locked all-target Cargo check for the twelve release crates plus `cordis-backend-native` and `cordis-backend-wasm`. |
+| Prototype compiler floor | `node scripts/verify-build-conformance.mjs prototype-msrv` | Rust and Cargo 1.97.0 plus exit zero from `cargo check --locked --workspace --all-targets` with unified host features. |
+| Build and cache | `node scripts/verify-build-conformance.mjs build-cache` | Canonical Rust runs that same check twice with empty output directories at fixed paths, then once warm. Workspace Cargo artifacts report fresh on the warm check and their paths and SHA-256 digests match the second cold check. The first-to-second digest comparison is recorded separately. |
+| Native Cargo package | `node scripts/verify-build-conformance.mjs crate-package` | The CI `ci/package-release-crates.sh` lane packages and verifies all twelve release crates from a tracked-tree export. The output includes all twelve archive hashes. |
 
 The MSRV probes share Rust 1.97.0 with the CI workspace check.
-Historical T115's `msrv-nix.log` records rejection
+The `msrv-nix.log` baseline records rejection
 at Cargo's compiler-version check for the workspace, including Wasmtime
 50.0.1's 1.97.0 requirement. The native probe enables the executor feature
 because `msrv-native-nix.log` hit E0432 in `portable_event_registration`

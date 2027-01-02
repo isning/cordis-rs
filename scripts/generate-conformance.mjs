@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const root = resolve(import.meta.dirname, '..')
-const exactPath = 'crates/cordis-js-exact-prototype/artifacts/exact-conformance-matrix.json'
+const root = resolve(dirname(fileURLToPath(import.meta.url)) ?? dirname(fileURLToPath(import.meta.url)), '..')
+const exactPath = 'crates/cordis-backend-v8/artifacts/exact-conformance-matrix.json'
 const inputPaths = [
   'conformance/requirements.json',
   'conformance/profiles.json',

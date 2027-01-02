@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, open, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { installSupervisorSignalHandlers, runSupervised } from './t107-process-supervisor.mjs'
+import { installSupervisorSignalHandlers, runSupervised } from './fault-process-supervisor.mjs'
 
 import { assertEvidenceTree, assertAuditedCases } from './conformance-authority.mjs'
 
@@ -97,7 +97,7 @@ export async function verifyExactCases(root, semantic, suites, record = () => {}
       'cordis-core': 'internal-api,experimental-foreign',
       'cordis-executor': 'experimental-foreign',
       'cordis-js-exact-prototype': 'test-support',
-      'cordis-wasm-prototype': 'test-support',
+      'cordis-executor': 'experimental-foreign',
     }[pkg]
     const args = ['test', '--locked', '--color', 'never', '-p', pkg, ...(features ? ['--features', features] : []),
       '--test', target, '--', row.testName, '--exact', '--format', 'pretty']
