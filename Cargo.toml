@@ -15,6 +15,8 @@ members = [
     "crates/cordis-js-wire",
     "crates/cordis-loader",
     "crates/cordis-wit-bindings",
+    "crates/cordis-backend-native",
+    "crates/cordis-backend-wasm",
     "examples/common",
     "examples/hello_plugin",
     "examples/gateway",
@@ -58,6 +60,8 @@ cordis-core = { path = "crates/cordis-core", version = "0.6.1" }
 cordis-foreign = { path = "crates/cordis-foreign", version = "0.6.1" }
 cordis-js-wire = { path = "crates/cordis-js-wire", version = "0.6.1" }
 cordis-wit-bindings = { path = "crates/cordis-wit-bindings", version = "0.6.1" }
+cordis-backend-native = { path = "crates/cordis-backend-native", version = "0.6.1" }
+cordis-backend-wasm = { path = "crates/cordis-backend-wasm", version = "0.6.1" }
 cordis-plugin-sdk = { path = "crates/cordis-plugin-sdk", version = "0.6.1" }
 cordis-plugin-abi = { path = "crates/cordis-plugin-abi", version = "0.6.1" }
 cordis-plugin-macros = { path = "crates/cordis-plugin-macros", version = "0.6.1" }

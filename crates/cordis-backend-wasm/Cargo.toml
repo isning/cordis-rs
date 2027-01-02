@@ -1,0 +1,46 @@
+[package]
+name = "cordis-backend-wasm"
+description = "WebAssembly (Component Model and Core Wasm) runtime backend for Cordis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+ciborium.workspace = true
+cordis-bundle.workspace = true
+cordis-core = { workspace = true, features = ["experimental-foreign"] }
+cordis-foreign.workspace = true
+cordis-loader = { workspace = true, features = ["polyglot-routing"] }
+cordis-permissions.workspace = true
+cordis-permissions-contract.workspace = true
+cordis-plugin-abi = { workspace = true, features = ["core-bridge"] }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cordis-wit-bindings.workspace = true
+sha2.workspace = true
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+
+[dev-dependencies]
+cordis-plugin-sdk = { workspace = true, features = ["host-static"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["time"] }
+wat.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2.191"
+
+[lints]
+workspace = true
+
+[[test]]
+name = "wasm_runtime_suite"
+path = "tests/wasm_runtime_suite/main.rs"
