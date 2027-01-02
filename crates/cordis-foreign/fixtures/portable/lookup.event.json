@@ -1,0 +1,480 @@
+{
+  "schemaVersion": "cordis.portable.contracts/1",
+  "abi": {
+    "event": {
+      "name": "portable-event",
+      "uses": [
+        [
+          "types",
+          [
+            "callback-id",
+            "guest-error",
+            "value-packet"
+          ]
+        ],
+        [
+          "context",
+          [
+            "context"
+          ]
+        ],
+        [
+          "portable-service",
+          [
+            "contract"
+          ]
+        ]
+      ],
+      "declarations": [
+        {
+          "kind": "record",
+          "name": "event-contract",
+          "fields": [
+            [
+              "name",
+              "string"
+            ],
+            [
+              "args",
+              "contract"
+            ],
+            [
+              "output",
+              "contract"
+            ]
+          ]
+        },
+        {
+          "kind": "variant",
+          "name": "query-outcome",
+          "cases": [
+            [
+              "unanswered"
+            ],
+            [
+              "answer",
+              "value-packet"
+            ]
+          ]
+        },
+        {
+          "kind": "enum",
+          "name": "invocation-kind",
+          "cases": [
+            "returned-error",
+            "panic"
+          ]
+        },
+        {
+          "kind": "resource",
+          "name": "invocation-receipt",
+          "methods": []
+        },
+        {
+          "kind": "func",
+          "name": "consume-invocation-receipt",
+          "params": [
+            [
+              "receipt",
+              "own<invocation-receipt>"
+            ]
+          ],
+          "result": "u32"
+        },
+        {
+          "kind": "record",
+          "name": "invocation-failure",
+          "fields": [
+            [
+              "kind",
+              "invocation-kind"
+            ],
+            [
+              "diagnostic",
+              "string"
+            ],
+            [
+              "code",
+              "option<string>"
+            ],
+            [
+              "message",
+              "option<string>"
+            ],
+            [
+              "occurrence",
+              "option<own<invocation-receipt>>"
+            ]
+          ]
+        },
+        {
+          "kind": "record",
+          "name": "codec-failure",
+          "fields": [
+            [
+              "code",
+              "string"
+            ],
+            [
+              "message",
+              "string"
+            ]
+          ]
+        },
+        {
+          "kind": "variant",
+          "name": "continuation-error",
+          "cases": [
+            [
+              "already-used"
+            ],
+            [
+              "invalid-packet",
+              "string"
+            ],
+            [
+              "invocation-failure",
+              "invocation-failure"
+            ],
+            [
+              "codec-failure",
+              "codec-failure"
+            ],
+            [
+              "adapter-error",
+              "string"
+            ]
+          ]
+        },
+        {
+          "kind": "variant",
+          "name": "around-error",
+          "cases": [
+            [
+              "guest",
+              "guest-error"
+            ],
+            [
+              "continuation",
+              "continuation-error"
+            ]
+          ]
+        },
+        {
+          "kind": "resource",
+          "name": "continuation",
+          "methods": [
+            {
+              "name": "call",
+              "params": [
+                [
+                  "args",
+                  "value-packet"
+                ]
+              ],
+              "result": "result<value-packet, continuation-error>"
+            }
+          ]
+        },
+        {
+          "kind": "variant",
+          "name": "waterfall-outcome",
+          "cases": [
+            [
+              "success",
+              "value-packet"
+            ],
+            [
+              "failure",
+              "guest-error"
+            ],
+            [
+              "panic",
+              "string"
+            ]
+          ]
+        },
+        {
+          "kind": "resource",
+          "name": "waterfall-suspension",
+          "methods": [
+            {
+              "name": "resume",
+              "params": [
+                [
+                  "outcome",
+                  "waterfall-outcome"
+                ]
+              ],
+              "result": "result<value-packet, error>"
+            }
+          ]
+        },
+        {
+          "kind": "variant",
+          "name": "listener-registration-error",
+          "cases": [
+            [
+              "already-removed"
+            ],
+            [
+              "stale-generation"
+            ]
+          ]
+        },
+        {
+          "kind": "resource",
+          "name": "listener-registration",
+          "methods": [
+            {
+              "name": "remove",
+              "params": [],
+              "result": "result<_, listener-registration-error>"
+            }
+          ]
+        },
+        {
+          "kind": "record",
+          "name": "waterfall-tail",
+          "fields": [
+            [
+              "suspension",
+              "own<waterfall-suspension>"
+            ],
+            [
+              "args",
+              "value-packet"
+            ]
+          ]
+        },
+        {
+          "kind": "variant",
+          "name": "error",
+          "cases": [
+            [
+              "contract-mismatch",
+              "string"
+            ],
+            [
+              "stale-generation",
+              "string"
+            ],
+            [
+              "invalid-packet",
+              "string"
+            ],
+            [
+              "invocation-failure",
+              "invocation-failure"
+            ],
+            [
+              "codec-failure",
+              "codec-failure"
+            ],
+            [
+              "already-used"
+            ],
+            [
+              "adapter-error",
+              "string"
+            ]
+          ]
+        },
+        {
+          "kind": "func",
+          "name": "query",
+          "params": [
+            [
+              "ctx",
+              "borrow<context>"
+            ],
+            [
+              "contract",
+              "event-contract"
+            ],
+            [
+              "args",
+              "value-packet"
+            ]
+          ],
+          "result": "result<query-outcome, error>"
+        },
+        {
+          "kind": "func",
+          "name": "start-waterfall",
+          "params": [
+            [
+              "ctx",
+              "borrow<context>"
+            ],
+            [
+              "contract",
+              "event-contract"
+            ],
+            [
+              "args",
+              "value-packet"
+            ]
+          ],
+          "result": "result<waterfall-tail, error>"
+        },
+        {
+          "kind": "func",
+          "name": "register-query",
+          "params": [
+            [
+              "ctx",
+              "borrow<context>"
+            ],
+            [
+              "contract",
+              "event-contract"
+            ],
+            [
+              "callback",
+              "callback-id"
+            ]
+          ],
+          "result": "result<own<listener-registration>, error>"
+        },
+        {
+          "kind": "func",
+          "name": "register-observer",
+          "params": [
+            [
+              "ctx",
+              "borrow<context>"
+            ],
+            [
+              "contract",
+              "event-contract"
+            ],
+            [
+              "callback",
+              "callback-id"
+            ]
+          ],
+          "result": "result<own<listener-registration>, error>"
+        },
+        {
+          "kind": "func",
+          "name": "register-mapper",
+          "params": [
+            [
+              "ctx",
+              "borrow<context>"
+            ],
+            [
+              "contract",
+              "event-contract"
+            ],
+            [
+              "callback",
+              "callback-id"
+            ]
+          ],
+          "result": "result<own<listener-registration>, error>"
+        },
+        {
+          "kind": "func",
+          "name": "register-around",
+          "params": [
+            [
+              "ctx",
+              "borrow<context>"
+            ],
+            [
+              "contract",
+              "event-contract"
+            ],
+            [
+              "callback",
+              "callback-id"
+            ]
+          ],
+          "result": "result<own<listener-registration>, error>"
+        }
+      ]
+    }
+  },
+  "events": [
+    {
+      "rustType": "Lookup",
+      "name": "cordis.test.lookup",
+      "args": {
+        "namespace": "cordis.test",
+        "package": "events",
+        "interface": "lookup-args",
+        "version": "1.0.0",
+        "schema": {
+          "kind": "text"
+        },
+        "errors": {
+          "shape": {
+            "code": "lookup/invalid-args",
+            "message": "expected text Event arguments"
+          }
+        }
+      },
+      "output": {
+        "namespace": "cordis.test",
+        "package": "events",
+        "interface": "lookup-output",
+        "version": "1.0.0",
+        "schema": {
+          "kind": "text",
+          "forbiddenExact": "invalid-output"
+        },
+        "errors": {
+          "shape": {
+            "code": "lookup/invalid-output",
+            "message": "expected text Event output"
+          },
+          "forbiddenExact": {
+            "code": "lookup/invalid-output",
+            "message": "output violates the generated schema"
+          }
+        }
+      }
+    },
+    {
+      "rustType": "IncompatibleLookup",
+      "name": "cordis.test.lookup",
+      "args": {
+        "namespace": "cordis.test",
+        "package": "events",
+        "interface": "other-args",
+        "version": "1.0.0",
+        "schema": {
+          "kind": "text"
+        },
+        "errors": {
+          "shape": {
+            "code": "lookup/invalid-args",
+            "message": "expected text Event arguments"
+          }
+        }
+      },
+      "output": {
+        "namespace": "cordis.test",
+        "package": "events",
+        "interface": "lookup-output",
+        "version": "1.0.0",
+        "schema": {
+          "kind": "text",
+          "forbiddenExact": "invalid-output"
+        },
+        "errors": {
+          "shape": {
+            "code": "lookup/invalid-output",
+            "message": "expected text Event output"
+          },
+          "forbiddenExact": {
+            "code": "lookup/invalid-output",
+            "message": "output violates the generated schema"
+          }
+        }
+      }
+    }
+  ]
+}
