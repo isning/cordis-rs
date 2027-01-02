@@ -1,0 +1,13 @@
+error: invalid #[cordis_plugin] permission `*`: declared permission id '*' contains forbidden wildcard, NUL, control, or Bidi character
+ --> tests/ui/13_plugin_bad_permission.rs:3:55
+  |
+3 | #[cordis_plugin(name = "demo.badperm", permissions = ["*"])]
+  |                                                       ^^^
+
+warning: unused imports: `Context` and `PluginResult`
+ --> tests/ui/13_plugin_bad_permission.rs:1:25
+  |
+1 | use cordis_plugin_sdk::{Context, PluginResult, cordis_plugin};
+  |                         ^^^^^^^  ^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

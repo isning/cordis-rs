@@ -32,6 +32,6 @@ jobs:
           components: clippy,rust-src
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: rustup target add wasm32-unknown-unknown --toolchain "$RUSTUP_TOOLCHAIN"
-      - run: cargo test --locked -p cordis-core -p cordis-timer -p cordis-permissions-contract -p cordis-permissions -p cordis-bundle -p cordis-package --features "cordis-permissions-contract/fs"
-      - run: cargo clippy --locked --no-deps -p cordis-core -p cordis-timer -p cordis-permissions-contract -p cordis-permissions -p cordis-bundle -p cordis-package --features "cordis-permissions-contract/fs" --all-targets -- -D warnings
-      - run: cargo clippy --locked --target wasm32-unknown-unknown -p cordis-core -p cordis-timer -p cordis-permissions-contract -- -D warnings
+      - run: cargo test --locked -p cordis-core -p cordis-timer -p cordis-permissions-contract -p cordis-permissions -p cordis-bundle -p cordis-package -p cordis-plugin-abi -p cordis-plugin-macros -p cordis-plugin-sdk --features "cordis-permissions-contract/fs,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim"
+      - run: cargo clippy --locked --no-deps -p cordis-core -p cordis-timer -p cordis-permissions-contract -p cordis-permissions -p cordis-bundle -p cordis-package -p cordis-plugin-abi -p cordis-plugin-macros -p cordis-plugin-sdk --features "cordis-permissions-contract/fs,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim" --all-targets -- -D warnings
+      - run: cargo clippy --locked --target wasm32-unknown-unknown -p cordis-core -p cordis-timer -p cordis-permissions-contract -p cordis-plugin-abi -p cordis-plugin-sdk -- -D warnings

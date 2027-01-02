@@ -1,0 +1,5 @@
+error: #[cordis_plugin] function must accept `(ctx: Context)` or `(ctx: Context, cfg: Config)`
+ --> tests/ui/04_plugin_missing_ctx.rs:4:1
+  |
+4 | async fn no_args() -> PluginResult {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
