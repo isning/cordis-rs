@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureIntegrity": {
+    "domainLeaseSha256": "062460089494d82befae9cc897695654768f979b816dfaea3718c7aee6fde20b",
+    "singletonSha256": "4ce3747330393007a2bfcd3bb2c4d7f398be6c120200fd7016ff7c62e9eca3a6"
+  },
+  "activations": [
+    {
+      "kind": "activate",
+      "label": "first",
+      "value": [],
+      "firstInDomain": true,
+      "sameObjectIdentity": true,
+      "sameSymbolIdentity": true,
+      "order": [
+        "activate:first"
+      ]
+    },
+    {
+      "kind": "activate",
+      "label": "second",
+      "value": [],
+      "firstInDomain": false,
+      "sameObjectIdentity": true,
+      "sameSymbolIdentity": true,
+      "order": [
+        "activate:first",
+        "activate:second"
+      ]
+    }
+  ],
+  "failure": {
+    "name": "TypeError",
+    "message": "domain generation label must be a non-empty string"
+  },
+  "disposals": [
+    {
+      "kind": "dispose",
+      "label": "first",
+      "order": [
+        "activate:first",
+        "activate:second",
+        "dispose:first"
+      ]
+    },
+    {
+      "kind": "dispose",
+      "label": "second",
+      "order": [
+        "activate:first",
+        "activate:second",
+        "dispose:first",
+        "dispose:second"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,1358 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "14240f9f3542b771535c774a86eb88bb57a5334028732e7d0e2fa5f438cc980a",
+  "pluginNames": {
+    "function": "functionPlugin",
+    "constructor": "ConstructorPlugin",
+    "object": "objectPlugin"
+  },
+  "checkpoints": {
+    "function": [
+      {
+        "kind": "activate",
+        "shape": "function",
+        "generation": 1,
+        "observations": {
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "contextStatics": {
+            "isFunction": true,
+            "coercesToGlobalSymbol": true,
+            "contextPrototypeMarked": true,
+            "contextPrototypeMarkerOwn": true,
+            "contextPrototypeIsContext": true,
+            "derivedAreContexts": true,
+            "nullRejected": true,
+            "plainRejected": true,
+            "explicitMarkerAccepted": true,
+            "inheritedMarkerAccepted": true,
+            "falseMarkerRejected": true,
+            "markerFailure": {
+              "name": "RangeError",
+              "message": "context marker failed",
+              "errorPrototype": false,
+              "typeErrorPrototype": false
+            },
+            "isDescriptor": {
+              "writable": true,
+              "enumerable": false,
+              "configurable": true
+            },
+            "markerDescriptor": {
+              "value": true,
+              "writable": true,
+              "enumerable": true,
+              "configurable": true
+            },
+            "coercionDescriptor": {
+              "writable": true,
+              "enumerable": true,
+              "configurable": true
+            }
+          },
+          "runtimeRoot": {
+            "sharedAcrossPluginsAndGenerations": true,
+            "contextRootIdentity": true,
+            "rootCycle": true,
+            "contextRootInherited": true,
+            "rootOwnsRoot": true,
+            "rootPrototype": true,
+            "contextPrototype": true,
+            "derivedShareRoot": true
+          },
+          "publicSymbols": {
+            "keys": [
+              "shadow",
+              "caller",
+              "receiver",
+              "original",
+              "decorator",
+              "initHooks",
+              "checkProto",
+              "root",
+              "effect",
+              "filter",
+              "isolate",
+              "intercept",
+              "init",
+              "check",
+              "invoke",
+              "metadata",
+              "extend",
+              "tracker",
+              "mergeIntercept",
+              "resolveIntercept"
+            ],
+            "ownNames": [
+              "shadow",
+              "caller",
+              "receiver",
+              "original",
+              "decorator",
+              "initHooks",
+              "checkProto",
+              "root",
+              "effect",
+              "filter",
+              "isolate",
+              "intercept",
+              "init",
+              "check",
+              "invoke",
+              "metadata",
+              "extend",
+              "tracker",
+              "mergeIntercept",
+              "resolveIntercept"
+            ],
+            "ownSymbolCount": 0,
+            "identities": {
+              "shadow": true,
+              "caller": true,
+              "receiver": true,
+              "original": true,
+              "decorator": true,
+              "initHooks": true,
+              "checkProto": true,
+              "root": true,
+              "effect": true,
+              "filter": true,
+              "isolate": true,
+              "intercept": true,
+              "init": true,
+              "check": true,
+              "invoke": true,
+              "metadata": true,
+              "extend": true,
+              "tracker": true,
+              "mergeIntercept": true,
+              "resolveIntercept": true
+            },
+            "descriptors": {
+              "shadow": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "caller": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "receiver": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "original": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "decorator": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "initHooks": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "checkProto": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "root": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "effect": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "filter": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "isolate": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "intercept": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "init": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "check": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "invoke": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "metadata": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "extend": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "tracker": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "mergeIntercept": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "resolveIntercept": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              }
+            },
+            "plainPrototype": true,
+            "extensible": true,
+            "sealed": false,
+            "frozen": false,
+            "staticIdentities": {
+              "root": true,
+              "effect": true,
+              "filter": true,
+              "isolate": true,
+              "intercept": true
+            }
+          },
+          "dynamic": {
+            "objectBeforeSetIdentity": true,
+            "objectAfterAssignmentIdentity": true,
+            "functionIdentity": true,
+            "functionReceiverIdentity": true,
+            "symbolIdentity": true,
+            "undefinedValue": true,
+            "nullValue": true,
+            "falseValue": true,
+            "zeroValue": true,
+            "emptyValue": true
+          },
+          "has": {
+            "object": true,
+            "undefined": true,
+            "false": true,
+            "missing": false,
+            "getAccessor": true,
+            "setAccessor": true,
+            "provideAccessor": true
+          },
+          "accessors": {
+            "getType": "function",
+            "setType": "function",
+            "provideType": "function",
+            "getFreshIdentity": true,
+            "setFreshIdentity": true,
+            "provideFreshIdentity": true,
+            "getIgnoresCallReceiver": true,
+            "setIgnoresCallReceiver": true,
+            "provideReturnsFunctions": true
+          },
+          "lookup": {
+            "ownUndefined": true,
+            "ownFalse": true,
+            "ownZero": true,
+            "ownEmpty": true,
+            "ownServiceProperty": true,
+            "inheritedReceiver": true,
+            "inheritedZero": true,
+            "inheritedNotOwn": true
+          },
+          "receiver": {
+            "exportedIdentity": true,
+            "symbolValueIdentity": true,
+            "symbolOwn": true,
+            "inheritedGetterIdentity": true
+          },
+          "shadow": {
+            "exportedIdentity": true,
+            "ownOnFirst": true,
+            "firstIdentity": true,
+            "ownOnNested": true,
+            "nestedIdentity": true,
+            "nestedMetadataInherited": true,
+            "nestedZero": true,
+            "falsyPreserved": true
+          },
+          "symbols": {
+            "keyIdentity": true,
+            "keyHas": true,
+            "keyOwn": true,
+            "ordinaryIdentity": true,
+            "ordinaryHas": true,
+            "ordinaryOwn": true
+          },
+          "special": {
+            "privateValue": true,
+            "privateHas": true,
+            "numericValue": true,
+            "numericHas": true,
+            "thenValue": true,
+            "thenHas": false,
+            "prototypeValue": true,
+            "prototypeHas": false
+          },
+          "errors": {
+            "get": {
+              "name": "Error",
+              "message": "cannot get property \"function.missing\" without inject",
+              "errorPrototype": true,
+              "typeErrorPrototype": false
+            },
+            "set": {
+              "name": "Error",
+              "message": "cannot set property \"function.missing\" without provide",
+              "errorPrototype": true,
+              "typeErrorPrototype": false
+            }
+          }
+        },
+        "order": [
+          "function.1:apply:start",
+          "function:provide:start",
+          "function:provide:done",
+          "function:observe",
+          "function.1:apply:done"
+        ]
+      },
+      {
+        "kind": "dispose",
+        "shape": "function",
+        "generation": 1,
+        "observations": {
+          "matchesBaseline": true
+        },
+        "order": [
+          "function.1:apply:start",
+          "function:provide:start",
+          "function:provide:done",
+          "function:observe",
+          "function.1:apply:done",
+          "function.1:cleanup:start",
+          "function.1:cleanup:done"
+        ],
+        "cleanup": {
+          "argumentCount": 0,
+          "receiverUndefined": true
+        }
+      },
+      {
+        "kind": "activate",
+        "shape": "function",
+        "generation": 2,
+        "observations": {
+          "matchesBaseline": true
+        },
+        "order": [
+          "function.1:apply:start",
+          "function:provide:start",
+          "function:provide:done",
+          "function:observe",
+          "function.1:apply:done",
+          "function.1:cleanup:start",
+          "function.1:cleanup:done",
+          "function.2:apply:start",
+          "function:provide:start",
+          "function:provide:done",
+          "function:observe",
+          "function.2:apply:done"
+        ]
+      },
+      {
+        "kind": "dispose",
+        "shape": "function",
+        "generation": 2,
+        "observations": {
+          "matchesBaseline": true
+        },
+        "order": [
+          "function.1:apply:start",
+          "function:provide:start",
+          "function:provide:done",
+          "function:observe",
+          "function.1:apply:done",
+          "function.1:cleanup:start",
+          "function.1:cleanup:done",
+          "function.2:apply:start",
+          "function:provide:start",
+          "function:provide:done",
+          "function:observe",
+          "function.2:apply:done",
+          "function.2:cleanup:start",
+          "function.2:cleanup:done"
+        ],
+        "cleanup": {
+          "argumentCount": 0,
+          "receiverUndefined": true
+        }
+      },
+      {
+        "kind": "failure",
+        "shape": "function",
+        "generation": 3,
+        "observations": {
+          "matchesBaseline": true
+        },
+        "order": [
+          "function.1:apply:start",
+          "function:provide:start",
+          "function:provide:done",
+          "function:observe",
+          "function.1:apply:done",
+          "function.1:cleanup:start",
+          "function.1:cleanup:done",
+          "function.2:apply:start",
+          "function:provide:start",
+          "function:provide:done",
+          "function:observe",
+          "function.2:apply:done",
+          "function.2:cleanup:start",
+          "function.2:cleanup:done",
+          "function.3:apply:start",
+          "function:provide:start",
+          "function:provide:done",
+          "function:observe",
+          "function.3:apply:throw"
+        ],
+        "error": {
+          "name": "TypeError",
+          "message": "controlled function Context Proxy failure",
+          "typeErrorPrototype": true
+        }
+      }
+    ],
+    "constructor": [
+      {
+        "kind": "activate",
+        "shape": "constructor",
+        "generation": 1,
+        "observations": {
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "contextStatics": {
+            "isFunction": true,
+            "coercesToGlobalSymbol": true,
+            "contextPrototypeMarked": true,
+            "contextPrototypeMarkerOwn": true,
+            "contextPrototypeIsContext": true,
+            "derivedAreContexts": true,
+            "nullRejected": true,
+            "plainRejected": true,
+            "explicitMarkerAccepted": true,
+            "inheritedMarkerAccepted": true,
+            "falseMarkerRejected": true,
+            "markerFailure": {
+              "name": "RangeError",
+              "message": "context marker failed",
+              "errorPrototype": false,
+              "typeErrorPrototype": false
+            },
+            "isDescriptor": {
+              "writable": true,
+              "enumerable": false,
+              "configurable": true
+            },
+            "markerDescriptor": {
+              "value": true,
+              "writable": true,
+              "enumerable": true,
+              "configurable": true
+            },
+            "coercionDescriptor": {
+              "writable": true,
+              "enumerable": true,
+              "configurable": true
+            }
+          },
+          "runtimeRoot": {
+            "sharedAcrossPluginsAndGenerations": true,
+            "contextRootIdentity": true,
+            "rootCycle": true,
+            "contextRootInherited": true,
+            "rootOwnsRoot": true,
+            "rootPrototype": true,
+            "contextPrototype": true,
+            "derivedShareRoot": true
+          },
+          "publicSymbols": {
+            "keys": [
+              "shadow",
+              "caller",
+              "receiver",
+              "original",
+              "decorator",
+              "initHooks",
+              "checkProto",
+              "root",
+              "effect",
+              "filter",
+              "isolate",
+              "intercept",
+              "init",
+              "check",
+              "invoke",
+              "metadata",
+              "extend",
+              "tracker",
+              "mergeIntercept",
+              "resolveIntercept"
+            ],
+            "ownNames": [
+              "shadow",
+              "caller",
+              "receiver",
+              "original",
+              "decorator",
+              "initHooks",
+              "checkProto",
+              "root",
+              "effect",
+              "filter",
+              "isolate",
+              "intercept",
+              "init",
+              "check",
+              "invoke",
+              "metadata",
+              "extend",
+              "tracker",
+              "mergeIntercept",
+              "resolveIntercept"
+            ],
+            "ownSymbolCount": 0,
+            "identities": {
+              "shadow": true,
+              "caller": true,
+              "receiver": true,
+              "original": true,
+              "decorator": true,
+              "initHooks": true,
+              "checkProto": true,
+              "root": true,
+              "effect": true,
+              "filter": true,
+              "isolate": true,
+              "intercept": true,
+              "init": true,
+              "check": true,
+              "invoke": true,
+              "metadata": true,
+              "extend": true,
+              "tracker": true,
+              "mergeIntercept": true,
+              "resolveIntercept": true
+            },
+            "descriptors": {
+              "shadow": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "caller": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "receiver": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "original": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "decorator": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "initHooks": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "checkProto": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "root": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "effect": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "filter": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "isolate": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "intercept": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "init": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "check": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "invoke": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "metadata": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "extend": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "tracker": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "mergeIntercept": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "resolveIntercept": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              }
+            },
+            "plainPrototype": true,
+            "extensible": true,
+            "sealed": false,
+            "frozen": false,
+            "staticIdentities": {
+              "root": true,
+              "effect": true,
+              "filter": true,
+              "isolate": true,
+              "intercept": true
+            }
+          },
+          "dynamic": {
+            "objectBeforeSetIdentity": true,
+            "objectAfterAssignmentIdentity": true,
+            "functionIdentity": true,
+            "functionReceiverIdentity": true,
+            "symbolIdentity": true,
+            "undefinedValue": true,
+            "nullValue": true,
+            "falseValue": true,
+            "zeroValue": true,
+            "emptyValue": true
+          },
+          "has": {
+            "object": true,
+            "undefined": true,
+            "false": true,
+            "missing": false,
+            "getAccessor": true,
+            "setAccessor": true,
+            "provideAccessor": true
+          },
+          "accessors": {
+            "getType": "function",
+            "setType": "function",
+            "provideType": "function",
+            "getFreshIdentity": true,
+            "setFreshIdentity": true,
+            "provideFreshIdentity": true,
+            "getIgnoresCallReceiver": true,
+            "setIgnoresCallReceiver": true,
+            "provideReturnsFunctions": true
+          },
+          "lookup": {
+            "ownUndefined": true,
+            "ownFalse": true,
+            "ownZero": true,
+            "ownEmpty": true,
+            "ownServiceProperty": true,
+            "inheritedReceiver": true,
+            "inheritedZero": true,
+            "inheritedNotOwn": true
+          },
+          "receiver": {
+            "exportedIdentity": true,
+            "symbolValueIdentity": true,
+            "symbolOwn": true,
+            "inheritedGetterIdentity": true
+          },
+          "shadow": {
+            "exportedIdentity": true,
+            "ownOnFirst": true,
+            "firstIdentity": true,
+            "ownOnNested": true,
+            "nestedIdentity": true,
+            "nestedMetadataInherited": true,
+            "nestedZero": true,
+            "falsyPreserved": true
+          },
+          "symbols": {
+            "keyIdentity": true,
+            "keyHas": true,
+            "keyOwn": true,
+            "ordinaryIdentity": true,
+            "ordinaryHas": true,
+            "ordinaryOwn": true
+          },
+          "special": {
+            "privateValue": true,
+            "privateHas": true,
+            "numericValue": true,
+            "numericHas": true,
+            "thenValue": true,
+            "thenHas": false,
+            "prototypeValue": true,
+            "prototypeHas": false
+          },
+          "errors": {
+            "get": {
+              "name": "Error",
+              "message": "cannot get property \"constructor.missing\" without inject",
+              "errorPrototype": true,
+              "typeErrorPrototype": false
+            },
+            "set": {
+              "name": "Error",
+              "message": "cannot set property \"constructor.missing\" without provide",
+              "errorPrototype": true,
+              "typeErrorPrototype": false
+            }
+          }
+        },
+        "order": [
+          "constructor.1:apply:start",
+          "constructor:provide:start",
+          "constructor:provide:done",
+          "constructor:observe",
+          "constructor.1:apply:done"
+        ]
+      },
+      {
+        "kind": "dispose",
+        "shape": "constructor",
+        "generation": 1,
+        "observations": {
+          "matchesBaseline": true
+        },
+        "order": [
+          "constructor.1:apply:start",
+          "constructor:provide:start",
+          "constructor:provide:done",
+          "constructor:observe",
+          "constructor.1:apply:done",
+          "constructor.1:cleanup:start",
+          "constructor.1:cleanup:done"
+        ],
+        "cleanup": {
+          "argumentCount": 0,
+          "receiverUndefined": true
+        }
+      },
+      {
+        "kind": "activate",
+        "shape": "constructor",
+        "generation": 2,
+        "observations": {
+          "matchesBaseline": true
+        },
+        "order": [
+          "constructor.1:apply:start",
+          "constructor:provide:start",
+          "constructor:provide:done",
+          "constructor:observe",
+          "constructor.1:apply:done",
+          "constructor.1:cleanup:start",
+          "constructor.1:cleanup:done",
+          "constructor.2:apply:start",
+          "constructor:provide:start",
+          "constructor:provide:done",
+          "constructor:observe",
+          "constructor.2:apply:done"
+        ]
+      },
+      {
+        "kind": "dispose",
+        "shape": "constructor",
+        "generation": 2,
+        "observations": {
+          "matchesBaseline": true
+        },
+        "order": [
+          "constructor.1:apply:start",
+          "constructor:provide:start",
+          "constructor:provide:done",
+          "constructor:observe",
+          "constructor.1:apply:done",
+          "constructor.1:cleanup:start",
+          "constructor.1:cleanup:done",
+          "constructor.2:apply:start",
+          "constructor:provide:start",
+          "constructor:provide:done",
+          "constructor:observe",
+          "constructor.2:apply:done",
+          "constructor.2:cleanup:start",
+          "constructor.2:cleanup:done"
+        ],
+        "cleanup": {
+          "argumentCount": 0,
+          "receiverUndefined": true
+        }
+      },
+      {
+        "kind": "failure",
+        "shape": "constructor",
+        "generation": 3,
+        "observations": {
+          "matchesBaseline": true
+        },
+        "order": [
+          "constructor.1:apply:start",
+          "constructor:provide:start",
+          "constructor:provide:done",
+          "constructor:observe",
+          "constructor.1:apply:done",
+          "constructor.1:cleanup:start",
+          "constructor.1:cleanup:done",
+          "constructor.2:apply:start",
+          "constructor:provide:start",
+          "constructor:provide:done",
+          "constructor:observe",
+          "constructor.2:apply:done",
+          "constructor.2:cleanup:start",
+          "constructor.2:cleanup:done",
+          "constructor.3:apply:start",
+          "constructor:provide:start",
+          "constructor:provide:done",
+          "constructor:observe",
+          "constructor.3:apply:throw"
+        ],
+        "error": {
+          "name": "TypeError",
+          "message": "controlled constructor Context Proxy failure",
+          "typeErrorPrototype": true
+        }
+      }
+    ],
+    "object": [
+      {
+        "kind": "activate",
+        "shape": "object",
+        "generation": 1,
+        "observations": {
+          "contextIdentity": true,
+          "rootIdentity": true,
+          "contextStatics": {
+            "isFunction": true,
+            "coercesToGlobalSymbol": true,
+            "contextPrototypeMarked": true,
+            "contextPrototypeMarkerOwn": true,
+            "contextPrototypeIsContext": true,
+            "derivedAreContexts": true,
+            "nullRejected": true,
+            "plainRejected": true,
+            "explicitMarkerAccepted": true,
+            "inheritedMarkerAccepted": true,
+            "falseMarkerRejected": true,
+            "markerFailure": {
+              "name": "RangeError",
+              "message": "context marker failed",
+              "errorPrototype": false,
+              "typeErrorPrototype": false
+            },
+            "isDescriptor": {
+              "writable": true,
+              "enumerable": false,
+              "configurable": true
+            },
+            "markerDescriptor": {
+              "value": true,
+              "writable": true,
+              "enumerable": true,
+              "configurable": true
+            },
+            "coercionDescriptor": {
+              "writable": true,
+              "enumerable": true,
+              "configurable": true
+            }
+          },
+          "runtimeRoot": {
+            "sharedAcrossPluginsAndGenerations": true,
+            "contextRootIdentity": true,
+            "rootCycle": true,
+            "contextRootInherited": true,
+            "rootOwnsRoot": true,
+            "rootPrototype": true,
+            "contextPrototype": true,
+            "derivedShareRoot": true
+          },
+          "publicSymbols": {
+            "keys": [
+              "shadow",
+              "caller",
+              "receiver",
+              "original",
+              "decorator",
+              "initHooks",
+              "checkProto",
+              "root",
+              "effect",
+              "filter",
+              "isolate",
+              "intercept",
+              "init",
+              "check",
+              "invoke",
+              "metadata",
+              "extend",
+              "tracker",
+              "mergeIntercept",
+              "resolveIntercept"
+            ],
+            "ownNames": [
+              "shadow",
+              "caller",
+              "receiver",
+              "original",
+              "decorator",
+              "initHooks",
+              "checkProto",
+              "root",
+              "effect",
+              "filter",
+              "isolate",
+              "intercept",
+              "init",
+              "check",
+              "invoke",
+              "metadata",
+              "extend",
+              "tracker",
+              "mergeIntercept",
+              "resolveIntercept"
+            ],
+            "ownSymbolCount": 0,
+            "identities": {
+              "shadow": true,
+              "caller": true,
+              "receiver": true,
+              "original": true,
+              "decorator": true,
+              "initHooks": true,
+              "checkProto": true,
+              "root": true,
+              "effect": true,
+              "filter": true,
+              "isolate": true,
+              "intercept": true,
+              "init": true,
+              "check": true,
+              "invoke": true,
+              "metadata": true,
+              "extend": true,
+              "tracker": true,
+              "mergeIntercept": true,
+              "resolveIntercept": true
+            },
+            "descriptors": {
+              "shadow": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "caller": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "receiver": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "original": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "decorator": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "initHooks": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "checkProto": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "root": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "effect": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "filter": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "isolate": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "intercept": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "init": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "check": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "invoke": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "metadata": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "extend": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "tracker": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "mergeIntercept": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              },
+              "resolveIntercept": {
+                "writable": true,
+                "enumerable": true,
+                "configurable": true
+              }
+            },
+            "plainPrototype": true,
+            "extensible": true,
+            "sealed": false,
+            "frozen": false,
+            "staticIdentities": {
+              "root": true,
+              "effect": true,
+              "filter": true,
+              "isolate": true,
+              "intercept": true
+            }
+          },
+          "dynamic": {
+            "objectBeforeSetIdentity": true,
+            "objectAfterAssignmentIdentity": true,
+            "functionIdentity": true,
+            "functionReceiverIdentity": true,
+            "symbolIdentity": true,
+            "undefinedValue": true,
+            "nullValue": true,
+            "falseValue": true,
+            "zeroValue": true,
+            "emptyValue": true
+          },
+          "has": {
+            "object": true,
+            "undefined": true,
+            "false": true,
+            "missing": false,
+            "getAccessor": true,
+            "setAccessor": true,
+            "provideAccessor": true
+          },
+          "accessors": {
+            "getType": "function",
+            "setType": "function",
+            "provideType": "function",
+            "getFreshIdentity": true,
+            "setFreshIdentity": true,
+            "provideFreshIdentity": true,
+            "getIgnoresCallReceiver": true,
+            "setIgnoresCallReceiver": true,
+            "provideReturnsFunctions": true
+          },
+          "lookup": {
+            "ownUndefined": true,
+            "ownFalse": true,
+            "ownZero": true,
+            "ownEmpty": true,
+            "ownServiceProperty": true,
+            "inheritedReceiver": true,
+            "inheritedZero": true,
+            "inheritedNotOwn": true
+          },
+          "receiver": {
+            "exportedIdentity": true,
+            "symbolValueIdentity": true,
+            "symbolOwn": true,
+            "inheritedGetterIdentity": true
+          },
+          "shadow": {
+            "exportedIdentity": true,
+            "ownOnFirst": true,
+            "firstIdentity": true,
+            "ownOnNested": true,
+            "nestedIdentity": true,
+            "nestedMetadataInherited": true,
+            "nestedZero": true,
+            "falsyPreserved": true
+          },
+          "symbols": {
+            "keyIdentity": true,
+            "keyHas": true,
+            "keyOwn": true,
+            "ordinaryIdentity": true,
+            "ordinaryHas": true,
+            "ordinaryOwn": true
+          },
+          "special": {
+            "privateValue": true,
+            "privateHas": true,
+            "numericValue": true,
+            "numericHas": true,
+            "thenValue": true,
+            "thenHas": false,
+            "prototypeValue": true,
+            "prototypeHas": false
+          },
+          "errors": {
+            "get": {
+              "name": "Error",
+              "message": "cannot get property \"object.missing\" without inject",
+              "errorPrototype": true,
+              "typeErrorPrototype": false
+            },
+            "set": {
+              "name": "Error",
+              "message": "cannot set property \"object.missing\" without provide",
+              "errorPrototype": true,
+              "typeErrorPrototype": false
+            }
+          }
+        },
+        "order": [
+          "object.1:apply:start",
+          "object:provide:start",
+          "object:provide:done",
+          "object:observe",
+          "object.1:apply:done"
+        ]
+      },
+      {
+        "kind": "dispose",
+        "shape": "object",
+        "generation": 1,
+        "observations": {
+          "matchesBaseline": true
+        },
+        "order": [
+          "object.1:apply:start",
+          "object:provide:start",
+          "object:provide:done",
+          "object:observe",
+          "object.1:apply:done",
+          "object.1:cleanup:start",
+          "object.1:cleanup:done"
+        ],
+        "cleanup": {
+          "argumentCount": 0,
+          "receiverUndefined": true
+        }
+      },
+      {
+        "kind": "activate",
+        "shape": "object",
+        "generation": 2,
+        "observations": {
+          "matchesBaseline": true
+        },
+        "order": [
+          "object.1:apply:start",
+          "object:provide:start",
+          "object:provide:done",
+          "object:observe",
+          "object.1:apply:done",
+          "object.1:cleanup:start",
+          "object.1:cleanup:done",
+          "object.2:apply:start",
+          "object:provide:start",
+          "object:provide:done",
+          "object:observe",
+          "object.2:apply:done"
+        ]
+      },
+      {
+        "kind": "dispose",
+        "shape": "object",
+        "generation": 2,
+        "observations": {
+          "matchesBaseline": true
+        },
+        "order": [
+          "object.1:apply:start",
+          "object:provide:start",
+          "object:provide:done",
+          "object:observe",
+          "object.1:apply:done",
+          "object.1:cleanup:start",
+          "object.1:cleanup:done",
+          "object.2:apply:start",
+          "object:provide:start",
+          "object:provide:done",
+          "object:observe",
+          "object.2:apply:done",
+          "object.2:cleanup:start",
+          "object.2:cleanup:done"
+        ],
+        "cleanup": {
+          "argumentCount": 0,
+          "receiverUndefined": true
+        }
+      },
+      {
+        "kind": "failure",
+        "shape": "object",
+        "generation": 3,
+        "observations": {
+          "matchesBaseline": true
+        },
+        "order": [
+          "object.1:apply:start",
+          "object:provide:start",
+          "object:provide:done",
+          "object:observe",
+          "object.1:apply:done",
+          "object.1:cleanup:start",
+          "object.1:cleanup:done",
+          "object.2:apply:start",
+          "object:provide:start",
+          "object:provide:done",
+          "object:observe",
+          "object.2:apply:done",
+          "object.2:cleanup:start",
+          "object.2:cleanup:done",
+          "object.3:apply:start",
+          "object:provide:start",
+          "object:provide:done",
+          "object:observe",
+          "object.3:apply:throw"
+        ],
+        "error": {
+          "name": "TypeError",
+          "message": "controlled object Context Proxy failure",
+          "typeErrorPrototype": true
+        }
+      }
+    ]
+  },
+  "failures": {
+    "function": {
+      "phase": "activate",
+      "terminal": "instance-closed-domain-running",
+      "name": "TypeError",
+      "message": "controlled function Context Proxy failure",
+      "typeErrorPrototype": true
+    },
+    "constructor": {
+      "phase": "activate",
+      "terminal": "instance-closed-domain-running",
+      "name": "TypeError",
+      "message": "controlled constructor Context Proxy failure",
+      "typeErrorPrototype": true
+    },
+    "object": {
+      "phase": "activate",
+      "terminal": "instance-closed-domain-running",
+      "name": "TypeError",
+      "message": "controlled object Context Proxy failure",
+      "typeErrorPrototype": true
+    }
+  }
+}

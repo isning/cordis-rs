@@ -1,0 +1,100 @@
+{
+  "service": "cordis.test.generated.echo",
+  "namespace": "cordis.test",
+  "package": "generated",
+  "interface": "echo",
+  "version": "1.0.0",
+  "request": {
+    "text": "string",
+    "suffix": "bytes"
+  },
+  "response": {
+    "text": "string",
+    "bytes": "bytes"
+  },
+  "matrixPayload": {
+    "variant": {
+      "matrix": {
+        "record": {
+          "text": "string",
+          "bytes": "bytes"
+        }
+      }
+    }
+  },
+  "streamControl": {
+    "service": "cordis.test.generated.stream-control",
+    "namespace": "cordis.test",
+    "package": "generated",
+    "interface": "stream-control",
+    "version": "1.0.0",
+    "protocol": {
+      "bootstrap": {
+        "owners": 1,
+        "borrows": 1,
+        "senders": 0,
+        "receivers": 0
+      },
+      "control": {
+        "owners": 0,
+        "borrows": 0,
+        "senders": 0,
+        "receivers": 0
+      },
+      "destination": {
+        "owners": 1,
+        "borrows": 1,
+        "senders": 1,
+        "receivers": 0
+      },
+      "sourceRetains": "receiver",
+      "destinationReceives": "sender"
+    }
+  },
+  "callbackLedger": {
+    "service": "cordis.test.generated.callback-ledger",
+    "namespace": "cordis.test",
+    "package": "generated",
+    "interface": "callback-ledger",
+    "version": "1.0.0",
+    "request": {
+      "sourceIdentity": "string"
+    },
+    "response": {
+      "sequence": {
+        "record": {
+          "sourceIdentity": "string",
+          "endpointRole": "string",
+          "invocationIdentity": "string",
+          "ordinal": "u64"
+        }
+      }
+    }
+  },
+  "capabilities": {
+    "owner": {
+      "service": "cordis.fixture.capability.echo",
+      "namespace": "cordis.fixture",
+      "package": "capability",
+      "interface": "echo",
+      "version": "1.0.0",
+      "abi": "capability"
+    },
+    "borrow": {
+      "service": "cordis.fixture.capability.borrow",
+      "namespace": "cordis.fixture",
+      "package": "capability",
+      "interface": "borrow",
+      "version": "1.0.0",
+      "abi": "capability"
+    },
+    "stream": {
+      "service": "cordis.fixture.capability.stream",
+      "namespace": "cordis.fixture",
+      "package": "capability",
+      "interface": "stream",
+      "version": "1.0.0",
+      "abi": "capability"
+    }
+  }
+}

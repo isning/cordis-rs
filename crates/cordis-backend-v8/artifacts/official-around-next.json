@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "c97e4e919d1d599f4b5c016f5eb69930f09c5a179f8fbecb2015477a2474e628",
+  "trace": {
+    "doubleNext": {
+      "trace": [
+        "listener:start",
+        "tail",
+        "listener:first",
+        "listener:second-error",
+        "listener:end"
+      ],
+      "inputIdentity": true,
+      "firstIdentity": true,
+      "resultIdentity": true,
+      "tailHits": 1,
+      "secondError": {
+        "name": "Error",
+        "message": "next() called multiple times",
+        "errorPrototype": true
+      }
+    },
+    "staleNext": {
+      "trace": [
+        "listener:start",
+        "tail",
+        "listener:end",
+        "waterfall:return",
+        "fiber:disposed",
+        "stale:error"
+      ],
+      "resultIdentity": true,
+      "tailHits": 1,
+      "staleError": {
+        "name": "Error",
+        "message": "next() called multiple times",
+        "errorPrototype": true
+      }
+    },
+    "asyncStaleNext": {
+      "trace": [
+        "listener:start",
+        "tail",
+        "listener:end",
+        "waterfall:settled",
+        "stale:error"
+      ],
+      "promiseIdentity": true,
+      "resultIdentity": true,
+      "tailHits": 1,
+      "staleError": {
+        "name": "Error",
+        "message": "next() called multiple times",
+        "errorPrototype": true
+      }
+    }
+  },
+  "failures": {
+    "listener": {
+      "name": "Error",
+      "message": "next() called multiple times",
+      "errorPrototype": true
+    },
+    "after-dispose": {
+      "name": "Error",
+      "message": "next() called multiple times",
+      "errorPrototype": true
+    }
+  }
+}

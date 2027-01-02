@@ -1,0 +1,8 @@
+{
+  "command": "bash crates/cordis-js-exact-prototype/scripts/verify-t055.sh $PINNED_DSH_CHECKOUT",
+  "upstreamCommit": "fcc0ad462172522aaf5c93a7b2e01f6b9f0b0159",
+  "sourceSha256": "64f4636a21909bde14f58e45cbae2d8e0d4c6d5fd0b053452bff13ce7c993c86",
+  "manifestSha256": "db7eac1fd1b9f8ba82ad72026d28711dfeca6170c24680a7e93bff6b54020fbc",
+  "artifactSha256": "e5b52ecf52c51316a70bf6fd837c8e7369a373960626bc2839661bab581f121d",
+  "focusedTestsPassed": 8
+}

@@ -1,0 +1,148 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "015cd53c0b638402e08375794538eadb5fc505270d451b4d528d5479f774a635",
+  "pluginName": "functionPlugin",
+  "checkpoints": [
+    {
+      "kind": "activate",
+      "generation": 1,
+      "observations": {
+        "argumentCount": 2,
+        "receiverUndefined": true,
+        "contextIdentity": true,
+        "rootIdentity": true,
+        "fiberContextIdentity": true,
+        "fiberName": "functionPlugin",
+        "fiberState": 1,
+        "configIdentity": true,
+        "configTokenIdentity": true,
+        "configMode": "success"
+      },
+      "order": [
+        "apply:1:start",
+        "apply:1:sync"
+      ]
+    },
+    {
+      "kind": "dispose",
+      "generation": 1,
+      "observations": {
+        "argumentCount": 2,
+        "receiverUndefined": true,
+        "contextIdentity": true,
+        "rootIdentity": true,
+        "fiberContextIdentity": true,
+        "fiberName": "functionPlugin",
+        "fiberState": 1,
+        "configIdentity": true,
+        "configTokenIdentity": true,
+        "configMode": "success"
+      },
+      "order": [
+        "apply:1:start",
+        "apply:1:sync",
+        "cleanup:1:start",
+        "cleanup:1:settled"
+      ],
+      "cleanup": {
+        "argumentCount": 0,
+        "receiverUndefined": true
+      }
+    },
+    {
+      "kind": "activate",
+      "generation": 2,
+      "observations": {
+        "argumentCount": 2,
+        "receiverUndefined": true,
+        "contextIdentity": true,
+        "rootIdentity": true,
+        "fiberContextIdentity": true,
+        "fiberName": "functionPlugin",
+        "fiberState": 1,
+        "configIdentity": true,
+        "configTokenIdentity": true,
+        "configMode": "success"
+      },
+      "order": [
+        "apply:1:start",
+        "apply:1:sync",
+        "cleanup:1:start",
+        "cleanup:1:settled",
+        "apply:2:start",
+        "apply:2:pending",
+        "apply:2:settled"
+      ]
+    },
+    {
+      "kind": "dispose",
+      "generation": 2,
+      "observations": {
+        "argumentCount": 2,
+        "receiverUndefined": true,
+        "contextIdentity": true,
+        "rootIdentity": true,
+        "fiberContextIdentity": true,
+        "fiberName": "functionPlugin",
+        "fiberState": 1,
+        "configIdentity": true,
+        "configTokenIdentity": true,
+        "configMode": "success"
+      },
+      "order": [
+        "apply:1:start",
+        "apply:1:sync",
+        "cleanup:1:start",
+        "cleanup:1:settled",
+        "apply:2:start",
+        "apply:2:pending",
+        "apply:2:settled",
+        "cleanup:2:start",
+        "cleanup:2:settled"
+      ],
+      "cleanup": {
+        "argumentCount": 0,
+        "receiverUndefined": true
+      }
+    },
+    {
+      "kind": "failure",
+      "generation": 3,
+      "observations": {
+        "argumentCount": 2,
+        "receiverUndefined": true,
+        "contextIdentity": true,
+        "rootIdentity": true,
+        "fiberContextIdentity": true,
+        "fiberName": "functionPlugin",
+        "fiberState": 1,
+        "configIdentity": true,
+        "configTokenIdentity": true,
+        "configMode": "failure"
+      },
+      "order": [
+        "apply:1:start",
+        "apply:1:sync",
+        "cleanup:1:start",
+        "cleanup:1:settled",
+        "apply:2:start",
+        "apply:2:pending",
+        "apply:2:settled",
+        "cleanup:2:start",
+        "cleanup:2:settled",
+        "apply:3:start",
+        "apply:3:reject"
+      ]
+    }
+  ],
+  "failure": {
+    "phase": "activate",
+    "terminal": "instance-closed-domain-running",
+    "name": "TypeError",
+    "message": "controlled function plugin failure"
+  }
+}

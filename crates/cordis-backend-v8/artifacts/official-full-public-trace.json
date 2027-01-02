@@ -1,0 +1,955 @@
+{
+  "surface": {
+    "cordis": {
+      "buildOuterStack": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "c16": {
+        "type": "object"
+      },
+      "c256": {
+        "type": "object"
+      },
+      "composeError": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "Context": {
+        "type": "function",
+        "static": [
+          "effect",
+          "filter",
+          "intercept",
+          "is",
+          "isolate",
+          "length",
+          "name",
+          "prototype",
+          "root"
+        ],
+        "prototype": [
+          "Symbol(cordis.is)",
+          "Symbol(nodejs.util.inspect.custom)",
+          "constructor",
+          "extend",
+          "intercept",
+          "isolate"
+        ]
+      },
+      "CordisError": {
+        "type": "function",
+        "static": [
+          "Code",
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "createCallable": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "defaultFormatters": {
+        "type": "object"
+      },
+      "DisposableList": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "Symbol(Symbol.iterator)",
+          "Symbol(nodejs.util.inspect.custom)",
+          "clear",
+          "constructor",
+          "delete",
+          "length",
+          "push",
+          "unshift"
+        ]
+      },
+      "EventsService": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "_resolve",
+          "bail",
+          "constructor",
+          "dispatch",
+          "emit",
+          "on",
+          "once",
+          "parallel",
+          "register",
+          "serial",
+          "unregister",
+          "waterfall"
+        ]
+      },
+      "Fiber": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "_checkImpl",
+          "_execute",
+          "_getState",
+          "_refresh",
+          "_reload",
+          "_replace",
+          "_resolve",
+          "_setEpoch",
+          "_unload",
+          "_updateState",
+          "assertActive",
+          "await",
+          "constructor",
+          "effect",
+          "getEffects",
+          "name",
+          "restart",
+          "update"
+        ]
+      },
+      "FiberState": {
+        "type": "object"
+      },
+      "getPropertyDescriptor": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "getTraceable": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "Inject": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype",
+          "resolve"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "isBailed": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "isConstructor": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "isObject": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "joinPrototype": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "Logger": {
+        "type": "function",
+        "static": [
+          "code",
+          "color",
+          "format",
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "_method",
+          "constructor"
+        ]
+      },
+      "LoggerLevel": {
+        "type": "object"
+      },
+      "LoggerService": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "Symbol(cordis.invoke)",
+          "constructor",
+          "debug",
+          "error",
+          "exporter",
+          "info",
+          "warn"
+        ]
+      },
+      "RegistryService": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "_create",
+          "_forward",
+          "_unregister",
+          "constructor",
+          "counter",
+          "entries",
+          "forEach",
+          "get",
+          "has",
+          "inject",
+          "keys",
+          "plugin",
+          "replace",
+          "resolve",
+          "size",
+          "use",
+          "values"
+        ]
+      },
+      "resolveConfig": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "Service": {
+        "type": "function",
+        "static": [
+          "Symbol(Symbol.hasInstance)",
+          "check",
+          "extend",
+          "init",
+          "invoke",
+          "length",
+          "mergeIntercept",
+          "metadata",
+          "name",
+          "prototype",
+          "resolveIntercept",
+          "tracker"
+        ],
+        "prototype": [
+          "Symbol(cordis.extend)",
+          "Symbol(cordis.filter)",
+          "Symbol(cordis.mergeIntercept)",
+          "Symbol(cordis.resolveIntercept)",
+          "constructor"
+        ]
+      },
+      "symbols": {
+        "type": "object"
+      },
+      "ValidationError": {
+        "type": "function",
+        "static": [
+          "formatPath",
+          "is",
+          "length",
+          "name",
+          "normalizePath",
+          "prototype"
+        ],
+        "prototype": [
+          "Symbol(ValidationError)",
+          "constructor"
+        ]
+      },
+      "withProps": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      }
+    },
+    "loader": {
+      "default": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "Symbol(cordis.check)",
+          "commit",
+          "constructor",
+          "locate",
+          "showLog",
+          "unwrapExports"
+        ]
+      },
+      "Entry": {
+        "type": "function",
+        "static": [
+          "isOuter",
+          "key",
+          "length",
+          "merge",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "_applyIntercept",
+          "_blocked",
+          "_dispose",
+          "_evaluationContext",
+          "_hasOuter",
+          "_import",
+          "_init",
+          "_parentDisabled",
+          "_patchContext",
+          "_reconcile",
+          "_registered",
+          "_reportImport",
+          "_resolveDisabled",
+          "_resolveInject",
+          "_start",
+          "constructor",
+          "context",
+          "disabled",
+          "dispose",
+          "evaluate",
+          "getLocation",
+          "id",
+          "init",
+          "locateExpr",
+          "refresh",
+          "traceValidation",
+          "update"
+        ]
+      },
+      "EntryGroup": {
+        "type": "function",
+        "static": [
+          "key",
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "_reject",
+          "constructor",
+          "context",
+          "create",
+          "getOuterStack",
+          "remove",
+          "stop",
+          "unlink",
+          "update"
+        ]
+      },
+      "EntryTree": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype",
+          "sep"
+        ],
+        "prototype": [
+          "await",
+          "constructor",
+          "context",
+          "create",
+          "ensureId",
+          "entries",
+          "getLocation",
+          "getTasks",
+          "import",
+          "locateExpr",
+          "remove",
+          "resolve",
+          "resolveGroup",
+          "update"
+        ]
+      },
+      "EntryValidationError": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "evaluate": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "formatIssue": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "formatIssues": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "formatLocation": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "GlobalRealm": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor",
+          "suffix"
+        ]
+      },
+      "Group": {
+        "type": "function",
+        "static": [
+          "Symbol(cordis.group)",
+          "initial",
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "Symbol(cordis.init)",
+          "constructor"
+        ]
+      },
+      "interpolate": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "isJsExpr": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "Loader": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "Symbol(cordis.check)",
+          "commit",
+          "constructor",
+          "locate",
+          "showLog",
+          "unwrapExports"
+        ]
+      },
+      "LocalRealm": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor",
+          "suffix"
+        ]
+      },
+      "ModuleNotFoundError": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "Realm": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "access",
+          "constructor",
+          "delete",
+          "size"
+        ]
+      },
+      "relocate": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "swap": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      },
+      "validateOptions": {
+        "type": "function",
+        "static": [
+          "length",
+          "name",
+          "prototype"
+        ],
+        "prototype": [
+          "constructor"
+        ]
+      }
+    },
+    "defaultLoaderIdentity": true
+  },
+  "context": {
+    "isContext": true,
+    "rejectsPlainObject": true,
+    "rootIdentity": true,
+    "rootsIndependent": true,
+    "rootFiberUid": 0,
+    "staticSymbols": {
+      "root": true,
+      "effect": true,
+      "filter": true,
+      "isolate": true,
+      "intercept": true
+    },
+    "exportedSymbolsMatch": true,
+    "extendPrototype": true,
+    "extendMetadata": true,
+    "isolateOwnLabel": true,
+    "isolatePrototype": true,
+    "interceptOwnConfig": true,
+    "interceptPrototype": true
+  },
+  "components": {
+    "trace": [
+      [
+        "function:start",
+        1
+      ],
+      [
+        "object:start",
+        2
+      ],
+      [
+        "constructor:new",
+        3
+      ],
+      [
+        "constructor:init",
+        3
+      ],
+      [
+        "child:start"
+      ],
+      [
+        "object:stop"
+      ],
+      [
+        "constructor:stop"
+      ]
+    ],
+    "before": {
+      "states": [
+        2,
+        2,
+        2,
+        2
+      ],
+      "registrySize": 5,
+      "names": [
+        "FunctionPlugin",
+        "ObjectPlugin",
+        "ConstructorPlugin"
+      ]
+    },
+    "after": {
+      "registrySize": 0,
+      "states": [
+        4,
+        4,
+        4,
+        4
+      ]
+    }
+  },
+  "services": {
+    "identity": true,
+    "callable": {
+      "result": 8,
+      "kind": "callable-service",
+      "type": "function",
+      "instance": true,
+      "serviceInstance": true
+    },
+    "beforeProvide": {
+      "state": 0,
+      "activations": 0
+    },
+    "afterProvide": {
+      "state": 2,
+      "activations": 1,
+      "identity": true
+    },
+    "afterWithdraw": {
+      "state": 0,
+      "activations": 0
+    }
+  },
+  "events": {
+    "trace": [
+      [
+        "emit:first",
+        1
+      ],
+      [
+        "emit:second",
+        1
+      ],
+      [
+        "emit:first",
+        2
+      ],
+      [
+        "emit:second",
+        2
+      ],
+      [
+        "emit:first",
+        3
+      ],
+      [
+        "emit:second",
+        3
+      ]
+    ],
+    "bail": 2,
+    "serial": 3,
+    "onceCount": 1,
+    "waterfall": 8,
+    "mutation": [
+      "remaining"
+    ],
+    "aggregate": {
+      "name": "AggregateError",
+      "message": "one or more listeners of event \"parallel-error\" failed",
+      "errors": [
+        {
+          "name": "TypeError",
+          "message": "first"
+        },
+        {
+          "name": "RangeError",
+          "message": "second"
+        }
+      ]
+    },
+    "doubleNext": {
+      "name": "Error",
+      "message": "next() called multiple times"
+    }
+  },
+  "effects": {
+    "serialTrace": [
+      "three",
+      "two",
+      "one"
+    ],
+    "startTrace": [
+      "second:start",
+      "first:start"
+    ],
+    "concurrentTrace": [
+      "second:start",
+      "first:start",
+      "first:finish",
+      "second:finish"
+    ],
+    "invalid": {
+      "name": "TypeError",
+      "message": "Invalid effect"
+    },
+    "asyncIteratorTrace": [
+      "start",
+      "finally",
+      "dispose:two",
+      "dispose:one"
+    ]
+  },
+  "configErrors": {
+    "resolved": {
+      "count": 4
+    },
+    "validation": {
+      "name": "ValidationError",
+      "message": "invalid config:\n  - count must be a number (at count)",
+      "instance": true,
+      "recognized": true,
+      "issues": [
+        {
+          "message": "count must be a number",
+          "path": [
+            "count"
+          ]
+        }
+      ]
+    },
+    "inactive": {
+      "name": "Error",
+      "message": "cannot create effect on inactive context",
+      "instance": true,
+      "code": "INACTIVE_EFFECT"
+    },
+    "invalidComponent": {
+      "name": "Error",
+      "message": "invalid component, expect function or object with an \"apply\" method, received object"
+    }
+  },
+  "loader": {
+    "created": {
+      "id": "fixture",
+      "disabled": false,
+      "innerState": 2,
+      "count": 1
+    },
+    "trace": [
+      [
+        "start",
+        1
+      ],
+      [
+        "start",
+        2
+      ]
+    ],
+    "remaining": 0
+  },
+  "modules": {
+    "singletonIdentity": true,
+    "cycle": "a:b:a",
+    "tla": "tla-ready"
+  },
+  "utilities": {
+    "isBailed": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      true
+    ],
+    "constructors": {
+      "ordinary": true,
+      "arrow": false,
+      "generator": false
+    },
+    "objects": [
+      null,
+      0,
+      true,
+      true
+    ],
+    "disposableList": {
+      "order": [
+        "head",
+        "first",
+        "second"
+      ],
+      "afterRemove": [
+        "head",
+        "first"
+      ],
+      "cleared": [
+        "head",
+        "first"
+      ],
+      "length": 0
+    },
+    "joined": {
+      "own": true,
+      "base": true,
+      "callableBase": true
+    },
+    "descriptor": true,
+    "withProps": {
+      "value": 1,
+      "extra": 2
+    },
+    "composed": {
+      "name": "TypeError",
+      "message": "composed",
+      "hasFixtureFrame": true
+    }
+  },
+  "logger": {
+    "messages": [
+      {
+        "name": "fixture",
+        "type": "info",
+        "level": 2,
+        "args": [
+          "hello %s",
+          "world"
+        ]
+      },
+      {
+        "name": "fixture",
+        "type": "warn",
+        "level": 1,
+        "args": [
+          {
+            "value": 1
+          }
+        ]
+      }
+    ],
+    "formattedIncludesMessage": true
+  }
+}

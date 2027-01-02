@@ -1,0 +1,5 @@
+{
+  "name": "context-bound-registry",
+  "type": "module",
+  "exports": "./index.js"
+}

@@ -1,0 +1,122 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "ff17ca57089ef43a9d51e13c159c6967a8f8a10a1292c946f54a9b2cf3a1b14a",
+  "success": {
+    "roots": {
+      "firstCycle": true,
+      "secondCycle": true,
+      "independent": true,
+      "freshIndependent": true
+    },
+    "fibers": {
+      "distinct": true,
+      "rootUids": [
+        0,
+        0,
+        0
+      ],
+      "rootNames": [
+        "root",
+        "root",
+        "root"
+      ],
+      "states": [
+        2,
+        2,
+        2
+      ],
+      "contextIdentity": [
+        true,
+        true,
+        true
+      ],
+      "derivedShareFiber": true
+    },
+    "ownSurface": {
+      "root": true,
+      "isolate": true,
+      "intercept": true,
+      "baseUrl": true,
+      "fiber": true,
+      "rootDescriptor": {
+        "writable": true,
+        "enumerable": true,
+        "configurable": true
+      },
+      "isolateDescriptor": {
+        "writable": true,
+        "enumerable": true,
+        "configurable": true
+      },
+      "interceptDescriptor": {
+        "writable": true,
+        "enumerable": true,
+        "configurable": true
+      },
+      "baseUrlDescriptor": {
+        "writable": true,
+        "enumerable": true,
+        "configurable": true
+      },
+      "fiberDescriptor": {
+        "writable": true,
+        "enumerable": true,
+        "configurable": true
+      }
+    },
+    "derivation": {
+      "prototypes": [
+        true,
+        true,
+        true
+      ],
+      "roots": true,
+      "extendedMarker": "extended",
+      "isolateOwn": true,
+      "isolatePrototype": true,
+      "interceptOwn": true,
+      "interceptPrototype": true
+    },
+    "repeatedDispose": {
+      "distinctPromises": true,
+      "promiseTags": [
+        "[object Promise]",
+        "[object Promise]"
+      ],
+      "resultsUndefined": true,
+      "stateUnchanged": true,
+      "contextStillValid": true
+    },
+    "afterDispose": {
+      "extendPrototype": true,
+      "extendMarker": "after-dispose",
+      "rootIdentity": true,
+      "isolateOwn": true,
+      "interceptOwn": true,
+      "fiberIdentity": true
+    },
+    "order": [
+      "construct:first",
+      "construct:second",
+      "derive:before-dispose",
+      "dispose:request:first",
+      "dispose:request:second",
+      "dispose:settled",
+      "derive:after-dispose",
+      "construct:fresh",
+      "cleanup:settled"
+    ]
+  },
+  "failure": {
+    "phase": "activate",
+    "terminal": "instance-closed-domain-running",
+    "name": "RangeError",
+    "message": "controlled Context construction failure",
+    "rangeErrorPrototype": true
+  },
+  "recoveryMatches": true
+}

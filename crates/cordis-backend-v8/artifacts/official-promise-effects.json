@@ -1,0 +1,254 @@
+{
+  "schemaVersion": 1,
+  "cordis": {
+    "version": "4.0.0-rc.13",
+    "commit": "911b19dc13d7c48475ac015682be4d6677d31491"
+  },
+  "fixtureSha256": "06e8cd991b65766a065d8abb265dd65afbea5c0457bc6a81ed0465281145d236",
+  "checkpoints": [
+    {
+      "phase": "active",
+      "state": 2,
+      "trace": [
+        "1:apply:start:success",
+        "1:manual:done:0:true",
+        "1:promised:acquire",
+        {
+          "generation": 1,
+          "effects": {
+            "first": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "first"
+            },
+            "manual": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "manual"
+            },
+            "failing": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "failing"
+            },
+            "promised": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "promised"
+            },
+            "provided": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "ctx.provide(\"t046Probe\")"
+            }
+          },
+          "provideDisposerPromise": true
+        },
+        "1:apply:return-disposer",
+        "1:promised:acquired"
+      ]
+    },
+    {
+      "phase": "restarted",
+      "state": 2,
+      "trace": [
+        "1:apply:start",
+        "1:failing:start",
+        "1:first:start",
+        "1:apply:settled",
+        "1:apply:done:0:true",
+        "1:promised:start",
+        "1:failing:settled",
+        "1:first:settled",
+        "1:first:done:0:true",
+        "1:promised:settled",
+        "1:promised:done:0:true",
+        "2:apply:start:success",
+        "2:manual:done:0:true",
+        "2:promised:acquire",
+        {
+          "generation": 2,
+          "effects": {
+            "first": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "first"
+            },
+            "manual": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "manual"
+            },
+            "failing": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "failing"
+            },
+            "promised": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "promised"
+            },
+            "provided": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "ctx.provide(\"t046Probe\")"
+            }
+          },
+          "provideDisposerPromise": true
+        },
+        "2:apply:return-promise",
+        "2:promised:acquired",
+        "2:apply:promise-settled"
+      ]
+    },
+    {
+      "phase": "disposed",
+      "state": 4,
+      "trace": [
+        "2:apply:start",
+        "2:failing:start",
+        "2:first:start",
+        "2:apply:settled",
+        "2:apply:done:0:true",
+        "2:promised:start",
+        "2:failing:settled",
+        "2:first:settled",
+        "2:first:done:0:true",
+        "2:promised:settled",
+        "2:promised:done:0:true"
+      ]
+    }
+  ],
+  "failures": [
+    {
+      "mode": "throw",
+      "name": "TypeError",
+      "message": "controlled apply throw",
+      "state": 3,
+      "trace": [
+        "3:apply:start:throw",
+        "3:manual:done:0:true",
+        "3:promised:acquire",
+        {
+          "generation": 3,
+          "effects": {
+            "first": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "first"
+            },
+            "manual": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "manual"
+            },
+            "failing": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "failing"
+            },
+            "promised": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "promised"
+            },
+            "provided": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "ctx.provide(\"t046Probe\")"
+            }
+          },
+          "provideDisposerPromise": true
+        },
+        "3:apply:throw",
+        "3:promised:acquired",
+        "3:failing:start",
+        "3:first:start",
+        "3:failing:settled",
+        "3:first:settled",
+        "3:first:done:0:true",
+        "3:promised:start",
+        "3:promised:settled",
+        "3:promised:done:0:true"
+      ],
+      "disposedState": 4,
+      "disposedTrace": []
+    },
+    {
+      "mode": "reject",
+      "name": "RangeError",
+      "message": "controlled apply rejection",
+      "state": 3,
+      "trace": [
+        "4:apply:start:reject",
+        "4:manual:done:0:true",
+        "4:promised:acquire",
+        {
+          "generation": 4,
+          "effects": {
+            "first": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "first"
+            },
+            "manual": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "manual"
+            },
+            "failing": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "failing"
+            },
+            "promised": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "promised"
+            },
+            "provided": {
+              "callable": true,
+              "promise": false,
+              "thenable": true,
+              "metadata": "ctx.provide(\"t046Probe\")"
+            }
+          },
+          "provideDisposerPromise": true
+        },
+        "4:apply:pending-reject",
+        "4:promised:acquired",
+        "4:apply:reject",
+        "4:failing:start",
+        "4:first:start",
+        "4:promised:start",
+        "4:failing:settled",
+        "4:first:settled",
+        "4:first:done:0:true",
+        "4:promised:settled",
+        "4:promised:done:0:true"
+      ],
+      "disposedState": 4,
+      "disposedTrace": []
+    }
+  ]
+}

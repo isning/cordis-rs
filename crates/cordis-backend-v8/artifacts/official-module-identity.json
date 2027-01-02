@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "engine": "node-v8",
+  "sourceSha256": "66406811e0af9dd17662d3740c3ca1a020210c75f4c770070146176b3fa1fc63",
+  "runs": [
+    {
+      "staticDynamicIdentity": true,
+      "crossEntryIdentity": true,
+      "cycle": "a:b:a"
+    },
+    {
+      "staticDynamicIdentity": true,
+      "crossEntryIdentity": true,
+      "cycle": "a:b:a"
+    }
+  ],
+  "failure": {
+    "phase": "activate",
+    "terminal": "instance-closed-domain-running",
+    "name": "TypeError",
+    "message": "controlled module identity failure"
+  }
+}

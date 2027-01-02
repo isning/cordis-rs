@@ -39,5 +39,7 @@ jobs:
           fixture_dir="$(./scripts/build-test-fixtures.sh | tail -n1)"
           echo "CORDIS_FIXTURE_DIR=${fixture_dir}" >> "$GITHUB_ENV"
       - run: cargo test --locked -p cordis-core -p cordis-timer -p cordis-permissions-contract -p cordis-permissions -p cordis-bundle -p cordis-package -p cordis-plugin-abi -p cordis-plugin-macros -p cordis-plugin-sdk -p cordis-foreign -p cordis-js-wire -p cordis-loader --features "cordis-permissions-contract/fs,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim,cordis-loader/polyglot-routing"
+      - run: cargo test --locked -p cordis-backend-v8 --test v8_core_suite js_permissions_sandbox
       - run: cargo clippy --locked --no-deps -p cordis-core -p cordis-timer -p cordis-permissions-contract -p cordis-permissions -p cordis-bundle -p cordis-package -p cordis-plugin-abi -p cordis-plugin-macros -p cordis-plugin-sdk -p cordis-foreign -p cordis-js-wire -p cordis-loader --features "cordis-permissions-contract/fs,cordis-plugin-sdk/host-static,cordis-plugin-sdk/shared-runtime,cordis-plugin-sdk/wasm-guest-sim,cordis-loader/polyglot-routing" --all-targets -- -D warnings
       - run: cargo clippy --locked --target wasm32-unknown-unknown -p cordis-core -p cordis-timer -p cordis-permissions-contract -p cordis-plugin-abi -p cordis-plugin-sdk -- -D warnings
+      - run: cargo clippy --locked --no-deps -p cordis-backend-v8 --lib --test v8_core_suite -- -D warnings

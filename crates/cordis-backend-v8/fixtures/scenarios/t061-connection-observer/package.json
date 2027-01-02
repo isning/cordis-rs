@@ -1,0 +1,5 @@
+{
+  "name": "@cordis-rs/t061-connection-observer",
+  "type": "module",
+  "main": "index.js"
+}

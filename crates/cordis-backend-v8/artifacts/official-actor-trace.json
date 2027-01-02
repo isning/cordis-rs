@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "engine": "node-v8",
+  "sourceSha256": "320d54f23cab9bf053058d6ec8534e7977607586a05df601326a38631011ed75",
+  "guestError": {
+    "name": "TypeError",
+    "message": "controlled guest failure"
+  }
+}
